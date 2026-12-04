@@ -1,0 +1,16 @@
+The two Site Manager images build from the sources in this repository. From the
+repository's root (impl/):
+
+  docker build -f installer/docker/site-manager/Dockerfile -t idn-site-manager .
+  docker build -f installer/docker/site-manager-sidecar/Dockerfile -t idn-site-manager-sidecar .
+
+- site-manager: the full Site Manager (spec/extensions/idn-site-manager.md §SM.2.1), in a
+  Debian 12 build stage with Rust 1.99.1, into Debian 12 slim with the one program.
+- site-manager-sidecar: the same program as an application's own endpoint
+  (IDN_SIDECAR=on; spec/extensions/idn-site-manager-sidecar.md), built statically in an
+  Alpine (musl) stage into an image with nothing but the program and the fake test
+  machine. scripts/package.sh --sidecar TAG saves it as a release asset
+  (idn-site-manager-sidecar-VER-TAG.tar.gz, `docker save | gzip`, with its .digest).
+
+Both have the Site Manager's Postgres store built in (IDN_STORE). Then `docker compose up
+-d` beside each compose.yaml (or a Komodo stack of it).

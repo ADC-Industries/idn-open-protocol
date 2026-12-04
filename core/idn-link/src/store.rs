@@ -1,0 +1,384 @@
+//! Store and forward on disk (idn-link.md §L.6.3), in a redb file through idn-store (crash-safe
+//! transactions): the Node's outbox, and the Site Manager's tokens, machines, inbox and
+//! the ids it has seen.
+
+use crate::wire::Item;
+use idn_common::sync::LockOk as _;
+use idn_store::{Store, Table};
+use std::io;
+use std::path::Path;
+
+/// Items by sequence number (their order of arrival).
+const OUTBOX: Table<u64, [u8]> = Table::new("outbox");
+/// Counters: `dropped` (items dropped over the limits), `bytes` (the queue's size),
+/// `seq` (the last sequence number given).
+const COUNTS: Table<str, u64> = Table::new("counts");
+/// Commands the Node has taken (idn-site-manager.md §SM.6.3), by item id: `0` while running, then the status
+/// and the answer. A command sent again (a Site Manager restart, a retry) is never run
+/// twice.
+const CLAIMS: Table<[u8], [u8]> = Table::new("claims");
+/// The claims in the order they were made (a sequence → the id), to keep the newest.
+const CLAIM_ORDER: Table<u64, [u8]> = Table::new("claim_order");
+/// Claims kept (the oldest beyond go): the spec's 10 000.
+const CLAIMS_KEPT: u64 = 10_000;
+/// An answer kept for the same command again, at most (a bigger one is said to have been
+/// given: 10 000 × 4 KiB keeps the table under 40 MB).
+const ANSWER_KEPT: usize = 4 * 1024;
+
+/// What a command's id says when it arrives.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Claim {
+    /// Never seen: claimed now; run it.
+    New,
+    /// Claimed before and never answered: it was running when the Node stopped.
+    CutShort,
+    /// Answered before: the same answer again.
+    Answered(u8, Vec<u8>),
+}
+
+/// An item's stored form: op, id, time, type and payload as on the wire.
+pub fn encode(it: &Item) -> Vec<u8> {
+    let mut b = Vec::with_capacity(30 + it.kind.len() + it.payload.len());
+    b.push(it.op);
+    b.extend_from_slice(&it.id);
+    b.extend_from_slice(&it.time_ms.to_le_bytes());
+    b.extend_from_slice(&(it.kind.len() as u16).to_le_bytes());
+    b.extend_from_slice(it.kind.as_bytes());
+    b.extend_from_slice(&it.payload);
+    b
+}
+
+/// An item back from its stored form ([`encode`]); `None` if it is damaged.
+pub fn decode(b: &[u8]) -> Option<Item> {
+    if b.len() < 27 {
+        return None;
+    }
+    let tl = u16::from_le_bytes([b[25], b[26]]) as usize;
+    let kind = std::str::from_utf8(b.get(27..27 + tl)?).ok()?.to_owned();
+    Some(Item {
+        op: b[0],
+        id: b[1..17].try_into().ok()?,
+        time_ms: i64::from_le_bytes(b[17..25].try_into().ok()?),
+        kind,
+        payload: b[27 + tl..].to_vec(),
+    })
+}
+
+/// The Node's outbox: what its programs handed it, until the Site Manager has stored it.
+/// Bounded by size only, never by age: the machine's clock may jump (a batch computer's
+/// often does), and a jump must never delete what is waiting (idn-link.md §L.6.3).
+pub struct Outbox {
+    db: Store,
+    /// Bytes allowed in the queue; beyond them the oldest values go, then the oldest of
+    /// the rest (idn-link.md §L.6.3).
+    pub max_bytes: u64,
+    /// Items handed over and not yet committed, each with where its answer goes: the
+    /// pushes that arrive while a commit runs go in the next one together (one disk sync
+    /// for many: a machine with several programs sending at once).
+    waiting: std::sync::Mutex<Vec<(Vec<u8>, Answer)>>,
+    /// Held by whoever commits.
+    committing: std::sync::Mutex<()>,
+}
+
+/// Where a push's sequence number (or why not) goes.
+type Answer = std::sync::mpsc::SyncSender<io::Result<u64>>;
+
+/// Default (`[outbox] max_mb` in the machine's own `node.toml`): 1 GB.
+pub const OUTBOX_MAX_BYTES: u64 = 1 << 30;
+
+impl Outbox {
+    /// Opens (or makes) the outbox at `path`, its folder too.
+    pub fn open(path: &Path) -> io::Result<Outbox> {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let db = Store::open_redb(path)?;
+        db.write(|w| {
+            w.create_table(OUTBOX)?;
+            w.create_table(COUNTS)?;
+            w.create_table(CLAIMS)?;
+            w.create_table(CLAIM_ORDER)
+        })?;
+        Ok(Outbox {
+            db,
+            max_bytes: OUTBOX_MAX_BYTES,
+            waiting: std::sync::Mutex::new(Vec::new()),
+            committing: std::sync::Mutex::new(()),
+        })
+    }
+
+    /// Stores an item; returns its sequence number. Returns only once it is on disk. Items
+    /// pushed at the same time share a commit (group commit): each caller still returns
+    /// only once its own item is on disk, and items keep the order they were handed over.
+    pub fn push(&self, it: &Item) -> io::Result<u64> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.waiting.lock_ok().push((encode(it), tx));
+        // One committer at a time; whoever gets here commits everything waiting, so a
+        // caller may find its item already committed by the one before.
+        let _c = self.committing.lock_ok();
+        if let Ok(r) = rx.try_recv() {
+            return r;
+        }
+        let batch = std::mem::take(&mut *self.waiting.lock_ok());
+        match self.push_all(batch.iter().map(|(e, _)| e.as_slice())) {
+            Ok((seqs, bytes)) => {
+                for ((_, tx), seq) in batch.iter().zip(seqs) {
+                    let _ = tx.send(Ok(seq));
+                }
+                if bytes > self.max_bytes
+                    && let Err(e) = self.trim()
+                {
+                    idn_open_protocol::log::log(&format!("link: outbox trim: {e}"));
+                }
+            }
+            Err(e) => {
+                for (_, tx) in &batch {
+                    let _ = tx.send(Err(io::Error::new(e.kind(), e.to_string())));
+                }
+            }
+        }
+        rx.recv()
+            .unwrap_or_else(|_| Err(io::Error::other("the outbox's commit went away")))
+    }
+
+    /// Stores encoded items in one transaction: their sequence numbers, and the bytes
+    /// queued after.
+    fn push_all<'a>(&self, items: impl Iterator<Item = &'a [u8]>) -> io::Result<(Vec<u64>, u64)> {
+        self.db.write(|w| {
+            let mut seqs = Vec::new();
+            // Never reused, even once the queue has emptied: the sender keeps its place by
+            // sequence.
+            let last = w.last(OUTBOX)?.map_or(0, |(k, _)| k);
+            let mut seq = w.get(COUNTS, "seq")?.unwrap_or(0).max(last);
+            let mut bytes = w.get(COUNTS, "bytes")?.unwrap_or(0);
+            for enc in items {
+                seq += 1;
+                w.insert(OUTBOX, &seq, enc)?;
+                bytes += enc.len() as u64;
+                seqs.push(seq);
+            }
+            w.insert(COUNTS, "seq", &seq)?;
+            w.insert(COUNTS, "bytes", &bytes)?;
+            Ok((seqs, bytes))
+        })
+    }
+
+    /// The oldest `n` items after `after` (sequence numbers), in order.
+    pub fn peek(&self, after: u64, n: usize) -> io::Result<Vec<(u64, Item)>> {
+        let mut out = Vec::new();
+        self.db.read(|r| {
+            r.scan(OUTBOX, after + 1.., false, |k, v| {
+                if let Some(it) = decode(&v) {
+                    out.push((k, it));
+                }
+                Ok(out.len() < n)
+            })
+        })?;
+        Ok(out)
+    }
+
+    /// Forgets an item the Site Manager has stored.
+    pub fn remove(&self, seq: u64) -> io::Result<()> {
+        self.remove_all(&[seq])
+    }
+
+    /// Forgets items the Site Manager has stored, in one commit.
+    pub fn remove_all(&self, seqs: &[u64]) -> io::Result<()> {
+        if seqs.is_empty() {
+            return Ok(());
+        }
+        self.db.write(|w| {
+            let mut gone = 0;
+            for seq in seqs {
+                gone += w.remove(OUTBOX, seq)?.map_or(0, |v| v.len() as u64);
+            }
+            let bytes = w.get(COUNTS, "bytes")?.unwrap_or(0);
+            w.insert(COUNTS, "bytes", &bytes.saturating_sub(gone))
+        })
+    }
+
+    /// Items waiting.
+    pub fn len(&self) -> io::Result<u64> {
+        self.db.read(|r| r.len(OUTBOX))
+    }
+
+    /// No items waiting.
+    pub fn is_empty(&self) -> io::Result<bool> {
+        Ok(self.len()? == 0)
+    }
+
+    /// Claims a command by its id before it runs (on disk once this returns).
+    pub fn claim(&self, id: &[u8; 16]) -> io::Result<Claim> {
+        self.db.write(|w| {
+            let before = w.get(CLAIMS, id.as_slice())?;
+            Ok(match before {
+                Some(b) if b.len() >= 2 && b[0] == 1 => Claim::Answered(b[1], b[2..].to_vec()),
+                Some(_) => Claim::CutShort,
+                None => {
+                    w.insert(CLAIMS, id.as_slice(), [0u8].as_slice())?;
+                    let seq = w.get(COUNTS, "claim")?.unwrap_or(0) + 1;
+                    w.insert(COUNTS, "claim", &seq)?;
+                    w.insert(CLAIM_ORDER, &seq, id.as_slice())?;
+                    // The oldest beyond the limit go.
+                    if seq > CLAIMS_KEPT
+                        && let Some(old) = w.remove(CLAIM_ORDER, &(seq - CLAIMS_KEPT))?
+                    {
+                        w.remove(CLAIMS, old.as_slice())?;
+                    }
+                    Claim::New
+                }
+            })
+        })
+    }
+
+    /// Keeps a command's answer, for the same command sent again.
+    pub fn answered(&self, id: &[u8; 16], status: u8, payload: &[u8]) -> io::Result<()> {
+        self.db.write(|w| {
+            if w.get(CLAIMS, id.as_slice())?.is_some() {
+                let mut v = vec![1, status];
+                if payload.len() <= ANSWER_KEPT {
+                    v.extend_from_slice(payload);
+                } else {
+                    v.extend_from_slice(b"(answered before; the answer was too big to keep)");
+                }
+                w.insert(CLAIMS, id.as_slice(), v.as_slice())?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The queue's size in bytes.
+    pub fn bytes(&self) -> u64 {
+        self.db
+            .read(|r| r.get(COUNTS, "bytes"))
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+    }
+
+    /// Items dropped over the limits so far.
+    pub fn dropped(&self) -> u64 {
+        self.db
+            .read(|r| r.get(COUNTS, "dropped"))
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+    }
+
+    /// Holds the queue within `max_bytes`: the oldest values first, then the oldest of
+    /// the rest.
+    fn trim(&self) -> io::Result<()> {
+        self.db.write(|w| {
+            let mut dropped = 0u64;
+            let mut total: u64 = 0;
+            let mut entries = Vec::new();
+            w.scan(OUTBOX, .., false, |k, v| {
+                total += v.len() as u64;
+                entries.push((
+                    k,
+                    v.len() as u64,
+                    v.first() == Some(&crate::wire::OP_VALUES),
+                ));
+                Ok(true)
+            })?;
+            if total > self.max_bytes {
+                for values_first in [true, false] {
+                    for (k, len, is_values) in &entries {
+                        if total <= self.max_bytes {
+                            break;
+                        }
+                        if *is_values == values_first && w.remove(OUTBOX, k)?.is_some() {
+                            total -= len;
+                            dropped += 1;
+                        }
+                    }
+                }
+            }
+            // The size recounted, and the drops counted.
+            let mut bytes = 0u64;
+            w.scan(OUTBOX, .., false, |_, v| {
+                bytes += v.len() as u64;
+                Ok(true)
+            })?;
+            w.insert(COUNTS, "bytes", &bytes)?;
+            let before = w.get(COUNTS, "dropped")?.unwrap_or(0);
+            w.insert(COUNTS, "dropped", &(before + dropped))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{OP_MESSAGE, OP_VALUES};
+
+    #[test]
+    fn the_outbox_keeps_order_across_a_reopen_and_drops_values_first() {
+        let dir = idn_common::testing::TempDir::new("outbox");
+        let path = dir.join("outbox.redb");
+        let a = Item::new(OP_MESSAGE, "a.b", vec![1; 100]);
+        let b = Item::new(OP_VALUES, "values", vec![2; 100]);
+        let c = Item::new(OP_MESSAGE, "a.c", vec![3; 100]);
+        {
+            let o = Outbox::open(&path).unwrap();
+            for it in [&a, &b, &c] {
+                o.push(it).unwrap();
+            }
+        }
+        let mut o = Outbox::open(&path).unwrap();
+        let got: Vec<Item> = o.peek(0, 10).unwrap().into_iter().map(|(_, i)| i).collect();
+        assert_eq!(got, vec![a.clone(), b.clone(), c.clone()]);
+        let first = o.peek(0, 1).unwrap()[0].0;
+        o.remove(first).unwrap();
+        assert_eq!(o.len().unwrap(), 2);
+        // Over the limit: the values item goes before the message.
+        o.max_bytes = 200;
+        o.push(&Item::new(OP_MESSAGE, "a.d", vec![4; 10])).unwrap();
+        let kinds: Vec<String> = o
+            .peek(0, 10)
+            .unwrap()
+            .into_iter()
+            .map(|(_, i)| i.kind)
+            .collect();
+        assert_eq!(kinds, ["a.c", "a.d"]);
+        assert_eq!(o.dropped(), 1);
+        // Emptied, then a new item: a number after every earlier one.
+        for (seq, _) in o.peek(0, 10).unwrap() {
+            o.remove(seq).unwrap();
+        }
+        let n = o.push(&Item::new(OP_MESSAGE, "a.e", vec![5])).unwrap();
+        assert!(n > 4, "{n}");
+    }
+
+    #[test]
+    fn a_clock_jump_never_drops_anything() {
+        let dir = idn_common::testing::TempDir::new("outbox-clock");
+        let o = Outbox::open(&dir.join("outbox.redb")).unwrap();
+        // Items timed in 1970, now, and far in the future (a clock set wrong, then fixed).
+        for t in [1, crate::wire::now_ms(), i64::MAX / 2] {
+            let mut it = Item::new(OP_MESSAGE, "scada.loads", vec![7; 100]);
+            it.time_ms = t;
+            o.push(&it).unwrap();
+        }
+        assert_eq!(o.len().unwrap(), 3, "under the size, all kept");
+        assert_eq!(o.dropped(), 0);
+        assert!(o.bytes() > 300);
+    }
+
+    #[test]
+    fn a_command_is_claimed_once() {
+        let dir = idn_common::testing::TempDir::new("claims");
+        let path = dir.join("outbox.redb");
+        let (a, b) = ([1u8; 16], [2u8; 16]);
+        {
+            let o = Outbox::open(&path).unwrap();
+            assert_eq!(o.claim(&a).unwrap(), Claim::New);
+            o.answered(&a, 0, b"done").unwrap();
+            assert_eq!(o.claim(&b).unwrap(), Claim::New);
+            // b never answered: the Node stops here.
+        }
+        let o = Outbox::open(&path).unwrap();
+        assert_eq!(o.claim(&a).unwrap(), Claim::Answered(0, b"done".to_vec()));
+        assert_eq!(o.claim(&b).unwrap(), Claim::CutShort);
+    }
+}

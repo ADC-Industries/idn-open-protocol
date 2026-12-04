@@ -1,0 +1,109 @@
+//! The sound's commands: the program's sound (its source, trim, delay, noise removal, the
+//! feed taken) and the monitor.
+
+use super::*;
+
+impl Service {
+    /// The program's sound. Without `source` (§S.26): `take_feed` and `denoise`, each when
+    /// given (true or false; anything else refused), the source, gain and delay as they
+    /// are. With it: the source, and the gain, delay, `denoise` and `take_feed` given.
+    pub(super) fn cmd_audio(&self, c: &Call<'_>) -> Result<Value, String> {
+        let v = c.v;
+        if v.get("source").is_none() && (v.get("take_feed").is_some() || v.get("denoise").is_some())
+        {
+            self.audio_flags(c)
+        } else {
+            self.audio_source(c)
+        }
+    }
+
+    /// `take_feed` and `denoise` alone (no `source`).
+    fn audio_flags(&self, c: &Call<'_>) -> Result<Value, String> {
+        let (sw, v) = (c.sw, c.v);
+        let flag = |k: &str| match v.get(k) {
+            None => Ok(None),
+            Some(Value::Bool(b)) => Ok(Some(*b)),
+            Some(_) => Err(format!("{k}: true or false")),
+        };
+        let (take, denoise) = (flag("take_feed")?, flag("denoise")?);
+        if v.get("gain_db").is_some() || v.get("delay_ms").is_some() {
+            return Err("gain_db and delay_ms go with source".into());
+        }
+        if let Some(on) = take {
+            sw.take_feed(on)?;
+        }
+        if let Some(on) = denoise {
+            sw.audio_denoise(on)?;
+        }
+        Ok(json!({}))
+    }
+
+    /// The source, with its gain, delay, `denoise` and `take_feed`.
+    fn audio_source(&self, c: &Call<'_>) -> Result<Value, String> {
+        let (sw, v) = (c.sw, c.v);
+        let source = match &v["source"] {
+            Value::String(s) if s == "none" => AudioSource::None,
+            Value::String(s) if s == "program" => AudioSource::FollowProgram,
+            Value::String(s) if s == "routed" => AudioSource::Routed,
+            // A sound card: {"card": DEVICE or null (the default), "first": 1…}.
+            x if x.get("card").is_some() => AudioSource::Card {
+                device: x["card"].as_str().filter(|d| !d.is_empty() && *d != "default").map(str::to_owned),
+                first: (x["first"].as_u64().unwrap_or(1).max(1) - 1) as u16,
+            },
+            x => match x["input"].as_u64() {
+                Some(i) => AudioSource::Input(i as u32),
+                None => return Err("source: \"none\", \"program\", \"routed\", {\"input\": id} or {\"card\": device}".into()),
+            },
+        };
+        // A value not given stays as it is (cue actions send only the
+        // source: the stream's trim and lip-sync delay were reset; F7-5).
+        let (gain_now, delay_now) = sw.audio_trim();
+        done(
+            sw.audio(
+                source,
+                c.f("gain_db", f64::from(gain_now)),
+                v["delay_ms"]
+                    .as_u64()
+                    .map_or(delay_now, |d| d.min(u32::MAX as u64) as u32),
+            )
+            .and_then(|()| match v["denoise"].as_bool() {
+                Some(on) => sw.audio_denoise(on),
+                None => Ok(()),
+            })
+            .and_then(|()| match v["take_feed"].as_bool() {
+                Some(on) => sw.take_feed(on),
+                None => Ok(()),
+            }),
+        )
+    }
+
+    /// The monitor (§S.24): {"preview", "solo": [ids], "volume_db", "mute",
+    /// "card": device ("" the default) or null (none)}, each optional.
+    pub(super) fn cmd_monitor(&self, c: &Call<'_>) -> Result<Value, String> {
+        let v = c.v;
+        let solo = match &v["solo"] {
+            Value::Array(a) => Some(
+                a.iter()
+                    .filter_map(|i| i.as_u64())
+                    .map(|i| i as u32)
+                    .collect(),
+            ),
+            _ => None,
+        };
+        let card = v.get("card").map(|c| c.as_str().map(str::to_owned));
+        c.sw.monitor(
+            v["preview"].as_bool(),
+            solo,
+            v["volume_db"].as_f64().map(|v| v as f32),
+            v["mute"].as_bool(),
+            card,
+        )?;
+        self.save_monitor();
+        Ok(json!({}))
+    }
+
+    /// One input soloed on the monitor or not: {"input", "on"}.
+    pub(super) fn cmd_monitor_solo(&self, c: &Call<'_>) -> Result<Value, String> {
+        done(c.sw.monitor_solo(c.id("input")?, c.v["on"].as_bool().unwrap_or(true)))
+    }
+}

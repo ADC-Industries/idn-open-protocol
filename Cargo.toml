@@ -1,0 +1,61 @@
+# The workspace (README.md, "Layout"):
+#   core/        the protocol library and the crates under every program (codecs, FFmpeg,
+#                the link, the store, MQTT, Voice)
+#   media/       the programs and what they load: Node, Site Manager, switcher, mixer,
+#                sound, display, the OBS, CLAP/VST3 and ASIO plug-ins, the napi binding
+#   tools/       ADC Industries' own tools (signing releases)
+# The FFmpeg adapter (`codec/1`) and the OBS Studio plugin are separate crates, so the
+# library itself builds without FFmpeg or libobs; build them with `cargo build -p
+# idn-ffmpeg` / `cargo build -p idn-obs`.
+[workspace]
+resolver = "3"
+members = [
+    "core/idn-common", "core/idn-aoip-device", "core/idn-input", "core/idn-dsp", "core/idn-feeds", "core/idn-open-protocol", "core/idn-ffmpeg", "core/idn-shq-gpu", "core/idn-omt", "core/idn-mqtt", "core/idn-voice", "core/idn-voice-client", "core/idn-pin", "core/idn-asio-abi", "core/idn-nat", "core/idn-store", "core/idn-link",
+    "media/idn-node", "media/idn-site-manager", "media/idn-site-manager-napi", "media/idn-data", "media/idn-captions", "media/idn-switcher", "media/idn-mixer", "media/idn-iem",
+    "media/idn-plugin-host", "media/idn-audio-plugins", "media/idn-audio", "media/idn-asio", "media/idn-display",
+    "media/idn-vcam", "media/idn-camera-source", "media/idn-obs", "media/idn-obs-loader", "media/idn-aoip", "media/idn-cli",
+    "tools/idn-release",
+]
+default-members = ["core/idn-open-protocol"]
+
+[profile.dev]
+# Line numbers only: backtraces keep file:line. Full debug info made each test program
+# over 100 MB (target/debug reached 46 GB).
+debug = "line-tables-only"
+
+# No debug info for the dependencies (ours keep line tables): a full test build wrote so
+# much that the host's disk stalled other services (2026-11-20; a full build's load went
+# from ~130 to ~8 this way).
+[profile.dev.package."*"]
+debug = false
+
+# The passphrase and backup key derivations (Argon2id, 64-256 MiB) take seconds
+# unoptimised: under a full test run a Node's answer to setting a passphrase passed the
+# client's 5 s wait. Optimised here, they take a fraction of that.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+# quinn-proto with one patch for the NDI QUIC profile, cpal with one for ALSA capture
+# buffers, whisper-rs-sys with MinGW links and a Vulkan loader opened at run time
+# (vendor/README.md). ASIO is IDN's own (core/idn-asio-abi, from cwASIO; 2026-11-25): no
+# Steinberg SDK, no asio-sys.
+[patch.crates-io]
+quinn-proto = { path = "vendor/quinn-proto" }
+cpal = { path = "vendor/cpal" }
+whisper-rs-sys = { path = "vendor/whisper-rs-sys" }
+rubato = { path = "vendor/rubato" }
+
+# Smaller programs for a carrying application that wants them (`cargo build --profile
+# dist`), e.g. the Node and the Site Manager for PCs reached over slow links: link-time
+# optimisation, one code unit, optimised for size, symbols stripped. Their work is I/O,
+# not pictures: speed doesn't suffer for it. The release assets (scripts/package.sh) are
+# `release` builds with their symbols kept apart.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+strip = "symbols"

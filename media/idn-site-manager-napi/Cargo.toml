@@ -1,0 +1,40 @@
+[package]
+name = "idn-site-manager-napi"
+description = "IDN Site Manager inside a Node.js process (napi-rs): spec/extensions/idn-site-manager-napi.md"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version = "0.4.0"
+edition = "2024"
+publish = false
+
+# A Node.js addon only: the .so is renamed to `idn-site-manager.<platform>.node`
+# (scripts/build-napi.sh). No Rust tests of its own: its tests are node:test files
+# (tests/*.test.mjs) run against the built addon.
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+idn-site-manager = { path = "../idn-site-manager" }
+# The link's WebSocket path.
+idn-link = { path = "../../core/idn-link" }
+idn-common = { path = "../../core/idn-common" }
+idn-open-protocol = { path = "../../core/idn-open-protocol" }
+# `valid_public`, the check on a forwarded QUIC address.
+idn-nat = { path = "../../core/idn-nat" }
+# napi-rs 3 (Node-API 8: every Node.js from 16 has it). `async` runs
+# Rust futures as Promises on napi's own Tokio runtime; `serde-json` passes JSON values
+# both ways. `dyn-symbols` (napi's default) finds Node-API in the running process.
+napi = { version = "=3.16.3", default-features = false, features = ["napi8", "async", "serde-json", "dyn-symbols"] }
+napi-derive = "=3.7.2"
+# The engine's own HTTP side, called in process (tower's `oneshot`) and served on the
+# loopback port the application forwards `/idn/link` to.
+axum = { version = "0.8", default-features = false, features = ["ws", "tokio", "http1", "json", "query"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "fs"] }
+tokio-util = { version = "0.7", features = ["io"] }
+serde_json = "1"
+
+[build-dependencies]
+napi-build = "=2.7.0"

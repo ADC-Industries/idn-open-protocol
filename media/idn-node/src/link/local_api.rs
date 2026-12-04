@@ -1,0 +1,963 @@
+//! The Node's local API for programs (§N.46), on loopback, for the machine's own
+//! programs in any language: send messages, values and files (each answered once it is
+//! on disk), ask the application server, take the Site Manager's commands, read the
+//! status. A program gives the token kept in the Node's state folder (`api.token`,
+//! readable by administrators and the service only) as a bearer token.
+//!
+//! - `POST /messages` `{"type": "...", "payload": <string or JSON>}` → `{"id": "..."}`
+//! - `POST /values` `[{"name": "...", "value": ..., "quality": "good"}]`
+//! - `POST /files?name=...` (the body, up to 16 MiB as a webhook's) → `{"id": "..."}`
+//! - `POST /requests` `{"type": "...", "payload": ..., "timeout_s": 30}` → the answer
+//! - `GET /commands` → the next command `{"id", "type", "payload"}`, or 204 after 25 s
+//! - `POST /commands/{id}` `{"ok": true, "payload": ...}`
+//! - `GET /status`; `POST /enrol` `{"token": "IDNJ1-..."}` (joins a site by token)
+//! - the settings (§N.45): `GET /settings`, `PUT|DELETE /settings/files/{name}` (JSON, or
+//!   the file's TOML as given with any other content type; `node`, the settings document,
+//!   takes the Node's settings in it through the Node), `PUT /settings/node` (the Node's
+//!   settings given, one table or more, the rest of the document kept), `PUT
+//!   /settings/files/{name}/enabled` `{"enabled": bool}` (a module file on or off),
+//!   `GET /settings/backup`, `POST /settings/restore`, `PUT|DELETE /secrets/{name}`
+//!
+//! No pages: the application that carries the Node shows its state and settings.
+//!
+//! Loopback only: the address it listens on must be a loopback one
+//! ([`crate::link::service::check_listen`]), every request must come from a loopback
+//! address (served with [`serve`], which gives the handlers the peer's address) and name
+//! a loopback host.
+
+use crate::link::client::{Command, LinkClient, Value};
+use axum::extract::{DefaultBodyLimit, Path, Query, State, WebSocketUpgrade};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use idn_common::sync::LockOk as _;
+use idn_open_protocol::web;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// An error answer: `{"ok": false, "error": why}` as JSON with `status`, the one error
+/// format of every IDN program's HTTP API.
+pub(crate) fn err(status: StatusCode, why: impl std::fmt::Display) -> Response {
+    (
+        status,
+        Json(serde_json::json!({"ok": false, "error": why.to_string()})),
+    )
+        .into_response()
+}
+
+/// The framework's own refusals (a body that isn't the JSON asked for, a bad path, a
+/// method not allowed, a body too large) in the one error format, as every IDN program's
+/// HTTP API answers them. Answers that already have a body type other than plain text are
+/// left alone; other headers (`Allow`) are kept.
+async fn json_errors(r: Response) -> Response {
+    use axum::http::header;
+    let status = r.status();
+    if !(status.is_client_error() || status.is_server_error()) {
+        return r;
+    }
+    let plain = r
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_none_or(|v| v.as_bytes().starts_with(b"text/plain"));
+    if !plain || r.headers().contains_key(header::CONTENT_ENCODING) {
+        return r;
+    }
+    let (parts, body) = r.into_parts();
+    let text = axum::body::to_bytes(body, 64 * 1024).await.unwrap_or_default();
+    let mut why = String::from_utf8_lossy(&text).trim().to_owned();
+    if why.is_empty() {
+        why = status.canonical_reason().unwrap_or("refused").to_owned();
+    }
+    let mut out = err(status, why);
+    for (k, v) in &parts.headers {
+        // The headers that describe the old body don't describe the new one.
+        let about_body = [
+            header::CONTENT_TYPE,
+            header::CONTENT_LENGTH,
+            header::CONTENT_RANGE,
+            header::TRANSFER_ENCODING,
+            header::ETAG,
+        ];
+        if !about_body.contains(k) {
+            out.headers_mut().append(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+#[derive(Clone)]
+struct Api {
+    sup: Option<Arc<crate::link::modules::Supervisor>>,
+    node: LinkClient,
+    token: Arc<String>,
+    /// Commands handed to a program, waiting for its answer, by id.
+    open: Arc<Mutex<HashMap<String, Command>>>,
+    commands: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Command>>>,
+}
+
+/// The local API's routes for `node`, with `token` required. Serve them with [`serve`]:
+/// served otherwise, the peer's address is unknown and every request is refused.
+pub fn router(node: LinkClient, token: String) -> Router {
+    let commands = node
+        .commands()
+        .unwrap_or_else(|| tokio::sync::mpsc::channel(1).1);
+    router_with(node, token, commands, None)
+}
+
+/// As [`router`], with the commands for programs coming from `commands` (the Node's
+/// modules take theirs first, `modules::dispatch`).
+pub fn router_with(
+    node: LinkClient,
+    token: String,
+    commands: tokio::sync::mpsc::Receiver<Command>,
+    sup: Option<Arc<crate::link::modules::Supervisor>>,
+) -> Router {
+    let api = Api {
+        sup,
+        node,
+        token: Arc::new(token),
+        open: Arc::default(),
+        commands: Arc::new(tokio::sync::Mutex::new(commands)),
+    };
+    Router::new()
+        .route("/status", get(status))
+        .route("/enrol", post(enrol))
+        .route("/messages", post(message))
+        .route("/values", post(values))
+        // As large as the link carries (a file item, a webhook's message): axum's own
+        // limit (2 MiB) would refuse the rest.
+        .route(
+            "/files",
+            post(file).layer(DefaultBodyLimit::max(idn_link::wire::MAX_PAYLOAD)),
+        )
+        .route("/requests", post(request))
+        .route("/commands", get(next_command))
+        .route("/commands/{id}", post(answer))
+        .route(
+            "/webhooks/{name}",
+            post(webhook).layer(DefaultBodyLimit::max(idn_link::wire::MAX_PAYLOAD)),
+        )
+        // For a session helper (idn-site-manager.md §SM.10.5): the chat waiting for the operator, and the
+        // screen sessions now running.
+        .route("/remote/chat", get(remote_chat))
+        .route("/remote/sessions", get(remote_sessions))
+        // The desktop worker's channel (idn-node.md §N.48.2): it captures and injects on the
+        // interactive desktop, and the Node relays.
+        .route("/remote/worker", get(remote_worker))
+        // The settings (idn-node.md §N.45): the files as JSON, a backup and its restore, the
+        // secrets by name.
+        .route("/settings", get(settings_get))
+        .route(
+            "/settings/files/{name}",
+            put(settings_put).delete(settings_delete),
+        )
+        .route("/settings/files/{name}/enabled", put(settings_enabled))
+        .route("/settings/node", put(settings_node))
+        .route("/settings/backup", get(settings_backup))
+        .route("/settings/restore", post(settings_restore))
+        .route("/secrets/{name}", put(secret_put).delete(secret_delete))
+        // The application carrying IDN here (idn-node.md §N.12.4), read only: its command
+        // runs as the Node's account, so it is registered by root / an administrator with
+        // `idn-node update carrier` (the file), never through this API.
+        .route("/update/carrier", get(carrier_get))
+        .layer(axum::middleware::map_response(json_errors))
+        .layer(axum::middleware::from_fn(loopback_peer))
+        .with_state(api)
+}
+
+/// Serves `router` (the local API's) on `listener` until `stop`, giving the handlers each
+/// peer's address.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(stop)
+    .await
+}
+
+/// Requests from a loopback address only (an IPv4-mapped one too); an unknown peer (the
+/// router served without [`serve`]) is refused as well.
+async fn loopback_peer(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    if !peer.is_some_and(|p| p.ip().to_canonical().is_loopback()) {
+        return err(
+            StatusCode::FORBIDDEN,
+            "the local API answers this machine's programs only (loopback)",
+        );
+    }
+    next.run(req).await
+}
+
+/// The token in `dir/api.token`, made on first use (32 random bytes, base32).
+pub fn token(dir: &std::path::Path) -> std::io::Result<String> {
+    let path = dir.join("api.token");
+    match std::fs::read_to_string(&path) {
+        Ok(t) if !t.trim().is_empty() => return Ok(t.trim().to_owned()),
+        // There but unreadable: an error, not a new token made over the programs' one.
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let t = data_encoding::BASE32_NOPAD.encode(&idn_open_protocol::random::secure_random::<32>());
+    idn_open_protocol::trust::pki::write_private(&path, t.as_bytes())?;
+    Ok(t)
+}
+
+/// The desktop worker's token off Windows (idn-node.md §N.48.2): opens only
+/// `/remote/worker`. Derived from the API token (nothing more to keep), and written in
+/// the state folder (`session/worker.token`) for the session agent, whose user may read
+/// that folder: that user can read anything the agent holds, so what it holds mustn't
+/// open the rest of the API. Not on Windows: there the service hands the worker it
+/// launches a one-time secret ([`crate::link::worker::Launches`]), and this token opens
+/// nothing.
+pub fn worker_token_of(api_token: &str) -> String {
+    let d =
+        idn_open_protocol::hash::sha256(format!("idn-node worker\0{api_token}").as_bytes());
+    data_encoding::BASE32_NOPAD.encode(&d)
+}
+
+/// Writes [`worker_token_of`] to `dir/session/worker.token` (the Node, at its start).
+pub fn write_worker_token(dir: &std::path::Path, api_token: &str) -> std::io::Result<()> {
+    let d = dir.join("session");
+    std::fs::create_dir_all(&d)?;
+    idn_common::fsutil::write_atomic(
+        &d.join("worker.token"),
+        worker_token_of(api_token).as_bytes(),
+    )
+}
+
+/// The helper's token: `session/worker.token`.
+pub fn worker_token(dir: &std::path::Path) -> std::io::Result<String> {
+    Ok(
+        std::fs::read_to_string(dir.join("session").join("worker.token"))?
+            .trim()
+            .to_owned(),
+    )
+}
+
+fn authorised(api: &Api, h: &HeaderMap) -> bool {
+    let given = web::bearer(h).unwrap_or("");
+    idn_open_protocol::trust::proto::same_secret(given.as_bytes(), api.token.as_bytes())
+}
+
+/// No cross-site requests from a browser (a page elsewhere can't drive the Node through
+/// the user's browser, by a name that resolves to loopback): the Host must be loopback
+/// (any case, with or without a port; `localhost` and the names under it, `127.x.y.z`,
+/// `::1`). The peer's own address is checked first, for every route ([`loopback_peer`]).
+fn local(h: &HeaderMap) -> bool {
+    h.get("host")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|host| web::is_loopback_host(web::split_host(host).0))
+}
+
+/// A refusal: 403 for a Host that isn't a loopback name ([`local`]), else 401 for the
+/// token.
+fn denied(h: &HeaderMap) -> Response {
+    if !local(h) {
+        return err(StatusCode::FORBIDDEN, "Host must be a loopback name");
+    }
+    err(
+        StatusCode::UNAUTHORIZED,
+        "the Node's API token is needed (api.token)",
+    )
+}
+
+fn payload_bytes(v: serde_json::Value) -> Vec<u8> {
+    match v {
+        serde_json::Value::String(s) => s.into_bytes(),
+        serde_json::Value::Null => Vec::new(),
+        v => serde_json::to_vec(&v).unwrap_or_default(),
+    }
+}
+
+fn io_fail(e: std::io::Error) -> Response {
+    let code = match e.kind() {
+        std::io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+        std::io::ErrorKind::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
+        std::io::ErrorKind::TimedOut => StatusCode::GATEWAY_TIMEOUT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    err(code, e)
+}
+
+#[derive(Deserialize)]
+struct MessageBody {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    payload: serde_json::Value,
+}
+
+async fn message(State(api): State<Api>, h: HeaderMap, Json(b): Json<MessageBody>) -> Response {
+    if !local(&h) || !authorised(&api, &h) {
+        return denied(&h);
+    }
+    let node = api.node.clone();
+    let r = tokio::task::spawn_blocking(move || node.send(&b.kind, payload_bytes(b.payload))).await;
+    match r {
+        Ok(Ok(id)) => Json(serde_json::json!({ "id": id })).into_response(),
+        Ok(Err(e)) => io_fail(e),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn values(State(api): State<Api>, h: HeaderMap, Json(v): Json<Vec<Value>>) -> Response {
+    if !local(&h) || !authorised(&api, &h) {
+        return denied(&h);
+    }
+    // The Node's own names (`node/…`: its update; `health/…`) are the Node's: a program
+    // sending them stood in for it, and the Site Manager's pages trust them (bug round E,
+    // E6-1).
+    if let Some(n) = v
+        .iter()
+        .find(|x| x.name.starts_with("node/") || x.name.starts_with("health/"))
+    {
+        return err(
+            StatusCode::FORBIDDEN,
+            format!(
+                "{}: names under node/ and health/ are the Node's own",
+                n.name
+            ),
+        );
+    }
+    let node = api.node.clone();
+    match tokio::task::spawn_blocking(move || node.send_values(&v)).await {
+        Ok(Ok(id)) => Json(serde_json::json!({ "id": id })).into_response(),
+        Ok(Err(e)) => io_fail(e),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    name: String,
+}
+
+async fn file(
+    State(api): State<Api>,
+    h: HeaderMap,
+    Query(q): Query<FileQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !local(&h) || !authorised(&api, &h) {
+        return denied(&h);
+    }
+    let node = api.node.clone();
+    match tokio::task::spawn_blocking(move || node.send_file(&q.name, body.to_vec())).await {
+        Ok(Ok(id)) => Json(serde_json::json!({ "id": id })).into_response(),
+        Ok(Err(e)) => io_fail(e),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct RequestBody {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    payload: serde_json::Value,
+    timeout_s: Option<f64>,
+}
+
+async fn request(State(api): State<Api>, h: HeaderMap, Json(b): Json<RequestBody>) -> Response {
+    if !local(&h) || !authorised(&api, &h) {
+        return denied(&h);
+    }
+    let node = api.node.clone();
+    let t = Duration::from_secs_f64(b.timeout_s.unwrap_or(30.0).clamp(1.0, 300.0));
+    let r = tokio::task::spawn_blocking(move || node.request(&b.kind, payload_bytes(b.payload), t))
+        .await;
+    match r {
+        Ok(Ok((ok, p))) => Json(serde_json::json!({
+            "ok": ok,
+            "payload": String::from_utf8_lossy(&p),
+        }))
+        .into_response(),
+        Ok(Err(e)) => io_fail(e),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn next_command(State(api): State<Api>, h: HeaderMap) -> Response {
+    if !local(&h) || !authorised(&api, &h) {
+        return denied(&h);
+    }
+    let got = {
+        let mut rx = api.commands.lock().await;
+        tokio::time::timeout(Duration::from_secs(25), async {
+            // (One the Node gave up on isn't handed out.)
+            loop {
+                match rx.recv().await {
+                    Some(c) if c.given_up() => continue,
+                    other => return other,
+                }
+            }
+        })
+        .await
+    };
+    // Answers no longer waited for, gone (they were kept for ever).
+    api.open.lock_ok().retain(|_, c| !c.given_up());
+    match got {
+        Ok(Some(c)) => {
+            let body = serde_json::json!({
+                "id": c.id,
+                "type": c.kind,
+                "payload": String::from_utf8_lossy(&c.payload),
+            });
+            api.open.lock_ok().insert(c.id.clone(), c);
+            Json(body).into_response()
+        }
+        _ => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AnswerBody {
+    ok: bool,
+    #[serde(default)]
+    payload: serde_json::Value,
+}
+
+async fn answer(
+    State(api): State<Api>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    Json(b): Json<AnswerBody>,
+) -> Response {
+    if !local(&h) || !authorised(&api, &h) {
+        return denied(&h);
+    }
+    let Some(c) = api.open.lock_ok().remove(&id) else {
+        return err(
+            StatusCode::NOT_FOUND,
+            "no such command (answered, or timed out)",
+        );
+    };
+    c.answer(b.ok, payload_bytes(b.payload));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn status(State(api): State<Api>, h: HeaderMap) -> Response {
+    if !local(&h) || !authorised(&api, &h) {
+        return denied(&h);
+    }
+    Json(serde_json::json!({
+        "status": api.node.status(),
+        "tags": api.node.tags(),
+        "version": env!("CARGO_PKG_VERSION"),
+        // The SQL module's queries (idn-node.md §N.47.6): ok, unavailable, timeout, error, waiting,
+        // refused, with the last error.
+        "sql": api.sup.as_ref().map(|s| s.sql_states()).unwrap_or_default(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct EnrolBody {
+    token: String,
+}
+
+async fn enrol(State(api): State<Api>, h: HeaderMap, Json(b): Json<EnrolBody>) -> Response {
+    if !local(&h) || !authorised(&api, &h) {
+        return denied(&h);
+    }
+    let node = api.node.clone();
+    match tokio::task::spawn_blocking(move || node.enrol(&b.token)).await {
+        Ok(Ok(st)) => Json(st).into_response(),
+        // A join the Node refuses (its site locked it, it runs its Site Manager) or the
+        // Site Manager refused: 403; anything else wrong with the token: 400.
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            err(StatusCode::FORBIDDEN, e)
+        }
+        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct HookQuery {
+    token: Option<String>,
+}
+
+/// A webhook (idn-node.md §N.47, `[[webhook]]`): the body becomes a message of the webhook's type.
+/// With its own token, that token (query or bearer); without, the API token.
+async fn webhook(
+    State(api): State<Api>,
+    h: HeaderMap,
+    Path(name): Path<String>,
+    Query(q): Query<HookQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !local(&h) {
+        return denied(&h);
+    }
+    let Some(hook) = api
+        .sup
+        .as_ref()
+        .and_then(|s| {
+            s.settings()
+                .webhook
+                .into_iter()
+                .find(|w| w.name == name && w.enabled)
+        })
+    else {
+        return err(StatusCode::NOT_FOUND, "no such webhook");
+    };
+    let bearer = web::bearer(&h).map(str::to_owned);
+    // An empty token is none: the API's (bug run 2026-12-02: it matched nothing).
+    let own = hook.token.as_deref().filter(|t| !t.is_empty());
+    let ok = match own {
+        Some(t) => [q.token, bearer]
+            .into_iter()
+            .flatten()
+            .any(|g| idn_open_protocol::trust::proto::same_secret(g.as_bytes(), t.as_bytes())),
+        None => authorised(&api, &h),
+    };
+    if !ok {
+        // A webhook with its own token gets a webhook-specific message; one that falls
+        // back to the API token gets the api.token message.
+        return if own.is_some() {
+            err(StatusCode::UNAUTHORIZED, "a valid webhook token is needed")
+        } else {
+            denied(&h)
+        };
+    }
+    let node = api.node.clone();
+    match tokio::task::spawn_blocking(move || node.send(&hook.kind, body.to_vec())).await {
+        Ok(Ok(id)) => Json(serde_json::json!({ "id": id })).into_response(),
+        Ok(Err(e)) => io_fail(e),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// The chat waiting for the operator (and clears it), for a session helper to show at
+/// login (idn-site-manager.md §SM.10.5).
+async fn remote_chat(State(api): State<Api>, h: HeaderMap) -> Response {
+    if !local(&h) || !authorised(&api, &h) {
+        return denied(&h);
+    }
+    let pending = api
+        .sup
+        .as_ref()
+        .map(|s| s.pending_chat())
+        .unwrap_or_default();
+    Json(pending).into_response()
+}
+
+/// The remote-support screen sessions running now (for a helper's banner).
+async fn remote_sessions(State(api): State<Api>, h: HeaderMap) -> Response {
+    if !local(&h) || !authorised(&api, &h) {
+        return denied(&h);
+    }
+    let s = api
+        .sup
+        .as_ref()
+        .map(|s| s.remote().sessions())
+        .unwrap_or_default();
+    Json(s).into_response()
+}
+
+/// The desktop worker's channel (idn-node.md §N.48.2): a WebSocket on loopback. Taken from
+/// the worker the service launched (its one-time secret, from its own process: Windows),
+/// which replaces a worker connected; from the session agent with the worker's token (off
+/// Windows) or a program with the API token only while no worker is connected. The
+/// helper captures and injects on the interactive desktop; the Node relays.
+async fn remote_worker(
+    State(api): State<Api>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !local(&h) {
+        return denied(&h);
+    }
+    let given = web::bearer(&h).unwrap_or("").to_owned();
+    let Some(sup) = api.sup.clone() else {
+        return if authorised(&api, &h) {
+            err(StatusCode::SERVICE_UNAVAILABLE, "no modules supervisor")
+        } else {
+            denied(&h)
+        };
+    };
+    let remote = sup.remote().clone();
+    let replace = match remote.launches().matches(&given) {
+        // The worker the service launched last: from that process, else refused (the
+        // secret was taken from it).
+        Some(pid) => {
+            if !launched_from(pid, peer).await {
+                idn_open_protocol::log::log(&format!(
+                    "remote: a desktop worker refused: its secret came from another process than the one launched ({pid})"
+                ));
+                return err(
+                    StatusCode::FORBIDDEN,
+                    "not the desktop worker the service launched",
+                );
+            }
+            true
+        }
+        None => {
+            // (No API token set: no worker token either; it would be derived from "".)
+            let worker = cfg!(not(windows))
+                && !api.token.is_empty()
+                && idn_open_protocol::trust::proto::same_secret(
+                    given.as_bytes(),
+                    worker_token_of(&api.token).as_bytes(),
+                );
+            if !(worker || authorised(&api, &h)) {
+                return denied(&h);
+            }
+            // (Checked again as it attaches: two may come at once.)
+            if remote.has_worker() {
+                return err(
+                    StatusCode::CONFLICT,
+                    "a desktop worker is connected already",
+                );
+            }
+            false
+        }
+    };
+    ws.on_upgrade(move |socket| crate::link::worker::serve(remote, socket, replace))
+}
+
+/// Whether the connection from `peer` is process `pid`'s (the system's TCP table).
+#[cfg(windows)]
+async fn launched_from(pid: u32, peer: SocketAddr) -> bool {
+    match tokio::task::spawn_blocking(move || crate::link::peer::connection_pid(peer)).await {
+        Ok(Ok(Some(p))) => p == pid,
+        Ok(Ok(None)) => false,
+        Ok(Err(e)) => {
+            idn_open_protocol::log::log(&format!(
+                "remote: the desktop worker's process couldn't be checked: {e}"
+            ));
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+/// Off Windows nothing is launched with a secret: never asked.
+#[cfg(not(windows))]
+async fn launched_from(_pid: u32, _peer: SocketAddr) -> bool {
+    false
+}
+
+// ---- the settings (idn-node.md §N.45)
+
+/// The supervisor, for a settings request (loopback, the token). (The refusal
+/// is returned as it is, at once: its size doesn't matter here.)
+#[allow(clippy::result_large_err)]
+fn settings_sup(api: &Api, h: &HeaderMap) -> Result<Arc<crate::link::modules::Supervisor>, Response> {
+    if !local(h) || !authorised(api, h) {
+        return Err(denied(h));
+    }
+    api.sup
+        .clone()
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "no modules here"))
+}
+
+/// A settings change refused or failed: bad input 400, a setting the site locked (or
+/// another refusal) 403, a file not there 404, else 500.
+fn bad(e: std::io::Error) -> Response {
+    let code = match e.kind() {
+        std::io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+        std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+        std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    err(code, e)
+}
+
+/// What a settings change answers: the problems found, and what needs a restart.
+fn settings_state(sup: &crate::link::modules::Supervisor) -> serde_json::Value {
+    serde_json::json!({
+        "warnings": sup.warnings(),
+        "sql_problems": sup.sql_problems(),
+        "restart_needed": sup.restart_needed(),
+    })
+}
+
+async fn settings_get(State(api): State<Api>, h: HeaderMap) -> Response {
+    let sup = match settings_sup(&api, &h) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let mut v = settings_state(&sup);
+    v["files"] = serde_json::json!(crate::link::settings::list(sup.state()));
+    v["secrets"] = serde_json::json!(crate::link::settings::secret_names(sup.state()));
+    Json(v).into_response()
+}
+
+/// A file of the machine's own: JSON (`Content-Type: application/json`) written as TOML,
+/// or anything else taken as the file's TOML, written as given (`idn-node module set`).
+async fn settings_put(
+    State(api): State<Api>,
+    h: HeaderMap,
+    Path(name): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let sup = match settings_sup(&api, &h) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let json = h
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    let s2 = sup.clone();
+    let sites = api.node.sites();
+    let r = tokio::task::spawn_blocking(move || {
+        let t = if json {
+            let v: serde_json::Value =
+                serde_json::from_slice(&body).map_err(idn_common::err::invalid_input)?;
+            crate::link::settings::write(s2.state(), &name, &v, Some(sites.as_ref()))?
+        } else {
+            let text = String::from_utf8(body.to_vec())
+                .map_err(|_| idn_common::err::invalid_input("the file isn't UTF-8"))?;
+            crate::link::settings::write_text(s2.state(), &name, &text, Some(sites.as_ref()))?
+        };
+        s2.reload();
+        Ok::<_, std::io::Error>(t)
+    })
+    .await
+    .unwrap_or_else(|e| Err(idn_common::err::other(e)));
+    match r {
+        Ok(toml) => {
+            let mut v = settings_state(&sup);
+            v["toml"] = serde_json::Value::String(toml);
+            Json(v).into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
+/// The Node's settings given (JSON: one table, a few keys, or all of them), through the
+/// Node; the rest of the settings document kept.
+async fn settings_node(
+    State(api): State<Api>,
+    h: HeaderMap,
+    Json(v): Json<serde_json::Value>,
+) -> Response {
+    let sup = match settings_sup(&api, &h) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let s2 = sup.clone();
+    let sites = api.node.sites();
+    let r = tokio::task::spawn_blocking(move || {
+        let t = crate::link::settings::set_node(s2.state(), &v, Some(sites.as_ref()))?;
+        s2.reload();
+        Ok::<_, std::io::Error>(t)
+    })
+    .await
+    .unwrap_or_else(|e| Err(idn_common::err::other(e)));
+    match r {
+        Ok(toml) => {
+            let mut v = settings_state(&sup);
+            v["toml"] = serde_json::Value::String(toml);
+            Json(v).into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct EnabledBody {
+    enabled: bool,
+}
+
+/// A module file's modules on or off (`idn-node module on|off NAME`).
+async fn settings_enabled(
+    State(api): State<Api>,
+    h: HeaderMap,
+    Path(name): Path<String>,
+    Json(b): Json<EnabledBody>,
+) -> Response {
+    let sup = match settings_sup(&api, &h) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let s2 = sup.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        let n = crate::link::settings::set_enabled(s2.state(), &name, b.enabled)?;
+        s2.reload();
+        Ok::<_, std::io::Error>(n)
+    })
+    .await
+    .unwrap_or_else(|e| Err(idn_common::err::other(e)));
+    match r {
+        Ok(n) => {
+            let mut v = settings_state(&sup);
+            v["modules"] = serde_json::json!(n);
+            Json(v).into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
+async fn settings_delete(
+    State(api): State<Api>,
+    h: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let sup = match settings_sup(&api, &h) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    // (Off the runtime, as `settings_put`: the settings document's removal waits for the
+    // Node saving its part, and a reload reads files and writes the outbox, a disk sync.)
+    let s2 = sup.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        if !crate::link::settings::remove(s2.state(), &name)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no settings file {name} (nothing to remove)"),
+            ));
+        }
+        s2.reload();
+        Ok::<_, std::io::Error>(())
+    })
+    .await
+    .unwrap_or_else(|e| Err(idn_common::err::other(e)));
+    match r {
+        Ok(()) => Json(settings_state(&sup)).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+async fn settings_backup(State(api): State<Api>, h: HeaderMap) -> Response {
+    let sup = match settings_sup(&api, &h) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let name = api.node.status().name;
+    let file: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    (
+        [
+            ("content-type", "application/json".to_owned()),
+            (
+                "content-disposition",
+                format!("attachment; filename=\"idn-node-settings-{file}.json\""),
+            ),
+        ],
+        serde_json::to_string_pretty(&crate::link::settings::backup(sup.state())).unwrap_or_default(),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct RestoreBody {
+    backup: serde_json::Value,
+    #[serde(default)]
+    replace: bool,
+}
+
+async fn settings_restore(
+    State(api): State<Api>,
+    h: HeaderMap,
+    Json(b): Json<RestoreBody>,
+) -> Response {
+    let sup = match settings_sup(&api, &h) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    // (Off the runtime, as `settings_put`: the Node takes its part, and a reload reads
+    // files and writes the outbox, a disk sync; bug run 4.)
+    let s2 = sup.clone();
+    let sites = api.node.sites();
+    let r = tokio::task::spawn_blocking(move || {
+        let missing = crate::link::settings::restore(
+            s2.state(),
+            &b.backup,
+            b.replace,
+            Some(sites.as_ref()),
+        )?;
+        s2.reload();
+        Ok::<_, std::io::Error>(missing)
+    })
+    .await
+    .unwrap_or_else(|e| Err(idn_common::err::other(e)));
+    match r {
+        Ok(missing) => {
+            let mut v = settings_state(&sup);
+            v["secrets_missing"] = serde_json::json!(missing);
+            Json(v).into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SecretBody {
+    value: String,
+}
+
+async fn secret_put(
+    State(api): State<Api>,
+    h: HeaderMap,
+    Path(name): Path<String>,
+    Json(b): Json<SecretBody>,
+) -> Response {
+    let sup = match settings_sup(&api, &h) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match crate::link::settings::set_secret(sup.state(), &name, Some(&b.value)) {
+        Ok(()) => {
+            // The modules take the new value at once.
+            // (Off the runtime, as `settings_put`: a reload reads files and writes the
+            // outbox, a disk sync; bug run 4.)
+            let s2 = sup.clone();
+            let _ = tokio::task::spawn_blocking(move || s2.reload()).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
+async fn secret_delete(State(api): State<Api>, h: HeaderMap, Path(name): Path<String>) -> Response {
+    let sup = match settings_sup(&api, &h) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match crate::link::settings::set_secret(sup.state(), &name, None) {
+        Ok(()) => {
+            // (Off the runtime, as `settings_put`: a reload reads files and writes the
+            // outbox, a disk sync; bug run 4.)
+            let s2 = sup.clone();
+            let _ = tokio::task::spawn_blocking(move || s2.reload()).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => bad(e),
+    }
+}
+
+// ---- the carrier (idn-node.md §N.12)
+
+/// The carrier registered: `{product, key, run, version}`, or `{}` for none.
+async fn carrier_get(State(api): State<Api>, h: HeaderMap) -> Response {
+    let sup = match settings_sup(&api, &h) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match crate::update::carrier(sup.state()) {
+        Some(c) => Json(serde_json::json!({
+            "product": c.product, "key": c.key, "run": c.run, "version": c.version,
+        }))
+        .into_response(),
+        None => Json(serde_json::json!({})).into_response(),
+    }
+}

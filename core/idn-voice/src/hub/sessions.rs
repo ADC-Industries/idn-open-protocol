@@ -1,0 +1,172 @@
+//! Sessions: connecting, resuming, disconnecting, and a session's identity.
+
+use super::*;
+
+impl Hub {
+    // ---- sessions
+
+    /// A session connected: its number, after the `hello` is queued, and the queue its
+    /// WebSocket's sound comes through. Refused (why): a handset whose credential stopped
+    /// being its own since it was checked (revoked, enrolled again), or a guest past the
+    /// site's `guests_per_address` or `guests_all`.
+    pub fn connect(
+        &self,
+        who: Who,
+        tx: tokio::sync::mpsc::UnboundedSender<Out>,
+    ) -> Result<(Sid, Arc<FrameQueue>), String> {
+        let dispatch = self.dispatch(&who);
+        let settings = if who.user {
+            self.store.user_settings(who.key())
+        } else {
+            UserSettings::default()
+        };
+        // A handset's record checked again with the session made under the same locks: a
+        // revoke in between either comes first (refused here) or finds the session.
+        let hs = self.hs.lock_ok();
+        if let Some(h) = &who.handset
+            && !hs.get(&h.id).is_some_and(|r| {
+                !r.revoked
+                    && idn_open_protocol::trust::proto::same_secret(
+                        h.secret.as_bytes(),
+                        r.secret_sha256.as_bytes(),
+                    )
+            })
+        {
+            return Err("not an enrolled handset".into());
+        }
+        let mut st = self.st.lock_ok();
+        drop(hs);
+        // Guests counted under the same lock as they are added: each one connected was
+        // kept and audited without end (wide run 2026-12-03).
+        if let Some(from) = who.guest_from {
+            Self::guest_room(&st, from)?;
+        }
+        let id = st.next_sid;
+        st.next_sid = st.next_sid.wrapping_add(1).max(1);
+        let frames = Arc::new(FrameQueue::new(self.budget.clone()));
+        let resume = who.handset.as_ref().map(|_| handsets::resume_token());
+        let s = Session {
+            who: who.clone(),
+            tx,
+            frames: frames.clone(),
+            conn: 0,
+            away: None,
+            resume: resume.iter().cloned().collect(),
+            by_driver: BTreeSet::new(),
+            channels: BTreeMap::new(),
+            rtc: false,
+            talk: None,
+            seq: 0,
+            slots: [None; SLOTS],
+            sent: Default::default(),
+            talks: Default::default(),
+        };
+        let mut hello = Self::hello(&st, id, &who, &settings, dispatch);
+        if let Some(r) = resume {
+            hello["resume"] = json!(r);
+            hello["resumed"] = json!(false);
+        }
+        send(&s, hello);
+        // A dispatcher has the SOS alerts not yet acknowledged at once (§V.13).
+        if dispatch {
+            for a in st.alerts.values() {
+                send(&s, json!({"t": "sos", "sos": a.json()}));
+            }
+        }
+        st.sessions.insert(id, s);
+        if who.user && who.feed.is_none() {
+            self.broadcast_presence(&st);
+        }
+        Ok((id, frames))
+    }
+
+    /// Whether a guest from `from` goes into the audit now: the first from an address in
+    /// a minute does, the rest of that minute's don't.
+    pub(crate) fn guest_audit_due(&self, from: std::net::IpAddr) -> bool {
+        const EACH: Duration = Duration::from_secs(60);
+        let mut m = self.guest_audits.lock_ok();
+        m.retain(|_, at| at.elapsed() < EACH);
+        if m.contains_key(&from) {
+            return false;
+        }
+        m.insert(from, Instant::now());
+        true
+    }
+
+    /// Whether another guest from `from` may connect now: `Err(why)` past the site's
+    /// `guests_per_address` or `guests_all`.
+    fn guest_room(st: &State, from: std::net::IpAddr) -> Result<(), String> {
+        let (mut all, mut here) = (0u32, 0u32);
+        for g in st.sessions.values().filter_map(|s| s.who.guest_from) {
+            all += 1;
+            here += u32::from(g == from);
+        }
+        if here >= st.settings.guests_per_address {
+            return Err("too many guests from this address; try again later".into());
+        }
+        if all >= st.settings.guests_all {
+            return Err("too many guests on this site; try again later".into());
+        }
+        Ok(())
+    }
+
+    /// Whether `id` is still a session on its connection number `conn` (a handset that
+    /// resumed elsewhere leaves its old connection acting for nobody).
+    pub fn is_current(&self, id: Sid, conn: u64) -> bool {
+        self.st
+            .lock_ok()
+            .sessions
+            .get(&id)
+            .is_some_and(|s| s.conn == conn)
+    }
+
+    pub fn disconnect(&self, id: Sid) {
+        let mut st = self.st.lock_ok();
+        self.drop_session_locked(&mut st, id);
+        drop(st);
+        if let Some(r) = self.rtc() {
+            r.forget(id);
+        }
+    }
+
+    /// A session ended: its talk, channels and calls, then the session itself (its WebRTC
+    /// is the caller's to forget, with the lock let go).
+    pub(super) fn drop_session_locked(&self, st: &mut State, id: Sid) {
+        self.stop_talk_locked(st, id, "left");
+        let chans: Vec<u32> = st
+            .sessions
+            .get(&id)
+            .map(|s| s.channels.keys().copied().collect())
+            .unwrap_or_default();
+        for c in chans {
+            self.leave_locked(st, id, c, "left");
+        }
+        let calls: Vec<u64> = st
+            .calls
+            .iter()
+            .filter(|(_, c)| c.a == id || c.b == Some(id))
+            .map(|(k, _)| *k)
+            .collect();
+        for c in calls {
+            self.end_call_locked(st, c, "hung up");
+        }
+        let was_user = st
+            .sessions
+            .remove(&id)
+            .is_some_and(|s| s.who.user && s.who.feed.is_none());
+        if was_user {
+            self.broadcast_presence(st);
+        }
+    }
+
+    pub fn set_rtc_media(&self, id: Sid, on: bool) {
+        if let Some(s) = self.st.lock_ok().sessions.get_mut(&id) {
+            s.rtc = on;
+            s.slots = [None; SLOTS];
+        }
+    }
+
+    pub fn who(&self, id: Sid) -> Option<Who> {
+        self.st.lock_ok().sessions.get(&id).map(|s| s.who.clone())
+    }
+}

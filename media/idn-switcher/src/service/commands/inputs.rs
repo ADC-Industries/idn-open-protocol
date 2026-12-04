@@ -1,0 +1,386 @@
+//! The inputs' commands: added (from a stream, a list, a file or picture, a title template
+//! or any other source), removed and renamed; files and lists played; slideshows moved on;
+//! an input's filters, camera and virtual shot.
+
+use super::*;
+
+impl Service {
+    /// An input added: the kind of source by the keys given (`stream`, `list`, `file`,
+    /// `template`, else the others), in that order.
+    pub(super) fn cmd_add_input(&self, c: &Call<'_>) -> Result<Value, String> {
+        let v = c.v;
+        if v["stream"].is_string() {
+            return self.add_stream_input(c);
+        }
+        #[cfg(feature = "ffmpeg")]
+        if v["list"].is_object() {
+            return self.add_list_input(c);
+        }
+        #[cfg(feature = "ffmpeg")]
+        if v["file"].is_string() {
+            return self.add_file_input(c);
+        }
+        if v["template"].is_string() {
+            return self.add_template_input(c);
+        }
+        self.add_source_input(c)
+    }
+
+    /// A stream (§S.22): SRT, RTMP (as a server too), RTSP, HLS… as an input.
+    fn add_stream_input(&self, c: &Call<'_>) -> Result<Value, String> {
+        let (sw, v) = (c.sw, c.v);
+        let url = v["stream"].as_str().unwrap_or_default().trim();
+        let label = v["label"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| stream_label(url));
+        let (addr, ingest) = self.media.open_stream(url, &label)?;
+        let i = sw
+            .add_input(&label, Source::Network(addr))
+            .map_err(|e| e.to_string())?;
+        self.media
+            .streams_in
+            .lock_ok()
+            .insert(i, (url.to_owned(), ingest));
+        self.save_sources();
+        Ok(json!({"id": i}))
+    }
+
+    /// A list (§S.18): videos and pictures one after another, as one input.
+    #[cfg(feature = "ffmpeg")]
+    fn add_list_input(&self, c: &Call<'_>) -> Result<Value, String> {
+        let (sw, v) = (c.sw, c.v);
+        let (addr, player) = self.media.open_list(&v["list"])?;
+        let label = v["label"].as_str().unwrap_or("List");
+        let i = sw
+            .add_input(label, Source::Network(addr))
+            .map_err(|e| e.to_string())?;
+        let made = list_made(&v["list"], &self.media)?;
+        self.media.lists.lock_ok().insert(i, (made, player));
+        self.save_sources();
+        Ok(json!({"id": i}))
+    }
+
+    /// A list moved on: {"id", "action": next|previous|play|pause|restart|goto, "n"}.
+    #[cfg(feature = "ffmpeg")]
+    pub(super) fn cmd_list(&self, c: &Call<'_>) -> Result<Value, String> {
+        let v = c.v;
+        let i = c.id("id")?;
+        let lists = self.media.lists.lock_ok();
+        let (_, p) = lists.get(&i).ok_or("not a list")?;
+        match v["action"].as_str().unwrap_or("") {
+            "next" => p.next(),
+            "previous" => p.previous(),
+            "play" => p.resume(),
+            "pause" => p.pause(),
+            "restart" => p.restart(),
+            "goto" => p.goto(v["n"].as_u64().ok_or("n: an item's place, from 0")? as usize),
+            _ => return Err("action: next, previous, play, pause, restart or goto".into()),
+        }
+        Ok(json!({}))
+    }
+
+    /// A list's items, as a whole.
+    #[cfg(feature = "ffmpeg")]
+    pub(super) fn cmd_list_items(&self, c: &Call<'_>) -> Result<Value, String> {
+        let v = c.v;
+        let i = c.id("id")?;
+        if !self.media.lists.lock_ok().contains_key(&i) {
+            return Err("not a list".into());
+        }
+        // Resolved (library files fetched) before the lists are locked: the lock held
+        // through a download froze the state and its long poll (deep bug run
+        // 2026-11-09).
+        let (items, made_items) = (
+            list_items(v, &self.media)?,
+            list_made(v, &self.media)?["items"].clone(),
+        );
+        {
+            let mut lists = self.media.lists.lock_ok();
+            let (made, p) = lists.get_mut(&i).ok_or("not a list")?;
+            p.set_items(items)?;
+            made["items"] = made_items;
+        }
+        self.save_sources();
+        Ok(json!({}))
+    }
+
+    /// A file as an input: a video or sound played, or a picture held.
+    #[cfg(feature = "ffmpeg")]
+    fn add_file_input(&self, c: &Call<'_>) -> Result<Value, String> {
+        let (sw, v) = (c.sw, c.v);
+        // The name as given is what the setup keeps (a relative or library name
+        // goes with the show to another machine); the file it points to is played.
+        let path = v["file"].as_str().unwrap_or_default();
+        let file = self.media.resolve(path)?;
+        let label = v["label"].as_str().map(str::to_owned).unwrap_or_else(|| {
+            std::path::Path::new(path)
+                .file_name()
+                .map_or(path.into(), |n| n.to_string_lossy().into_owned())
+        });
+        // A picture: decoded once and held (not played as a one-frame video).
+        if is_picture(&file) {
+            let frame = Arc::new(load_picture(&file).map_err(|e| format!("{path}: {e}"))?);
+            let source = Source::Still {
+                path: path.to_owned(),
+                frame,
+            };
+            let i = sw.add_input(&label, source).map_err(|e| e.to_string())?;
+            return Ok(json!({"id": i}));
+        }
+        let (addr, player) = self
+            .media
+            .open(&file, v["loop"].as_bool().unwrap_or(false))?;
+        let i = sw
+            .add_input(&label, Source::Network(addr))
+            .map_err(|e| e.to_string())?;
+        self.media
+            .players
+            .lock_ok()
+            .insert(i, (path.to_owned(), player));
+        if v["loop"].as_bool() == Some(true) {
+            self.media.looping.lock_ok().insert(i);
+        }
+        Ok(json!({"id": i}))
+    }
+
+    /// A media input played: {"id", "action": play|pause|seek|restart, "position"}.
+    #[cfg(feature = "ffmpeg")]
+    pub(super) fn cmd_media(&self, c: &Call<'_>) -> Result<Value, String> {
+        let v = c.v;
+        let i = c.id("id")?;
+        let players = self.media.players.lock_ok();
+        let (_, p) = players.get(&i).ok_or("not a media input")?;
+        match v["action"].as_str().unwrap_or("") {
+            "play" => p.resume(),
+            "pause" => p.pause(),
+            // Not past what a Duration holds (1e300 panicked with the lock held).
+            "seek" => p.seek(
+                Duration::try_from_secs_f64(v["position"].as_f64().unwrap_or(0.0).max(0.0))
+                    .map_err(|_| "position: seconds")?,
+            ),
+            "restart" => {
+                p.seek(Duration::ZERO);
+                p.resume();
+            }
+            _ => return Err("action: play, pause, seek or restart".into()),
+        }
+        Ok(json!({}))
+    }
+
+    /// A title from a template by name (a saved one, or a style built in: lower, two,
+    /// caption, centre, corner, clock, count, score) with `text` in it.
+    fn add_template_input(&self, c: &Call<'_>) -> Result<Value, String> {
+        let v = c.v;
+        let (title, made_label) = rules::template_title(
+            v["template"].as_str().unwrap_or_default(),
+            v["text"].as_str().unwrap_or(""),
+            &self.saved_templates(),
+        )?;
+        let label = v["label"].as_str().map_or(made_label, str::to_owned);
+        self.command_inner("add_input", &json!({"title": title, "label": label}))
+    }
+
+    /// Any other input: a network source, a colour, a scene, a title, a slideshow, a
+    /// camera preset or a virtual shot.
+    fn add_source_input(&self, c: &Call<'_>) -> Result<Value, String> {
+        let (sw, v) = (c.sw, c.v);
+        let source = if let Some(name) = v["network"].as_str() {
+            Source::Network(name.into())
+        } else if let Some(c) = v["colour"].as_str() {
+            Source::Colour(parse_colour(c).ok_or("colour: #rrggbb")?)
+        } else if v["scene"].as_bool() == Some(true) {
+            Source::Scene
+        } else if v["title"].is_object() {
+            Source::Title
+        } else if v["slideshow"].is_object() {
+            Source::Slideshow(slideshow_from_json(&v["slideshow"], &self.media)?)
+        } else if v["ptz"].is_object() {
+            Source::Ptz {
+                camera: v["ptz"]["camera"]
+                    .as_u64()
+                    .ok_or("ptz camera: an input id")? as u32,
+                preset: v["ptz"]["preset"]
+                    .as_u64()
+                    .ok_or("ptz preset: 1 to 16")?
+                    .min(255) as u8,
+            }
+        } else if v["virtual"].is_object() {
+            Source::Virtual {
+                input: v["virtual"]["input"]
+                    .as_u64()
+                    .ok_or("virtual input: an input id")? as u32,
+                view: view_from_json(&v["virtual"]["view"]),
+            }
+        } else {
+            return Err("give network (a source name or address), file (a video, sound or picture file), colour, scene: true, title or slideshow".into());
+        };
+        // A title's layers checked before it is added.
+        let title = match &source {
+            Source::Title => Some(crate::title::Title::from_json(&v["title"])?),
+            _ => None,
+        };
+        // Its data source only from the allowed folders (§S.20).
+        if let Some(d) = title.as_ref().and_then(|t| t.data.as_ref()) {
+            sw.title_data_allowed(d)?;
+        }
+        let label = v["label"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| match &source {
+                Source::Network(n) => n.clone(),
+                Source::Colour(_) => v["colour"].as_str().unwrap_or("Colour").to_owned(),
+                Source::Still { path, .. } => path.clone(),
+                Source::Feed => "Feed".to_owned(),
+                Source::Delay { input, .. } => format!("Delay of {input}"),
+                Source::Scene => "Scene".to_owned(),
+                Source::Title => "Title".to_owned(),
+                Source::Slideshow(_) => "Slideshow".to_owned(),
+                Source::Ptz { camera, preset } => format!("{} · P{preset}", self.label_of(*camera)),
+                Source::Virtual { input, .. } => format!("{} · shot", self.label_of(*input)),
+            });
+        let scene = matches!(source, Source::Scene);
+        let kept = matches!(
+            source,
+            Source::Title | Source::Slideshow(_) | Source::Ptz { .. } | Source::Virtual { .. }
+        );
+        let i = sw.add_input(&label, source).map_err(|e| e.to_string())?;
+        if let Some(t) = title
+            && let Err(e) = sw.set_title(i, t)
+        {
+            let _ = sw.remove_input(i);
+            return Err(e);
+        }
+        if scene {
+            self.save_scenes();
+        }
+        // A countdown title needs its timer: five minutes, unless there is one.
+        if v["title"].to_string().contains("{timer:countdown}")
+            && !sw.state()["timers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|t| t["name"] == "countdown")
+            && sw
+                .timer(
+                    "countdown",
+                    TimerAction::Set(TimerMode::Down(Duration::from_secs(300))),
+                )
+                .is_ok()
+        {
+            self.save_timers();
+        }
+        if kept {
+            self.save_sources();
+        }
+        Ok(json!({"id": i}))
+    }
+
+    /// An input's filters, as a whole, in order (§S.17).
+    pub(super) fn cmd_filters(&self, c: &Call<'_>) -> Result<Value, String> {
+        let (sw, v) = (c.sw, c.v);
+        let f = crate::filter::items_from_json(&v["filters"])?;
+        done(sw.set_filters(c.id("id")?, f))
+    }
+
+    /// A camera's control (§S.21): {"id", "control": "network" | {"visca": ip|tcp|
+    /// udp, "address"} | null}.
+    pub(super) fn cmd_camera(&self, c: &Call<'_>) -> Result<Value, String> {
+        let (sw, v) = (c.sw, c.v);
+        let control = match &v["control"] {
+            Value::Null => None,
+            c => Some(crate::ptz::Control::from_json(c)?),
+        };
+        done(sw.set_camera(c.id("id")?, control))
+    }
+
+    /// A camera moved: {"id" (the camera or a preset input), "move": drive|zoom|
+    /// stop|home|autofocus|recall|store, "pan", "tilt", "speed", "preset"}.
+    pub(super) fn cmd_ptz(&self, c: &Call<'_>) -> Result<Value, String> {
+        done(c.sw.ptz(c.id("id")?, crate::ptz::Move::from_json(c.v)?))
+    }
+
+    /// A virtual shot moved: {"id", "view": {"x", "y", "zoom"}, "seconds"}.
+    pub(super) fn cmd_virtual_view(&self, c: &Call<'_>) -> Result<Value, String> {
+        let (sw, v) = (c.sw, c.v);
+        sw.virtual_view(c.id("id")?, view_from_json(&v["view"]), c.f("seconds", 0.0))?;
+        self.save_sources();
+        Ok(json!({}))
+    }
+
+    /// A slideshow moved on: {"id", "action": next|previous|play|pause|goto, "n"}.
+    pub(super) fn cmd_slideshow(&self, c: &Call<'_>) -> Result<Value, String> {
+        let (sw, v) = (c.sw, c.v);
+        let action = match v["action"].as_str().unwrap_or("") {
+            "next" => SlideAction::Next,
+            "previous" => SlideAction::Previous,
+            "play" => SlideAction::Play,
+            "pause" => SlideAction::Pause,
+            "goto" => {
+                SlideAction::Goto(v["n"].as_u64().ok_or("n: a picture's place, from 0")? as usize)
+            }
+            _ => return Err("action: next, previous, play, pause or goto".into()),
+        };
+        done(sw.slideshow(c.id("id")?, action))
+    }
+
+    /// The slideshow or list on program, else on preview, else the first, moved on:
+    /// {"action": next|previous|play|pause|goto (|restart, a list's), "n"}.
+    pub(super) fn cmd_slide(&self, c: &Call<'_>) -> Result<Value, String> {
+        let (sw, v) = (c.sw, c.v);
+        #[cfg(feature = "ffmpeg")]
+        let lists: Vec<u32> = self.media.lists.lock_ok().keys().copied().collect();
+        #[cfg(not(feature = "ffmpeg"))]
+        let lists: Vec<u32> = Vec::new();
+        let (id, list) = rules::pick_slides(&sw.state(), &lists).ok_or("no slideshow or list")?;
+        let mut body = v.clone();
+        body["id"] = json!(id);
+        let cmd = if list { "list" } else { "slideshow" };
+        self.command_inner(cmd, &body)?;
+        Ok(json!({"id": id, "kind": cmd}))
+    }
+
+    /// An input kept receiving while not in use (§S.3).
+    pub(super) fn cmd_keep_active(&self, c: &Call<'_>) -> Result<Value, String> {
+        done(c.sw.keep_active(c.id("id")?, c.v["on"].as_bool().unwrap_or(true)))
+    }
+
+    /// An input removed, with its player, list or stream.
+    pub(super) fn cmd_remove_input(&self, c: &Call<'_>) -> Result<Value, String> {
+        let sw = c.sw;
+        let i = c.id("id")?;
+        let r = sw.remove_input(i);
+        // Taken out, then dropped with no lock held: a stream input's drop joins
+        // its supervisor, and every client's state waited on the lock meanwhile.
+        #[cfg(feature = "ffmpeg")]
+        let gone = (
+            self.media.players.lock_ok().remove(&i),
+            self.media.looping.lock_ok().remove(&i),
+            self.media.lists.lock_ok().remove(&i),
+        );
+        let stream = self.media.streams_in.lock_ok().remove(&i);
+        #[cfg(feature = "ffmpeg")]
+        drop(gone);
+        drop(stream);
+        self.save_scenes();
+        self.save_sources();
+        done(r)
+    }
+
+    /// An input's label.
+    pub(super) fn cmd_rename_input(&self, c: &Call<'_>) -> Result<Value, String> {
+        let r =
+            c.sw.rename_input(c.id("id")?, c.v["label"].as_str().unwrap_or(""));
+        self.save_scenes();
+        self.save_sources();
+        done(r)
+    }
+
+    /// An input's sound delayed: {"id", "ms": 0 to 500}.
+    pub(super) fn cmd_audio_offset(&self, c: &Call<'_>) -> Result<Value, String> {
+        done(c.sw.input_audio_offset(
+            c.id("id")?,
+            c.v["ms"].as_u64().ok_or("ms: 0 to 500")?.min(500) as u32,
+        ))
+    }
+}

@@ -1,0 +1,55 @@
+# IDN Site Manager as an application's own endpoint (a sidecar,
+# spec/extensions/idn-site-manager-sidecar.md): one per tenant, in the tenant's stack.
+#
+# - Machines reach /idn/link through the tunnel: a Traefik route on the tenant's host,
+#   path /idn/link, to this container's port 8080 on the stack's network.
+# - The application (one worker per tenant) reaches the API and its event stream at
+#   http://idn-endpoint:8080/api/… on the stack's network, with IDN_API_KEY.
+# - The backup worker shares the snapshots volume: POST /api/snapshot writes there. The
+#   image makes /snapshots uid 10001's (mode 700), and an empty named volume starts as
+#   that folder; the backup worker runs as user 10001 to read it (the CA's keys in a
+#   snapshot are their owner's alone). A bind mount instead: chown it to 10001 first.
+# - UDP 29206 is published for the link's QUIC upgrade; nothing depends on it.
+#
+# The image: docker build -f installer/docker/site-manager-sidecar/Dockerfile -t idn-site-manager-sidecar .
+# or from a release's archive: docker load < idn-site-manager-sidecar-VER-TAG.tar.gz, which
+# loads it as idn-site-manager-sidecar:VER-TAG and :latest (check it against the release's
+# .digest file: docker image inspect --format '{{.Id}}'). It is never pulled from a
+# registry; IDN_SIDECAR_IMAGE=idn-site-manager-sidecar:VER-TAG pins a build.
+services:
+  idn-endpoint:
+    image: ${IDN_SIDECAR_IMAGE:-idn-site-manager-sidecar:latest}
+    pull_policy: never
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    volumes:
+      - idn-state:/data              # the state folder: back it up with snapshots
+      - idn-snapshots:/snapshots     # shared with the backup worker
+    ports:
+      - "29206:29206/udp"            # QUIC, the link's upgrade (the only published port)
+    environment:
+      IDN_SIDECAR: "on"
+      # What enrolment tokens tell machines: the tenant's host through the tunnel.
+      IDN_PUBLIC_URLS: "wss://tenant.example.com/idn/link"
+      # The application's shared secret (from the stack's secrets).
+      IDN_API_KEY: "${IDN_ENDPOINT_API_KEY:?set the endpoint's API key}"
+      IDN_SNAPSHOT_DIR: /snapshots
+      # The store in the application's Postgres instead of /data's site.redb:
+      # IDN_STORE: "postgres://idn@db/app?sslmode=verify-full&sslrootcert=/run/secrets/db-ca.pem"
+      # Only Traefik's address may say who a machine is (its forwarded headers).
+      # IDN_TRUST_PROXY: "172.18.0.2"
+    stop_grace_period: 15s
+    # Measure before relying on it (§SC.8).
+    mem_limit: 256m
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.idn-link.rule=Host(`tenant.example.com`) && Path(`/idn/link`)
+      - traefik.http.services.idn-link.loadbalancer.server.port=8080
+volumes:
+  idn-state:
+  idn-snapshots:

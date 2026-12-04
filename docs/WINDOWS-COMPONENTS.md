@@ -1,0 +1,463 @@
+# IDN components on Windows: a guide for installers that carry them
+
+IDN ships no installer of its own. An application that uses IDN
+carries IDN's programs in its own installer, signs them if it signs anything, and sets
+them up as this guide says. Everything here can be done by a script; nothing needs a
+window or a click. The Linux counterpart is [LINUX-COMPONENTS.md](LINUX-COMPONENTS.md).
+
+The spec behind it: spec/extensions/idn-node.md §N.2 (the service and its state), §N.2.1
+(setup commands), §N.12 (components), §N.12.2 (the per-user helper), §N.37 (drivers),
+§N.48.2 (remote support at the login screen); idn-site-manager.md §SM.2 (running the Site
+Manager).
+
+Supported: 64-bit Windows 10 and 11. The virtual sound card needs Windows 11 (build 22000
+or later); everything else runs on both.
+
+## 1. What a release gives you
+
+Each tagged release carries `idn-windows-x64-VER-TAG.zip` (and its debug symbols apart,
+`idn-windows-x64-VER-TAG-symbols.zip`), listed with their SHA-256 in the release's
+`SHA256SUMS`. Pin a tag and a hash; nothing has to be compiled. Unpacked:
+
+```
+idn-windows-x64-VER-TAG/
+  bin/                      the program folder: install it as one folder
+    idn-node.exe            the Node: service, setup commands, drivers
+    idn-session.exe         the per-user helper (started by the service, section 4;
+                            needs FFmpeg)
+    idn.exe                 the command line: tools, sound cards, the mixing desk
+    idn-codec.exe           compressed video, capture, streaming (needs FFmpeg)
+    idn-switcher.exe        the video switcher (needs FFmpeg)
+    idn-display.exe         outputs on a display, the virtual camera's source
+    idn-plugin-host.exe     the desk's CLAP/VST3 plugins, out of process
+    idn-aoip.exe            the network audio device (Dante-compatible equipment, unofficial)
+    idn-site-manager.exe    the Site Manager, for the one machine that runs the site
+    idn-release.exe         signs your product's releases (section 15): a tool for your
+                            build machine, not needed on the machines you install to
+    idn_asio.dll            the ASIO driver (registered, section 8)
+    idn_camera.dll          the virtual camera's media source (registered, section 8)
+    dxcompiler.dll          Microsoft's DXC shader compiler, with dxcompiler-LICENSE.txt
+    drivers\display\        VirtualDrivers' Virtual Display Driver, as released (MIT, signed)
+    drivers\audio\          VirtualDrivers' Virtual Audio Driver, as released (MIT, signed)
+  ffmpeg/                   FFmpeg 8.1 (BtbN's LGPL build): copy into bin\ (section 10)
+  obs/                      the OBS Studio plugin, laid out as OBS's folder (section 9)
+  audio-plugins/            IDN.clap and IDN.vst3, laid out as Common Files (section 9)
+  docs/                     this guide, LINUX-COMPONENTS.md, the programs' read-mes
+  LICENSE-MIT  LICENSE-APACHE  NOTICE  BUILD.txt
+```
+
+`bin\` is the one folder the service runs from. Keep its files together: the Node looks
+for `idn-session.exe`, `idn-aoip.exe` and `drivers\` beside itself, and the programs load
+the FFmpeg DLLs and `dxcompiler.dll` from beside themselves.
+
+The licences: IDN is MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`; third-party code
+built in is listed in `NOTICE`), except the OBS plugin, which is GPL-2.0-or-later. FFmpeg
+is LGPL (its `LICENSE.txt` in `ffmpeg\`, to be installed beside the DLLs as
+`FFmpeg-LICENSE.txt`). DXC is LLVM/NCSA. Each driver folder carries its `LICENSE.txt`.
+Ship these with the files.
+
+## 2. The program folder and its permissions
+
+Install `bin\` to a folder of your product's, e.g. `%ProgramFiles%\<Product>\IDN`. The
+service runs `idn-node.exe` from it as SYSTEM, so **only SYSTEM and administrators may
+write there**: a folder a user could write (anything outside Program Files, such as
+`D:\IDN`) would let any user replace `idn-node.exe` or a DLL it loads and run as SYSTEM.
+Set its access list whole, owner first (a folder a user made before stays theirs
+otherwise):
+
+```bat
+icacls "%DIR%" /setowner *S-1-5-32-544 /T /C /Q
+icacls "%DIR%" /reset /Q
+icacls "%DIR%" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /Q
+icacls "%DIR%\*" /reset /T /C /Q
+```
+
+That is: owner Administrators (`S-1-5-32-544`), inheritance off, SYSTEM (`S-1-5-18`) full,
+Administrators full, Users (`S-1-5-32-545`) read and execute; everything inside inherits
+it. `/reset` first matters: `/grant:r` alone leaves a user's own entry in place.
+
+Before replacing files on an upgrade, stop what holds them (section 14, steps 3–4), then
+run `idn-node service install` again: it points the service at the new program and
+starts it.
+
+## 3. The service
+
+| | |
+|---|---|
+| Name | `idn-node` (display name "IDN Node") |
+| Program | `"<bin>\idn-node.exe" service` |
+| Account | LocalSystem |
+| Start | automatic |
+| On failure | restart after 5 s, three times; the count resets after a day; also when a start fails and the service reports itself stopped with an error (not only on a crash) |
+| State | `%ProgramData%\IDN Node` |
+
+Register it with the Node itself, as administrator:
+
+```bat
+"<bin>\idn-node.exe" service install
+```
+
+It creates the service as above (or, when it exists, stops it, waits up to 30 s and sets
+its whole configuration to the table again: this `idn-node.exe`, the display name, the
+LocalSystem account, automatic start, no dependencies; an account, start type or
+argument you changed is reset), sets the failure actions and description, makes the
+state folder private (below) and starts the service. An installer that registers the
+service with settings of its own registers it itself (below) and doesn't run `service
+install` on an upgrade. Exit code 0 and one line on success;
+non-zero and the reason on standard error otherwise.
+
+To register it yourself instead (an installer framework with its own service support),
+match the table: own process, `binPath= "\"<bin>\idn-node.exe\" service"`, `start= auto`,
+LocalSystem, and
+
+```bat
+sc.exe failure idn-node reset= 86400 actions= restart/5000/restart/5000/restart/5000
+sc.exe failureflag idn-node 1
+```
+
+`idn-node service uninstall` stops it (waiting) and deletes it; the state folder stays.
+
+### The state folder
+
+`%ProgramData%\IDN Node` holds the machine's key, its site membership, its settings
+(`node.toml`, one document: the Node's own settings and the modules'; change it with
+`idn-node set`, `idn-node module …` or the local API, by hand only while the service is
+stopped; a `node.xml` from an earlier build is not read), the local API's token
+(`api.token`), secrets and the link's unsent items. It is **SYSTEM's and
+administrators' only**, not inherited from ProgramData (whose default lets every user
+read it, which would hand any user the whole local API). `idn-node service install` sets
+this, and the service sets it again at every start; an installer that makes the folder
+first should give it the same list:
+
+```bat
+icacls "%ProgramData%\IDN Node" /setowner *S-1-5-18 /T /C /Q
+icacls "%ProgramData%\IDN Node" /reset /Q
+icacls "%ProgramData%\IDN Node" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F /Q
+icacls "%ProgramData%\IDN Node\*" /reset /T /C /Q
+```
+
+Nothing in it is for users: the desktop worker the service launches (below) gets a
+one-time secret in its own environment at each launch, and the Node takes the worker only
+with that secret and from that process. Don't grant anything more on the state folder.
+
+## 4. The per-user helper, `idn-session`
+
+One helper per interactive session, `idn-session.exe` beside `idn-node.exe`. **The
+service starts it**: in the active console session, again after a log-on, a log-off or a
+fast user switch, and on whichever desktop has the input. It has no window and no icon.
+Two roles, one program:
+
+- **the session agent**, as the logged-in user: this session's services (sound bridges,
+  screen and webcam captures, the switcher and the desk when set to run here), the lists
+  the API asks for (programs' sound, displays, encoders), and notices (waiting for
+  approval with the pairing code, a computer asking to link) as a message box;
+- **the desktop worker** (`idn-session --desktop`), with the service's LocalSystem token
+  on the login screen and the secure desktop (Ctrl+Alt+Del, administrator prompts):
+  screen capture, input, the question before a session, its notice bar and chat for
+  remote support. It proves itself to the Node with the one-time secret the service puts
+  in its environment (`IDN_WORKER_SECRET`); a second worker is refused while one is
+  connected.
+
+**No `Run` key**: the installer doesn't start it at log-on, and should delete any
+`HKLM\Software\Microsoft\Windows\CurrentVersion\Run` value an older setup left for it.
+When the service stops, it ends the helper.
+
+The one exception is a machine with no service (its operator may not install one): there
+the carrying application starts `idn-session.exe` at each log-on itself, and the helper
+starts that user's own Node (`idn-node run --user`, state in `%LOCALAPPDATA%\IDN Node`),
+so each user has a site identity of their own. Don't do this where the service is
+installed.
+
+## 5. Remote support at the login screen (optional)
+
+Remote support (spec idn-site-manager.md §SM.10) can show and drive the login screen and
+UAC prompts. To send Ctrl+Alt+Del there the Node calls `SendSAS`, which Windows allows a
+service only when this policy value is 1:
+
+```
+HKLM\Software\Microsoft\Windows\CurrentVersion\Policies\System
+  SoftwareSASGeneration  REG_DWORD  1   (1 = services may)
+```
+
+Set it only if your product offers remote support at the login screen, and **save what
+was there first** (the value, or that there was none) in your own registry key, once (an
+upgrade must not save your 1 as "before"). The uninstaller puts it back (section 12).
+Without it, remote support works on the desktop but can't send Ctrl+Alt+Del.
+
+Whether a session needs the person at the machine to accept is the site's setting
+(`remote.unattended`, off by default: they are asked first), not the installer's.
+
+## 6. The `idn` group
+
+Programs of the members of the local group `idn` share pictures and sound with each other
+through memory (a service's programs included), read and write; others use the network
+between them. Make it before the service's first start (the service looks for it):
+
+```bat
+"<bin>\idn-node.exe" group-setup
+```
+
+It makes the group when missing and adds the user signed in at the console (not the
+account the installer runs as: an administrator's under UAC, SYSTEM's when silent). Other
+users join with `net localgroup idn NAME /add` and sign in again. A non-zero exit is not
+fatal: programs of different accounts then use the network. `idn-node group-remove`
+removes the group, only if `group-setup` made it.
+
+## 7. Firewall
+
+One inbound rule per program that takes connections, for private and domain networks:
+
+```bat
+netsh advfirewall firewall add rule name="IDN: idn-node" dir=in action=allow profile=private,domain program="<bin>\idn-node.exe" enable=yes
+```
+
+for each of these programs: **`idn`, `idn-node`, `idn-codec`, `idn-switcher`,
+`idn-display`, `idn-aoip`, `idn-site-manager`** (the last only where the Site Manager
+runs). Delete a rule of the same name first, so a reinstall
+doesn't add a second.
+
+Two more, for an audio network's own card: such a network has no gateway, so Windows
+calls it "unidentified" and puts it on the public profile. Allow these there, **from the
+local subnet only** (a café's Wi-Fi is public too):
+
+```bat
+netsh advfirewall firewall add rule name="IDN: idn-aoip (audio network)" dir=in action=allow profile=public remoteip=localsubnet program="<bin>\idn-aoip.exe" enable=yes
+netsh advfirewall firewall add rule name="IDN: idn-node (audio network)" dir=in action=allow profile=public remoteip=localsubnet protocol=udp localport=319,320 program="<bin>\idn-node.exe" enable=yes
+```
+
+The second is the site clock's PTP (UDP 319 and 320), so the clock can follow the audio
+network's leader. With the OBS plugin installed, OBS receives and sends through it:
+
+```bat
+netsh advfirewall firewall add rule name="IDN: OBS Studio" dir=in action=allow profile=private,domain program="<OBS>\bin\64bit\obs64.exe" enable=yes
+```
+
+Ports, for reference (spec/extensions/idn-ports.md lists all): the Node's API on
+127.0.0.1:29200, its LAN API 29201 (HTTPS, only once a LAN password is set or the machine
+is in a site), the local API for programs 127.0.0.1:29208; the Site Manager's in section
+11.
+
+## 8. ASIO driver and virtual camera
+
+Both are COM DLLs in `bin\`, registered as administrator:
+
+```bat
+"%SystemRoot%\System32\regsvr32.exe" /s "<bin>\idn_asio.dll"
+"%SystemRoot%\System32\regsvr32.exe" /s "<bin>\idn_camera.dll"
+```
+
+`idn_asio.dll` puts "IDN" in every ASIO program's list of drivers. More instances are
+`idn asio register "IDN 2"` (administrator); `regsvr32 /u` takes off every name of IDN's
+driver. `idn_camera.dll` is the media source Windows 11's Frame Server loads for the IDN
+virtual camera, which `idn-display` creates.
+
+## 9. Plugins other programs load
+
+**OBS Studio** (GPL-2.0-or-later): `obs\` mirrors OBS's own folder. Copy
+
+- `obs\obs-plugins\64bit\idn_obs.dll` to `<OBS>\obs-plugins\64bit\`;
+- `obs\data\obs-plugins\idn_obs\bin\idn_obs_ffmpeg7.dll` and `idn_obs_ffmpeg8.dll` to
+  `<OBS>\data\obs-plugins\idn_obs\bin\`.
+
+`idn_obs.dll` is a loader: it loads the build that fits the FFmpeg the running OBS ships
+(OBS 32: FFmpeg 7, OBS 33: FFmpeg 8) from the data folder, where OBS doesn't load DLLs as
+modules, so an OBS update keeps it working. `<OBS>` is the folder OBS's installer records
+(`HKLM\SOFTWARE\OBS Studio`, default value), else `%ProgramFiles%\obs-studio`; it is
+there when `bin\64bit\obs64.exe` is. OBS must be closed while its plugin folder changes.
+The plugin uses OBS's own FFmpeg, not ours.
+
+**Audio editors** (IDN Send and IDN Return, CLAP and VST3; one library): `audio-plugins\`
+mirrors `%CommonProgramFiles%` (`C:\Program Files\Common Files`):
+
+- `audio-plugins\CLAP\IDN.clap` to `%CommonProgramFiles%\CLAP\IDN.clap`;
+- `audio-plugins\VST3\IDN.vst3\Contents\x86_64-win\IDN.vst3` to
+  `%CommonProgramFiles%\VST3\IDN.vst3\Contents\x86_64-win\IDN.vst3`.
+
+## 10. FFmpeg 8
+
+`idn-codec.exe`, `idn-switcher.exe` and `idn-session.exe` (the helper, for remote
+support's screen capture) link FFmpeg 8.1, and IDN Data's downloads use it too:
+BtbN's LGPL shared build (no GPL parts), pinned. Copy every file of `ffmpeg\` (the DLLs,
+`avcodec-62.dll` among them, and `ffmpeg.exe`, `ffprobe.exe`) into `bin\`, and its
+`LICENSE.txt` as `bin\FFmpeg-LICENSE.txt`. **Without the DLLs those three programs don't
+start at all** (Windows refuses a program whose DLLs are missing): no helper means no
+sound bridges, captures or notices in the user's session and no remote support. The
+Node, the Site Manager, `idn` and the rest run without them. In short: ship FFmpeg.
+
+To fetch it yourself instead of from the zip, take exactly this file and check it:
+
+```
+https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-n8.1.3-9-g29e619e767-win64-lgpl-shared-8.1.zip
+SHA-256 3E47BDA1607740550141E37C0E49D1E5182B34699F15ADFD137EE266D346811A
+```
+
+and copy its `bin\*.dll`, `bin\ffmpeg.exe`, `bin\ffprobe.exe` and `LICENSE.txt`. Download
+and unpack it inside the program folder (only administrators can write there), not in a
+user's temporary folder, where another program of the user's could swap the files between
+the check and the copy.
+
+## 11. The Site Manager (the one machine that runs the site)
+
+Only one machine of a site runs the Site Manager. Two ways on Windows:
+
+- **Run by the Node** (an application's box, say): `idn-node set sitemanager-on=true`, then the
+  site password through the environment, never the command line:
+  `set IDN_NODE_INPUT=<password>` and `idn-node set sitemanager-password=-` (at least 8
+  characters). The Node runs it from boot as one of its services. Its folder is
+  `%ProgramData%\IDN Site Manager`, beside the Node's state, SYSTEM's and administrators'
+  only; the service may need a few seconds after its start before it answers, so retry
+  for up to 15 s.
+- **As its own service** (a server): `idn-site-manager.exe service`, LocalSystem, start
+  automatic, the same failure actions as the Node's (section 3); its folder
+  `%ProgramData%\IDN Site Manager` with the state folder's access list (section 3), and
+  its settings in `settings.env` there (`KEY=value` lines, read at start: `IDN_HTTP`,
+  `IDN_QUIC`, `IDN_PUBLIC_URLS`, `IDN_MQTT`, `IDN_API_KEY`, …; idn-site-manager.md
+  §SM.2.1). One firewall rule for `idn-site-manager.exe` (section 7).
+
+Not both on one machine (the same ports). Its ports: 5959 (discovery and the site's trust
+connections), 29202 (the HTTPS API on the LAN, `/api/v1/`), 29203 TCP+UDP (Voice), 29207
+UDP (Voice's calls), 29206 UDP (machines' link over QUIC), 8080 (HTTP: the link API
+`/api/…`, the link's WebSocket `/idn/link`, `/mqtt`, the screen viewer), 1883 (MQTT, when
+the broker is on). A Node that runs the Site Manager puts its own local MQTT endpoint on
+127.0.0.1:1885 instead of 1883. Beside a Site Manager run as its own service, give the
+Node's endpoint 1885 yourself (`[mqtt] loopback = "127.0.0.1:1885"` in the Node's
+`node.toml`): on Windows its loopback bind on 1883 succeeds next to the broker's and
+takes the machine's own clients from it.
+
+The site's folder holds its CA. **Keep it on uninstall** unless the user asks: without it
+every machine of the site has to join a new site.
+
+## 12. Setting up without a window
+
+Each step answers with an exit code (0: done) and a one-line result; run as administrator
+(the installer's elevated context, or SYSTEM when silent). A typical silent install:
+
+1. Copy `bin\` and the FFmpeg files (sections 1, 2, 10); set the folder's access list.
+2. `idn-node group-setup` (section 6).
+3. Optional: save and set `SoftwareSASGeneration` (section 5).
+4. Register your product as the Node's carrier **before the service starts**, so the
+   Site Manager delivers your releases to this machine (section 15):
+   `idn-node update carrier your-product --key HEX --run "\"C:\Program Files\Your
+   Product\update.exe\" /S {package}" --installed-version 1.4.0` (elevated; written to
+   the Node's state directly, no service needed).
+5. `idn-node service install` (section 3, which starts it), or register the service
+   yourself and start it.
+6. Firewall rules (section 7); `regsvr32` the two DLLs (section 8); plugins (section 9).
+7. Optional, Windows 11 (build 22000 or later) only: the virtual sound card,
+   `idn-node driver install audio` (section 13).
+8. Join the site, one of:
+   - `idn-node join --token IDNJ1-…` (an enrolment token from the Site Manager: for
+     machines nobody will visit again). It waits for the service, up to 30 s.
+   - `idn-node join CODE` (a join code), or approval at the Site Manager (nothing to run
+     here).
+9. Secrets a module needs, from standard input, never on a command line:
+   `echo %SQL_PASSWORD%| idn-node secret set sql.password --stdin` (better: pipe from your
+   installer's own memory).
+10. A module's settings file, checked before it is taken, then switched on:
+   `idn-node module set sql C:\path\sql.toml` and `idn-node module on sql`. Modules are
+   off (`enabled = false`) until turned on; a connection string names its secret, never
+   holds it.
+`idn-node secret`, `module` and `join --token` talk to the running service's local API
+(127.0.0.1:29208, its own token); `--state DIR` and `--api ADDRESS:PORT` point them
+elsewhere. The same calls are on the local API for a program that configures the machine
+later (spec idn-node.md §N.46). The files they write stay in the state folder, for backup
+and restore.
+
+`idn-node status` shows the Node, its site and its services; `idn doctor` checks the
+machine.
+
+## 13. Drivers
+
+The two VirtualDrivers drivers in `bin\drivers\` (MIT, signed by the SignPath Foundation;
+no test mode) are installed by the Node, from beside itself:
+
+- **Virtual Display Driver**: installed with the first virtual screen and removed with
+  the last (`idn-node virtual-screen …` or the Node's API). Nothing to do at install.
+- **Virtual Audio Driver**, IDN's virtual sound card: `idn-node driver install audio`
+  (administrator; or the API, while the IDN Microphone is on). Its INF is for Windows 11
+  build 22000 and later; on Windows 10 there is no virtual microphone (ASIO and loopback
+  capture still work). Programs then pick "Virtual Mic Driver". Ask the user before
+  installing it in an interactive setup; skip it on Windows 10. It is installed when the
+  key `HKLM\SYSTEM\CurrentControlSet\Services\VirtualAudioDriver` exists.
+
+`idn-node driver status` lists both; `idn-node driver remove all` removes every device
+and the driver packages (a package the driver store won't let go is tried again by the
+next removal).
+
+## 14. Uninstalling
+
+As administrator, in this order (each step tolerates "not there"):
+
+1. Put `SoftwareSASGeneration` back as saved (delete the value if there was none), if you
+   set it.
+2. `idn-node driver remove all` (the virtual screens' and sound card's devices and
+   packages).
+3. `net stop idn-node` (waits; a killed service would be restarted by its failure
+   actions), then `idn-node service uninstall`.
+4. End what may still run from `bin\`: `taskkill /F /IM` for `idn-session.exe`,
+   `idn-node.exe`, `idn.exe`, `idn-codec.exe`, `idn-switcher.exe`, `idn-display.exe`,
+   `idn-plugin-host.exe`, `idn-aoip.exe` (and `idn-site-manager.exe` after stopping its
+   service, `sc.exe delete idn-site-manager`).
+5. `idn-node group-remove`.
+6. Delete the firewall rules (section 7).
+7. `regsvr32 /s /u` both DLLs (section 8).
+8. Remove the plugins (section 9; files in use, by a running OBS or audio editor, at the
+   next restart).
+9. Delete `bin\` and the `HKLM\…\Run` value an older setup may have left for the helper.
+
+**Kept unless the user asks:** `%ProgramData%\IDN Node` (the machine's identity and site
+membership: installed again, the machine is still a member and needs no new approval) and
+`%ProgramData%\IDN Site Manager` (the site). When removing the machine's identity, tell
+the user to revoke the machine at the Site Manager too.
+
+After an uninstall nothing of IDN runs: no service, no `idn-session.exe`, no driver
+device.
+
+## 15. Updates
+
+IDN has no update product of its own. The Site Manager delivers **your** product's signed
+release to the site's machines (idn-site-manager.md §SM.9): rollout, pins, rollback; the
+Node checks the release against your key and runs your install command to apply it.
+
+1. Make a release key (`idn-release card-keygen` on a YubiKey, or `idn-release keygen
+   FILE`) and sign each release with your product's name: `idn-release make --card
+   --product your-product --version 1.5.0 --package windows-x86_64=YourSetup.exe …`.
+   `idn-release pubkey` prints the key's public half (64 hex digits).
+2. At install, as an elevated administrator, **before the service starts** (before
+   `idn-node service install`, which starts it; on an upgrade, with the service
+   stopped), register your product as the Node's carrier:
+
+   ```
+   idn-node update carrier your-product --key HEX --run "\"C:\Program Files\Your Product\update.exe\" /S {package}" --installed-version 1.4.0
+   ```
+
+   `{package}` becomes the downloaded package's path (required), `{version}` the
+   release's version. There is no shell: the command is split on spaces, double quotes
+   keeping a path with spaces whole. `idn-node update carrier` alone shows the
+   registration; `--clear` removes it (the machine then takes no releases). It is
+   written straight to `update-carrier.json` in `%ProgramData%\IDN Node` (SYSTEM's and
+   administrators' only), with or without the service; an unelevated run is refused. The
+   local API only reads it (`GET /update/carrier`): no program but an administrator
+   registers a command the Node runs as LocalSystem.
+3. The Site Manager trusts your key for your product's releases only:
+   `IDN_RELEASE_KEYS=your-product:HEX` in its environment, or `PUT /api/releases/keys
+   {"keys": [{"product": "your-product", "key": "HEX"}]}` on a Site Manager reached over
+   the link.
+4. Your installer runs unattended over an existing install, keeping the choices made at
+   the first install (the OBS plugin only where it was installed, and so on). The Node
+   (LocalSystem) starts the command detached, so your installer may stop and replace the
+   `idn-node` service; at its end, before it starts the service again, it registers again
+   with the new `--installed-version`, which tells the Node the install went in
+   (otherwise the Node decides at its next start, by your registered version and IDN's
+   build). A command that exits non-zero, or an install not decided within an hour
+   (`IDN_UPDATE_INSTALL_TIMEOUT_S`), is recorded failed. At that timeout the Node doesn't
+   stop your command (an installer stopped half-way is worse): it only stops waiting and
+   takes new offers, so a command that can hang must give up by itself. The command's
+   output is in
+   `%ProgramData%\IDN Node\updates\carrier.log`.
+5. *Roll back* hands your command the package of the release installed before (the Node
+   keeps it), so your installer takes an older version over a newer one too.
+
+A product that embeds the Node in its own process instead (`host::Config::product`,
+`release_key`) installs its releases itself (`host::on_host_release`); it registers
+nothing.

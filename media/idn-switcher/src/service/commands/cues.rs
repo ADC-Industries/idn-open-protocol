@@ -1,0 +1,256 @@
+//! The show's commands: setups (§S.28), the show and its cues (§S.27), and Planning
+//! Center's.
+
+use super::*;
+
+impl Service {
+    /// A setup saved (§S.28): {"name"}.
+    pub(super) fn cmd_setup_save(&self, c: &Call<'_>) -> Result<Value, String> {
+        done(self.setup_save(c.v["name"].as_str().unwrap_or("")))
+    }
+
+    /// A setup loaded (§S.28): {"name"}.
+    pub(super) fn cmd_setup_load(&self, c: &Call<'_>) -> Result<Value, String> {
+        done(self.setup_load(c.v["name"].as_str().unwrap_or("")))
+    }
+
+    /// A setup deleted (§S.28): {"name"}.
+    pub(super) fn cmd_setup_delete(&self, c: &Call<'_>) -> Result<Value, String> {
+        done(
+            std::fs::remove_file(Self::setup_path(c.v["name"].as_str().unwrap_or(""))?)
+                .map_err(|e| format!("deleting the setup: {e}")),
+        )
+    }
+
+    /// The show (§S.27): the next cue fired.
+    pub(super) fn cmd_cue_go(&self, c: &Call<'_>) -> Result<Value, String> {
+        // (From the follow-on: only if that cue is still the next.)
+        let if_next = c.v["if_next"].as_u64().map(|n| n as usize);
+        let fired = self.fire_chosen(|r| match (r.next, if_next) {
+            (next, Some(want)) if next != Some(want) => Ok(None),
+            (Some(k), _) => Ok(Some(k)),
+            (None, _) => Err("the show is at its end".into()),
+        })?;
+        Ok(json!({"errors": fired.unwrap_or_default()}))
+    }
+
+    /// The cue before the current one fired again.
+    pub(super) fn cmd_cue_back(&self, _c: &Call<'_>) -> Result<Value, String> {
+        let fired = self.fire_chosen(|r| {
+            r.current
+                .and_then(|(cur, _)| (0..cur).rev().find(|&i| !r.show.cues[i].header()))
+                .map(Some)
+                .ok_or_else(|| "no cue before this one".to_owned())
+        })?;
+        Ok(json!({"errors": fired.unwrap_or_default()}))
+    }
+
+    /// A cue stood by on (`cue_standby`) or fired (`cue_fire`).
+    pub(super) fn cmd_cue_standby_or_fire(&self, c: &Call<'_>) -> Result<Value, String> {
+        let (cmd, v) = (c.name, c.v);
+        // `n`, or `cue` as the spec gives it.
+        let n = v["n"]
+            .as_u64()
+            .or_else(|| v["cue"].as_u64())
+            .filter(|&n| n >= 1)
+            .ok_or("n: a cue, from 1")? as usize;
+        let len = self.show.lock_ok().show.cues.len();
+        if n > len {
+            return Err(format!("cues are 1 to {len}"));
+        }
+        // A header is a heading in the list: nothing to fire or stand by on.
+        if self
+            .show
+            .lock_ok()
+            .show
+            .cues
+            .get(n - 1)
+            .is_some_and(|c| c.header())
+        {
+            return Err(format!("cue {n} is a header"));
+        }
+        if cmd == "cue_fire" {
+            Ok(json!({"errors": self.fire_cue(n - 1)}))
+        } else {
+            done(self.show.lock_ok().standby(n - 1))
+        }
+    }
+
+    /// The show as a whole: {"show", "if_version"}.
+    pub(super) fn cmd_show_set(&self, c: &Call<'_>) -> Result<Value, String> {
+        let v = c.v;
+        let show = crate::show::Show::from_json(&v["show"])?;
+        // (`if_version`: only over the show it was read from.)
+        let mut r = self.show.lock_ok();
+        Self::check_show_version(&r.show, v)?;
+        Self::write_state_file(SHOW_FILE, &show.to_json())?;
+        r.replace(show);
+        // (Its cues' errors were the old show's.)
+        self.show_errors.lock_ok().clear();
+        Ok(json!({"version": rules::show_version(&r.show)}))
+    }
+
+    /// One cue's edits (each with `if_version`, optional): added at `at` (from 1; the
+    /// end if missing), changed (the keys given), deleted, moved to `to`.
+    pub(super) fn cmd_cue_add(&self, c: &Call<'_>) -> Result<Value, String> {
+        let v = c.v;
+        let mut cue = match &v["cue"] {
+            Value::Null => crate::show::Cue {
+                kind: "item".into(),
+                ..Default::default()
+            },
+            c => crate::show::Cue::from_json(c)?,
+        };
+        self.edit_cues(v, |cues| {
+            let at = match v["at"].as_u64() {
+                Some(a) if a >= 1 && a as usize <= cues.len() + 1 => a as usize - 1,
+                Some(_) => return Err(format!("at: 1 to {}", cues.len() + 1)),
+                None => cues.len(),
+            };
+            if v["cue"]["name"].is_null() {
+                cue.name = format!("Cue {}", cues.len() + 1);
+            }
+            cues.insert(at, (None, cue));
+            Ok(json!({"n": at + 1}))
+        })
+    }
+
+    /// A cue changed (`cue_update`), deleted (`cue_delete`) or moved (`cue_move`).
+    pub(super) fn cmd_cue_edit(&self, c: &Call<'_>) -> Result<Value, String> {
+        let (cmd, v) = (c.name, c.v);
+        let n = v["n"]
+            .as_u64()
+            .filter(|&n| n >= 1)
+            .ok_or("n: a cue, from 1")? as usize;
+        self.edit_cues(v, |cues| {
+            if n > cues.len() {
+                return Err(format!("cues are 1 to {}", cues.len()));
+            }
+            match cmd {
+                "cue_update" => {
+                    let mut c = cues[n - 1].1.to_json();
+                    for (k, x) in v["cue"].as_object().ok_or("cue: the keys to change")? {
+                        c[k] = x.clone();
+                    }
+                    cues[n - 1].1 = crate::show::Cue::from_json(&c)?;
+                    Ok(json!({"n": n}))
+                }
+                "cue_delete" => {
+                    cues.remove(n - 1);
+                    Ok(json!({}))
+                }
+                _ => {
+                    let to = v["to"]
+                        .as_u64()
+                        .filter(|&t| t >= 1 && t as usize <= cues.len());
+                    let to = to.ok_or(format!("to: 1 to {}", cues.len()))? as usize;
+                    let c = cues.remove(n - 1);
+                    cues.insert(to - 1, c);
+                    Ok(json!({"n": to}))
+                }
+            }
+        })
+    }
+
+    /// A new show (`show_new`), or a saved one loaded (`show_load`): {"name"}.
+    pub(super) fn cmd_show_new_or_load(&self, c: &Call<'_>) -> Result<Value, String> {
+        let name = c.v["name"].as_str().unwrap_or("").trim().to_owned();
+        // A saved show is read as at startup (bug run R): an action this build no longer
+        // takes (a check added since) is left out and named, not the show refused.
+        let (show, notes) = if c.name == "show_new" {
+            let show = crate::show::Show {
+                name,
+                ..Default::default()
+            };
+            (show, Vec::new())
+        } else {
+            let saved = self.saved_shows();
+            let v = saved.get(&name).ok_or(format!("no show {name:?}"))?;
+            crate::show::Show::from_saved_or_err(v).map_err(|(e, _)| e)?
+        };
+        Self::write_state_file(SHOW_FILE, &show.to_json())?;
+        *self.show.lock_ok() = crate::show::Runner::new(show);
+        self.show_errors.lock_ok().clear();
+        self.forget_show_steps();
+        if notes.is_empty() {
+            Ok(json!({}))
+        } else {
+            idn_open_protocol::log::log(&format!(
+                "switcher: show loaded without what this build can't run: {}",
+                notes.join("; ")
+            ));
+            Ok(json!({"left_out": notes}))
+        }
+    }
+
+    /// The show saved by a name (`show_save`), or a saved one deleted (`show_delete`):
+    /// {"name"}.
+    pub(super) fn cmd_show_save_or_delete(&self, c: &Call<'_>) -> Result<Value, String> {
+        let name = c.v["name"].as_str().unwrap_or("").trim().to_owned();
+        if name.is_empty() {
+            return Err("name: the show's".into());
+        }
+        let mut saved = self.saved_shows();
+        if c.name == "show_save" {
+            let mut show = self.show.lock_ok().show.clone();
+            show.name = name.clone();
+            saved.insert(name, show.to_json());
+            self.show.lock_ok().show.name = show.name;
+        } else {
+            saved.remove(&name).ok_or(format!("no show {name:?}"))?;
+        }
+        done(Self::write_state_file(SHOWS_FILE, &Value::Object(saved)))
+    }
+
+    /// Planning Center (§S.27): the user's personal access token, kept on this
+    /// machine only.
+    pub(super) fn cmd_pco_login(&self, c: &Call<'_>) -> Result<Value, String> {
+        let v = c.v;
+        let pco = crate::show::Pco {
+            app_id: v["app_id"].as_str().unwrap_or("").trim().to_owned(),
+            secret: v["secret"].as_str().unwrap_or("").trim().to_owned(),
+        };
+        if pco.app_id.is_empty() || pco.secret.is_empty() {
+            return Err("app_id and secret: a personal access token".into());
+        }
+        pco.plans()?;
+        // Readable by this user only, as every file holding a password (a token
+        // is one); its set-aside copies keep that mode.
+        let body = json!({"app_id": pco.app_id, "secret": pco.secret}).to_string();
+        done(
+            idn_common::fsutil::write_private(&state_dir().join(PCO_FILE), body.as_bytes())
+                .map_err(|e| format!("saving {PCO_FILE}: {e}")),
+        )
+    }
+
+    /// The Planning Center token forgotten.
+    pub(super) fn cmd_pco_logout(&self, _c: &Call<'_>) -> Result<Value, String> {
+        // The token gone from the disk: the file, and any copy of it set aside as
+        // damaged.
+        let path = state_dir().join(PCO_FILE);
+        let _ = std::fs::remove_file(&path);
+        idn_common::fsutil::remove_set_asides(&path);
+        Ok(json!({}))
+    }
+
+    /// Planning Center's plans.
+    pub(super) fn cmd_pco_plans(&self, _c: &Call<'_>) -> Result<Value, String> {
+        let pco = self.pco().ok_or("no Planning Center token yet")?;
+        Ok(json!({"plans": pco.plans()?}))
+    }
+
+    /// A Planning Center plan imported as the show: {"service_type", "plan"}.
+    pub(super) fn cmd_pco_import(&self, c: &Call<'_>) -> Result<Value, String> {
+        let v = c.v;
+        let pco = self.pco().ok_or("no Planning Center token yet")?;
+        let show = pco.import(
+            v["service_type"].as_str().ok_or("service_type")?,
+            v["plan"].as_str().ok_or("plan")?,
+        )?;
+        Self::write_state_file(SHOW_FILE, &show.to_json())?;
+        *self.show.lock_ok() = crate::show::Runner::new(show);
+        self.show_errors.lock_ok().clear();
+        self.forget_show_steps();
+        Ok(json!({}))
+    }
+}

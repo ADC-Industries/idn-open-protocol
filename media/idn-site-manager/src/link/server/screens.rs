@@ -1,0 +1,630 @@
+//! Screen sessions (idn-site-manager.md §SM.10.3, idn-site-manager.md §SM.10.4): started and stopped, their viewers, the
+//! machine's pictures relayed to them, their input and chat forwarded.
+//!
+//! A machine is reached whichever connection it is on (§SM.10.7): its link when it is
+//! linked, else its trust connection on the LAN ([`SiteManager::remote_command`]). The
+//! session table, the consent and unattended checks, the audit, chat and the relay are
+//! the same both ways; the pictures come up a link stream (`OP_SCREEN`) or a dedicated
+//! trust stream (`<idn_screen session="…"/>`, [`TrustTraffic`]), the same records.
+
+use super::*;
+use idn_open_protocol::trust::{MAX_REMOTE_PAYLOAD, check_remote_text, remote_payload_size};
+
+/// The Site Manager's side of what Nodes send over their trust connections
+/// (§SM.10.7): remote support's audit messages and the screen streams of machines with
+/// no link.
+struct TrustTraffic {
+    sm: WeakSiteManager,
+    rt: tokio::runtime::Handle,
+}
+
+impl idn_open_protocol::trust::NodeTraffic for TrustTraffic {
+    fn message(&self, fingerprint: &str, kind: &str, payload: &str) {
+        let Some(sm) = self.sm.upgrade() else {
+            return;
+        };
+        // Only remote support's records come this way (the machine's session events and
+        // the station's chat replies), to the site's audit as the link's `audit.*` do.
+        let Some(rest) = kind
+            .strip_prefix("audit.")
+            .filter(|r| *r == "remote" || *r == "chat")
+        else {
+            return;
+        };
+        let detail: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
+        // The user recorded is the Site Manager's own, not the one the message names: a
+        // session event is the session's user while the session runs here, else (its
+        // end, after the Site Manager's stop) the station's; a chat reply the station's.
+        let user = if rest == "remote" {
+            let session = detail.get("session").and_then(|s| s.as_str()).unwrap_or("");
+            let known = sm
+                .0
+                .screens
+                .lock_ok()
+                .get(session)
+                .filter(|s| s.fp == fingerprint)
+                .map(|s| s.user.clone());
+            known.unwrap_or_else(|| "station".to_owned())
+        } else {
+            "station".to_owned()
+        };
+        let machine = sm.machine(fingerprint).map(|m| m.topic).unwrap_or_default();
+        sm.audit(&user, &machine, rest, detail);
+    }
+
+    fn accept_stream(
+        &self,
+        fingerprint: &str,
+        first: &idn_open_protocol::xml::Element,
+    ) -> Result<(), String> {
+        let sm = self
+            .sm
+            .upgrade()
+            .ok_or_else(|| "the Site Manager is stopping".to_owned())?;
+        if first.name != "idn_screen" {
+            return Err(format!("no streams of kind {:?} here", first.name));
+        }
+        let session = first.attr("session").unwrap_or("");
+        let ours = sm
+            .0
+            .screens
+            .lock_ok()
+            .get(session)
+            .is_some_and(|s| s.fp == fingerprint);
+        if ours {
+            Ok(())
+        } else {
+            Err("no such screen session for this machine".to_owned())
+        }
+    }
+
+    fn stream(
+        &self,
+        fingerprint: &str,
+        first: &idn_open_protocol::xml::Element,
+        stream: std::net::TcpStream,
+    ) {
+        let Some(sm) = self.sm.upgrade() else {
+            return;
+        };
+        let session = first.attr("session").unwrap_or("").to_owned();
+        let mut r = std::io::BufReader::new(stream);
+        // The same records as a link stream's, until it ends or the session does.
+        while let Some((head, data)) = read_picture(&mut r) {
+            if !sm.relay_picture(&session, &head, &data) {
+                break;
+            }
+        }
+        // When the stream ends, so does the session (its viewers see it end).
+        let still = sm
+            .0
+            .screens
+            .lock_ok()
+            .get(&session)
+            .is_some_and(|s| s.fp == fingerprint);
+        if still {
+            self.rt.spawn(async move {
+                let _ = sm
+                    .stop_screen(&session, "the machine's stream ended")
+                    .await;
+            });
+        }
+    }
+}
+
+/// The largest picture taken from a machine.
+const MAX_PICTURE: usize = 64 << 20;
+
+/// One picture record from a blocking reader (a trust stream): its 13-byte head (keyframe
+/// flag, timestamp, length) and its H.264; `None` at the end or on a bad record.
+fn read_picture(r: &mut impl std::io::Read) -> Option<([u8; 13], Vec<u8>)> {
+    let mut head = [0u8; 13];
+    r.read_exact(&mut head).ok()?;
+    let len = u32::from_le_bytes([head[9], head[10], head[11], head[12]]) as usize;
+    if len > MAX_PICTURE {
+        return None;
+    }
+    let mut data = vec![0u8; len];
+    r.read_exact(&mut data).ok()?;
+    Some((head, data))
+}
+
+impl SiteManager {
+    /// Takes the Nodes' remote-support traffic over their trust connections (§SM.10.7):
+    /// set on the site authority at the start.
+    pub(super) fn take_node_traffic(&self) {
+        self.0.authority.set_node_traffic(Arc::new(TrustTraffic {
+            sm: self.downgrade(),
+            rt: tokio::runtime::Handle::current(),
+        }));
+    }
+
+    /// Which way machine `fp` is reached for remote support now (§SM.10.7): `link` when
+    /// it is linked (preferred: the link reaches it beyond the LAN, and its screen stream
+    /// follows the link's adaptation), else `lan` when its Node is on the trust
+    /// connection; `None` when neither.
+    pub fn remote_via(&self, fp: &str) -> Option<&'static str> {
+        if self.0.online.lock_ok().contains_key(fp) {
+            return Some("link");
+        }
+        self.0.authority.node_online(fp).then_some("lan")
+    }
+
+    /// A remote-support request (`remote.*`) to machine `fp` and its answer (status,
+    /// payload) (§SM.10.7): over its link when it is linked, else over its trust
+    /// connection (`<remote>` inside `idn_node_set`), the same requests and answers.
+    pub async fn remote_command(
+        &self,
+        fp: &str,
+        kind: &str,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> io::Result<(u8, Vec<u8>)> {
+        let via = self.remote_via(fp).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "the machine isn't connected")
+        })?;
+        self.remote_command_via(fp, via, kind, payload, timeout)
+            .await
+    }
+
+    /// [`remote_command`](Self::remote_command) by way `via` only (`link` or `lan`): a
+    /// session's requests go the way it started (§SM.10.7). `NotConnected` when that way
+    /// is gone. A request over [`MAX_REMOTE_PAYLOAD`] as it travels is refused, either
+    /// way (the trust connection can't carry one; the link refuses it alike).
+    async fn remote_command_via(
+        &self,
+        fp: &str,
+        via: &str,
+        kind: &str,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> io::Result<(u8, Vec<u8>)> {
+        let text = String::from_utf8(payload).map_err(idn_common::err::invalid_data)?;
+        let size = remote_payload_size(&text);
+        if size > MAX_REMOTE_PAYLOAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the request is too large for remote support ({} KiB; at most {} KiB)",
+                    size.div_ceil(1024),
+                    MAX_REMOTE_PAYLOAD >> 10
+                ),
+            ));
+        }
+        let gone = |what: &str| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!("the machine's {what} is gone"),
+            )
+        };
+        match via {
+            "link" => {
+                if !self.0.online.lock_ok().contains_key(fp) {
+                    return Err(gone("link"));
+                }
+                self.command(fp, kind, text.into_bytes(), timeout).await
+            }
+            _ => {
+                if !self.0.authority.node_online(fp) {
+                    return Err(gone("trust connection"));
+                }
+                let (a, fp, kind) = (self.0.authority.clone(), fp.to_owned(), kind.to_owned());
+                tokio::task::spawn_blocking(move || a.remote_node(&fp, &kind, &text, timeout))
+                    .await
+                    .map_err(io::Error::other)?
+                    .map(|(st, p)| (st, p.into_bytes()))
+            }
+        }
+    }
+
+    /// A session's request by the way it started (§SM.10.7). When that way is gone the
+    /// session ends (its viewers see it end, the audit says why) rather than going
+    /// another way.
+    async fn session_command(
+        &self,
+        session: &str,
+        fp: &str,
+        via: &'static str,
+        kind: &str,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> io::Result<(u8, Vec<u8>)> {
+        let r = self
+            .remote_command_via(fp, via, kind, payload, timeout)
+            .await;
+        if let Err(e) = &r
+            && e.kind() == io::ErrorKind::NotConnected
+        {
+            self.end_session_gone(session, &e.to_string());
+        }
+        r
+    }
+
+    /// Ends `session` whose way to the machine is gone (nothing to tell the machine that
+    /// way): off the table, its viewers' streams closed, audited with `reason`.
+    fn end_session_gone(&self, session: &str, reason: &str) {
+        let Some(sess) = self.0.screens.lock_ok().remove(session) else {
+            return;
+        };
+        let machine = self.machine(&sess.fp).map(|m| m.topic).unwrap_or_default();
+        self.audit(
+            &sess.user,
+            &machine,
+            "session.end",
+            serde_json::json!({ "session": session, "via": sess.via, "reason": reason }),
+        );
+    }
+
+    /// Starts a screen session on a connected machine: registers it, asks the machine to
+    /// capture, and returns (session id, width, height). Refused at the machine (the
+    /// person there said no, nobody was there to ask, its remote support is off): an
+    /// error of kind `PermissionDenied` with the machine's reason.
+    pub async fn start_screen(
+        &self,
+        fp: &str,
+        params: serde_json::Value,
+        user: &str,
+    ) -> io::Result<(String, u64, u64)> {
+        let session = idn_open_protocol::random::token_hex(16);
+        let (frames, _) = broadcast::channel(16);
+        let control = params
+            .get("control")
+            .and_then(|c| c.as_bool())
+            .unwrap_or(false);
+        let notify = params
+            .get("notify")
+            .and_then(|n| n.as_bool())
+            .unwrap_or(true);
+        let via = self.remote_via(fp).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "the machine isn't connected")
+        })?;
+        let sess = Arc::new(ScreenSession {
+            fp: fp.to_owned(),
+            via,
+            frames,
+            last_keyframe: Mutex::new(None),
+            control,
+            user: user.to_owned(),
+            started_ms: wire::now_ms(),
+            viewers: std::sync::atomic::AtomicUsize::new(0),
+        });
+        self.0.screens.lock_ok().insert(session.clone(), sess);
+        let mut body = params;
+        if let Some(o) = body.as_object_mut() {
+            o.insert("session".into(), session.clone().into());
+            o.insert("user".into(), user.into());
+            o.insert("notify".into(), notify.into());
+        }
+        // Without the site's unattended support the machine asks the person there first
+        // and waits up to 60 seconds for an answer (§SM.10.2).
+        let unattended = self.remote_unattended_for(fp);
+        let wait = if unattended {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(80)
+        };
+        // The way recorded for the session: its start goes that way too.
+        let r = self
+            .remote_command_via(
+                fp,
+                via,
+                "remote.screen.start",
+                serde_json::to_vec(&body).unwrap_or_default(),
+                wait,
+            )
+            .await;
+        match r {
+            Ok((wire::ST_OK, p)) => {
+                let j: serde_json::Value = serde_json::from_slice(&p).unwrap_or_default();
+                let w = j.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                let h = j.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+                let machine = self.machine(fp).map(|m| m.topic).unwrap_or_default();
+                self.audit(
+                    user,
+                    &machine,
+                    "session.start",
+                    serde_json::json!({
+                        "session": session,
+                        "control": control,
+                        "notify": notify,
+                        "unattended": unattended,
+                        "via": via,
+                    }),
+                );
+                // A session no browser opens (a blocked pop-up, an API client that only
+                // starts) ends: the machine would capture and send for nobody.
+                let (me, id) = (self.clone(), session.clone());
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    let unwatched =
+                        me.0.screens.lock_ok().get(&id).is_some_and(|s| {
+                            s.viewers.load(std::sync::atomic::Ordering::SeqCst) == 0
+                        });
+                    if unwatched {
+                        let _ = me.stop_screen(&id, "no viewer").await;
+                    }
+                });
+                Ok((session, w, h))
+            }
+            Ok((status, p)) => {
+                // Refused at the machine (the person there said no, nobody was there to
+                // ask, its remote support is off) or failed there: its reason, audited.
+                self.0.screens.lock_ok().remove(&session);
+                let reason = String::from_utf8_lossy(&p).into_owned();
+                let machine = self.machine(fp).map(|m| m.topic).unwrap_or_default();
+                self.audit(
+                    user,
+                    &machine,
+                    "session.refused",
+                    serde_json::json!({
+                        "session": session,
+                        "control": control,
+                        "unattended": unattended,
+                        "refused": status == wire::ST_REFUSED,
+                        "reason": reason,
+                    }),
+                );
+                // A refusal (no, nobody to ask, remote support off) is the machine's
+                // answer, not a failure: `PermissionDenied`, so the API says 403.
+                Err(if status == wire::ST_REFUSED {
+                    io::Error::new(io::ErrorKind::PermissionDenied, reason)
+                } else {
+                    io::Error::other(reason)
+                })
+            }
+            Err(e) => {
+                self.0.screens.lock_ok().remove(&session);
+                Err(e)
+            }
+        }
+    }
+
+    /// Ends a screen session (and tells the machine).
+    pub async fn stop_screen(&self, session: &str, user: &str) -> io::Result<()> {
+        self.stop_screen_as(session, user, true).await
+    }
+
+    /// [`stop_screen`](Self::stop_screen) asked by `user`: another's session only when
+    /// `others` (an operator; a viewer listed every session and ended an operator's control
+    /// session mid-work; bug review 3).
+    pub async fn stop_screen_as(&self, session: &str, user: &str, others: bool) -> io::Result<()> {
+        let sess = {
+            let mut screens = self.0.screens.lock_ok();
+            match screens.get(session) {
+                Some(s) if !others && s.user != user => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "another user's session: an operator ends it",
+                    ));
+                }
+                _ => screens.remove(session),
+            }
+        };
+        if let Some(sess) = sess {
+            let machine = self.machine(&sess.fp).map(|m| m.topic).unwrap_or_default();
+            // The way it started; nothing to tell when that way is gone.
+            let _ = self
+                .remote_command_via(
+                    &sess.fp,
+                    sess.via,
+                    "remote.screen.stop",
+                    serde_json::json!({ "session": session })
+                        .to_string()
+                        .into_bytes(),
+                    Duration::from_secs(5),
+                )
+                .await;
+            self.audit(
+                user,
+                &machine,
+                "session.end",
+                serde_json::json!({ "session": session }),
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether a screen session is running here.
+    pub fn has_screen(&self, session: &str) -> bool {
+        self.0.screens.lock_ok().contains_key(session)
+    }
+
+    /// What a browser needs to watch a session: its frames, the latest keyframe, whether
+    /// it allows control, and the machine's fingerprint.
+    pub fn screen_watch(&self, session: &str) -> Option<ScreenWatch> {
+        let s = self.0.screens.lock_ok();
+        let sess = s.get(session)?;
+        Some((
+            sess.frames.subscribe(),
+            sess.last_keyframe.lock_ok().clone(),
+            sess.control,
+            sess.fp.clone(),
+        ))
+    }
+
+    /// A browser started watching `session`: count it so the session can end when the
+    /// last viewer leaves.
+    pub fn viewer_joined(&self, session: &str) {
+        if let Some(s) = self.0.screens.lock_ok().get(session) {
+            s.viewers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A browser stopped watching `session`; if it was the last, the session ends and the
+    /// machine stops capturing (idn-site-manager.md §SM.10.3).
+    pub async fn viewer_left(&self, session: &str) {
+        let last = {
+            let screens = self.0.screens.lock_ok();
+            match screens.get(session) {
+                // fetch_sub returns the previous count; 1 means this was the last viewer.
+                Some(s) => s.viewers.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1,
+                None => false,
+            }
+        };
+        if last {
+            let _ = self.stop_screen(session, "viewer left").await;
+        }
+    }
+
+    /// The running sessions (`GET /api/screens`).
+    pub fn screens(&self) -> Vec<serde_json::Value> {
+        self.0
+            .screens
+            .lock_ok()
+            .iter()
+            .map(|(id, s)| {
+                serde_json::json!({
+                    "session": id,
+                    "fp": s.fp,
+                    "machine": self.machine(&s.fp).map(|m| m.topic),
+                    "user": s.user,
+                    "control": s.control,
+                    "started_ms": s.started_ms,
+                    "via": s.via,
+                })
+            })
+            .collect()
+    }
+
+    /// Reads a machine's screen stream and fans the pictures out to the browsers watching
+    /// the session (idn-site-manager.md §SM.10.3): only a session on machine `fp`. When the stream ends, so
+    /// does the session (its viewers see it end instead of waiting).
+    pub(super) async fn relay_screen(&self, fp: &str, session: String, r: idn_link::transport::Recv) {
+        let ours = self
+            .0
+            .screens
+            .lock_ok()
+            .get(&session)
+            .is_some_and(|s| s.fp == fp);
+        if !ours {
+            return;
+        }
+        self.relay_pictures(&session, r).await;
+        if self.0.screens.lock_ok().contains_key(&session) {
+            let _ = self
+                .stop_screen(&session, "the machine's stream ended")
+                .await;
+        }
+    }
+
+    async fn relay_pictures(&self, session: &str, mut r: idn_link::transport::Recv) {
+        use tokio::io::AsyncReadExt;
+        loop {
+            let mut head = [0u8; 13];
+            if r.read_exact(&mut head).await.is_err() {
+                break;
+            }
+            let len = u32::from_le_bytes([head[9], head[10], head[11], head[12]]) as usize;
+            if len > MAX_PICTURE {
+                break;
+            }
+            let mut data = vec![0u8; len];
+            if r.read_exact(&mut data).await.is_err() {
+                break;
+            }
+            if !self.relay_picture(session, &head, &data) {
+                break;
+            }
+        }
+    }
+
+    /// One picture record from the machine (its 13-byte head and its H.264), whichever
+    /// way it came, to the browsers watching `session` as the browser's record (keyframe
+    /// flag, the machine's timestamp, the H.264); the latest keyframe kept for a browser
+    /// that joins. False once the session is gone.
+    fn relay_picture(&self, session: &str, head: &[u8; 13], data: &[u8]) -> bool {
+        let mut rec = Vec::with_capacity(9 + data.len());
+        rec.push(head[0]);
+        rec.extend_from_slice(&head[1..9]);
+        rec.extend_from_slice(data);
+        let rec = Arc::new(rec);
+        let sessions = self.0.screens.lock_ok();
+        let Some(sess) = sessions.get(session) else {
+            return false;
+        };
+        if head[0] != 0 {
+            *sess.last_keyframe.lock_ok() = Some(rec.clone());
+        }
+        let _ = sess.frames.send(rec);
+        true
+    }
+
+    /// Forwards a viewer's input to the machine (idn-site-manager.md §SM.10.4); returns the clipboard text if
+    /// one was asked for.
+    pub async fn send_input(
+        &self,
+        session: &str,
+        events: serde_json::Value,
+    ) -> io::Result<serde_json::Value> {
+        let (fp, via) = self
+            .0
+            .screens
+            .lock_ok()
+            .get(session)
+            .map(|s| (s.fp.clone(), s.via))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such session"))?;
+        // A clipboard over the cap is refused here, whichever way the session goes.
+        for e in events.as_array().into_iter().flatten() {
+            if e.get("t").and_then(|t| t.as_str()) == Some("clipboardset") {
+                let text = e.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                check_remote_text("the clipboard", text)
+                    .map_err(|m| io::Error::new(io::ErrorKind::InvalidInput, m))?;
+            }
+        }
+        let body = serde_json::json!({ "session": session, "events": events });
+        let (st, p) = self
+            .session_command(
+                session,
+                &fp,
+                via,
+                "remote.input",
+                serde_json::to_vec(&body).unwrap_or_default(),
+                Duration::from_secs(5),
+            )
+            .await?;
+        if st == wire::ST_OK {
+            Ok(serde_json::from_slice(&p).unwrap_or(serde_json::json!({})))
+        } else {
+            Err(io::Error::other(String::from_utf8_lossy(&p).into_owned()))
+        }
+    }
+
+    /// Sends a chat message to a machine's operator (idn-site-manager.md §SM.10.5): the
+    /// way the machine's screen session started when one runs (§SM.10.7), else the way it
+    /// is reached now. A message over
+    /// [`MAX_REMOTE_TEXT`](idn_open_protocol::trust::MAX_REMOTE_TEXT) as it travels is
+    /// refused.
+    pub async fn send_chat(&self, fp: &str, from: &str, text: &str) -> io::Result<()> {
+        check_remote_text("the chat message", text)
+            .map_err(|m| io::Error::new(io::ErrorKind::InvalidInput, m))?;
+        let body = serde_json::json!({ "from": from, "text": text });
+        let payload = serde_json::to_vec(&body).unwrap_or_default();
+        let running = self
+            .0
+            .screens
+            .lock_ok()
+            .iter()
+            .find(|(_, s)| s.fp == fp)
+            .map(|(id, s)| (id.clone(), s.via));
+        let wait = Duration::from_secs(10);
+        let (st, p) = match running {
+            Some((session, via)) => {
+                self.session_command(&session, fp, via, "remote.chat", payload, wait)
+                    .await?
+            }
+            None => self.remote_command(fp, "remote.chat", payload, wait).await?,
+        };
+        let machine = self.machine(fp).map(|m| m.topic).unwrap_or_default();
+        self.audit(
+            from,
+            &machine,
+            "chat",
+            serde_json::json!({ "text": text, "to_station": true }),
+        );
+        if st == wire::ST_OK {
+            Ok(())
+        } else {
+            Err(io::Error::other(String::from_utf8_lossy(&p).into_owned()))
+        }
+    }
+}

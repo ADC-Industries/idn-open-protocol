@@ -1,0 +1,44 @@
+//! IDN's machine link (spec/extensions/idn-link.md): a machine's outbound
+//! link to its Site Manager over QUIC or a WebSocket, the token join, and the outbox. The
+//! IDN Node and the IDN Site Manager both use it.
+//!
+//! - [`tls`]: TLS 1.3 with site certificates, the link's ALPNs (`idn-machine/1`,
+//!   `idn-machine-join/1`).
+//! - [`transport`]: the two transports, QUIC and a WebSocket carrying IDN's own TLS with
+//!   yamux streams inside it, the same above this module.
+//! - [`punch`]: moving a WebSocket link to QUIC (idn-link.md §L.4.4), the offer and the timings.
+//! - [`token`]: enrolment tokens (idn-site-manager.md §SM.4.4), `IDNJ1-…`.
+//! - [`wire`]: the items and answers that cross the link (idn-link.md §L.6).
+//! - [`store`]: store and forward on disk (idn-link.md §L.6.3), the outbox and the claims.
+//! - [`config`]: the Node's module settings (idn-node.md §N.45, §N.47), the types the
+//!   Node runs and the Site Manager pushes.
+//! - [`Value`]: a named value sent up the link (idn-link.md §L.6.2).
+
+#![deny(missing_docs)]
+
+pub mod config;
+pub mod punch;
+pub mod store;
+pub mod tls;
+pub mod token;
+pub mod transport;
+pub mod wire;
+
+/// A named value sent up the link (idn-link.md §L.6.2): a point's reading, a status, a health fact.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Value {
+    /// The value's name (`silo/3/level`, `health/cpu_percent`).
+    pub name: String,
+    /// The value itself.
+    pub value: serde_json::Value,
+    /// Milliseconds since 1970 when read; 0: now.
+    #[serde(default)]
+    pub time_ms: i64,
+    /// `good`, `uncertain`, `bad` or `stale`.
+    #[serde(default = "good")]
+    pub quality: String,
+}
+
+fn good() -> String {
+    "good".into()
+}

@@ -1,0 +1,991 @@
+//! What the panel shows: the site's status, and the routing matrix's data
+//! (idn-routing.md §A.6) with the Discovery Server's sources.
+
+use super::*;
+use std::collections::BTreeMap;
+
+/// The site's status (`GET /api/v1/status`), typed: its schema is
+/// `GET /api/v1/status_schema` (refactor 4).
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct SiteStatus {
+    /// Moves when anything in the status changes (`GET /api/v1/state?after=VERSION`).
+    pub version: u64,
+    /// Who asked, and what their role lets them change (a UI offers only those).
+    pub me: Me,
+    /// The site's MQTT broker's settings (idn-site-manager.md §SM.6; null: none).
+    pub mqtt: serde_json::Value,
+    pub site: SiteInfo,
+    pub machines: Vec<MachineStatus>,
+    /// Join requests waiting.
+    pub pending: Vec<Pending>,
+    pub options: OptionsView,
+    /// The routing matrix's data (idn-routing.md §A.6).
+    pub audio: serde_json::Value,
+    pub templates: serde_json::Value,
+    pub routing_presets: Vec<PresetSummary>,
+    /// Site monitoring's streams (N5).
+    pub streams: serde_json::Value,
+    pub metrics: Metrics,
+    /// Releases and their rollout (idn-site-manager.md §SM.9).
+    pub updates: serde_json::Value,
+    /// What needs attention, the versions, the rollout (idn-site-manager.md §SM.7.4).
+    pub attention: serde_json::Value,
+    pub versions: serde_json::Value,
+    pub rollout: serde_json::Value,
+    /// Scheduled backups (§N.42; never the passphrase).
+    pub backups: serde_json::Value,
+    /// The panel's log, newest last.
+    pub log: Vec<String>,
+}
+
+/// The caller.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct Me {
+    /// Their user name ("": not logged in).
+    pub user: String,
+    /// `viewer`, `operator` or `admin` ("": none).
+    pub role: String,
+    /// The commands their role may run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<&'static str>>,
+    /// The commands they may run only in part (by the body), and which parts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capabilities_limited: Option<serde_json::Value>,
+}
+
+/// The site itself.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct SiteInfo {
+    /// This machine's host name.
+    pub host: String,
+    /// The site CA's fingerprint.
+    pub ca: String,
+    /// The Discovery Server's port.
+    pub port: u16,
+    pub pairing_open: bool,
+    /// `approval`, `code_or_approval` or `code_and_approval` (§E.10.10).
+    pub join_mode: String,
+    /// The join codes waiting: their expiry and tries, never the codes.
+    pub join_codes: Vec<JoinCodeView>,
+    pub build: String,
+}
+
+/// A join code waiting (never the code itself).
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct JoinCodeView {
+    pub id: u64,
+    pub expires: u64,
+    pub tries_left: u32,
+    pub issuer: String,
+}
+
+/// A machine of the site, however it is connected (idn-site-manager.md §SM.7): on the
+/// LAN's trust connection, on the link, or both (one entry, joined by its fingerprint).
+/// The status's `machines`, `GET /api/v1/machines` and `GET /api/machines`.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct MachineStatus {
+    pub fingerprint: String,
+    /// Its name now (its Node's, else the link's record's, else as enrolled).
+    pub name: String,
+    pub enrolled_as: String,
+    pub kind: String,
+    pub admin: bool,
+    pub revoked: bool,
+    /// Connected now, one way or the other.
+    pub online: bool,
+    /// How it is connected now: `trust` (the LAN trust connection), `link`; empty:
+    /// offline.
+    pub connections: Vec<String>,
+    /// Its IDN version (its Node's report's, else its link hello's; "": not known).
+    pub version: String,
+    /// Whether that version works with this Site Manager, as the link judges it
+    /// (idn-site-manager-sidecar.md §SC.3.5); null without a record on the link.
+    pub compat: serde_json::Value,
+    /// Its Node's last report on the trust connection; null without one.
+    pub node: Option<NodeView>,
+    /// Its record on the link (`topic`, `tags`, `version`, `carrier`, `enrolled_ms`,
+    /// `last_seen_ms`, `left`, and `online`: its transport, address, since, clock offset,
+    /// QUIC's way; null when not connected there); null without one.
+    pub link: Option<serde_json::Value>,
+    /// Its `health/` values (idn-node.md §N.47.1), from the link and from its Node's
+    /// report alike (the newer of each), by name: `{"value", "time_ms", "quality"}`.
+    pub health: BTreeMap<String, serde_json::Value>,
+    /// Its `node/…` values from the link (`node/update`, `node/carrier`,
+    /// `node/restart_needed`), as `health`.
+    pub node_values: BTreeMap<String, serde_json::Value>,
+    /// The `to/` items the Site Manager keeps for it until its link is back
+    /// (`POST /api/machines/{fp}/to`, idn-site-manager.md §SM.6.4); 0 without a link record.
+    pub down_waiting: usize,
+    /// What needs attention on it (empty: nothing): its part of the site's roll-up
+    /// (idn-site-manager.md §SM.7.4), each `{"problem", "level", "text", …}`.
+    pub attention: Vec<serde_json::Value>,
+}
+
+/// Every machine of the site, one entry each (idn-site-manager.md §SM.7): the site
+/// authority's devices, their Nodes' reports and what the link knows (`link`), joined by
+/// fingerprint; a record only the link has (a machine recovered after a restore) too.
+/// `attention`: the roll-up's (its `attention`). By name.
+pub(crate) fn machine_list(
+    devices: &[idn_open_protocol::trust::EnrolledDevice],
+    reports: &[idn_open_protocol::trust::NodeReport],
+    link: &crate::machines::LinkSides,
+    attention: &serde_json::Value,
+) -> Vec<MachineStatus> {
+    use crate::machines::{connections, under, values_of};
+    let problems = |fp: &str| -> Vec<serde_json::Value> {
+        attention
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m["fingerprint"] == fp)
+            .flat_map(|m| m["problems"].as_array().cloned().unwrap_or_default())
+            .collect()
+    };
+    let entry = |fp: &str, enrolled_as: &str, kind: &str, admin: bool, revoked: bool, trust: bool| {
+        let report = reports.iter().find(|r| r.fingerprint == fp);
+        let side = link.get(fp);
+        let values = values_of(report.map(|r| &r.report), side);
+        let link_name = side.and_then(|l| l.record["name"].as_str());
+        let version = report
+            .and_then(|r| r.report.attr("version"))
+            .filter(|v| !v.is_empty())
+            .or(side.map(|l| l.version.as_str()))
+            .unwrap_or("")
+            .to_owned();
+        MachineStatus {
+            fingerprint: fp.to_owned(),
+            // The Node's current name when it reports one (a rename from the panel
+            // doesn't change the enrolment record).
+            name: report
+                .and_then(|n| n.report.attr("name"))
+                .or(link_name)
+                .filter(|n| !n.is_empty())
+                .unwrap_or(enrolled_as)
+                .to_owned(),
+            enrolled_as: enrolled_as.to_owned(),
+            kind: kind.to_owned(),
+            admin,
+            revoked,
+            online: trust || side.is_some_and(|l| l.online),
+            connections: connections(trust, side),
+            // The version shown judged, whichever way it came (a machine updated while
+            // its link was down reports the new one on the trust connection).
+            compat: match side {
+                Some(_) => crate::link::server::compat_json(&version),
+                None => serde_json::Value::Null,
+            },
+            version,
+            node: report.map(node_view),
+            link: side.map(|l| l.record.clone()),
+            health: under(&values, "health"),
+            node_values: under(&values, "node"),
+            down_waiting: side.map_or(0, |l| l.down_waiting),
+            attention: problems(fp),
+        }
+    };
+    let mut out: Vec<MachineStatus> = devices
+        .iter()
+        .map(|d| entry(&d.fingerprint, &d.name, &d.kind, d.admin, d.revoked, d.online))
+        .collect();
+    for (fp, l) in link {
+        if devices.iter().any(|d| &d.fingerprint == fp) {
+            continue;
+        }
+        // A machine that left the site (its enrolment withdrawn) isn't one of its
+        // machines any longer; one only the link knows (recovered after a restore) is.
+        if l.record["left"] == true {
+            continue;
+        }
+        let name = l.record["name"].as_str().unwrap_or("");
+        let revoked = l.record["revoked"] == true;
+        out.push(entry(fp, name, "app", false, revoked, false));
+    }
+    out.sort_by(|a, b| (&a.name, &a.fingerprint).cmp(&(&b.name, &b.fingerprint)));
+    out
+}
+
+/// A machine's Node as its last report says.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct NodeView {
+    pub build: String,
+    pub uptime_s: Option<u64>,
+    pub cpu_percent: Option<f64>,
+    /// The machine's GPU busy, % (where its driver says).
+    pub gpu_percent: Option<f64>,
+    /// Seconds since its last report.
+    pub last_seen_s: u64,
+    pub name: String,
+    pub interface: String,
+    pub require: bool,
+    pub lan_panel: bool,
+    pub lan_port: u16,
+    pub state: String,
+    pub address: String,
+    pub video: VideoView,
+    pub clock: ClockView,
+    /// Its network links (N5, idn-site-manager.md §SM.7.2).
+    pub links: Vec<LinkView>,
+    /// The machine's own rate (empty: the site's), and the one in use (§N.40).
+    pub audio_rate: String,
+    pub rate: RateView,
+    pub settings: serde_json::Value,
+    pub programs: Vec<ProgramView>,
+    /// Its update (idn-site-manager.md §SM.9, §N.42): `state`, `version`, `progress`, `error` while one runs,
+    /// the site's newest release for it when it asked (`available`, `checked_at`), and the
+    /// application carrying it, whose releases it takes (`managed_by`, with
+    /// `managed_by_source` `host` (a Node embedded in that application) or `carrier`
+    /// (registered with `idn-node update carrier`); absent: none).
+    pub update: serde_json::Value,
+}
+
+/// A Node's video settings, as reported (text).
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct VideoView {
+    pub threads: String,
+    pub parallel_decode: String,
+    pub encoding: String,
+    pub decoding: String,
+    pub ndi: String,
+    pub precision: String,
+    pub processor: String,
+    pub format: String,
+}
+
+/// A Node's site clock, as reported (text).
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct ClockView {
+    pub state: String,
+    pub locked: String,
+    pub gm: String,
+    pub offset_ns: String,
+    pub delay_ns: String,
+    pub jitter_ns: String,
+    pub domain: String,
+    pub protocol: String,
+    pub enabled: String,
+    pub ports: String,
+    pub error: String,
+}
+
+/// A network link of a machine.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct LinkView {
+    pub name: String,
+    pub addr: String,
+    pub up: bool,
+    pub physical: bool,
+    pub speed_mbps: Option<u64>,
+}
+
+/// The audio rate in use and where it comes from.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct RateView {
+    pub hz: Option<u32>,
+    pub from: String,
+}
+
+/// A program on a machine and its registrations.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct ProgramView {
+    pub app: String,
+    pub registrations: Vec<RegView>,
+}
+
+/// One of a program's registrations.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct RegView {
+    pub kind: String,
+    pub name: String,
+    pub status: String,
+}
+
+/// A join request waiting.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct Pending {
+    pub id: u64,
+    pub name: String,
+    pub kind: String,
+    pub code: String,
+    pub fingerprint: String,
+    pub address: String,
+    pub by_code: bool,
+    /// When it asked (seconds since 1970).
+    pub asked_at: u64,
+}
+
+/// The site's options.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct OptionsView {
+    pub version: u64,
+    pub entries: Vec<OptionEntry>,
+}
+
+/// One option: its scope (`site`, `device`, `output`, `input`), target, key and value.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct OptionEntry {
+    pub scope: String,
+    pub target: String,
+    pub key: String,
+    pub value: String,
+}
+
+/// A saved routing preset, summed up.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct PresetSummary {
+    pub name: serde_json::Value,
+    pub saved: serde_json::Value,
+    pub receivers: usize,
+}
+
+/// Site metrics' endpoint.
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub struct Metrics {
+    pub on: bool,
+}
+
+/// How long a status made is given again ([`State::site_part`]).
+const STATUS_FRESH: Duration = Duration::from_millis(250);
+
+/// `v` with who asks (`me`).
+fn with_me(mut v: serde_json::Value, user: &str, role: Option<users::Role>) -> serde_json::Value {
+    let (all, limited) = role.map(users::capabilities).unzip();
+    v["me"] = serde_json::to_value(Me {
+        user: user.to_owned(),
+        role: role.map_or("", users::Role::as_str).to_owned(),
+        capabilities: all,
+        capabilities_limited: limited,
+    })
+    .unwrap_or_default();
+    v
+}
+
+/// [`SiteStatus`]'s JSON schema.
+pub fn status_schema() -> serde_json::Value {
+    schemars::schema_for!(SiteStatus).to_value()
+}
+
+/// The status's numbers that move at every read with nothing having happened: each
+/// machine's `uptime_s`, `cpu_percent`, `gpu_percent`, `last_seen_s` and memory free, its
+/// clock's `offset_ns`, `delay_ns` and `jitter_ns`, a service's `for_s`, its link
+/// record's `last_seen_ms` and its `health` values. Left out of the hash the status's
+/// version follows (they still go in the status).
+const RUNNING_NUMBERS: &[&str] = &[
+    "uptime_s",
+    "cpu_percent",
+    "gpu_percent",
+    "last_seen_s",
+    "last_seen_ms",
+    "health",
+    "mem_free",
+    "offset_ns",
+    "delay_ns",
+    "jitter_ns",
+    "for_s",
+];
+
+/// How often the status's version also moves when only its running numbers changed: a
+/// push then carries fresh ones, and a long poll (`?after=`) ends, at least this often.
+const LIVE_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether the status's version moves: something but the running numbers changed (`hash`
+/// differs from the last move's), or only they did and [`LIVE_EVERY`] passed since the
+/// last move.
+fn version_moves(
+    last_hash: u64,
+    hash: u64,
+    since_move: Duration,
+    numbers_moved: impl FnOnce() -> bool,
+) -> bool {
+    last_hash != hash || (since_move >= LIVE_EVERY && numbers_moved())
+}
+
+/// Whether `a` and `b` differ in anything but their `version`.
+fn differ_but_version(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    let unversioned = |v: &serde_json::Value| {
+        let mut v = v.clone();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("version");
+        }
+        v
+    };
+    unversioned(a) != unversioned(b)
+}
+
+/// The hash the status's version follows: of `v` without its `version`, `me` and
+/// [`RUNNING_NUMBERS`].
+fn version_hash(v: &serde_json::Value) -> u64 {
+    use serde_json::Value;
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                for k in RUNNING_NUMBERS {
+                    m.remove(*k);
+                }
+                m.values_mut().for_each(strip);
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    use std::hash::{Hash, Hasher};
+    let mut v = v.clone();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("version");
+        o.remove("me");
+    }
+    strip(&mut v);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.to_string().hash(&mut h);
+    h.finish()
+}
+
+impl State {
+    /// The status for `user` (with `role`), as JSON: the site's part
+    /// ([`State::site_part`]) with who asks.
+    pub(super) fn status_for(&self, user: &str, role: Option<users::Role>) -> serde_json::Value {
+        let (v, _) = self.site_part();
+        with_me(v, user, role)
+    }
+
+    /// [`State::status_for`] as it was when the version last moved (each machine's running
+    /// numbers as they were then): what the push channel compares and sends, so that
+    /// uptimes and ages ticking send nothing until [`LIVE_EVERY`] passed; a push carries
+    /// the numbers of its change.
+    pub(super) fn pushed_status_for(
+        &self,
+        user: &str,
+        role: Option<users::Role>,
+    ) -> serde_json::Value {
+        let (now, _) = self.site_part();
+        let moved = self.status_seen.lock_ok().2.clone();
+        with_me(if moved.is_null() { now } else { moved }, user, role)
+    }
+
+    /// The machine list (`GET /api/v1/machines`): the status's `machines`, as made at
+    /// most [`STATUS_FRESH`] ago.
+    pub(super) fn machines_json(&self) -> serde_json::Value {
+        self.site_part().0["machines"].clone()
+    }
+
+    /// The status's version now.
+    pub(super) fn status_version_now(&self) -> u64 {
+        self.site_part().1
+    }
+
+    /// The site's part of the status (`me` empty) and its version (moved on when anything
+    /// in it but its running numbers changed since the last look): made again at most
+    /// every [`STATUS_FRESH`] (every push channel and long poll asks; building it reads
+    /// every machine's report), and after any change ([`State::status_changed`]).
+    fn site_part(&self) -> (serde_json::Value, u64) {
+        let mut g = self.status_cache.lock_ok();
+        if let Some((at, v, ver)) = g.as_ref()
+            && at.elapsed() < STATUS_FRESH
+        {
+            return (v.clone(), *ver);
+        }
+        let s = self.site_status();
+        let mut v = serde_json::to_value(&s).unwrap_or_default();
+        let ver = self.status_version(&v);
+        v["version"] = ver.into();
+        *g = Some((std::time::Instant::now(), v.clone(), ver));
+        (v, ver)
+    }
+
+    /// Something changed: the next status is made afresh.
+    pub(super) fn status_changed(&self) {
+        *self.status_cache.lock_ok() = None;
+    }
+
+    /// The status's version: moved on when `v` (without its running numbers) differs from
+    /// the last, or when only its running numbers changed and [`LIVE_EVERY`] passed since
+    /// the last move; the status kept as it was then.
+    fn status_version(&self, v: &serde_json::Value) -> u64 {
+        let h = version_hash(v);
+        let mut g = self.status_seen.lock_ok();
+        let (last_ver, last_h, last, at) = &*g;
+        if version_moves(*last_h, h, at.elapsed(), || differ_but_version(last, v)) {
+            let ver = last_ver + 1;
+            let mut moved = v.clone();
+            moved["version"] = ver.into();
+            *g = (ver, h, moved, std::time::Instant::now());
+        }
+        g.0
+    }
+
+    /// The status, typed (its `version` 0 and `me` empty: [`State::status_for`] sets them).
+    pub(super) fn site_status(&self) -> SiteStatus {
+        let a = &self.authority;
+        let reports = a.node_reports();
+        let devices = a.devices();
+        let linked = self.watch.linked.now();
+        // What needs attention (idn-site-manager.md §SM.7.4): the machines' problems, the
+        // versions, the rollout; each machine's own in the list too.
+        let attention = crate::attention::rollup(
+            &devices,
+            &reports,
+            &linked,
+            &crate::attention::own_version(),
+            &self.updates.state()["job"],
+        );
+        let machines = machine_list(&devices, &reports, &linked, &attention["attention"]);
+        let pending = a
+            .pending()
+            .into_iter()
+            .map(|p| Pending {
+                id: p.id,
+                name: p.name.clone(),
+                kind: p.kind.clone(),
+                code: p.code.clone(),
+                fingerprint: p.fingerprint.clone(),
+                address: p.address.map(|x| x.to_string()).unwrap_or_default(),
+                by_code: p.by_code,
+                asked_at: p.asked_at,
+            })
+            .collect();
+        let o = a.options();
+        let entries = o
+            .entries()
+            .into_iter()
+            .map(|(scope, key, value)| {
+                let (sc, target) = match scope {
+                    OptionScope::Site => ("site", String::new()),
+                    OptionScope::Device(fp) => ("device", fp),
+                    OptionScope::Output(n) => ("output", n),
+                    OptionScope::Input(n) => ("input", n),
+                };
+                OptionEntry {
+                    scope: sc.into(),
+                    target,
+                    key,
+                    value,
+                }
+            })
+            .collect();
+        SiteStatus {
+            site: SiteInfo {
+                host: idn_open_protocol::discovery::hostname(),
+                ca: a.ca_fingerprint(),
+                port: self.ds_port,
+                pairing_open: a.pairing_open(),
+                join_mode: a.join_mode().as_str().to_owned(),
+                join_codes: a
+                    .join_codes()
+                    .iter()
+                    .map(|c| JoinCodeView {
+                        id: c.id,
+                        expires: c.expires,
+                        tries_left: c.tries_left,
+                        issuer: c.issuer.clone(),
+                    })
+                    .collect(),
+                build: idn_open_protocol::build_line(),
+            },
+            machines,
+            pending,
+            options: OptionsView {
+                version: o.version,
+                entries,
+            },
+            audio: self.audio_value(&reports),
+            // (A template's PIN as "pin_set", never its hash: the status is any role's,
+            // and a short PIN's hash falls to an offline search; bug run 2026-11-25.)
+            templates: serde_json::Value::Array(
+                self.templates()
+                    .into_iter()
+                    .map(|mut t| {
+                        if let Some(o) = t["settings"].as_object_mut()
+                            && let Some(h) = o.remove("panel_pin")
+                        {
+                            o.insert(
+                                "pin_set".into(),
+                                serde_json::Value::Bool(h.as_str().is_some_and(|h| !h.is_empty())),
+                            );
+                        }
+                        t
+                    })
+                    .collect(),
+            ),
+            routing_presets: self
+                .presets()
+                .iter()
+                .map(|p| PresetSummary {
+                    name: p["name"].clone(),
+                    saved: p["saved"].clone(),
+                    receivers: p["receivers"].as_array().map_or(0, Vec::len),
+                })
+                .collect(),
+            streams: self.watch.streams_json(),
+            metrics: Metrics {
+                on: self.dir.join(METRICS_TOKEN).exists(),
+            },
+            updates: self.updates.state(),
+            attention: attention["attention"].clone(),
+            versions: attention["versions"].clone(),
+            rollout: attention["rollout"].clone(),
+            backups: self.backups_state(),
+            log: self.log.lock_ok().iter().cloned().collect(),
+            version: 0,
+            me: Me {
+                user: String::new(),
+                role: String::new(),
+                capabilities: None,
+                capabilities_limited: None,
+            },
+            mqtt: self
+                .mqtt
+                .as_ref()
+                .map_or(serde_json::Value::Null, |m| m.settings()),
+        }
+    }
+
+    /// The routing matrix's data (idn-routing.md §A.6): [`audio_json`] with the Discovery
+    /// Server's sources.
+    pub(super) fn audio_value(
+        &self,
+        reports: &[idn_open_protocol::trust::NodeReport],
+    ) -> serde_json::Value {
+        audio_json(reports, &self.ds_sources())
+    }
+
+    /// The Discovery Server's sources, asked for at most every 5 s.
+    pub(super) fn ds_sources(&self) -> Vec<String> {
+        let mut c = self.sources.lock_ok();
+        if let Some((at, v)) = c.as_ref()
+            && at.elapsed() < Duration::from_secs(5)
+        {
+            return v.clone();
+        }
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.ds_port));
+        let v: Vec<String> =
+            idn_open_protocol::discovery::ds::query_sources(addr, Duration::from_millis(500))
+                .map(|l| l.into_iter().map(|s| s.name).collect())
+                .unwrap_or_default();
+        *c = Some((std::time::Instant::now(), v.clone()));
+        v
+    }
+}
+
+/// The routing matrix's data (idn-routing.md §A.6): transmitters (from the Nodes'
+/// reports, then the Discovery Server's other `sources` as 2-channel guesses) and
+/// receivers with their routes.
+pub(super) fn audio_json(
+    reports: &[idn_open_protocol::trust::NodeReport],
+    sources: &[String],
+) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let labels = |e: &idn_open_protocol::xml::Element| -> Vec<String> {
+        idn_open_protocol::node::routing::parse_labels(e.attr("labels"))
+    };
+    let machine =
+        |r: &idn_open_protocol::trust::NodeReport| r.report.attr("name").unwrap_or("").to_owned();
+    let mut txs: Vec<Value> = Vec::new();
+    let mut known: std::collections::BTreeSet<String> = Default::default();
+    let mut rxs: Vec<Value> = Vec::new();
+    for r in reports {
+        for t in r.report.children_named("audio_tx") {
+            let name = t.attr("name").unwrap_or("").to_owned();
+            known.insert(name.clone());
+            txs.push(json!({
+                "name": name,
+                "channels": t.attr("channels").and_then(|c| c.parse::<u16>().ok()).unwrap_or(2),
+                "labels": labels(t),
+                "machine": machine(r),
+                "known": true,
+                // Where its sound comes from, as its program said (§A.16).
+                "origin": idn_open_protocol::node::routing::AudioOrigin::from_element(t)
+                    .map(|o| o.to_json()),
+            }));
+        }
+        for x in r.report.children_named("audio_rx") {
+            // With how each route's sound arrives (`via`, §A.16).
+            let routes: Vec<Value> = x
+                .children_named("route")
+                .map(idn_open_protocol::node::routing::route_json)
+                .collect();
+            rxs.push(json!({
+                "fingerprint": r.fingerprint,
+                "machine": machine(r),
+                "name": x.attr("name").unwrap_or(""),
+                "channels": x.attr("channels").and_then(|c| c.parse::<u16>().ok()).unwrap_or(0),
+                "labels": labels(x),
+                "app": x.attr("app").unwrap_or(""),
+                // What it is (§A.16): program, sound_card, … ("other" when not said).
+                "rx_kind": idn_open_protocol::node::routing::ReceiverKind::parse(x.attr("kind").unwrap_or("")).name(),
+                "latency_ms": idn_open_protocol::node::routing::parse_latency(x.attr("latency_ms")),
+                "routes": routes,
+            }));
+        }
+    }
+    for name in sources {
+        if known.insert(name.clone()) {
+            txs.push(
+                json!({ "name": name, "channels": 2, "labels": [], "machine": "", "known": false }),
+            );
+        }
+    }
+    txs.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    rxs.sort_by(|a, b| {
+        (a["machine"].as_str(), a["name"].as_str())
+            .cmp(&(b["machine"].as_str(), b["name"].as_str()))
+    });
+    json!({ "transmitters": txs, "receivers": rxs })
+}
+
+/// A machine's Node as its report says.
+fn node_view(n: &idn_open_protocol::trust::NodeReport) -> NodeView {
+    let e = &n.report;
+    let at = |k: &str| e.attr(k).unwrap_or("").to_owned();
+    let child = |c: &str, k: &str| e.child(c).and_then(|v| v.attr(k)).unwrap_or("").to_owned();
+    let video = |k: &str| child("video", k);
+    let clock = |k: &str| child("clock", k);
+    NodeView {
+        build: at("build"),
+        uptime_s: e.attr("uptime_s").and_then(|v| v.parse().ok()),
+        cpu_percent: e.attr("cpu_percent").and_then(|v| v.parse().ok()),
+        gpu_percent: e.attr("gpu_percent").and_then(|v| v.parse().ok()),
+        last_seen_s: n.age.as_secs(),
+        name: at("name"),
+        interface: at("interface"),
+        require: e.attr("require") == Some("true"),
+        lan_panel: e.attr("lan_panel") == Some("true"),
+        lan_port: e
+            .attr("lan_port")
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(29201),
+        state: at("state"),
+        address: n.address.map(|x| x.to_string()).unwrap_or_default(),
+        video: VideoView {
+            threads: video("threads"),
+            parallel_decode: video("parallel_decode"),
+            encoding: video("encoding"),
+            decoding: video("decoding"),
+            ndi: video("ndi"),
+            precision: video("precision"),
+            processor: video("processor"),
+            format: video("format"),
+        },
+        clock: ClockView {
+            state: clock("state"),
+            locked: clock("locked"),
+            gm: clock("gm"),
+            offset_ns: clock("offset_ns"),
+            delay_ns: clock("delay_ns"),
+            jitter_ns: clock("jitter_ns"),
+            domain: clock("domain"),
+            protocol: clock("protocol"),
+            enabled: clock("enabled"),
+            ports: clock("ports"),
+            error: clock("error"),
+        },
+        links: e
+            .child("links")
+            .into_iter()
+            .flat_map(|l| l.children_named("link"))
+            .map(|l| LinkView {
+                name: l.attr("name").unwrap_or("").to_owned(),
+                addr: l.attr("addr").unwrap_or("").to_owned(),
+                up: l.attr("up") == Some("true"),
+                physical: l.attr("physical") != Some("false"),
+                speed_mbps: l.attr("speed_mbps").and_then(|v| v.parse().ok()),
+            })
+            .collect(),
+        audio_rate: at("audio_rate"),
+        rate: RateView {
+            hz: e
+                .child("audio_rate")
+                .and_then(|r| r.attr("hz"))
+                .and_then(|v| v.parse().ok()),
+            from: child("audio_rate", "from"),
+        },
+        settings: settings_json(e),
+        update: e.child("update").map_or(serde_json::Value::Null, |u| {
+            serde_json::Value::Object(
+                u.attrs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                    .collect(),
+            )
+        }),
+        programs: e
+            .children_named("program")
+            .map(|p| ProgramView {
+                app: p.attr("app").unwrap_or("").to_owned(),
+                registrations: p
+                    .children_named("reg")
+                    .map(|r| RegView {
+                        kind: r.attr("kind").unwrap_or("").to_owned(),
+                        name: r.attr("name").unwrap_or("").to_owned(),
+                        status: r.attr("status").unwrap_or("").to_owned(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::machines::{LinkSide, LinkSides};
+    use idn_open_protocol::trust::{EnrolledDevice, NodeReport};
+    use serde_json::json;
+
+    fn device(fp: &str, name: &str, online: bool) -> EnrolledDevice {
+        EnrolledDevice {
+            fingerprint: fp.into(),
+            name: name.into(),
+            kind: "app".into(),
+            admin: false,
+            revoked: false,
+            online,
+            relay: false,
+        }
+    }
+
+    fn report(fp: &str, xml: &str) -> NodeReport {
+        NodeReport {
+            fingerprint: fp.into(),
+            report: idn_open_protocol::xml::parse(xml).unwrap(),
+            age: std::time::Duration::ZERO,
+            address: None,
+        }
+    }
+
+    fn side(name: &str, online: bool, values: serde_json::Value) -> LinkSide {
+        LinkSide {
+            record: json!({"name": name, "topic": name.to_lowercase(), "tags": {},
+                           "revoked": false, "online": online.then(|| json!({"transport": "quic"}))}),
+            online,
+            version: env!("CARGO_PKG_VERSION").into(),
+            compat: json!({"status": "ok"}),
+            values: serde_json::from_value(values).unwrap(),
+            down_waiting: if name == "LINK" { 2 } else { 0 },
+        }
+    }
+
+    /// One list of every machine (§SM.7): one on the trust connection alone (its Node's
+    /// health values from its report), one on the link alone, one on both (once, with
+    /// both sides), one only the link has a record of; each with its part of the one
+    /// roll-up.
+    #[test]
+    fn one_list_of_the_trust_connections_and_the_links_machines() {
+        let v = env!("CARGO_PKG_VERSION");
+        let devices = vec![
+            device("tt", "TRUST", true),
+            device("bb", "BOTH", true),
+            device("ll", "LINK", false),
+            device("oo", "GONE", false),
+        ];
+        let reports = vec![
+            report(
+                "tt",
+                &format!(
+                    r#"<idn_node_report name="TRUST" version="{v}"><health>
+                         <value name="health/cpu_percent" value="12.5" time_ms="1000"/>
+                         <value name="health/mem_available_bytes" value="8000000000" time_ms="1000"/>
+                       </health></idn_node_report>"#
+                ),
+            ),
+            report("bb", &format!(r#"<idn_node_report name="BOTH" version="{v}"/>"#)),
+        ];
+        let link = LinkSides::from([
+            ("bb".to_owned(), side("BOTH", true, json!({}))),
+            (
+                "ll".to_owned(),
+                side(
+                    "LINK",
+                    true,
+                    json!({
+                        "health/cpu_percent": {"value": 3.0, "time_ms": 5, "quality": "good"},
+                        "node/restart_needed": {"value": [], "time_ms": 5, "quality": "good"},
+                    }),
+                ),
+            ),
+            ("rr".to_owned(), side("RECOVERED", false, json!({}))),
+        ]);
+        let roll = crate::attention::rollup(
+            &devices,
+            &reports,
+            &link,
+            &crate::attention::own_version(),
+            &serde_json::Value::Null,
+        );
+        let list = super::machine_list(&devices, &reports, &link, &roll["attention"]);
+        let fps: Vec<&str> = list.iter().map(|m| m.fingerprint.as_str()).collect();
+        // By name, each once.
+        assert_eq!(fps, ["bb", "oo", "ll", "rr", "tt"]);
+        let m = |fp: &str| list.iter().find(|m| m.fingerprint == fp).unwrap();
+        // On both: once, with both sides.
+        let both = m("bb");
+        assert_eq!(both.connections, ["trust", "link"]);
+        assert!(both.online && both.node.is_some() && both.link.is_some());
+        assert_eq!(both.compat["status"], "ok");
+        // The trust connection alone: its Node's health values from its report.
+        let trust = m("tt");
+        assert_eq!(trust.connections, ["trust"]);
+        assert!(trust.link.is_none() && trust.compat.is_null());
+        assert_eq!(trust.health["health/cpu_percent"]["value"], 12.5);
+        assert_eq!(trust.health.len(), 2);
+        assert_eq!(trust.version, v);
+        // The link alone: its values, no report.
+        let linked = m("ll");
+        assert_eq!(linked.connections, ["link"]);
+        assert!(linked.online && linked.node.is_none());
+        assert_eq!(linked.health["health/cpu_percent"]["value"], 3.0);
+        assert_eq!(linked.node_values.len(), 1);
+        assert_eq!(linked.down_waiting, 2);
+        assert_eq!(m("tt").down_waiting, 0, "no link: none waiting");
+        assert!(linked.attention.is_empty(), "connected, same version");
+        // Neither: offline, from the same roll-up.
+        let gone = m("oo");
+        assert!(!gone.online && gone.connections.is_empty());
+        assert_eq!(gone.attention[0]["problem"], "offline");
+        // Only the link's record: listed, not enrolled in the site CA.
+        assert_eq!(m("rr").name, "RECOVERED");
+        assert!(!m("rr").online);
+    }
+
+    /// A machine's uptime, age and clock offset moving don't move the status's version;
+    /// a machine going offline does.
+    #[test]
+    fn the_version_ignores_the_running_numbers() {
+        let a = serde_json::json!({
+            "version": 7,
+            "me": {"user": "admin"},
+            "machines": [{"name": "BOOTH", "online": true, "node": {
+                "uptime_s": 61, "cpu_percent": 3.5, "last_seen_s": 4,
+                "clock": {"state": "slave", "offset_ns": "120", "jitter_ns": "310"},
+            }}],
+        });
+        let mut b = a.clone();
+        b["version"] = 8.into();
+        b["me"]["user"] = "operator".into();
+        let n = &mut b["machines"][0]["node"];
+        n["uptime_s"] = 91.into();
+        n["cpu_percent"] = 4.0.into();
+        n["last_seen_s"] = 1.into();
+        n["clock"]["offset_ns"] = "-85".into();
+        n["clock"]["jitter_ns"] = "296".into();
+        assert_eq!(super::version_hash(&a), super::version_hash(&b));
+        b["machines"][0]["online"] = false.into();
+        assert_ne!(super::version_hash(&a), super::version_hash(&b));
+    }
+
+    /// The running numbers alone move the version only once [`super::LIVE_EVERY`] passed
+    /// since the last move (and only if they changed); anything else moves it at once.
+    #[test]
+    fn the_running_numbers_move_the_version_every_ten_seconds() {
+        use super::{LIVE_EVERY, differ_but_version, version_moves};
+        use std::time::Duration;
+        let a = serde_json::json!({"version": 3, "machines": [{"node": {"uptime_s": 61}}]});
+        let b = serde_json::json!({"version": 0, "machines": [{"node": {"uptime_s": 70}}]});
+        let near = LIVE_EVERY - Duration::from_secs(1);
+        assert!(!version_moves(1, 1, near, || differ_but_version(&a, &b)));
+        assert!(version_moves(1, 1, LIVE_EVERY, || differ_but_version(
+            &a, &b
+        )));
+        assert!(!version_moves(1, 1, LIVE_EVERY, || differ_but_version(
+            &a, &a
+        )));
+        assert!(version_moves(1, 2, Duration::ZERO, || false));
+    }
+}

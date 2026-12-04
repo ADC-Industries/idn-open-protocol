@@ -1,0 +1,30 @@
+[package]
+name = "idn-nat"
+version = "0.4.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Getting UDP through NATs: STUN, hole punching from a socket shared with QUIC, port mapping on the router (PCP, NAT-PMP, UPnP IGD), and when a link on a fallback tries QUIC again; spec/extensions/idn-nat.md"
+publish = false
+
+[features]
+default = ["net"]
+# STUN, hole punching and port mapping, with the network crates they need. Without it only
+# `upgrade` is built (std and idn-common): what a phone library takes.
+net = ["dep:idn-open-protocol", "dep:quinn", "dep:tokio", "dep:serde"]
+
+[dependencies]
+idn-common = { path = "../idn-common" }
+# Random nonces and transaction ids. (UPnP IGD's HTTP is its own, `portmap::http`: capped
+# while read, one deadline in all.)
+idn-open-protocol = { path = "../idn-open-protocol", optional = true }
+# Only the socket side: `AsyncUdpSocket` for the shared socket, and quinn's tokio runtime
+# to wrap it. No TLS here; the program that runs QUIC brings its own.
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio"], optional = true }
+tokio = { version = "1", features = ["net", "time", "sync", "macros", "rt"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+# A QUIC endpoint on the shared socket in the tests (`EndpointConfig::default` needs a
+# crypto provider).
+quinn = { version = "0.11", default-features = false, features = ["ring", "runtime-tokio"] }
+tokio = { version = "1", features = ["net", "time", "sync", "macros", "rt-multi-thread"] }

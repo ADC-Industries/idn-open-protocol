@@ -1,0 +1,313 @@
+//! The site the link reaches (idn-node.md §N.43, §N.44): a remembered-site slot of the
+//! Node, the same one its LAN membership uses. One machine, one key (`device.key` in the
+//! Node's state), one slot per site; a slot can hold both the LAN membership and the
+//! link's addresses (one site, reached either way).
+//!
+//! In a slot (`sites/site-N/`) the link reads:
+//! - `ca.crt`, `device.crt`, `crl.der`: the site's CA, this machine's certificate from it
+//!   and the newest revocation list (the trust code's own files, shared with the LAN
+//!   membership);
+//! - `link.json`: the link's addresses (`urls`), this machine's name as the site gave it
+//!   and its tags, written by a token join. A slot joined on the LAN has none; its link
+//!   addresses come from the site's pushed setting `link_urls` instead (§N.43.1), when
+//!   the site gives them.
+//!
+//! [`SiteStore`] is how the link client finds and changes them: the Node's own core in the
+//! service ([`crate::server::NodeCore`], which keeps the slots and which one is active),
+//! or [`Standalone`] for a link client with no Node around it (tests, `idn-fake-machine`).
+
+use idn_open_protocol::trust::pki::KeyFile;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// The link's file in a slot.
+pub const LINK_FILE: &str = "link.json";
+
+/// The active site, as the link needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkSite {
+    /// Its slot (`site-N`).
+    pub slot: String,
+    /// The link's addresses (`idn://`, `wss://`, `ws://`); empty: the site gives this
+    /// machine no link (a LAN-only membership).
+    pub urls: Vec<String>,
+    /// The site's CA (DER).
+    pub ca: Vec<u8>,
+    /// This machine's certificate from it (DER).
+    pub cert: Vec<u8>,
+    /// The newest revocation list kept (DER; empty: none).
+    pub crl: Vec<u8>,
+    /// This machine's name as the site gave it (its certificate's).
+    pub name: String,
+    /// The tags the site gave this machine.
+    pub tags: BTreeMap<String, String>,
+}
+
+impl LinkSite {
+    /// The same site reached the same way (the revocation list aside, which changes on
+    /// its own without a new connection).
+    pub fn same_link(&self, other: &LinkSite) -> bool {
+        self.slot == other.slot
+            && self.urls == other.urls
+            && self.ca == other.ca
+            && self.cert == other.cert
+    }
+}
+
+/// What a token join brought (idn-site-manager.md §SM.4.4): written into a slot by [`SiteStore::join`].
+#[derive(Debug, Clone)]
+pub struct Joined {
+    /// The site's CA (DER).
+    pub ca: Vec<u8>,
+    /// This machine's certificate (DER), checked to be for its key, from that CA.
+    pub cert: Vec<u8>,
+    /// The site's revocation list (DER; may be empty).
+    pub crl: Vec<u8>,
+    /// The link's addresses (the token's).
+    pub urls: Vec<String>,
+    /// This machine's name as the site gave it.
+    pub name: String,
+    /// The site's name, when its answer gave one.
+    pub site_name: Option<String>,
+    /// The tags the site gave this machine.
+    pub tags: BTreeMap<String, String>,
+}
+
+/// `link.json` in a slot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct LinkFile {
+    #[serde(default)]
+    urls: Vec<String>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
+}
+
+/// Called just before the active site is left, while its link is still up (the link
+/// tells the Site Manager, §N.43.3).
+pub type OnLeave = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// The link as it is now, for the Node's status and its sites (§N.43.1): the slot it
+/// reaches and whether it is connected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkNow {
+    /// The slot (`site-N`) whose site the link reaches.
+    pub slot: String,
+    /// Connected to its Site Manager now (false: connecting, or waiting to try again).
+    pub connected: bool,
+    /// `quic` or `websocket`, while connected.
+    pub transport: Option<&'static str>,
+    /// Why the last attempt failed, while not connected.
+    pub error: Option<String>,
+}
+
+/// Reads the link's state: `None` while it has no site with link addresses.
+pub type LinkState = std::sync::Arc<dyn Fn() -> Option<LinkNow> + Send + Sync>;
+
+/// Where the link's site comes from and goes to.
+pub trait SiteStore: Send + Sync {
+    /// The machine's key (one for every site).
+    fn key(&self) -> &KeyFile;
+    /// The active site, when one is active and its slot holds a certificate.
+    fn active(&self) -> Option<LinkSite>;
+    /// A token join's result kept in a slot (the same site's slot if this machine has
+    /// one, else a new one) and made the active site; returns the slot.
+    fn join(&self, j: &Joined) -> io::Result<String>;
+    /// A newer revocation list for `slot`, kept for the next connections.
+    fn keep_crl(&self, slot: &str, der: &[u8]);
+    /// Leaves the active site (its slot forgotten), calling the [`OnLeave`] set first.
+    fn leave(&self) -> io::Result<()>;
+    /// Whether this machine may join a site by token now; why not, else (a machine its
+    /// site locked, or one that runs its site's Site Manager). Asked before the token is
+    /// used: a join the Node then refuses would have spent it.
+    fn may_join(&self) -> io::Result<()> {
+        Ok(())
+    }
+    /// What to call just before the active site is left (however it is left).
+    fn set_on_leave(&self, _f: OnLeave) {}
+    /// How to read the link's state (its slot, connected or not), for the store's own
+    /// status.
+    fn set_link_state(&self, _f: LinkState) {}
+    /// Remote support (§N.48), once the modules run: the store hands it the remote-support
+    /// requests that come over the trust connection (idn-site-manager.md §SM.10.7).
+    fn set_remote_support(&self, _r: std::sync::Weak<crate::link::remote::Remote>) {}
+    /// Puts the Node's keys of the settings document (`node.toml`, §N.45) in force as a
+    /// change made on this machine, and saves them there: each key given set, the others
+    /// as they are, all checked before any is taken. `Ok(false)`: no Node holds them here
+    /// (the caller writes them to the file as given).
+    fn set_node_settings(&self, _part: &toml::Table) -> io::Result<bool> {
+        Ok(false)
+    }
+}
+
+/// Whether slot folder `dir` has link addresses of its own (`link.json` from a token
+/// join, with at least one address).
+pub fn has_link_file(dir: &Path) -> bool {
+    idn_common::fsutil::load_json::<LinkFile>(&dir.join(LINK_FILE))
+        .ok()
+        .flatten()
+        .is_some_and(|f| !f.urls.is_empty())
+}
+
+/// The id of a CA (the first 16 hex digits of its fingerprint), if it reads.
+pub fn ca_id(ca: &[u8]) -> Option<String> {
+    let a = idn_open_protocol::trust::pki::Anchor::new(ca.to_vec()).ok()?;
+    Some(a.ca_id().to_owned())
+}
+
+/// Reads the link's view of slot folder `dir` (named `slot`): `None` without a
+/// certificate. `fallback_urls`: the addresses when the slot has no `link.json` (a LAN
+/// membership the site gave link addresses by its pushed settings).
+pub fn read_slot(dir: &Path, slot: &str, fallback_urls: Vec<String>) -> Option<LinkSite> {
+    let ca = std::fs::read(dir.join("ca.crt")).ok()?;
+    let cert = std::fs::read(dir.join("device.crt")).ok()?;
+    let crl = std::fs::read(dir.join("crl.der")).unwrap_or_default();
+    let file = idn_common::fsutil::load_json::<LinkFile>(&dir.join(LINK_FILE))
+        .ok()
+        .flatten();
+    let (urls, name, tags) = match file {
+        Some(f) => (
+            if f.urls.is_empty() {
+                fallback_urls
+            } else {
+                f.urls
+            },
+            f.name,
+            f.tags,
+        ),
+        None => (fallback_urls, String::new(), BTreeMap::new()),
+    };
+    // The certificate's own name when the site gave none here.
+    let name = if name.is_empty() {
+        idn_open_protocol::trust::pki::Anchor::new(ca.clone())
+            .and_then(|a| a.verify_with(&cert, false))
+            .map(|i| i.name)
+            .unwrap_or_default()
+    } else {
+        name
+    };
+    Some(LinkSite {
+        slot: slot.to_owned(),
+        urls,
+        ca,
+        cert,
+        crl,
+        name,
+        tags,
+    })
+}
+
+/// Writes a token join into slot folder `dir`: this machine's key put there first (the
+/// trust code checks the certificate against the key in the folder), the CA and
+/// certificate through the trust code ([`idn_open_protocol::trust::install_issued`]: signed
+/// by that CA, for this key), the revocation list, and `link.json`.
+pub fn write_slot(dir: &Path, key_file: &Path, j: &Joined) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let _ = idn_common::fsutil::private_dir(dir);
+    let key = std::fs::read(key_file)?;
+    let in_slot = dir.join("device.key");
+    if std::fs::read(&in_slot).ok().as_deref() != Some(key.as_slice()) {
+        idn_open_protocol::trust::pki::write_private(&in_slot, &key)?;
+    }
+    idn_open_protocol::trust::install_issued(dir, &j.ca, &j.cert)?;
+    if j.crl.is_empty() {
+        let _ = std::fs::remove_file(dir.join("crl.der"));
+    } else {
+        idn_open_protocol::trust::pki::write_private(&dir.join("crl.der"), &j.crl)?;
+    }
+    let f = LinkFile {
+        urls: j.urls.clone(),
+        name: j.name.clone(),
+        tags: j.tags.clone(),
+    };
+    idn_common::fsutil::write_atomic(
+        &dir.join(LINK_FILE),
+        &serde_json::to_vec_pretty(&f).map_err(idn_common::err::other)?,
+    )
+}
+
+/// Keeps a newer revocation list in slot folder `dir`.
+pub fn write_crl(dir: &Path, der: &[u8]) {
+    let path = dir.join("crl.der");
+    // Not kept: the newer list holds for this connection only; the next start reads the
+    // older one until the Site Manager sends it again.
+    if let Err(e) = idn_open_protocol::trust::pki::write_private(&path, der) {
+        idn_open_protocol::log::log(&format!(
+            "link: the revocation list wasn't kept ({}): {e}",
+            path.display()
+        ));
+    }
+}
+
+/// A link client with no Node around it (tests, `idn-fake-machine`): its folder laid out
+/// as a Node's state with one remembered site, always active once joined (`device.key`,
+/// `sites/site-1/`). A token join replaces that site.
+pub struct Standalone {
+    dir: PathBuf,
+    key: KeyFile,
+    on_leave: std::sync::Mutex<Option<OnLeave>>,
+}
+
+/// The one slot of a [`Standalone`].
+const STANDALONE_SLOT: &str = "site-1";
+
+impl Standalone {
+    /// On folder `dir` (made if missing; its key made on first use).
+    pub fn open(dir: &Path) -> io::Result<Standalone> {
+        std::fs::create_dir_all(dir)?;
+        let key = KeyFile::load_or_create(&dir.join("device.key"))?;
+        Ok(Standalone {
+            dir: dir.to_owned(),
+            key,
+            on_leave: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn slot_dir(&self) -> PathBuf {
+        self.dir.join("sites").join(STANDALONE_SLOT)
+    }
+}
+
+impl SiteStore for Standalone {
+    fn key(&self) -> &KeyFile {
+        &self.key
+    }
+
+    fn active(&self) -> Option<LinkSite> {
+        read_slot(&self.slot_dir(), STANDALONE_SLOT, Vec::new())
+    }
+
+    fn join(&self, j: &Joined) -> io::Result<String> {
+        let d = self.slot_dir();
+        let _ = std::fs::remove_dir_all(&d);
+        write_slot(&d, &self.dir.join("device.key"), j)?;
+        Ok(STANDALONE_SLOT.to_owned())
+    }
+
+    fn keep_crl(&self, slot: &str, der: &[u8]) {
+        if slot == STANDALONE_SLOT {
+            write_crl(&self.slot_dir(), der);
+        }
+    }
+
+    fn set_on_leave(&self, f: OnLeave) {
+        *idn_common::sync::LockOk::lock_ok(&self.on_leave) = Some(f);
+    }
+
+    fn leave(&self) -> io::Result<()> {
+        let f = idn_common::sync::LockOk::lock_ok(&self.on_leave).clone();
+        if let Some(f) = f
+            && self.active().is_some()
+        {
+            f();
+        }
+        match std::fs::remove_dir_all(self.slot_dir()) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}

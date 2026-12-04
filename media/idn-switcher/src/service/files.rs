@@ -1,0 +1,363 @@
+//! Files: where recordings go, pictures and lists read from files, slideshows' pictures,
+//! and waiting for a change of the state.
+
+use super::*;
+
+/// The recordings folder: Videos\IDN Recordings in the user's home (`None` without a
+/// home). Started from the Start menu, the switcher runs in its install folder, which it
+/// can't write (and the file would be hard to find there).
+pub(super) fn recordings_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|home| {
+        std::path::PathBuf::from(home)
+            .join("Videos")
+            .join("IDN Recordings")
+    })
+}
+
+/// Why a local file or folder is refused (§S.17a).
+pub(super) fn not_allowed(name: &str) -> String {
+    format!("{name}: not in the switcher's media, recordings or files folder")
+}
+
+/// The folders local files and folders may be in (§S.17a): `fixed` (the switcher's own
+/// folder, the media folder known at its start, the recordings folder) and the Node's
+/// media folder as it is now (it may have been moved since).
+pub(super) fn allowed_roots(
+    fixed: &[std::path::PathBuf],
+    node: Option<&idn_open_protocol::node::Node>,
+) -> Vec<std::path::PathBuf> {
+    let mut roots = fixed.to_vec();
+    if let Some(m) = node.and_then(|n| n.media_dir().ok())
+        && !roots.contains(&m)
+    {
+        roots.push(m);
+    }
+    roots
+}
+
+/// `p` (absolute) if it is inside one of `roots` (§S.17a): a file or folder there is
+/// resolved (links followed, `..` gone) and must end inside; one not there yet (a
+/// slideshow's picture, read when shown) must have its nearest existing folder inside and
+/// nothing but plain names below that. Anything else there (a device, a dangling link) is
+/// refused. (Consistency round 2026-12-02: any absolute path was taken.)
+pub(super) fn within(
+    roots: &[std::path::PathBuf],
+    p: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    use idn_common::fsutil::{dir_inside, file_inside, on_network};
+    // (A network path refused before it is touched: Windows would connect and offer the
+    // user's credentials.)
+    if !p.is_absolute() || on_network(p) {
+        return None;
+    }
+    if p.symlink_metadata().is_ok() {
+        return file_inside(roots, p, None).or_else(|| dir_inside(roots, p, None));
+    }
+    let mut base = p.parent();
+    while let Some(b) = base {
+        if b.symlink_metadata().is_ok() {
+            break;
+        }
+        base = b.parent();
+    }
+    let base = base?;
+    let tail = p.strip_prefix(base).ok()?;
+    if tail
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(dir_inside(roots, base, None)?.join(tail))
+}
+
+/// Where a recording goes (§S.7): a name without a folder, or a relative path, in the
+/// recordings folder (made if missing; without a home, the switcher's `files` folder); any
+/// file only inside the allowed folders `roots` (the recordings, media or switcher's
+/// folder), its folder existing there (consistency round 2026-12-02: any absolute path,
+/// and relative ones with `..`, were written).
+/// A name already taken gets " (2)", " (3)", … before its extension: the muxer opened
+/// it for writing and an earlier recording of the same name was lost (deep bug run
+/// 2026-11-09).
+#[cfg(feature = "ffmpeg")]
+pub(super) fn recording_path(
+    f: &str,
+    roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    let p = std::path::Path::new(f.trim());
+    if p.as_os_str().is_empty() {
+        return Err("file: a .mp4 or .mkv path".into());
+    }
+    // (Without a home: the switcher's own files' folder, never its folder itself, which
+    // holds its credentials; bug run R.)
+    let base = recordings_dir().unwrap_or_else(|| files_dir_in(&state_dir()));
+    if !p.is_absolute() {
+        // Its folder below the recordings folder made, for plain names only.
+        let plain = p
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        let dir = match p.parent() {
+            Some(d) if plain => base.join(d),
+            _ => base.clone(),
+        };
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut roots = roots.to_vec();
+    if !roots.contains(&base) {
+        roots.push(base.clone());
+    }
+    idn_common::fsutil::new_file_inside(&roots, p, Some(&base))
+        .map(free_name)
+        .ok_or_else(|| not_allowed(f))
+}
+
+#[cfg(feature = "ffmpeg")]
+pub(super) fn free_name(p: std::path::PathBuf) -> std::path::PathBuf {
+    // Each name is taken by making its file (empty, the recording writes over it): two
+    // recordings started together found the same name free and one overwrote the other.
+    let take = |c: &std::path::Path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(c)
+            .is_ok()
+    };
+    if take(&p) {
+        return p;
+    }
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = p
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    (2..10_000)
+        .map(|n| p.with_file_name(format!("{stem} ({n}){ext}")))
+        .find(|c| take(c))
+        .unwrap_or(p)
+}
+
+/// A recording's folder (its disk is watched), or `None` for a stream.
+#[cfg(feature = "ffmpeg")]
+pub(super) fn recording_dir(target: &str) -> Option<std::path::PathBuf> {
+    if target.contains("://") {
+        return None;
+    }
+    let p = std::path::Path::new(target);
+    Some(match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    })
+}
+
+/// A picture file, by its name: shown as a still, not played.
+#[cfg(feature = "ffmpeg")]
+/// A picture file read whole (any size, its alpha kept).
+#[cfg(feature = "ffmpeg")]
+pub(super) fn load_picture(path: &str) -> Result<Frame, String> {
+    let p = idn_ffmpeg::player::still(path).map_err(|e| e.to_string())?;
+    Ok(Frame {
+        width: p.width,
+        height: p.height,
+        y: p.planes[0].data.clone(),
+        cb: p.planes[1].data.clone(),
+        cr: p.planes[2].data.clone(),
+        // Its alpha, for a layer keyed over the whole picture.
+        a: p.planes.get(3).map(|a| a.data.clone()),
+        coefs: None,
+        gpu: None,
+    })
+}
+
+/// A list's items from the API's JSON: `items` (paths, or `{"path", "seconds"}`) and
+/// `folder` (its videos, sound files and pictures, by name), a picture's `seconds`.
+#[cfg(feature = "ffmpeg")]
+pub(super) fn list_items(
+    v: &Value,
+    media: &Media,
+) -> Result<Vec<idn_ffmpeg::player::ListItem>, String> {
+    let made = list_made(v, media)?;
+    made["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|i| {
+            Ok(idn_ffmpeg::player::ListItem {
+                // A relative or library name: the file it points to (§S.18).
+                path: media.resolve(i["path"].as_str().unwrap_or_default())?,
+                seconds: i["seconds"].as_f64().unwrap_or(5.0) as f32,
+            })
+        })
+        .collect()
+}
+
+/// A list as kept: its items each `{"path", "seconds"}` (a folder read now; `from`: files
+/// separated by `|`, or a folder), `loop`, `shuffle`.
+pub(super) fn list_made(v: &Value, media: &Media) -> Result<Value, String> {
+    let secs = v["seconds"].as_f64().unwrap_or(5.0).clamp(0.1, 3600.0);
+    let mut items: Vec<Value> = v["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| match i {
+            Value::String(p) => Some(json!({"path": p, "seconds": secs})),
+            o if o["path"].is_string() => Some(json!({
+                "path": o["path"],
+                "seconds": o["seconds"].as_f64().unwrap_or(secs).clamp(0.1, 3600.0),
+            })),
+            _ => None,
+        })
+        .collect();
+    // `from`: files separated by `|`, or a folder (one name that is a folder, or has no
+    // extension: "Easter.2026" is a folder when there is one).
+    let (files, from_dir) = v["from"].as_str().map_or((Vec::new(), None), |f| {
+        rules::split_from(f, |p| !media.is_dir(p) && rules::has_extension(p))
+    });
+    items.extend(
+        files
+            .into_iter()
+            .map(|p| json!({"path": p, "seconds": secs})),
+    );
+    for folder in v["folder"].as_str().into_iter().chain(from_dir.as_deref()) {
+        if folder.starts_with("library:") {
+            return Err(
+                "a list from the library: give its items (library:FOLDER/FILE each)".into(),
+            );
+        }
+        // A folder named inside the media folder keeps its items' names so too.
+        let relative = !std::path::Path::new(folder).is_absolute();
+        let is_media = |p: &str| {
+            let p = p.to_ascii_lowercase();
+            is_picture(&p)
+                || [
+                    ".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi", ".mpg", ".mpeg", ".ts",
+                    ".mxf", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg",
+                ]
+                .iter()
+                .any(|e| p.ends_with(e))
+        };
+        let mut found: Vec<String> = media
+            .listing(folder)?
+            .into_iter()
+            .map(|e| {
+                if relative {
+                    format!(
+                        "{}/{}",
+                        folder.trim_end_matches(['/', '\\']),
+                        e.file_name().to_string_lossy()
+                    )
+                } else {
+                    e.path().to_string_lossy().into_owned()
+                }
+            })
+            .filter(|p| is_media(p))
+            .collect();
+        found.sort_by_key(|p| p.to_lowercase());
+        items.extend(
+            found
+                .into_iter()
+                .map(|p| json!({"path": p, "seconds": secs})),
+        );
+    }
+    if items.len() > 1000 {
+        return Err("a list: at most 1000 items".into());
+    }
+    Ok(json!({
+        "items": items,
+        "loop": v["loop"].as_bool().unwrap_or(true),
+        "shuffle": v["shuffle"].as_bool().unwrap_or(false),
+    }))
+}
+
+/// A slideshow from the API's JSON: `pictures` (files) or `folder` (its pictures, by name)
+/// or `from` (files separated by `|`, or a folder), `every` and `fade` seconds, `loop`,
+/// `shuffle`. Names are read as a file input's ([`Media::resolve`]: a name without a
+/// folder of its own in the media folder, no "..", a full path only inside the allowed
+/// folders), and kept so (a folder's pictures by
+/// `FOLDER/NAME` when the folder was named inside the media folder), as lists keep theirs.
+pub(super) fn slideshow_from_json(v: &Value, media: &Media) -> Result<Slideshow, String> {
+    let mut pictures: Vec<String> = v["pictures"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str().map(str::to_owned))
+        .collect();
+    // `from`: files separated by `|`, or a folder (one name that is a folder, or isn't a
+    // picture's).
+    let (files, from_dir) = v["from"].as_str().map_or((Vec::new(), None), |f| {
+        rules::split_from(f, |p| !media.is_dir(p) && is_picture(p))
+    });
+    pictures.extend(files);
+    // (Inside the allowed folders, no "..": checked now, and again as each is read.)
+    for p in &pictures {
+        media.resolve(p)?;
+    }
+    for folder in v["folder"].as_str().into_iter().chain(from_dir.as_deref()) {
+        if folder.starts_with("library:") {
+            return Err(
+                "a slideshow from the library: give its pictures (library:FOLDER/FILE each)".into(),
+            );
+        }
+        let relative = !std::path::Path::new(folder).is_absolute();
+        let mut found: Vec<String> = media
+            .listing(folder)?
+            .into_iter()
+            .map(|e| {
+                if relative {
+                    format!(
+                        "{}/{}",
+                        folder.trim_end_matches(['/', '\\']),
+                        e.file_name().to_string_lossy()
+                    )
+                } else {
+                    e.path().to_string_lossy().into_owned()
+                }
+            })
+            .filter(|p| is_picture(p))
+            .collect();
+        found.sort_by_key(|p| p.to_lowercase());
+        pictures.extend(found);
+    }
+    if pictures.is_empty() {
+        return Err("slideshow: no pictures (give pictures or a folder of them)".into());
+    }
+    Ok(Slideshow {
+        pictures,
+        every: v["every"].as_f64().unwrap_or(5.0) as f32,
+        fade: v["fade"].as_f64().unwrap_or(1.0) as f32,
+        looped: v["loop"].as_bool().unwrap_or(true),
+        shuffle: v["shuffle"].as_bool().unwrap_or(false),
+    })
+}
+
+pub(super) fn is_picture(path: &str) -> bool {
+    [
+        ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp",
+    ]
+    .iter()
+    .any(|e| path.to_ascii_lowercase().ends_with(e))
+}
+
+/// Waits up to `max` for the switcher's state to really change past `version` (its
+/// [`state_version`](crate::Switcher::state_version): the timers' seconds don't count, so
+/// a watcher of real changes doesn't build the state again each second while a timer
+/// runs), without holding the service between short waits (a host's drop of it isn't held
+/// up, nor run on a background thread): the state version now, or `None` once the service
+/// is gone.
+pub(super) fn wait_change_weak(
+    service: &std::sync::Weak<Service>,
+    version: u64,
+    max: Duration,
+) -> Option<u64> {
+    let end = Instant::now() + max;
+    loop {
+        let sw = service.upgrade()?.sw.clone();
+        let left = end.saturating_duration_since(Instant::now());
+        let v = sw.wait_state_change(version, left.min(Duration::from_millis(250)));
+        if v != version || left.is_zero() {
+            return Some(v);
+        }
+    }
+}

@@ -1,0 +1,51 @@
+#!/bin/bash
+# Inside the builder (installer/linux/build/build.sh starts it): the Linux release's
+# programs, against Debian 12's C library and the bundled FFmpeg (/ffmpeg), into /target.
+# The programs look for FFmpeg beside them first ($ORIGIN/../lib).
+set -euo pipefail
+cd /src
+export FFMPEG_DIR=/ffmpeg Vulkan_INCLUDE_DIR=/vulkan-include
+export CARGO_TARGET_DIR=/target IDN_BUILD="$IDN_BUILD" IDN_BUILD_DATE="$IDN_BUILD_DATE"
+# DT_RPATH, not RUNPATH (--disable-new-dtags): RUNPATH serves only a program's own
+# libraries, so libavcodec's libswresample was looked for on the system (idn-session,
+# which doesn't load it itself, found none on a clean Debian 12).
+# $ORIGIN/lib too: the lab's handoff has the programs and lib/ in one folder.
+export RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN/../lib:\$ORIGIN/lib -C link-arg=-Wl,--disable-new-dtags"
+# As package.sh: the GPU programs in a cargo run of their own (wgpu stays out of the rest).
+# Not here: the OBS plugin (it links each system's own OBS and FFmpeg).
+# The Site Manager (and the Node that runs one) with the Postgres store (idn-store.md
+# §ST.10): a site may keep it in an application's database.
+REST=(--workspace --exclude idn-switcher --exclude idn-display --exclude idn-ffmpeg
+  --exclude idn-obs --exclude idn-obs-loader --features idn-site-manager/postgres)
+GPU=(-p idn-switcher -p idn-display -p idn-ffmpeg --features idn-ffmpeg/gpu,idn-ffmpeg/sound)
+cargo build --locked --release "${REST[@]}"
+cargo build --locked --release "${GPU[@]}"
+# The lab's tools (the handoff), with the same packages and features as above, so only
+# they are compiled; one that doesn't build is left out, not the build.
+cargo build --locked --release "${REST[@]}" --example avsync --example stream_log \
+  --example beep_offset --example audio_chain --example mqtt --example mqtt_watch \
+  --example modbus_sim || echo "lab tools: some left out" >&2
+cargo build --locked --release "${GPU[@]}" --example va_gpu_check --example decode_bench \
+  --example compose_bench || echo "lab tools (GPU): some left out" >&2
+cargo build --locked --release -p idn-open-protocol --features gpu --example gpu_recv \
+  || echo "lab tools: gpu_recv left out" >&2
+# The Node with the SQL module's ODBC (unixODBC, libodbc2); the helper with remote
+# support's real screen capture (FFmpeg, from lib/). Each in a run of its own, so the Node
+# doesn't link FFmpeg (as on Windows) and the helper not libodbc.
+cargo build --locked --release -p idn-node --features odbc --bin idn-node
+cargo build --locked --release -p idn-node --features capture --bin idn-session
+# What the programs need of the system, by Debian's names (Ubuntu's renamed libraries
+# provide them): dpkg-shlibdeps over our programs. Not over FFmpeg's libraries: BtbN's
+# need only glibc 2.28, but call a few of its private resolver functions, for which dpkg
+# would pin glibc to exactly this version (test.sh checks they load on each system).
+mkdir -p /target/work/debian && cd /target/work
+printf 'Source: idn\n\nPackage: idn\nArchitecture: amd64\n' > debian/control
+printf '%s\n' 'libavcodec 62 idn' 'libavformat 62 idn' 'libavutil 60 idn' \
+  'libswscale 9 idn' 'libswresample 6 idn' > debian/shlibs.local
+R=/target/release
+# idn-release brings libpcsclite1 (its YubiKey over PC/SC).
+dpkg-shlibdeps -O -xidn -l/ffmpeg/lib $R/idn $R/idn-node $R/idn-session $R/idn-codec \
+  $R/idn-switcher $R/idn-plugin-host $R/idn-display $R/idn-aoip $R/idn-site-manager \
+  $R/idn-release $R/libidn_audio_plugins.so $R/libidn_asio.so 2>/target/work/shlibdeps.log \
+  | sed 's/^shlibs:Depends=//' > $R/DEPENDS.txt || { cat /target/work/shlibdeps.log; exit 1; }
+echo "DEPENDS.txt: $(cat $R/DEPENDS.txt)"

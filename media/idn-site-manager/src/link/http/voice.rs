@@ -1,0 +1,48 @@
+//! IDN Voice for a Site Manager that is the link component alone (a sidecar with
+//! `IDN_VOICE=on`): the one Voice ([`crate::voice`]) started with this Site Manager's
+//! users, audit, broker and API key, held by it, its routes at `/voice`.
+
+use super::App;
+use crate::link::server::SiteManager;
+use std::sync::Arc;
+
+/// Voice's caller check and audit for Site Manager `sm`, holding it weakly (Voice is held
+/// by it): the API key `key`, named keys and access tokens; the link's audit.
+pub(crate) fn hooks(
+    sm: &SiteManager,
+    key: Arc<String>,
+) -> (crate::voice::Caller, crate::voice::Audit) {
+    let weak = sm.downgrade();
+    let caller: crate::voice::Caller = Arc::new(move |h: &axum::http::HeaderMap| {
+        super::caller(&weak.upgrade()?, &key, h)
+    });
+    let weak = sm.downgrade();
+    let audit: crate::voice::Audit =
+        Arc::new(move |who: &str, action: &str, detail: serde_json::Value| {
+            if let Some(sm) = weak.upgrade() {
+                sm.audit(who, "", action, detail);
+            }
+        });
+    (caller, audit)
+}
+
+/// Starts Voice and gives its routes; `None` if it can't start (logged).
+pub(super) fn start(app: &App) -> Option<axum::Router> {
+    let sm = &app.sm;
+    let (caller, audit) = hooks(sm, app.key.clone());
+    let running = crate::voice::start(crate::voice::Parts {
+        dir: sm.data_dir().to_owned(),
+        users: sm.site_users().clone(),
+        logins: Arc::new(idn_open_protocol::web::Logins::default()),
+        broker: Some(sm.broker().clone()),
+        backend: Some(sm.backend().clone()),
+        caller: Some(caller),
+        sessions: None,
+        audit,
+        trust: app.trust.clone(),
+        api_port: None,
+    })?;
+    let routes = running.router();
+    sm.hold_voice(running);
+    routes
+}

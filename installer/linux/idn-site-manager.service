@@ -1,0 +1,30 @@
+# IDN Site Manager as a systemd service (spec/extensions/idn-site-manager.md §SM.2.1): a
+# sample for the package that carries it (docs/LINUX-COMPONENTS.md); set ExecStart's path
+# to where it installs the program. Its settings are in /etc/idn-site-manager.env, the
+# site in /var/lib/idn-site-manager.
+[Unit]
+Description=IDN Site Manager
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Environment=IDN_DATA=/var/lib/idn-site-manager
+EnvironmentFile=-/etc/idn-site-manager.env
+ExecStart=/usr/bin/idn-site-manager --trust-dir /var/lib/idn-site-manager $IDN_SITE_MANAGER_ARGS
+StandardInput=null
+Restart=always
+RestartSec=5
+# Its own user (made by systemd), its data folder its own.
+DynamicUser=yes
+StateDirectory=idn-site-manager
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# Every port is above 1024; nothing else is needed.
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

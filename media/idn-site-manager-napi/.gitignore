@@ -1,0 +1,3 @@
+# Built addons and release tarballs (scripts/build-napi.sh); never committed.
+*.node
+dist/

@@ -1,0 +1,19 @@
+[package]
+name = "idn-pin"
+description = "The pinned-certificate TLS check of IDN's phone-side libraries (idn-iem's receiver, idn-voice-client): rustls and ring only"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version = "0.4.0"
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+# Nothing of IDN's own, as the libraries that use it: every dependency builds for
+# aarch64-linux-android with the NDK.
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+webpki-roots = "1"

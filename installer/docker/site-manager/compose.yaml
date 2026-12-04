@@ -1,0 +1,44 @@
+# IDN Site Manager as a compose stack (or a Komodo stack). One per site. Back up the
+# volume: it holds the site's CA, its machines and users.
+#
+# On the site's own network the Site Manager is found by mDNS, which a container only
+# takes part in with the host's network (network_mode: host, Linux only). Elsewhere (a
+# VPS, Docker Desktop), publish the ports below, add --no-announce and give the Nodes its
+# address, or let machines reach it over the link (a tunnel to port 8080, QUIC on 29206).
+services:
+  idn-site-manager:
+    # docker build -f installer/docker/site-manager/Dockerfile -t idn-site-manager .
+    # (never pulled from a registry; IDN_SITE_MANAGER_IMAGE names another tag)
+    image: ${IDN_SITE_MANAGER_IMAGE:-idn-site-manager:latest}
+    pull_policy: never
+    restart: unless-stopped
+    network_mode: host            # mDNS on the site's network; else the ports below
+    # ports:
+    #   - "29202:29202"           # the LAN API (https, /api/v1/)
+    #   - "5959:5959"             # the discovery server and the site's trust connections
+    #   - "8080:8080"             # HTTP: the link API (/api/), the WebSocket link, /mqtt
+    #   - "29206:29206/udp"       # the machines' link over QUIC
+    #   - "29203:29203"           # Voice over HTTPS
+    #   - "29203:29203/udp"       # Voice over IDN's link (QUIC)
+    #   - "29207:29207/udp"       # Voice's calls
+    #   - "1883:1883"             # MQTT, when the broker is on
+    # command: ["--no-announce"]  # added to --trust-dir /data off the site's network
+    # Nothing written but /data and /tmp; no root, no extra privileges.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    volumes:
+      - idn-site:/data
+    environment:
+      # The LAN API's site password, from your shell or an .env file beside this one
+      # (IDN_SITE_PASSWORD=...): compose stops if it isn't set. Applied at each start.
+      IDN_SITE_PASSWORD: "${IDN_SITE_PASSWORD:?set IDN_SITE_PASSWORD (the site password) first}"
+      # What enrolment tokens tell machines (the tunnel's hostname; QUIC if forwarded):
+      # IDN_PUBLIC_URLS: "wss://idn.example.com/idn/link,idn://idn.example.com:29206"
+      # The site's MQTT broker (off until set here or on the API):
+      # IDN_MQTT: "0.0.0.0:1883"
+      # IDN_API_KEY: set it, or read the generated one from /data/api.key
+volumes:
+  idn-site:

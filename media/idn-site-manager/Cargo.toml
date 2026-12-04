@@ -1,0 +1,50 @@
+[package]
+name = "idn-site-manager"
+description = "IDN Site Manager: the site's authority, its API, its machines on the LAN and over the link, its updates (spec/extensions/idn-site-manager.md)"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version = "0.4.0"
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+# The Site Manager on its own (a server, a VPS, a container), a sidecar or tenants.
+[[bin]]
+name = "idn-site-manager"
+path = "src/bin/idn-site-manager.rs"
+test = false
+
+[features]
+# The Site Manager's store in an application's Postgres instead of site.redb
+# (spec/extensions/idn-store.md §ST.10; IDN_STORE=postgres://…). Off by default; the
+# sidecar's image turns it on.
+postgres = ["idn-store/postgres"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# The typed commands' JSON schema (GET /api/v1/schema).
+schemars = "1"
+idn-open-protocol = { path = "../../core/idn-open-protocol" }
+idn-common = { path = "../../core/idn-common" }
+# The site's MQTT broker (§N.33).
+idn-mqtt = { path = "../../core/idn-mqtt" }
+# IDN Voice beside the API (idn-voice.md), and at `/voice` on the link component's HTTP
+# port.
+idn-voice = { path = "../../core/idn-voice" }
+# The link component (src/link): the machine link, its store, NAT traversal.
+idn-link = { path = "../../core/idn-link" }
+idn-store = { path = "../../core/idn-store" }
+idn-nat = { path = "../../core/idn-nat" }
+axum = { version = "0.8", default-features = false, features = ["ws", "tokio", "http1", "json", "query"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "fs", "signal"] }
+futures = "0.3"
+serde_json = "1"
+toml = "0.8"
+# Topic checks for what the link hands the broker (rumqttc's own rules).
+rumqttc = { version = "0.25", default-features = false }
+
+[dev-dependencies]
+# The push channel's test: a WebSocket over TLS, logged in.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["http-client"] }

@@ -1,0 +1,197 @@
+//! A Node's local MQTT endpoint (idn-site-manager.md §SM.6.4): a broker on loopback (and, with a login, on the
+//! plant's network) for the machine's programs and devices, bridged over the link: what
+//! they publish goes up (`idn/<machine>/local/<topic>` at the Site Manager), and what the
+//! application publishes to `idn/<machine>/to/<topic>` comes down and is published here
+//! as `<topic>`. Up, it goes through the outbox: kept on disk while the link is down.
+
+use crate::link::modules::MqttConfig;
+use crate::link::mqtt::{Broker, Hook, Role, bridge_decode, bridge_encode};
+use crate::link::client::LinkClient;
+use std::io;
+use std::path::Path;
+
+/// Where the endpoint listens when `[mqtt] loopback` isn't set: `127.0.0.1:1883`, or
+/// `127.0.0.1:1885` when this Node runs the Site Manager (`[sitemanager] on` in the
+/// settings document `node.toml` of its state folder `state`), whose site broker takes
+/// 1883 on every address (idn-ports.md P.5): on Windows a loopback bind beside it
+/// succeeds and takes the machine's own clients from the site broker.
+pub fn default_loopback(state: &Path) -> &'static str {
+    if runs_site_manager(state) {
+        "127.0.0.1:1885"
+    } else {
+        "127.0.0.1:1883"
+    }
+}
+
+/// `[sitemanager] on` in `state/node.toml` (read only: the Node's own load of the file
+/// sets aside one it can't parse).
+fn runs_site_manager(state: &Path) -> bool {
+    crate::server::Settings::peek(&state.join(crate::server::SETTINGS_FILE))
+        .sitemanager
+        .on
+}
+
+/// How long a `to/` message no device subscribed for is held (`IDN_DOWNLINK_HOLD_DAYS`,
+/// default 7; 0: until taken).
+fn hold_age() -> Option<i64> {
+    let days = idn_common::switches::value("IDN_DOWNLINK_HOLD_DAYS")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(7);
+    (days > 0).then_some(days as i64 * 24 * 3600 * 1000)
+}
+
+/// `f` on this thread, the runtime told first that it may block (a release of held
+/// messages may hold the broker's hold lock a while).
+fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
+/// Publishes the held messages again (a session subscribed), off the runtime's threads.
+async fn release(b: &Broker, hold: Option<i64>) {
+    let b = b.clone();
+    match tokio::task::spawn_blocking(move || b.release_held(hold)).await {
+        Ok(Ok(0)) => {}
+        Ok(Ok(n)) => idn_open_protocol::log::log(&format!("mqtt: {n} held message(s) delivered")),
+        Ok(Err(e)) => idn_open_protocol::log::log(&format!("mqtt: held messages: {e}")),
+        Err(_) => {}
+    }
+}
+
+/// Starts the endpoint; where it listens.
+pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<String> {
+    let rt = crate::link::client::runtime();
+    let _g = rt.enter();
+    let (broker, mut hooks) = Broker::open_as(&state.join("mqtt.redb"), Role::Local)?;
+    let loopback = cfg
+        .loopback
+        .clone()
+        .unwrap_or_else(|| default_loopback(state).into());
+    let l = rt.block_on(tokio::net::TcpListener::bind(&loopback))?;
+    // Everything that can fail before anything runs (bug run B: the loopback endpoint was
+    // up and acknowledging messages nobody took on when the plant's then failed).
+    let plant = match &cfg.listen {
+        Some(addr) => {
+            let (Some(u), Some(p)) = (&cfg.username, &cfg.password) else {
+                return Err(io::Error::other(
+                    "[mqtt] listen needs a username and a password",
+                ));
+            };
+            broker.set_user(u, p)?;
+            Some(rt.block_on(tokio::net::TcpListener::bind(addr))?)
+        }
+        None => None,
+    };
+    let b = broker.clone();
+    rt.spawn(async move {
+        // One failed accept (a client reset before it was taken, too many open
+        // files) isn't the end of the broker: it stopped for good, the panel still
+        // saying it listened (deep bug run 2026-11-09).
+        loop {
+            let (s, from) = match l.accept().await {
+                Ok(x) => x,
+                Err(e) => {
+                    idn_open_protocol::log::log(&format!("mqtt: a connection not taken: {e}"));
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
+            let b = b.clone();
+            tokio::spawn(async move { b.serve_open(s, from.to_string()).await });
+        }
+    });
+    // On the plant's network: with a login only.
+    if let Some(l) = plant {
+        let b = broker.clone();
+        rt.spawn(async move {
+            // One failed accept (a client reset before it was taken, too many open
+            // files) isn't the end of the broker: it stopped for good, the panel still
+            // saying it listened (deep bug run 2026-11-09).
+            loop {
+                let (s, from) = match l.accept().await {
+                    Ok(x) => x,
+                    Err(e) => {
+                        idn_open_protocol::log::log(&format!("mqtt: a connection not taken: {e}"));
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        continue;
+                    }
+                };
+                let b = b.clone();
+                tokio::spawn(async move { b.serve(s, from.to_string()).await });
+            }
+        });
+    }
+    let filters = if cfg.up.is_empty() {
+        vec!["#".to_owned()]
+    } else {
+        cfg.up.clone()
+    };
+    let up = node.clone();
+    let hold = hold_age();
+    let held = broker.clone();
+    rt.spawn(async move {
+        // Held messages too old are forgotten at the start; the rest wait for a subscriber.
+        release(&held, hold).await;
+        while let Some(h) = hooks.recv().await {
+            if matches!(h, Hook::Subscribed) {
+                release(&held, hold).await;
+                continue;
+            }
+            if let Hook::Local { msg: m, saved } = h {
+                if !filters
+                    .iter()
+                    .any(|f| rumqttc::v5::mqttbytes::matches(&m.topic, f))
+                {
+                    continue; // (not going up: acked as before)
+                }
+                let n = up.clone();
+                let payload = bridge_encode(&m);
+                // The device's PUBACK once the outbox (on disk) has it; one it can't take
+                // is an error to the device and said in the log (deep bug run 2026-11-09).
+                let topic = m.topic.clone();
+                let r = tokio::task::spawn_blocking(move || n.send("idn.mqtt", payload)).await;
+                saved.done(matches!(r, Ok(Ok(_))));
+                match r {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => {
+                        idn_open_protocol::log::log(&format!("mqtt: {topic} not sent up: {e}"))
+                    }
+                    Err(e) => {
+                        idn_open_protocol::log::log(&format!("mqtt: {topic} not sent up: {e}"))
+                    }
+                }
+            }
+        }
+    });
+    // A message no device has subscribed for yet is held here, not lost: taken, it is
+    // done at the Site Manager (idn-site-manager.md §SM.6.4).
+    node.set_downlink(move |it| {
+        it.kind == "idn.mqtt"
+            && bridge_decode(&it.payload).is_some_and(|m| match blocking(|| broker.publish_or_hold(&m)) {
+                Ok(true) => {
+                    // (At most one line a second: a plant's setpoints to a device away.)
+                    static SAID: std::sync::Mutex<idn_open_protocol::log::Throttle> =
+                        std::sync::Mutex::new(idn_open_protocol::log::Throttle::new(
+                            std::time::Duration::from_secs(1),
+                        ));
+                    use idn_common::sync::LockOk as _;
+                    SAID.lock_ok().log(
+                        &format!("mqtt: {} held: no device has subscribed for it yet", m.topic),
+                        "held",
+                    );
+                    true
+                }
+                Ok(false) => true,
+                Err(_) => false,
+            })
+    });
+    Ok(format!(
+        "{loopback}{}",
+        cfg.listen
+            .as_ref()
+            .map_or(String::new(), |l| format!(" and {l} (login)"))
+    ))
+}

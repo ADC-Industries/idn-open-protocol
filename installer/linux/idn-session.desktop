@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=IDN session
+Comment=The IDN Node's side in this session: sound, screens and webcams
+Exec=idn-session
+NoDisplay=true
+Terminal=false
+X-GNOME-Autostart-enabled=true

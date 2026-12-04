@@ -1,0 +1,19 @@
+# SHA-256 of the Windows kit's third-party files (build-kit/windows), as the lab tested them
+# (bug round F, F2-8): checked by scripts/setup-windows-kit.sh and scripts/package.sh.
+# A new version of one: replace its line here in the same commit.
+7c742f250dc1355ca4a7ccfbcd07a1b63f53ea46f4e052bce2426d8d324ee90d  obs-win.zip
+40d1d5cee743929ecb19f400c69f0c796ba59a01b65f0785d1545b970f2d6b2f  obs-src.tar.gz
+f117507dc501f2a6c11f9241d8d0c3213846cfad91764361af37befd6b6c523d  ffmpeg-src.tar.gz
+0d9436451c2d772b33428e3fdae9776f071895c335de17283176306fb72651d3  obs33-win.zip
+9fd092511605bbebafe095ea6d38d9e40f34d12f7386e1258372df8be0576eb7  ffmpeg812-src.tar.gz
+0689e2fee0a1c9df8662a59680469f24e2a3ad7ce6bbbcc9284f7a83172bfc59  dxc/x/bin/x64/dxcompiler.dll
+729615317e28dd03907e46f0fc3b5e88f7853cee61d1a1471d2749335516b46f  dxc/x/LICENSE-LLVM.txt
+62ba3a5acc061d880d77b7046ed5d5df2b9be27caa3610d9976928b50c70e627  vad/x/LICENSE.txt
+6f6cc136628ce881de12156a96e70b3b27a991cc52561d79d2f6e7d13df8233e  vad/x/Virtual Audio Driver/VirtualAudioDriver.inf
+646317270884b1052219a1f97c9d455f07dc7ff92beaecf9b79bcbbb855dde7a  vad/x/Virtual Audio Driver/VirtualAudioDriver.sys
+f741cf334fadc0d3d6532b40500375d940dc39be3e0d7c4b9701818ed848f9dd  vad/x/Virtual Audio Driver/virtualaudiodriver.cat
+c2285c867ddc9b88f43b4f8fa2c77a9eec66207166c1217b37353a2ccd62ac03  vdd/x/LICENSE.txt
+c9ca837f57a98fbd43bc416a7f535a95843626e7759eaf85cf0cd7ce334dbb05  vdd/x/VirtualDisplayDriver/MttVDD.dll
+550d211fe481e74dfe3f9d724ed78be48b3a9113405965d683d9373e8d672f5d  vdd/x/VirtualDisplayDriver/MttVDD.inf
+08a0093fc9b2e32b287a6f8a77ca4de0a31830d29fc33d2b13a918dc859468f6  vdd/x/VirtualDisplayDriver/mttvdd.cat
+edb2501d6d5da17f66d15d4b97a6f4a3f0d8963165ac4a6a6259d95118288020  vdd/x/VirtualDisplayDriver/vdd_settings.xml

@@ -1,0 +1,97 @@
+[package]
+name = "idn-node"
+description = "IDN Node: the per-machine service that holds a machine's IDN site identity, with a local API for programs"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version = "0.4.0"
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+[features]
+# Real screen capture for remote support (§N.48): pulls idn-ffmpeg, which links the
+# system's FFmpeg. Off by default so the Node builds without it; the Windows build turns it
+# on. Without it a synthetic backend keeps the protocol and relay working for tests.
+capture = ["dep:idn-ffmpeg"]
+# The SQL module's ODBC (§N.47.6) off Windows: links unixODBC (libodbc). Windows always has
+# it (odbc32). Without it the module runs but says the build has no ODBC.
+odbc = ["dep:odbc-api"]
+# The Postgres store test (tests/link/postgres.rs, `IDN_TEST_POSTGRES`): the Site Manager's
+# store in Postgres, which needs idn-site-manager built with its own Postgres support.
+postgres = ["idn-site-manager/postgres"]
+
+[[test]]
+name = "link"
+path = "tests/link/main.rs"
+
+[dependencies]
+idn-common = { path = "../../core/idn-common" }
+idn-aoip-device = { path = "../../core/idn-aoip-device" }
+# Ctrl+Alt+Del for remote control (R.25): SendSAS, from the service.
+idn-input = { path = "../../core/idn-input" }
+# http-client: updates fetched from the Site Manager (idn-site-manager.md §SM.9).
+idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["http-client"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "macros", "time", "sync", "signal", "fs"] }
+serde = { version = "1", features = ["derive"] }
+schemars = "1"
+serde_json = "1"
+# The link to the Site Manager, its modules and the local API for programs (src/link,
+# idn-node.md §N.44–§N.48).
+idn-link = { path = "../../core/idn-link" }
+idn-nat = { path = "../../core/idn-nat" }
+idn-mqtt = { path = "../../core/idn-mqtt" }
+idn-ffmpeg = { path = "../../core/idn-ffmpeg", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake", "connect"] }
+futures = "0.3"
+bytes = "1"
+axum = { version = "0.8", default-features = false, features = ["ws", "tokio", "http1", "json", "query"] }
+data-encoding = "2"
+rumqttc = { version = "0.25", default-features = false }
+sysinfo = { version = "0.40", default-features = false, features = ["system", "disk", "component"] }
+toml = "0.8"
+regex = "1"
+tokio-modbus = { version = "0.17", default-features = false, features = ["tcp"] }
+odbc-api = { version = "30", optional = true, default-features = false, features = ["odbc_version_3_80"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+# The SQL module's ODBC (odbc32, always there).
+odbc-api = { version = "30", default-features = false, features = ["odbc_version_3_80"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes",
+    # The service and its helpers (the session agent's start after an update, power).
+    "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Threading",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_System_Com",
+    "Win32_System_Registry", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_Environment",
+    # The idn group (group_setup.rs): local groups and their members.
+    "Win32_NetworkManagement_NetManagement",
+    # The bundled drivers (drivers.rs): their root devices, SetupAPI.
+    "Win32_Devices_DeviceAndDriverInstallation",
+    # Remote support over the link (§N.48): SendInput, the clipboard, launching the
+    # desktop helper on the interactive or secure desktop and following it, the chat
+    # window; the SQL module's workers as another account (LogonUser, pipes).
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory",
+    "Win32_System_Ole", "Win32_System_Diagnostics_ToolHelp", "Win32_System_StationsAndDesktops",
+    # Which process holds a TCP socket (link/peer.rs): the desktop worker checked to be the
+    # one launched, the setup commands' port checked to be the service's.
+    "Win32_NetworkManagement_IpHelper",
+] }
+
+[dev-dependencies]
+idn-store = { path = "../../core/idn-store" }
+# The push channel's test (a WebSocket client; tests/host.rs).
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+# The switcher's routed sound needs a Node (tests/routing.rs); without FFmpeg.
+idn-switcher = { path = "../idn-switcher", default-features = false }
+idn-mixer = { path = "../idn-mixer" }
+# The audio plugins' engine (IDN Send / Return) (tests/routing.rs).
+idn-audio-plugins = { path = "../idn-audio-plugins" }
+idn-asio = { path = "../idn-asio" }
+idn-site-manager = { path = "../idn-site-manager" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The link's tests (tests/link): an MQTT client, the Site Manager's link side.
+rumqttc = { version = "0.25", default-features = false }

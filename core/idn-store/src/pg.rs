@@ -1,0 +1,1161 @@
+//! The store over an application's Postgres (spec/extensions/idn-store.md).
+//!
+//! The `postgres` crate's client runs a small runtime of its own and blocks on it, which
+//! panics on a thread that is already inside a tokio runtime, and IDN's servers call their
+//! store from both blocking threads and tokio's workers. So each connection lives on a
+//! thread the store owns, and a transaction's statements are sent to it over a channel and
+//! waited for: the caller blocks (as it did on redb's disk), the runtime is never entered
+//! twice.
+//!
+//! - One writer connection, taken for a whole write transaction (one writer at a time, as
+//!   redb), holding a session advisory lock for its schema: a second program on the same
+//!   schema refuses to start instead of writing beside the first. Being the only
+//!   writer, its transactions run at READ COMMITTED and never conflict, so they never have
+//!   to be retried (SERIALIZABLE would only add retries for conflicts that can't happen).
+//! - [`READERS`] reader connections, each read a REPEATABLE READ, READ ONLY transaction:
+//!   one consistent view, as a redb read transaction is.
+//! - One table, `kv (tbl, k, v)`, keyed by (table name, key bytes): ranges are the primary
+//!   key's index in order (bytea compares as bytes, the order redb sorts in), and a new
+//!   logical table needs no migration.
+//! - TLS as the URL's `sslmode` asks ([`super::pgtls`]), or none over a Unix socket.
+
+use super::files::FileSeen;
+use super::pgtls;
+use idn_common::sync::{CondvarOk as _, LockOk as _};
+use postgres::config::SslMode;
+use postgres::types::ToSql;
+use postgres::{Client, NoTls, Statement};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io;
+use std::ops::Bound;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// Reader connections a store keeps. Most reads are short (a few rows by key), but a long
+/// one (a snapshot's copy, a scan) holds its reader until it ends: four leave the rest of
+/// a server's reads room meanwhile.
+pub const READERS: usize = 4;
+
+/// Connections a store may keep open, what the application budgets for each store
+/// (`max_connections`, a pooler's pool): the writer, the readers, and one more for reads
+/// made inside a write (opened the first time one is).
+pub const CONNECTIONS: usize = READERS + 2;
+
+/// The schema version this build's tables are ([`INIT_SQL`] and the ones after it).
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// The tables' first migration, as the application runs it (in the tenant's schema), or
+/// as the program runs it on start when allowed ([`PgConfig::migrate`]).
+pub const INIT_SQL: &str = include_str!("../migrations/postgres/0001_init.sql");
+
+/// The advisory lock's first number, so the store's locks don't meet an application's own
+/// (the second is the schema's hash). IDN's port block's first number.
+const LOCK_CLASS: i32 = 29200;
+
+/// How long the writer tries for the schema's lock before another program is taken to
+/// hold it: a store just dropped may still hold it while the server ends its session.
+const LOCK_WAIT: Duration = Duration::from_secs(3);
+
+/// How long the writer waits between tries for the schema's lock.
+const LOCK_RETRY: Duration = Duration::from_millis(100);
+
+/// How long the writer keeps trying for the schema's lock when it connects again after
+/// losing its connection: the server may not have seen the old session end yet (a
+/// connection dropped by a NAT on the way is only noticed by keepalives), and the lock
+/// is the writer's own, not another program's.
+const LOCK_WAIT_AGAIN: Duration = Duration::from_secs(180);
+
+/// The longest wait between tries for the lock when connecting again (the waits double
+/// from [`LOCK_RETRY`] up to this).
+const LOCK_RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// TCP keepalives on the store's connections when the URL doesn't set them: a connection
+/// whose other end is gone (a NAT that dropped it) is noticed in about a minute, not the
+/// system's two hours. Idle time before the first probe, the time between probes, and
+/// the probes unanswered before the connection is given up.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const KEEPALIVE_RETRIES: u32 = 3;
+
+/// How long data sent may go unacknowledged before the connection is given up (Linux's
+/// TCP_USER_TIMEOUT), when the URL doesn't say: a statement sent on a dead connection
+/// fails instead of waiting for the system's retransmissions (about 15 minutes).
+const USER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The longest one statement of the writer may run when `IDN_STORE_STATEMENT_TIMEOUT`
+/// doesn't say ([`statement_timeout`]): the store's statements are short, so one this
+/// long is stuck, and it would hold the only writer.
+const STATEMENT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The writer's statement timeout: `IDN_STORE_STATEMENT_TIMEOUT` in seconds (0: none),
+/// else [`STATEMENT_TIMEOUT`].
+fn statement_timeout() -> Option<Duration> {
+    let Some(v) = idn_common::switches::value("IDN_STORE_STATEMENT_TIMEOUT") else {
+        return Some(STATEMENT_TIMEOUT);
+    };
+    match v.trim().parse::<u64>() {
+        Ok(0) => None,
+        Ok(n) => Some(Duration::from_secs(n)),
+        Err(_) => {
+            idn_common::log::log(&format!(
+                "store: IDN_STORE_STATEMENT_TIMEOUT {v:?} is not a number of seconds: using {}",
+                STATEMENT_TIMEOUT.as_secs()
+            ));
+            Some(STATEMENT_TIMEOUT)
+        }
+    }
+}
+
+/// The keepalive and user-timeout defaults set on a connection's config where the URL
+/// left them unset. (The crate's idle time has no "unset": its own default, two hours,
+/// is taken as unset.)
+fn tune_tcp(c: &mut postgres::Config) {
+    if c.get_keepalives_idle() == Duration::from_secs(2 * 60 * 60) {
+        c.keepalives_idle(KEEPALIVE_IDLE);
+    }
+    if c.get_keepalives_interval().is_none() {
+        c.keepalives_interval(KEEPALIVE_INTERVAL);
+    }
+    if c.get_keepalives_retries().is_none() {
+        c.keepalives_retries(KEEPALIVE_RETRIES);
+    }
+    if c.get_tcp_user_timeout().is_none() {
+        c.tcp_user_timeout(USER_TIMEOUT);
+    }
+}
+
+/// How long a connection may take to open when the URL doesn't say.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The program's name to the database when it gives none ([`PgConfig::program`]).
+const PROGRAM: &str = "idn-store";
+
+/// The note that `sslmode` doesn't apply to a Unix socket has been logged (once a run).
+static SOCKET_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The warning about a database reached over the network unchecked, logged once.
+static UNCHECKED_SAID: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Where the store is, in Postgres.
+#[derive(Clone)]
+pub struct PgConfig {
+    url: String,
+    schema: String,
+    migrate: bool,
+    program: String,
+}
+
+impl std::fmt::Debug for PgConfig {
+    /// Never the URL: it may hold a password.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgConfig")
+            .field("schema", &self.schema)
+            .field("migrate", &self.migrate)
+            .field("program", &self.program)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PgConfig {
+    /// A database (`postgres://user:password@host:port/database?…`, or the key=value
+    /// form) and the schema in it the store's tables are in (one per tenant: lower-case
+    /// letters, digits and `_`, at most 63, not starting with a digit, no `__`, which only
+    /// [`sibling`](Self::sibling) schemas have).
+    pub fn new(url: &str, schema: &str) -> io::Result<PgConfig> {
+        if !schema_ok(schema) {
+            return Err(idn_common::err::invalid_input(format!(
+                "the store's schema {schema:?}: lower-case letters, digits and _, at most 63, \
+                 not starting with a digit, no __"
+            )));
+        }
+        Ok(PgConfig::named(url, schema))
+    }
+
+    /// A config for a schema name already checked.
+    fn named(url: &str, schema: &str) -> PgConfig {
+        PgConfig {
+            url: url.to_owned(),
+            schema: schema.to_owned(),
+            migrate: false,
+            program: PROGRAM.to_owned(),
+        }
+    }
+
+    /// The program's name: Postgres's `application_name` when the URL sets none (seen in
+    /// `pg_stat_activity`), and named to a second program that finds the schema taken.
+    pub fn program(mut self, name: &str) -> PgConfig {
+        self.program = name.to_owned();
+        self
+    }
+
+    /// The same database, in the schema `SCHEMA__PART` beside this one: another part of
+    /// the program (Voice, the MQTT broker) with its own lock and connections, so parts
+    /// whose tables share names never meet. The `__` is never in a schema given to
+    /// [`new`](Self::new), so a sibling never meets another tenant's schema. Fails when
+    /// the name would be too long.
+    pub fn sibling(&self, part: &str) -> io::Result<PgConfig> {
+        let name = format!("{}__{part}", self.schema);
+        if !schema_ok(part) || !schema_chars_ok(&name) {
+            return Err(idn_common::err::invalid_input(format!(
+                "the store's part schema {name:?}: lower-case letters, digits and _, at most 63"
+            )));
+        }
+        let mut c = PgConfig::named(&self.url, &name);
+        c.migrate = self.migrate;
+        c.program = self.program.clone();
+        Ok(c)
+    }
+
+    /// The same database and settings in another schema.
+    pub fn with_schema(&self, schema: &str) -> io::Result<PgConfig> {
+        let mut c = PgConfig::new(&self.url, schema)?;
+        c.migrate = self.migrate;
+        c.program = self.program.clone();
+        Ok(c)
+    }
+
+    /// Whether the program makes the schema and its tables at the start ([`INIT_SQL`])
+    /// when they are missing or older; off: the application runs the migrations, and a
+    /// schema without them is an error.
+    pub fn migrate(mut self, on: bool) -> PgConfig {
+        self.migrate = on;
+        self
+    }
+
+    /// The schema the store's tables are in.
+    pub fn schema(&self) -> &str {
+        &self.schema
+    }
+}
+
+/// A schema name given by a user: as [`schema_chars_ok`], and no `__` (a sibling's mark).
+fn schema_ok(s: &str) -> bool {
+    schema_chars_ok(s) && !s.contains("__")
+}
+
+/// A schema name the store may use: lower-case letters, digits and `_`, at most 63, not
+/// starting with a digit or `pg_`.
+fn schema_chars_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+        && s
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !s.starts_with("pg_")
+}
+
+fn pg_err(e: postgres::Error) -> io::Error {
+    let kind = if e.is_closed() {
+        io::ErrorKind::ConnectionAborted
+    } else {
+        io::ErrorKind::Other
+    };
+    io::Error::new(kind, format!("database: {e}"))
+}
+
+fn lost() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "database: the connection was lost",
+    )
+}
+
+/// A job for a connection's thread.
+type Job = Box<dyn FnOnce(&mut Worker) + Send>;
+
+/// A connection: its thread takes jobs in order.
+#[derive(Clone)]
+pub(super) struct Conn(mpsc::Sender<Job>);
+
+impl Conn {
+    fn spawn(cfg: Arc<PgConfig>, writer: bool, n: usize) -> io::Result<Conn> {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let mut w = Worker {
+            cfg,
+            writer,
+            client: None,
+            backend: None,
+            stmts: HashMap::new(),
+            in_tx: false,
+            failed: false,
+        };
+        std::thread::Builder::new()
+            .name(if writer {
+                "idn-store-pg-w".to_owned()
+            } else {
+                format!("idn-store-pg-r{n}")
+            })
+            .spawn(move || {
+                // Ends when every sender is gone (the store dropped); the client closes
+                // with it.
+                for job in rx {
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&mut w)));
+                    if r.is_err() {
+                        // A state half changed: the connection starts again.
+                        w.client = None;
+                        w.stmts.clear();
+                        w.in_tx = false;
+                    }
+                }
+            })?;
+        Ok(Conn(tx))
+    }
+
+    /// Runs `f` on the connection's thread and waits for it.
+    fn call<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Worker) -> io::Result<R> + Send + 'static,
+    ) -> io::Result<R> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.0
+            .send(Box::new(move |w: &mut Worker| {
+                let _ = tx.send(f(w));
+            }))
+            .map_err(|_| lost())?;
+        rx.recv().map_err(|_| lost())?
+    }
+}
+
+/// A connection's own state, on its thread.
+pub(super) struct Worker {
+    cfg: Arc<PgConfig>,
+    writer: bool,
+    client: Option<Client>,
+    /// The writer's last session on the server (its process id), once it has had one:
+    /// connecting again, that session may still hold the schema's lock.
+    backend: Option<i32>,
+    /// Statements prepared on this connection, by their text.
+    stmts: HashMap<String, Statement>,
+    in_tx: bool,
+    /// A statement in this transaction failed: Postgres has aborted it, and its COMMIT
+    /// would quietly roll back. Commit then reports the failure.
+    failed: bool,
+}
+
+fn quote_ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+impl Worker {
+    fn connect(&mut self) -> io::Result<()> {
+        self.client = None;
+        self.stmts.clear();
+        self.in_tx = false;
+        let tls = pgtls::settings(&self.cfg.url)?;
+        let mut c: postgres::Config = tls.url.parse().map_err(pg_err)?;
+        if c.get_connect_timeout().is_none() {
+            c.connect_timeout(CONNECT_TIMEOUT);
+        }
+        if c.get_application_name().is_none() {
+            c.application_name(&self.cfg.program);
+        }
+        tune_tcp(&mut c);
+        // A statement timeout the URL sets (`options=-c statement_timeout=…`) is kept.
+        let own_timeout = c
+            .get_options()
+            .is_some_and(|o| o.contains("statement_timeout"));
+        // As libpq, `sslmode` says nothing about a Unix socket ([`pgtls::plan`]).
+        let plan = pgtls::plan(tls.mode, &c);
+        if plan == pgtls::Plan::PlainSocket
+            && tls.mode != pgtls::Mode::Prefer
+            && !SOCKET_SAID.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            idn_common::log::log(&format!(
+                "store: sslmode {} doesn't apply to a Unix socket: connecting without TLS, as libpq does",
+                tls.mode.word()
+            ));
+        }
+        if let Some(host) = pgtls::unchecked_remote(tls.mode, plan, &c)
+            && !UNCHECKED_SAID.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            idn_common::log::log(&format!(
+                "store: WARNING: the database at {host} is reached over the network without \
+                 checking who it is (sslmode {}): it holds the site's keys, so anyone between \
+                 here and it could read them. Set sslmode=verify-full in IDN_STORE (and \
+                 IDN_STORE_CA for a private CA)",
+                tls.mode.word()
+            ));
+        }
+        let mut client = if plan != pgtls::Plan::AsAsked {
+            c.ssl_mode(SslMode::Disable).connect(NoTls).map_err(pg_err)?
+        } else {
+            let t = pgtls::Tls::new(tls.mode, tls.ca.as_deref())?;
+            c.ssl_mode(t.ssl_mode()).connect(t).map_err(pg_err)?
+        };
+        let schema = quote_ident(&self.cfg.schema);
+        if self.writer {
+            self.writer_setup(&mut client)?;
+            self.writer_session(&mut client, own_timeout)?;
+        }
+        client
+            .batch_execute(&format!("SET search_path TO {schema}"))
+            .map_err(pg_err)?;
+        self.client = Some(client);
+        Ok(())
+    }
+
+    /// The writer's session settings once it holds the lock: the server's own keepalives
+    /// on this session (so that a session whose client is gone ends, and its lock with
+    /// it, in about a minute rather than the server's system default), the statement
+    /// timeout, and the session's process id kept for connecting again.
+    fn writer_session(&mut self, c: &mut Client, own_timeout: bool) -> io::Result<()> {
+        // Settable per session; a server (or pooler) that refuses them keeps its own.
+        let _ = c.batch_execute(&format!(
+            "SET tcp_keepalives_idle = {}; SET tcp_keepalives_interval = {}; \
+             SET tcp_keepalives_count = {}",
+            KEEPALIVE_IDLE.as_secs(),
+            KEEPALIVE_INTERVAL.as_secs(),
+            KEEPALIVE_RETRIES
+        ));
+        if !own_timeout && let Some(t) = statement_timeout() {
+            c.batch_execute(&format!("SET statement_timeout = {}", t.as_millis()))
+                .map_err(pg_err)?;
+        }
+        self.backend = c
+            .query_one("SELECT pg_backend_pid()", &[])
+            .and_then(|r| r.try_get(0))
+            .ok();
+        Ok(())
+    }
+
+    /// The writer's lock on the schema, then its tables checked (or made).
+    fn writer_setup(&self, c: &mut Client) -> io::Result<()> {
+        // A store of this schema dropped just now may hold the lock a little longer: the
+        // server ends its session after the connection closes. Connecting again after a
+        // lost connection, the lock is most likely this writer's own old session's, which
+        // the server ends only when it notices the connection gone: then the writer asks
+        // the server to end that session, and keeps trying for longer.
+        let again = self.backend;
+        let start = std::time::Instant::now();
+        let until = start + if again.is_some() { LOCK_WAIT_AGAIN } else { LOCK_WAIT };
+        let mut pause = LOCK_RETRY;
+        let mut said = false;
+        let got = loop {
+            let got: bool = c
+                .query_one(
+                    "SELECT pg_try_advisory_lock($1, hashtext($2))",
+                    &[&LOCK_CLASS, &self.cfg.schema],
+                )
+                .and_then(|r| r.try_get(0))
+                .map_err(pg_err)?;
+            if got || std::time::Instant::now() >= until {
+                break got;
+            }
+            if let Some(old) = again {
+                if !said {
+                    said = true;
+                    idn_common::log::log(&format!(
+                        "store: connected again; the schema {:?}'s lock is still held \
+                         (the lost session, process {old}): waiting up to {} s",
+                        self.cfg.schema,
+                        LOCK_WAIT_AGAIN.as_secs()
+                    ));
+                    self.end_old_session(c, old);
+                }
+                pause = (pause * 2).min(LOCK_RETRY_MAX);
+            }
+            std::thread::sleep(pause);
+        };
+        if got && said {
+            idn_common::log::log(&format!(
+                "store: the schema {:?}'s lock taken again after {} s",
+                self.cfg.schema,
+                start.elapsed().as_secs()
+            ));
+        }
+        if !got {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!(
+                    "database: another program is using the schema {:?} (this is {})",
+                    self.cfg.schema, self.cfg.program
+                ),
+            ));
+        }
+        let schema = quote_ident(&self.cfg.schema);
+        let version = |c: &mut Client| -> io::Result<Option<i64>> {
+            let has_meta: bool = c
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
+                     WHERE table_schema = $1 AND table_name = 'meta')",
+                    &[&self.cfg.schema],
+                )
+                .and_then(|r| r.try_get(0))
+                .map_err(pg_err)?;
+            if !has_meta {
+                return Ok(None);
+            }
+            let v: Option<String> = c
+                .query_opt(
+                    format!("SELECT value FROM {schema}.meta WHERE key = 'schema_version'")
+                        .as_str(),
+                    &[],
+                )
+                .map_err(pg_err)?
+                .map(|r| r.try_get(0))
+                .transpose()
+                .map_err(pg_err)?;
+            Ok(Some(v.and_then(|v| v.trim().parse().ok()).unwrap_or(0)))
+        };
+        let have = version(c)?;
+        if have.is_some_and(|v| v > SCHEMA_VERSION) {
+            return Err(idn_common::err::other(format!(
+                "database: the schema {:?} is version {}, newer than this {} ({SCHEMA_VERSION})",
+                self.cfg.schema,
+                have.unwrap_or(0),
+                self.cfg.program
+            )));
+        }
+        if have.is_some_and(|v| v == SCHEMA_VERSION) {
+            return Ok(());
+        }
+        if !self.cfg.migrate {
+            return Err(idn_common::err::other(format!(
+                "database: the schema {:?} has no store tables (or older ones): run \
+                 idn-store's migrations/postgres/*.sql in it, or let {} make them \
+                 (IDN_STORE_MIGRATE=on where it takes the store from the environment)",
+                self.cfg.schema, self.cfg.program
+            )));
+        }
+        // The migration in its schema, all or nothing.
+        let sql = format!(
+            "BEGIN;\nCREATE SCHEMA IF NOT EXISTS {schema};\nSET LOCAL search_path TO {schema};\n{INIT_SQL}\nCOMMIT;"
+        );
+        if let Err(e) = c.batch_execute(&sql) {
+            let _ = c.batch_execute("ROLLBACK");
+            return Err(pg_err(e));
+        }
+        idn_common::log::log(&format!(
+            "store: Postgres schema {:?} made (version {SCHEMA_VERSION})",
+            self.cfg.schema
+        ));
+        Ok(())
+    }
+
+    /// Asks the server to end the writer's old session `pid` when it still holds the
+    /// schema's lock (a process id the server since gave another session holds no such
+    /// lock, so is never touched). Allowed for a session of the same role; a refusal
+    /// leaves the wait for the server to notice the session gone.
+    fn end_old_session(&self, c: &mut Client, pid: i32) {
+        let r = c.query_one(
+            "SELECT coalesce((SELECT pg_terminate_backend(l.pid) FROM pg_locks l \
+             WHERE l.locktype = 'advisory' AND l.granted AND l.pid = $1 \
+             AND l.classid = $2::int4::oid AND l.objid = hashtext($3)::oid \
+             AND l.objsubid = 2 LIMIT 1), false)",
+            &[&pid, &LOCK_CLASS, &self.cfg.schema],
+        );
+        match r.and_then(|r| r.try_get::<_, bool>(0)) {
+            Ok(true) => idn_common::log::log(&format!(
+                "store: ended the lost session (process {pid}) holding the schema {:?}'s lock",
+                self.cfg.schema
+            )),
+            Ok(false) => {}
+            Err(e) => idn_common::log::log(&format!(
+                "store: couldn't end the lost session (process {pid}): {e}"
+            )),
+        }
+    }
+
+    /// A transaction begun, connecting (again) first if needed.
+    fn begin(&mut self, write: bool) -> io::Result<()> {
+        if self.in_tx {
+            // Left open by a caller that went away: never carried into the next.
+            let _ = self.end(false);
+        }
+        let sql = if write {
+            "BEGIN"
+        } else {
+            "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+        };
+        for attempt in 0..2 {
+            if self.client.as_ref().is_none_or(|c| c.is_closed()) {
+                self.connect()?;
+            }
+            let Some(c) = self.client.as_mut() else {
+                return Err(lost());
+            };
+            match c.batch_execute(sql) {
+                Ok(()) => {
+                    self.in_tx = true;
+                    self.failed = false;
+                    return Ok(());
+                }
+                // A connection that went while idle: once more on a new one.
+                Err(_) if attempt == 0 && c.is_closed() => {
+                    self.client = None;
+                }
+                Err(e) => return Err(pg_err(e)),
+            }
+        }
+        Err(lost())
+    }
+
+    /// Commits (or rolls back) the transaction.
+    fn end(&mut self, commit: bool) -> io::Result<()> {
+        if !self.in_tx {
+            return Ok(());
+        }
+        self.in_tx = false;
+        let failed = std::mem::take(&mut self.failed);
+        let Some(c) = self.client.as_mut() else {
+            return if commit { Err(lost()) } else { Ok(()) };
+        };
+        let r = if commit && !failed {
+            c.batch_execute("COMMIT").map_err(pg_err)
+        } else {
+            let r = c.batch_execute("ROLLBACK").map_err(pg_err);
+            if commit {
+                Err(idn_common::err::other(
+                    "database: a statement in the transaction failed; nothing of it was kept",
+                ))
+            } else {
+                r
+            }
+        };
+        if c.is_closed() {
+            self.client = None;
+            self.stmts.clear();
+        }
+        r
+    }
+
+    /// Connected, for statements outside a transaction (each its own).
+    fn ensure(&mut self) -> io::Result<()> {
+        if self.client.as_ref().is_none_or(|c| c.is_closed()) {
+            self.connect()?;
+        }
+        Ok(())
+    }
+
+    /// Runs `f` with the client and the prepared statements; a failure marks the
+    /// transaction failed, and a lost connection is let go of.
+    fn run<R>(
+        &mut self,
+        f: impl FnOnce(&mut Client, &mut HashMap<String, Statement>) -> Result<R, postgres::Error>,
+    ) -> io::Result<R> {
+        let Some(c) = self.client.as_mut() else {
+            self.failed = true;
+            return Err(lost());
+        };
+        match f(c, &mut self.stmts) {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                let closed = c.is_closed();
+                self.failed = true;
+                if closed {
+                    self.client = None;
+                    self.stmts.clear();
+                }
+                Err(pg_err(e))
+            }
+        }
+    }
+}
+
+/// A statement prepared once per connection.
+fn prep(
+    c: &mut Client,
+    stmts: &mut HashMap<String, Statement>,
+    sql: &str,
+) -> Result<Statement, postgres::Error> {
+    if let Some(s) = stmts.get(sql) {
+        return Ok(s.clone());
+    }
+    let s = c.prepare(sql)?;
+    stmts.insert(sql.to_owned(), s.clone());
+    Ok(s)
+}
+
+/// The `AND k …` conditions for a range, numbering parameters from `next`; the keys in
+/// their order.
+fn bounds_sql(lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>, mut next: usize) -> (String, Vec<Vec<u8>>) {
+    let mut sql = String::new();
+    let mut keys = Vec::new();
+    for (b, incl, excl) in [(lo, ">=", ">"), (hi, "<=", "<")] {
+        let (op, k) = match b {
+            Bound::Included(k) => (incl, k),
+            Bound::Excluded(k) => (excl, k),
+            Bound::Unbounded => continue,
+        };
+        sql.push_str(&format!(" AND k {op} ${next}"));
+        next += 1;
+        keys.push(k.clone());
+    }
+    (sql, keys)
+}
+
+/// A transaction's connection, as the store's [`super::Read`] and [`super::Write`] use it.
+pub(crate) struct Session {
+    conn: Conn,
+}
+
+type RawRow = (Vec<u8>, Vec<u8>);
+
+impl Session {
+    pub(super) fn get(&self, tbl: &'static str, k: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
+        self.conn.call(move |w| {
+            w.run(|c, st| {
+                let s = prep(c, st, "SELECT v FROM kv WHERE tbl = $1 AND k = $2")?;
+                c.query_opt(&s, &[&tbl, &k])?
+                    .map(|r| r.try_get::<_, Vec<u8>>(0))
+                    .transpose()
+            })
+        })
+    }
+
+    pub(super) fn page(
+        &self,
+        tbl: &'static str,
+        lo: Bound<Vec<u8>>,
+        hi: Bound<Vec<u8>>,
+        rev: bool,
+        limit: usize,
+    ) -> io::Result<Vec<RawRow>> {
+        self.conn.call(move |w| {
+            w.run(|c, st| {
+                let (cond, keys) = bounds_sql(&lo, &hi, 2);
+                let order = if rev { "DESC" } else { "ASC" };
+                let sql = format!(
+                    "SELECT k, v FROM kv WHERE tbl = $1{cond} ORDER BY k {order} LIMIT ${}",
+                    2 + keys.len()
+                );
+                let s = prep(c, st, &sql)?;
+                let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+                let mut p: Vec<&(dyn ToSql + Sync)> = vec![&tbl];
+                for k in &keys {
+                    p.push(k);
+                }
+                p.push(&limit);
+                c.query(&s, &p)?
+                    .iter()
+                    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+                    .collect()
+            })
+        })
+    }
+
+    pub(super) fn count(
+        &self,
+        tbl: &'static str,
+        lo: Bound<Vec<u8>>,
+        hi: Bound<Vec<u8>>,
+    ) -> io::Result<u64> {
+        self.conn.call(move |w| {
+            w.run(|c, st| {
+                let (cond, keys) = bounds_sql(&lo, &hi, 2);
+                let s = prep(c, st, &format!("SELECT count(*) FROM kv WHERE tbl = $1{cond}"))?;
+                let mut p: Vec<&(dyn ToSql + Sync)> = vec![&tbl];
+                for k in &keys {
+                    p.push(k);
+                }
+                let n: i64 = c.query_one(&s, &p)?.try_get(0)?;
+                Ok(n.max(0) as u64)
+            })
+        })
+    }
+
+    pub(super) fn tables(&self) -> io::Result<Vec<String>> {
+        self.conn.call(move |w| {
+            w.run(|c, st| {
+                // The distinct names by skipping through the index: one probe per table,
+                // not a scan of every row.
+                let s = prep(
+                    c,
+                    st,
+                    "WITH RECURSIVE t AS ( \
+                       (SELECT tbl FROM kv ORDER BY tbl LIMIT 1) \
+                       UNION ALL \
+                       SELECT (SELECT kv.tbl FROM kv WHERE kv.tbl > t.tbl ORDER BY kv.tbl LIMIT 1) \
+                       FROM t WHERE t.tbl IS NOT NULL) \
+                     SELECT tbl FROM t WHERE tbl IS NOT NULL",
+                )?;
+                c.query(&s, &[])?.iter().map(|r| r.try_get(0)).collect()
+            })
+        })
+    }
+
+    pub(super) fn insert(&self, tbl: &'static str, k: Vec<u8>, v: Vec<u8>) -> io::Result<()> {
+        self.conn.call(move |w| {
+            w.run(|c, st| {
+                let s = prep(
+                    c,
+                    st,
+                    "INSERT INTO kv (tbl, k, v) VALUES ($1, $2, $3) \
+                     ON CONFLICT (tbl, k) DO UPDATE SET v = EXCLUDED.v",
+                )?;
+                c.execute(&s, &[&tbl, &k, &v])?;
+                Ok(())
+            })
+        })
+    }
+
+    pub(super) fn remove(&self, tbl: &'static str, k: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
+        self.conn.call(move |w| {
+            w.run(|c, st| {
+                let s = prep(c, st, "DELETE FROM kv WHERE tbl = $1 AND k = $2 RETURNING v")?;
+                c.query_opt(&s, &[&tbl, &k])?
+                    .map(|r| r.try_get::<_, Vec<u8>>(0))
+                    .transpose()
+            })
+        })
+    }
+
+    pub(super) fn pop(&self, tbl: &'static str, last: bool) -> io::Result<Option<RawRow>> {
+        self.conn.call(move |w| {
+            w.run(|c, st| {
+                let order = if last { "DESC" } else { "ASC" };
+                let s = prep(
+                    c,
+                    st,
+                    &format!(
+                        "DELETE FROM kv WHERE tbl = $1 AND k = \
+                         (SELECT k FROM kv WHERE tbl = $1 ORDER BY k {order} LIMIT 1) \
+                         RETURNING k, v"
+                    ),
+                )?;
+                c.query_opt(&s, &[&tbl])?
+                    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+                    .transpose()
+            })
+        })
+    }
+
+    pub(super) fn remove_range(
+        &self,
+        tbl: &'static str,
+        lo: Bound<Vec<u8>>,
+        hi: Bound<Vec<u8>>,
+    ) -> io::Result<u64> {
+        self.conn.call(move |w| {
+            w.run(|c, st| {
+                let (cond, keys) = bounds_sql(&lo, &hi, 2);
+                let s = prep(c, st, &format!("DELETE FROM kv WHERE tbl = $1{cond}"))?;
+                let mut p: Vec<&(dyn ToSql + Sync)> = vec![&tbl];
+                for k in &keys {
+                    p.push(k);
+                }
+                c.execute(&s, &p)
+            })
+        })
+    }
+
+    pub(super) fn remove_keys(&self, tbl: &'static str, keys: Vec<Vec<u8>>) -> io::Result<u64> {
+        self.conn.call(move |w| {
+            w.run(|c, st| {
+                let s = prep(c, st, "DELETE FROM kv WHERE tbl = $1 AND k = ANY($2)")?;
+                c.execute(&s, &[&tbl, &keys])
+            })
+        })
+    }
+}
+
+thread_local! {
+    /// The reads this thread is inside now, by store: a read inside a read uses the same
+    /// connection and view, rather than wait for a second reader that every thread
+    /// reading at once might be holding.
+    static READING: RefCell<Vec<(usize, Conn)>> = const { RefCell::new(Vec::new()) };
+
+    /// The stores this thread is writing in now, by store: a read inside a write takes
+    /// the store's own reader for it, never one of the pool, which threads waiting for
+    /// the writer might be holding.
+    static WRITING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Every store's number, for [`READING`].
+static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+
+/// Ends a transaction however its closure ended (a panic included): rolled back unless
+/// it was committed.
+struct TxGuard {
+    conn: Conn,
+    done: bool,
+}
+
+impl Drop for TxGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.conn.call(|w| w.end(false));
+        }
+    }
+}
+
+/// Takes the write off [`WRITING`] when it ends.
+struct WritingMark(usize);
+
+impl Drop for WritingMark {
+    fn drop(&mut self) {
+        WRITING.with(|w| {
+            let mut w = w.borrow_mut();
+            if let Some(i) = w.iter().rposition(|id| *id == self.0) {
+                w.remove(i);
+            }
+        });
+    }
+}
+
+/// Takes the read off [`READING`] when it ends.
+struct ReadingMark(usize);
+
+impl Drop for ReadingMark {
+    fn drop(&mut self) {
+        READING.with(|r| {
+            let mut r = r.borrow_mut();
+            if let Some(i) = r.iter().rposition(|(id, _)| *id == self.0) {
+                r.remove(i);
+            }
+        });
+    }
+}
+
+/// The store's connections.
+pub(crate) struct Pg {
+    id: usize,
+    cfg: Arc<PgConfig>,
+    writer: Mutex<Conn>,
+    readers: Mutex<Vec<Conn>>,
+    reader_free: Condvar,
+    /// The reader for reads inside a write: only the thread holding the writer uses it,
+    /// so it is never waited for. Connects at its first read.
+    in_write: Conn,
+    /// The state folder's files as last sent or written (files.rs).
+    pub(super) files_seen: Mutex<HashMap<String, FileSeen>>,
+    /// The largest file the database holds a copy of (files.rs), in bytes.
+    pub(super) files_cap: std::sync::atomic::AtomicU64,
+}
+
+impl Pg {
+    pub(crate) fn open(cfg: &PgConfig) -> io::Result<Pg> {
+        let cfg = Arc::new(cfg.clone());
+        // The writer first: its lock and the schema's check fail the start before any
+        // reader connects.
+        let writer = Conn::spawn(cfg.clone(), true, 0)?;
+        writer.call(|w| w.ensure())?;
+        let mut readers = Vec::with_capacity(READERS);
+        for n in 0..READERS {
+            let r = Conn::spawn(cfg.clone(), false, n)?;
+            r.call(|w| w.ensure())?;
+            readers.push(r);
+        }
+        let in_write = Conn::spawn(cfg.clone(), false, READERS)?;
+        Ok(Pg {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            cfg,
+            writer: Mutex::new(writer),
+            readers: Mutex::new(readers),
+            reader_free: Condvar::new(),
+            in_write,
+            files_seen: Mutex::new(HashMap::new()),
+            files_cap: crate::files::MAX_FILE.into(),
+        })
+    }
+
+    pub(super) fn describe(&self) -> String {
+        format!("postgres (schema {})", self.cfg.schema)
+    }
+
+    pub(super) fn read<T>(&self, f: impl FnOnce(&Session) -> io::Result<T>) -> io::Result<T> {
+        let inside = READING.with(|r| {
+            r.borrow()
+                .iter()
+                .rev()
+                .find(|(id, _)| *id == self.id)
+                .map(|(_, c)| c.clone())
+        });
+        if let Some(conn) = inside {
+            return f(&Session { conn });
+        }
+        // Back to the pool however the read ends.
+        struct Lease<'a>(&'a Pg, Option<Conn>);
+        impl Drop for Lease<'_> {
+            fn drop(&mut self) {
+                if let Some(c) = self.1.take() {
+                    self.0.readers.lock_ok().push(c);
+                    self.0.reader_free.notify_one();
+                }
+            }
+        }
+        let writing = WRITING.with(|w| w.borrow().contains(&self.id));
+        let (conn, _lease) = if writing {
+            // Its own view of what is committed, as a redb read inside a write sees.
+            (self.in_write.clone(), None)
+        } else {
+            let conn = {
+                let mut free = self.readers.lock_ok();
+                loop {
+                    if let Some(c) = free.pop() {
+                        break c;
+                    }
+                    free = self.reader_free.wait_ok(free);
+                }
+            };
+            (conn.clone(), Some(Lease(self, Some(conn))))
+        };
+        conn.call(|w| w.begin(false))?;
+        let mut guard = TxGuard {
+            conn: conn.clone(),
+            done: false,
+        };
+        READING.with(|r| r.borrow_mut().push((self.id, conn.clone())));
+        let mark = ReadingMark(self.id);
+        let out = f(&Session { conn: conn.clone() });
+        drop(mark);
+        // A read keeps nothing: it ends the same way whatever `f` returned, and a
+        // rollback that fails doesn't take the place of what `f` read.
+        guard.done = true;
+        if let Err(e) = conn.call(|w| w.end(false)) {
+            idn_common::log::log(&format!("store: ending a read: {e}"));
+        }
+        out
+    }
+
+    pub(super) fn write<T>(&self, f: impl FnOnce(&Session) -> io::Result<T>) -> io::Result<T> {
+        let conn = self.writer.lock_ok();
+        conn.call(|w| w.begin(true))?;
+        WRITING.with(|w| w.borrow_mut().push(self.id));
+        let _mark = WritingMark(self.id);
+        let mut guard = TxGuard {
+            conn: conn.clone(),
+            done: false,
+        };
+        let out = f(&Session { conn: conn.clone() })?;
+        guard.done = true;
+        conn.call(|w| w.end(true))?;
+        Ok(out)
+    }
+
+    /// Runs `f` on the writer's connection outside a transaction (each statement its
+    /// own), between write transactions.
+    pub(super) fn on_writer<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Client) -> Result<R, postgres::Error> + Send + 'static,
+    ) -> io::Result<R> {
+        let conn = self.writer.lock_ok();
+        conn.call(move |w| {
+            w.ensure()?;
+            w.run(|c, _| f(c))
+        })
+    }
+
+    pub(super) fn meta_get(&self, key: &str) -> io::Result<Option<String>> {
+        let key = key.to_owned();
+        self.on_writer(move |c| {
+            Ok(c.query_opt("SELECT value FROM meta WHERE key = $1", &[&key])?
+                .map(|r| r.get::<_, String>(0)))
+        })
+    }
+
+    pub(super) fn meta_set(&self, key: &str, value: &str) -> io::Result<()> {
+        let (key, value) = (key.to_owned(), value.to_owned());
+        self.on_writer(move |c| {
+            c.execute(
+                "INSERT INTO meta (key, value) VALUES ($1, $2) \
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&key, &value],
+            )
+            .map(drop)
+        })
+    }
+
+    pub(super) fn restored(&self) -> io::Result<bool> {
+        self.on_writer(|c| {
+            Ok(c
+                .query_opt("SELECT 1 FROM meta WHERE key = 'restored'", &[])?
+                .is_some())
+        })
+    }
+
+    pub(super) fn clear_restored(&self) -> io::Result<()> {
+        self.on_writer(|c| c.execute("DELETE FROM meta WHERE key = 'restored'", &[]).map(drop))
+    }
+}
+
+impl Pg {
+    /// Drops the schema with everything in it.
+    pub(super) fn drop_schema(&self) -> io::Result<()> {
+        let schema = quote_ident(&self.cfg.schema);
+        self.on_writer(move |c| c.batch_execute(&format!("DROP SCHEMA {schema} CASCADE")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_names() {
+        assert!(schema_ok("idn"));
+        assert!(schema_ok("tenant_42"));
+        assert!(!schema_ok("Tenant"));
+        assert!(!schema_ok("4x"));
+        assert!(!schema_ok("a-b"));
+        assert!(!schema_ok("pg_catalog"));
+        assert!(!schema_ok(""));
+        assert!(!schema_ok(&"a".repeat(64)));
+        // A sibling's mark, never a user's.
+        assert!(!schema_ok("a__voice"));
+        assert!(schema_chars_ok("a__voice"));
+    }
+
+    #[test]
+    fn the_url_is_never_shown() {
+        let c = PgConfig::new("postgres://u:secret@db/x", "idn").unwrap();
+        assert!(!format!("{c:?}").contains("secret"));
+    }
+
+    #[test]
+    fn a_sibling_is_a_schema_beside() {
+        let c = PgConfig::new("postgres://u:secret@db/x", "tenant_a")
+            .unwrap()
+            .migrate(true)
+            .program("idn-site-manager");
+        let v = c.sibling("voice").unwrap();
+        assert_eq!(v.schema(), "tenant_a__voice");
+        // Another tenant can't be named as a sibling is.
+        assert!(PgConfig::new("postgres://db/x", "tenant_a__voice").is_err());
+        assert!(c.sibling("").is_err());
+        assert!(v.migrate && v.program == "idn-site-manager" && v.url == c.url);
+        assert!(c.sibling("Voice").is_err());
+        let long = PgConfig::new("postgres://db/x", &"a".repeat(60)).unwrap();
+        assert!(long.sibling("voice").is_err());
+    }
+
+    #[test]
+    fn range_conditions() {
+        let (sql, keys) = bounds_sql(&Bound::Included(vec![1]), &Bound::Excluded(vec![9]), 2);
+        assert_eq!(sql, " AND k >= $2 AND k < $3");
+        assert_eq!(keys, vec![vec![1], vec![9]]);
+        let (sql, keys) = bounds_sql(&Bound::Unbounded, &Bound::Included(vec![9]), 2);
+        assert_eq!(sql, " AND k <= $2");
+        assert_eq!(keys.len(), 1);
+        let (sql, _) = bounds_sql(&Bound::Unbounded, &Bound::Unbounded, 2);
+        assert!(sql.is_empty());
+    }
+
+    #[test]
+    fn keepalives_unless_the_url_sets_them() {
+        let mut c: postgres::Config = "postgres://db/x".parse().unwrap();
+        tune_tcp(&mut c);
+        assert_eq!(c.get_keepalives_idle(), KEEPALIVE_IDLE);
+        assert_eq!(c.get_keepalives_interval(), Some(KEEPALIVE_INTERVAL));
+        assert_eq!(c.get_keepalives_retries(), Some(KEEPALIVE_RETRIES));
+        assert_eq!(c.get_tcp_user_timeout(), Some(&USER_TIMEOUT));
+        let mut c: postgres::Config =
+            "host=db dbname=x keepalives_idle=5 keepalives_retries=9 tcp_user_timeout=7000"
+                .parse()
+                .unwrap();
+        tune_tcp(&mut c);
+        assert_eq!(c.get_keepalives_idle(), Duration::from_secs(5));
+        assert_eq!(c.get_keepalives_retries(), Some(9));
+        assert_eq!(c.get_tcp_user_timeout(), Some(&Duration::from_secs(7)));
+    }
+
+    #[test]
+    fn the_migration_is_the_one_shipped() {
+        assert!(INIT_SQL.contains("CREATE TABLE IF NOT EXISTS kv"));
+        assert!(INIT_SQL.contains("'schema_version', '1'"));
+    }
+}

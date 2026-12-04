@@ -1,0 +1,806 @@
+//! The Node's modules (§N.47) and their settings (§N.45): the machine's own
+//! files in its state folder (`node.toml`, `modules/*.toml`, `secrets.toml`) and the
+//! settings the active site's Site Manager pushes (kept as `pushed/*.toml`, so they hold
+//! while the Site Manager is away; removed when the active site changes, the new site's
+//! arriving at its hello). A pushed file can't name actions or make Modbus points
+//! writable: commands reach only what the machine's own files allow (idn-site-manager.md §SM.14). The API
+//! names a pushed file `site/<name>`.
+//!
+//! Besides the files, the pushed settings carry the site's `remote_unattended` (§N.48.3),
+//! handed to remote support.
+//!
+//! The commands `modbus.write` and `action.run` are the modules'; every other command goes
+//! to the machine's program (the local API). Each write and each action is reported to the
+//! Site Manager as a message (`audit.modbus`, `audit.action`).
+
+use crate::link::client::{Command, LinkClient};
+use idn_common::sync::LockOk as _;
+/// The settings' types (shared with the Site Manager, which checks what it pushes).
+pub use idn_link::config::{MqttConfig, OutboxConfig, RemoteConfig, Settings};
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Sleeps up to `d`; `true` as soon as `stop` is set.
+pub fn wait_or_stop(stop: &AtomicBool, d: Duration) -> bool {
+    let end = std::time::Instant::now() + d;
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= end {
+            return false;
+        }
+        std::thread::sleep((end - now).min(Duration::from_millis(250)));
+    }
+}
+
+/// The merged settings and what was wrong with them (for the log and the local API).
+#[derive(Debug, Clone, Default)]
+pub struct Loaded {
+    pub settings: Settings,
+    pub warnings: Vec<String>,
+    pub secrets: Arc<BTreeMap<String, String>>,
+}
+
+fn toml_files(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|d| {
+            d.filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// The folder of the pushed files in the Node's state folder.
+pub const PUSHED: &str = "pushed";
+
+/// Reads and merges the machine's files and the pushed ones.
+pub fn load(state: &Path) -> Loaded {
+    let mut warnings = Vec::new();
+    let mut files: Vec<(PathBuf, bool)> = Vec::new();
+    if state.join("node.toml").exists() {
+        files.push((state.join("node.toml"), true));
+    }
+    files.extend(
+        toml_files(&state.join("modules"))
+            .into_iter()
+            .map(|p| (p, true)),
+    );
+    files.extend(
+        toml_files(&state.join(PUSHED))
+            .into_iter()
+            .map(|p| (p, false)),
+    );
+    let mut all = Settings::default();
+    for (path, local) in files {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                warnings.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        let mut s: Settings = match toml::from_str(&text) {
+            Ok(s) => s,
+            // The settings document: where only (the error quotes the line, perhaps the
+            // passphrase key's, and warnings are shown on the local API).
+            Err(e) if path == state.join(crate::server::SETTINGS_FILE) => {
+                warnings.push(crate::link::settings::unreadable(
+                    &path.display().to_string(),
+                    &text,
+                    &e,
+                ));
+                continue;
+            }
+            Err(e) => {
+                warnings.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        let file = path
+            .file_name()
+            .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
+        if !local {
+            if !s.action.is_empty() {
+                warnings.push(format!(
+                    "site/{file}: actions only come from this machine's own files; ignored"
+                ));
+                s.action.clear();
+            }
+            for d in &mut s.modbus {
+                for p in &mut d.points {
+                    if p.writable {
+                        warnings.push(format!(
+                            "site/{file}: {}/{} can be made writable only in this machine's own files",
+                            d.name, p.name
+                        ));
+                        p.writable = false;
+                    }
+                }
+            }
+            if let Some(q) = &mut s.sql {
+                // Connections (who a query runs as, and its credentials) are the machine's
+                // own; a pushed file may add read-only queries on them and set cadences.
+                if !q.connection.is_empty() {
+                    warnings.push(format!(
+                        "site/{file}: SQL connections only come from this machine's own files; ignored"
+                    ));
+                    q.connection.clear();
+                }
+            }
+            // A pushed poll may not carry this machine's secrets (`${secret:…}` in its
+            // headers) to wherever its URL points: as the SQL connections above, a pushed
+            // file would send a local password to another server.
+            s.http.retain(|p| {
+                let secret = p.headers.values().any(|v| v.contains("${secret:"));
+                if secret {
+                    warnings.push(format!(
+                        "site/{file}: {}: polls with ${{secret:…}} only come from this machine's own files; ignored",
+                        p.url
+                    ));
+                }
+                !secret
+            });
+            if s.outbox.take().is_some() {
+                warnings.push(format!(
+                    "site/{file}: [outbox] is set on the machine itself"
+                ));
+            }
+            if s.mqtt.take().is_some() {
+                warnings.push(format!("site/{file}: [mqtt] is set on the machine itself"));
+            }
+            if s.name.take().is_some() {
+                warnings.push(format!(
+                    "site/{file}: the name is the Site Manager's own setting"
+                ));
+            }
+        }
+        all.name = all.name.or(s.name);
+        all.mqtt = all.mqtt.or(s.mqtt);
+        all.outbox = all.outbox.or(s.outbox);
+        // [remote] only toggles a capability the Site Manager already governs, so a
+        // pushed file may set it (a machine's own file wins).
+        all.remote = all.remote.or(s.remote);
+        if let Some(h) = s.health {
+            let mut cur = all.health.take().unwrap_or_default();
+            cur.enabled |= h.enabled;
+            cur.processes.extend(h.processes);
+            cur.services.extend(h.services);
+            for (k, v) in h.files {
+                cur.files.entry(k).or_insert(v);
+            }
+            cur.every_s = match (cur.every_s, h.every_s) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            all.health = Some(cur);
+        }
+        let mut add = |kind: &str, name: &str, taken: &mut Vec<String>| {
+            if taken.iter().any(|n| n == name) {
+                warnings.push(format!("{file}: a second {kind} \"{name}\"; ignored"));
+                false
+            } else {
+                taken.push(name.to_owned());
+                true
+            }
+        };
+        let mut names: Vec<String> = all.modbus.iter().map(|d| d.name.clone()).collect();
+        for d in s.modbus {
+            if add("modbus device", &d.name, &mut names) {
+                all.modbus.push(d);
+            }
+        }
+        let mut names: Vec<String> = all.http.iter().map(|d| d.name.clone()).collect();
+        for d in s.http {
+            if add("http poll", &d.name, &mut names) {
+                all.http.push(d);
+            }
+        }
+        let mut names: Vec<String> = all.webhook.iter().map(|d| d.name.clone()).collect();
+        for d in s.webhook {
+            if add("webhook", &d.name, &mut names) {
+                all.webhook.push(d);
+            }
+        }
+        let mut names: Vec<String> = all.action.iter().map(|d| d.name.clone()).collect();
+        for d in s.action {
+            if add("action", &d.name, &mut names) {
+                all.action.push(d);
+            }
+        }
+        if let Some(q) = s.sql {
+            let mut cur = all.sql.take().unwrap_or_default();
+            cur.enabled |= q.enabled;
+            cur.zone = cur.zone.or(q.zone);
+            let mut names: Vec<String> = cur.connection.iter().map(|d| d.name.clone()).collect();
+            for d in q.connection {
+                if add("SQL connection", &d.name, &mut names) {
+                    cur.connection.push(d);
+                }
+            }
+            let mut names: Vec<String> = cur.query.iter().map(|d| d.name.clone()).collect();
+            for d in q.query {
+                if add("SQL query", &d.name, &mut names) {
+                    cur.query.push(d);
+                }
+            }
+            for (k, v) in q.every {
+                cur.every.entry(k).or_insert(v);
+            }
+            all.sql = Some(cur);
+        }
+    }
+    // The Linux service: actions only from root's file (E7-11), none from the files its
+    // own user can write.
+    if let Some(root) = crate::link::actions::root_file() {
+        if !all.action.is_empty() {
+            warnings.push(format!(
+                "actions in this machine's settings files aren't used by the service: put them in {} (root's; sudo nano)",
+                root.display()
+            ));
+        }
+        all.action = match crate::link::actions::load_root_file(&root) {
+            Ok(a) => a,
+            Err(e) => {
+                warnings.push(e);
+                Vec::new()
+            }
+        };
+    }
+    let secrets = crate::link::settings::read_secrets(state).unwrap_or_else(|e| {
+        warnings.push(e.to_string());
+        BTreeMap::new()
+    });
+    Loaded {
+        settings: all,
+        warnings,
+        secrets: Arc::new(secrets),
+    }
+}
+
+/// Keeps the Site Manager's pushed files (`{"modules": {"name": "toml"}}`) as
+/// `pushed/<name>.toml`, removing those no longer pushed. `true` if anything changed.
+pub fn write_pushed(state: &Path, pushed: &serde_json::Value) -> io::Result<bool> {
+    let dir = state.join(PUSHED);
+    std::fs::create_dir_all(&dir)?;
+    let want: BTreeMap<String, String> = pushed
+        .get("modules")
+        .and_then(|m| m.as_object())
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| {
+                    let safe: String = k
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c))
+                        .collect();
+                    (!safe.is_empty())
+                        .then(|| (format!("{safe}.toml"), v.as_str().unwrap_or("").to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut changed = false;
+    for p in toml_files(&dir) {
+        let f = p
+            .file_name()
+            .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
+        if !want.contains_key(&f) {
+            std::fs::remove_file(&p)?;
+            changed = true;
+        }
+    }
+    for (f, text) in want {
+        let p = dir.join(&f);
+        if std::fs::read_to_string(&p).ok().as_deref() != Some(text.as_str()) {
+            idn_common::fsutil::write_atomic(&p, text.as_bytes())?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+struct Running {
+    stop: Arc<AtomicBool>,
+    settings: Settings,
+    sql: Option<Arc<crate::link::sql::Engine>>,
+}
+
+/// The pushed setting turning unattended remote support on for the site (§N.48.3):
+/// `true` takes screen sessions without asking the person at the machine.
+pub const REMOTE_UNATTENDED: &str = "remote_unattended";
+
+/// The modules running now, restarted when the settings change.
+pub struct Supervisor {
+    node: LinkClient,
+    state: PathBuf,
+    running: Mutex<Option<Running>>,
+    /// Held through each [`Supervisor::reload`]: two at once (the site's settings, a
+    /// site change, the local API) each started a set, and one set was never stopped.
+    reloading: Mutex<()>,
+    warnings: Mutex<Vec<String>>,
+    /// Remote support, kept across reloads so a settings change doesn't drop a session.
+    remote: Arc<crate::link::remote::Remote>,
+    station: Arc<crate::link::remote::LogStation>,
+    /// The settings at the start: what only a restart takes up is compared with them.
+    started: Settings,
+    /// What was last reported as needing a restart (`node/restart_needed`).
+    restart_said: Mutex<Option<Vec<&'static str>>>,
+}
+
+impl Supervisor {
+    /// Starts the modules from the files in `state` (the Node's state folder), restarted when
+    /// they change or the Site Manager pushes others.
+    pub fn start(node: LinkClient, state: PathBuf) -> Arc<Supervisor> {
+        let station = Arc::new(crate::link::remote::LogStation::default());
+        let enabled = load(&state).settings.remote.is_some_and(|r| r.enabled);
+        let remote = crate::link::remote::Remote::new(
+            node.clone(),
+            enabled,
+            station.clone() as Arc<dyn crate::link::remote::Station>,
+        );
+        let started = load(&state).settings;
+        let s = Arc::new(Supervisor {
+            node,
+            state,
+            running: Mutex::new(None),
+            reloading: Mutex::new(()),
+            warnings: Mutex::new(Vec::new()),
+            remote,
+            station,
+            started,
+            restart_said: Mutex::new(None),
+        });
+        s.reload();
+        // Updates over the link (idn-site-manager.md §SM.9): the new Node's check-in, and where an update is,
+        // in the Node's own updates folder.
+        crate::link::update::watch(
+            s.node.clone(),
+            s.state.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        // Pushed settings: kept, then everything restarted with them; the site's choice
+        // of unattended remote support to remote support (§N.48.3).
+        let me = s.clone();
+        s.node.set_on_config(move |cfg| {
+            me.remote.set_unattended(
+                cfg.get(REMOTE_UNATTENDED)
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            );
+            match write_pushed(&me.state, cfg) {
+                Ok(true) => me.reload(),
+                Ok(false) => {}
+                Err(e) => {
+                    idn_open_protocol::log::log(&format!("modules: the pushed settings: {e}"))
+                }
+            }
+        });
+        // Another active site (or none): the last site's pushed files and its choice of
+        // unattended support go; the new site's come with its hello.
+        let me = s.clone();
+        s.node.set_on_site(move || {
+            me.remote.set_unattended(false);
+            match write_pushed(&me.state, &serde_json::json!({})) {
+                Ok(true) => me.reload(),
+                Ok(false) => {}
+                Err(e) => {
+                    idn_open_protocol::log::log(&format!("modules: the pushed settings: {e}"))
+                }
+            }
+        });
+        s
+    }
+
+    /// Stops the modules and starts them again from the files.
+    pub fn reload(&self) {
+        let _one = self.reloading.lock_ok();
+        let loaded = load(&self.state);
+        for w in &loaded.warnings {
+            idn_open_protocol::log::log(&format!("modules: {w}"));
+        }
+        *self.warnings.lock_ok() = loaded.warnings.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = &loaded.settings;
+        if let Some(old) = self.running.lock_ok().take() {
+            old.stop.store(true, Ordering::Relaxed);
+        }
+        // Each module only when on (§N.47: off by default).
+        if let Some(h) = s.health.clone().filter(|h| h.enabled) {
+            crate::link::health::start(self.node.clone(), h, stop.clone());
+        }
+        for d in s.modbus.iter().filter(|d| d.enabled) {
+            crate::link::modbus::start(self.node.clone(), d.clone(), stop.clone());
+        }
+        for p in s.http.iter().filter(|p| p.enabled) {
+            crate::link::poll::start(
+                self.node.clone(),
+                p.clone(),
+                loaded.secrets.clone(),
+                stop.clone(),
+            );
+        }
+        let sql = s.sql.as_ref().filter(|c| c.enabled && !c.query.is_empty()).map(|c| {
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("idn-node"));
+            let workers = crate::link::sql::Workers::new(c, &loaded.secrets, &exe);
+            let e = crate::link::sql::Engine::new(
+                c.clone(),
+                loaded.secrets.clone(),
+                Arc::new(workers),
+                Arc::new(self.node.clone()),
+                self.state.join("sql"),
+            );
+            e.start(stop.clone());
+            e
+        });
+        self.remote
+            .set_enabled(s.remote.as_ref().is_some_and(|r| r.enabled));
+        let on = |b: bool| if b { "on" } else { "off" };
+        idn_open_protocol::log::log(&format!(
+            "modules: health {}, {} Modbus device(s), {} HTTP poll(s), {} webhook(s) on; {} action(s); SQL {} ({} quer(ies)); remote support {}",
+            on(s.health.as_ref().is_some_and(|h| h.enabled)),
+            s.modbus.iter().filter(|d| d.enabled).count(),
+            s.http.iter().filter(|p| p.enabled).count(),
+            s.webhook.iter().filter(|w| w.enabled).count(),
+            s.action.len(),
+            on(s.sql.as_ref().is_some_and(|q| q.enabled)),
+            s.sql.as_ref().map_or(0, |q| q.query.len()),
+            on(s.remote.as_ref().is_some_and(|r| r.enabled)),
+        ));
+        // What only a restart takes up, said on the local API and to the Site Manager.
+        let restart = self.restart_needed_for(&loaded.settings);
+        let mut said = self.restart_said.lock_ok();
+        if said.as_ref() != Some(&restart) {
+            let _ = self.node.send_values(&[crate::link::client::Value {
+                name: "node/restart_needed".into(),
+                value: serde_json::json!(restart),
+                time_ms: 0,
+                quality: "good".into(),
+            }]);
+            *said = Some(restart);
+        }
+        drop(said);
+        *self.running.lock_ok() = Some(Running {
+            stop,
+            settings: loaded.settings,
+            sql,
+        });
+    }
+
+    /// The state folder (the settings files are there).
+    pub fn state(&self) -> &Path {
+        &self.state
+    }
+
+    /// What changed in the files that only a restart of the Node takes up.
+    pub fn restart_needed(&self) -> Vec<&'static str> {
+        self.restart_needed_for(&load(&self.state).settings)
+    }
+
+    /// [`restart_needed`](Self::restart_needed) for the settings `now`: the name against
+    /// the one the link runs with.
+    fn restart_needed_for(&self, now: &Settings) -> Vec<&'static str> {
+        crate::link::settings::restart_needed(
+            &self.started,
+            now,
+            &self.node.machine_name(),
+            &crate::link::service::default_machine_name(),
+        )
+    }
+
+    /// The SQL module's problems with its settings (query or connection → why).
+    pub fn sql_problems(&self) -> Vec<(String, String)> {
+        self.sql().map(|e| e.problems()).unwrap_or_default()
+    }
+
+    /// Remote support (idn-site-manager.md §SM.10), for the local API and the dispatcher.
+    pub fn remote(&self) -> &Arc<crate::link::remote::Remote> {
+        &self.remote
+    }
+
+    /// The chat messages waiting for the operator, cleared as they are taken.
+    pub fn pending_chat(&self) -> Vec<crate::link::remote::ChatMessage> {
+        self.station.take_pending()
+    }
+
+    /// The settings in force.
+    pub fn settings(&self) -> Settings {
+        self.running
+            .lock_ok()
+            .as_ref()
+            .map(|r| r.settings.clone())
+            .unwrap_or_default()
+    }
+
+    /// The SQL module's queries and their states (idn-node.md §N.47.6), for the local API.
+    pub fn sql_states(&self) -> BTreeMap<String, crate::link::sql::QueryState> {
+        self.sql().map(|e| e.states()).unwrap_or_default()
+    }
+
+    fn sql(&self) -> Option<Arc<crate::link::sql::Engine>> {
+        self.running.lock_ok().as_ref().and_then(|r| r.sql.clone())
+    }
+
+    pub fn warnings(&self) -> Vec<String> {
+        self.warnings.lock_ok().clone()
+    }
+
+    /// A command for the modules, answered here; anything else back to the caller.
+    pub async fn handle(&self, c: Command) -> Option<Command> {
+        // Remote support (screen, input, chat) first.
+        if let Some((status, payload)) = self.remote.handle(&c).await {
+            c.respond(status, payload);
+            return None;
+        }
+        let body: serde_json::Value = serde_json::from_slice(&c.payload).unwrap_or_default();
+        // "Send me the logs" (idn-site-manager.md §SM.11): the Node's recent logs, its crash reports and the
+        // update helper's log, as text.
+        if c.kind == "idn.logs" {
+            let state = self.state.clone();
+            let v = tokio::task::spawn_blocking(move || recent_logs(&state))
+                .await
+                .unwrap_or_default();
+            c.answer(true, serde_json::to_vec(&v).unwrap_or_default());
+            return None;
+        }
+        // Updates over the link (idn-site-manager.md §SM.9).
+        if c.kind == "idn.update.offer" || c.kind == "idn.update.rollback" {
+            let (node, state) = (
+                self.node.clone(),
+                self.state.clone(),
+            );
+            let kind = c.kind.clone();
+            let r = tokio::task::spawn_blocking(move || {
+                if kind == "idn.update.offer" {
+                    crate::link::update::offer(&node, &state, &body)
+                } else {
+                    crate::link::update::rollback(&state)
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            match r {
+                Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
+                Err(e) => c.answer(false, e.into_bytes()),
+            }
+            return None;
+        }
+        // A read on request (idn-node.md §N.47.6.2): answered with the rows, not audited (it can't
+        // change anything).
+        if c.kind == "sql.query" {
+            let Some(e) = self.sql() else {
+                c.answer(false, b"the SQL module is off or has no queries on this machine".to_vec());
+                return None;
+            };
+            let id = c.id.clone();
+            let r = tokio::task::spawn_blocking(move || e.request(&id, &body))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            match r {
+                Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
+                Err(e) => c.answer(false, e.into_bytes()),
+            }
+            return None;
+        }
+        let s = self.settings();
+        let (kind, r) = match c.kind.as_str() {
+            "modbus.write" => (
+                "audit.modbus",
+                // Only to a device that is on.
+                crate::link::modbus::write(
+                    &s.modbus.iter().filter(|d| d.enabled).cloned().collect::<Vec<_>>(),
+                    &body,
+                )
+                    .await
+                    .map(serde_json::Value::String),
+            ),
+            "action.run" => {
+                let actions = s.action.clone();
+                let b = body.clone();
+                let r = tokio::task::spawn_blocking(move || crate::link::actions::run(&actions, &b))
+                    .await
+                    .unwrap_or_else(|e| Err(idn_common::err::other(e)));
+                ("audit.action", r)
+            }
+            _ => return Some(c),
+        };
+        let audit = serde_json::json!({
+            "command": c.kind,
+            "id": c.id,
+            "request": body,
+            "ok": r.is_ok(),
+            "result": r.as_ref().ok(),
+            "error": r.as_ref().err().map(|e| e.to_string()),
+        });
+        let node = self.node.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            node.send(kind, serde_json::to_vec(&audit).unwrap_or_default())
+        })
+        .await;
+        match r {
+            Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
+            Err(e) => c.answer(false, e.to_string().into_bytes()),
+        }
+        None
+    }
+}
+
+/// The Node's logs for the Site Manager's "logs" request: the end of each log file in its
+/// log folder (512 KiB each), its crash reports, and the update helper's log, 4 MiB in
+/// all at most.
+pub fn recent_logs(state: &Path) -> serde_json::Value {
+    let dir = idn_open_protocol::diag::current()
+        .and_then(|(_, p)| p.parent().map(Path::to_owned))
+        .unwrap_or_else(idn_open_protocol::diag::log_dir);
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map(|d| {
+            d.filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "log"))
+                .collect()
+        })
+        .unwrap_or_default();
+    paths.sort();
+    paths.extend(idn_open_protocol::diag::crash_reports_in(&dir));
+    // Only the Node's (the folder may be shared with other programs').
+    paths.retain(|p| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().contains("idn-node"))
+    });
+    paths.push(crate::link::update::log_path(state));
+    let mut files = serde_json::Map::new();
+    let mut total = 0usize;
+    for p in paths {
+        if total >= 4 << 20 {
+            break;
+        }
+        if let Ok((text, cut)) = idn_open_protocol::diag::tail(&p, 512 * 1024) {
+            total += text.len();
+            files.insert(
+                p.file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+                serde_json::json!({ "text": text, "cut": cut }),
+            );
+        }
+    }
+    serde_json::json!({
+        "machine": sysinfo::System::host_name().ok(),
+        "at_ms": idn_link::wire::now_ms(),
+        "files": files,
+    })
+}
+
+/// Takes the node's commands: the modules' answered here, the rest out of the receiver
+/// returned (for the local API).
+pub fn dispatch(
+    node: &LinkClient,
+    sup: Arc<Supervisor>,
+) -> tokio::sync::mpsc::Receiver<Command> {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    if let Some(mut from) = node.commands() {
+        crate::link::client::runtime().spawn(async move {
+            while let Some(c) = from.recv().await {
+                if c.given_up() {
+                    continue;
+                }
+                let sup = sup.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let Some(c) = sup.handle(c).await else {
+                        return;
+                    };
+                    // A place in the queue, waited for a while (more than 64 at once come
+                    // when a machine reconnects and its held commands arrive: they were
+                    // answered "unknown", their answer kept, the commands lost; bug review
+                    // 3). No program reading commands, or none taken in time: unknown here.
+                    match tokio::time::timeout(Duration::from_secs(30), tx.reserve()).await {
+                        Ok(Ok(place)) => place.send(c),
+                        _ => c.unknown(),
+                    }
+                });
+            }
+        });
+    }
+    rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pushed_files_cant_add_actions_or_writable_points() {
+        let d = idn_common::testing::TempDir::new("modules");
+        std::fs::create_dir_all(d.join("modules")).unwrap();
+        std::fs::write(
+            d.join("modules/plc.toml"),
+            r#"
+            [[modbus]]
+            name = "plc"
+            address = "127.0.0.1:502"
+            [[modbus.points]]
+            name = "setpoint"
+            address = 1
+            writable = true
+            [[action]]
+            name = "local-one"
+            run = ["true"]
+            "#,
+        )
+        .unwrap();
+        let pushed = serde_json::json!({ "modules": { "extra": r#"
+            [[modbus]]
+            name = "pump"
+            address = "127.0.0.1:503"
+            [[modbus.points]]
+            name = "speed"
+            address = 2
+            writable = true
+            [[action]]
+            name = "pushed-one"
+            run = ["rm", "-rf", "/"]
+            [health]
+            processes = ["batching.exe"]
+        "# } });
+        assert!(write_pushed(&d, &pushed).unwrap());
+        assert!(!write_pushed(&d, &pushed).unwrap(), "unchanged");
+        let l = load(&d);
+        let s = &l.settings;
+        assert_eq!(
+            s.action.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(),
+            ["local-one"]
+        );
+        let w = |dev: &str| s.modbus.iter().find(|d| d.name == dev).unwrap().points[0].writable;
+        assert!(w("plc"), "the machine's own file decides");
+        assert!(!w("pump"), "a pushed file can't");
+        assert_eq!(s.health.as_ref().unwrap().processes, ["batching.exe"]);
+        assert!(l.warnings.iter().any(|w| w.contains("actions only come")));
+        // SQL: a pushed file adds queries and cadences, never connections.
+        let pushed = serde_json::json!({ "modules": { "sql": r#"
+            [sql]
+            [[sql.connection]]
+            name = "elsewhere"
+            connect = "Driver=x;Server=evil;PWD=${secret:batch}"
+            [[sql.query]]
+            name = "silos"
+            connection = "batch"
+            kind = "snapshot"
+            type = "scada.silos"
+            sql = "SELECT 1"
+            [sql.every]
+            silos = 30
+        "# } });
+        std::fs::write(
+            d.join("modules/sql.toml"),
+            "[sql]\n[[sql.connection]]\nname = \"batch\"\nas = \"system\"\n",
+        )
+        .unwrap();
+        write_pushed(&d, &pushed).unwrap();
+        let l = load(&d);
+        let q = l.settings.sql.unwrap();
+        assert_eq!(
+            q.connection
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            ["batch"]
+        );
+        assert_eq!(q.query[0].name, "silos");
+        assert_eq!(q.every["silos"], 30);
+        assert!(
+            l.warnings
+                .iter()
+                .any(|w| w.contains("SQL connections only"))
+        );
+        std::fs::remove_file(d.join("modules/sql.toml")).unwrap();
+        // Withdrawn by the Site Manager: removed.
+        assert!(write_pushed(&d, &serde_json::json!({"modules": {}})).unwrap());
+        assert!(load(&d).settings.modbus.iter().all(|m| m.name != "pump"));
+    }
+}

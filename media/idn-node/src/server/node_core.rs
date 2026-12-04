@@ -1,0 +1,691 @@
+//! The Node itself: starting it, its accessors, and joining and leaving a site.
+
+use super::requests::Req;
+use super::*;
+
+impl NodeCore {
+    /// Starts the Node with its state in `dir` (created, readable by this account only).
+    pub fn start(dir: &Path) -> io::Result<Arc<NodeCore>> {
+        std::fs::create_dir_all(dir)?;
+        let _ = idn_common::fsutil::private_dir(dir);
+        let mut settings = Settings::load(&dir.join(SETTINGS_FILE));
+        // The key first: a slot gets a copy of it.
+        KeyFile::load_or_create(&dir.join("device.key"))?;
+        // Remembered sites (§N.43): a folder from before moves into a slot.
+        if let Err(e) = sites::move_to_slots(dir, &mut settings) {
+            idn_common::log::log_or_stderr(&format!("idn-node: sites: moving into slots: {e}"));
+        }
+        let site_files = match &settings.site {
+            Some(slot) => dir.join(sites::SITES_DIR).join(slot),
+            None => dir.to_owned(),
+        };
+        let device_key = KeyFile::load_or_create(&dir.join("device.key"))?;
+        let device_open = Identity::from_key(device_key.clone())?;
+        let link = LinkConfig::in_dir(dir)?;
+        let (events, _) = tokio::sync::broadcast::channel(256);
+        // Typed events (§N.41): to the Site Manager as alerts carrying them, once a minute
+        // at most per event and subject.
+        let alerts: Arc<Mutex<VecDeque<Alert>>> = Arc::default();
+        let problem_events = idn_open_protocol::web::problems::Events::new();
+        {
+            let q = alerts.clone();
+            problem_events.log.set_sink(move |l| {
+                let app = l.detail["app"].as_str().unwrap_or("idn-node").to_owned();
+                queue_alert(
+                    &q,
+                    Alert {
+                        at: idn_common::epoch::secs(),
+                        app,
+                        level: l.level.clone(),
+                        text: l.text.clone(),
+                        event: l.event.clone(),
+                        detail: l.detail.to_string(),
+                    },
+                );
+            });
+        }
+        let core = Arc::new(NodeCore {
+            dir: dir.to_owned(),
+            settings: Mutex::new(settings),
+            changing: Mutex::new(()),
+            making_slot: Mutex::new(()),
+            device_key,
+            device_open,
+            link,
+            member: RwLock::new(Member::default()),
+            clients: Mutex::new(BTreeMap::new()),
+            next: AtomicU64::new(1),
+            events,
+            log: Mutex::new(VecDeque::new()),
+            tokens: Mutex::new(Vec::new()),
+            data_panel: idn_open_protocol::web::HandOff::random(),
+            stop: AtomicBool::new(false),
+            started: Instant::now(),
+            sites: Mutex::new(Vec::new()),
+            floors: Mutex::default(),
+            levels_told: Mutex::default(),
+            key_tickets: Mutex::default(),
+            service_changes: Default::default(),
+            routes: Mutex::new(RouteTable::load(&site_files.join("routes.xml"))),
+            clock: Mutex::new((None, (0, 0), None)),
+            offsets: Mutex::default(),
+            node_services: Mutex::new(BTreeMap::new()),
+            alerts: alerts.clone(),
+            problem_events,
+            problems_now: Mutex::default(),
+            audio_apps: Mutex::default(),
+            trial_site: Mutex::default(),
+            routers_now: Mutex::default(),
+            sites_seen: Mutex::default(),
+            sites_seen_list: Mutex::default(),
+            auto_switch_override: Default::default(),
+            auto_paused: AtomicBool::new(false),
+            auto_lost: AtomicBool::new(false),
+            site_holds: Mutex::default(),
+            on_leave: Mutex::default(),
+            link_state: Mutex::default(),
+            remote_support: Mutex::default(),
+            media: crate::media::Media::new(crate::media::media_dir(dir, false)),
+            pin_lock: idn_open_protocol::web::PinLock::default(),
+            search_now: AtomicBool::new(false),
+            crash_kept: AtomicBool::new(false),
+            update: Mutex::default(),
+            update_available: Mutex::default(),
+            service: AtomicBool::new(false),
+            panel_running: AtomicBool::new(false),
+            pairs: crate::pairs::Pairs::load(dir.join("pairs.xml")),
+            me: std::sync::OnceLock::new(),
+        });
+        let _ = core.me.set(Arc::downgrade(&core));
+        core.listen_for_links();
+        core.log(&format!(
+            "IDN Node {} ({}) starting; device {} ({}…)",
+            env!("CARGO_PKG_VERSION"),
+            idn_open_protocol::build_line(),
+            core.settings().name,
+            &core.device_key.fingerprint()[..16]
+        ));
+        core.rebuild_member(None);
+        core.apply_library();
+        core.restart_clock();
+        let weak = Arc::downgrade(&core);
+        std::thread::Builder::new()
+            .name("idn-node-watch".into())
+            .spawn(move || watch(weak))?;
+        let weak = Arc::downgrade(&core);
+        std::thread::Builder::new()
+            .name("idn-node-site".into())
+            .spawn(move || site_loop(weak))?;
+        Ok(core)
+    }
+
+    /// Stops the background work (the service is ending).
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.media.stop();
+        self.pairs.stop();
+        self.clock.lock_ok().0 = None;
+        *self.member.write_ok() = Member::default();
+    }
+
+    /// The state directory (keys, settings, the panel's certificate).
+    pub fn state_dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The Site Manager's folder when this Node runs it (§N.12). On Windows beside the
+    /// Node's state, not in it: removing the machine's identity (the uninstaller's
+    /// question) deletes that folder, and mustn't take the site's keys with it.
+    pub fn site_manager_dir(&self) -> PathBuf {
+        if cfg!(windows) {
+            self.dir.with_file_name("IDN Site Manager")
+        } else {
+            self.dir.join("site-manager")
+        }
+    }
+
+    /// [`NodeCore::site_manager_dir`], made if need be: private to the account it runs as
+    /// (on Windows, beside the Node's state, it would take ProgramData's access, which lets
+    /// users read; SYSTEM and administrators only, as the Node's own folder).
+    ///
+    /// A link or junction there (the folder on another disk) is followed; a folder another
+    /// account owns, or one that couldn't be made private, is logged and used as it is
+    /// (it was an error before, and the Site Manager didn't start).
+    pub(super) fn make_site_manager_dir(&self) -> io::Result<PathBuf> {
+        let dir = self.site_manager_dir();
+        match idn_common::fsutil::private_dir(&dir) {
+            Ok(true) => {}
+            Ok(false) => self.log(&format!(
+                "site manager: {}: another account's folder: its access left as it is",
+                dir.display()
+            )),
+            Err(e) => {
+                self.log(&format!(
+                    "site manager: {}: not made private ({e}); used as it is",
+                    dir.display()
+                ));
+                std::fs::create_dir_all(&dir)?;
+            }
+        }
+        // Every time on Windows, owner first: a folder someone else made before (in
+        // ProgramData, where standard users may) stayed theirs.
+        #[cfg(windows)]
+        if let Err(e) = idn_common::fsutil::lock_down_dir(&dir) {
+            self.log(&format!("site manager: {e}"));
+        }
+        Ok(dir)
+    }
+
+    /// The current settings.
+    pub fn settings(&self) -> Settings {
+        self.settings.lock_ok().clone()
+    }
+
+    /// The machine's sample rate (`node::rate`, §N.40): its own setting, else the site
+    /// option `audio.rate` for this machine, else 48 kHz; and where it came from.
+    pub fn audio_rate(&self) -> (u32, idn_open_protocol::node::rate::Source) {
+        let site = self.enrollment().and_then(|e| {
+            e.options()
+                .for_device(&self.fingerprint())
+                .get("audio.rate")
+                .map(str::to_owned)
+        });
+        let r = idn_open_protocol::node::rate::resolve(self.settings().audio_rate, site.as_deref());
+        MACHINE_RATE.store(r.0, std::sync::atomic::Ordering::Relaxed);
+        r
+    }
+
+    /// The device's key fingerprint.
+    pub fn fingerprint(&self) -> String {
+        self.device_key.fingerprint()
+    }
+
+    /// The enrollment, when a server is set.
+    pub fn enrollment(&self) -> Option<Arc<Enrollment>> {
+        self.member.read_ok().enrollment.clone()
+    }
+
+    /// The site passphrase's key (`secure/1`), when one is set: the membership's when
+    /// enrolled.
+    pub fn site_key(&self) -> Option<Arc<SiteKey>> {
+        self.member.read_ok().site.clone()
+    }
+
+    /// The machine's `link/1` identity, for the outputs the Node runs itself (its
+    /// routers): the one it gives its programs (§E.11.4).
+    pub fn link_config(&self) -> LinkConfig {
+        self.link.clone()
+    }
+
+    /// The media folder as the site's library or not, from the settings (§N.26).
+    pub(super) fn apply_library(&self) {
+        let s = self.settings();
+        self.media.set_library(
+            s.data.library,
+            &s.name,
+            s.interface.as_deref().unwrap_or(""),
+        );
+    }
+
+    /// The connected programs.
+    pub fn clients(&self) -> Vec<Client> {
+        self.clients.lock_ok().values().cloned().collect()
+    }
+
+    /// The Node's own routers as their thread says now (§N.29): kept for the status, and
+    /// each running one registered as an output (kind, full name, port) under the Node's
+    /// own entry among the programs, so the status and the report to the Site Manager
+    /// list them as they list a program's.
+    pub fn set_routers_now(&self, now: Vec<RouterNow>) {
+        let regs: BTreeMap<String, Reg> = now
+            .iter()
+            .filter_map(|r| match &r.state {
+                RouterNowState::Running { full_name, port } => Some((
+                    r.name.to_lowercase(),
+                    Reg {
+                        kind: "output".into(),
+                        name: full_name.clone(),
+                        port: Some(*port),
+                        ..Default::default()
+                    },
+                )),
+                RouterNowState::Failed { .. } => None,
+            })
+            .collect();
+        {
+            let mut clients = self.clients.lock_ok();
+            if regs.is_empty() {
+                clients.remove(&OWN_ROUTERS);
+            } else {
+                clients
+                    .entry(OWN_ROUTERS)
+                    .or_insert_with(|| Client {
+                        app: "IDN Node".into(),
+                        pid: std::process::id(),
+                        user: std::env::var("USER")
+                            .or_else(|_| std::env::var("USERNAME"))
+                            .unwrap_or_default(),
+                        admin: false,
+                        uid: None,
+                        owner: None,
+                        exe: std::env::current_exe()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default(),
+                        since: SystemTime::now(),
+                        regs: BTreeMap::new(),
+                        out: None,
+                        services: None,
+                    })
+                    .regs = regs;
+            }
+        }
+        *self.routers_now.lock_ok() = now;
+    }
+
+    /// The Node's own routers as their thread last said ([`set_routers_now`]).
+    ///
+    /// [`set_routers_now`]: Self::set_routers_now
+    pub fn routers_now(&self) -> Vec<RouterNow> {
+        self.routers_now.lock_ok().clone()
+    }
+
+    /// How many of the Node's own routers run now (keeps the machine awake).
+    pub fn routers_running(&self) -> usize {
+        self.routers_now
+            .lock_ok()
+            .iter()
+            .filter(|r| matches!(r.state, RouterNowState::Running { .. }))
+            .count()
+    }
+
+    /// How long the Node has run.
+    pub fn uptime(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    /// Whether this machine holds a site certificate: then it neither links nor uses its
+    /// links (§N.32).
+    pub(super) fn in_site(&self) -> bool {
+        self.member
+            .read_ok()
+            .enrollment
+            .as_ref()
+            .is_some_and(|e| e.creds().is_some())
+    }
+
+    /// Signs a TLS handshake for a program (§N.4.4).
+    pub(super) fn sign(&self, key: &str, data: &[u8]) -> Result<Vec<u8>, (&'static str, String)> {
+        if !is_certificate_verify_input(data) {
+            return Err((
+                "denied",
+                "only TLS 1.3 CertificateVerify inputs are signed".into(),
+            ));
+        }
+        let r = match key {
+            "device" => self.device_key.sign(data),
+            "link" => self.link.identity.sign(data),
+            "site" => match self.member.read_ok().site.clone() {
+                Some(k) => k.sign(data),
+                None => return Err(("state", "no passphrase set".into())),
+            },
+            _ => return Err(("bad", format!("no key {key:?}"))),
+        };
+        r.map_err(|e| ("failed", e.to_string()))
+    }
+
+    /// The Site Managers found on the LAN (§N.11.4), while no server is set.
+    pub fn sites_found(&self) -> Vec<idn_open_protocol::discovery::site::SiteInfo> {
+        self.sites.lock_ok().clone()
+    }
+
+    /// Locked by the site (N4, idn-site-manager.md §SM.3), as it holds now: only while the machine belongs to
+    /// a site that hasn't revoked or denied it. A machine the site dropped, or one whose
+    /// site is gone (its server unset), is the machine's own again; else nothing on it
+    /// could ever unlock it.
+    pub fn site_locked(&self) -> bool {
+        let s = self.settings();
+        if !s.site_lock || s.server.is_none() {
+            return false;
+        }
+        let m = self.member.read_ok();
+        !matches!(
+            m.enrollment.as_ref().map(|e| e.state()),
+            Some(TrustState::Revoked | TrustState::Denied | TrustState::NoAuthority)
+        )
+    }
+
+    /// A routing matrix watches this machine's levels (idn-routing.md §A.15): the programs
+    /// with outputs are told to report them (for 5 s, told again every 2 s while it
+    /// watches).
+    pub fn watch_levels(&self) {
+        {
+            let mut t = self.levels_told.lock_ok();
+            if t.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                return;
+            }
+            *t = Some(Instant::now());
+        }
+        let cids: Vec<u64> = self
+            .clients
+            .lock_ok()
+            .iter()
+            .filter(|(_, c)| c.regs.values().any(|r| r.kind == "output"))
+            .map(|(cid, _)| *cid)
+            .collect();
+        let e = Element::new("meters").with_attr("secs", "5");
+        for cid in cids {
+            self.tell(cid, &e);
+        }
+    }
+
+    /// Whether a routing matrix asked for levels in the last 5 s (one is open).
+    pub(crate) fn matrix_watching(&self) -> bool {
+        self.levels_told
+            .lock_ok()
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+    }
+
+    /// The levels of this machine's transmitters, from the last second (§A.15):
+    /// `<levels><tx name db/>…</levels>`; asking counts as watching ([`watch_levels`]).
+    pub fn levels_element(&self) -> Element {
+        self.watch_levels();
+        let mut e = Element::new("levels");
+        for c in self.clients.lock_ok().values() {
+            for r in c.regs.values().filter(|r| r.kind == "output") {
+                if let Some((at, db)) = &r.levels
+                    && at.elapsed() < Duration::from_secs(1)
+                {
+                    e = e.with_child(
+                        Element::new("tx")
+                            .with_attr("name", &r.name)
+                            .with_attr("db", db),
+                    );
+                }
+            }
+        }
+        e
+    }
+
+    /// Sends `e` to one program.
+    pub(super) fn tell(&self, cid: u64, e: &Element) {
+        if let Some(out) = self.clients.lock_ok().get(&cid).and_then(|c| c.out.clone()) {
+            out.send(e.to_xml());
+        }
+    }
+
+    /// How the services the Node service runs itself (the site link, AES67) are doing,
+    /// by id: from the supervisor running them.
+    pub fn set_node_services(&self, states: BTreeMap<String, BridgeState>) {
+        *self.node_services.lock_ok() = states;
+    }
+
+    /// The panel port for this run only (a command-line override).
+    pub fn set_panel_port(&self, port: u16) {
+        let mut s = self.settings.lock_ok();
+        let now = (s.panel_port, s.lan_port);
+        s.saved_ports.get_or_insert(now);
+        s.panel_port = port;
+    }
+
+    /// The LAN panel port for this run only (a command-line override).
+    pub fn set_lan_port(&self, port: u16) {
+        let mut s = self.settings.lock_ok();
+        let now = (s.panel_port, s.lan_port);
+        s.saved_ports.get_or_insert(now);
+        s.lan_port = port;
+    }
+
+    /// "Try again now" (§N.4.2).
+    pub fn retry(&self) {
+        if let Some(e) = self.enrollment() {
+            e.retry_now();
+        }
+    }
+
+    /// Joins the site with a code its Site Manager issued (idn-node.md §N.11.8,
+    /// extensions §E.10.10): `"482 913"` or `"482913"`, used once, at once. The site whose
+    /// address is set (a new one: the active site stays remembered, §N.43.2).
+    pub fn join_code(&self, code: &str) -> Result<(), String> {
+        let e = self
+            .enrollment()
+            .ok_or("no site to join: set the site's address first")?;
+        // Already in this very site (it holds its certificate): a typed refusal (§N.41).
+        if matches!(
+            e.state(),
+            idn_open_protocol::trust::TrustState::Enrolled { .. }
+        ) {
+            let site = self.settings().server.unwrap_or_default();
+            let text = format!(
+                "this machine is already in the site at {site}: set another site's address to join it"
+            );
+            self.problem_events.emit(
+                "already_in_site",
+                "warning",
+                &text,
+                serde_json::json!({"server": site}),
+            );
+            return Err(text);
+        }
+        e.join_with_code(code).map_err(|e| e.to_string())?;
+        self.log("site: a join code typed; asking the site with it");
+        Ok(())
+    }
+
+    /// Leaves the active site (idn-node.md §N.42, §N.43.3): the site is told first, while
+    /// connected (`idn_leave` on the LAN, `idn.link.leave` over the link: it drops the
+    /// machine from its list, and it may join again);
+    /// its slot (certificates, pushed settings, routes, the audio pool) deleted; the machine
+    /// in no site, on its own settings, with no search for one. Other remembered sites stay.
+    /// Refused on a machine its site locked, or that runs the site (its Site Manager).
+    pub fn leave_site(&self) -> Result<(), String> {
+        // A machine its site locked (N4, idn-site-manager.md §SM.3) is let go by its Site Manager, not here.
+        if self.site_locked() {
+            return Err("this machine is locked by its site: its Site Manager removes it".into());
+        }
+        let _one_at_a_time = self.changing.lock_ok();
+        let before = self.settings();
+        if before.server.as_deref() == Some(site_here::OWN_SERVER) && before.sitemanager.on {
+            return Err(
+                "this machine runs the site (its Site Manager): turn that off first".into(),
+            );
+        }
+        if let Some(e) = self.enrollment() {
+            let _ = e.tell_leaving();
+        }
+        // A site reached by the link (a token join): told over it.
+        let tell = self.on_leave.lock_ok().clone();
+        if let Some(tell) = tell
+            && before.site.is_some()
+        {
+            tell();
+        }
+        let trial = self.trial_site.lock_ok().take();
+        let mut s = self.compose(&before, None);
+        s.auto_site = false;
+        // In no site by choice: not switched back into a remembered one while the Node
+        // runs (§N.43.3; bug run 2026-12-02).
+        self.pause_auto_switch();
+        {
+            let mut held = self.settings.lock_ok();
+            s.save(&self.dir.join(SETTINGS_FILE))
+                .map_err(|e| format!("saving: {e}"))?;
+            *held = s.clone();
+        }
+        let mut own = self.own_settings();
+        own.auto_site = false;
+        let _ = self.save_own(&own);
+        // Its member first (it writes into the slot), then the slot.
+        self.rebuild_member(None);
+        for slot in before.site.iter().chain(trial.and_then(|t| t.slot).iter()) {
+            self.drop_slot(slot);
+        }
+        *self.routes.lock_ok() = RouteTable::load(&self.site_file("routes.xml"));
+        self.apply_library();
+        if s.clock != before.clock || hosts_server(&s) != hosts_server(&before) {
+            self.restart_clock();
+        }
+        self.log("site: left the site (its certificates and settings forgotten)");
+        let _ = self.events.send(self.identity().to_xml());
+        Ok(())
+    }
+
+    /// A one-time API session token (§N.6): random, valid for 60 s. Not `full`: its session
+    /// can't change who may use the Node, its LAN password, site or passphrase (a program
+    /// waiting for approval got a session and approved itself; bug round F, F6-1).
+    pub fn issue_token(&self, full: bool) -> String {
+        let t = idn_open_protocol::random::token_hex(16);
+        let mut v = self.tokens.lock_ok();
+        v.retain(|(_, at, _)| at.elapsed() < Duration::from_secs(60));
+        v.push((t.clone(), Instant::now(), full));
+        t
+    }
+
+    /// IDN Data's panel key, for its environment.
+    pub fn data_panel_key(&self) -> String {
+        self.data_panel.key_hex()
+    }
+
+    /// A one-time token opening IDN Data's panel.
+    pub fn data_panel_token(&self) -> String {
+        self.data_panel.issue()
+    }
+
+    /// Whether its HTTP API is being served now (set by whoever runs it).
+    pub fn set_panel_running(&self, v: bool) {
+        self.panel_running.store(v, Ordering::Relaxed);
+    }
+
+    /// [`NodeCore::set_panel_running`].
+    pub fn panel_running(&self) -> bool {
+        self.panel_running.load(Ordering::Relaxed)
+    }
+
+    /// This Node runs as the system's service (not by hand): an update stops and starts the
+    /// service.
+    pub fn set_service(&self, v: bool) {
+        self.service.store(v, Ordering::Relaxed);
+        let dir = crate::media::media_dir(&self.dir, v);
+        // Made now, not only when the service is installed or a file arrives: a Node run
+        // by hand had no folder to put a file in for media_send.
+        let made = if v {
+            crate::media::make_dir(&dir)
+        } else {
+            std::fs::create_dir_all(&dir)
+        };
+        if let Err(e) = made {
+            idn_open_protocol::log::log(&format!("the media folder {}: {e}", dir.display()));
+        }
+        self.media.set_dir(dir);
+    }
+
+    /// Asks the site for its newest release for this machine (its carrier's product, its
+    /// track), now (idn-node.md §N.42): the answer arrives as `update.available` in the
+    /// status. No carrier: nothing to ask for.
+    pub fn check_updates(&self) -> Result<(), String> {
+        let by = self
+            .update_managed_by()
+            .ok_or(crate::update::NO_CARRIER)?;
+        let e = self.enrollment().ok_or("not in a site")?;
+        e.send_to_authority(
+            &Element::new("idn_update_check")
+                .with_attr("product", &by.product)
+                .with_attr("version", &idn_open_protocol::build_line()),
+        );
+        self.log("updates: asked the site for its newest release");
+        Ok(())
+    }
+
+    /// The site's answer to [`NodeCore::check_updates`].
+    pub(crate) fn take_update_available(&self, version: &str) {
+        *self.update_available.lock_ok() = Some((version.to_owned(), idn_common::epoch::secs()));
+        let _ = self.events.send(self.identity().to_xml());
+    }
+
+    /// `<update …/>` for the status: an update in progress (state, version, progress,
+    /// error), the site's newest release as last asked (`available`, `checked_at`), and
+    /// the application carrying this Node (`managed_by`, `managed_by_source`).
+    pub(crate) fn update_element(&self) -> Element {
+        let mut e = self
+            .update_progress()
+            .map(|u| crate::update::ProgressElement::element(&u))
+            .unwrap_or_else(|| Element::new("update"));
+        if let Some((v, at)) = self.update_available.lock_ok().clone() {
+            e = e
+                .with_attr("available", &v)
+                .with_attr("checked_at", &at.to_string());
+        }
+        // Its carrier (idn-site-manager.md §SM.9): the Site Manager offers its releases only.
+        crate::update::with_managed(e, self.update_managed_by().as_ref())
+    }
+
+    /// The application carrying this Node, whose releases it takes (the hosting program,
+    /// else the one registered; idn-site-manager.md §SM.9).
+    pub(crate) fn update_managed_by(&self) -> Option<crate::update::ManagedBy> {
+        crate::update::managed_by(&self.dir)
+    }
+
+    /// This machine's update track: the site's device option `update.track` for it,
+    /// `stable` unless set (idn-site-manager.md §SM.9.1).
+    pub(crate) fn update_track(&self) -> String {
+        self.enrollment()
+            .and_then(|e| {
+                e.options()
+                    .for_device(&self.fingerprint())
+                    .get("update.track")
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| idn_open_protocol::release::STABLE.to_owned())
+    }
+
+    pub fn update_progress(&self) -> Option<crate::update::Progress> {
+        self.update
+            .lock_ok()
+            .clone()
+            .or_else(|| crate::update::from_files(&self.dir))
+    }
+
+    /// Looks for a Site Manager on the network now (with no site set and finding on; a
+    /// single one found is joined, as always: §N.11.4).
+    pub fn search_sites_now(&self) {
+        self.search_now.store(true, Ordering::Relaxed);
+    }
+
+    /// This machine's person: the Site Manager shows the same code, or not (§N.11).
+    pub(super) fn req_site_confirm(&self, rq: &Req<'_>) -> Element {
+        let m = rq.m;
+        match self.enrollment() {
+            Some(e) => {
+                e.confirm_code(m.attr("matches") == Some("true"));
+                rq.ok()
+            }
+            None => rq.error("bad", "no site being joined"),
+        }
+    }
+
+    /// A join code from the site's Site Manager, typed here (§N.11.8).
+    pub(super) fn req_site_join(&self, rq: &Req<'_>) -> Element {
+        let m = rq.m;
+        match self.join_code(m.attr("code").unwrap_or("")) {
+            Ok(()) => rq.ok(),
+            Err(e) => rq.error("bad", &e),
+        }
+    }
+
+    /// Leaves the site (§N.42); as changing the site's address: while programs need
+    /// approval, only root or an elevated administrator.
+    pub(super) fn req_site_leave(&self, rq: &Req<'_>) -> Element {
+        let cid = rq.cid;
+        if self.settings().approve_programs
+            && !self.clients.lock_ok().get(&cid).is_some_and(|c| c.admin)
+        {
+            return rq.error(
+                "denied",
+                "leaving the site is done from the panel, or as root / an elevated administrator",
+            );
+        }
+        match self.leave_site() {
+            Ok(()) => rq.ok(),
+            Err(e) => rq.error("bad", &e),
+        }
+    }
+}
