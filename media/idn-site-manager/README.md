@@ -33,6 +33,12 @@ Environment variables include `IDN_DATA` (the state folder), `IDN_HTTP`, `IDN_QU
 `IDN_PUBLIC_URLS`, `IDN_API_KEY`, `IDN_TRUST_PROXY`, `IDN_MQTT`, `IDN_VOICE`, `IDN_STORE`
 (`postgres://…` with the `postgres` feature), `IDN_SIDECAR`, `IDN_TENANTS` and
 `IDN_SITE_MANAGER_ARGS` for the LAN side (e.g. `--no-announce` off the site's network).
+Files and streams over the link: `IDN_FILE_MAX_GB` (one file, default 16),
+`IDN_FILES_MAX_GB` (all held, 100), `IDN_FILE_FETCHES` (4 per link each way),
+`IDN_FILE_RATE` (bytes/s per link each way, at least 65536, or `off`),
+`IDN_LINK_STREAMS` (64 per link), `IDN_STREAM_IDLE_S` (1800, at least 10) and
+`IDN_LINK_SERVICES` (idn-link.md §L.9.2, §L.9.3). `IDN_PUBLIC_URLS` holds at most 16
+addresses (the tunnel's counts as one); tokens carry the first 8.
 installer/linux/idn-site-manager.env is a commented sample of the common ones.
 
 **A Postgres store holds the site's keys** (its CA key, the API key, the users, the backup
@@ -44,6 +50,48 @@ start when it connects that way (idn-store.md §ST.2).
 
 `GET /healthz` answers for Docker, Komodo and Kubernetes. `idn-site-manager healthcheck`
 does the same check for a container that has no curl.
+
+## Reaching it from off site
+
+A machine joined on site (a laptop) keeps working elsewhere when the addresses in
+`IDN_PUBLIC_URLS` can be reached from the internet. Machines get the current list at
+every link connection and keep it, so a list changed here reaches every machine the
+next time it connects (idn-link.md §L.4.5).
+
+- **Use a DNS name, not an IP:** `IDN_PUBLIC_URLS=idn://idn.example.org:29206,wss://idn.example.org/idn/link`.
+  When the site's public IP changes, only the name has to follow it.
+- **Keep the name current**, one of:
+  - the router's own DDNS client (most routers have one);
+  - `ddclient` (or any DDNS client) on this host;
+  - the built-in updater: `IDN_DDNS=dyndns2|cloudflare|duckdns`, `IDN_DDNS_HOST`
+    (the names), `IDN_DDNS_TOKEN` (password or API token, a secret), and for dyndns2
+    `IDN_DDNS_SERVER` (e.g. `members.dyndns.org`, `dynupdate.no-ip.com`) and
+    `IDN_DDNS_USER`. It uses the public IPv4 address a STUN server sees, updates only
+    when that address changes (or the name's DNS answer stays wrong), and shows its state
+    in `GET /api/site` (`ddns`). Cloudflare's token needs Zone → DNS → Edit on the zone.
+    `IDN_DDNS_IPV6=on` keeps the names' IPv6 (`AAAA`) too. `IDN_DDNS_CHECK_S` (default
+    300, 60–86400) is how often it looks. Don't point it at a name a Cloudflare tunnel
+    uses: that name is a CNAME, and the updater stops rather than change it.
+- **Let the traffic in:** forward UDP 29206 (QUIC) on the router, or turn on
+  `IDN_PORTMAP` to have the router asked; put the WebSocket (TCP 8080) behind a TLS proxy
+  for `wss://`.
+- **Behind carrier-grade NAT** (the router's WAN address is `100.64.x.x`, or doesn't match
+  what websites see) nothing from outside reaches the site, and DDNS can't help: use a
+  tunnel (Cloudflare Tunnel to `http://localhost:8080`, or a VPN) and put the tunnel's
+  name in `IDN_PUBLIC_URLS` as `wss://…/idn/link`. The link starts on the WebSocket and
+  moves to QUIC by hole punching where the networks allow it.
+- **Or let the Site Manager run the tunnel** (install `cloudflared` first; it isn't
+  bundled):
+  - `IDN_TUNNEL=token`, `IDN_TUNNEL_TOKEN=<the tunnel's token from Cloudflare's
+    dashboard>`, `IDN_TUNNEL_HOST=<the public name you gave it>` (pointing at
+    `http://localhost:8080` in the dashboard): it runs `cloudflared`, starts it again if
+    it ends, and gives machines `wss://<name>/idn/link`.
+  - `IDN_TUNNEL=quick`: a throwaway `*.trycloudflare.com` name, no account needed, for
+    trying it. The name changes whenever `cloudflared` starts again; machines linked
+    through the old name lose the link and can't learn the new one, so set
+    `IDN_PUBLIC_URLS` as well (a LAN or forwarded address) for anything but a test.
+  - `IDN_CLOUDFLARED` if the program isn't on the `PATH`. Its state: `GET /api/site`
+    (`tunnel`).
 
 ## Ports
 

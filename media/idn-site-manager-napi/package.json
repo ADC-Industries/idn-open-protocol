@@ -1,6 +1,6 @@
 {
   "name": "@adc-industries/idn-site-manager",
-  "version": "0.4.0",
+  "version": "0.4.7",
   "description": "IDN Site Manager in process: a Node.js addon (napi-rs) for an application's own IDN endpoint",
   "private": true,
   "license": "MIT OR Apache-2.0",

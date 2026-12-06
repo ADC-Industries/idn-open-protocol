@@ -290,6 +290,11 @@ fn run(standalone: bool) -> std::io::Result<()> {
         if let Some(p) = http_port {
             lc.http.set_port(p);
         }
+        // A quick tunnel reaches the HTTP port as it finally is (§SM.17).
+        let http = lc.http;
+        if let Some(t) = lc.server.tunnel.as_mut() {
+            t.set_http(http);
+        }
         match quic_port {
             None => {}
             Some(None) => lc.server.quic = None,

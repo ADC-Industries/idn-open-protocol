@@ -104,6 +104,7 @@ impl Authority {
             pairing_code_life: key_requests::PAIRING_CODE_LIFE,
             key_answered: Vec::new(),
             key_unclaimed: Vec::new(),
+            unsaved: false,
         };
         let a = Authority(Arc::new(Inner {
             dir,
@@ -121,7 +122,13 @@ impl Authority {
     }
 
     pub(super) fn save(&self) -> io::Result<()> {
-        let st = self.0.state.lock_ok();
+        let mut st = self.0.state.lock_ok();
+        let saved = Self::write_lists(&self.0.dir, &st);
+        st.unsaved = saved.is_err();
+        saved
+    }
+
+    fn write_lists(dir: &std::path::Path, st: &State) -> io::Result<()> {
         let mut t = String::new();
         for r in &st.devices {
             let i = &r.info;
@@ -136,11 +143,11 @@ impl Authority {
                 i.name.replace(['\t', '\n'], " ")
             );
         }
-        super::super::pki::write_private(&self.0.dir.join("devices.tsv"), t.as_bytes())?;
+        super::super::pki::write_private(&dir.join("devices.tsv"), t.as_bytes())?;
         let d: String = st.denied.iter().map(|f| format!("{f}\n")).collect();
-        super::super::pki::write_private(&self.0.dir.join("denied.txt"), d.as_bytes())?;
+        super::super::pki::write_private(&dir.join("denied.txt"), d.as_bytes())?;
         let r: String = st.relays.iter().map(|f| format!("{f}\n")).collect();
-        super::super::pki::write_private(&self.0.dir.join("relays.txt"), r.as_bytes())
+        super::super::pki::write_private(&dir.join("relays.txt"), r.as_bytes())
     }
 
     /// Issues the next CRL with every revoked serial, installs it and pushes it.

@@ -205,6 +205,7 @@ const COMMANDS: &[Entry] = &[
     Entry { name: "scene_snapshot", run: Service::cmd_scene_snapshot },
     Entry { name: "multiview_layout", run: Service::cmd_multiview_layout },
     Entry { name: "multiview", run: Service::cmd_multiview },
+    Entry { name: "publish_program", run: Service::cmd_publish_program },
     // The program and the independent mixes: takes, transitions, captions (program.rs).
     Entry { name: "preview", run: Service::cmd_preview },
     Entry { name: "program", run: Service::cmd_program },

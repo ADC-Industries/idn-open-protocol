@@ -470,13 +470,16 @@ impl Authority {
             st.pairing_codes.remove(&info_fp);
             name
         };
-        self.save()?;
-        self.reissue_crl()?;
+        // As in `revoke`: the CRL and the host follow the change made in memory even when
+        // the files can't be written (a retry would find no certificate to leave with),
+        // the error returned after.
+        let saved = self.save();
+        let crl = self.reissue_crl();
         self.event(AuthorityEvent::Left {
             name,
             fingerprint: info_fp,
         });
         self.directory_changed(Vec::new(), 0);
-        Ok(())
+        saved.and(crl)
     }
 }

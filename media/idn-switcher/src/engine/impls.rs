@@ -10,6 +10,7 @@ impl Default for SwitcherConfig {
             height: 1080,
             fps: (30, 1),
             preview_output: false,
+            publish_program: true,
             multiview_output: false,
             idle_after: Duration::from_secs(10),
             secure: None,

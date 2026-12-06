@@ -68,11 +68,15 @@ fn skipped(name: &str) -> bool {
         || name.starts_with("restore-pending.")
 }
 
+/// The folder's top-level folder of large files over the link, never kept here.
+const LINK_FILES: &str = "files";
+
 /// A path from the database that may be written under the folder: relative, `/`
 /// separated, no `.` or `..`, nothing a file system reads differently, nothing skipped.
 fn rel_ok(rel: &str) -> bool {
     !rel.is_empty()
         && !rel.starts_with('/')
+        && rel.split('/').next() != Some(LINK_FILES)
         && rel.split('/').all(|c| {
             !c.is_empty()
                 && c != "."
@@ -98,7 +102,9 @@ fn walk(dir: &Path) -> io::Result<HashMap<String, (PathBuf, std::fs::Metadata)>>
             let Some(name) = name.to_str() else {
                 continue;
             };
-            if skipped(name) {
+            // The large files machines and applications send over the link
+            // (idn-link.md §L.9.2): on disk only, never rows.
+            if skipped(name) || (prefix.is_empty() && name == LINK_FILES) {
                 continue;
             }
             let rel = if prefix.is_empty() {

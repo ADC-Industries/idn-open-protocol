@@ -113,6 +113,16 @@ impl SiteManager {
 
     /// Sends what waits for the machine, in order, while its link lasts.
     pub(super) async fn deliver_down(self, fp: String, link: Link) {
+        self.clone().deliver_down_on(fp, link).await;
+        // The machine's wake-up went with that delivery: entries no delivery holds go, so
+        // the table doesn't keep every machine ever linked.
+        self.0
+            .downlink
+            .lock_ok()
+            .retain(|_, n| Arc::strong_count(n) > 1);
+    }
+
+    async fn deliver_down_on(self, fp: String, link: Link) {
         let wake = self.downlink_notify(&fp);
         loop {
             let next = {
@@ -154,15 +164,15 @@ impl SiteManager {
                 }
                 continue;
             };
-            let sent = async {
+            // The whole exchange bounded (opening a stream on a stalled link waits too).
+            let sent = tokio::time::timeout(Duration::from_secs(60), async {
                 let (mut s, mut r) = link.open().await?;
                 wire::write_item(&mut s, &it).await?;
                 tokio::io::AsyncWriteExt::shutdown(&mut s).await?;
-                tokio::time::timeout(Duration::from_secs(60), wire::read_answer(&mut r))
-                    .await
-                    .map_err(|_| err("no answer"))?
-            }
-            .await;
+                wire::read_answer(&mut r).await
+            })
+            .await
+            .unwrap_or_else(|_| Err(err("no answer")));
             let id: String = it.id[..4].iter().map(|b| format!("{b:02x}")).collect();
             let name = &fp[..fp.len().min(8)];
             let kept_if_unknown = it.op == wire::OP_MESSAGE && it.kind == "idn.mqtt";

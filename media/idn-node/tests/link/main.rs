@@ -4,6 +4,7 @@
 
 mod common;
 
+mod files;
 mod link;
 mod mqtt;
 #[cfg(feature = "postgres")]
@@ -12,4 +13,5 @@ mod sidecar;
 mod sql;
 mod stage2;
 mod stage3;
+mod streams;
 mod tenants;

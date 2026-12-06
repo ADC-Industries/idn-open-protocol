@@ -399,7 +399,8 @@ impl NodeCore {
             m.attr("port").and_then(|p| p.parse().ok()),
         ) {
             (Some(e), Some(port)) => {
-                e.announce_endpoint(port);
+                // (`tcp="1"`: it listens on TCP too, idn-extensions.md §E.12.8.)
+                e.announce_endpoint(port, matches!(m.attr("tcp"), Some("1" | "true")));
                 rq.ok()
             }
             (None, _) => rq.error("state", "not in a site"),

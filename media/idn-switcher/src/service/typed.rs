@@ -178,7 +178,8 @@ pub enum Command {
         /// Tilt speed for `drive`, −1 to 1 (up is positive).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tilt: Option<f64>,
-        /// Zoom speed for `zoom` (−1 out … 1 in), or the speed of `recall` (0–1).
+        /// Zoom speed for `zoom` (−1 out … 1 in), focus speed for `focus` (−1 near … 1
+        /// far), or the speed of `recall` (0–1).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         speed: Option<f64>,
         /// The preset for `recall` and `store`, 1 to 16.
@@ -365,6 +366,11 @@ pub enum Command {
     Multiview {
         /// Sent or not.
         output: bool,
+    },
+    /// Announces the program on the network, or takes it out of source lists (§S.2).
+    PublishProgram {
+        /// Announced or not.
+        on: bool,
     },
     /// Removes an input.
     RemoveInput {

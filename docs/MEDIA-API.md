@@ -825,9 +825,10 @@ application that carries IDN on each machine, and that application installs them
   `status.machines[].node.update.managed_by` (and `managed_by_source`),
   `DeviceHealth::update_managed_by`. No carrier: no `managed_by`, and every offer is
   refused.
-- A release (`idn-release make --product PRODUCT`) is taken if it is signed by IDN's key
-  or its product's carrier key (`IDN_RELEASE_KEYS=PRODUCT:HEX,…`, or `PRODUCT HEX` lines
-  in `carrier-keys.txt` in the Site Manager's folder); kept by product and version.
+- A release (`idn-release make --product PRODUCT`) is taken only if it is signed by its
+  product's carrier key: IDN has no release key of its own. The carriers' keys are
+  `IDN_RELEASE_KEYS=PRODUCT:HEX,…`, or `PRODUCT HEX` lines in `carrier-keys.txt` in the
+  Site Manager's folder. Releases are kept by product and version.
 - `POST update {product, version, to, when, staged}` and `POST release/delete {product,
   version}` name the release by both. `POST update` sends it only to the machines its product carries: the others each in
   `job.sent` with `ok: false` and why (`carried by other-app, not example-player: its
@@ -883,6 +884,61 @@ offers them all (lab runs only).
 - Read only (`netaudio.read_only` on any machine) refuses every change; reading still
   works. The device list shows the new value within a few seconds (the Node has it read
   again).
+
+### Live streams over the link (idn-link.md §L.9.3)
+
+A live byte stream between a program at a machine and one at the site, over the link
+(its NAT traversal, certificates and reconnection): an application's own HTTP,
+WebSocket or protocol, unchanged. Nothing is stored; a link that drops ends its streams.
+
+- **The site's services** (what machines open): `IDN_LINK_SERVICES` =
+  `name=target[@tag|tag],…`, each target a `host:port` the Site Manager connects to,
+  `machine:NAME/service` (that machine's service, relayed; it sees
+  `{"from": {"fp", "name"}}`) or `handler` (the hosting program's); `@tags`: only machines
+  with one of these tags (`role=stage`, or `role` for any value). In-process:
+  `server::Config::services` (`Service { name, target: Target::Tcp | Machine | Handler,
+  tags }`) and `link().serve_streams(name, |StreamIncoming { machine, name, service,
+  payload, stream }| …)` (a service of that name in the list sets its tags; without one,
+  every machine may).
+- **A machine's services** (what the application opens): `link().open_stream(fp,
+  service).await` → a `LinkStream` (`AsyncRead + AsyncWrite`), or over HTTP the WebSocket
+  `GET /api/machines/{fp}/streams/{service}` (port 8080, the API key or an Operator's
+  token; binary messages carry the bytes). Refusals before the upgrade: 404 no such
+  service, 403 refused (too many streams), 503 not linked, 502 its target unreachable.
+- **Limits:** `IDN_LINK_STREAMS` (64 open streams per machine's link, both ways; more are
+  refused, "too many streams"), `IDN_STREAM_IDLE_S` (1800: a stream with no bytes either
+  way that long is ended). Each open and refusal is logged; the audit has `stream.open` and
+  `stream.refused` once a minute per machine and service.
+
+### Large files over the link (idn-link.md §L.9.2)
+
+Files of any size up to the limits, in the background, resumable, both ways; kept in
+`<data_dir>/files/` (on disk only, also with a Postgres store). An operator's.
+
+- **From a machine:** a program offers a file at its Node (local API `POST
+  /files?name=`, or `Handle::link().send_file` / `send_file_path`). Up to 64 KiB it
+  comes inside its item as before (`f/file.NAME`, the bytes). Larger, the Site Manager
+  fetches it over the link (resuming after drops, when the machine is next online),
+  checks its SHA-256, and only then hands the application its event: type `idn.file`
+  (MQTT `idn/<machine>/f/idn.file`; the sidecar's stream `op: file`, `payload` JSON) with
+  `{id, name, size, sha256, download}`; `download` is `/api/files/{id}`. The machine's
+  copy goes once the Site Manager has it whole.
+- **To a machine:** `PUT /api/files/{id}?name=` (the body streamed to disk; `id` 1–64
+  letters, digits, `-`, `_`; answers `{id, name, size, sha256, time_ms}`; an upload's id
+  may be uploaded again, a machine's file's can't: 409), then `POST
+  /api/machines/{fp}/files {"file": id, "name"?}` → `{id, file}` (`id` the message's):
+  the offer goes down as `idn.file.offer` (store and forward). A file a machine sent can
+  be offered to another the same way. The machine fetches it; only machines it was
+  offered to may.
+- **The store:** `GET /api/files` → `[{id, name, size, sha256, from?, time_ms}]` (`from`:
+  the machine's fingerprint), `GET /api/files/{id}` (HTTP ranges, `ETag` the SHA-256),
+  `DELETE /api/files/{id}` (204). Nothing is ever deleted for room or by age.
+- **Limits:** `IDN_FILE_MAX_GB` (16; larger: 413, or the machine's offer refused),
+  `IDN_FILES_MAX_GB` (100, the store in all: 507 when a new upload or offer doesn't fit),
+  `IDN_FILE_RATE` (bytes per second each way; off by default), `IDN_FILE_FETCHES` (4 at
+  once per machine each way). File streams have the lowest priority on a QUIC link.
+  In-process: `server::Config::{file_max_gb, files_max_gb, file_rate, file_fetches}`,
+  `SiteManager::{put_file, files, file, delete_file, offer_file}`.
 
 ## 6. The Node
 
@@ -985,6 +1041,41 @@ if let Some(endpoint) = host::running_node() {
   machine that product's signed releases (`managed_by`, source `host`) and
   `host::on_host_release` installs them. Without the API, `panel_token` is refused (`no_panel`) and the status reports
   `panel_port` 0 and no LAN API, so the Site Manager offers no link to it.
+- **The link in-process** (idn-link.md §L.9.1): `Config::hosted` runs the link to the Site
+  Manager and the modules (`link: true`) with no local API (`local_api: None`): no port on
+  29208, so nothing else on the machine can enrol it into another site. The product uses
+  `node.link()` instead (blocking calls; from async code use `spawn_blocking`):
+  `status()`, `enrol("IDNJ1-…")`, `leave()`, `send_message(type, payload)`,
+  `send_values(&[Value])`, `request(type, payload, timeout)`, and
+  `next_command(wait).await` for the Site Manager's commands (answer each with
+  `answer(ok, payload)`). Set `local_api: Some(service::listen_default())` to also serve
+  the machine's other programs.
+- **Live streams over the link** (idn-link.md §L.9.3): `node.link().open_stream(service)
+  .await` opens a site service (a `LinkStream`, `AsyncRead + AsyncWrite`; `NotFound` no
+  such service, `PermissionDenied` refused, `ConnectionRefused` its target unreachable);
+  `serve_streams(name, |Incoming { service, payload, stream }| …)` serves one the site
+  opens (`Incoming::from_machine()`: the machine a relayed stream comes from). Programs on the
+  machine use the local API's WebSocket `GET /streams/{service}` (the API token; binary
+  messages carry the bytes). In `node.toml` (the machine's own files only, not pushed):
+  `[[service]] name, target` (a loopback `host:port` the site may open),
+  `[[forward]] listen, service` (a loopback listener; each TCP connection opens the
+  service: a program talks plain HTTP to `127.0.0.1:29280` and the link carries it;
+  any other address is refused) and `[streams] max` (64), `idle_s` (1800). Forwards
+  restart when the settings change.
+- **Large files over the link** (idn-link.md §L.9.2): `node.link().send_file(name,
+  bytes)` and `send_file_path(path, name)` (copied into `<state>/files/out/` first)
+  offer a file to the Site Manager; up to 64 KiB it goes inside its item, larger the Site
+  Manager fetches it (resumed after drops) and the copy goes once it has it whole.
+  Files the Site Manager offers (`POST /api/machines/{fp}/files`) are fetched into
+  `<state>/files/in/`, checked, and kept until deleted: `files()`, `file_path(id)`,
+  `delete_file(id)`, `file_events()` (a broadcast of each one as it arrives). Programs on
+  the machine use the local API: `POST /files?name=` (the body streamed to disk; 413
+  over `max_gb`, 507 when `files/` is full), `GET /files`, `GET /files/{id}` (HTTP
+  ranges), `DELETE /files/{id}`; the local MQTT endpoint publishes `idn/local/file`
+  `{id, name, size, sha256}` on arrival. In `node.toml` (the machine's own): `[files]
+  max_gb` (16), `keep_gb` (50, all of `files/`; nothing deleted for room), `max_rate`
+  (BYTES per second each way, e.g. `20000000` for 20 MB/s; none; below 64 KiB/s the log
+  warns).
 - **One Node a machine:** `running_node()` before starting; `start` refuses with an
   error `already_running(&e)` recognises (on its endpoint, checked before anything of
   the Node starts but its diagnostics: with `diagnostics: true` its log and panic hook

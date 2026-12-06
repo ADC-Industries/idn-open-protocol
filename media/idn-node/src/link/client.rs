@@ -237,6 +237,17 @@ struct Shared {
     ping_s: std::sync::atomic::AtomicU64,
     /// Held while a batch is on its way: a move to QUIC waits for its answer.
     sending: tokio::sync::Mutex<()>,
+    /// Live streams over the link (idn-link.md §L.9.3).
+    streams: crate::link::streams::Streams,
+    /// Large files over the link (idn-link.md §L.9.2).
+    files: Arc<crate::link::files::NodeFiles>,
+    /// The address the link in use was reached at (a QUIC link a WebSocket link moved
+    /// to: the WebSocket's); kept beside the Site Manager's new list (idn-link.md §L.4.5).
+    url_now: Mutex<Option<String>>,
+    /// The Site Manager's latest addresses still to keep in a slot, and held while they
+    /// are kept ([`LinkClient::apply_config`]).
+    urls_to_keep: Mutex<Option<(String, Vec<String>)>>,
+    urls_keeping: Mutex<()>,
 }
 
 type Downlink = Arc<dyn Fn(&Item) -> bool + Send + Sync>;
@@ -284,6 +295,10 @@ impl LinkClient {
         let downlink_expected = settings.mqtt.is_some_and(|m| m.enabled);
         let site = linked(sites.active());
         let (tx, rx) = mpsc::channel(64);
+        let files = Arc::new(crate::link::files::NodeFiles::new(
+            &cfg.state_dir,
+            settings.files.as_ref(),
+        ));
         let node = LinkClient(Arc::new(Shared {
             status: Mutex::new(Status {
                 enrolled: site.is_some(),
@@ -318,8 +333,26 @@ impl LinkClient {
             retry: Mutex::new(Retry::new(&LinkTimings::default())),
             ping_s: LinkTimings::default().ping_s.into(),
             sending: tokio::sync::Mutex::new(()),
+            streams: Default::default(),
+            files,
+            url_now: Mutex::new(None),
+            urls_to_keep: Mutex::new(None),
+            urls_keeping: Mutex::new(()),
         }));
         node.follow_outbox(site.as_ref());
+        // Copies in `files/out/` no offer in the outbox is for (the Node stopped between
+        // keeping one and queueing its offer, or before deleting it once dropped).
+        node.0.files.sweep_out(|| {
+            node.0
+                .outbox
+                .items_of(wire::OP_FILE)
+                .map(|v| v.iter().filter_map(crate::link::files::offer_id).collect())
+        });
+        // The Site Manager's file offers fetched while the client lives.
+        {
+            let weak = Arc::downgrade(&node.0);
+            runtime().spawn(crate::link::files::run(move || weak.upgrade().map(LinkClient)));
+        }
         // Leaving the active site (however it is left): its Site Manager told first.
         {
             let weak = Arc::downgrade(&node.0);
@@ -384,7 +417,11 @@ impl LinkClient {
                 (None, None) => false,
                 _ => true,
             };
-            if changed || cur.as_ref().map(|s| &s.crl) != now.as_ref().map(|s| &s.crl) {
+            // A newer revocation list or new addresses: kept for the next connections,
+            // the link as it is.
+            if changed
+                || cur.as_ref().map(|s| (&s.crl, &s.urls)) != now.as_ref().map(|s| (&s.crl, &s.urls))
+            {
                 *cur = now.clone();
             }
             changed
@@ -451,6 +488,10 @@ impl LinkClient {
                             idn_open_protocol::log::log(&format!("link: emptying the outbox: {e}"));
                             break;
                         }
+                        // A file offer deleted: the copy kept for it in `files/out/` too.
+                        for (_, it) in &b {
+                            self.0.files.offer_settled(it);
+                        }
                         gone += seqs.len();
                     }
                     Ok(_) => break,
@@ -476,8 +517,9 @@ impl LinkClient {
     pub fn enrol(&self, token_text: &str) -> io::Result<Status> {
         let token = idn_link::token::Token::decode(token_text)?;
         // Refused here, before the token is used (it is single use): a join the Node
-        // would refuse after (a machine its site locked, one running its Site Manager).
-        self.0.sites.may_join()?;
+        // would refuse after (a machine its site locked, one running its Site Manager, one
+        // with no room for another site).
+        self.0.sites.may_join(&token.ca_fingerprint)?;
         let me = self.clone();
         let joined = runtime().block_on(async move { me.join(&token).await })?;
         self.0.sites.join(&joined)?;
@@ -640,6 +682,21 @@ impl LinkClient {
         self.0.cfg.name.clone()
     }
 
+    /// The link's live streams: the cap, the services (idn-link.md §L.9.3).
+    pub fn streams(&self) -> &crate::link::streams::Streams {
+        &self.0.streams
+    }
+
+    /// Large files over the link (idn-link.md §L.9.2): offered, received, kept.
+    pub fn files(&self) -> &Arc<crate::link::files::NodeFiles> {
+        &self.0.files
+    }
+
+    /// The link while it is up.
+    pub(crate) fn link_now(&self) -> Option<Link> {
+        self.0.link.lock_ok().clone()
+    }
+
     /// Whether [`LinkClient::stop`] was called.
     pub fn stopped(&self) -> bool {
         self.0.stop.load(std::sync::atomic::Ordering::Relaxed)
@@ -674,7 +731,7 @@ impl LinkClient {
         }
     }
 
-    fn queue(&self, it: Item) -> io::Result<String> {
+    pub(crate) fn queue(&self, it: Item) -> io::Result<String> {
         if !wire::valid_kind(&it.kind) {
             return Err(idn_common::err::invalid_input(
                 "type: lower-case letters, digits, '.', '-', '_'; at most 128",
@@ -684,7 +741,12 @@ impl LinkClient {
             return Err(idn_common::err::invalid_input("payload over 16 MiB"));
         }
         let id = it.id_hex();
-        self.0.outbox.push(&it)?;
+        let r = self.0.outbox.push(&it);
+        // File offers dropped over `max_mb` (by this push or another's): their copies go.
+        for f in self.0.outbox.take_dropped_files() {
+            self.0.files.offer_settled(&f);
+        }
+        r?;
         self.0.wake.notify_one();
         Ok(id)
     }
@@ -711,7 +773,8 @@ impl LinkClient {
         ))
     }
 
-    /// Queues a file (stage 1: whole, at most 16 MiB).
+    /// Queues a file inside its item (at most 16 MiB); [`Self::files`] offers larger ones
+    /// for the Site Manager to fetch (idn-link.md §L.9.2).
     pub fn send_file(&self, name: &str, bytes: Vec<u8>) -> io::Result<String> {
         let mut it = Item::new(wire::OP_FILE, "file", bytes);
         it.kind = format!("file.{}", sanitize(name));
@@ -806,8 +869,9 @@ impl LinkClient {
         // the same instant.
         let mut backoff =
             Backoff::new(Duration::from_secs(1), Duration::from_secs(30)).jitter(0.25);
-        // A QUIC link a WebSocket link moved to, how it was reached, and for which site.
-        let mut next: Option<(Link, &'static str, Vec<u8>)> = None;
+        // A QUIC link a WebSocket link moved to, how it was reached, and for which site
+        // (its certificates too: a re-join by token gives a new one).
+        let mut next: Option<(Link, &'static str, LinkSite)> = None;
         while !self.0.stop.load(std::sync::atomic::Ordering::Relaxed) {
             let site = self.0.site.lock_ok().clone();
             let Some(site) = site else {
@@ -825,7 +889,9 @@ impl LinkClient {
             };
             // The QUIC link a WebSocket link just moved to, or a new connection.
             let (link, via) = match next.take() {
-                Some((l, via, ca)) if ca == site.ca && !self.stopped() => (Ok(l), Some(via)),
+                Some((l, via, was)) if was.same_link(&site) && !self.stopped() => {
+                    (Ok(l), Some(via))
+                }
                 Some((l, _, _)) => {
                     l.close("the site changed");
                     continue;
@@ -833,7 +899,17 @@ impl LinkClient {
                 None => {
                     let tls =
                         idn_link::tls::client_config(&creds).unwrap_or_else(|_| unreachable_cfg());
-                    (connect_any(&site.urls, tls).await, None)
+                    // Every address in turn can take minutes (a dead one costs 2 s for
+                    // QUIC, 10 s for a WebSocket): a site change or a stop cuts it short.
+                    let r = tokio::select! {
+                        r = connect_any_at(&site.urls, tls) => r,
+                        _ = self.0.kick.notified() => continue,
+                    };
+                    let r = r.map(|(l, u)| {
+                        *self.0.url_now.lock_ok() = Some(u);
+                        l
+                    });
+                    (r, None)
                 }
             };
             match link {
@@ -842,7 +918,19 @@ impl LinkClient {
                     self.0.status.lock_ok().quic_via = via;
                     let (why, moved) = self.session(link, &site, &creds, via).await;
                     if let Some((l, via)) = moved {
-                        next = Some((l, via, site.ca.clone()));
+                        next = Some((l, via, site.clone()));
+                        backoff.reset();
+                        continue;
+                    }
+                    // Ended by a site change (or a stop): not a failure; the next site's
+                    // link starts at once.
+                    // (Its error, cleared by the change, stays so.)
+                    if self.stopped() || !self.still_site(&site) {
+                        let mut st = self.0.status.lock_ok();
+                        st.connected = false;
+                        st.transport = None;
+                        st.quic_via = None;
+                        drop(st);
                         backoff.reset();
                         continue;
                     }
@@ -865,8 +953,9 @@ impl LinkClient {
                     // was connected again at once, over and over (deep bug run 2026-11-09).
                     if lasted < Duration::from_secs(10) {
                         self.set_error(why);
-                        // (Not cut short by new items: each would start it again.)
-                        tokio::time::sleep(backoff.next()).await;
+                        // (Not cut short by new items: each would start it again; a site
+                        // change or a stop does.)
+                        let _ = tokio::time::timeout(backoff.next(), self.0.kick.notified()).await;
                     } else {
                         // One that worked a while and then closed (a tunnel closes idle
                         // WebSockets, and restarts its edges): reopened at once, quietly;
@@ -979,6 +1068,9 @@ impl LinkClient {
             }
             *slot = Some(link.clone());
         }
+        // Files offered to this machine while it was away are fetched now, not at the
+        // worker's next retry.
+        self.0.files.wake();
         let quic_url = site.urls.iter().find(|u| u.starts_with("idn://")).cloned();
         // This link's offer is still to come.
         self.0.offer.send_replace(None);
@@ -1187,10 +1279,12 @@ impl LinkClient {
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(cfg) else {
             return;
         };
-        // The settings (all but the revocation list) to whoever wants them, on a change.
+        // The settings (all but the revocation list and the addresses) to whoever wants
+        // them, on a change.
         let mut settings = v.clone();
         if let Some(o) = settings.as_object_mut() {
             o.remove("crl");
+            o.remove("urls");
         }
         let changed = {
             let cur = self.0.site.lock_ok();
@@ -1217,6 +1311,32 @@ impl LinkClient {
                         f(&latest);
                     });
             }
+        }
+        // The Site Manager's addresses now (idn-link.md §L.4.5): kept in the site's slot
+        // for the next connections (the 2 s look at the site takes them up), so a machine
+        // taken elsewhere reaches it at its new address.
+        // (With the address this link was reached at kept last when the list lacks it: a
+        // list that doesn't reach it from here can't take away the one that does.)
+        let url_now = self.0.url_now.lock_ok().clone();
+        if let Some(urls) = v
+            .get("urls")
+            .and_then(link_urls)
+            .map(|u| merged_urls(u, url_now.as_deref()))
+            && urls != site.urls
+            && self.still_site(site)
+        {
+            // Off the runtime's threads (it waits for the Node's settings lock and the
+            // disk); the latest list only, if several come before one is kept.
+            *self.0.urls_to_keep.lock_ok() = Some((site.slot.clone(), urls));
+            let me = self.0.clone();
+            // (Not awaited: it finishes on its own.)
+            drop(runtime().spawn_blocking(move || {
+                let _one = me.urls_keeping.lock_ok();
+                let latest = me.urls_to_keep.lock_ok().take();
+                if let Some((slot, urls)) = latest {
+                    me.sites.keep_urls(&slot, &urls);
+                }
+            }));
         }
         // A newer revocation list: kept in the site's slot for the next connections.
         if let Some(crl) = v
@@ -1275,7 +1395,10 @@ impl LinkClient {
             let mut failed = None;
             for ((seq, it), st) in batch.iter().zip(statuses) {
                 match st {
-                    wire::ST_OK | wire::ST_DUPLICATE => {}
+                    wire::ST_OK => {}
+                    // (A file offered that the Site Manager has whole already: the copy
+                    // kept for it goes.)
+                    wire::ST_DUPLICATE => self.0.files.offer_settled(it),
                     // The Site Manager couldn't store it now: the rest again later.
                     wire::ST_ERROR => {
                         failed = Some(err(format!("the Site Manager couldn't store {}", it.kind)));
@@ -1283,11 +1406,15 @@ impl LinkClient {
                     }
                     // Refused for good: logged and dropped, so one bad item can't stop
                     // the queue.
-                    _ => idn_open_protocol::log::log(&format!(
-                        "link: {} {} refused by the Site Manager ({st}); dropped",
-                        it.kind,
-                        it.id_hex()
-                    )),
+                    _ => {
+                        idn_open_protocol::log::log(&format!(
+                            "link: {} {} refused by the Site Manager ({st}); dropped",
+                            it.kind,
+                            it.id_hex()
+                        ));
+                        // A file offered: the copy kept for it goes too.
+                        self.0.files.offer_settled(it);
+                    }
                 }
                 done.push(*seq);
             }
@@ -1320,6 +1447,16 @@ impl LinkClient {
                 else {
                     return;
                 };
+                // A live stream (idn-link.md §L.9.3): answered, then bytes both ways.
+                if it.op == wire::OP_STREAM {
+                    me.0.streams.accepted(it, s, r).await;
+                    return;
+                }
+                // A fetch of a file this machine offered (idn-link.md §L.9.2).
+                if it.op == wire::OP_FETCH {
+                    me.0.files.serve(s, r, &it).await;
+                    return;
+                }
                 let (st, p) = match it.op {
                     wire::OP_PING => (wire::ST_OK, Vec::new()),
                     wire::OP_CONFIG => {
@@ -1328,6 +1465,12 @@ impl LinkClient {
                     }
                     wire::OP_LINK if it.kind == punch::OFFER => me.offered(&it.payload),
                     wire::OP_REQUEST => me.command(it).await,
+                    wire::OP_MESSAGE if it.kind == idn_link::files::OFFER => {
+                        me.0.files.offered(&it.payload)
+                    }
+                    wire::OP_MESSAGE if it.kind == idn_link::files::TAKEN => {
+                        me.0.files.taken(&it.payload)
+                    }
                     wire::OP_MESSAGE => me.downlink(&it).await,
                     _ => (wire::ST_UNKNOWN, Vec::new()),
                 };
@@ -1589,11 +1732,19 @@ async fn ping(link: &Link, every: &std::sync::atomic::AtomicU64) -> io::Error {
 /// Connects to the first address that answers: QUIC (`idn://`) first, briefly, then the
 /// WebSocket (`wss://`, `ws://`).
 pub async fn connect_any(urls: &[String], tls: rustls::ClientConfig) -> io::Result<Link> {
+    connect_any_at(urls, tls).await.map(|(l, _)| l)
+}
+
+/// [`connect_any`], with the address that answered.
+pub async fn connect_any_at(
+    urls: &[String],
+    tls: rustls::ClientConfig,
+) -> io::Result<(Link, String)> {
     let mut last = err("the site has no address");
     for u in urls.iter().filter(|u| u.starts_with("idn://")) {
         match tokio::time::timeout(QUIC_FIRST, transport::connect_quic(&u[6..], tls.clone())).await
         {
-            Ok(Ok(l)) => return Ok(l),
+            Ok(Ok(l)) => return Ok((l, u.clone())),
             Ok(Err(e)) => last = e,
             Err(_) => last = err(format!("{u}: no answer in 2 s")),
         }
@@ -1603,7 +1754,7 @@ pub async fn connect_any(urls: &[String], tls: rustls::ClientConfig) -> io::Resu
         .filter(|u| u.starts_with("ws://") || u.starts_with("wss://"))
     {
         match transport::connect_ws(u, tls.clone()).await {
-            Ok(l) => return Ok(l),
+            Ok(l) => return Ok((l, u.clone())),
             Err(e) => last = e,
         }
     }
@@ -1615,9 +1766,66 @@ fn short_id(id: &[u8; 16]) -> String {
     id[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The most addresses taken from a Site Manager's hello, and the longest.
+const MAX_URLS: usize = 16;
+const MAX_URL_LEN: usize = 512;
+
+/// A hello's `urls` (idn-link.md §L.4.5) when they are a usable list: 1 to [`MAX_URLS`]
+/// `idn://`, `wss://` or `ws://` addresses with a host, none too long. Anything else:
+/// `None` (the addresses kept as they are).
+pub(crate) fn link_urls(v: &serde_json::Value) -> Option<Vec<String>> {
+    let a = v.as_array()?;
+    if a.is_empty() || a.len() > MAX_URLS {
+        return None;
+    }
+    a.iter()
+        .map(|u| {
+            let u = u.as_str()?.trim();
+            let rest = ["idn://", "wss://", "ws://"]
+                .iter()
+                .find_map(|p| u.strip_prefix(p))?;
+            let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let ok = u.len() <= MAX_URL_LEN
+                && !host.is_empty()
+                && !host.starts_with(':')
+                && !u.chars().any(|c| c.is_whitespace() || c.is_control());
+            ok.then(|| u.to_owned())
+        })
+        .collect()
+}
+
+/// The Site Manager's new list `urls`, with `now` (the address the link in use was
+/// reached at) last when the list lacks it, [`MAX_URLS`] at most (the list's own cut to
+/// make room).
+pub(crate) fn merged_urls(mut urls: Vec<String>, now: Option<&str>) -> Vec<String> {
+    if let Some(n) = now
+        && !urls.iter().any(|u| u == n)
+    {
+        urls.truncate(MAX_URLS - 1);
+        urls.push(n.to_owned());
+    }
+    urls
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_address_in_use_is_kept_beside_a_new_list() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(merged_urls(v(&["wss://new/l"]), None), v(&["wss://new/l"]));
+        assert_eq!(merged_urls(v(&["wss://new/l"]), Some("wss://new/l")), v(&["wss://new/l"]));
+        assert_eq!(
+            merged_urls(v(&["idn://new:1", "wss://new/l"]), Some("ws://10.0.0.2:8080/l")),
+            v(&["idn://new:1", "wss://new/l", "ws://10.0.0.2:8080/l"])
+        );
+        let full: Vec<String> = (0..MAX_URLS).map(|i| format!("wss://h{i}/l")).collect();
+        let m = merged_urls(full.clone(), Some("wss://old/l"));
+        assert_eq!(m.len(), MAX_URLS);
+        assert_eq!(m[..MAX_URLS - 1], full[..MAX_URLS - 1]);
+        assert_eq!(m[MAX_URLS - 1], "wss://old/l");
+    }
 
     #[test]
     fn quic_is_tried_again_soon_after_falling_back_then_less_often() {
@@ -1631,4 +1839,27 @@ mod tests {
         assert_eq!(quic_retry_from(Some("99999")), Duration::from_secs(3600));
         assert_eq!(quic_retry_from(Some("soon")), max);
     }
+
+    #[test]
+    fn a_hellos_addresses_are_taken_only_when_usable() {
+        use serde_json::json;
+        assert_eq!(
+            link_urls(&json!(["idn://sm.example.org:29201", "wss://sm.example.org/link"])),
+            Some(vec![
+                "idn://sm.example.org:29201".to_owned(),
+                "wss://sm.example.org/link".to_owned()
+            ])
+        );
+        assert_eq!(link_urls(&json!([])), None);
+        assert_eq!(link_urls(&json!("idn://a:1")), None);
+        assert_eq!(link_urls(&json!(["https://a"])), None);
+        assert_eq!(link_urls(&json!(["idn://"])), None);
+        assert_eq!(link_urls(&json!(["idn://:29201"])), None);
+        assert_eq!(link_urls(&json!(["idn://a b"])), None);
+        assert_eq!(link_urls(&json!(["idn://a", 5])), None);
+        assert_eq!(link_urls(&json!(vec!["idn://a"; MAX_URLS + 1])), None);
+        let long = format!("idn://{}", "a".repeat(MAX_URL_LEN));
+        assert_eq!(link_urls(&json!([long])), None);
+    }
 }
+

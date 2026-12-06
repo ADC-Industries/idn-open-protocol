@@ -201,6 +201,7 @@ fn ptz_presets_move_the_camera_from_preview() {
         Some(Control::Visca {
             how: Visca::Udp,
             address: rx.local_addr().unwrap().to_string(),
+            reply_timeout_ms: 300,
         }),
     )
     .unwrap();
@@ -275,6 +276,19 @@ fn ptz_presets_move_the_camera_from_preview() {
     let mut b = [0u8; 32];
     let n = rx.recv(&mut b).unwrap();
     assert_eq!(&b[..n], [0x81, 0x01, 0x04, 0x3F, 0x01, 0x04, 0xFF]);
+    // This camera never replies: the state says so once the reply timeout has passed.
+    let camera = || {
+        sw.state()["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == cam)
+            .unwrap()["camera"]
+            .clone()
+    };
+    wait_until(Duration::from_secs(2), || camera()["answering"] == false);
+    assert_eq!(camera()["answering"], false);
+    assert_eq!(camera()["reply"]["state"], "none");
     assert!(sw.ptz(other, Move::Home).is_err(), "no control set");
 }
 

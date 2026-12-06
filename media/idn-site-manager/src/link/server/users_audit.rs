@@ -68,7 +68,12 @@ impl SiteManager {
     /// The caller a token on the API is (§SM.3.5, §SM.11): a named API key or an access
     /// token for [`crate::tokens::SITE_API`], checked against the site CA, its life and
     /// the user's "not before" (a revoked key's included): its role and the name its
-    /// changes are audited under (`key:<id>` for a key). `None`: not one.
+    /// changes are audited under (`key:<id>` for a key). `None`: not one, or the users
+    /// can't be read (refused rather than taken at the token's own scope).
+    ///
+    /// A named key has its scope's role. An access token has its site user's role now,
+    /// at most its scope's; one whose subject is no user of the site (a host program's own
+    /// user) has its scope's role.
     pub(crate) fn token_caller(&self, tok: &str) -> Option<(Role, String)> {
         use idn_open_protocol::trust::token::{self, Scope};
         let a = &self.0.authority;
@@ -91,10 +96,23 @@ impl SiteManager {
         } else {
             Role::Viewer
         };
-        let role = match (c.key, self.0.users.role(&c.sub)) {
-            // A user of the site's: their role now, at most the token's.
-            (false, Some(r)) if r < most => r,
-            _ => most,
+        let role = if c.key {
+            most
+        } else {
+            match self.0.users.try_role(&c.sub) {
+                // A user of the site's: their role now, at most the token's.
+                Ok(Some(r)) => r.min(most),
+                // Not a site user: a host program's own user (its tokens look the same),
+                // given the token's scope as before.
+                Ok(None) => most,
+                Err(e) => {
+                    idn_open_protocol::log::log(&format!(
+                        "site manager: a token for {:?} refused: {e}",
+                        c.sub
+                    ));
+                    return None;
+                }
+            }
         };
         if let Some(id) = c.sub.strip_prefix("key:").filter(|_| c.key) {
             self.key_used(id);

@@ -39,6 +39,18 @@ pub struct Settings {
     pub sql: Option<SqlConfig>,
     /// The outbox's limit (`[outbox]`); the machine's own files only.
     pub outbox: Option<OutboxConfig>,
+    /// Large files' limits (`[files]`, idn-link.md §L.9.2); the machine's own files only.
+    pub files: Option<FilesConfig>,
+    /// Live streams' limits (`[streams]`, idn-link.md §L.9.3); the machine's own files only.
+    pub streams: Option<StreamsConfig>,
+    /// Services the site may open on this machine (`[[service]]`, idn-link.md §L.9.3);
+    /// the machine's own files only.
+    #[serde(default)]
+    pub service: Vec<ServiceConfig>,
+    /// Loopback listeners that open a site service per connection (`[[forward]]`,
+    /// idn-link.md §L.9.3); the machine's own files only.
+    #[serde(default)]
+    pub forward: Vec<ForwardConfig>,
 }
 
 /// Machine health (`[health]`, §N.47.1).
@@ -98,6 +110,46 @@ pub struct OutboxConfig {
     /// Megabytes the queue may hold before the oldest values, then messages, go
     /// (default 1024).
     pub max_mb: Option<u64>,
+}
+
+/// Large files over the link (`[files]`, idn-link.md §L.9.2), set on the machine itself.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct FilesConfig {
+    /// The largest file sent or taken, GiB (default 16).
+    pub max_gb: Option<u64>,
+    /// The state folder's `files/` at most, GiB (default 50): a new file beyond it is
+    /// refused, nothing deleted for it.
+    pub keep_gb: Option<u64>,
+    /// Bytes per second at most for files each way (default: no cap).
+    pub max_rate: Option<u64>,
+}
+
+/// Live streams (`[streams]`, idn-link.md §L.9.3).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct StreamsConfig {
+    /// Open streams on the link at most, both ways (default 64); more are refused.
+    pub max: Option<usize>,
+    /// Seconds with no bytes either way before a stream is ended (default 1800).
+    pub idle_s: Option<u64>,
+}
+
+/// A service the site may open on this machine (`[[service]]`, idn-link.md §L.9.3).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct ServiceConfig {
+    /// Its name (`remote.preview`): lower-case letters, digits, `.`, `-`, `_`.
+    pub name: String,
+    /// Where each stream goes: a loopback `host:port` on this machine.
+    pub target: String,
+}
+
+/// A loopback listener for a site service (`[[forward]]`, idn-link.md §L.9.3): each TCP
+/// connection to `listen` opens `service` over the link.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct ForwardConfig {
+    /// A loopback `host:port` (`127.0.0.1:29280`); any other is refused.
+    pub listen: String,
+    /// The site's service to open.
+    pub service: String,
 }
 
 /// A Modbus TCP device (`[[modbus]]`, §N.47.2), its points sent as values on change,

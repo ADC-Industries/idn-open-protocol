@@ -10,6 +10,8 @@
 //! - [`token`]: enrolment tokens (idn-site-manager.md §SM.4.4), `IDNJ1-…`.
 //! - [`wire`]: the items and answers that cross the link (idn-link.md §L.6).
 //! - [`store`]: store and forward on disk (idn-link.md §L.6.3), the outbox and the claims.
+//! - [`files`]: large files over the link (idn-link.md §L.9.2), the folder and the fetch.
+//! - [`stream`]: live streams to a service (idn-link.md §L.9.3), the cap and the idle end.
 //! - [`config`]: the Node's module settings (idn-node.md §N.45, §N.47), the types the
 //!   Node runs and the Site Manager pushes.
 //! - [`Value`]: a named value sent up the link (idn-link.md §L.6.2).
@@ -17,8 +19,10 @@
 #![deny(missing_docs)]
 
 pub mod config;
+pub mod files;
 pub mod punch;
 pub mod store;
+pub mod stream;
 pub mod tls;
 pub mod token;
 pub mod transport;

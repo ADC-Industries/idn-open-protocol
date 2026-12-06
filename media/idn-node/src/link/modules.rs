@@ -154,6 +154,9 @@ pub fn load(state: &Path) -> Loaded {
                     "site/{file}: [outbox] is set on the machine itself"
                 ));
             }
+            if s.files.take().is_some() {
+                warnings.push(format!("site/{file}: [files] is set on the machine itself"));
+            }
             if s.mqtt.take().is_some() {
                 warnings.push(format!("site/{file}: [mqtt] is set on the machine itself"));
             }
@@ -162,10 +165,24 @@ pub fn load(state: &Path) -> Loaded {
                     "site/{file}: the name is the Site Manager's own setting"
                 ));
             }
+            // Services and forwards open this machine's ports to the site, and the site's
+            // services to its programs (idn-link.md §L.9.3): the machine's own files only.
+            if s.streams.take().is_some()
+                | !std::mem::take(&mut s.service).is_empty()
+                | !std::mem::take(&mut s.forward).is_empty()
+            {
+                warnings.push(format!(
+                    "site/{file}: [streams], [[service]] and [[forward]] are set on the machine itself"
+                ));
+            }
         }
         all.name = all.name.or(s.name);
         all.mqtt = all.mqtt.or(s.mqtt);
         all.outbox = all.outbox.or(s.outbox);
+        all.files = all.files.or(s.files);
+        all.streams = all.streams.or(s.streams);
+        all.service.extend(s.service);
+        all.forward.extend(s.forward);
         // [remote] only toggles a capability the Site Manager already governs, so a
         // pushed file may set it (a machine's own file wins).
         all.remote = all.remote.or(s.remote);
@@ -442,6 +459,26 @@ impl Supervisor {
         });
         self.remote
             .set_enabled(s.remote.as_ref().is_some_and(|r| r.enabled));
+        // Live streams (idn-link.md §L.9.3): the limits, the services, the forwards
+        // (stopped with the rest and started again).
+        {
+            let streams = self.node.streams();
+            let lim = s.streams.clone().unwrap_or_default();
+            streams.set_limits(
+                lim.max.unwrap_or(idn_link::stream::MAX_DEFAULT),
+                lim.idle_s
+                    .map_or(idn_link::stream::IDLE_DEFAULT, Duration::from_secs),
+            );
+            let (services, mut w) = crate::link::streams::services_from(&s.service);
+            streams.set_services(services);
+            let (forwards, w2) = crate::link::streams::forwards_from(&s.forward);
+            w.extend(w2);
+            for w in &w {
+                idn_open_protocol::log::log(&format!("modules: {w}"));
+            }
+            self.warnings.lock_ok().extend(w);
+            crate::link::streams::start_forwards(&self.node, forwards, stop.clone());
+        }
         let on = |b: bool| if b { "on" } else { "off" };
         idn_open_protocol::log::log(&format!(
             "modules: health {}, {} Modbus device(s), {} HTTP poll(s), {} webhook(s) on; {} action(s); SQL {} ({} quer(ies)); remote support {}",
@@ -682,6 +719,24 @@ pub fn dispatch(
     node: &LinkClient,
     sup: Arc<Supervisor>,
 ) -> tokio::sync::mpsc::Receiver<Command> {
+    dispatch_to(node, sup, None)
+}
+
+/// [`dispatch`] for a hosted Node (idn-link.md §L.9.1): the rest answered "unknown" at
+/// once until `taking` is set (the host's first `next_command`), queued after that.
+pub(crate) fn dispatch_hosted(
+    node: &LinkClient,
+    sup: Arc<Supervisor>,
+    taking: Arc<AtomicBool>,
+) -> tokio::sync::mpsc::Receiver<Command> {
+    dispatch_to(node, sup, Some(taking))
+}
+
+fn dispatch_to(
+    node: &LinkClient,
+    sup: Arc<Supervisor>,
+    taking: Option<Arc<AtomicBool>>,
+) -> tokio::sync::mpsc::Receiver<Command> {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     if let Some(mut from) = node.commands() {
         crate::link::client::runtime().spawn(async move {
@@ -691,10 +746,16 @@ pub fn dispatch(
                 }
                 let sup = sup.clone();
                 let tx = tx.clone();
+                let taking = taking.clone();
                 tokio::spawn(async move {
                     let Some(c) = sup.handle(c).await else {
                         return;
                     };
+                    // A host that never takes commands: none left waiting for it.
+                    if taking.is_some_and(|t| !t.load(Ordering::Relaxed)) {
+                        c.unknown();
+                        return;
+                    }
                     // A place in the queue, waited for a while (more than 64 at once come
                     // when a machine reconnects and its held commands arrive: they were
                     // answered "unknown", their answer kept, the commands lost; bug review

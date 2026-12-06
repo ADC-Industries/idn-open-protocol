@@ -23,7 +23,7 @@ use crate::ffi::{self, Frame, Params, Scaler};
 use crate::mux::{AacEncoder, Muxer, StreamSpec, redact};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{Output, Tap, TappedFrame};
-use idn_open_protocol::codec::{Codec, EncoderConfig, EncoderFactory, VideoEncoder};
+use idn_open_protocol::codec::{Codec, EncoderConfig, VideoEncoder};
 use std::collections::VecDeque;
 use std::io;
 use std::net::IpAddr;
@@ -332,9 +332,9 @@ impl Gateway {
         let adaptive = opts.adaptive_floor_mbps.filter(|_| !dest.is_file());
         let own_encoder = opts.own_encoder || adaptive.is_some();
         let target = (settings.video_mbps * 1e6) as u64;
-        if !EncoderFactory::codecs(&*self.ff).contains(&settings.codec) {
+        if !self.ff.file_codecs().contains(&settings.codec) {
             return Err(io::Error::other(format!(
-                "no hardware {} encoder on this machine",
+                "no {} encoder on this machine",
                 settings.codec.name()
             )));
         }

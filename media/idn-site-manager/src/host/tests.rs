@@ -1275,6 +1275,30 @@ fn a_lan_joined_machine_links_under_the_name_it_joined_with() {
     site.stop();
 }
 
+/// A machine that left the site (its certificates withdrawn, no longer in the CA's list)
+/// and is then revoked is denied at the site CA: it can't simply join again (§SM.4.5).
+#[test]
+fn a_machine_that_left_and_is_revoked_cant_join_again() {
+    let (_dir, site) = with_link("idn-sm-link-left-revoked");
+    let link = site.link().unwrap();
+    let key = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+    let (_, dev) = site
+        .authority()
+        .enrol_approved(&key.spki(), "booth", "app")
+        .unwrap();
+    site.authority().leave(&dev.fingerprint).unwrap();
+    assert!(site.authority().devices().iter().all(|d| d.fingerprint != dev.fingerprint));
+    assert!(link.revoke_machine(&dev.fingerprint, "test").unwrap());
+    assert!(site.authority().is_denied(&dev.fingerprint));
+    assert!(
+        site.authority()
+            .enrol_approved(&key.spki(), "booth", "app")
+            .is_err(),
+        "joined again after a revoke"
+    );
+    site.stop();
+}
+
 /// One revoke whichever side: the link's API and the LAN's both list the fingerprint and
 /// mark the record; the machine let in again comes off the list. A machine that leaves is
 /// marked and taken back when it joins again. Joins at once never share a topic.
@@ -1310,6 +1334,8 @@ fn revoking_leaving_and_joining_again() {
     // The link's API.
     assert!(link.revoke_machine(&fp, "test").unwrap());
     assert!(record(&fp).revoked && listed(&fp));
+    // Denied at the site CA too, though it holds no certificate of it.
+    assert!(site.authority().is_denied(&fp));
     // Let in again by the site CA: off the list, the record taken back.
     link.machine_joined(&fp, "Booth", "approval");
     assert!(!record(&fp).revoked && !listed(&fp));

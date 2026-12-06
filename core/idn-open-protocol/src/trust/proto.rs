@@ -55,10 +55,12 @@ pub fn show_code(code: &str) -> String {
 }
 
 /// Whether a code someone typed or sent (`"482 913"`, `"482913"`) is `code`: spaces
-/// don't count.
+/// don't count. Compared in constant time ([`same_secret`]): a code proves a person saw
+/// it, and a comparison that stops at the first wrong digit tells a guesser how far it
+/// got. Never equal when either is empty (spaces alone included).
 pub fn same_code(typed: &str, code: &str) -> bool {
     let bare = |c: &str| c.chars().filter(|c| !c.is_whitespace()).collect::<String>();
-    !code.is_empty() && bare(typed) == bare(code)
+    same_secret(bare(typed).as_bytes(), bare(code).as_bytes())
 }
 
 /// Writes one NUL-terminated XML message (§8.1 framing).
@@ -408,5 +410,6 @@ mod tests {
         assert!(!same_code("482914", "482913"));
         assert!(!same_code("48291", "482913"));
         assert!(!same_code("", ""));
+        assert!(!same_code("", " "), "spaces alone are no code");
     }
 }

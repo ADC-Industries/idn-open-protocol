@@ -353,20 +353,21 @@ mod tests {
                 })
             }),
         };
-        let make = |engine: &str| {
+        let make_as = |engine: &str, scope: Scope| {
             let c = Claims::new(
                 &site,
                 "bob",
                 "bob",
                 engine,
                 "*",
-                Scope::Control,
+                scope,
                 idn_common::epoch::secs(),
                 600,
             )
             .unwrap();
             token::sign(&c, &key).unwrap()
         };
+        let make = |engine: &str| make_as(engine, Scope::Control);
         let head = |auth: Option<String>| Request {
             method: "POST".into(),
             path: "/api/v1/upload".into(),
@@ -384,5 +385,7 @@ mod tests {
         assert!(!gate(&head(None)));
         assert!(!gate(&head(Some(make("desk")))));
         assert!(!gate(&head(Some("nonsense".into()))));
+        // A read-only token: refused before the body is read (uploads change things).
+        assert!(!gate(&head(Some(make_as("data", Scope::Read)))));
     }
 }

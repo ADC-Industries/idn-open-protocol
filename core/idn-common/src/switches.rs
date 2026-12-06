@@ -101,6 +101,11 @@ pub const ALL: &[Switch] = &[
     ),
     s("IDN_CARD_PIN", Secret, "idn-release: the YubiKey's PIN"),
     s(
+        "IDN_CHANNEL_TCP_RETRY_S",
+        Value,
+        "channel/1: seconds between QUIC tries for a peer reached over TCP (default 60)",
+    ),
+    s(
         "IDN_CLOCK",
         Default,
         "the Node: the site clock (PTP); off runs none (tests)",
@@ -114,6 +119,11 @@ pub const ALL: &[Switch] = &[
         "IDN_CLOCK_PORTS",
         Value,
         "the Node: the PTP ports (event,general), for tests",
+    ),
+    s(
+        "IDN_CLOUDFLARED",
+        Value,
+        "Site Manager: the cloudflared program its tunnel runs (default: cloudflared on the PATH)",
     ),
     s(
         "IDN_CPU_IDCT",
@@ -139,6 +149,37 @@ pub const ALL: &[Switch] = &[
         "IDN_DATA_PANEL_KEY",
         Secret,
         "IDN Data: the panel key handed from the Node",
+    ),
+    s(
+        "IDN_DDNS",
+        Value,
+        "Site Manager: its own DDNS updater: dyndns2, cloudflare or duckdns (default off; idn-site-manager.md §SM.17)",
+    ),
+    s(
+        "IDN_DDNS_CHECK_S",
+        Value,
+        "Site Manager: seconds between DDNS checks of the public address and the names (default 300, 60-86400)",
+    ),
+    s(
+        "IDN_DDNS_HOST",
+        Value,
+        "Site Manager: the DNS names its DDNS updater keeps current, comma separated",
+    ),
+    s(
+        "IDN_DDNS_IPV6",
+        Opt,
+        "Site Manager: its DDNS updater keeps the names' IPv6 (AAAA) too",
+    ),
+    s(
+        "IDN_DDNS_SERVER",
+        Value,
+        "Site Manager: dyndns2's update server (https; /nic/update when no path is given)",
+    ),
+    s("IDN_DDNS_TOKEN", Secret, "Site Manager: DDNS password or API token"),
+    s(
+        "IDN_DDNS_USER",
+        Value,
+        "Site Manager: dyndns2's user",
     ),
     s(
         "IDN_DECODER",
@@ -169,6 +210,26 @@ pub const ALL: &[Switch] = &[
         "IDN_DOWNLINK_RETRY_S",
         Value,
         "Site Manager: seconds before a message nothing on the machine took is sent down again (default 30)",
+    ),
+    s(
+        "IDN_FILES_MAX_GB",
+        Value,
+        "Site Manager: all the large files it keeps, GiB (default 100); a new one beyond it refused",
+    ),
+    s(
+        "IDN_FILE_FETCHES",
+        Value,
+        "Site Manager: large-file fetches at once per machine's link, each way (default 4)",
+    ),
+    s(
+        "IDN_FILE_MAX_GB",
+        Value,
+        "Site Manager: the largest file a machine or the application may send over the link, GiB (default 16)",
+    ),
+    s(
+        "IDN_FILE_RATE",
+        Value,
+        "Site Manager: file bytes per second over each link, each way (default: no cap)",
     ),
     s("IDN_FUZZ_ITERS", Test, "fuzz tests: how many inputs"),
     s(
@@ -225,6 +286,16 @@ pub const ALL: &[Switch] = &[
         "IDN_LINK_QUIC_RETRY_S",
         Value,
         "the Node's link: while on the WebSocket, the longest wait in seconds between tries of QUIC (10-3600; default 300; the first try 10 s after the link came up, the wait doubling up to this)",
+    ),
+    s(
+        "IDN_LINK_SERVICES",
+        Value,
+        "Site Manager: the services machines may open streams to, `name=host:port|machine:NAME/svc|handler[@tag|tag]`, comma separated",
+    ),
+    s(
+        "IDN_LINK_STREAMS",
+        Value,
+        "Site Manager: open streams per machine's link (default 64)",
     ),
     s(
         "IDN_LISTEN_PASSWORD",
@@ -459,6 +530,11 @@ pub const ALL: &[Switch] = &[
         "Site Manager: the longest one statement of the Postgres store's writer may run, in seconds (default 60; 0: no limit; a statement_timeout in the URL's options is kept instead)",
     ),
     s(
+        "IDN_STREAM_IDLE_S",
+        Value,
+        "Site Manager: seconds a stream with no bytes either way stays open (default 1800)",
+    ),
+    s(
         "IDN_STUN",
         Value,
         "Site Manager: STUN servers for hole punching, comma separated (default stun.cloudflare.com:3478; off: none, idn-link.md §L.4.4)",
@@ -559,6 +635,17 @@ pub const ALL: &[Switch] = &[
         Value,
         "Site Manager: addresses of tunnels or proxies whose forwarded-address headers are believed (comma-separated; loopback too); with IDN_TENANTS, the default of a tenant that names none",
     ),
+    s(
+        "IDN_TUNNEL",
+        Value,
+        "Site Manager: run a Cloudflare Tunnel: token, quick or off (default off; idn-site-manager.md §SM.17)",
+    ),
+    s(
+        "IDN_TUNNEL_HOST",
+        Value,
+        "Site Manager: the public name its Cloudflare Tunnel serves (added to the machines' addresses)",
+    ),
+    s("IDN_TUNNEL_TOKEN", Secret, "Site Manager: its Cloudflare Tunnel's token"),
     s(
         "IDN_UPDATE_INSTALL_TIMEOUT_S",
         Value,

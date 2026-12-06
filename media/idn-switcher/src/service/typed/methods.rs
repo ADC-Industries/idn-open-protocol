@@ -37,6 +37,7 @@ impl Command {
         "go_live",
         "multiview_layout",
         "multiview",
+        "publish_program",
         "remove_input",
         "rename_input",
         "audio_offset",

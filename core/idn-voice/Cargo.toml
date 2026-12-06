@@ -3,7 +3,7 @@ name = "idn-voice"
 description = "IDN Voice: voice channels, calls, messages and recordings for both Site Managers (spec/extensions/idn-voice.md)"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.0"
+version = "0.4.7"
 edition = "2024"
 publish = false
 

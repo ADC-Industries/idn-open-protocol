@@ -3,7 +3,7 @@ name = "idn-site-manager"
 description = "IDN Site Manager: the site's authority, its API, its machines on the LAN and over the link, its updates (spec/extensions/idn-site-manager.md)"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.0"
+version = "0.4.7"
 edition = "2024"
 # Never published to crates.io.
 publish = false
@@ -24,7 +24,8 @@ postgres = ["idn-store/postgres"]
 serde = { version = "1", features = ["derive"] }
 # The typed commands' JSON schema (GET /api/v1/schema).
 schemars = "1"
-idn-open-protocol = { path = "../../core/idn-open-protocol" }
+# The DDNS updater's requests (link/ddns.rs).
+idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["http-client"] }
 idn-common = { path = "../../core/idn-common" }
 # The site's MQTT broker (§N.33).
 idn-mqtt = { path = "../../core/idn-mqtt" }
@@ -37,7 +38,7 @@ idn-store = { path = "../../core/idn-store" }
 idn-nat = { path = "../../core/idn-nat" }
 axum = { version = "0.8", default-features = false, features = ["ws", "tokio", "http1", "json", "query"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "fs", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "fs", "signal", "process"] }
 futures = "0.3"
 serde_json = "1"
 toml = "0.8"

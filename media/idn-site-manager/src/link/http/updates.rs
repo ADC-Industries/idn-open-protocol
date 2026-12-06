@@ -177,11 +177,19 @@ pub(super) async fn updates_offer(
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
     }
-    match app
-        .sm
-        .offer_update(&b.product, &b.version, &b.scope, &b.when, &who(&app, &h))
-    {
-        Ok(m) => Json(serde_json::json!({ "machines": m })).into_response(),
+    // (Off the runtime: a machine on the LAN only is sent it there, waiting on its answer.)
+    let (sm, by) = (app.sm.clone(), who(&app, &h));
+    let r = tokio::task::spawn_blocking(move || {
+        sm.offer_update_to(&b.product, &b.version, &b.scope, &b.when, &by)
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+    match r {
+        Ok(o) => Json(serde_json::json!({
+            "machines": o.machines,
+            "refused": o.refused.iter().map(|(m, why)| serde_json::json!({"machine": m, "why": why})).collect::<Vec<_>>(),
+        }))
+        .into_response(),
         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
             err(StatusCode::BAD_REQUEST, e.to_string())
         }

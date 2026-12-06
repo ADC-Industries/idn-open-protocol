@@ -391,7 +391,8 @@ impl SiteManager {
         );
         let me = self.clone();
         let m_name = m.name.clone();
-        tokio::spawn(async move {
+        // (On its own runtime: a caller may be a thread of the panel's rollout.)
+        self.0.rt.spawn(async move {
             let h = held.clone();
             let m2 = me.clone();
             match tokio::task::spawn_blocking(move || m2.hold_command_pub(&h)).await {
@@ -424,6 +425,21 @@ impl SiteManager {
         when: &str,
         by: &str,
     ) -> io::Result<Vec<String>> {
+        self.offer_update_to(product, version, scope, when, by)
+            .map(|o| o.machines)
+    }
+
+    /// [`offer_update`](Self::offer_update), with the machines of the scope it didn't go to
+    /// and why (another carrier, the track, an install under way, a refusal on the LAN):
+    /// each machine either way, said alike (lab N37).
+    pub fn offer_update_to(
+        &self,
+        product: &str,
+        version: &str,
+        scope: &str,
+        when: &str,
+        by: &str,
+    ) -> io::Result<Offered> {
         if when != "now" && when != "restart" {
             return Err(invalid("when is now or restart"));
         }
@@ -433,11 +449,60 @@ impl SiteManager {
         let b64 = |b: &[u8]| idn_common::text::base64(b);
         let body = serde_json::json!({
             "manifest": b64(&r.manifest_bytes), "signature": b64(&r.signature), "when": when,
+            "version": version,
         });
         let product = r.manifest.product.clone();
         let track = r.manifest.track.clone();
-        let (machines, others): (Vec<Machine>, Vec<Machine>) = self
-            .scope_machines(scope)?
+        let in_scope = self.scope_machines(scope)?;
+        // One rollout either way (lab N28): each machine reporting on the LAN trust
+        // connection is sent it there (with `all`, those not on the link too); the rest are
+        // held for the link. A machine may have both, or a link record it doesn't use.
+        let named = scope.strip_prefix("machine:");
+        let asked: Option<Vec<String>> = match (scope, named) {
+            ("all", _) => None,
+            (_, Some(fp)) => Some(vec![fp.to_owned()]),
+            _ => Some(in_scope.iter().map(|m| m.fingerprint.clone()).collect()),
+        };
+        let skip = if named.is_some() { Vec::new() } else { self.pinned()? };
+        let lan = self.0.lan_update.lock_ok().clone();
+        let on_lan = lan
+            .map(|f| f(asked.as_deref(), &skip, product.as_str(), version, when, by))
+            .unwrap_or_default();
+        // (Named as the machine list names it: its name on the LAN, else the link's; lab
+        // N36.)
+        let name_of = |fp: &str, lan_name: &str| {
+            if !lan_name.is_empty() && lan_name != fp {
+                return lan_name.to_owned();
+            }
+            self.machine(fp)
+                .map(|m| m.name)
+                .unwrap_or_else(|| lan_name.to_owned())
+        };
+        if let Some(fp) = named
+            && let Some((_, n, r)) = on_lan.iter().find(|x| x.0 == fp)
+        {
+            return match r {
+                Ok(()) => Ok(Offered {
+                    machines: vec![name_of(fp, n)],
+                    refused: Vec::new(),
+                }),
+                Err(why) => Err(invalid(format!("{}: {why}", name_of(fp, n)))),
+            };
+        }
+        let mut refused: Vec<(String, String)> = on_lan
+            .iter()
+            .filter_map(|(fp, n, r)| r.as_ref().err().map(|why| (name_of(fp, n), why.clone())))
+            .collect();
+        let lan_names: Vec<String> = on_lan
+            .iter()
+            .filter(|x| x.2.is_ok())
+            .map(|(fp, n, _)| name_of(fp, n))
+            .collect();
+        let in_scope: Vec<Machine> = in_scope
+            .into_iter()
+            .filter(|m| !on_lan.iter().any(|x| x.0 == m.fingerprint))
+            .collect();
+        let (machines, others): (Vec<Machine>, Vec<Machine>) = in_scope
             .into_iter()
             .partition(|m| m.carrier == product);
         let track_of = |m: &Machine| crate::updates::machine_track(self.authority(), &m.fingerprint);
@@ -461,6 +526,31 @@ impl SiteManager {
                 format!("{}: carried by {}, not {product}", m.name, m.carrier)
             }));
         }
+        for m in &others {
+            refused.push((
+                m.name.clone(),
+                if m.carrier.is_empty() {
+                    "no carrier registered".to_owned()
+                } else {
+                    format!("carried by {}, not {product}", m.carrier)
+                },
+            ));
+        }
+        for m in &off_track {
+            refused.push((
+                m.name.clone(),
+                format!("a {track} release, and the machine is on the {} track", track_of(m)),
+            ));
+        }
+        // An install under way (its last `node/update`, as the machine itself checks):
+        // refused here, as the LAN's are, not only later in the audit (lab N37).
+        let busy = "the carrier is installing one: wait until it is done";
+        let (busy_now, machines): (Vec<Machine>, Vec<Machine>) =
+            machines.into_iter().partition(|m| self.installing(m));
+        if let (Some(_), Some(m)) = (named, busy_now.first()) {
+            return Err(invalid(format!("{}: {busy}", m.name)));
+        }
+        refused.extend(busy_now.iter().map(|m| (m.name.clone(), busy.to_owned())));
         for m in &machines {
             // The newest offer only: two held for one machine would run in any order.
             self.cancel_updates_for(&m.fingerprint, by);
@@ -472,7 +562,8 @@ impl SiteManager {
                 OFFER_FOR_MS,
             );
         }
-        let names: Vec<String> = machines.iter().map(|m| m.name.clone()).collect();
+        let mut names: Vec<String> = machines.iter().map(|m| m.name.clone()).collect();
+        names.extend(lan_names);
         self.audit(
             by,
             "",
@@ -481,9 +572,29 @@ impl SiteManager {
                 "version": version, "product": product, "track": track, "scope": scope,
                 "when": when, "machines": names,
                 "off_track": off_track.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
+                "refused": refused.iter().map(|(m, why)| serde_json::json!({"machine": m, "why": why})).collect::<Vec<_>>(),
             }),
         );
-        Ok(names)
+        Ok(Offered {
+            machines: names,
+            refused,
+        })
+    }
+
+    /// Whether machine `m` said last that an install is under way (`node/update`
+    /// `downloading` or `installing`).
+    fn installing(&self, m: &Machine) -> bool {
+        if m.topic.is_empty() {
+            return false;
+        }
+        let at = format!("idn/{}/v/node/update", m.topic);
+        self.0
+            .broker
+            .retained_under(std::slice::from_ref(&at))
+            .into_iter()
+            .filter(|msg| msg.topic == at)
+            .filter_map(|msg| serde_json::from_slice::<serde_json::Value>(&msg.payload).ok())
+            .any(|v| matches!(v["value"]["state"].as_str(), Some("downloading" | "installing")))
     }
 
     /// Puts back the release a machine installed before its current one (the package it
@@ -498,4 +609,12 @@ impl SiteManager {
         self.audit(by, fp, "update.rollback", serde_json::json!({}));
         Ok(())
     }
+}
+
+/// What an update offer reached: the machines it went to, and those of its scope it
+/// didn't, with why (`(machine, why)`).
+#[derive(Debug, Clone, Default)]
+pub struct Offered {
+    pub machines: Vec<String>,
+    pub refused: Vec<(String, String)>,
 }

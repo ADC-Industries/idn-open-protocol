@@ -81,6 +81,16 @@ fn label(i: &Value) -> String {
     }
 }
 
+/// A camera input's reason it doesn't answer: a send that failed, or (VISCA) no reply to a
+/// command within its timeout.
+fn camera_error(i: &Value) -> Option<String> {
+    let c = &i["camera"];
+    c["error"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| (c["answering"] == false).then(|| "no reply".to_owned()))
+}
+
 /// An input's format against the program's: its size or frame rate differ.
 fn format_mismatch(i: &Value, st: &Value) -> Option<Value> {
     if i["connected"] != true {
@@ -172,19 +182,14 @@ pub fn transitions(before: &Value, now: &Value) -> Vec<Ev> {
             ));
         }
     }
-    // PTZ cameras (§S.21): an error is the camera not answering.
+    // PTZ cameras (§S.21): an error, or no reply to a command, is the camera not answering.
     let cams = |st: &Value| -> BTreeMap<u64, (String, Option<String>)> {
         st["inputs"]
             .as_array()
             .into_iter()
             .flatten()
             .filter(|i| i["camera"].is_object())
-            .filter_map(|i| {
-                Some((
-                    i["id"].as_u64()?,
-                    (label(i), i["camera"]["error"].as_str().map(str::to_owned)),
-                ))
-            })
+            .filter_map(|i| Some((i["id"].as_u64()?, (label(i), camera_error(i)))))
             .collect()
     };
     let (cb, cn) = (cams(before), cams(now));
@@ -271,7 +276,7 @@ pub fn problems(st: &Value) -> Vec<Value> {
         }
     }
     for i in st["inputs"].as_array().into_iter().flatten() {
-        if let Some(e) = i["camera"]["error"].as_str() {
+        if let Some(e) = camera_error(i) {
             out.push(problem(
                 "camera_unreachable",
                 "warning",
@@ -524,6 +529,16 @@ mod tests {
         assert_eq!(names(&e), ["camera_unreachable", "desk_link"]);
         assert_eq!(e[0].1, "ok");
         assert_eq!(problems(&cam(Some("x"))).len(), 2);
+        // A VISCA camera with no reply to a command.
+        let silent = |answering: bool| {
+            json!({"inputs": [{"id": 1, "label": "PTZ", "camera": {"error": null,
+            "answering": answering, "reply": {"state": "none"}}}]})
+        };
+        let e = transitions(&silent(true), &silent(false));
+        assert_eq!(names(&e), ["camera_unreachable"]);
+        assert!(e[0].2.contains("no reply"));
+        assert_eq!(names(&transitions(&silent(false), &silent(true))), ["camera_unreachable"]);
+        assert!(problems(&silent(true)).is_empty());
     }
 
     /// A stream refused by its platform is `auth_expired`; other errors aren't.

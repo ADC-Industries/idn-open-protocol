@@ -78,6 +78,10 @@ pub struct Outbox {
     waiting: std::sync::Mutex<Vec<(Vec<u8>, Answer)>>,
     /// Held by whoever commits.
     committing: std::sync::Mutex<()>,
+    /// File offers (`OP_FILE`) dropped over the limit and not yet taken
+    /// ([`Outbox::take_dropped_files`]): the copies they offered are kept elsewhere and
+    /// must go too.
+    dropped_files: std::sync::Mutex<Vec<Item>>,
 }
 
 /// Where a push's sequence number (or why not) goes.
@@ -104,6 +108,7 @@ impl Outbox {
             max_bytes: OUTBOX_MAX_BYTES,
             waiting: std::sync::Mutex::new(Vec::new()),
             committing: std::sync::Mutex::new(()),
+            dropped_files: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -161,6 +166,28 @@ impl Outbox {
             w.insert(COUNTS, "bytes", &bytes)?;
             Ok((seqs, bytes))
         })
+    }
+
+    /// The items of operation `op` waiting, in order (the others aren't decoded).
+    pub fn items_of(&self, op: u8) -> io::Result<Vec<Item>> {
+        let mut out = Vec::new();
+        self.db.read(|r| {
+            r.scan(OUTBOX, .., false, |_, v| {
+                if v.first() == Some(&op)
+                    && let Some(it) = decode(&v)
+                {
+                    out.push(it);
+                }
+                Ok(true)
+            })
+        })?;
+        Ok(out)
+    }
+
+    /// File offers (`OP_FILE`) dropped over the limit since the last call: whoever keeps
+    /// the copies they offered deletes them.
+    pub fn take_dropped_files(&self) -> Vec<Item> {
+        std::mem::take(&mut *self.dropped_files.lock_ok())
     }
 
     /// The oldest `n` items after `after` (sequence numbers), in order.
@@ -268,6 +295,7 @@ impl Outbox {
     /// Holds the queue within `max_bytes`: the oldest values first, then the oldest of
     /// the rest.
     fn trim(&self) -> io::Result<()> {
+        let mut files = Vec::new();
         self.db.write(|w| {
             let mut dropped = 0u64;
             let mut total: u64 = 0;
@@ -287,9 +315,17 @@ impl Outbox {
                         if total <= self.max_bytes {
                             break;
                         }
-                        if *is_values == values_first && w.remove(OUTBOX, k)?.is_some() {
+                        if *is_values != values_first {
+                            continue;
+                        }
+                        if let Some(v) = w.remove(OUTBOX, k)? {
                             total -= len;
                             dropped += 1;
+                            if v.first() == Some(&crate::wire::OP_FILE)
+                                && let Some(it) = decode(&v)
+                            {
+                                files.push(it);
+                            }
                         }
                     }
                 }
@@ -303,7 +339,12 @@ impl Outbox {
             w.insert(COUNTS, "bytes", &bytes)?;
             let before = w.get(COUNTS, "dropped")?.unwrap_or(0);
             w.insert(COUNTS, "dropped", &(before + dropped))
-        })
+        })?;
+        // Only once the drops are committed.
+        if !files.is_empty() {
+            self.dropped_files.lock_ok().extend(files);
+        }
+        Ok(())
     }
 }
 
@@ -348,6 +389,24 @@ mod tests {
         }
         let n = o.push(&Item::new(OP_MESSAGE, "a.e", vec![5])).unwrap();
         assert!(n > 4, "{n}");
+    }
+
+    #[test]
+    fn file_offers_dropped_over_the_limit_are_handed_back() {
+        use crate::wire::OP_FILE;
+        let dir = idn_common::testing::TempDir::new("outbox-files");
+        let mut o = Outbox::open(&dir.join("outbox.redb")).unwrap();
+        let f = Item::new(OP_FILE, "idn.file", vec![1; 100]);
+        o.push(&f).unwrap();
+        o.push(&Item::new(OP_MESSAGE, "a.b", vec![2; 100])).unwrap();
+        assert_eq!(o.items_of(OP_FILE).unwrap(), vec![f.clone()]);
+        assert!(o.take_dropped_files().is_empty());
+        // Over the limit: the oldest (the offer) goes, and is handed back once.
+        o.max_bytes = 250;
+        o.push(&Item::new(OP_MESSAGE, "a.c", vec![3; 100])).unwrap();
+        assert_eq!(o.take_dropped_files(), vec![f]);
+        assert!(o.take_dropped_files().is_empty());
+        assert!(o.items_of(OP_FILE).unwrap().is_empty());
     }
 
     #[test]

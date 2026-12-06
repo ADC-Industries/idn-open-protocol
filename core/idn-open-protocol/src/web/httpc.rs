@@ -182,7 +182,11 @@ pub fn get_with(url: &str, timeout: Duration, policy: &Policy) -> io::Result<Vec
     get_with_up_to(url, timeout, MAX_BODY, policy)
 }
 
-fn get_with_up_to(
+/// As [`get_with`], for answers up to `limit` bytes: a longer one is refused while it is
+/// read (never more than `limit` and 64 KiB of headers held), with an error of kind
+/// `InvalidData` naming the limit. For an address a person configured whose answers are
+/// small (a weather feed's JSON): `limit` 1 MiB rather than the default 16 MiB.
+pub fn get_with_up_to(
     url: &str,
     timeout: Duration,
     limit: usize,
@@ -636,8 +640,15 @@ fn exchange(
     let tcp = TcpStream::connect_timeout(&addr, timeout)?;
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
+    // The caller's own `User-Agent` in place of ours (two would be malformed: a DDNS
+    // provider can answer `badagent`).
+    let agent = if headers.iter().any(|(k, _)| k.trim().eq_ignore_ascii_case("user-agent")) {
+        ""
+    } else {
+        "User-Agent: idn-open-protocol\r\n"
+    };
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nUser-Agent: idn-open-protocol\r\nConnection: close\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {hostport}\r\n{agent}Connection: close\r\n"
     );
     for (k, v) in headers {
         if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
@@ -668,7 +679,20 @@ fn exchange(
         }
         read_all(&mut s, &mut raw, limit)?
     };
-    parse_full(&raw, cut)
+    let (status, location, b) = parse_full(&raw, cut)?;
+    if b.len() > limit {
+        return Err(too_long(limit));
+    }
+    Ok((status, location, b))
+}
+
+/// An answer over `limit` bytes.
+fn too_long(limit: usize) -> io::Error {
+    bad(if limit >= 1 << 20 && limit.is_multiple_of(1 << 20) {
+        format!("the answer is over the limit of {} MiB", limit >> 20)
+    } else {
+        format!("the answer is over the limit of {limit} bytes")
+    })
 }
 
 /// Reads to the end: whether it ended without TLS's closing notice (then only an answer
@@ -680,8 +704,10 @@ fn read_all(s: &mut impl Read, out: &mut Vec<u8>, limit: usize) -> io::Result<bo
             Ok(0) => return Ok(false),
             Ok(n) => {
                 out.extend_from_slice(&buf[..n]);
-                if out.len() > limit + 65536 {
-                    return Err(bad(format!("the answer is over {} MiB", limit >> 20)));
+                // (Headers and chunk lines on top of the body: the body itself is checked
+                // exactly once read.)
+                if out.len() > limit.saturating_add(65536) {
+                    return Err(too_long(limit));
                 }
             }
             // A server closing TLS without its notice: the bytes so far are the answer, if
@@ -984,6 +1010,93 @@ mod tests {
         let e = super::get_with(&url, t, &super::Policy::default().redirects(0)).unwrap_err();
         assert!(e.to_string().contains("redirects not followed"), "{e}");
         assert!(e.to_string().contains("/inner"), "{e}");
+    }
+
+    /// `get_with_up_to`: an answer over the limit refused (with a length or chunked, the
+    /// limit named), one at the limit taken.
+    #[test]
+    fn a_limit_with_a_policy_refuses_a_longer_answer() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in l.incoming() {
+                let Ok(mut c) = c else { break };
+                let mut b = [0u8; 1024];
+                let n = c.read(&mut b).unwrap_or(0);
+                let req = String::from_utf8_lossy(&b[..n]).into_owned();
+                let _ = if req.starts_with("GET /chunked") {
+                    write!(
+                        c,
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3e9\r\n{}\r\n0\r\n\r\n",
+                        "x".repeat(1001)
+                    )
+                } else {
+                    write!(c, "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{}", "x".repeat(1000))
+                };
+            }
+        });
+        let t = std::time::Duration::from_secs(5);
+        let p = super::Policy::default().allowing(|_| true);
+        let at = |path: &str| format!("http://127.0.0.1:{port}{path}");
+        assert_eq!(super::get_with_up_to(&at("/ok"), t, 1000, &p).unwrap().len(), 1000);
+        let e = super::get_with_up_to(&at("/ok"), t, 999, &p).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains("999 bytes"), "{e}");
+        let e = super::get_with_up_to(&at("/chunked"), t, 1000, &p).unwrap_err();
+        assert!(e.to_string().contains("1000 bytes"), "{e}");
+        // Far over: refused while it is read.
+        let big = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bport = big.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut c, _) = big.accept().unwrap();
+            let mut b = [0u8; 1024];
+            let _ = c.read(&mut b);
+            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: 100000000\r\n\r\n");
+            let chunk = vec![b'x'; 65536];
+            for _ in 0..1600 {
+                if c.write_all(&chunk).is_err() {
+                    return;
+                }
+            }
+        });
+        let e = super::get_with_up_to(
+            &format!("http://127.0.0.1:{bport}/big"),
+            t,
+            1 << 20,
+            &p,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("1 MiB"), "{e}");
+    }
+
+    /// A caller's `User-Agent` replaces the default one: one header, never two (a DDNS
+    /// provider answers `badagent` to a malformed request).
+    #[test]
+    fn a_callers_user_agent_is_the_only_one() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                let (mut c, _) = l.accept().unwrap();
+                let mut b = [0u8; 4096];
+                let n = c.read(&mut b).unwrap_or(0);
+                got.push(String::from_utf8_lossy(&b[..n]).to_ascii_lowercase());
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+            got
+        });
+        let url = format!("http://127.0.0.1:{port}/x");
+        let t = std::time::Duration::from_secs(5);
+        let mine = vec![("user-agent".to_owned(), "Mine/1".to_owned())];
+        super::request("GET", &url, &mine, None, false, t).unwrap();
+        super::request("GET", &url, &[], None, false, t).unwrap();
+        let got = h.join().unwrap();
+        assert_eq!(got[0].matches("user-agent:").count(), 1, "{}", got[0]);
+        assert!(got[0].contains("user-agent: mine/1"), "{}", got[0]);
+        assert!(got[1].contains("user-agent: idn-open-protocol"), "{}", got[1]);
     }
 
     /// `request_with` checks its one connection's address (bug run 2026-12-02).

@@ -6,6 +6,11 @@ use super::*;
 /// The site option for unattended remote support (§SM.10.2), `true` or `false`.
 pub(crate) const REMOTE_UNATTENDED: &str = "remote.unattended";
 
+/// Machines sent their settings at once (each waits up to [`PUSH_WAIT`] for its answer).
+const PUSH_AT_ONCE: usize = 8;
+/// How long a machine has to take its settings before it gets them at its next connection.
+const PUSH_WAIT: Duration = Duration::from_secs(10);
+
 impl SiteManager {
     /// Every stored module file: (scope, name, text); scope `machine:<fp>` or
     /// `tag:<key>=<value>`.
@@ -57,6 +62,13 @@ impl SiteManager {
         if parsed.mqtt.is_some() {
             warnings.push("[mqtt] is ignored here (it is set on the machine itself)".into());
         }
+        // (idn-link.md §L.9.3: a pushed file can't open a machine's ports.)
+        if parsed.streams.is_some() || !parsed.service.is_empty() || !parsed.forward.is_empty() {
+            warnings.push(
+                "[streams], [[service]] and [[forward]] are ignored here (set on the machine itself)"
+                    .into(),
+            );
+        }
         let key = format!("{scope}:{name}");
         self.0.store.write(|w| w.insert(MODULES, key.as_str(), text))?;
         self.push_settings(scope).await;
@@ -96,15 +108,21 @@ impl SiteManager {
         out
     }
 
-    /// What a machine is told at hello and on a change: the CRL and its modules.
+    /// What a machine is told at hello and on a change: the CRL, its modules and the
+    /// link's addresses now (idn-link.md §L.4.5; absent when none are set).
     pub(super) fn config_for(&self, m: &Machine) -> serde_json::Value {
-        serde_json::json!({
+        let mut v = serde_json::json!({
             "crl": b64(self.0.authority.crl_der()),
             "modules": self.modules_for(m),
             // The site's unattended remote support (§SM.10.2); absent or false: the
             // machine asks the person there before a screen session.
             "remote_unattended": self.remote_unattended_for(&m.fingerprint),
-        })
+        });
+        let urls = self.public_urls();
+        if !urls.is_empty() {
+            v["urls"] = serde_json::json!(urls);
+        }
+        v
     }
 
     /// The site's `remote.unattended` option for machine `fp` (its own over the site's);
@@ -166,9 +184,12 @@ impl SiteManager {
     }
 
     /// Sends the connected machines a scope applies to (`machine:<fp>`, `tag:<k>=<v>`, or
-    /// `site`: every one) their settings now.
+    /// `site`: every one) their settings now, [`PUSH_AT_ONCE`] at a time (one by one, a
+    /// site of slow or dying links waited 10 s for each in turn).
     pub(super) async fn push_settings(&self, scope: &str) {
+        use futures::StreamExt as _;
         let machines = self.machines().unwrap_or_default();
+        let mut pushes = Vec::new();
         for m in machines.into_iter().filter(|m| m.online.is_some()) {
             let applies = match scope.split_once(':') {
                 Some(("machine", fp)) => fp == m.fingerprint,
@@ -194,20 +215,24 @@ impl SiteManager {
                 "idn.config",
                 serde_json::to_vec(&self.config_for(&m)).unwrap_or_default(),
             );
-            let r = tokio::time::timeout(Duration::from_secs(10), async {
-                let (mut s, mut r) = link.open().await?;
-                wire::write_item(&mut s, &it).await?;
-                tokio::io::AsyncWriteExt::shutdown(&mut s).await?;
-                wire::read_answer(&mut r).await
+            pushes.push((m.name, link, it));
+        }
+        futures::stream::iter(pushes)
+            .for_each_concurrent(PUSH_AT_ONCE, |(name, link, it)| async move {
+                let r = tokio::time::timeout(PUSH_WAIT, async {
+                    let (mut s, mut r) = link.open().await?;
+                    wire::write_item(&mut s, &it).await?;
+                    tokio::io::AsyncWriteExt::shutdown(&mut s).await?;
+                    wire::read_answer(&mut r).await
+                })
+                .await;
+                if !matches!(r, Ok(Ok((wire::ST_OK, _)))) {
+                    // It gets them at its next connection.
+                    idn_open_protocol::log::log(&format!(
+                        "site manager: settings to {name}: not taken now"
+                    ));
+                }
             })
             .await;
-            if !matches!(r, Ok(Ok((wire::ST_OK, _)))) {
-                // It gets them at its next connection.
-                idn_open_protocol::log::log(&format!(
-                    "site manager: settings to {}: not taken now",
-                    m.name
-                ));
-            }
-        }
     }
 }

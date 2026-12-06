@@ -294,6 +294,29 @@ processes as the connection's identity; off Windows with the `odbc` feature) and
 is a link with no modules for an application's tests; `idn-session --desktop` is the
 desktop worker the Windows service keeps on the interactive desktop for remote support.
 
+Large files and live streams over the link (spec/extensions/idn-link.md §L.9), in the
+machine's own `node.toml`; these tables are set by the whole document (`PUT
+/settings/files/node`), not `PUT /settings/node`:
+
+```toml
+[files]                      # files/out (offered to the site), files/in (received)
+max_gb = 16                  # the largest file
+keep_gb = 50                 # all of files/; a new file beyond it is refused
+max_rate = 20000000          # BYTES per second each way (20 MB/s); none by default
+
+[streams]
+max = 64                     # streams over the link at once
+idle_s = 1800                # a stream with no bytes for this long ends
+
+[[service]]                  # a service of this machine the site may open
+name = "preview"
+target = "127.0.0.1:8090"
+
+[[forward]]                  # a loopback port here to a service of the site's
+listen = "127.0.0.1:29280"
+service = "web"
+```
+
 ## Who can use it
 
 Any program running as a user the operating system lets in (Linux and macOS: group

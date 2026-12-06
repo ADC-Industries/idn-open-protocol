@@ -24,7 +24,7 @@ cargo build --locked --release "${GPU[@]}"
 # they are compiled; one that doesn't build is left out, not the build.
 cargo build --locked --release "${REST[@]}" --example avsync --example stream_log \
   --example beep_offset --example audio_chain --example mqtt --example mqtt_watch \
-  --example modbus_sim || echo "lab tools: some left out" >&2
+  --example modbus_sim --example hosted_link || echo "lab tools: some left out" >&2
 cargo build --locked --release "${GPU[@]}" --example va_gpu_check --example decode_bench \
   --example compose_bench || echo "lab tools (GPU): some left out" >&2
 cargo build --locked --release -p idn-open-protocol --features gpu --example gpu_recv \

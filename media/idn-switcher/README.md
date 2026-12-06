@@ -123,7 +123,11 @@ slideshows, picture layers, filters' files and recordings (§S.17a); network add
 
 **PTZ and virtual shots** (§S.21). `set_camera(id, Some(ptz::Control::Network | Visca { … }))`
 gives a camera input its control (its own NDI-Compatible or IDN connection, or VISCA over IP/TCP/UDP);
-`ptz(id, ptz::Move::…)` moves it. `Source::Ptz { camera, preset }` is a preset as an input:
+`ptz(id, ptz::Move::…)` moves it (`Move::Focus(speed)` focuses by hand, −1 near … +1 far). A
+VISCA camera's replies show in the state's `inputs[].camera`: `"reply": {"state": "ack" | "done" |
+"error" | "none", "error": code, "ms": age}` (`done`: a recalled preset reached) and
+`"answering": false` once a command went unanswered for its `reply_timeout_ms` (default
+1000). `Source::Ptz { camera, preset }` is a preset as an input:
 it shows the camera and moves it to the preset from preview (not while the camera is on
 air through another input). `Source::Virtual { input, view }` is a shot cut from another
 input, moved and zoomed smoothly with `virtual_view(id, View, secs)`.
@@ -270,8 +274,8 @@ waits (up to 20 s) until it changes. `GET /api/v1/multiview.jpg` is the multivie
 | `title_field_add` | `{"id": n, "name": "home", "by": 1}` → `{"value": "3"}`: a number added to a field (a score) |
 | `add_input` (a stream) | `{"stream": "srt://host:9000" \| "srt://0.0.0.0:9000?mode=listener" \| "rtmp://0.0.0.0:1935/live/KEY" (a server OBS pushes to) \| "rtsp://user:pass@camera/stream" \| "https://…/index.m3u8", "label": …}` → `{"id": n}`: a live stream as an input (§S.22); reconnects by itself |
 | `add_input` (cameras) | `{"ptz": {"camera": id, "preset": 1–16}}` (a preset as an input) or `{"virtual": {"input": id, "view": {"x": 0.5, "y": 0.5, "zoom": 2}}}` (a shot of an input) → `{"id": n}` (§S.21) |
-| `camera` | `{"id": n, "control": "network" \| {"visca": "ip" \| "tcp" \| "udp", "address": "10.0.0.20"} \| null}`: how a camera input is moved; kept by label |
-| `ptz` | `{"id": camera or preset input, "move": "drive" \| "zoom" \| "stop" \| "home" \| "autofocus" \| "recall" \| "store", "pan": −1–1, "tilt": −1–1, "speed": …, "preset": 1–16}` |
+| `camera` | `{"id": n, "control": "network" \| {"visca": "ip" \| "tcp" \| "udp", "address": "10.0.0.20", "reply_timeout_ms": 1000} \| null}`: how a camera input is moved; kept by label |
+| `ptz` | `{"id": camera or preset input, "move": "drive" \| "zoom" \| "stop" \| "home" \| "autofocus" \| "focus" \| "recall" \| "store", "pan": −1–1, "tilt": −1–1, "speed": …, "preset": 1–16}`; `focus`'s speed −1 near … 1 far, 0 stops |
 | `virtual_view` | `{"id": n, "view": {"x", "y", "zoom"}, "seconds": 1.5}`: a shot moved, eased |
 | `title_row` | `{"id": n, "action": "next" \| "previous" \| "goto" \| "play" \| "pause" \| "read", "n": row}`: a title's data row (§S.20); a title's data is set with `title` as `"data": {"from": file \| address \| Google Sheets link, "format": "auto", "every": 30, "advance": 0}` |
 | `title_template` | `{"name": …, "title": {"layers": […], "fields": {…}}}` keeps a template (`"title": null` removes it); `GET /api/v1/title_templates` lists them |

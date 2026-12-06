@@ -326,7 +326,10 @@ pub fn set_node(state: &Path, json: &Json, node: Option<&dyn SiteStore>) -> io::
         .as_object()
         .ok_or_else(|| invalid("the Node's settings are a table"))?;
     if let Some(k) = o.keys().find(|k| !is_node_key(k)) {
-        return Err(invalid(format!("{k} isn't one of the Node's settings")));
+        return Err(invalid(format!(
+            "{k} isn't one of the Node's settings here: tables such as [files], [streams], \
+             [[service]] and [[forward]] are set with PUT /settings/files/node (the whole document)"
+        )));
     }
     put(state, "node", json_table("node", json)?, None, node, true)
 }

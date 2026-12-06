@@ -134,11 +134,13 @@ impl SiteManager {
             wire::OP_FILE => "file",
             _ => "message",
         };
-        let json: Option<serde_json::Value> = if it.op == wire::OP_FILE {
-            None
-        } else {
-            serde_json::from_slice(&it.payload).ok()
-        };
+        // (A large file's event, `idn.file`, is JSON: its description and download.)
+        let json: Option<serde_json::Value> =
+            if it.op == wire::OP_FILE && it.kind != idn_link::files::KIND {
+                None
+            } else {
+                serde_json::from_slice(&it.payload).ok()
+            };
         let version = json
             .as_ref()
             .and_then(|j| j.get("version"))

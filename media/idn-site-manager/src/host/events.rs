@@ -43,7 +43,8 @@ pub(super) fn code_audit(p: &crate::SiteManagerPanel, e: &AuthorityEvent) {
 /// its record only when it first connects over the link (one it had before, revoked or
 /// left, is taken back); a token's join made its own as it enrolled. Without the link component the event goes
 /// onto the site's broker. A device revoked here (the API, the console) is marked revoked
-/// in its record and its link closed; one that left is marked left and its link closed.
+/// in its record and its link closed; one that left is marked left and its link closed,
+/// as is one whose join was withdrawn after its approval took its record back.
 /// `by_code`: the machines that typed a join code
 /// (`CodeUsed`), until their join is told.
 pub(super) fn machine_record(
@@ -79,9 +80,15 @@ pub(super) fn machine_record(
                 }
             }
         }
-        AuthorityEvent::Denied { fingerprint, .. }
-        | AuthorityEvent::Withdrawn { fingerprint, .. } => {
+        AuthorityEvent::Denied { fingerprint, .. } => {
             by_code.remove(fingerprint);
+        }
+        AuthorityEvent::Withdrawn { fingerprint, .. } => {
+            by_code.remove(fingerprint);
+            // Its approval may have taken a left record back: left again.
+            if let Some(sm) = link {
+                sm.machine_withdrawn(fingerprint);
+            }
         }
         AuthorityEvent::Revoked(d) => {
             if let Some(sm) = link {

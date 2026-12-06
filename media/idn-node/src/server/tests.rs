@@ -384,7 +384,7 @@ fn a_locked_machine_refuses_a_token_join_first() {
     let free = idn_common::testing::TempDir::new("idn-node-join-free");
     let core = NodeCore::start(free.path()).unwrap();
     assert!(core.may_join_by_token().is_ok());
-    assert!(crate::link::sites::SiteStore::may_join(&*core).is_ok());
+    assert!(crate::link::sites::SiteStore::may_join(&*core, &[7; 32]).is_ok());
     let dir = idn_common::testing::TempDir::new("idn-node-join-locked");
     let mut s = Settings::defaults();
     s.server = Some("10.255.255.1:5959".into());
@@ -392,7 +392,7 @@ fn a_locked_machine_refuses_a_token_join_first() {
     s.save(&dir.join(SETTINGS_FILE)).unwrap();
     let core = NodeCore::start(dir.path()).unwrap();
     assert!(core.site_locked());
-    let e = crate::link::sites::SiteStore::may_join(&*core).unwrap_err();
+    let e = crate::link::sites::SiteStore::may_join(&*core, &[7; 32]).unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
     assert!(e.to_string().contains("locked"), "{e}");
 }

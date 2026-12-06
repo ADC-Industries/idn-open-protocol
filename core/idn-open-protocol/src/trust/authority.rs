@@ -291,6 +291,9 @@ struct State {
     /// a relay's client took back after they were sent ([`Authority::take_unclaimed_keys`]).
     key_answered: Vec<(u64, String, String, std::time::Instant)>,
     key_unclaimed: Vec<String>,
+    /// The last [`Authority::save`] failed: what is in memory is ahead of the files, so
+    /// the next change that would find nothing new to write saves anyway.
+    unsaved: bool,
 }
 
 /// An IDN Node's latest report (spec/extensions/idn-node.md §N.11.2).
@@ -312,17 +315,24 @@ struct Endpoint {
     info: CertInfo,
     address: IpAddr,
     port: u16,
+    /// It listens on TCP too, with the same port number (§E.12.8).
+    tcp: bool,
 }
 
 impl Endpoint {
     fn element(&self) -> Element {
-        Element::new("device")
+        let e = Element::new("device")
             .with_attr("fp", &self.info.fingerprint)
             .with_attr("name", &display_name(&self.info.name))
             .with_attr("kind", &self.info.kind)
             .with_attr("admin", if self.info.admin { "true" } else { "false" })
             .with_attr("address", &self.address.to_string())
-            .with_attr("port", &self.port.to_string())
+            .with_attr("port", &self.port.to_string());
+        if self.tcp {
+            e.with_attr("tcp", "1")
+        } else {
+            e
+        }
     }
 }
 

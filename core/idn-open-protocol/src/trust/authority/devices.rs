@@ -148,13 +148,70 @@ impl Authority {
             st.denied.insert(fingerprint.to_owned());
             r
         };
-        self.save()?;
-        self.reissue_crl()?;
+        // Marked revoked in memory already: the CRL and its sessions follow even when the
+        // files can't be written (a retry would find nothing active to revoke), and the
+        // error is returned after. The next save writes what this one couldn't.
+        let saved = self.save();
+        let crl = self.reissue_crl();
         self.tell_revoked(fingerprint);
         self.event(AuthorityEvent::Revoked(self.enrolled(&dev)));
         // The site's device count, to those watching the directory.
         self.directory_changed(Vec::new(), 0);
-        Ok(())
+        saved.and(crl)
+    }
+
+    /// Puts fingerprints on the denied list (their joins refused until
+    /// [`clear_denied`](Self::clear_denied)), whether the site holds an active
+    /// certificate of them or not: a machine that left the site (its certificates
+    /// withdrawn, so [`revoke`](Self::revoke) finds none) and is then revoked may not
+    /// simply join again (§E.10.6). A relay no more either. Saved once for the whole
+    /// list, when anything changed (or an earlier save failed). Returns how many were
+    /// newly denied.
+    pub fn deny_fingerprints<S: AsRef<str>>(&self, fingerprints: &[S]) -> io::Result<usize> {
+        let (added, changed) = {
+            let mut st = self.0.state.lock_ok();
+            let mut added = 0;
+            let mut changed = st.unsaved;
+            for f in fingerprints {
+                let f = f.as_ref();
+                if !st.denied.contains(f) {
+                    st.denied.insert(f.to_owned());
+                    added += 1;
+                    changed = true;
+                }
+                if st.relays.remove(f) {
+                    changed = true;
+                }
+                st.pairing_codes.remove(f);
+            }
+            (added, changed)
+        };
+        if changed {
+            self.save()?;
+        }
+        Ok(added)
+    }
+
+    /// Whether `fingerprint` holds a certificate of the site not revoked (nor withdrawn).
+    pub fn has_active_certificate(&self, fingerprint: &str) -> bool {
+        self.0
+            .state
+            .lock_ok()
+            .devices
+            .iter()
+            .any(|r| r.info.fingerprint == fingerprint && !r.revoked)
+    }
+
+    /// Whether the site ever enrolled `fingerprint`: any certificate of it, revoked,
+    /// withdrawn (a join withdrawn, a machine that left) or active. Unlike
+    /// [`devices`](Self::devices), which doesn't list withdrawn ones.
+    pub fn ever_enrolled(&self, fingerprint: &str) -> bool {
+        self.0
+            .state
+            .lock_ok()
+            .devices
+            .iter()
+            .any(|r| r.info.fingerprint == fingerprint)
     }
 
     /// The certificate `serial` just issued to `fingerprint` taken back: the device
@@ -178,13 +235,15 @@ impl Authority {
             st.pairing_codes.remove(fingerprint);
             name
         };
-        self.save()?;
-        self.reissue_crl()?;
+        // As in `revoke`: the CRL follows the change made in memory even when the files
+        // can't be written, the error returned after.
+        let saved = self.save();
+        let crl = self.reissue_crl();
         self.event(AuthorityEvent::Withdrawn {
             name,
             fingerprint: fingerprint.to_owned(),
         });
-        Ok(())
+        saved.and(crl)
     }
 
     /// Lets a denied or revoked device ask to join again.

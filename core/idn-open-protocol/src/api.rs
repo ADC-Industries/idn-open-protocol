@@ -141,7 +141,10 @@ pub struct Output {
     worker: Option<JoinHandle<()>>,
     sender: Arc<Sender>,
     publisher: Publisher,
-    _registration: Option<crate::discovery::ds::SourceRegistration>,
+    /// What discovery announces for it, and whether it is announced now (with its
+    /// Discovery Server registration while it is).
+    published: Published,
+    listed: Mutex<Option<Option<crate::discovery::ds::SourceRegistration>>>,
     /// Live status on the Discovery Server's monitoring channel, and its updater.
     advertiser: Option<crate::discovery::ds::Advertiser>,
     status: Option<JoinHandle<()>>,

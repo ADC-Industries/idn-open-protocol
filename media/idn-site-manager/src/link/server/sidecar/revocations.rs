@@ -62,16 +62,11 @@ impl SiteManager {
         Ok(out)
     }
 
-    /// Revokes a machine from the API: a known machine (its record or the site CA's
-    /// list) only. `Ok(false)`: no such machine.
+    /// Revokes a machine from the API: a known machine (its record, or any certificate
+    /// the site CA ever gave it, one it left the site with included) only. `Ok(false)`:
+    /// no such machine.
     pub fn revoke_machine(&self, fp: &str, by: &str) -> io::Result<bool> {
-        let known = self.machine(fp).is_some()
-            || self
-                .0
-                .authority
-                .devices()
-                .iter()
-                .any(|d| d.fingerprint == fp);
+        let known = self.machine(fp).is_some() || self.0.authority.ever_enrolled(fp);
         if !known {
             return Ok(false);
         }
@@ -91,7 +86,9 @@ impl SiteManager {
 
     /// Revokes fingerprints, whether this Site Manager knows them or not: listed for good,
     /// their records marked, the site CA's certificates of them revoked where it has any,
-    /// their links closed. Returns (newly revoked, revoked already).
+    /// each on the site CA's denied list (so no join by passphrase, code, approval or
+    /// token lets it back in), their links closed. Returns (newly revoked, revoked
+    /// already).
     ///
     /// Done in bulk, so a list of 100 000 doesn't hold the links' gate for minutes: one
     /// read finds what needs doing, one commit lists and marks it all, and the CA and the
@@ -163,9 +160,12 @@ impl SiteManager {
         // The CA's own list (and so its revocation list): only for a machine it knows with
         // a certificate not yet revoked; every fingerprint given is looked at, which also
         // mends a CA a stop left behind the list.
+        // A failure there (its files not written) is returned at the end: the CA has
+        // revoked in memory regardless, and the links must still close.
         let given: std::collections::HashSet<&str> = fps.iter().map(String::as_str).collect();
         let mut on_ca = std::collections::HashSet::new();
         let mut ca_changed = false;
+        let mut ca_err: Option<io::Error> = None;
         for d in self.0.authority.devices() {
             if !given.contains(d.fingerprint.as_str()) {
                 continue;
@@ -174,10 +174,24 @@ impl SiteManager {
                 match self.0.authority.revoke(&d.fingerprint) {
                     Ok(()) => ca_changed = true,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        ca_changed = true;
+                        ca_err = ca_err.or(Some(e));
+                    }
                 }
             }
             on_ca.insert(d.fingerprint);
+        }
+        // Denied at the CA, every one: `revoke` above only covers a machine with an active
+        // certificate. One that left the site (its certificates withdrawn, not listed) or
+        // that the CA never saw would otherwise be refused at the link but could still join
+        // again on the LAN, and that join would take it off the revoked list (§SM.4.5).
+        match self.0.authority.deny_fingerprints(fps) {
+            Ok(n) => ca_changed |= n > 0,
+            Err(e) => {
+                ca_changed = true;
+                ca_err = ca_err.or(Some(e));
+            }
         }
         // The site CA's revocation list, sent to the store's copy of the folder at once.
         if ca_changed {
@@ -217,6 +231,9 @@ impl SiteManager {
                 "revocations.listed",
                 serde_json::json!({ "source": source, "fingerprints": unseen }),
             );
+        }
+        if let Some(e) = ca_err {
+            return Err(e);
         }
         Ok((added.len(), fps.len() - added.len()))
     }

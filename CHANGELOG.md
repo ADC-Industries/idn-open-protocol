@@ -33,6 +33,167 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [v0.4.7-Beta46] — 2026-12-05 (pre-release)
+
+Crates 0.4.7. Built on 0.4.0; additions and fixes below. Not lab-run: off-site addresses,
+DDNS and the tunnel (lab 640), the switcher items (lab 641), the Windows zip.
+
+### Added
+
+- Switcher: `SwitcherConfig::publish_program` (default on); off, the program runs,
+  records and streams without being announced until `Switcher::publish_program(true)`
+  (command `publish_program {"on"}`; state `published`). `OutputConfig::listed` and
+  `Output::set_listed` / `listed` for any output.
+- Switcher PTZ manual focus: `ptz {"move": "focus", "speed": −1 near … 1 far, 0 stops}`
+  (`ptz::Move::Focus`); VISCA puts the camera in manual focus first, NDI/IDN cameras get
+  `ntk_ptz_focus_speed`.
+- Switcher VISCA camera replies: ACK, completion and error read as they come and shown in
+  the state's `inputs[].camera` as `reply` (`{state: ack|done|error|none, error, ms}`)
+  and `answering` (false after a command unanswered for the control's
+  `reply_timeout_ms`, default 1000); a silent camera raises `camera_unreachable`.
+  `ptz::Control::Visca` gains `reply_timeout_ms`, `ptz::ViscaLink::new` a reply timeout.
+- Switcher streams and recordings fall back to the CPU's encoder (OpenH264, else
+  libx264; Kvazaar, SVT-AV1) where the machine has no GPU encoder for the codec or it
+  won't open; not on a machine set to `processor = gpu`.
+- `web::httpc::get_with_up_to(url, timeout, limit, &policy)`: a body limit together with
+  a `Policy`; an answer over it is refused while it is read, the error naming the limit
+  (now exact: the body checked once read, no 64 KiB slack).
+- Off site (idn-link.md §L.4.5, idn-site-manager.md §SM.17): the Site Manager's hello
+  carries its addresses (`IDN_PUBLIC_URLS`); a machine joined by token keeps the newest
+  list for its next connections (the link in use stays up), so a laptop taken off site,
+  or a Site Manager whose address changed, is reached without a new token. The Site
+  Manager's own DDNS updater: `IDN_DDNS=dyndns2|cloudflare|duckdns`, `IDN_DDNS_HOST`,
+  `IDN_DDNS_TOKEN` (secret), `IDN_DDNS_SERVER` / `IDN_DDNS_USER` (dyndns2),
+  `IDN_DDNS_CHECK_S`; the public IPv4 address from STUN, updated only on a change (or a
+  DNS answer that stays wrong, at most daily), its state in `GET /api/site` as `ddns`.
+  `IDN_DDNS_IPV6=on` keeps the names' `AAAA` too. A Cloudflare Tunnel run by the Site
+  Manager: `IDN_TUNNEL=token` (`IDN_TUNNEL_TOKEN`, handed to cloudflared in its
+  environment only; `IDN_TUNNEL_HOST`) or `quick` (a `trycloudflare.com` name), cloudflared
+  installed separately (`IDN_CLOUDFLARED`), kept running, its address given to machines
+  (pushed at once when it changes), its state in `GET /api/site` as `tunnel`.
+  The Site Manager's README: reaching it from off site (DNS name, router DDNS, ddclient,
+  tunnels for carrier-grade NAT).
+- Site Manager: each online machine's `rtt_ms`, the link's round trip measured every
+  10 s (N32). `idn channel --keep-going` carries on after a failed call, and each request
+  line shows the transport (quic/tcp).
+- `idn-node` host: `Config::link` (the link and modules) and `Config::local_api` (the
+  local API's loopback address, or none) are separate (was one `link: Option<SocketAddr>`).
+  `Config::hosted` runs the link with no local API, so nothing on the machine can enrol it
+  through a port; `Handle::link()` gives the link in-process: `status`, `enrol`, `leave`,
+  `send_message`, `send_values`, `request`, `next_command` (idn-link.md §L.9.1).
+- Live streams over the link (idn-link.md §L.9.3, `OP_STREAM`): the site's services
+  (`IDN_LINK_SERVICES`: a TCP target, another machine's service relayed, or
+  `SiteManager::serve_streams`; limited by tags), a machine's services (`[[service]]` in
+  `node.toml`, `Handle::link().serve_streams`) opened by the application
+  (`SiteManager::open_stream`, the WebSocket `GET /api/machines/{fp}/streams/{service}`),
+  `[[forward]]` loopback listeners, the local API's WebSocket `GET /streams/{service}` and
+  `Handle::link().open_stream`. At most 64 streams per link (`IDN_LINK_STREAMS`,
+  `[streams] max`), ended after 30 idle minutes (`IDN_STREAM_IDLE_S`); `stream.open` /
+  `stream.refused` audited once a minute per machine and service.
+- Large files over the link (idn-link.md §L.9.2, `OP_FETCH`): resumable, SHA-256 checked,
+  both ways. A machine's file over 64 KiB (local API `POST /files`, now streamed to disk,
+  or `Handle::link().send_file` / `send_file_path`) is offered and fetched by the Site
+  Manager, whose `idn.file` event (with `download`) follows only once it is whole. The
+  application uploads (`PUT /api/files/{id}`), lists, reads with ranges and deletes
+  files and offers them to machines (`POST /api/machines/{fp}/files`); the Node fetches
+  them into `files/in/` (local API `GET|DELETE /files/{id}`, MQTT `idn/local/file`,
+  `Handle::link().files()`). Limits: `IDN_FILE_MAX_GB` / `[files] max_gb` (16),
+  `IDN_FILES_MAX_GB` (100) / `[files] keep_gb` (50), `IDN_FILE_RATE` / `[files]
+  max_rate`, `IDN_FILE_FETCHES` (4); file streams lowest priority on QUIC.
+- channel/1 over TCP where UDP is blocked (idn-extensions.md §E.12.8): each endpoint
+  also listens on TCP with its UDP port's number (TLS 1.3, same certificates and checks,
+  yamux) and announces it (`tcp="1"`); QUIC first, TCP after 3 s. While on TCP, QUIC is
+  tried in the background every 60 s (`IDN_CHANNEL_TCP_RETRY_S`,
+  `ChannelConfig::tcp_retry`) and takes over once it answers; the TCP connection closes
+  when the streams on it are done. `ChannelConfig::tcp = false` turns it off.
+
+### Fixed
+
+- Switcher streams and recordings on a machine with no GPU encoder for the codec were
+  refused before the CPU fallback could run; a codec either side has is now taken. An
+  output on the CPU stays there (logged once; new sizes and adaptive rates reopen the
+  CPU's), a GPU encoder that fails three pictures in a row is replaced by the CPU's, a
+  machine set to `processor = cpu` uses the CPU's first, and an encoder that won't open
+  shows its outputs as `error` ("no encoder: …") after three tries instead of "ok".
+  Kvazaar (HEVC on the CPU) keeps the keyframe interval.
+- `web::httpc::request`: a caller's own `User-Agent` replaces the default one (two were
+  sent; DDNS providers answer `badagent`).
+- Update rollouts: each `sent` entry of a job carries `held: true` and `state` (`sent`,
+  `held for the link`, `refused`) (idn-site-manager.md §SM.9.2).
+- Live streams: a `machine:NAME` target shared by two machines is refused ("use its
+  fingerprint"); the relay waits 10 s less than the opener; a half-closed stream still
+  ends at the idle limit (idn-link.md §L.9.3).
+- Large files: a file counts as taken only once the fetcher has checked and kept it;
+  transfers reserve their bytes against the limits (uploads their `Content-Length`);
+  `IDN_FILE_RATE` is at least 65536 and shared by a link's transfers each way; a busy
+  holder queues a fetch up to 25 s; invalid `Range` headers get the whole file; a
+  replaced file is never served with the other's description; a Node's copies of offers
+  dropped (over `max_mb`, or with the outbox on a site change) are deleted, and leftovers
+  swept at start (idn-link.md §L.9.2).
+- Link: the Site Manager sends at most 16 addresses (the tunnel's included); a site
+  change no longer counts as a failed connection (no error shown, no backoff); a connect
+  attempt over a long address list is cut short by a site change or stop; a QUIC link is
+  reused only for the same certificate; settings are pushed to 8 machines at once; a Node
+  with `sites.max` sites checks for room before it uses a token.
+- Remote screens: a start whose browser went away while the person was asked still
+  finishes, and ends after 30 s with no viewer (the capture ran on unwatched); a failed
+  start sends the machine a stop.
+- Large files: a holder that can't read a file for a moment answers an error (retried),
+  not "no such file" (which deleted the offer on both sides). channel/1 sends, fetches
+  and serves give up after a stall (`ChannelConfig::stall`, 60 s) instead of waiting for
+  ever; the holder's first answer may take up to 600 s (it hashes the file). The file
+  limits are checked without walking the store under a lock; per-machine entries are
+  dropped when a link ends; a channel/1 TCP connection that can't be identified is
+  closed; opening a downlink or stream counts against its timeout.
+- Trust: revoking a machine that had left the site now puts it on the site CA's deny
+  list (it could join again with the passphrase or a token); a trust session is checked
+  for revocation again as it goes online; a join code is used once even when two
+  machines type it at once; a revoke or leave whose save fails still updates the CRL and
+  closes sessions, then reports the error; a join withdrawn after approval marks the
+  machine's record left again; pairing codes are compared in constant time.
+- Site Manager API: an access token is refused when the users file can't be read (it was
+  taken at its scope's role); token tags are checked when minted (400); a sidecar refuses
+  a revoked machine's token before using it up; `GET /api/v1/api_keys` is for admins.
+- channel/1: a request with no answer in time checks its connection (a 2 s ping the
+  peer's channel answers itself); a dead one (a cable pulled) is closed, so the next call
+  connects afresh instead of waiting on it until the 30 s idle timeout (lab F8).
+- channel/1 over TCP: two devices connecting to each other at once (one fetching from the
+  other while it makes calls back) could leave the fetch waiting for ever on the connection
+  the duplicate rule closed. A TCP connection's streams now end with it, and a fetch cut so
+  resumes over the device's other connection (lab F9). The duplicate of two TCP
+  connections opened at once is retired rather than closed (served until its streams are
+  done), and a request whose connection closed before it went out is sent again over the
+  other (lab N35).
+- `[files] max_rate` is bytes per second: documented in the Node's README with `[streams]`,
+  `[[service]]` and `[[forward]]`, and a value below 64 KiB/s is warned of in the log
+  (N34). `hosted_link --help` prints its usage instead of making a state folder (N33).
+- Link updates: the Node's log line for a refused offer gives the version (the offer now
+  carries it, N27); the Site Manager logs where a file fetch resumes (N29);
+  `PUT /settings/node` with a table of the link's (`files`, `streams`, …) says to use
+  `PUT /settings/files/node` (N30).
+
+- `idn-site-manager` (sidecar): an `IDN_SITE_PASSWORD` that is too short is logged
+  ("site password not taken: …") and the sidecar keeps running, as the full Site Manager
+  does; it exited before.
+- Releases: an offer signed with another key is refused with "signed with a key that isn't
+  a trusted carrier key"; the Node logs every refused offer, over the trust connection
+  and over the link.
+- docs/MEDIA-API.md no longer says a release may be signed with IDN's own key.
+
+### Changed
+
+- Remote support: several sessions to one machine may run at once (each asked and audited
+  on its own); written into idn-node.md §N.48.1 and idn-site-manager.md §SM.10.7.
+- Updates: one rollout reaches every machine however it is connected (idn-site-manager.md
+  §SM.9.2, lab N28). `POST /api/v1/update` (the panel) sends a machine that doesn't
+  report on the LAN over the link (held until it connects; a staged rollout's first
+  machine there followed by its `node/update`); `POST /api/updates` sends each machine
+  that reports on the LAN there (with `all` also those not on the link), the rest over the
+  link. Before, each reached only its own kind of machine. Its answer adds `refused`
+  (`{machine, why}`: another carrier, the track, an install under way, a refusal on the
+  LAN), the same for both kinds (N37), and names machines as the machine list does
+  (N36). A refusal for an install under way no longer says "update: update:".
+
 ## [v0.4.0-Beta39] — 2026-12-04 (pre-release)
 
 **0.4.0 is the baseline of the one product** (one IDN Node, one IDN Site Manager; the

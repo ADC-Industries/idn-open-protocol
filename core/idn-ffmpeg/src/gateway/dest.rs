@@ -100,6 +100,24 @@ impl Dest {
         self.status.lock_ok().state = s;
     }
 
+    /// Still waiting for its first parameters while the group's encoder won't open:
+    /// shown as retrying with the reason (health "error"), not as connecting ("ok").
+    /// `None`: it opened; back to connecting if it was shown so.
+    pub(super) fn encoder_trouble(&self, why: Option<&str>) {
+        let mut st = self.status.lock_ok();
+        match (&st.state, why) {
+            (State::Connecting, Some(w)) | (State::Retrying(_), Some(w))
+                if st.reconnects == 0 =>
+            {
+                st.state = State::Retrying(format!("no encoder: {w}"));
+            }
+            (State::Retrying(m), None) if m.starts_with("no encoder: ") => {
+                st.state = State::Connecting;
+            }
+            _ => {}
+        }
+    }
+
     /// Done or failed for good (its thread has ended).
     pub(super) fn ended(&self) -> bool {
         matches!(self.status.lock_ok().state, State::Done | State::Failed(_))

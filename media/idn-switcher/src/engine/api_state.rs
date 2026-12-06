@@ -115,10 +115,14 @@ impl Switcher {
                     fps: i.fps.load(Ordering::Relaxed) as f64 / 100.0,
                     audio_offset_ms: i.audio_offset_ms.load(Ordering::Relaxed) as i64,
                     camera: sh.cameras.lock_ok().get(&i.id).map(|c| {
+                        // A VISCA camera's replies; none to read over the control channel.
+                        let replies = c.visca.as_ref().map(|l| l.status());
                         json!({
                             "control": c.control.to_json(),
                             "preset": c.last_preset,
                             "error": c.error,
+                            "reply": replies.map(|r| r.reply_json()),
+                            "answering": replies.map(|r| r.answering),
                         })
                     }),
                     ptz_capable: i.ptz_capable.load(Ordering::Relaxed),
@@ -323,6 +327,8 @@ impl Switcher {
                 card_status: Some(json!(self.monitor_card_status())).filter(|v| !v.is_null()),
             },
             "receivers": sh.program_out.receivers(),
+            // Announced on the network (§S.2); off: running, found by no receiver.
+            "published": sh.program_out.listed(),
             "compositor": *sh.compositor.lock_ok(),
             // An HDR program (§S.34): where its pictures are made HDR.
             "hdr_path": match sh.hdr_path.load(Ordering::Relaxed) {

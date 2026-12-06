@@ -7,7 +7,7 @@ impl Channel {
     /// The live connections to device `fp`, one per endpoint of it: its announced
     /// endpoint's first (opened if needed), then those it connected from, most recently
     /// used first. Connections to devices a CRL received since revokes are closed.
-    pub(super) fn connections(&self, fp: &str) -> io::Result<Vec<quinn::Connection>> {
+    pub(super) fn connections(&self, fp: &str) -> io::Result<Vec<Wire>> {
         let entry = self.enrollment.directory_entry(fp);
         let main_port = entry.as_ref().map(|e| e.address.port());
         let (main, others) = {
@@ -16,11 +16,11 @@ impl Channel {
             let list = conns.get_mut(fp).map(std::mem::take).unwrap_or_default();
             let mut kept = Vec::new();
             for c in list {
-                let open = c.conn.close_reason().is_none();
+                let open = c.conn.is_open();
                 // Still trusted? A CRL received since may revoke the peer (§E.10.6).
                 let valid = anchor.as_ref().is_some_and(|a| a.verify(&c.cert).is_ok());
                 if open && !valid {
-                    c.conn.close(3u32.into(), b"revoked");
+                    c.conn.close(3, b"revoked");
                 }
                 if open && valid {
                     kept.push(c);
@@ -28,9 +28,9 @@ impl Channel {
             }
             let main = kept.iter().find(|c| Some(c.port) == main_port).map(|c| {
                 *c.last_used.lock_ok() = Instant::now();
-                c.conn.clone()
+                (c.conn.clone(), c.outgoing)
             });
-            let mut others: Vec<(Instant, quinn::Connection)> = kept
+            let mut others: Vec<(Instant, Wire)> = kept
                 .iter()
                 .filter(|c| Some(c.port) != main_port)
                 .map(|c| (*c.last_used.lock_ok(), c.conn.clone()))
@@ -44,7 +44,12 @@ impl Channel {
             (main, others.into_iter().map(|(_, c)| c).collect::<Vec<_>>())
         };
         let main = match (main, entry) {
-            (Some(c), _) => Ok(c),
+            (Some((c, outgoing)), entry) => {
+                if let (Wire::Tcp(_), true, Some(e)) = (&c, outgoing, entry) {
+                    self.try_quic(fp, e);
+                }
+                Ok(c)
+            }
             // (Not again and again while another endpoint serves.)
             (None, Some(_))
                 if !others.is_empty()
@@ -87,59 +92,155 @@ impl Channel {
 
     /// Notes connection `conn` to device `fp` as just used (for the idle close and the
     /// most-recently-used order; bug run 2026-11-24: only the announced endpoint's was).
-    pub(super) fn touch(&self, fp: &str, conn: &quinn::Connection) {
-        let id = conn.stable_id();
+    pub(super) fn touch(&self, fp: &str, conn: &Wire) {
+        let id = conn.id();
         if let Some(c) = self
             .conns
             .lock_ok()
             .get(fp)
-            .and_then(|l| l.iter().find(|c| c.conn.stable_id() == id))
+            .and_then(|l| l.iter().find(|c| c.conn.id() == id))
         {
             *c.last_used.lock_ok() = Instant::now();
         }
     }
 
-    /// A new connection to device `fp`'s announced endpoint.
-    fn open(&self, fp: &str, entry: DirEntry) -> io::Result<quinn::Connection> {
-        let ep = self.endpoint.clone();
+    /// A new connection to device `fp`'s announced endpoint: QUIC first; when its
+    /// handshake doesn't complete within 3 s and the peer listens on TCP too, over TCP,
+    /// remembered for the peer for [`ChannelConfig::tcp_retry`] (§E.12.8).
+    fn open(&self, fp: &str, entry: DirEntry) -> io::Result<Wire> {
+        let tcp = self.tcp_client.clone().filter(|_| entry.tcp);
+        let tcp_only = self.tcp_only.load(Ordering::Relaxed);
+        let remembered = tcp.is_some()
+            && (tcp_only
+                || self
+                    .tcp_until
+                    .lock_ok()
+                    .get(fp)
+                    .is_some_and(|until| Instant::now() < *until));
+        let (ep, mine) = (self.endpoint.clone(), self.port());
+        let (addr, name) = (entry.address, entry.name.clone());
         let conn = crate::quic::runtime().block_on(async move {
-            let connecting = ep
-                .connect(entry.address, "idn-site")
-                .map_err(io::Error::other)?;
-            match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
-                Ok(Ok(c)) => Ok(c),
-                Ok(Err(e)) => Err(io::Error::other(format!("channel to {}: {e}", entry.name))),
-                Err(_) => Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("channel to {}: no answer (UDP blocked?)", entry.name),
+            match tcp {
+                None if tcp_only => Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    format!("channel to {name}: no TCP endpoint"),
                 )),
+                None => connect_quic(&ep, addr, &name, CONNECT_TIMEOUT).await,
+                Some(tls) if remembered => match connect_tcp(addr, tls, mine).await {
+                    Err(e) if tcp_only => Err(e),
+                    Err(_) => connect_quic(&ep, addr, &name, CONNECT_TIMEOUT).await,
+                    ok => ok,
+                },
+                Some(tls) => match connect_quic(&ep, addr, &name, QUIC_FIRST).await {
+                    Err(q) => connect_tcp(addr, tls, mine).await.map_err(|t| {
+                        io::Error::new(
+                            q.kind(),
+                            format!("{q}; over TCP: {t} (the channel is unavailable)"),
+                        )
+                    }),
+                    ok => ok,
+                },
             }
         })?;
-        let (peer, cert) = self.identify(&conn)?;
+        {
+            let mut until = self.tcp_until.lock_ok();
+            until.retain(|_, at| Instant::now() < *at);
+            match conn {
+                Wire::Tcp(_) if !remembered => {
+                    until.insert(fp.to_owned(), later_by(self.tcp_retry));
+                }
+                Wire::Quic(_) => {
+                    until.remove(fp);
+                }
+                Wire::Tcp(_) => {}
+            }
+        }
+        // Closed when it can't be told whose it is: over TCP the mux's driver would
+        // otherwise keep the socket open.
+        let (peer, cert) = match self.identify(&conn) {
+            Ok(x) => x,
+            Err(e) => {
+                conn.close(3, e.to_string().as_bytes());
+                return Err(e);
+            }
+        };
         if peer.fingerprint != fp {
-            conn.close(0u32.into(), b"wrong device");
+            conn.close(0, b"wrong device");
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "another device answered at that address",
             ));
         }
         let kept = self.register(conn.clone(), peer.clone(), cert, true);
-        if kept.stable_id() == conn.stable_id() {
-            // The peer may open streams on it too (a push's fetch comes back this way).
+        // The peer may open streams on it too (a push's fetch comes back this way); a
+        // duplicate retiring still serves what the peer opened on it before it knew.
+        if conn.is_open() {
             self.serve_connection(conn.clone(), peer);
         }
         Ok(kept)
     }
 
-    /// The peer's identity from its certificate, checked against the CA and the CRL.
-    fn identify(&self, conn: &quinn::Connection) -> io::Result<(Peer, Vec<u8>)> {
-        let cert = conn
-            .peer_identity()
-            .and_then(|i| {
-                i.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
-                    .ok()
+    /// A TCP connection to device `fp` in use: once every [`ChannelConfig::tcp_retry`]
+    /// QUIC is tried beside it, in the background; when it answers it takes over, and
+    /// the TCP connection closes once the streams on it are done (§E.12.8).
+    fn try_quic(&self, fp: &str, entry: DirEntry) {
+        if self.tcp_only.load(Ordering::Relaxed) {
+            return;
+        }
+        {
+            let mut until = self.tcp_until.lock_ok();
+            if until.get(fp).is_some_and(|at| Instant::now() < *at) {
+                return;
+            }
+            // (Not again until this try is done and the time has passed again.)
+            until.insert(fp.to_owned(), later_by(self.tcp_retry));
+        }
+        let (ep, weak, fp) = (self.endpoint.clone(), self.me.clone(), fp.to_owned());
+        crate::quic::runtime().spawn(async move {
+            let Ok(conn) = connect_quic(&ep, entry.address, &entry.name, QUIC_FIRST).await
+            else {
+                return;
+            };
+            let Some(ch) = weak.upgrade() else {
+                conn.close(0, b"closed");
+                return;
+            };
+            match ch.identify(&conn) {
+                // QUIC to that endpoint already (a try started from a moment-old view
+                // of the connections): this one isn't needed, and kept it would close
+                // that one as its duplicate, cutting what is on it.
+                Ok(_) if ch.has_quic(&fp, conn.port()) => {
+                    ch.tcp_until.lock_ok().remove(&fp);
+                    conn.close(0, b"duplicate");
+                }
+                Ok((peer, cert)) if peer.fingerprint == fp => {
+                    ch.register(conn.clone(), peer.clone(), cert, true);
+                    // (Only now: until then another call would see TCP and nothing
+                    // holding the next try back.)
+                    ch.tcp_until.lock_ok().remove(&fp);
+                    if conn.is_open() {
+                        ch.serve_connection(conn, peer);
+                    }
+                }
+                _ => conn.close(0, b"wrong device"),
+            }
+        });
+    }
+
+    /// Whether this channel has an open QUIC connection to device `fp`'s endpoint on
+    /// `port`.
+    fn has_quic(&self, fp: &str, port: u16) -> bool {
+        self.conns.lock_ok().get(fp).is_some_and(|l| {
+            l.iter().any(|c| {
+                c.port == port && matches!(c.conn, Wire::Quic(_)) && c.conn.is_open()
             })
-            .and_then(|c| c.first().map(|c| c.to_vec()))
+        })
+    }
+
+    /// The peer's identity from its certificate, checked against the CA and the CRL.
+    fn identify(&self, conn: &Wire) -> io::Result<(Peer, Vec<u8>)> {
+        let cert = conn
+            .peer_cert()
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "no certificate"))?;
         let creds = self
             .enrollment
@@ -159,33 +260,44 @@ impl Channel {
     /// the same endpoint of a device, the one opened by the lower fingerprint stays
     /// (§E.12.3); connections to its other endpoints (a program's beside its IDN Node's)
     /// stay beside it.
-    fn register(
-        &self,
-        conn: quinn::Connection,
-        peer: Peer,
-        cert: Vec<u8>,
-        outgoing: bool,
-    ) -> quinn::Connection {
-        let port = conn.remote_address().port();
+    fn register(&self, conn: Wire, peer: Peer, cert: Vec<u8>, outgoing: bool) -> Wire {
+        // (The same endpoint over QUIC or TCP: one port number, §E.12.8.)
+        let port = conn.port();
         let mut conns = self.conns.lock_ok();
         let list = conns.entry(peer.fingerprint.clone()).or_default();
-        list.retain(|c| c.conn.close_reason().is_none());
+        list.retain(|c| c.conn.is_open());
         if let Some(i) = list.iter().position(|c| c.port == port) {
             let old = &list[i];
+            // QUIC in place of TCP, whoever opened either and whichever came first
+            // (§E.12.8): the TCP connection isn't used for new streams, and closes once
+            // the streams on it are done.
+            if let (Wire::Quic(_), Wire::Tcp(_)) = (&old.conn, &conn) {
+                let kept = old.conn.clone();
+                retire(conn);
+                return kept;
+            }
+            if let (Wire::Tcp(_), Wire::Quic(_)) = (&old.conn, &conn) {
+                retire(list.remove(i).conn);
+                list.push(Conn {
+                    conn: conn.clone(),
+                    cert,
+                    outgoing,
+                    port,
+                    last_used: Arc::new(Mutex::new(Instant::now())),
+                });
+                return conn;
+            }
             let opener = |out: bool| if out { &self.my_fp } else { &peer.fingerprint };
             if opener(old.outgoing) < opener(outgoing) {
-                conn.close(0u32.into(), b"duplicate");
+                drop_duplicate(conn);
                 return old.conn.clone();
             }
-            old.conn.close(0u32.into(), b"duplicate");
-            list.remove(i);
+            drop_duplicate(list.remove(i).conn);
         }
         if list.len() >= MAX_ENDPOINTS
             && let Some(i) = (0..list.len()).min_by_key(|&i| *list[i].last_used.lock_ok())
         {
-            list.remove(i)
-                .conn
-                .close(0u32.into(), b"too many endpoints");
+            list.remove(i).conn.close(0, b"too many endpoints");
         }
         list.push(Conn {
             conn: conn.clone(),
@@ -197,25 +309,45 @@ impl Channel {
         conn
     }
 
-    fn serve_connection(&self, conn: quinn::Connection, peer: Peer) {
+    /// A connection the peer opened, either transport: kept and served once its
+    /// certificate checks out (§E.12.3).
+    pub(super) fn accepted(&self, conn: Wire) {
+        // The device certificate was checked against the CA and the CRL during the
+        // handshake; any enrolled device may talk to any other (§E.12.1).
+        match self.identify(&conn) {
+            Ok((peer, cert)) => {
+                self.register(conn.clone(), peer.clone(), cert, false);
+                // (A duplicate retiring still serves what the peer opened on it.)
+                if conn.is_open() {
+                    self.serve_connection(conn, peer);
+                }
+            }
+            Err(e) => conn.close(3, e.to_string().as_bytes()),
+        }
+    }
+
+    fn serve_connection(&self, conn: Wire, peer: Peer) {
         let weak = self.me.clone();
         let last_used = self
             .conns
             .lock_ok()
             .get(&peer.fingerprint)
-            .and_then(|l| l.iter().find(|c| c.conn.stable_id() == conn.stable_id()))
+            .and_then(|l| l.iter().find(|c| c.conn.id() == conn.id()))
             .map(|c| c.last_used.clone())
             .unwrap_or_else(|| Arc::new(Mutex::new(Instant::now())));
-        let (c1, p1, w1, l1) = (conn.clone(), peer.clone(), weak.clone(), last_used.clone());
-        crate::quic::runtime().spawn(async move {
-            while let Ok(rs) = c1.accept_uni().await {
-                *l1.lock_ok() = Instant::now();
-                let (p, w) = (p1.clone(), w1.clone());
-                tokio::spawn(async move {
-                    let _ = on_uni(rs, p, w).await;
-                });
-            }
-        });
+        // (Over TCP a message comes on a stream both ways, §E.12.8.)
+        if let Wire::Quic(c1) = &conn {
+            let (c1, p1, w1, l1) = (c1.clone(), peer.clone(), weak.clone(), last_used.clone());
+            crate::quic::runtime().spawn(async move {
+                while let Ok(rs) = c1.accept_uni().await {
+                    *l1.lock_ok() = Instant::now();
+                    let (p, w) = (p1.clone(), w1.clone());
+                    tokio::spawn(async move {
+                        let _ = on_uni(Rx::Quic(rs), p, w).await;
+                    });
+                }
+            });
+        }
         crate::quic::runtime().spawn(async move {
             while let Ok((send, recv)) = conn.accept_bi().await {
                 *last_used.lock_ok() = Instant::now();
@@ -258,29 +390,72 @@ impl Channel {
     }
 }
 
+/// Data moving on a connection: at least this much received while its check waits
+/// (more than keep-alives bring).
+const MOVING: u64 = 16 << 10;
+
+/// After a request got no answer in time on `conn`, in the background (the caller has
+/// its answer already): whether the peer's channel still answers there (a request of a
+/// type of its own it doesn't know, answered at once without its application). If not,
+/// and no data is moving on it (a transfer on a busy link), `conn` is closed, so calls
+/// don't wait on it until the idle timeout (30 s) notices (lab F8).
+pub(super) fn check_alive(conn: Wire) {
+    crate::quic::runtime().spawn(async move {
+        let before = conn.rx_bytes();
+        let ping = header(OP_REQUEST, "idn.alive", b"");
+        if request_async(&conn, &ping, ALIVE_WAIT).await.is_err()
+            && conn.rx_bytes().saturating_sub(before) < MOVING
+        {
+            conn.close(0, b"no answer");
+        }
+    });
+}
+
 /// One request over `conn` (the header and payload in `req`), its answer within `timeout`.
-pub(super) fn request_on(
-    conn: quinn::Connection,
-    req: &[u8],
-    timeout: Duration,
-) -> io::Result<Reply> {
+pub(super) fn request_on(conn: Wire, req: &[u8], timeout: Duration) -> io::Result<Reply> {
     let req = req.to_vec();
-    crate::quic::runtime().block_on(async move {
-        let r = tokio::time::timeout(timeout, async {
-            let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
-            send.write_all(&req).await?;
-            send.finish().map_err(io::Error::other)?;
-            let (status, body) = read_reply(&mut recv).await?;
-            Ok::<_, io::Error>(match status {
-                ST_OK => Reply::Ok(body),
-                ST_UNKNOWN => Reply::Unknown,
-                ST_REFUSED => Reply::Refused,
-                _ => Reply::Error(String::from_utf8_lossy(&body).into_owned()),
-            })
+    crate::quic::runtime().block_on(async move { request_async(&conn, &req, timeout).await })
+}
+
+/// [`request_on`], from within the runtime.
+async fn request_async(conn: &Wire, req: &[u8], timeout: Duration) -> io::Result<Reply> {
+    let r = tokio::time::timeout(timeout, async {
+        // (Not opened, or not all written: the peer can't have acted on it, a request
+        // being read whole before its handler runs.)
+        let (mut send, mut recv) = conn.open_bi().await.map_err(not_sent)?;
+        send.write_all(req).await.map_err(not_sent)?;
+        send.finish().await?;
+        let (status, body) = read_reply(&mut recv).await?;
+        Ok::<_, io::Error>(match status {
+            ST_OK => Reply::Ok(body),
+            ST_UNKNOWN => Reply::Unknown,
+            ST_REFUSED => Reply::Refused,
+            _ => Reply::Error(String::from_utf8_lossy(&body).into_owned()),
         })
-        .await;
-        r.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time")))
     })
+    .await;
+    r.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time")))
+}
+
+/// The one of two connections to the same endpoint not kept (E.12.3). Over QUIC closed;
+/// over TCP retired: no new streams from here, closed once the streams on it are done, so
+/// a request already sent on it is answered (lab N35).
+fn drop_duplicate(w: Wire) {
+    match w {
+        Wire::Tcp(_) => retire(w),
+        Wire::Quic(_) => w.close(0, b"duplicate"),
+    }
+}
+
+/// A request that didn't go out whole (its connection closed first): safe to send again
+/// over another connection (lab N35). Counts as [`is_closed`].
+fn not_sent(e: io::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, Gone(e.to_string()))
+}
+
+/// Whether `e` is a request [`not_sent`].
+pub(super) fn was_not_sent(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotConnected && is_closed(e)
 }
 
 /// The connection closed (or was never usable): another endpoint may still answer.
@@ -290,12 +465,19 @@ pub(super) fn is_closed(e: &io::Error) -> bool {
             || i.is::<quinn::WriteError>()
             || i.is::<quinn::ReadError>()
             || i.is::<quinn::ReadExactError>()
+            || i.is::<Gone>()
     })
 }
 
 impl Drop for Channel {
     fn drop(&mut self) {
         self.endpoint.close(0u32.into(), b"closed");
+        self.tcp_stop.notify_one();
+        for l in self.conns.lock_ok().values() {
+            for c in l {
+                c.conn.close(0, b"closed");
+            }
+        }
         // Its endpoint out of the site's directory (bug run B).
         if let Some(p) = self.announced {
             self.enrollment.withdraw_endpoint(p);
@@ -323,17 +505,8 @@ pub(super) async fn accept_loop(endpoint: quinn::Endpoint, ch: Weak<Channel>) {
             let Ok(Ok(conn)) = tokio::time::timeout(CONNECT_TIMEOUT, incoming).await else {
                 return;
             };
-            let Some(ch) = ch.upgrade() else { return };
-            // The device certificate was checked against the CA and the CRL during the
-            // handshake; any enrolled device may talk to any other (§E.12.1).
-            match ch.identify(&conn) {
-                Ok((peer, cert)) => {
-                    let kept = ch.register(conn.clone(), peer.clone(), cert, false);
-                    if kept.stable_id() == conn.stable_id() {
-                        ch.serve_connection(conn, peer);
-                    }
-                }
-                Err(e) => conn.close(3u32.into(), e.to_string().as_bytes()),
+            if let Some(ch) = ch.upgrade() {
+                ch.accepted(Wire::Quic(conn));
             }
         });
     }
@@ -352,11 +525,11 @@ pub(super) async fn reaper(ch: Weak<Channel>) {
                 let revoked = anchor.as_ref().is_none_or(|a| a.verify(&c.cert).is_err());
                 let idle = c.last_used.lock_ok().elapsed() >= IDLE_CLOSE;
                 if revoked {
-                    c.conn.close(3u32.into(), b"revoked");
+                    c.conn.close(3, b"revoked");
                 } else if idle {
-                    c.conn.close(0u32.into(), b"idle");
+                    c.conn.close(0, b"idle");
                 }
-                !(revoked || idle || c.conn.close_reason().is_some())
+                !(revoked || idle || !c.conn.is_open())
             });
         }
         conns.retain(|_, l| !l.is_empty());

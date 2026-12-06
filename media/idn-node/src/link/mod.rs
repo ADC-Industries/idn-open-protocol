@@ -14,6 +14,8 @@ pub mod actions;
 pub mod bridge;
 pub mod chat;
 pub mod client;
+pub mod files;
+pub mod handle;
 pub mod health;
 pub mod local_api;
 pub mod modbus;
@@ -29,6 +31,7 @@ pub mod session;
 pub mod settings;
 pub mod sites;
 pub mod sql;
+pub mod streams;
 pub mod update;
 pub mod worker;
 

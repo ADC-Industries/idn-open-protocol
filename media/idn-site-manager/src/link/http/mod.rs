@@ -17,9 +17,11 @@ use std::time::Duration;
 
 mod api;
 mod dead;
+mod files;
 mod remote;
 mod sidecar;
 mod site;
+mod streams;
 mod updates;
 pub(crate) mod voice;
 use api::*;
@@ -94,6 +96,15 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         .route("/api/machines/{fp}/revoke", post(revoke))
         .route("/api/machines/{fp}/command", post(command))
         .route("/api/machines/{fp}/to", post(send_to))
+        // Large files (idn-link.md §L.9.2): uploads streamed to disk, machines' files, offers.
+        .route("/api/files", get(files::files_list))
+        .route(
+            "/api/files/{id}",
+            get(files::file_get)
+                .put(files::file_put)
+                .delete(files::file_delete),
+        )
+        .route("/api/machines/{fp}/files", post(files::machine_file))
         .route("/api/inbox", get(inbox))
         .route("/api/inbox/{seq}/done", post(inbox_done))
         .route("/api/requests/{id}/answer", post(request_answer))
@@ -121,6 +132,8 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         .route("/api/machines/{fp}/logs", post(machine_logs))
         .route("/api/machines/{fp}/tags", axum::routing::put(machine_tags))
         .route("/api/machines/{fp}/chat", post(chat_send))
+        // A machine's service over the link, as a WebSocket (idn-link.md §L.9.3).
+        .route("/api/machines/{fp}/streams/{service}", get(streams::machine_stream))
         // Remote support (idn-site-manager.md §SM.10): users, screen sessions, and the screen viewer (a page
         // to embed, opened with the one-time ticket `screen_start` gives).
         .route("/api/users", get(users).post(user_set))

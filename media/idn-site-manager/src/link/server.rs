@@ -77,6 +77,9 @@ const SEEN_FOR_MS: i64 = 24 * 3600 * 1000;
 /// again ([`Config::downlink_retry`]).
 const DOWNLINK_RETRY: Duration = Duration::from_secs(30);
 
+/// The most addresses machines are given; a machine ignores a longer list.
+pub const MAX_PUBLIC_URLS: usize = 16;
+
 /// Settings for [`SiteManager::start`].
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -107,6 +110,10 @@ pub struct Config {
     pub stun: Vec<String>,
     /// The link's timings, sent to each machine with the offer (idn-link.md §L.4.4).
     pub link: LinkTimings,
+    /// Its own DDNS updater (idn-site-manager.md §SM.17); `None`: off.
+    pub ddns: Option<crate::link::ddns::Settings>,
+    /// A Cloudflare Tunnel it runs (idn-site-manager.md §SM.17); `None`: off.
+    pub tunnel: Option<crate::link::tunnel::Settings>,
     /// How long a message sent down that nothing on the machine took (its local MQTT
     /// endpoint off, starting or failed: `ST_UNKNOWN`) is kept before it goes again; it
     /// goes again at the machine's next link too (`IDN_DOWNLINK_RETRY_S`, default 30 s).
@@ -135,6 +142,22 @@ pub struct Config {
     /// The site's users (§SM.3.1: `users.json` and the site password in `data_dir`),
     /// shared with the Site Manager it is part of; `None`: its own on `data_dir`.
     pub users: Option<Arc<crate::users::Users>>,
+    /// The site's services machines may open over the link (idn-link.md §L.9.3,
+    /// `IDN_LINK_SERVICES`); none by default.
+    pub services: Vec<Service>,
+    /// Open streams per machine's link at most, both ways (`IDN_LINK_STREAMS`, 64).
+    pub stream_max: usize,
+    /// A stream with no bytes either way this long is ended (`IDN_STREAM_IDLE_S`, 1800 s).
+    pub stream_idle: Duration,
+    /// The largest file over the link, GiB (`IDN_FILE_MAX_GB`, 16; idn-link.md §L.9.2).
+    pub file_max_gb: u64,
+    /// The file store (`<data_dir>/files/`) in all, GiB (`IDN_FILES_MAX_GB`, 100): a new
+    /// upload or fetch that doesn't fit is refused, nothing deleted for it.
+    pub files_max_gb: u64,
+    /// Bytes per second at most for files each way (`IDN_FILE_RATE`); none: no cap.
+    pub file_rate: Option<u64>,
+    /// Fetches at once per machine's link each way (`IDN_FILE_FETCHES`, 4).
+    pub file_fetches: usize,
 }
 
 impl Default for Config {
@@ -150,6 +173,8 @@ impl Default for Config {
             quic_public: None,
             stun: vec![idn_nat::stun::DEFAULT_SERVER.to_owned()],
             link: LinkTimings::default(),
+            ddns: None,
+            tunnel: None,
             downlink_retry: DOWNLINK_RETRY,
             portmap: false,
             portmap_gateway: None,
@@ -158,6 +183,13 @@ impl Default for Config {
             store_schema: None,
             store: None,
             users: None,
+            services: Vec::new(),
+            stream_max: idn_link::stream::MAX_DEFAULT,
+            stream_idle: idn_link::stream::IDLE_DEFAULT,
+            file_max_gb: idn_link::files::MAX_DEFAULT >> 30,
+            files_max_gb: 100,
+            file_rate: None,
+            file_fetches: idn_link::files::FETCHES_DEFAULT,
         }
     }
 }
@@ -169,8 +201,17 @@ impl Config {
     /// `IDN_PORTMAP` (`on`: ask the router to forward the QUIC port),
     /// `IDN_PORTMAP_GATEWAY` (the router's IPv4 address, when the default route's isn't it
     /// or can't be found) and `IDN_SNAPSHOT_DIR` (the folders snapshots may be written
-    /// into, comma separated).
+    /// into, comma separated); live streams' (idn-link.md §L.9.3): `IDN_LINK_SERVICES` (the
+    /// site's services, [`parse_services`]), `IDN_LINK_STREAMS` (streams per link) and
+    /// `IDN_STREAM_IDLE_S` (seconds before an idle stream ends); large files'
+    /// (idn-link.md §L.9.2): `IDN_FILE_MAX_GB`, `IDN_FILES_MAX_GB`, `IDN_FILE_RATE` (bytes
+    /// per second; `off`: none) and `IDN_FILE_FETCHES`; the DDNS updater's `IDN_DDNS…`
+    /// ([`crate::link::ddns::Settings::from_env`]) and the tunnel's `IDN_TUNNEL…`
+    /// ([`crate::link::tunnel::Settings::from_env`]).
     pub fn link_from_env(mut self) -> io::Result<Config> {
+        self.files_from_env()?;
+        self.ddns = crate::link::ddns::Settings::from_env()?;
+        self.tunnel = crate::link::tunnel::Settings::from_env()?;
         if let Some(v) = idn_common::switches::value("IDN_DOWNLINK_RETRY_S") {
             self.downlink_retry = match v.trim().parse::<u64>() {
                 Ok(n) if n >= 1 => Duration::from_secs(n),
@@ -214,6 +255,29 @@ impl Config {
                 ))
             })?);
         }
+        if let Some(v) = idn_common::switches::value("IDN_LINK_SERVICES") {
+            self.services = parse_services(&v)?;
+        }
+        if let Some(v) = idn_common::switches::value("IDN_LINK_STREAMS") {
+            self.stream_max = match v.trim().parse::<usize>() {
+                Ok(n) if n >= 1 => n,
+                _ => {
+                    return Err(idn_common::err::invalid_input(format!(
+                        "IDN_LINK_STREAMS: {v}: a number of streams, at least 1"
+                    )));
+                }
+            };
+        }
+        if let Some(v) = idn_common::switches::value("IDN_STREAM_IDLE_S") {
+            self.stream_idle = match v.trim().parse::<u64>() {
+                Ok(n) if n >= 10 => Duration::from_secs(n),
+                _ => {
+                    return Err(idn_common::err::invalid_input(format!(
+                        "IDN_STREAM_IDLE_S: {v}: a number of seconds, at least 10"
+                    )));
+                }
+            };
+        }
         Ok(self)
     }
 }
@@ -228,6 +292,11 @@ fn stun_list(v: &str) -> Vec<String> {
 
 pub use idn_link::punch::LinkTimings;
 pub use sidecar::SidecarOptions;
+pub use files::FileRefused;
+pub use streams::{
+    Handler as StreamHandler, Incoming as StreamIncoming, Service, Target, parse_services,
+    tags_allow,
+};
 
 /// How machines on the WebSocket can reach the QUIC port (idn-link.md §L.4.4), as `GET /api/site` gives it.
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -314,7 +383,28 @@ pub struct Online {
     pub quic_via: Option<String>,
     /// Why the machine's last attempt to move to QUIC failed (idn-link.md §L.4.4).
     pub quic_error: Option<String>,
+    /// The link's round trip (ms): the Site Manager's own ping, every 10 s, either
+    /// transport; none until the first answer.
+    pub rtt_ms: Option<f64>,
 }
+
+/// Sends a release on the LAN trust connection to the machines reporting there (one
+/// rollout either way, lab N28): (the machines asked for, or none for every one on the
+/// LAN; machines skipped (pinned); product, version, when, by whom) → each machine it
+/// handled (reporting on the LAN): (fingerprint, name, sent or why not). The others are
+/// left to the link.
+pub type LanUpdate = Arc<
+    dyn Fn(
+            Option<&[String]>,
+            &[String],
+            &str,
+            &str,
+            &str,
+            &str,
+        ) -> Vec<(String, String, Result<(), String>)>
+        + Send
+        + Sync,
+>;
 
 /// Something that happened, for the application's side.
 #[derive(Debug, Clone)]
@@ -351,6 +441,18 @@ struct Shared {
     /// theirs end (§SM.3.1).
     #[allow(clippy::type_complexity)]
     user_changed: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// Sends a release to machines on the LAN that aren't on the link (one rollout for
+    /// both, lab N28): set by the API beside it.
+    lan_update: Mutex<Option<LanUpdate>>,
+    /// The DDNS updater's state, while it runs (idn-site-manager.md §SM.17).
+    ddns: Arc<Mutex<Option<crate::link::ddns::Status>>>,
+    /// The tunnel's state, while it runs, and the link's address through it (one more
+    /// address machines are given).
+    tunnel: Arc<Mutex<Option<crate::link::tunnel::Status>>>,
+    tunnel_url: Mutex<Option<String>>,
+    /// The runtime it started on: what it spawns from a caller's own thread (the panel's
+    /// rollout, lab F10) goes there.
+    rt: tokio::runtime::Handle,
     /// When each named key was last told used.
     keys_noted: Mutex<HashMap<String, std::time::Instant>>,
     /// Held while a machine's record is first made (or taken back): its topic is picked
@@ -416,6 +518,10 @@ struct Shared {
     /// Held while the router is asked (a mapping made or renewed, or deleted), so a
     /// delete on a stop comes after a mapping in flight and deletes what it made.
     portmap_busy: tokio::sync::Mutex<()>,
+    /// Large files over the link (idn-link.md §L.9.2): the store, the fetches under way.
+    files: files::State,
+    /// Live streams (idn-link.md §L.9.3): handlers, open streams per machine, the audit's notes.
+    streams: streams::State,
 }
 
 /// The hold when nothing is set: 7 days.
@@ -471,9 +577,11 @@ pub(crate) use updates::release_part_path;
 mod dead_letters;
 mod downlink;
 mod enrol;
+mod files;
 mod machine_links;
 mod machine_modules;
 mod screens;
+mod streams;
 pub mod sidecar;
 mod updates;
 mod users_audit;
@@ -643,6 +751,11 @@ impl SiteManager {
             users,
             key_used: Mutex::new(None),
             user_changed: Mutex::new(None),
+            lan_update: Mutex::new(None),
+            ddns: Arc::new(Mutex::new(None)),
+            tunnel: Arc::new(Mutex::new(None)),
+            tunnel_url: Mutex::new(None),
+            rt: tokio::runtime::Handle::current(),
             new_records: Mutex::new(()),
             keys_noted: Mutex::new(HashMap::new()),
             enrolling: Mutex::new(std::collections::HashSet::new()),
@@ -667,6 +780,8 @@ impl SiteManager {
             portmap_now: tokio::sync::Notify::new(),
             mapping: Mutex::new(None),
             portmap_busy: tokio::sync::Mutex::new(()),
+            files: files::State::new(&cfg),
+            streams: Default::default(),
             sidecar: sidecar::State::new(),
         }));
         // The site's one audit is the store's from now on (§SM.3.3).
@@ -691,6 +806,40 @@ impl SiteManager {
         // one from running twice).
         sm.resume_commands();
         sm.keep_task(tokio::spawn(sm.clone().announce()));
+        // Its names kept on its public address (idn-site-manager.md §SM.17).
+        if let Some(d) = cfg.ddns.clone() {
+            let me = std::sync::Arc::downgrade(&sm.0);
+            sm.keep_task(tokio::spawn(crate::link::ddns::run(
+                d,
+                cfg.data_dir.clone(),
+                sm.0.ddns.clone(),
+                move || {
+                    me.upgrade()
+                        .map(|s| s.reach.lock_ok().stun.clone())
+                        .unwrap_or_default()
+                },
+            )));
+        }
+        // Its tunnel, and the address through it given to machines (§SM.17).
+        if let Some(t) = cfg.tunnel.clone() {
+            // A quick tunnel's name changes at each start, and its machines' links end
+            // with the old one: without an address of their own they can't learn the new.
+            if t.mode == crate::link::tunnel::Mode::Quick && cfg.public_urls.is_empty() {
+                idn_open_protocol::log::log(
+                    "tunnel: warning: machines joined through a quick tunnel lose it at its next start: set IDN_PUBLIC_URLS or use a token tunnel",
+                );
+            }
+            let me = std::sync::Arc::downgrade(&sm.0);
+            sm.keep_task(tokio::spawn(crate::link::tunnel::run(
+                t,
+                sm.0.tunnel.clone(),
+                move |a| {
+                    if let Some(s) = me.upgrade() {
+                        SiteManager(s).set_tunnel_url(a);
+                    }
+                },
+            )));
+        }
         if let Some(addr) = cfg.quic {
             let q = Arc::new(transport::QuicServer::bind(addr, (*sm.0.tls).clone())?);
             idn_open_protocol::log::log(&format!("site manager: QUIC on UDP {}", q.local_addr()?));
@@ -804,9 +953,43 @@ impl SiteManager {
         Ok(())
     }
 
-    /// The addresses tokens give machines.
-    pub fn public_urls(&self) -> &[String] {
-        &self.0.cfg.public_urls
+    /// The addresses machines are given: `IDN_PUBLIC_URLS`, then the tunnel's (§SM.17), at
+    /// most [`MAX_PUBLIC_URLS`] (a machine ignores a longer list; idn-link.md §L.4.5).
+    pub fn public_urls(&self) -> Vec<String> {
+        let mut v = self.0.cfg.public_urls.clone();
+        if let Some(t) = self.0.tunnel_url.lock_ok().clone()
+            && !v.contains(&t)
+        {
+            v.truncate(MAX_PUBLIC_URLS - 1);
+            v.push(t);
+        }
+        v.truncate(MAX_PUBLIC_URLS);
+        v
+    }
+
+    /// The link's address through the tunnel, now `a`: connected machines are sent the
+    /// new list at once (idn-link.md §L.4.5).
+    fn set_tunnel_url(&self, a: String) {
+        let changed = {
+            let mut cur = self.0.tunnel_url.lock_ok();
+            let changed = cur.as_deref() != Some(a.as_str());
+            *cur = Some(a);
+            changed
+        };
+        if changed {
+            let me = self.clone();
+            self.0.rt.spawn(async move { me.push_site_settings().await });
+        }
+    }
+
+    /// The tunnel's state (§SM.17); `None` when it is off.
+    pub fn tunnel(&self) -> Option<crate::link::tunnel::Status> {
+        self.0.tunnel.lock_ok().clone()
+    }
+
+    /// The DDNS updater's state (idn-site-manager.md §SM.17); `None` when it is off.
+    pub fn ddns(&self) -> Option<crate::link::ddns::Status> {
+        self.0.ddns.lock_ok().clone()
     }
 
     /// The site CA's fingerprint.
@@ -887,6 +1070,13 @@ impl SiteManager {
     /// that user's sessions).
     pub(crate) fn on_user_changed(&self, f: Arc<dyn Fn(&str) + Send + Sync>) {
         *self.0.user_changed.lock_ok() = Some(f);
+    }
+
+    /// How a release goes to machines on the LAN only, from now on (the Site Manager's API
+    /// beside it sets it).
+    #[doc(hidden)]
+    pub fn set_lan_update(&self, f: LanUpdate) {
+        *self.0.lan_update.lock_ok() = Some(f);
     }
 
     pub(crate) fn tls(&self) -> Arc<rustls::ServerConfig> {

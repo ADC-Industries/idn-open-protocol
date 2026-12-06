@@ -618,8 +618,26 @@ impl Switcher {
                     ));
                 }
                 let visca = match &c {
-                    crate::ptz::Control::Visca { how, address } => {
-                        Some(Arc::new(crate::ptz::ViscaLink::new(*how, address)))
+                    crate::ptz::Control::Visca {
+                        how,
+                        address,
+                        reply_timeout_ms,
+                    } => {
+                        let link = Arc::new(crate::ptz::ViscaLink::new(
+                            *how,
+                            address,
+                            Duration::from_millis(u64::from(*reply_timeout_ms)),
+                        ));
+                        // A reply, or none in time, shows in the state as it happens: an
+                        // app waiting on a recall's completion watches for it.
+                        let weak = Arc::downgrade(&self.shared);
+                        link.on_change(move || {
+                            if let Some(sh) = weak.upgrade() {
+                                let mut s = sh.state.lock_ok();
+                                bump(&mut s, &sh.changed);
+                            }
+                        });
+                        Some(link)
                     }
                     crate::ptz::Control::Network => None,
                 };
@@ -638,7 +656,9 @@ impl Switcher {
         self.edit(|_| Ok(()))
     }
 
-    /// Moves a camera (§S.21): the camera input, or one of its preset inputs.
+    /// Moves a camera (§S.21): the camera input, or one of its preset inputs. Done once
+    /// sent: a VISCA camera's replies (taken, done, refused, none) show in its state's
+    /// `camera` as they come.
     pub fn ptz(&self, id: u32, m: crate::ptz::Move) -> Result<(), String> {
         let camera = match self.slot(id)?.source {
             Source::Ptz { camera, .. } => camera,

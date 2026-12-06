@@ -150,6 +150,38 @@ fn revoke_covers_every_certificate_of_the_device() {
 }
 
 #[test]
+fn a_device_that_left_can_still_be_denied() {
+    let dir = idn_common::testing::TempDir::new("auth-deny-left");
+    let a = Authority::open(AuthorityConfig {
+        state_dir: dir.to_path_buf(),
+        passphrase: None,
+    })
+    .unwrap();
+    let dev = KeyFile::generate().unwrap();
+    let (_, rec) = a.enrol(&dev.spki(), "Cam", "camera").unwrap();
+    let fp = rec.info.fingerprint.clone();
+    a.leave(&fp).unwrap();
+    // Withdrawn: not listed, nothing active to revoke, but the site knows it.
+    assert!(a.devices().iter().all(|d| d.fingerprint != fp));
+    assert!(!a.has_active_certificate(&fp));
+    assert!(a.ever_enrolled(&fp));
+    assert!(a.revoke(&fp).is_err());
+    assert!(!a.is_denied(&fp), "leaving alone doesn't deny");
+    assert_eq!(a.deny_fingerprints(&[fp.as_str()]).unwrap(), 1);
+    assert_eq!(a.deny_fingerprints(&[fp.as_str()]).unwrap(), 0, "once");
+    assert!(a.is_denied(&fp));
+    assert!(a.enrol_approved(&dev.spki(), "Cam", "app").is_err());
+    // Kept across a restart.
+    drop(a);
+    let a = Authority::open(AuthorityConfig {
+        state_dir: dir.to_path_buf(),
+        passphrase: None,
+    })
+    .unwrap();
+    assert!(a.is_denied(&fp));
+}
+
+#[test]
 fn huge_pairing_windows_and_unread_events_are_bounded() {
     let dir = idn_common::testing::TempDir::new("auth-bounds");
     let a = Authority::open(AuthorityConfig {

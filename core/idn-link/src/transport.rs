@@ -17,7 +17,25 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
 /// One half of a stream.
-pub type Send = Box<dyn AsyncWrite + std::marker::Send + Unpin>;
+pub type Send = Box<dyn SendHalf>;
+
+/// A stream's sending half: its bytes, and its priority on the link.
+pub trait SendHalf: AsyncWrite + std::marker::Send + Unpin {
+    /// This stream's priority among the link's (QUIC: higher goes first, 0 by default;
+    /// file streams are sent below the rest, idn-link.md §L.9.2). Nothing on the
+    /// WebSocket: yamux has no priorities.
+    fn set_priority(&self, _priority: i32) {}
+}
+
+impl SendHalf for quinn::SendStream {
+    fn set_priority(&self, priority: i32) {
+        let _ = quinn::SendStream::set_priority(self, priority);
+    }
+}
+
+impl<T: AsyncRead + AsyncWrite + std::marker::Send> SendHalf for tokio::io::WriteHalf<T> {}
+
+impl SendHalf for tokio::io::DuplexStream {}
 /// The other half of a stream.
 pub type Recv = Box<dyn AsyncRead + std::marker::Send + Unpin>;
 

@@ -8,9 +8,11 @@
 //! the MQTT broker, the store, the users and Voice; on its own (a sidecar, tenants, the
 //! napi binding) it is the whole Site Manager.
 
+pub mod ddns;
 pub mod http;
 pub mod server;
 pub mod tenants;
+pub mod tunnel;
 
 use idn_common::switches;
 use std::io;

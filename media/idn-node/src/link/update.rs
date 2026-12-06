@@ -83,6 +83,7 @@ pub fn offer(node: &LinkClient, state: &Path, body: &Json) -> Result<Json, Strin
     // Refused here: said as `node/update` too, not only in the command's answer.
     let refuse = |why: String| -> Result<Json, String> {
         let v = body["version"].as_str().unwrap_or("");
+        idn_open_protocol::log::log(&format!("update {v} offered over the link refused: {why}"));
         report(node, state, &progress("failed", v, &why, 0));
         Err(why)
     };
@@ -100,7 +101,9 @@ pub fn offer(node: &LinkClient, state: &Path, body: &Json) -> Result<Json, Strin
     };
     // One at a time, whichever path (this one, the trust connection's) asked; refused
     // while the carrier installs one.
-    let busy = up::take_busy(state).map_err(bad)?;
+    // (Not said as `node/update`: that value is the install under way's, and a
+    // `failed` there would hide it.)
+    let busy = up::take_busy(state).map_err(|e| e.to_string())?;
     let when = body["when"].as_str().unwrap_or("now").to_owned();
     let (node, state) = (node.clone(), state.to_owned());
     let version = m.version.clone();

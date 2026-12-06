@@ -211,6 +211,10 @@ pub struct OutputConfig {
     /// source): announced in its capabilities; the events come from
     /// [`Output::recv_control`]. Default: off.
     pub remote_control: bool,
+    /// Announced (mDNS, the Discovery Server) from the start. Off: it runs and can be
+    /// tapped (recordings, streams) but no receiver finds it until
+    /// [`Output::set_listed`]. Default: on.
+    pub listed: bool,
 }
 
 impl OutputConfig {
@@ -290,6 +294,7 @@ impl OutputConfig {
             audio_labels: Vec::new(),
             roles: Vec::new(),
             remote_control: false,
+            listed: true,
         }
     }
 }

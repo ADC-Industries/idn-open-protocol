@@ -50,6 +50,8 @@ pub struct SwitcherState {
     /// The desks' feeds taken (§S.26), by this switcher's output.
     pub feeds: Vec<Feed>,
     pub receivers: u64,
+    /// The program announced on the network (§S.2).
+    pub published: bool,
     /// How frames are composed: `gpu` or `cpu`.
     pub compositor: String,
     /// The HDR path in use.
@@ -122,7 +124,9 @@ pub struct Input {
     pub fps: f64,
     /// Its sound's sync offset, ms.
     pub audio_offset_ms: i64,
-    /// A PTZ camera's control, last preset and error.
+    /// A PTZ camera's control, last preset and error; a VISCA camera's `reply` (`{state:
+    /// ack | done | error | none, error: code, ms: its age}`) and `answering` (null for one
+    /// moved over its own connection).
     pub camera: Option<Value>,
     pub ptz_capable: bool,
     /// How its pictures are decoded: `cpu`, `gpu`, `gpu-reconstruct` or "".

@@ -259,7 +259,23 @@ impl SiteManager {
     /// capture, and returns (session id, width, height). Refused at the machine (the
     /// person there said no, nobody was there to ask, its remote support is off): an
     /// error of kind `PermissionDenied` with the machine's reason.
+    ///
+    /// The start runs to its end in a task of its own: the caller dropping this (a browser
+    /// that left while the machine asks its person) doesn't leave a capture started at the
+    /// machine with no session ending it.
     pub async fn start_screen(
+        &self,
+        fp: &str,
+        params: serde_json::Value,
+        user: &str,
+    ) -> io::Result<(String, u64, u64)> {
+        let (me, fp, user) = (self.clone(), fp.to_owned(), user.to_owned());
+        tokio::spawn(async move { me.start_screen_whole(&fp, params, &user).await })
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    async fn start_screen_whole(
         &self,
         fp: &str,
         params: serde_json::Value,
@@ -374,6 +390,22 @@ impl SiteManager {
             }
             Err(e) => {
                 self.0.screens.lock_ok().remove(&session);
+                // No answer in time (the request went, the machine may still start):
+                // told to stop, so no capture runs unwatched. Nothing to tell when the
+                // way to it is gone.
+                if e.kind() != io::ErrorKind::NotConnected {
+                    let _ = self
+                        .remote_command_via(
+                            fp,
+                            via,
+                            "remote.screen.stop",
+                            serde_json::json!({ "session": session })
+                                .to_string()
+                                .into_bytes(),
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                }
                 Err(e)
             }
         }

@@ -39,6 +39,9 @@ pub(super) async fn mint(State(app): State<App>, h: HeaderMap, Json(b): Json<Min
         }))
             .into_response()
         }
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            err(StatusCode::BAD_REQUEST, e.to_string())
+        }
         Err(e) => fail(e),
     }
 }

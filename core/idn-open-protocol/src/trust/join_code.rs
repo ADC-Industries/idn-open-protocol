@@ -242,12 +242,16 @@ impl Codes {
     }
 
     /// The exchange matched `used`: it is gone (single use), and the other codes it ran
-    /// against get their try back.
-    pub(crate) fn matched(&mut self, used: u64, others: &[u64]) {
+    /// against get their try back. Whether `used` was still there: two exchanges may run
+    /// against the same code at once (or it was cancelled meanwhile), and only the one
+    /// that takes it away may enrol.
+    pub(crate) fn matched(&mut self, used: u64, others: &[u64]) -> bool {
+        let n = self.list.len();
         self.list.retain(|c| c.id != used);
         for c in self.list.iter_mut().filter(|c| others.contains(&c.id)) {
             c.tries = (c.tries + 1).min(CODE_TRIES);
         }
+        n != self.list.len()
     }
 
     /// The exchange over `ids` failed: their tries stay taken. Returns the most tries any
@@ -604,7 +608,9 @@ mod tests {
         let (y, _) = c.issue("op", 3000);
         let taken = c.take_tries(3001);
         assert_eq!(taken.len(), 2);
-        c.matched(x.id, &[y.id]);
+        assert!(c.matched(x.id, &[y.id]));
+        // A second exchange that matched the same code doesn't get it again.
+        assert!(!c.matched(x.id, &[]));
         let left = c.info(3001);
         assert_eq!(left.len(), 1);
         assert_eq!((left[0].id, left[0].tries_left), (y.id, CODE_TRIES));

@@ -166,6 +166,32 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
             }
         }
     });
+    // A file the Site Manager sent, whole and checked (idn-link.md §L.9.2): said on
+    // `idn/local/file` (`{"id", "name", "size", "sha256"}`), held until a program takes it.
+    {
+        let mut files = node.files().events();
+        let b = broker.clone();
+        rt.spawn(async move {
+            loop {
+                let f = match files.recv().await {
+                    Ok(f) => f,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                };
+                let body = serde_json::json!({
+                    "id": f.id, "name": f.name, "size": f.size, "sha256": f.sha256,
+                });
+                let m = crate::link::mqtt::Msg::new(
+                    "idn/local/file",
+                    serde_json::to_vec(&body).unwrap_or_default(),
+                    1,
+                    false,
+                );
+                let b = b.clone();
+                let _ = tokio::task::spawn_blocking(move || b.publish_or_hold(&m)).await;
+            }
+        });
+    }
     // A message no device has subscribed for yet is held here, not lost: taken, it is
     // done at the Site Manager (idn-site-manager.md §SM.6.4).
     node.set_downlink(move |it| {

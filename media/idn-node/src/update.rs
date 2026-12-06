@@ -657,7 +657,7 @@ mod tests {
         // The carrier's product, but its key isn't the one that signed: refused.
         set_carrier(&state, Some(&carrier_of("example-player", &[9u8; 32]))).unwrap();
         let e = check_proof(&state, &proof, None).unwrap_err();
-        assert!(e.to_string().contains("doesn't trust"), "{e}");
+        assert!(e.to_string().contains("isn't a trusted carrier key"), "{e}");
         // Its product and its key: taken, this system's package found.
         set_carrier(&state, Some(&carrier_of("example-player", &public))).unwrap();
         let (m, p) = check_proof(&state, &proof, None).unwrap();

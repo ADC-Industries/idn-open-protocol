@@ -160,6 +160,9 @@ impl Ffmpeg {
             cuda,
             cpu,
             cpu_encoders,
+            // A machine set to the GPU (§N.13) never encodes files or streams on the CPU.
+            cpu_fallback: idn_open_protocol::node::video::machine().processor
+                != Some(idn_open_protocol::node::video::Processor::Gpu),
             decoders,
             decode: DecoderChoice::env(),
         }
@@ -244,7 +247,28 @@ impl Ffmpeg {
         if let Some(c) = forced {
             f.encoders.retain(|e| e.0 == c);
         }
+        // The GPU asked for: no CPU encoder in its place.
+        f.cpu_fallback = processor != Processor::Gpu;
         f
+    }
+
+    /// Whether a file or stream output takes the CPU's encoder where the GPU has none.
+    pub fn cpu_fallback(&self) -> bool {
+        self.cpu_fallback
+    }
+
+    /// The codecs a file or stream output can be encoded in here: the GPU's, and the
+    /// CPU's where it may take them ([`Ffmpeg::cpu_fallback`]).
+    pub fn file_codecs(&self) -> Vec<Codec> {
+        let mut c: Vec<Codec> = self.encoders.iter().map(|e| e.0).collect();
+        if self.cpu_fallback {
+            for e in &self.cpu_encoders {
+                if !c.contains(&e.0) {
+                    c.push(e.0);
+                }
+            }
+        }
+        c
     }
 
     /// The CPU H.264 encoder here, if any (OpenH264, else libx264).

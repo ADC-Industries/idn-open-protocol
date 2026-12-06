@@ -53,6 +53,7 @@ impl State {
                     v["when"].as_str().unwrap_or("now"),
                     v["staged"].as_bool().unwrap_or(true),
                     self.port,
+                    user,
                 ) {
                     Ok(j) => {
                         self.log(&format!(

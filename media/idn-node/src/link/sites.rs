@@ -46,11 +46,11 @@ pub struct LinkSite {
 }
 
 impl LinkSite {
-    /// The same site reached the same way (the revocation list aside, which changes on
-    /// its own without a new connection).
+    /// The same site with the same certificates (the revocation list and the addresses
+    /// aside: both change without a new connection; new addresses are for the next one,
+    /// idn-link.md §L.4.3).
     pub fn same_link(&self, other: &LinkSite) -> bool {
         self.slot == other.slot
-            && self.urls == other.urls
             && self.ca == other.ca
             && self.cert == other.cert
     }
@@ -118,12 +118,20 @@ pub trait SiteStore: Send + Sync {
     fn join(&self, j: &Joined) -> io::Result<String>;
     /// A newer revocation list for `slot`, kept for the next connections.
     fn keep_crl(&self, slot: &str, der: &[u8]);
+    /// The link addresses the Site Manager gave for `slot` at its hello (idn-link.md
+    /// §L.4.5), kept for the next connections when the slot has addresses of its own (a
+    /// token join's `link.json`), or in place of a LAN membership's pushed `link_urls` when
+    /// it has those; a slot with neither is left as it is. Blocks (disk, and the Node's
+    /// lock on its settings): not on a runtime's thread.
+    fn keep_urls(&self, _slot: &str, _urls: &[String]) {}
     /// Leaves the active site (its slot forgotten), calling the [`OnLeave`] set first.
     fn leave(&self) -> io::Result<()>;
-    /// Whether this machine may join a site by token now; why not, else (a machine its
-    /// site locked, or one that runs its site's Site Manager). Asked before the token is
-    /// used: a join the Node then refuses would have spent it.
-    fn may_join(&self) -> io::Result<()> {
+    /// Whether this machine may join the site whose CA has the fingerprint
+    /// `ca_fingerprint` (the token's) now; why not, else (a machine its site locked, one
+    /// that runs its site's Site Manager, or one that remembers `sites.max` sites and not
+    /// this one). Asked before the token is used: a join the Node then refuses would have
+    /// spent it.
+    fn may_join(&self, _ca_fingerprint: &[u8; 32]) -> io::Result<()> {
         Ok(())
     }
     /// What to call just before the active site is left (however it is left).
@@ -229,6 +237,39 @@ pub fn write_slot(dir: &Path, key_file: &Path, j: &Joined) -> io::Result<()> {
     )
 }
 
+/// Puts `urls` in place of the addresses in slot folder `dir`'s `link.json`, when it has
+/// one with addresses and they differ; true when written.
+pub fn write_urls(dir: &Path, urls: &[String]) -> io::Result<bool> {
+    let path = dir.join(LINK_FILE);
+    let Some(mut f) = idn_common::fsutil::load_json::<LinkFile>(&path)? else {
+        return Ok(false);
+    };
+    if f.urls.is_empty() || urls.is_empty() || f.urls == urls {
+        return Ok(false);
+    }
+    f.urls = urls.to_vec();
+    idn_common::fsutil::write_atomic(
+        &path,
+        &serde_json::to_vec_pretty(&f).map_err(idn_common::err::other)?,
+    )?;
+    Ok(true)
+}
+
+/// [`write_urls`], logged.
+pub fn keep_urls_in(dir: &Path, urls: &[String]) {
+    match write_urls(dir, urls) {
+        Ok(true) => idn_open_protocol::log::log(&format!(
+            "link: the Site Manager's addresses are now {}",
+            urls.join(", ")
+        )),
+        Ok(false) => {}
+        Err(e) => idn_open_protocol::log::log(&format!(
+            "link: the Site Manager's new addresses weren't kept ({}): {e}",
+            dir.display()
+        )),
+    }
+}
+
 /// Keeps a newer revocation list in slot folder `dir`.
 pub fn write_crl(dir: &Path, der: &[u8]) {
     let path = dir.join("crl.der");
@@ -290,6 +331,12 @@ impl SiteStore for Standalone {
     fn keep_crl(&self, slot: &str, der: &[u8]) {
         if slot == STANDALONE_SLOT {
             write_crl(&self.slot_dir(), der);
+        }
+    }
+
+    fn keep_urls(&self, slot: &str, urls: &[String]) {
+        if slot == STANDALONE_SLOT {
+            keep_urls_in(&self.slot_dir(), urls);
         }
     }
 

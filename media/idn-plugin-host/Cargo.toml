@@ -3,7 +3,7 @@ name = "idn-plugin-host"
 description = "CLAP and VST3 plugins for the IDN mixing desk (R.16 stage 2), hosted in a helper process so that a crashing plugin silences only itself"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.0"
+version = "0.4.7"
 edition = "2024"
 # Never published to crates.io.
 publish = false

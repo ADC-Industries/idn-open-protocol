@@ -115,7 +115,8 @@ pub async fn serve(
         release_key: None,
         product_version: None,
         auto_switch: None,
-        link,
+        link: link.is_some(),
+        local_api: link,
     };
     let r = serve_with(place, panel_port, lan_port, stop, None, how).await;
     // The process ends next (the service stopped by Windows' service manager, or Ctrl+C):
@@ -135,7 +136,7 @@ pub async fn serve(
 }
 
 /// What [`start`] is told once the Node is up: it, and its panel's port.
-type Ready = std::sync::mpsc::Sender<(Arc<NodeCore>, u16)>;
+type Ready = std::sync::mpsc::Sender<(Arc<NodeCore>, u16, Option<crate::link::handle::LinkHandle>)>;
 
 /// How the Node runs in its process.
 struct How {
@@ -154,7 +155,9 @@ struct How {
     /// [`Config::auto_switch`].
     auto_switch: Option<bool>,
     /// [`Config::link`].
-    link: Option<std::net::SocketAddr>,
+    link: bool,
+    /// [`Config::local_api`].
+    local_api: Option<std::net::SocketAddr>,
 }
 
 /// What every way out of [`serve_with`] after its endpoint is taken undoes: the endpoint
@@ -236,12 +239,13 @@ async fn serve_with(
     // The link, the modules and the local API for programs (§N.44–§N.46). Never fatal:
     // the media services run without them.
     let link = match how.link {
-        Some(listen) => {
+        true => {
             let state = place.state.clone();
             let sites: Arc<dyn crate::link::sites::SiteStore> = core.clone();
             let name = Some(core.settings().name).filter(|n| !n.is_empty());
+            let listen = how.local_api;
             match tokio::task::spawn_blocking(move || {
-                crate::link::service::start(&state, sites, name, Some(listen), service)
+                crate::link::service::start(&state, sites, name, listen, service)
             })
             .await
             {
@@ -256,7 +260,7 @@ async fn serve_with(
                 }
             }
         }
-        None => None,
+        false => None,
     };
     // As the Windows service: the session agent (`idn-session`, §N.12.2) kept running in
     // every session someone is logged on in, as that user. (Off Windows the desktop's
@@ -283,7 +287,7 @@ async fn serve_with(
         core.log(&format!("panel on http://127.0.0.1:{}/", p.port()));
     }
     if let Some(r) = ready {
-        let _ = r.send((core.clone(), panel_port));
+        let _ = r.send((core.clone(), panel_port, link.as_ref().map(|l| l.handle())));
     }
     let ipc_core = core.clone();
     let ipc_task = tokio::spawn(async move { ipc::accept(listener, ipc_core).await });
@@ -492,13 +496,16 @@ pub struct Config {
     /// mid-service), `Some(true)` always may; `None`: the Node's setting
     /// `sites.auto_switch`.
     pub auto_switch: Option<bool>,
-    /// The link to the Site Manager, the modules and the local API for the machine's
-    /// programs, the API on this address, a loopback one ([`start`] refuses any other)
-    /// (idn-node.md §N.44–§N.46; `127.0.0.1:29208`,
-    /// [`crate::link::service::listen_default`]); `None`: none of them in this Node. Two Nodes on
-    /// one machine (a user-mode Node beside the service's, `idn-node run --user
-    /// --api-listen ADDR|off`) need different addresses, or `None` for one of them.
-    pub link: Option<std::net::SocketAddr>,
+    /// The link to the Site Manager and the modules (idn-node.md §N.44); false: neither in
+    /// this Node. With it, [`Handle::link`] gives the link in-process (idn-link.md §L.9.1).
+    pub link: bool,
+    /// The local API for the machine's programs (idn-node.md §N.46), with [`Config::link`],
+    /// on this address, a loopback one ([`start`] refuses any other; `127.0.0.1:29208`,
+    /// [`crate::link::service::listen_default`]); `None`: none, the host uses the link
+    /// through [`Handle::link`] and nothing on the machine can enrol it through a port. Two
+    /// Nodes on one machine (a user-mode Node beside the service's) need different
+    /// addresses, or `None` for one of them.
+    pub local_api: Option<std::net::SocketAddr>,
 }
 
 impl Config {
@@ -519,7 +526,8 @@ impl Config {
             release_key: None,
             product_version: None,
             auto_switch: None,
-            link: Some(crate::link::service::listen_default()),
+            link: true,
+            local_api: None,
         }
     }
 }
@@ -573,6 +581,7 @@ pub struct Handle {
     core: Arc<NodeCore>,
     endpoint: String,
     panel_port: u16,
+    link: Option<crate::link::handle::LinkHandle>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
@@ -588,6 +597,12 @@ impl Handle {
     /// The HTTP API's port (on 127.0.0.1).
     pub fn panel_port(&self) -> u16 {
         self.panel_port
+    }
+
+    /// The link in-process (idn-link.md §L.9.1): status, joining by token, messages,
+    /// values, requests, the Site Manager's commands. `None` when [`Config::link`] is off.
+    pub fn link(&self) -> Option<&crate::link::handle::LinkHandle> {
+        self.link.as_ref()
     }
 
     /// The site clock as the Node keeps it (state, lock, grandmaster, offset, the mapping
@@ -740,7 +755,7 @@ impl Drop for Handle {
 /// program is the UI).
 pub fn start(cfg: Config) -> std::io::Result<Handle> {
     // The local API on loopback only (it answers this machine's programs).
-    if let Some(a) = cfg.link {
+    if let Some(a) = cfg.local_api {
         crate::link::service::check_listen(a)?;
     }
     // A release product that isn't a name would be dropped later (no carrier): refused
@@ -781,6 +796,7 @@ pub fn start(cfg: Config) -> std::io::Result<Handle> {
                 product_version: cfg.product_version,
                 auto_switch: cfg.auto_switch,
                 link: cfg.link,
+                local_api: cfg.local_api,
             };
             rt.block_on(serve_with(
                 cfg.place,
@@ -792,10 +808,11 @@ pub fn start(cfg: Config) -> std::io::Result<Handle> {
             ))
         })?;
     match ready_rx.recv() {
-        Ok((core, panel_port)) => Ok(Handle {
+        Ok((core, panel_port, link)) => Ok(Handle {
             core,
             endpoint,
             panel_port,
+            link,
             stop: Some(stop_tx),
             thread: Some(thread),
         }),
@@ -928,7 +945,7 @@ mod start_tests {
             endpoint: "unused".into(),
             system: false,
         });
-        cfg.link = None;
+        cfg.link = false;
         cfg.product = Some("Not A Name".into());
         let e = super::start(cfg).err().expect("refused");
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);

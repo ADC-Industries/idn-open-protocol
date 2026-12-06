@@ -88,10 +88,21 @@ impl Users {
 
     /// A user's role now; the built-in administrator is always one.
     pub fn role(&self, name: &str) -> Option<Role> {
+        self.try_role(name).ok().flatten()
+    }
+
+    /// [`role`](Self::role), telling "no such user" (`Ok(None)`) from "the users can't be
+    /// read" (the error): for a check where no user means something other than refusal.
+    pub fn try_role(&self, name: &str) -> io::Result<Option<Role>> {
         if name == ADMIN {
-            return Some(Role::Admin);
+            return Ok(Some(Role::Admin));
         }
-        Role::parse(self.load_or_none().get(name)?.get("role")?.as_str()?)
+        Ok(self
+            .load()?
+            .get(name)
+            .and_then(|u| u.get("role"))
+            .and_then(Value::as_str)
+            .and_then(Role::parse))
     }
 
     /// A user's stored password hash (not the built-in administrator's: the site
@@ -408,6 +419,7 @@ mod tests {
         assert!(u.remove("sam").unwrap());
         assert_eq!(u.verify("sam", "password1", None), None);
         assert_eq!(u.role("sam"), None);
+        assert_eq!(u.try_role("sam").unwrap(), None);
     }
 
     /// Users that can't be read fail a change instead of reading as none, and the file is
@@ -422,6 +434,9 @@ mod tests {
         assert!(u.remove("sam").is_err());
         assert!(u.try_list().is_err());
         assert_eq!(u.role("sam"), None);
+        // Told apart from "no such user" where that matters (a token's caller).
+        assert!(u.try_role("sam").is_err());
+        assert_eq!(u.try_role(ADMIN).unwrap(), Some(Role::Admin));
         assert!(d.join(USERS_FILE).is_dir(), "left where it is");
     }
 

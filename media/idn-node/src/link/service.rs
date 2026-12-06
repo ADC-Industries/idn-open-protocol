@@ -101,21 +101,39 @@ pub struct Running(Arc<std::sync::Mutex<Slot>>);
 
 /// The link's parts once started, and whether the Node stopped meanwhile.
 #[derive(Default)]
-struct Slot {
-    started: Option<Started>,
+pub(crate) struct Slot {
+    pub(crate) started: Option<Started>,
     stopped: bool,
 }
 
 /// What [`start_now`] started.
-struct Started {
+pub(crate) struct Started {
     node: LinkClient,
     supervisor: Arc<Supervisor>,
     api_stop: Option<tokio::sync::oneshot::Sender<()>>,
+    /// With no local API (a hosted Node, idn-link.md §L.9.1): the Site Manager's
+    /// commands for the program hosting it ([`crate::link::handle::LinkHandle`]).
+    host_commands: Option<crate::link::handle::HostCommands>,
     #[cfg(windows)]
     _desktop: Option<crate::link::session::HelperSupervisor>,
 }
 
+impl Started {
+    pub(crate) fn client(&self) -> &LinkClient {
+        &self.node
+    }
+
+    pub(crate) fn host_commands(&self) -> Option<crate::link::handle::HostCommands> {
+        self.host_commands.clone()
+    }
+}
+
 impl Running {
+    /// The link in-process, for the program hosting the Node (idn-link.md §L.9.1).
+    pub fn handle(&self) -> crate::link::handle::LinkHandle {
+        crate::link::handle::LinkHandle(Arc::downgrade(&self.0))
+    }
+
     /// The link client, once started.
     pub fn client(&self) -> Option<LinkClient> {
         self.0.lock_ok().started.as_ref().map(|s| s.node.clone())
@@ -260,18 +278,25 @@ fn start_now(
     // Remote support over the trust connection too, for a machine with no link
     // (idn-site-manager.md §SM.10.7).
     sites.set_remote_support(Arc::downgrade(sup.remote()));
-    let commands = crate::link::modules::dispatch(&node, sup.clone());
     let Some(listen) = listen else {
-        say("local API off (--api-listen off)");
-        drop(commands);
+        // A hosted Node (idn-link.md §L.9.1): the program hosting it takes the commands,
+        // once it asks for them ("unknown" until then).
+        let taking = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let commands = crate::link::modules::dispatch_hosted(&node, sup.clone(), taking.clone());
+        say("no local API: the program hosting the Node uses the link in-process");
         return Ok(Started {
             node,
             supervisor: sup,
             api_stop: None,
+            host_commands: Some(Arc::new(crate::link::handle::HostQueue {
+                rx: tokio::sync::Mutex::new(commands),
+                taking,
+            })),
             #[cfg(windows)]
             _desktop: None,
         });
     };
+    let commands = crate::link::modules::dispatch(&node, sup.clone());
     // The programs' token: one that is there but can't be read is never replaced on its
     // own (the programs have it); the link, the modules and MQTT run, the local API
     // doesn't, and the log says how to mend it.
@@ -320,6 +345,7 @@ fn start_now(
         node,
         supervisor: sup,
         api_stop,
+        host_commands: None,
         #[cfg(windows)]
         _desktop: desktop,
     })

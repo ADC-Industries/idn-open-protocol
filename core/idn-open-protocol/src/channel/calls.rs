@@ -16,11 +16,14 @@ impl Channel {
         })?;
         let mut server = creds.server_config(ALPN)?;
         server.max_early_data_size = 0;
+        // The same TLS over TCP, where UDP is blocked (§E.12.8).
+        let tcp_server = Arc::new(server.clone());
         let server =
             quinn::crypto::rustls::QuicServerConfig::try_from(server).map_err(io::Error::other)?;
         let mut sc = quinn::ServerConfig::with_crypto(Arc::new(server));
         sc.transport_config(transport());
         let client = creds.client_config(ALPN)?;
+        let tcp_client = cfg.tcp.then(|| Arc::new(client.clone()));
         let client =
             quinn::crypto::rustls::QuicClientConfig::try_from(client).map_err(io::Error::other)?;
         let mut cc = quinn::ClientConfig::new(Arc::new(client));
@@ -42,6 +45,20 @@ impl Channel {
             )?
         };
         endpoint.set_default_client_config(cc);
+        // TCP on the same port number (§E.12.8); a number TCP can't have: none.
+        let listener = if cfg.tcp && !cfg.client_only {
+            let _g = crate::quic::runtime().enter();
+            std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+                .and_then(|l| {
+                    l.set_nonblocking(true)?;
+                    tokio::net::TcpListener::from_std(l)
+                })
+                .map_err(|e| crate::log::log(&format!("channel: no TCP on port {port}: {e}")))
+                .ok()
+        } else {
+            None
+        };
+        let tcp_port = listener.as_ref().map(|_| port);
         let ch = Arc::new_cyclic(|me| Channel {
             me: me.clone(),
             endpoint: endpoint.clone(),
@@ -59,13 +76,28 @@ impl Channel {
             status_server: cfg.status_server.clone(),
             hashes: Mutex::new(BTreeMap::new()),
             announced: (!cfg.client_only).then_some(port),
+            tcp_client,
+            tcp_port,
+            tcp_retry: clamp_tcp_retry(cfg.tcp_retry),
+            stall: cfg.stall.max(Duration::from_secs(1)),
+            tcp_until: Mutex::new(BTreeMap::new()),
+            tcp_only: AtomicBool::new(cfg.tcp_only),
+            tcp_stop: Arc::new(tokio::sync::Notify::new()),
         });
         if !cfg.client_only {
-            cfg.enrollment.announce_endpoint(port);
+            cfg.enrollment.announce_endpoint(port, tcp_port.is_some());
         }
         cfg.enrollment.watch_directory();
         let weak = Arc::downgrade(&ch);
         crate::quic::runtime().spawn(accept_loop(endpoint, weak.clone()));
+        if let Some(l) = listener {
+            crate::quic::runtime().spawn(tcp_accept_loop(
+                l,
+                tcp_server,
+                weak.clone(),
+                ch.tcp_stop.clone(),
+            ));
+        }
         crate::quic::runtime().spawn(reaper(weak));
         Ok(ch)
     }
@@ -73,6 +105,42 @@ impl Channel {
     /// The UDP port the endpoint listens on.
     pub fn port(&self) -> u16 {
         self.endpoint.local_addr().map_or(0, |a| a.port())
+    }
+
+    /// The TCP port the endpoint also listens on (the UDP port's number), if any
+    /// (§E.12.8).
+    pub fn tcp_port(&self) -> Option<u16> {
+        self.tcp_port
+    }
+
+    /// Testing: closes this channel's connections to device `fp`.
+    #[doc(hidden)]
+    pub fn close_connections(&self, fp: &str) {
+        for c in self.conns.lock_ok().remove(fp).unwrap_or_default() {
+            c.conn.close(0, b"closed");
+        }
+    }
+
+    /// Testing: connects out over TCP only from now on (`false`: QUIC first again).
+    #[doc(hidden)]
+    pub fn set_tcp_only(&self, on: bool) {
+        self.tcp_only.store(on, Ordering::Relaxed);
+    }
+
+    /// How this channel is connected with device `fp`: `quic` or `tcp`, one per
+    /// connection.
+    #[doc(hidden)]
+    pub fn transports(&self, fp: &str) -> Vec<&'static str> {
+        self.conns
+            .lock_ok()
+            .get(fp)
+            .map(|l| {
+                l.iter()
+                    .filter(|c| c.conn.is_open())
+                    .map(|c| c.conn.transport())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The other devices with a channel endpoint, from the authority's directory.
@@ -96,11 +164,15 @@ impl Channel {
         for conn in self.connections(to)? {
             let msg = msg.clone();
             let used = conn.clone();
+            let stall = self.stall;
+            // Each step bounded: a peer that stopped reading doesn't hold the caller.
             let r = crate::quic::runtime().block_on(async move {
-                let mut s = conn.open_uni().await.map_err(io::Error::other)?;
-                s.write_all(&msg).await?;
-                s.finish().map_err(io::Error::other)?;
-                Ok::<_, io::Error>(())
+                let mut s = within(stall, "opening the message's stream", conn.open_message())
+                    .await?;
+                for piece in msg.chunks(CHUNK) {
+                    within(stall, "sending the message", s.write_all(piece)).await?;
+                }
+                within(stall, "ending the message", s.finish()).await
             });
             match r {
                 Ok(()) => {
@@ -145,16 +217,41 @@ impl Channel {
         let end = Instant::now() + timeout;
         let req = header(OP_REQUEST, kind, payload);
         let mut last: Option<io::Result<Reply>> = None;
-        for conn in self.connections(to)? {
+        let mut conns = self.connections(to)?;
+        let mut tried: Vec<usize> = Vec::new();
+        let mut ports = Attempts::default();
+        let mut unsent: Option<io::Error> = None;
+        let mut again = true;
+        loop {
+            let Some(conn) = (!conns.is_empty()).then(|| conns.remove(0)) else {
+                // Every one tried; some endpoints never got it (their connection closed
+                // before it went out whole: one of two opened at once, E.12.3; a TCP one
+                // retired): once more to just those, over the device's connections now
+                // (lab N35). Never again to an endpoint it reached.
+                let resend = ports.resend();
+                if !std::mem::take(&mut again) || resend.is_empty() {
+                    break;
+                }
+                conns = match self.connections(to) {
+                    Ok(c) => c
+                        .into_iter()
+                        .filter(|c| !tried.contains(&c.id()) && resend.contains(&c.port()))
+                        .collect(),
+                    Err(_) => break,
+                };
+                continue;
+            };
+            tried.push(conn.id());
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
             }
-            let used = conn.clone();
+            let (used, port) = (conn.clone(), conn.port());
             let r = request_on(conn, &req, left);
             if r.is_ok() {
                 self.touch(to, &used);
             }
+            ports.note(port, !matches!(&r, Err(e) if was_not_sent(e)));
             match r {
                 Ok(Reply::Unknown) => {
                     if !matches!(last, Some(Ok(Reply::Refused))) {
@@ -164,12 +261,29 @@ impl Channel {
                 Ok(Reply::Refused) if refused_next => last = Some(Ok(Reply::Refused)),
                 // (A connection that closed: the next endpoint, if any.)
                 Err(e) if e.kind() != io::ErrorKind::TimedOut => {
+                    if was_not_sent(&e) {
+                        unsent = Some(io::Error::new(e.kind(), Gone(e.to_string())));
+                    }
                     if !matches!(last, Some(Ok(_))) {
                         last = Some(Err(e));
                     }
                 }
+                // No answer in time: a slow application, or a connection that died
+                // without a word (a cable pulled). Not sent again (it may have been acted
+                // on); a dead connection is closed (in the background) so the next call
+                // connects afresh.
+                Err(e) => {
+                    check_alive(used);
+                    return Err(e);
+                }
                 r => return r,
             }
+        }
+        // An endpoint that never got it may know the type: not "unknown" then.
+        if let (Some(Ok(Reply::Unknown)), Some(e)) = (&last, unsent)
+            && !ports.resend().is_empty()
+        {
+            return Err(e);
         }
         last.unwrap_or_else(|| Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time")))
     }
@@ -191,42 +305,59 @@ impl Channel {
     /// `offered`: a push's offer (its size and version): the file fetched must be that one.
     pub(super) fn fetch_via(
         &self,
-        first: Option<quinn::Connection>,
+        first: Option<Wire>,
         from: &str,
         id: &str,
         offered: Option<&FileInfo>,
         sink: &mut dyn FileSink,
         progress: &mut dyn FnMut(u64, u64),
     ) -> io::Result<FileInfo> {
-        let mut conns: Vec<quinn::Connection> = first.into_iter().collect();
+        let mut conns: Vec<Wire> = first.into_iter().collect();
         match self.connections(from) {
             Ok(more) => {
-                let seen: Vec<usize> = conns.iter().map(|c| c.stable_id()).collect();
-                conns.extend(more.into_iter().filter(|c| !seen.contains(&c.stable_id())));
+                let seen: Vec<usize> = conns.iter().map(|c| c.id()).collect();
+                conns.extend(more.into_iter().filter(|c| !seen.contains(&c.id())));
             }
             Err(e) if conns.is_empty() => return Err(e),
             Err(_) => {}
         }
         let mut last = None;
-        for conn in conns {
-            let used = conn.clone();
-            let r = crate::quic::runtime().block_on(fetch_into(
-                conn,
-                id,
-                offered,
-                &mut *sink,
-                &mut *progress,
-            ));
-            if r.is_ok() {
-                self.touch(from, &used);
+        let mut tried: Vec<usize> = Vec::new();
+        // A connection closed under the fetch (one of two opened at once, E.12.3; lab F9):
+        // once more over the device's connections now, resuming from what is held.
+        for pass in 0..2 {
+            if pass == 1 {
+                let Some(true) = last.as_ref().map(is_closed) else {
+                    break;
+                };
+                conns = match self.connections(from) {
+                    Ok(c) => c.into_iter().filter(|c| !tried.contains(&c.id())).collect(),
+                    Err(_) => break,
+                };
             }
-            match r {
-                // (Not there: the next endpoint; a cut: the next, saying the cut if none has it.)
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    last.get_or_insert(e);
+            for conn in std::mem::take(&mut conns) {
+                tried.push(conn.id());
+                let used = conn.clone();
+                let r = crate::quic::runtime().block_on(fetch_into(
+                    conn,
+                    id,
+                    offered,
+                    &mut *sink,
+                    &mut *progress,
+                    self.stall,
+                ));
+                if r.is_ok() {
+                    self.touch(from, &used);
                 }
-                Err(e) if is_closed(&e) => last = Some(e),
-                r => return r,
+                match r {
+                    // (Not there: the next endpoint; a cut: the next, saying the cut if none
+                    // has it.)
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        last.get_or_insert(e);
+                    }
+                    Err(e) if is_closed(&e) => last = Some(e),
+                    r => return r,
+                }
             }
         }
         Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such file")))
@@ -363,5 +494,36 @@ impl Channel {
             );
         }
         e.to_xml()
+    }
+}
+
+/// Which endpoints of a device (by port) a request reached, and which it never got to (its
+/// connection closed before it went out whole): only those may have it again (§E.12.8).
+#[derive(Default)]
+pub(super) struct Attempts {
+    reached: Vec<u16>,
+    not_sent: Vec<u16>,
+}
+
+impl Attempts {
+    /// An attempt at the endpoint on `port`: `sent` unless it surely didn't go out whole.
+    pub(super) fn note(&mut self, port: u16, sent: bool) {
+        let list = if sent {
+            &mut self.reached
+        } else {
+            &mut self.not_sent
+        };
+        if !list.contains(&port) {
+            list.push(port);
+        }
+    }
+
+    /// The endpoints every attempt at which went unsent.
+    pub(super) fn resend(&self) -> Vec<u16> {
+        self.not_sent
+            .iter()
+            .copied()
+            .filter(|p| !self.reached.contains(p))
+            .collect()
     }
 }

@@ -619,7 +619,7 @@ pub fn verify(manifest: &[u8], signature: &[u8], keys: &[[u8; 32]]) -> io::Resul
             "no release key is trusted here (no carrier key registered)".to_owned()
         } else {
             format!(
-                "signed with a key this build doesn't trust ({}…)",
+                "signed with a key that isn't a trusted carrier key ({}…)",
                 &m.key[..16]
             )
         }));
@@ -1074,7 +1074,7 @@ mod tests {
             Release::open(&out, &[other])
                 .unwrap_err()
                 .to_string()
-                .contains("doesn't trust")
+                .contains("isn't a trusted carrier key")
         );
         assert!(
             Release::open(&out, &[])

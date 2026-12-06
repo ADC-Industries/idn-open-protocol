@@ -411,6 +411,10 @@ impl State {
                     Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
                 }
             }
+            // Administrators', as the users are: who holds which program's key, for what.
+            ("GET", "/api/v1/api_keys") if role < Some(users::Role::Admin) => {
+                Response::json_err("403 Forbidden", "administrators only")
+            }
             ("GET", "/api/v1/api_keys") => {
                 Response::json(serde_json::Value::Array(self.api_keys()).to_string())
             }

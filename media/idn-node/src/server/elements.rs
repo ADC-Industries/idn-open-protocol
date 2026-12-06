@@ -214,15 +214,17 @@ pub(super) fn directory_element(e: &Enrollment, id: &str) -> Element {
         d = d.with_attr("id", id);
     }
     for x in e.directory() {
-        d = d.with_child(
-            Element::new("device")
-                .with_attr("fp", &x.fingerprint)
-                .with_attr("name", &x.name)
-                .with_attr("kind", &x.kind)
-                .with_attr("admin", if x.admin { "true" } else { "false" })
-                .with_attr("address", &x.address.ip().to_string())
-                .with_attr("port", &x.address.port().to_string()),
-        );
+        let mut c = Element::new("device")
+            .with_attr("fp", &x.fingerprint)
+            .with_attr("name", &x.name)
+            .with_attr("kind", &x.kind)
+            .with_attr("admin", if x.admin { "true" } else { "false" })
+            .with_attr("address", &x.address.ip().to_string())
+            .with_attr("port", &x.address.port().to_string());
+        if x.tcp {
+            c = c.with_attr("tcp", "1");
+        }
+        d = d.with_child(c);
     }
     d
 }

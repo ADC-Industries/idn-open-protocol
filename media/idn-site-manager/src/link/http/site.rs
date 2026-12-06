@@ -10,6 +10,10 @@ pub(super) async fn site(State(app): State<App>, h: HeaderMap) -> Response {
     Json(serde_json::json!({
         "ca_fingerprint": app.sm.ca_fingerprint(),
         "public_urls": app.sm.public_urls(),
+        // Its own DDNS updater (idn-site-manager.md §SM.17); null when off.
+        "ddns": app.sm.ddns(),
+        // The Cloudflare Tunnel it runs (§SM.17); null when off.
+        "tunnel": app.sm.tunnel(),
         "version": env!("CARGO_PKG_VERSION"),
         "mqtt_clients": app.sm.broker().clients(),
         // Whether the broker acts on commands published to it (idn-site-manager.md §SM.6); off, it carries

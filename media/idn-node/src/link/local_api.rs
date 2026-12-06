@@ -6,11 +6,15 @@
 //!
 //! - `POST /messages` `{"type": "...", "payload": <string or JSON>}` → `{"id": "..."}`
 //! - `POST /values` `[{"name": "...", "value": ..., "quality": "good"}]`
-//! - `POST /files?name=...` (the body, up to 16 MiB as a webhook's) → `{"id": "..."}`
+//! - `POST /files?name=...` (the body streamed to disk, up to `[files] max_gb`) → `{"id":
+//!   "..."}`; `GET /files`, `GET /files/{id}` (ranges), `DELETE /files/{id}`: the files the
+//!   Site Manager sent (idn-link.md §L.9.2)
 //! - `POST /requests` `{"type": "...", "payload": ..., "timeout_s": 30}` → the answer
 //! - `GET /commands` → the next command `{"id", "type", "payload"}`, or 204 after 25 s
 //! - `POST /commands/{id}` `{"ok": true, "payload": ...}`
 //! - `GET /status`; `POST /enrol` `{"token": "IDNJ1-..."}` (joins a site by token)
+//! - `GET /streams/{service}`: a WebSocket to a site service (idn-link.md §L.9.3), binary
+//!   messages carrying the bytes both ways
 //! - the settings (§N.45): `GET /settings`, `PUT|DELETE /settings/files/{name}` (JSON, or
 //!   the file's TOML as given with any other content type; `node`, the settings document,
 //!   takes the Node's settings in it through the Node), `PUT /settings/node` (the Node's
@@ -90,9 +94,9 @@ async fn json_errors(r: Response) -> Response {
 }
 
 #[derive(Clone)]
-struct Api {
+pub(super) struct Api {
     sup: Option<Arc<crate::link::modules::Supervisor>>,
-    node: LinkClient,
+    pub(super) node: LinkClient,
     token: Arc<String>,
     /// Commands handed to a program, waiting for its answer, by id.
     open: Arc<Mutex<HashMap<String, Command>>>,
@@ -128,11 +132,17 @@ pub fn router_with(
         .route("/enrol", post(enrol))
         .route("/messages", post(message))
         .route("/values", post(values))
-        // As large as the link carries (a file item, a webhook's message): axum's own
-        // limit (2 MiB) would refuse the rest.
+        // Files (idn-link.md §L.9.2): the body streamed to disk, up to `[files] max_gb`;
+        // the files the Site Manager sent, listed, read (with ranges) and deleted.
         .route(
             "/files",
-            post(file).layer(DefaultBodyLimit::max(idn_link::wire::MAX_PAYLOAD)),
+            post(crate::link::files::api_post)
+                .get(crate::link::files::api_list)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/files/{id}",
+            get(crate::link::files::api_get).delete(crate::link::files::api_delete),
         )
         .route("/requests", post(request))
         .route("/commands", get(next_command))
@@ -148,6 +158,8 @@ pub fn router_with(
         // The desktop worker's channel (idn-node.md §N.48.2): it captures and injects on the
         // interactive desktop, and the Node relays.
         .route("/remote/worker", get(remote_worker))
+        // A live stream to a site service (idn-link.md §L.9.3), as a WebSocket.
+        .route("/streams/{service}", get(stream_ws))
         // The settings (idn-node.md §N.45): the files as JSON, a backup and its restore, the
         // secrets by name.
         .route("/settings", get(settings_get))
@@ -246,7 +258,7 @@ pub fn worker_token(dir: &std::path::Path) -> std::io::Result<String> {
     )
 }
 
-fn authorised(api: &Api, h: &HeaderMap) -> bool {
+pub(super) fn authorised(api: &Api, h: &HeaderMap) -> bool {
     let given = web::bearer(h).unwrap_or("");
     idn_open_protocol::trust::proto::same_secret(given.as_bytes(), api.token.as_bytes())
 }
@@ -255,7 +267,7 @@ fn authorised(api: &Api, h: &HeaderMap) -> bool {
 /// the user's browser, by a name that resolves to loopback): the Host must be loopback
 /// (any case, with or without a port; `localhost` and the names under it, `127.x.y.z`,
 /// `::1`). The peer's own address is checked first, for every route ([`loopback_peer`]).
-fn local(h: &HeaderMap) -> bool {
+pub(super) fn local(h: &HeaderMap) -> bool {
     h.get("host")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|host| web::is_loopback_host(web::split_host(host).0))
@@ -263,7 +275,7 @@ fn local(h: &HeaderMap) -> bool {
 
 /// A refusal: 403 for a Host that isn't a loopback name ([`local`]), else 401 for the
 /// token.
-fn denied(h: &HeaderMap) -> Response {
+pub(super) fn denied(h: &HeaderMap) -> Response {
     if !local(h) {
         return err(StatusCode::FORBIDDEN, "Host must be a loopback name");
     }
@@ -333,28 +345,6 @@ async fn values(State(api): State<Api>, h: HeaderMap, Json(v): Json<Vec<Value>>)
     }
     let node = api.node.clone();
     match tokio::task::spawn_blocking(move || node.send_values(&v)).await {
-        Ok(Ok(id)) => Json(serde_json::json!({ "id": id })).into_response(),
-        Ok(Err(e)) => io_fail(e),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    }
-}
-
-#[derive(Deserialize)]
-struct FileQuery {
-    name: String,
-}
-
-async fn file(
-    State(api): State<Api>,
-    h: HeaderMap,
-    Query(q): Query<FileQuery>,
-    body: axum::body::Bytes,
-) -> Response {
-    if !local(&h) || !authorised(&api, &h) {
-        return denied(&h);
-    }
-    let node = api.node.clone();
-    match tokio::task::spawn_blocking(move || node.send_file(&q.name, body.to_vec())).await {
         Ok(Ok(id)) => Json(serde_json::json!({ "id": id })).into_response(),
         Ok(Err(e)) => io_fail(e),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -948,6 +938,20 @@ async fn secret_delete(State(api): State<Api>, h: HeaderMap, Path(name): Path<St
 // ---- the carrier (idn-node.md §N.12)
 
 /// The carrier registered: `{product, key, run, version}`, or `{}` for none.
+/// `GET /streams/{service}` (idn-link.md §L.9.3): the site's service opened over the link,
+/// then the WebSocket's binary messages are its bytes.
+async fn stream_ws(
+    State(api): State<Api>,
+    h: HeaderMap,
+    Path(service): Path<String>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !local(&h) || !authorised(&api, &h) {
+        return denied(&h);
+    }
+    crate::link::streams::websocket(api.node.clone(), service, ws).await
+}
+
 async fn carrier_get(State(api): State<Api>, h: HeaderMap) -> Response {
     let sup = match settings_sup(&api, &h) {
         Ok(s) => s,

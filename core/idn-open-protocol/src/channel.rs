@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -48,8 +48,10 @@ use streams::*;
 mod calls;
 mod conns;
 mod files;
+mod wire;
 use conns::*;
 use files::*;
+use wire::*;
 
 /// ALPN of the channel (§E.12.3).
 pub const ALPN: &[u8] = b"idn-channel/1";
@@ -75,6 +77,8 @@ const IDLE_CLOSE: Duration = Duration::from_secs(300);
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a connection a request got no answer on has to show it's alive.
+const ALIVE_WAIT: Duration = Duration::from_secs(2);
 /// An announced endpoint that didn't answer isn't tried again for this long while the
 /// device's other endpoints are connected (each call waited [`CONNECT_TIMEOUT`] for it
 /// first, bug run 2026-11-24).
@@ -228,7 +232,8 @@ pub const OFFER_LIFE: Duration = Duration::from_secs(6 * 3600);
 pub struct ChannelConfig {
     /// This device's site membership: the channel works only once it is enrolled.
     pub enrollment: Arc<Enrollment>,
-    /// UDP port to listen on; 0 (the default) picks one (the directory tells peers).
+    /// UDP port to listen on (and TCP, the same number, §E.12.8); 0 (the default) picks
+    /// one (the directory tells peers).
     pub port: u16,
     /// Cap on the file data this device sends, in bytes per second, all transfers
     /// together: 50 MB/s is `Some(50_000_000)`. `None` (the default): as fast as the
@@ -249,6 +254,56 @@ pub struct ChannelConfig {
     /// endpoint, idn-node.md §N.25; the site's media library, §E.12.11). Requests,
     /// messages and fetches it starts work as usual.
     pub client_only: bool,
+    /// Also listens on TCP, with the same port number, and connects over it to peers QUIC
+    /// can't reach (where UDP is blocked, §E.12.8). Default: on; off turns off both the
+    /// listener and the fallback.
+    pub tcp: bool,
+    /// How often a peer reached over TCP is tried over QUIC again: new connections go
+    /// over TCP for this long, and a TCP connection in use is checked over QUIC this
+    /// often and moves to QUIC once it answers (§E.12.8). Default: 60 s, or
+    /// `IDN_CHANNEL_TCP_RETRY_S`; 1 s to 1 day (a value outside is taken as the nearer
+    /// end).
+    pub tcp_retry: Duration,
+    /// How long a message being sent, a fetch or a file being served may go with nothing
+    /// moving (a stream not opened, no byte written or read) before it fails (§E.12.8):
+    /// a stalled peer doesn't hold a caller or a transfer's turn for ever. Default 60 s
+    /// ([`STALL_DEFAULT`]); at least 1 s.
+    pub stall: Duration,
+    /// Testing: connects out over TCP only, as where UDP is blocked.
+    #[doc(hidden)]
+    pub tcp_only: bool,
+}
+
+/// [`ChannelConfig::stall`] by default.
+pub const STALL_DEFAULT: Duration = Duration::from_secs(60);
+/// How long a fetcher waits for the holder's answer: longer than a stall, as the holder
+/// may first hash a large file it hasn't served before (§E.12.8).
+const FETCH_ANSWER_WAIT: Duration = Duration::from_secs(600);
+
+/// The shortest and longest [`ChannelConfig::tcp_retry`].
+const TCP_RETRY_MIN: Duration = Duration::from_secs(1);
+const TCP_RETRY_MAX: Duration = Duration::from_secs(24 * 3600);
+
+/// `IDN_CHANNEL_TCP_RETRY_S`, or [`TCP_RETRY`].
+fn tcp_retry_setting() -> Duration {
+    tcp_retry_from(std::env::var("IDN_CHANNEL_TCP_RETRY_S").ok().as_deref())
+}
+
+/// [`ChannelConfig::tcp_retry`] from the setting's text (seconds), if any.
+fn tcp_retry_from(v: Option<&str>) -> Duration {
+    v.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(TCP_RETRY, |s| clamp_tcp_retry(Duration::from_secs(s)))
+}
+
+/// `d` within 1 s … 1 day (a zero would try QUIC on every call; a huge one overflow).
+fn clamp_tcp_retry(d: Duration) -> Duration {
+    d.clamp(TCP_RETRY_MIN, TCP_RETRY_MAX)
+}
+
+/// Now plus `d`, or now when that can't be told (no panic on overflow).
+fn later_by(d: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(d).unwrap_or(now)
 }
 
 /// `channel.max_rate_mbps`: `off` → no cap; a number → bytes per second.
@@ -328,17 +383,21 @@ impl ChannelConfig {
             on_video_trouble: TroubleResponse::PerDevice,
             status_server: None,
             client_only: false,
+            tcp: true,
+            tcp_retry: tcp_retry_setting(),
+            stall: STALL_DEFAULT,
+            tcp_only: false,
         }
     }
 }
 
 struct Conn {
-    conn: quinn::Connection,
+    conn: Wire,
     /// The peer's certificate, checked again as new CRLs arrive.
     cert: Vec<u8>,
     /// Opened by this device (for the duplicate rule, §E.12.3).
     outgoing: bool,
-    /// The peer endpoint's UDP port. A device may run more than one endpoint (its IDN
+    /// The peer endpoint's UDP port (over TCP: the same number). A device may run more than one endpoint (its IDN
     /// Node's, announced, and a program's that only reaches out): connections to
     /// different ones are kept side by side, and the duplicate rule applies only between
     /// connections to the same one (§E.12.3).
@@ -392,6 +451,18 @@ pub struct Channel {
     status_server: Option<String>,
     /// Hashes of files served, by (path, size, modification time).
     hashes: Mutex<BTreeMap<FileKey, String>>,
+    /// TLS for connections out over TCP (§E.12.8); `None`: TCP is off.
+    tcp_client: Option<Arc<rustls::ClientConfig>>,
+    /// The TCP port listened on, if any (the UDP port's number).
+    tcp_port: Option<u16>,
+    tcp_retry: Duration,
+    /// [`ChannelConfig::stall`].
+    stall: Duration,
+    /// Peers reached over TCP, by fingerprint, and until when that way first.
+    tcp_until: Mutex<BTreeMap<String, Instant>>,
+    tcp_only: AtomicBool,
+    /// Ends the TCP listener.
+    tcp_stop: Arc<tokio::sync::Notify>,
 }
 
 #[cfg(test)]

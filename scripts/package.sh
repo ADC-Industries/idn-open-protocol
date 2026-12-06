@@ -219,7 +219,7 @@ cp "$LB/libidn_audio_plugins.so" "$H/IDN.vst3/Contents/x86_64-linux/IDN.so"
 for x in decode_bench compose_bench avsync stream_log beep_offset audio_chain gpu_recv; do
   if [ -f "$LB/examples/$x" ]; then cp "$LB/examples/$x" "$H/"; else echo "package.sh: $x didn't build (left out)" >&2; fi
 done
-for x in mqtt va_gpu_check mqtt_watch modbus_sim; do
+for x in mqtt va_gpu_check mqtt_watch modbus_sim hosted_link; do
   [ -f "$LB/examples/$x" ] && cp "$LB/examples/$x" "$H/"
 done
 cp $K/h264/uhd.h264 $K/h264/uhd_1slice.h264 $K/h264/uhd.mp4 "$H/"

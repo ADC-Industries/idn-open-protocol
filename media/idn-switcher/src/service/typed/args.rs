@@ -149,6 +149,10 @@ pub enum CameraControl {
         visca: String,
         /// The camera's host (and port).
         address: String,
+        /// How long a command may go without a reply before the camera shows as not
+        /// answering, ms (50–60000, default 1000).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_timeout_ms: Option<u64>,
     },
 }
 
@@ -166,6 +170,8 @@ pub enum PtzMove {
     Home,
     /// Focus automatically.
     Autofocus,
+    /// Focus by hand at `speed` (−1 near … 1 far; 0 stops).
+    Focus,
     /// Go to `preset` at `speed`.
     Recall,
     /// Store the position as `preset`.

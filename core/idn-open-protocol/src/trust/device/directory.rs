@@ -5,24 +5,25 @@ use super::*;
 
 impl Enrollment {
     /// Announces this device's channel endpoint to the authority (§E.12.2), now if
-    /// connected and again on every reconnection.
+    /// connected and again on every reconnection; `tcp`: it also listens on TCP with the
+    /// same port number (§E.12.8).
     #[doc(hidden)]
-    pub fn announce_endpoint(&self, port: u16) {
+    pub fn announce_endpoint(&self, port: u16, tcp: bool) {
         // (Port 0: none any more, withdrawn; bug run B.)
-        *self.endpoint.lock_ok() = Some(port).filter(|&p| p != 0);
+        *self.endpoint.lock_ok() = Some((port, tcp)).filter(|&(p, _)| p != 0);
         if let Some(h) = &self.node {
-            h.send(Element::new("endpoint").with_attr("port", &port.to_string()));
+            h.send(endpoint_element("endpoint", port, tcp));
             return;
         }
-        self.trust_send(&format!(r#"<idn_endpoint port="{port}"/>"#));
+        self.trust_send(&endpoint_element("idn_endpoint", port, tcp).to_xml());
     }
 
     /// Takes back endpoint `port` if it is still the one announced (a channel dropped:
     /// the directory listed its dead port for good, every request to the machine waiting
     /// out a connect to it; bug run B).
     pub(crate) fn withdraw_endpoint(&self, port: u16) {
-        if *self.endpoint.lock_ok() == Some(port) {
-            self.announce_endpoint(0);
+        if self.endpoint.lock_ok().is_some_and(|(p, _)| p == port) {
+            self.announce_endpoint(0, false);
         }
     }
 
@@ -78,6 +79,13 @@ impl Enrollment {
         g.0.clone()
     }
 
+    /// The endpoint announced, as `name` (`idn_endpoint` to the authority, `endpoint` to
+    /// the Node), if any.
+    pub(super) fn endpoint_announcement(&self, name: &str) -> Option<Element> {
+        let (port, tcp) = (*self.endpoint.lock_ok())?;
+        Some(endpoint_element(name, port, tcp))
+    }
+
     pub(super) fn apply_directory(&self, m: &Element, full: bool) {
         if let Some(n) = m.attr("devices").and_then(|v| v.parse().ok()) {
             *self.site_devices.lock_ok() = Some(n);
@@ -102,5 +110,15 @@ impl Enrollment {
                 _ => {}
             }
         }
+    }
+}
+
+/// `<name port="…" tcp="1"/>` (§E.12.2, §E.12.8).
+fn endpoint_element(name: &str, port: u16, tcp: bool) -> Element {
+    let e = Element::new(name).with_attr("port", &port.to_string());
+    if tcp {
+        e.with_attr("tcp", "1")
+    } else {
+        e
     }
 }

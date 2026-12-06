@@ -37,7 +37,8 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
         product_version: None,
         auto_switch: None,
         // No link or local API for programs: their port is the machine's.
-        link: None,
+        link: false,
+        local_api: None,
     };
     let node = start(config.clone()).expect("the hosted Node starts");
     assert_eq!(node.endpoint(), endpoint);
@@ -208,7 +209,8 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
     // As a product embeds it: no panel; its releases the product's (it carries the Node);
     // the clock and the site address from the handle.
     let hosted = start(Config {
-        link: None,
+        link: false,
+        local_api: None,
         product: Some("example-player".into()),
         ..Config::hosted(config.place.clone())
     })
@@ -254,6 +256,30 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
     assert!(idn_open_protocol::node::clock::status().is_none());
     assert!(!check.available(), "no membership once stopped");
 
+    // The hosted preset runs the link with no local API (idn-link.md §L.9.1): the product
+    // uses it in-process.
+    let linked = start(Config::hosted(config.place.clone())).expect("the link preset starts");
+    let link = linked.link().expect("the link in-process").clone();
+    let started = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        link.status().is_ok()
+    });
+    assert!(started, "the link client starts");
+    assert!(!link.status().unwrap().enrolled, "in no site yet");
+    // Queued for the next site, as a program's message on the local API is.
+    assert!(!link.send_message("example.hello", b"{}".to_vec()).unwrap().is_empty());
+    assert!(link.enrol("IDNJ1-not-a-token").is_err(), "a bad token is refused");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let none = rt
+        .block_on(link.next_command(Duration::from_millis(200)))
+        .expect("the host takes the commands");
+    assert!(none.is_none(), "no command came");
+    linked.stop().expect("the link preset stops");
+    assert!(link.status().is_err(), "the link ended with the Node");
+
     #[cfg(unix)]
     {
         // An error after the endpoint is taken (the panel's port in use) leaves no endpoint
@@ -267,7 +293,8 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
         let e = start(Config {
             panel: true,
             panel_port: Some(busy.local_addr().unwrap().port()),
-            link: None,
+            link: false,
+            local_api: None,
             ..Config::hosted(config.place.clone())
         })
         .err()

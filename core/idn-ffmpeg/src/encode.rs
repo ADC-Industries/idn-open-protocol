@@ -77,14 +77,98 @@ pub(crate) fn open_encoder_for_files_hdr(
     })
 }
 
+/// Where a file or stream output's encoder may be opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Side {
+    /// The GPU's, else the CPU's.
+    Any,
+    /// Only the GPU's: a new rate for an encoder running there (its parameter sets
+    /// stay the same kind).
+    Gpu,
+    /// Only the CPU's: an output already moved there stays there.
+    Cpu,
+}
+
+/// [`open_encoder_for_files_on`] on [`Side::Any`].
+#[cfg(test)]
 pub(crate) fn open_encoder_for_files(ff: &Ffmpeg, cfg: &EncoderConfig) -> io::Result<MuxEncoder> {
-    let b = ff
-        .encoders
+    open_encoder_for_files_on(ff, cfg, Side::Any).map(|(e, _)| e)
+}
+
+/// A file or stream output's encoder: the machine's for the codec (the GPU's), else,
+/// where it has none or it won't open, the CPU's (OpenH264 or libx264, Kvazaar,
+/// SVT-AV1) unless the machine is set to the GPU ([`Ffmpeg::cpu_fallback`]). A machine
+/// set to the CPU (§N.13) takes the CPU's first where there is one. Only on `side`;
+/// returns the encoder and whether it is the CPU's. The move to the CPU is logged only
+/// for [`Side::Any`] (once per output: it stays there).
+pub(crate) fn open_encoder_for_files_on(
+    ff: &Ffmpeg,
+    cfg: &EncoderConfig,
+    side: Side,
+) -> io::Result<(MuxEncoder, bool)> {
+    let gpu = ff.encoders.iter().find(|e| e.0 == cfg.codec).map(|e| e.1);
+    let cpu = ff
+        .cpu_encoders
         .iter()
-        .find(|e| e.0 == cfg.codec)
+        .find(|e| e.0 == cfg.codec && Some(e.1) != gpu)
         .map(|e| e.1)
-        .ok_or_else(|| io::Error::other(format!("no hardware {} encoder", cfg.codec.name())))?;
-    let e = open_ff_encoder(&ff.device_for(b), b, cfg, true)?;
+        .filter(|_| ff.cpu_fallback);
+    let set_to_cpu = idn_open_protocol::node::video::machine().processor
+        == Some(idn_open_protocol::node::video::Processor::Cpu);
+    let cpu_first = side == Side::Cpu || (side == Side::Any && set_to_cpu && cpu.is_some());
+    let mut failed = None;
+    if !cpu_first && let Some(b) = gpu {
+        match open_ff_encoder(&ff.device_for(b), b, cfg, true) {
+            Ok(e) => return Ok((mux_encoder(e)?, false)),
+            Err(e) => failed = Some((b, e)),
+        }
+    }
+    let name = cfg.codec.name();
+    if side == Side::Gpu {
+        return Err(failed
+            .map(|f| f.1)
+            .unwrap_or_else(|| io::Error::other(format!("no GPU {name} encoder here"))));
+    }
+    let Some(b) = cpu else {
+        let none = if ff.cpu_fallback {
+            "none on the CPU".to_owned()
+        } else {
+            "the machine is set to the GPU".to_owned()
+        };
+        return Err(io::Error::other(match failed {
+            Some((g, e)) => format!("{name} on the GPU ({}): {e}; {none}", g.label()),
+            None => format!("no {name} encoder here (no GPU one; {none})"),
+        }));
+    };
+    match open_ff_encoder(&None, b, cfg, true) {
+        Ok(e) => {
+            if side == Side::Any {
+                let why = match &failed {
+                    Some((g, e)) => format!("the GPU's ({}) didn't open: {e}", g.label()),
+                    None if cpu_first => "the machine is set to the CPU".to_owned(),
+                    None => "no GPU encoder for it here".to_owned(),
+                };
+                idn_open_protocol::log::log(&format!(
+                    "encoder: {name} on the CPU ({}) {}x{}: {why}",
+                    b.label(),
+                    cfg.width,
+                    cfg.height
+                ));
+            }
+            Ok((mux_encoder(e)?, true))
+        }
+        Err(e) => Err(io::Error::other(match failed {
+            Some((g, ge)) => format!(
+                "{name} on the GPU ({}): {ge}; on the CPU ({}): {e}",
+                g.label(),
+                b.label()
+            ),
+            None => format!("{name} on the CPU ({}): {e}", b.label()),
+        })),
+    }
+}
+
+fn mux_encoder(e: FfEncoder) -> io::Result<MuxEncoder> {
     let params = e.enc.parameters()?;
     Ok(MuxEncoder {
         encoder: Box::new(e),
@@ -181,7 +265,14 @@ pub(super) fn open_ff_encoder_bits(
     global_header: bool,
     ten_bit: Option<idn_open_protocol::color::Transfer>,
 ) -> io::Result<FfEncoder> {
-    let options = backend.options(cfg.codec, cfg.width * cfg.height);
+    // FFmpeg's Kvazaar wrapper doesn't pass on the group-of-pictures size: its intra
+    // period set in its own parameters.
+    let kvazaar: String;
+    let mut options: Vec<(&str, &str)> = backend.options(cfg.codec, cfg.width * cfg.height);
+    if let Some(o) = options.iter_mut().find(|o| o.0 == "kvazaar-params") {
+        kvazaar = format!("{},period={}", o.1, cfg.keyframe_interval.max(1));
+        o.1 = &kvazaar;
+    }
     let enc = ffi::Encoder::open(&ffi::EncoderParams {
         name: backend.encoder_name(cfg.codec),
         width: cfg.width,
@@ -696,5 +787,36 @@ mod p216_tests {
                 t.elapsed().as_secs_f64() * 50.0
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    /// A file or stream output on a machine with no GPU encoder for its codec takes the
+    /// CPU's; one set to the GPU doesn't (a machine without one couldn't record).
+    #[test]
+    fn a_file_output_without_a_gpu_encoder_takes_the_cpus() {
+        let mut ff = Ffmpeg::probe();
+        if !ff.cpu_encoders.iter().any(|e| e.0 == Codec::H264) {
+            eprintln!("no CPU H.264 encoder in this FFmpeg: nothing to check");
+            return;
+        }
+        ff.encoders.retain(|e| e.0 != Codec::H264);
+        let cfg = EncoderConfig {
+            width: 320,
+            height: 240,
+            ..test_config(Codec::H264)
+        };
+        let e = open_encoder_for_files(&ff, &cfg).expect("the CPU's encoder");
+        assert!(e.params.is_some());
+        ff.cpu_fallback = false;
+        let Err(err) = open_encoder_for_files(&ff, &cfg) else {
+            panic!("refused when set to the GPU")
+        };
+        assert!(err.to_string().contains("set to the GPU"), "{err}");
+        ff.cpu_fallback = true;
+        assert!(ff.file_codecs().contains(&Codec::H264), "taken for streams and recordings");
     }
 }

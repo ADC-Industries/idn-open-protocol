@@ -1,0 +1,184 @@
+//! Large files over the link (idn-link.md §L.9.2, §L.9.4 test 2, smaller), on the
+//! WebSocket link: a 20 MiB file from a machine to the Site Manager (offered, fetched,
+//! checked, then its event in the inbox and the machine's copy gone), one from the Site
+//! Manager to the machine, and a fetch cut off by the Node stopping and resumed after it
+//! starts again.
+
+use crate::common;
+use common::{dir, free_tcp, wait};
+
+use idn_node::link::client::{LinkClient, LinkConfig};
+use idn_site_manager::link::server::{Config, SiteManager};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+struct Hub {
+    rt: tokio::runtime::Runtime,
+    sm: SiteManager,
+}
+
+impl Hub {
+    fn start(dir: &Path) -> (Hub, String) {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let http = free_tcp();
+        let cfg = Config {
+            data_dir: dir.to_owned(),
+            quic: None,
+            public_urls: vec![format!("ws://127.0.0.1:{http}/idn/link")],
+            mqtt: None,
+            stun: Vec::new(),
+            ..Config::default()
+        };
+        let sm = rt.block_on(SiteManager::start(cfg)).unwrap();
+        let router = sm.router("test-key".into());
+        rt.spawn(async move {
+            let l = tokio::net::TcpListener::bind(("127.0.0.1", http)).await.unwrap();
+            axum::serve(
+                l,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let token = sm
+            .mint_token(None, BTreeMap::new(), Duration::from_secs(60))
+            .unwrap()
+            .0;
+        (Hub { rt, sm }, token)
+    }
+
+    fn fp(&self, name: &str) -> String {
+        self.sm
+            .machines()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.name == name)
+            .unwrap()
+            .fingerprint
+    }
+
+    /// An application's upload of `bytes` as `id`.
+    fn put(&self, id: &str, bytes: &[u8]) -> idn_link::files::FileInfo {
+        let body = futures::stream::iter(
+            bytes
+                .chunks(1 << 20)
+                .map(|c| Ok::<_, std::io::Error>(c.to_vec()))
+                .collect::<Vec<_>>(),
+        );
+        self.rt
+            .block_on(self.sm.put_file(id, "show.bin", Some(bytes.len() as u64), body))
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+}
+
+fn start_node(state: &Path, name: &str) -> LinkClient {
+    LinkClient::start(LinkConfig {
+        state_dir: state.to_owned(),
+        name: name.into(),
+        version: "test".into(),
+        sites: None,
+    })
+    .unwrap()
+}
+
+/// 20 MiB that differ along their length.
+fn data(seed: u32) -> Vec<u8> {
+    (0..(20u32 << 20))
+        .map(|i| (i.wrapping_mul(2_654_435_761).wrapping_add(seed) >> 24) as u8)
+        .collect()
+}
+
+fn sha(b: &[u8]) -> String {
+    idn_open_protocol::hash::sha256_hex(b)
+}
+
+#[test]
+fn a_large_file_each_way_and_a_resumed_fetch() {
+    let d = dir("files");
+    let (hub, token) = Hub::start(&d.join("hub"));
+    let state = d.join("press");
+    std::fs::create_dir_all(&state).unwrap();
+    // Slow enough that the third transfer can be cut off part way.
+    std::fs::write(state.join("node.toml"), "[files]\nmax_rate = 4194304\n").unwrap();
+    let n = start_node(&state, "press");
+    n.enrol(&token).unwrap();
+    wait("linked", 20, || n.status().connected);
+    let fp = hub.fp("press");
+
+    // Machine to Site Manager: offered, fetched, checked; the event only once whole.
+    let up = data(1);
+    let id = n.files().offer_bytes(&n, "report.bin", up.clone()).unwrap();
+    wait("the Site Manager has the file", 60, || {
+        hub.sm.file(&id).is_some()
+    });
+    let (path, info) = hub.sm.file(&id).unwrap();
+    assert_eq!(info.size, up.len() as u64);
+    assert_eq!(info.sha256, sha(&up));
+    assert_eq!(info.from.as_deref(), Some(fp.as_str()));
+    assert_eq!(std::fs::read(path).unwrap(), up);
+    wait("its event in the inbox", 10, || {
+        hub.sm.inbox(0, 1000).unwrap().iter().any(|(_, f, _, it)| {
+            f == &fp
+                && it.kind == idn_link::files::KIND
+                && serde_json::from_slice::<serde_json::Value>(&it.payload)
+                    .is_ok_and(|v| v["id"] == id.as_str() && v["sha256"] == info.sha256.as_str())
+        })
+    });
+    wait("the machine's copy removed", 10, || {
+        !state.join("files").join("out").join(&id).exists()
+    });
+
+    // Site Manager to machine: uploaded, offered, fetched into files/in.
+    let down = data(2);
+    let put = hub.put("show-1", &down);
+    assert_eq!(put.sha256, sha(&down));
+    hub.sm.offer_file(&fp, "show-1", Some("show 1.bin")).unwrap();
+    wait("the machine has the file", 60, || n.files().get("show-1").is_some());
+    let (p, got) = n.files().get("show-1").unwrap();
+    assert_eq!((got.name.as_str(), got.sha256.as_str()), ("show 1.bin", put.sha256.as_str()));
+    assert_eq!(std::fs::read(p).unwrap(), down);
+
+    // Cut off part way (the Node stopped), then resumed from what it held.
+    let third = data(3);
+    hub.put("show-2", &third);
+    hub.sm.offer_file(&fp, "show-2", None).unwrap();
+    let part = state.join("files").join("in").join("show-2.part");
+    wait("part of it fetched", 30, || {
+        std::fs::metadata(&part).is_ok_and(|m| m.len() > 4 << 20)
+    });
+    n.stop();
+    drop(n);
+    std::thread::sleep(Duration::from_millis(500));
+    let held = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    assert!(held > 4 << 20 && held < third.len() as u64, "held {held}");
+    // (The outbox is free once the stopped client's tasks have ended.)
+    let mut again = None;
+    wait("the Node started again", 20, || {
+        again = LinkClient::start(LinkConfig {
+            state_dir: state.clone(),
+            name: "press".into(),
+            version: "test".into(),
+            sites: None,
+        })
+        .ok();
+        again.is_some()
+    });
+    let n = again.unwrap();
+    wait("linked again", 20, || n.status().connected);
+    // Resumed, not started over: what was held is still there.
+    assert!(std::fs::metadata(&part).map_or(true, |m| m.len() >= held));
+    wait("the resumed file whole", 60, || n.files().get("show-2").is_some());
+    let (p, got) = n.files().get("show-2").unwrap();
+    assert_eq!(got.sha256, sha(&third));
+    assert_eq!(std::fs::read(p).unwrap(), third);
+    assert!(!part.exists());
+    // A program deletes what it has taken.
+    assert!(n.files().delete("show-1").unwrap());
+    assert!(n.files().get("show-1").is_none());
+    n.stop();
+}

@@ -40,35 +40,32 @@ pub(super) fn header(op: u8, kind: &str, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Reads a stream header after its `op` byte: (type, payload).
-pub(super) async fn read_message(rs: &mut quinn::RecvStream) -> io::Result<(String, Vec<u8>)> {
+pub(super) async fn read_message(rs: &mut Rx) -> io::Result<(String, Vec<u8>)> {
     use idn_common::err::invalid_data as bad;
     let mut n2 = [0u8; 2];
-    rs.read_exact(&mut n2).await.map_err(io::Error::other)?;
+    rs.read_exact(&mut n2).await?;
     let tl = u16::from_le_bytes(n2) as usize;
     if tl == 0 || tl > MAX_TYPE {
         return Err(bad("bad type length"));
     }
     let mut t = vec![0u8; tl];
-    rs.read_exact(&mut t).await.map_err(io::Error::other)?;
+    rs.read_exact(&mut t).await?;
     let kind = String::from_utf8(t).map_err(|_| bad("type is not UTF-8"))?;
     check_type(&kind)?;
     let mut n4 = [0u8; 4];
-    rs.read_exact(&mut n4).await.map_err(io::Error::other)?;
+    rs.read_exact(&mut n4).await?;
     let pl = u32::from_le_bytes(n4) as usize;
     if pl > MAX_PAYLOAD {
         return Err(bad("payload too large"));
     }
-    let p = crate::quic::read_len(rs, pl)
+    let p = rs
+        .read_len(pl)
         .await
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "the stream ended"))?;
     Ok((kind, p))
 }
 
-pub(super) async fn write_reply(
-    s: &mut quinn::SendStream,
-    status: u8,
-    body: &[u8],
-) -> io::Result<()> {
+pub(super) async fn write_reply(s: &mut Tx, status: u8, body: &[u8]) -> io::Result<()> {
     let mut m = Vec::with_capacity(5 + body.len());
     m.push(status);
     m.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -77,9 +74,9 @@ pub(super) async fn write_reply(
     Ok(())
 }
 
-pub(super) async fn read_reply(rs: &mut quinn::RecvStream) -> io::Result<(u8, Vec<u8>)> {
+pub(super) async fn read_reply(rs: &mut Rx) -> io::Result<(u8, Vec<u8>)> {
     let mut h = [0u8; 5];
-    rs.read_exact(&mut h).await.map_err(io::Error::other)?;
+    rs.read_exact(&mut h).await?;
     let len = u32::from_le_bytes(h[1..5].try_into().unwrap()) as usize;
     if len > MAX_PAYLOAD {
         return Err(io::Error::new(
@@ -87,10 +84,26 @@ pub(super) async fn read_reply(rs: &mut quinn::RecvStream) -> io::Result<(u8, Ve
             "reply too large",
         ));
     }
-    let body = crate::quic::read_len(rs, len)
+    let body = rs
+        .read_len(len)
         .await
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "the stream ended"))?;
     Ok((h[0], body))
+}
+
+/// `f` within `limit`, else `TimedOut` naming `what` (a step of a transfer with nothing
+/// moving for that long, §E.12.8).
+pub(super) async fn within<T>(
+    limit: Duration,
+    what: &str,
+    f: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::time::timeout(limit, f).await.unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{what}: nothing moved for {} s", limit.as_secs()),
+        ))
+    })
 }
 
 /// The application's handler runs on a blocking thread (it may do file I/O or wait).
@@ -102,15 +115,11 @@ pub(super) async fn blocking<T: Send + 'static>(
         .map_err(|_| io::Error::other("handler failed"))
 }
 
-pub(super) async fn on_uni(
-    mut rs: quinn::RecvStream,
-    peer: Peer,
-    ch: Weak<Channel>,
-) -> io::Result<()> {
+pub(super) async fn on_uni(mut rs: Rx, peer: Peer, ch: Weak<Channel>) -> io::Result<()> {
     let mut op = [0u8; 1];
-    rs.read_exact(&mut op).await.map_err(io::Error::other)?;
+    rs.read_exact(&mut op).await?;
     if op[0] != OP_MESSAGE {
-        let _ = rs.stop(2u32.into());
+        rs.stop(2);
         return Ok(());
     }
     let (kind, payload) = read_message(&mut rs).await?;
@@ -122,19 +131,24 @@ pub(super) async fn on_uni(
 }
 
 pub(super) async fn on_bi(
-    mut send: quinn::SendStream,
-    mut rs: quinn::RecvStream,
+    mut send: Tx,
+    mut rs: Rx,
     peer: Peer,
     ch: Weak<Channel>,
-    conn: quinn::Connection,
+    conn: Wire,
 ) -> io::Result<()> {
     let mut op = [0u8; 1];
-    rs.read_exact(&mut op).await.map_err(io::Error::other)?;
+    rs.read_exact(&mut op).await?;
     let (kind, payload) = read_message(&mut rs).await?;
     let Some(ch) = ch.upgrade() else {
         return Ok(());
     };
     match op[0] {
+        // A message over TCP, where every stream goes both ways (§E.12.8).
+        OP_MESSAGE => {
+            let h = ch.handler.clone();
+            blocking(move || h.on_message(&peer, &kind, payload)).await?;
+        }
         OP_REQUEST => {
             let (status, body) = match kind.as_str() {
                 "idn.status" => (ST_OK, ch.status_xml().into_bytes()),
@@ -155,12 +169,10 @@ pub(super) async fn on_bi(
                 }
             };
             write_reply(&mut send, status, &body).await?;
-            let _ = send.finish();
+            let _ = send.finish().await;
         }
-        OP_FETCH => serve_fetch(&ch, &peer, send, &payload).await?,
-        _ => {
-            let _ = rs.stop(2u32.into());
-        }
+        OP_FETCH => serve_fetch(&ch, &peer, send, rs, &payload).await?,
+        _ => rs.stop(2),
     }
     Ok(())
 }
@@ -173,7 +185,7 @@ pub(super) async fn on_push(
     ch: &Arc<Channel>,
     peer: &Peer,
     payload: &[u8],
-    conn: quinn::Connection,
+    conn: Wire,
 ) -> (u8, Vec<u8>) {
     let Some(info) = std::str::from_utf8(payload)
         .ok()
@@ -246,16 +258,17 @@ pub(super) fn parse_file(e: &Element, id: Option<&str>) -> Option<FileInfo> {
 pub(super) async fn serve_fetch(
     ch: &Arc<Channel>,
     peer: &Peer,
-    mut send: quinn::SendStream,
+    mut send: Tx,
+    mut rs: Rx,
     payload: &[u8],
 ) -> io::Result<()> {
-    let _ = send.set_priority(-1); // files go last (§E.12.5)
+    send.files_last(); // files go last (§E.12.5)
     let Some(req) = std::str::from_utf8(payload)
         .ok()
         .and_then(parse_one)
         .filter(|e| e.name == "idn_fetch")
     else {
-        return write_reply(&mut send, ST_ERROR, b"bad fetch").await;
+        return answer_end(&mut send, ST_ERROR, b"bad fetch").await;
     };
     let id = req.attr("id").unwrap_or("").to_owned();
     let path = ch
@@ -272,11 +285,11 @@ pub(super) async fn serve_fetch(
         }
     };
     let Some(path) = path else {
-        return write_reply(&mut send, ST_UNKNOWN, b"").await;
+        return answer_end(&mut send, ST_UNKNOWN, b"").await;
     };
     // The application hears how it went: the box that fetched an offered file has it all,
     // or not (a sender's "sent").
-    let r = serve_file(ch, peer, &mut send, &id, &req, path, ident).await;
+    let r = serve_file(ch, peer, &mut send, &mut rs, &id, &req, path, ident).await;
     let served = match &r {
         Ok(size) => Served::Done { size: *size },
         Err(e) => Served::Failed(e.to_string()),
@@ -286,19 +299,27 @@ pub(super) async fn serve_fetch(
     r.map(|_| ())
 }
 
+/// An answer that ends the stream (over TCP the fetcher's side is still open, §E.12.8).
+async fn answer_end(send: &mut Tx, status: u8, body: &[u8]) -> io::Result<()> {
+    write_reply(send, status, body).await?;
+    send.finish().await
+}
+
 /// Serves file `id` at `path` (as identified when offered) for `req`: its size once the
 /// peer has read it to the end, else why not (an error answered to the peer included).
+#[allow(clippy::too_many_arguments)]
 async fn serve_file(
     ch: &Arc<Channel>,
     peer: &Peer,
-    send: &mut quinn::SendStream,
+    send: &mut Tx,
+    rs: &mut Rx,
     id: &str,
     req: &Element,
     path: PathBuf,
     ident: Option<super::FileIdentity>,
 ) -> io::Result<u64> {
-    async fn answer(send: &mut quinn::SendStream, why: &str) -> io::Error {
-        let _ = write_reply(send, ST_ERROR, why.as_bytes()).await;
+    async fn answer(send: &mut Tx, why: &str) -> io::Error {
+        let _ = answer_end(send, ST_ERROR, why.as_bytes()).await;
         io::Error::other(why.to_owned())
     }
     let offset: u64 = req.attr("offset").and_then(|o| o.parse().ok()).unwrap_or(0);
@@ -306,10 +327,17 @@ async fn serve_file(
         return Err(answer(send, "busy: too many transfers").await);
     };
     // Opened first, and the very file offered (bug run 2026-11-24: its path was opened
-    // again at the fetch, after a folder on the way could have become a link).
-    let mut f = match open_plain(&path, std::fs::OpenOptions::new().read(true), false) {
-        Ok(f) if super::is_identified(&f, ident) => f,
-        Ok(_) => {
+    // again at the fetch, after a folder on the way could have become a link). On a
+    // blocking thread: a slow disk or a NAS must not stall the runtime.
+    let p2 = path.clone();
+    let opened = blocking(move || {
+        open_plain(&p2, std::fs::OpenOptions::new().read(true), false)
+            .map(|f| super::is_identified(&f, ident).then_some(f))
+    })
+    .await?;
+    let f = match opened {
+        Ok(Some(f)) => f,
+        Ok(None) => {
             return Err(answer(
                 send,
                 "the offered file isn't there any more: offer it again",
@@ -331,8 +359,17 @@ async fn serve_file(
         }
         _ => (ST_OK, offset),
     };
-    write_reply(send, status, file_element(&info).to_xml().as_bytes()).await?;
-    f.seek(io::SeekFrom::Start(from))?;
+    // Every step bounded by the stall limit while the transfer's turn is held: a fetcher
+    // that stopped reading doesn't keep it (§E.12.8).
+    let stall = ch.stall;
+    let reply = file_element(&info).to_xml();
+    within(stall, "answering the fetch", write_reply(send, status, reply.as_bytes())).await?;
+    let f = blocking(move || -> io::Result<std::fs::File> {
+        let mut f = f;
+        f.seek(io::SeekFrom::Start(from))?;
+        Ok(f)
+    })
+    .await??;
     let mut left = info.size - from;
     let mut pace = Pace::default();
     // The file is read on a blocking thread, a megabyte at a time: a slow disk or a NAS
@@ -358,32 +395,27 @@ async fn serve_file(
         for piece in buf.chunks(CHUNK) {
             ch.pace(&mut pace, &peer.fingerprint, piece.len() as u64)
                 .await;
-            send.write_all(piece).await?;
+            within(stall, "sending the file", send.write_all(piece)).await?;
         }
         left -= want as u64;
     }
-    let _ = send.finish();
+    let _ = within(stall, "ending the file", send.finish()).await;
     // Whole: every byte and the stream's end acknowledged (the fetcher reads to the end,
     // §E.12.5); a stop before means it didn't take it all. (A fetcher from before that
     // let the stream go once it had its bytes shows here as stopped: the receiving
     // machine's own transfer state is the one to trust.)
-    match send.stopped().await {
-        Ok(None) => Ok(info.size),
-        Ok(Some(code)) => Err(io::Error::other(format!(
-            "{} stopped the transfer (code {})",
-            peer.name,
-            u64::from(code)
-        ))),
-        Err(e) => Err(io::Error::other(e)),
-    }
+    within(stall, "the file's end acknowledged", taken(send, rs, &peer.name))
+        .await
+        .map(|_| info.size)
 }
 
 pub(super) async fn fetch_into(
-    conn: quinn::Connection,
+    conn: Wire,
     id: &str,
     offered: Option<&FileInfo>,
     sink: &mut dyn FileSink,
     progress: &mut dyn FnMut(u64, u64),
+    stall: Duration,
 ) -> io::Result<FileInfo> {
     use idn_common::err::invalid_data as bad;
     let held = sink.held()?;
@@ -395,11 +427,24 @@ pub(super) async fn fetch_into(
     } else {
         req = req.with_attr("offset", "0");
     }
-    let (mut send, mut recv) = conn.open_bi().await.map_err(io::Error::other)?;
-    send.write_all(&header(OP_FETCH, "idn.file", req.to_xml().as_bytes()))
-        .await?;
-    send.finish().map_err(io::Error::other)?;
-    let (status, body) = read_reply(&mut recv).await?;
+    // Every step bounded (§E.12.8): a holder that stops sending fails the fetch, which
+    // resumes from what is held next time, rather than holding the caller for ever.
+    let (mut send, mut recv) = within(stall, "opening the fetch", conn.open_bi()).await?;
+    let ask = header(OP_FETCH, "idn.file", req.to_xml().as_bytes());
+    within(stall, "asking for the file", send.write_all(&ask)).await?;
+    // Over TCP this side stays open until the whole file is read: its byte and end then
+    // say so (yamux acknowledges no stream's end, §E.12.8).
+    let tcp = send.is_tcp();
+    if !tcp {
+        within(stall, "asking for the file", send.finish()).await?;
+    }
+    // (The holder may first hash a file it hasn't served before: a longer wait.)
+    let (status, body) = within(
+        FETCH_ANSWER_WAIT.max(stall),
+        "the holder's answer",
+        read_reply(&mut recv),
+    )
+    .await?;
     let text = String::from_utf8_lossy(&body).into_owned();
     match status {
         ST_OK | ST_CHANGED => {}
@@ -430,7 +475,7 @@ pub(super) async fn fetch_into(
     let mut hash = (have == 0).then(sha2::Sha256::new);
     let mut buf = vec![0u8; CHUNK];
     while have < info.size {
-        let n = match recv.read(&mut buf).await.map_err(io::Error::other)? {
+        let n = match within(stall, "receiving the file", recv.read(&mut buf)).await? {
             Some(n) => n,
             None => {
                 return Err(io::Error::new(
@@ -451,10 +496,13 @@ pub(super) async fn fetch_into(
     }
     // The stream read to its end, so the holder sees the whole file taken (not a stop;
     // a sender's "sent", §E.12.5).
-    if let Ok(Ok(Some(_))) =
-        tokio::time::timeout(Duration::from_secs(5), recv.read(&mut buf[..1])).await
-    {
-        return Err(bad("more data than announced"));
+    match tokio::time::timeout(Duration::from_secs(5), recv.read(&mut buf[..1])).await {
+        Ok(Ok(Some(_))) => return Err(bad("more data than announced")),
+        Ok(Ok(None)) if tcp => {
+            let _ = send.write_all(&[0]).await;
+            let _ = send.finish().await;
+        }
+        _ => {}
     }
     if let Some(h) = hash
         && idn_common::hex::hex(&h.finalize()) != info.version

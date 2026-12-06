@@ -284,7 +284,7 @@ impl Service {
     }
 
     /// A camera's control (§S.21): {"id", "control": "network" | {"visca": ip|tcp|
-    /// udp, "address"} | null}.
+    /// udp, "address", "reply_timeout_ms"} | null}.
     pub(super) fn cmd_camera(&self, c: &Call<'_>) -> Result<Value, String> {
         let (sw, v) = (c.sw, c.v);
         let control = match &v["control"] {
@@ -295,7 +295,7 @@ impl Service {
     }
 
     /// A camera moved: {"id" (the camera or a preset input), "move": drive|zoom|
-    /// stop|home|autofocus|recall|store, "pan", "tilt", "speed", "preset"}.
+    /// stop|home|autofocus|focus|recall|store, "pan", "tilt", "speed", "preset"}.
     pub(super) fn cmd_ptz(&self, c: &Call<'_>) -> Result<Value, String> {
         done(c.sw.ptz(c.id("id")?, crate::ptz::Move::from_json(c.v)?))
     }

@@ -357,8 +357,8 @@ impl Enrollment {
         if claiming.is_none() {
             self.set(TrustState::Enrolled { connected: true });
         }
-        if let Some(port) = *self.endpoint.lock_ok() {
-            self.trust_send(&format!(r#"<idn_endpoint port="{port}"/>"#));
+        if let Some(e) = self.endpoint_announcement("idn_endpoint") {
+            self.trust_send(&e.to_xml());
         }
         if self.directory.lock_ok().is_some() {
             self.trust_send("<idn_directory/>");

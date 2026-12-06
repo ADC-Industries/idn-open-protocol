@@ -17,8 +17,10 @@ const USAGE: &str = "usage: idn-channel --server HOST[:PORT] --trust-dir DIR [--
      \x20                 [--status APP ACTIVITY] [--field KEY=VALUE]... [--status-server HOST[:PORT]]\n\
      \x20                 [--max-rate MB/s (caps what this device serves)] [--trouble per-device|all|off]\n\
      \x20                 [--to FINGERPRINT-PREFIX|NAME] [--send KIND TEXT]... [--request KIND TEXT]...\n\
-     \x20                 [--fetch ID OUT-PATH]... [--push ID PATH]... [--devices] [--site]\n\
+     \x20                 [--fetch ID OUT-PATH]... [--push ID PATH]... [--devices] [--site] [--keep-going]\n\
      Serves until --seconds (default 30) run out; actions go to the --to device, in the order given.\n\
+     A failed send, request or push ends the run; with --keep-going it is printed and the next runs.\n\
+     A request's line ends with the transport of the connections to the device (quic or tcp).\n\
      Requests answered: test.echo (payload back), test.sleep (5 s, then ok), idn.status (built in).";
 
 enum Action {
@@ -109,6 +111,7 @@ pub fn main() -> io::Result<()> {
     let (mut max_rate, mut trouble) = (None, TroubleResponse::PerDevice);
     let (mut to, mut actions, mut list) = (None::<String>, Vec::new(), false);
     let mut site = false;
+    let mut keep_going = false;
     while let Some(a) = args.next() {
         if secure.take(&a, &mut args) {
             continue;
@@ -163,6 +166,7 @@ pub fn main() -> io::Result<()> {
             )),
             "--devices" => list = true,
             "--site" => site = true,
+            "--keep-going" => keep_going = true,
             "-h" | "--help" => args.help(),
             s => args.fail(&format!("unexpected argument: {s}")),
         }
@@ -271,21 +275,29 @@ pub fn main() -> io::Result<()> {
             args.fail("actions need --to");
         };
         match act {
-            Action::Send(kind, text) => {
-                ch.send(fp, kind, text.as_bytes())?;
-                println!("-> sent {kind} {text:?}");
-            }
+            Action::Send(kind, text) => match ch.send(fp, kind, text.as_bytes()) {
+                Ok(()) => println!("-> sent {kind} {text:?}"),
+                Err(e) if keep_going => println!("-> send {kind} {text:?} failed: {e}"),
+                Err(e) => return Err(e),
+            },
             Action::Request(kind, text) => {
                 let t0 = Instant::now();
-                let r = ch.request(fp, kind, text.as_bytes(), t)?;
-                println!(
-                    "-> request {kind} {text:?}: {} after {:.1} ms",
-                    match &r {
-                        Reply::Ok(b) => format!("ok {:?}", String::from_utf8_lossy(b)),
-                        other => format!("{other:?}"),
-                    },
-                    t0.elapsed().as_secs_f64() * 1e3
-                );
+                let r = ch.request(fp, kind, text.as_bytes(), t);
+                let took = t0.elapsed().as_secs_f64() * 1e3;
+                let via = ch.transports(fp).join(",");
+                match r {
+                    Ok(r) => println!(
+                        "-> request {kind} {text:?}: {} after {took:.1} ms [{via}]",
+                        match &r {
+                            Reply::Ok(b) => format!("ok {:?}", String::from_utf8_lossy(b)),
+                            other => format!("{other:?}"),
+                        },
+                    ),
+                    Err(e) if keep_going => println!(
+                        "-> request {kind} {text:?} failed after {took:.1} ms: {e} [{via}]"
+                    ),
+                    Err(e) => return Err(e),
+                }
             }
             Action::Fetch(id, out) => {
                 let mut sink = PathSink::new(out.clone());
@@ -320,10 +332,11 @@ pub fn main() -> io::Result<()> {
                     ),
                 }
             }
-            Action::Push(id, path) => {
-                let r = ch.push(fp, id, path, t)?;
-                println!("-> push {id} ({}): {r:?}", path.display());
-            }
+            Action::Push(id, path) => match ch.push(fp, id, path, t) {
+                Ok(r) => println!("-> push {id} ({}): {r:?}", path.display()),
+                Err(e) if keep_going => println!("-> push {id} ({}) failed: {e}", path.display()),
+                Err(e) => return Err(e),
+            },
         }
     }
     while Instant::now() < end {

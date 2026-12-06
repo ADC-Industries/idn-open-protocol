@@ -156,6 +156,14 @@ fn messages_cross(quic: bool, ws: bool, want: &str) {
         m[0].online.as_ref().map(|o| o.transport.as_str()),
         Some(st.transport.unwrap())
     );
+    // The link's round trip, measured by the Site Manager on either transport.
+    wait("the link's rtt_ms", 10, || {
+        hub.sm.machines().unwrap()[0]
+            .online
+            .as_ref()
+            .and_then(|o| o.rtt_ms)
+            .is_some_and(|r| r >= 0.0)
+    });
     // Its record took its own name at the hello.
     assert_eq!(m[0].name, "BATCH-PC");
     assert_eq!(hub.kinds().len(), 200, "each once");
@@ -185,6 +193,53 @@ fn messages_cross_over_quic() {
 #[test]
 fn messages_cross_over_the_websocket() {
     messages_cross(false, true, "websocket");
+}
+
+/// The addresses in the slot's `link.json`.
+fn kept_urls(d: &Path) -> Vec<String> {
+    let f = d.join("node/sites/site-1/link.json");
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap();
+    serde_json::from_value(v["urls"].clone()).unwrap()
+}
+
+/// The Site Manager's addresses follow it (idn-link.md §L.4.5): its hello gives the
+/// machine its addresses now, which the machine keeps in place of its token's, the link
+/// in use staying up; an address that moves is reached at the next connection.
+#[test]
+fn a_machine_keeps_the_site_managers_new_addresses() {
+    let d = dir("urls");
+    let (p, q) = (free_tcp(), free_tcp());
+    let at = |port: u16| format!("ws://127.0.0.1:{port}/idn/link");
+    let hub = Hub::start(&d.join("hub"), p, free_udp(), false, true);
+    let n = node(&d);
+    n.enrol(&hub.token(None, Duration::from_secs(60))).unwrap();
+    wait("linked", 20, || n.status().connected);
+    assert_eq!(kept_urls(&d), [at(p)]);
+    hub.stop();
+    // Started again on the same port, saying it will be at Q from now on (only): the
+    // address the link came in at (P) is kept last beside the new list, as a list that
+    // doesn't reach the Site Manager from here can't take away the one that does.
+    let hub = Hub::start_with(&d.join("hub"), p, free_udp(), false, true, |c| {
+        c.public_urls = vec![at(q)];
+    });
+    wait("linked again", 60, || n.status().connected);
+    wait("the new addresses kept", 20, || kept_urls(&d) == [at(q), at(p)]);
+    // The link as it was: still up, still carrying.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(n.status().connected, "{:?}", n.status());
+    n.send("a.same", b"1".to_vec()).unwrap();
+    wait("stored", 20, || hub.kinds().contains(&"a.same".to_owned()));
+    hub.stop();
+    // Moved to Q only: found there.
+    let hub = Hub::start_with(&d.join("hub"), q, free_udp(), false, true, |c| {
+        c.public_urls = vec![at(q)];
+    });
+    wait("linked at the new address", 90, || n.status().connected);
+    n.send("a.moved", b"2".to_vec()).unwrap();
+    wait("stored there", 20, || hub.kinds().contains(&"a.moved".to_owned()));
+    wait("only the new address kept", 20, || kept_urls(&d) == [at(q)]);
+    n.stop();
+    hub.stop();
 }
 
 #[test]

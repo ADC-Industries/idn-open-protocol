@@ -108,6 +108,10 @@ pub struct SwitcherConfig {
     pub fps: (u32, u32),
     /// Also send the preview bus, as `name (Preview)`.
     pub preview_output: bool,
+    /// Announce the program on the network (`name` as a source) from the start. Off: it
+    /// still records, streams and feeds the monitor, but no receiver finds it until
+    /// [`Switcher::publish_program`] (a cameras-only setup). Default on.
+    pub publish_program: bool,
     /// Send the multiview from the start (§S.7), as `name (Multiview)`, 1920 × 1080 at
     /// about 15 fps; [`Switcher::multiview_output`] turns it on and off later.
     pub multiview_output: bool,

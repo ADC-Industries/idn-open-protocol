@@ -1151,13 +1151,47 @@ impl crate::link::sites::SiteStore for NodeCore {
         }
     }
 
+    fn keep_urls(&self, slot: &str, urls: &[String]) {
+        if !valid_slot(slot) || urls.is_empty() {
+            return;
+        }
+        // The slot's files and record are written by a join, a settings push and the
+        // site loop under the same hold: a read-change-save between theirs lost one.
+        let _one_at_a_time = self.changing.lock_ok();
+        let dir = self.slot_dir(slot);
+        if !dir.is_dir() {
+            return;
+        }
+        // A token join's slot: its `link.json`.
+        if crate::link::sites::has_link_file(&dir) {
+            crate::link::sites::keep_urls_in(&dir, urls);
+            return;
+        }
+        // A LAN membership the site gave link addresses (its pushed `link_urls`): those
+        // follow the Site Manager too, so a machine joined on site and taken elsewhere
+        // reaches it at its new addresses (idn-link.md §L.4.5). One with none stays so:
+        // never given a `link.json`.
+        let mut r = self.record(slot);
+        let Some(cur) = r.pushed.get(LINK_URLS).filter(|v| !v.trim().is_empty()) else {
+            return;
+        };
+        let new = urls.join(" ");
+        if cur.split_whitespace().eq(urls.iter().map(String::as_str)) {
+            return;
+        }
+        r.pushed.insert(LINK_URLS.into(), new.clone());
+        self.save_record(slot, &r);
+        self.log(&format!("link: the Site Manager's addresses are now {new}"));
+    }
+
     fn leave(&self) -> io::Result<()> {
         self.leave_site().map_err(io::Error::other)
     }
 
-    fn may_join(&self) -> io::Result<()> {
+    fn may_join(&self, ca_fingerprint: &[u8; 32]) -> io::Result<()> {
         self.may_join_by_token()
-            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+        self.room_for_site(&idn_common::hex::hex(ca_fingerprint))
     }
 
     fn set_on_leave(&self, f: crate::link::sites::OnLeave) {
@@ -1200,6 +1234,28 @@ impl NodeCore {
             return Err("this machine runs its site's Site Manager: turn that off first".into());
         }
         Ok(())
+    }
+
+    /// Whether a site whose CA has the fingerprint `ca_hex` (its SPKI's SHA-256, hex: a
+    /// token's) may be joined by token without going over `sites.max`: one remembered
+    /// already takes its own slot again. Asked before the token is used (the Site Manager
+    /// spends it and enrols the machine at once); [`Self::join_by_token`] checks again
+    /// under the settings lock.
+    pub(crate) fn room_for_site(&self, ca_hex: &str) -> io::Result<()> {
+        let id = ca_hex.get(..16).unwrap_or(ca_hex).to_ascii_lowercase();
+        let known = self.slots().into_iter().any(|x| {
+            let r = self.record(&x);
+            r.id == id
+                || (r.id.is_empty()
+                    && slot_ca_id(&self.slot_dir(&x)).as_deref() == Some(id.as_str()))
+        });
+        let max = self.settings().sites.max;
+        if known || self.joined_count() < max as usize {
+            return Ok(());
+        }
+        Err(idn_common::err::invalid_input(format!(
+            "too_many_sites: this machine remembers {max} sites already; forget one first"
+        )))
     }
 
     /// A token join (§N.43, idn-site-manager.md §SM.4.4): kept in the slot this machine has for that site (one

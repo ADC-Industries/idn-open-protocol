@@ -432,6 +432,14 @@ impl Switcher {
         self.edit(|_| Ok(()))
     }
 
+    /// Announces the program on the network or takes it out of source lists
+    /// ([`SwitcherConfig::publish_program`]); it keeps running either way (recordings,
+    /// streams, receivers already connected).
+    pub fn publish_program(&self, on: bool) -> Result<(), String> {
+        self.shared.program_out.set_listed(on);
+        self.edit(|_| Ok(()))
+    }
+
     /// Recalls snapshot `snapshot` on the desk `desk` (its source name, "HOST (Mixer)")
     /// over the switcher's connection to it (§S.27): `<idn_desk_snapshot name/>`, which
     /// the desk takes from devices of its site (idn-mixer §M.21).

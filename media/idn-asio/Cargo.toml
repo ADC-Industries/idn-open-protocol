@@ -3,7 +3,7 @@ name = "idn-asio"
 description = "IDN as an ASIO driver (Windows, and Linux for cwASIO hosts): any ASIO program's outputs as an IDN source, the routing matrix's sound as its inputs"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.0"
+version = "0.4.7"
 edition = "2024"
 # Never published to crates.io.
 publish = false

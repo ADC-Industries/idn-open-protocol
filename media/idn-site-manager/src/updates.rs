@@ -3,7 +3,9 @@
 //! keys and the carriers' keys, [`release::site_keys`]), sent only to the machines each
 //! release's application carries (their reports' `managed_by`), the pieces the machines
 //! fetch (with a token the update gives them), and the rollout — one machine first by
-//! default, the rest once its install is done.
+//! default, the rest once its install is done. Each machine is sent the release the way
+//! it is connected: on the LAN trust connection when it reports there, else over the link
+//! (held until it connects; lab N28), so one rollout reaches both.
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::release::{self, Release};
 use idn_open_protocol::trust::Authority;
@@ -20,19 +22,26 @@ use std::time::{Duration, Instant};
 const FIRST_NOW: Duration = Duration::from_secs(20 * 60);
 const FIRST_RESTART: Duration = Duration::from_secs(24 * 3600);
 
+/// Offers a release to one machine over the link: (fingerprint, product, version, when,
+/// by whom). Set by the link component when it runs beside the API.
+pub(crate) type LinkOffer =
+    std::sync::Arc<dyn Fn(&str, &str, &str, &str, &str) -> Result<(), String> + Send + Sync>;
+
 /// A rollout under way.
 struct Job {
     product: String,
     version: String,
     when: String,
     token: String,
+    /// Who started it (the link's audit of what goes over it).
+    by: String,
     /// The first machine (staged), and the others, still to be sent.
     first: Option<String>,
     rest: Vec<String>,
     started: Instant,
     state: String,
     /// Each machine sent to, and whether it took it.
-    sent: Vec<(String, Result<(), String>)>,
+    sent: Vec<SendResult>,
 }
 
 pub(super) struct Updates {
@@ -42,6 +51,8 @@ pub(super) struct Updates {
     /// Tokens for the pieces: the product and version they open, until when.
     tokens: Mutex<HashMap<String, (String, String, Instant)>>,
     job: Mutex<Option<Job>>,
+    /// The link's way to a machine, once the link component runs.
+    link: std::sync::RwLock<Option<LinkOffer>>,
 }
 
 impl Updates {
@@ -50,7 +61,17 @@ impl Updates {
             dir: site_dir.to_owned(),
             tokens: Mutex::default(),
             job: Mutex::default(),
+            link: std::sync::RwLock::default(),
         }
+    }
+
+    /// How a machine not on the LAN is sent a release from now on (the link's offer).
+    pub(crate) fn set_link(&self, f: LinkOffer) {
+        *self.link.write().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    fn link(&self) -> Option<LinkOffer> {
+        self.link.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The releases kept, checked against the carriers' keys as they are now
@@ -136,6 +157,7 @@ impl Updates {
         when: &str,
         staged: bool,
         port: u16,
+        by: &str,
     ) -> Result<Value, String> {
         if to.is_empty() {
             return Err("choose the machines".into());
@@ -172,21 +194,13 @@ impl Updates {
         {
             return Err("an update is waiting for its first machine: wait, or stop it".into());
         }
-        let token = idn_open_protocol::random::token_hex(16);
-        // Long enough for every machine's download (a day: "at the next restart" fetches now).
-        self.tokens.lock_ok().insert(
-            token.clone(),
-            (
-                product.to_owned(),
-                version.to_owned(),
-                Instant::now() + Duration::from_secs(24 * 3600),
-            ),
-        );
+        let token = self.new_token(product, version);
         let mut job = Job {
             product: product.to_owned(),
             version: version.to_owned(),
             when: when.to_owned(),
             token,
+            by: by.to_owned(),
             first: None,
             rest: Vec::new(),
             started: Instant::now(),
@@ -198,7 +212,8 @@ impl Updates {
         } else {
             (to, Vec::new())
         };
-        let sent = send_all(a, &first, &r, &job.token, when, port);
+        let link = self.link();
+        let sent = send_all(a, &first, &r, &job.token, when, port, link.as_ref(), by);
         let first_ok = sent.first().is_some_and(|s| s.1.is_ok());
         job.sent.extend(refused);
         job.sent.extend(sent);
@@ -221,9 +236,62 @@ impl Updates {
         Ok(out)
     }
 
+    /// A token for the pieces of `product`'s `version`, long enough for every machine's
+    /// download (a day: "at the next restart" fetches now).
+    fn new_token(&self, product: &str, version: &str) -> String {
+        let token = idn_open_protocol::random::token_hex(16);
+        self.tokens.lock_ok().insert(
+            token.clone(),
+            (
+                product.to_owned(),
+                version.to_owned(),
+                Instant::now() + Duration::from_secs(24 * 3600),
+            ),
+        );
+        token
+    }
+
+    /// The link API's offer to the machines of `to` reporting on the LAN (§SM.9.2, one
+    /// rollout either way): not staged, each machine on its own (another carrier, the
+    /// track: refused with why, the others sent it), with a token of its own. The panel's
+    /// rollout ([`start`](Self::start)'s job) is left as it is: neither overwrites the
+    /// other.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn send_lan(
+        &self,
+        a: &Authority,
+        product: &str,
+        version: &str,
+        to: Vec<String>,
+        when: &str,
+        port: u16,
+        by: &str,
+    ) -> Vec<SendResult> {
+        if to.is_empty() {
+            return Vec::new();
+        }
+        let r = match self.open(product, version) {
+            Ok(r) => r,
+            Err(e) => return to.into_iter().map(|fp| (fp, Err(e.to_string()))).collect(),
+        };
+        let (mut out, to) = split_carried(&a.node_reports(), &r.manifest.product, to);
+        // Off the release's track: each refused alone, as the link's are.
+        let (off, to) = split_track(&r.manifest.track, to, |fp| machine_track(a, fp));
+        out.extend(off);
+        if to.is_empty() {
+            return out;
+        }
+        let token = self.new_token(product, version);
+        let link = self.link();
+        out.extend(send_all(a, &to, &r, &token, when, port, link.as_ref(), by));
+        out
+    }
+
     /// The staged rollout's next step: the first machine done → the rest; failed or too
     /// long → stopped.
-    pub(super) fn tick(&self, a: &Authority, port: u16) {
+    /// `linked`: the link's side of the machines (a first machine on the link says how its
+    /// install went in its `node/update` value).
+    pub(super) fn tick(&self, a: &Authority, port: u16, linked: &crate::machines::LinkSides) {
         let mut g = self.job.lock_ok();
         let Some(job) = g.as_mut() else { return };
         let Some(first) = job.first.clone() else {
@@ -242,6 +310,12 @@ impl Updates {
                     u.attr("version").unwrap_or("").to_owned(),
                 )
             })
+            .filter(|(_, v)| *v == job.version)
+            .or_else(|| {
+                let v = &linked.get(&first)?.values.get("node/update")?["value"];
+                let s = |k: &str| v[k].as_str().unwrap_or("").to_owned();
+                Some((s("state"), s("version")))
+            })
             .unwrap_or_default();
         let limit = if job.when == "now" {
             FIRST_NOW
@@ -252,17 +326,19 @@ impl Updates {
             job.first = None;
             job.state = "sent".into();
             let rest = std::mem::take(&mut job.rest);
-            let (product, version, token, when) = (
+            let (product, version, token, when, by) = (
                 job.product.clone(),
                 job.version.clone(),
                 job.token.clone(),
                 job.when.clone(),
+                job.by.clone(),
             );
             // Sent without the job locked (the panel's status waits on it: else up to 10 s
             // a machine, one after another).
             drop(g);
             if let Ok(r) = self.open(&product, &version) {
-                let sent = send_all(a, &rest, &r, &token, &when, port);
+                let link = self.link();
+                let sent = send_all(a, &rest, &r, &token, &when, port, link.as_ref(), &by);
                 if let Some(job) = self.job.lock_ok().as_mut()
                     && job.token == token
                 {
@@ -298,7 +374,17 @@ impl Updates {
     fn job_json(&self, j: &Job) -> Value {
         json!({"product": j.product, "version": j.version, "when": j.when, "state": j.state, "first": j.first,
                "waiting": j.rest,
-               "sent": j.sent.iter().map(|(fp, r)| json!({"fingerprint": fp, "ok": r.is_ok(), "error": r.as_ref().err()})).collect::<Vec<_>>()})
+               "sent": j.sent.iter().map(|(fp, r)| json!({
+                   "fingerprint": fp, "ok": r.is_ok(), "error": r.as_ref().err(),
+                   // Held for the link: taken by the Site Manager, not yet by the machine
+                   // (its `node/update` says how it goes; a refusal there comes later).
+                   "held": matches!(r, Ok(Via::Link)),
+                   "state": match r {
+                       Ok(Via::Lan) => "sent",
+                       Ok(Via::Link) => "held for the link",
+                       Err(_) => "refused",
+                   },
+               })).collect::<Vec<_>>()})
     }
 
     pub(super) fn state(&self) -> Value {
@@ -314,6 +400,7 @@ impl Updates {
 /// Sends `r` to machine `fp`: the signed manifest (the machine checks it), where and how to
 /// fetch its package.
 /// [`send`] to each of `to`, all at once; their results in order.
+#[allow(clippy::too_many_arguments)]
 fn send_all(
     a: &Authority,
     to: &[String],
@@ -321,11 +408,13 @@ fn send_all(
     token: &str,
     when: &str,
     port: u16,
-) -> Vec<(String, Result<(), String>)> {
+    link: Option<&LinkOffer>,
+    by: &str,
+) -> Vec<SendResult> {
     std::thread::scope(|s| {
         let running: Vec<_> = to
             .iter()
-            .map(|fp| (fp, s.spawn(move || send(a, fp, r, token, when, port))))
+            .map(|fp| (fp, s.spawn(move || send(a, fp, r, token, when, port, link, by))))
             .collect();
         running
             .into_iter()
@@ -339,6 +428,7 @@ fn send_all(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send(
     a: &Authority,
     fp: &str,
@@ -346,16 +436,25 @@ fn send(
     token: &str,
     when: &str,
     port: u16,
-) -> Result<(), String> {
-    // A machine that hasn't reported its `<update>` state yet: not sent (nothing to check
-    // its carrier against).
+    link: Option<&LinkOffer>,
+    by: &str,
+) -> Result<Via, String> {
     let report = a
         .node_reports()
         .into_iter()
         .find(|x| x.fingerprint == fp)
         .map(|x| x.report);
+    // Not reporting its `<update>` state on the LAN: over the link, which checks its
+    // carrier and track there and holds it until the machine connects (lab N28).
     if !report.as_ref().is_some_and(|x| x.child("update").is_some()) {
-        return Err("it hasn't reported its update state yet: try again once it is online".into());
+        return match link {
+            Some(offer) => {
+                offer(fp, &r.manifest.product, &r.manifest.version, when, by).map(|()| Via::Link)
+            }
+            None => Err("it hasn't reported its update state yet and isn't on the link: try \
+                 again once it is online"
+                .into()),
+        };
     }
     // Not carried by the release's application (idn-site-manager.md §SM.9; since the
     // rollout started, for the rest of a staged one): not sent.
@@ -371,7 +470,7 @@ fn send(
         .with_attr("manifest", &b64(&r.manifest_bytes))
         .with_attr("signature", &b64(&r.signature));
     match a.update_node(fp, e, Duration::from_secs(10)) {
-        Ok(reply) if reply.attr("ok") == Some("true") => Ok(()),
+        Ok(reply) if reply.attr("ok") == Some("true") => Ok(Via::Lan),
         Ok(reply) => Err(reply
             .attr("error")
             .unwrap_or("the machine refused")
@@ -401,8 +500,16 @@ fn not_carried(report: Option<&Element>, product: &str) -> Option<String> {
     }
 }
 
+/// How a machine was sent a release: on the LAN trust connection (it took it), or held
+/// for the link until it connects (its `node/update` says how it goes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Via {
+    Lan,
+    Link,
+}
+
 /// A machine and how sending it an update went (`Err`: why not).
-type SendResult = (String, Result<(), String>);
+pub(crate) type SendResult = (String, Result<Via, String>);
 
 /// `to` less the machines a release of `product` isn't for (by their reports: another
 /// carrier, or none), and those, each with the reason. A machine with no report yet is
@@ -422,6 +529,27 @@ fn split_carried(
         match why {
             Some(w) => refused.push((fp, Err(w))),
             None => rest.push(fp),
+        }
+    }
+    (refused, rest)
+}
+
+/// `to` less the machines whose update track doesn't take a `track` release (a beta one on
+/// a stable machine, §SM.9.1), and those, each with why; `track_of` gives a machine's.
+fn split_track(
+    track: &str,
+    to: Vec<String>,
+    track_of: impl Fn(&str) -> String,
+) -> (Vec<SendResult>, Vec<String>) {
+    let mut refused = Vec::new();
+    let mut rest = Vec::new();
+    for fp in to {
+        let t = track_of(&fp);
+        if release::track_fits(track, &t) {
+            rest.push(fp);
+        } else {
+            let why = format!("a {track} release, and the machine is on the {t} track");
+            refused.push((fp, Err(why)));
         }
     }
     (refused, rest)
@@ -536,6 +664,61 @@ mod tests {
         );
         assert_eq!(all_refused(&[]), "choose the machines");
         assert!(not_carried(None, "example-player").is_some());
+    }
+
+    /// The link API's offer to machines on the LAN (§SM.9.2): a beta release refuses the
+    /// stable machines one by one and goes to the beta ones (lab N28 follow-up).
+    #[test]
+    fn a_beta_release_skips_only_the_stable_machines() {
+        let tracks = |fp: &str| {
+            if fp.starts_with('b') {
+                release::BETA.to_owned()
+            } else {
+                release::STABLE.to_owned()
+            }
+        };
+        let to = ["b1", "s1", "b2"].map(String::from).to_vec();
+        let (off, rest) = split_track(release::BETA, to.clone(), tracks);
+        assert_eq!(rest, ["b1", "b2"]);
+        assert_eq!(off.len(), 1);
+        assert_eq!(off[0].0, "s1");
+        assert_eq!(
+            off[0].1.as_ref().unwrap_err(),
+            &format!("a {} release, and the machine is on the {} track", release::BETA, release::STABLE)
+        );
+        // A stable release: every machine.
+        let (off, rest) = split_track(release::STABLE, to.clone(), tracks);
+        assert!(off.is_empty());
+        assert_eq!(rest, to);
+        // How each is said in the job: sent, held for the link, refused.
+        let dir = idn_common::testing::TempDir::new("idn-site-updates-via");
+        let u = Updates::new(&dir);
+        let j = Job {
+            product: "p".into(),
+            version: "1".into(),
+            when: "now".into(),
+            token: String::new(),
+            by: String::new(),
+            first: None,
+            rest: Vec::new(),
+            started: Instant::now(),
+            state: "sent".into(),
+            sent: vec![
+                ("a".into(), Ok(Via::Lan)),
+                ("b".into(), Ok(Via::Link)),
+                ("c".into(), Err("no".into())),
+            ],
+        };
+        let v = u.job_json(&j);
+        let states: Vec<&str> = v["sent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["state"].as_str().unwrap())
+            .collect();
+        assert_eq!(states, ["sent", "held for the link", "refused"]);
+        assert_eq!(v["sent"][1]["held"], true);
+        assert_eq!(v["sent"][0]["held"], false);
     }
 
     #[test]

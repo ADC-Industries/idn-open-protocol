@@ -27,8 +27,8 @@ const ADMIN_ENGINES: &[&str] = &["node"];
 /// The audience of the Site Manager's own `/api/…` API (§SM.3.5, §SM.11): a named API key
 /// or an access token made for it (`aud.engine` = this, `aud.machine` `*`) is taken there
 /// with its role: `read` a viewer; `control` the user's own role (a user of the site's),
-/// else an administrator (a named key, made by one; a host program's own user, whom the
-/// host vouches for).
+/// an administrator for a named key (made by one) and for any other subject (a host
+/// program's own user, whose host decided its scope).
 pub const SITE_API: &str = "app:site-manager";
 
 /// Whether `role` may have a token for `engine` with `scope`: a viewer reads; an operator

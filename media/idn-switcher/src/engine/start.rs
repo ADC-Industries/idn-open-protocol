@@ -25,6 +25,7 @@ impl Switcher {
             ..Default::default()
         })?;
         let mut program_cfg = fed_output_config(&cfg.name, &cfg.out_codec);
+        program_cfg.listed = cfg.publish_program;
         let hdr = cfg.hdr != idn_open_protocol::color::Transfer::Sdr;
         if hdr {
             // Its colour said with every picture (§E.7), BT.2100.

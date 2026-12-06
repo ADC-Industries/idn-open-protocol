@@ -99,6 +99,13 @@ impl Service {
         Ok(json!({}))
     }
 
+    /// The program announced on the network or not (§S.2).
+    pub(super) fn cmd_publish_program(&self, c: &Call<'_>) -> Result<Value, String> {
+        let on = c.v["on"].as_bool().ok_or("on: true or false")?;
+        c.sw.publish_program(on)?;
+        Ok(json!({}))
+    }
+
     /// The multiview sent on the network or not (§S.7).
     pub(super) fn cmd_multiview(&self, c: &Call<'_>) -> Result<Value, String> {
         let on = c.v["output"].as_bool().ok_or("output: true or false")?;

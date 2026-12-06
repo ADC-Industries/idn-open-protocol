@@ -697,6 +697,87 @@ fn an_update_reaches_the_machine_and_is_staged() {
         )
         .unwrap();
     assert_eq!(to, ["Update test"]);
+    // One rollout either way (lab N28): machines reporting on the LAN are sent it there
+    // (here a stand-in), the rest held for the link.
+    type Asked = (Option<Vec<String>>, Vec<String>);
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Asked>::new()));
+    let a2 = asked.clone();
+    let lan_now = std::sync::Arc::new(std::sync::Mutex::new(vec!["ffff".to_owned()]));
+    let l2 = lan_now.clone();
+    h.sm.set_lan_update(std::sync::Arc::new(
+        move |want: Option<&[String]>, skip: &[String], product: &str, _v: &str, _w: &str, _b: &str| {
+            a2.lock().unwrap().push((want.map(<[String]>::to_vec), skip.to_vec()));
+            assert_eq!(product, "example-player");
+            l2.lock()
+                .unwrap()
+                .iter()
+                .filter(|fp| want.is_none_or(|w| w.contains(fp)) && !skip.contains(fp))
+                .map(|fp| (fp.clone(), format!("LAN-{fp}"), Ok(())))
+                .collect()
+        },
+    ));
+    // A machine only on the LAN, named: there.
+    let to = h
+        .sm
+        .offer_update("example-player", "2.0.0-Test9", "machine:ffff", "restart", "test")
+        .unwrap();
+    assert_eq!(to, ["LAN-ffff"]);
+    // Neither: nothing.
+    assert!(
+        h.sm.offer_update("example-player", "2.0.0-Test9", "machine:eeee", "restart", "test")
+            .unwrap()
+            .is_empty()
+    );
+    // `all` (the linked machine pinned): the LAN's, the pinned passed on to be skipped.
+    let to = h
+        .sm
+        .offer_update("example-player", "2.0.0-Test9", "all", "restart", "test")
+        .unwrap();
+    assert_eq!(to, ["LAN-ffff"]);
+    assert_eq!(asked.lock().unwrap()[2], (None, vec![fp.clone()]));
+    // The linked machine reporting on the LAN too (lab F11: a link record it doesn't
+    // use): named, sent there, under the link's name for it; nothing held for the link.
+    lan_now.lock().unwrap().push(fp.clone());
+    let to = h
+        .sm
+        .offer_update("example-player", "2.0.0-Test9", &format!("machine:{fp}"), "restart", "test")
+        .unwrap();
+    // (Its name on the LAN first, as the machine list has it: lab N36.)
+    assert_eq!(to, [format!("LAN-{fp}")]);
+    assert_eq!(asked.lock().unwrap().len(), 4);
+    lan_now.lock().unwrap().pop();
+    // A machine of the scope refused on the LAN: in the answer's `refused` (lab N37).
+    h.sm.set_lan_update(std::sync::Arc::new(
+        |_: Option<&[String]>, _: &[String], _: &str, _: &str, _: &str, _: &str| {
+            vec![(
+                "abcd".to_owned(),
+                "PC-9".to_owned(),
+                Err("the carrier is installing one: wait until it is done".to_owned()),
+            )]
+        },
+    ));
+    let o = h
+        .sm
+        .offer_update_to("example-player", "2.0.0-Test9", "all", "restart", "test")
+        .unwrap();
+    assert!(o.machines.is_empty(), "{o:?}");
+    assert_eq!(
+        o.refused,
+        [(
+            "PC-9".to_owned(),
+            "the carrier is installing one: wait until it is done".to_owned()
+        )]
+    );
+    // Offered from a thread with no runtime (the panel's rollout, lab F10): held for the
+    // link as from the API.
+    let (sm, fp2) = (h.sm.clone(), fp.clone());
+    let to = std::thread::spawn(move || {
+        sm.offer_update("example-player", "2.0.0-Test9", &format!("machine:{fp2}"), "restart", "test")
+    })
+    .join()
+    .expect("no panic")
+    .unwrap();
+    assert_eq!(to, ["Update test"]);
     // The machine fetches it, checks it, and keeps it for its next start.
     let staged = d.join("node").join("updates").join("staged.json");
     wait("staged", 60, || staged.exists());

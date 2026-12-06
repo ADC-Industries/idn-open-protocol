@@ -448,7 +448,7 @@ impl SiteManagerPanel {
                     while !stop.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_secs(2));
                         let Some(s) = s3.upgrade() else { return };
-                        s.updates.tick(&s.authority, s.port);
+                        s.updates.tick(&s.authority, s.port, &s.watch.linked.now());
                     }
                 })?;
         }

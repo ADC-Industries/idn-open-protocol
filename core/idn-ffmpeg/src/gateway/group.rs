@@ -98,7 +98,7 @@ impl Group {
             if !self.open_video(&ff, &mut st, &f, (w, h)) {
                 continue;
             }
-            self.encode_picture(&mut st, f, (w, h), t0);
+            self.encode_picture(&mut st, f, (w, h), t0, ff.cpu_fallback());
         }
     }
 
@@ -392,25 +392,51 @@ impl Group {
                 .round()
                 .max(1.0) as u32,
         };
+        // An HDR output's pictures (16-bit beside the 8-bit): 10 bits, BT.2100.
+        let hdr = (*self.hdr.lock_ok())
+            .filter(|_| f.precise.is_some() && !self.sdr_only && !st.hdr_failed);
         // Pictures on the application's GPU: an encoder on that device where
         // there is one (Windows: Direct3D 12), else the usual one (§E.27).
         #[cfg(feature = "gpu")]
         let on_gpu = f
             .gpu
             .as_ref()
+            .filter(|_| hdr.is_none() && st.on_cpu != Some(true))
             .and_then(|_| self.gpu.lock_ok().as_ref().and_then(|g| g()))
             .and_then(|hand| crate::open_encoder_for_files_on_gpu(&cfg, &hand));
         #[cfg(not(feature = "gpu"))]
         let on_gpu = None;
-        // An HDR output's pictures (16-bit beside the 8-bit): 10 bits, BT.2100.
-        let hdr = (*self.hdr.lock_ok())
-            .filter(|_| f.precise.is_some() && !self.sdr_only && !st.hdr_failed);
+        // Once on the CPU, kept there; a new rate for a GPU encoder only on the GPU (the
+        // destinations keep their header).
+        let side = match (st.on_cpu, rate_only) {
+            (Some(true), _) => crate::Side::Cpu,
+            (_, true) => crate::Side::Gpu,
+            _ => crate::Side::Any,
+        };
+        let mut cpu = st.on_cpu == Some(true);
         let opened = match (on_gpu, hdr) {
             (_, Some(t)) => crate::open_encoder_for_files_hdr(ff, &cfg, t),
-            (Some(e), None) => Ok(e),
-            (None, None) => crate::open_encoder_for_files(ff, &cfg),
+            (Some(e), None) => {
+                cpu = false;
+                Ok(e)
+            }
+            (None, None) => crate::open_encoder_for_files_on(ff, &cfg, side).map(|(e, c)| {
+                cpu = c;
+                e
+            }),
         };
         let opened_hdr = hdr.is_some();
+        if opened.is_ok() {
+            if !opened_hdr {
+                st.on_cpu = Some(cpu);
+            }
+            if st.open_failures > 0 {
+                st.open_failures = 0;
+                for d in self.dests.lock_ok().iter() {
+                    d.encoder_trouble(None);
+                }
+            }
+        }
         match opened {
             Ok(e) if rate_only => {
                 // Not every GPU encoder takes a new rate as it runs; a new one
@@ -469,6 +495,13 @@ impl Group {
                     "gateway: {} encoder failed: {e}",
                     self.settings.codec.name()
                 ));
+                st.open_failures += 1;
+                if st.open_failures >= 3 {
+                    let why = e.to_string();
+                    for d in self.dests.lock_ok().iter() {
+                        d.encoder_trouble(Some(&why));
+                    }
+                }
                 std::thread::sleep(Duration::from_secs(1));
                 return false;
             }
@@ -484,6 +517,7 @@ impl Group {
         f: TappedFrame,
         (w, h): (usize, usize),
         t0: i64,
+        ff_cpu_fallback: bool,
     ) {
         let mut pts = (f.timestamp - t0).max(0) * 9 / 1000;
         if pts <= st.last_vpts {
@@ -499,7 +533,7 @@ impl Group {
             self.encode_hdr(st, &f, pts, force, (w, h));
             return;
         }
-        self.encode_sdr(st, f, pts, force, (w, h));
+        self.encode_sdr(st, f, pts, force, (w, h), ff_cpu_fallback);
     }
 
     /// 10 bits (R.24): the picture's 16-bit planes, scaled to the encoder's size when the
@@ -568,6 +602,7 @@ impl Group {
         pts: i64,
         force: bool,
         (w, h): (usize, usize),
+        ff_cpu_fallback: bool,
     ) {
         let (e, _, _) = st.venc.as_mut().unwrap();
         #[cfg(feature = "gpu")]
@@ -638,10 +673,23 @@ impl Group {
             }
         };
         match result {
-            Ok(out) => self.send_video(st, out),
+            Ok(out) => {
+                st.gpu_errors = 0;
+                self.send_video(st, out)
+            }
             Err(err) => {
                 log(&format!("gateway: video encode: {err}"));
                 st.venc = None;
+                // A GPU encoder that opens but fails on every picture (a size its
+                // driver won't take): the CPU's after three, not reopened each picture.
+                if st.on_cpu == Some(false) {
+                    st.gpu_errors += 1;
+                    if st.gpu_errors >= 3 && ff_cpu_fallback {
+                        log("gateway: the GPU's encoder keeps failing: the CPU's instead");
+                        st.on_cpu = Some(true);
+                        st.gpu_errors = 0;
+                    }
+                }
             }
         }
     }
@@ -730,6 +778,14 @@ struct EncodeState {
     headers: Option<Vec<u8>>,
     /// 10-bit encode errors in a row: the encoder reopened each time, 8 bits at three.
     hdr_errors: u32,
+    /// The video encoder is the CPU's: kept there (a GPU that failed isn't tried again
+    /// at each new size or rate, nor swapped in under a running stream). `None`: not
+    /// opened yet.
+    on_cpu: Option<bool>,
+    /// Encoder opens failed in a row (the destinations shown as retrying from 3).
+    open_failures: u32,
+    /// GPU encode errors in a row: the CPU's encoder from 3, where it may be used.
+    gpu_errors: u32,
     /// No 10-bit encoder here (or it failed): the HDR output recorded or streamed in
     /// 8 bits, SDR (its 8-bit program is SDR), rather than not at all.
     hdr_failed: bool,
@@ -761,6 +817,9 @@ impl EncodeState {
             aenc: None,
             headers: None,
             hdr_errors: 0,
+            on_cpu: None,
+            open_failures: 0,
+            gpu_errors: 0,
             hdr_failed: false,
             venc_hdr: false,
             venc: None,

@@ -345,7 +345,9 @@ fn doctor_checks_a_local_source() {
         s.contains("frames/s") && s.contains("video via quic"),
         "{s}"
     );
-    assert!(o.status.success(), "{s}");
+    // (Its exit status counts every source found, and other tests' sources come and go
+    // on this machine meanwhile: only this one's lines are judged.)
+    assert!(!s.contains(&format!("✖ {host} (DOCTORTEST)")), "{s}");
 }
 
 /// A receiver whose QUIC port is unreachable (blocked by a firewall) still gets media:

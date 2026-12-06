@@ -85,3 +85,40 @@ fn the_cap_holds_and_trouble_slows_the_right_transfers() {
         "{before:.0} B/s before, {during:.0} B/s slowed"
     );
 }
+
+#[test]
+fn the_tcp_retry_setting_is_kept_within_a_second_and_a_day() {
+    assert_eq!(tcp_retry_from(None), TCP_RETRY);
+    assert_eq!(tcp_retry_from(Some("x")), TCP_RETRY);
+    assert_eq!(tcp_retry_from(Some(" 5 ")), Duration::from_secs(5));
+    assert_eq!(tcp_retry_from(Some("0")), Duration::from_secs(1));
+    assert_eq!(
+        tcp_retry_from(Some("18446744073709551615")),
+        Duration::from_secs(24 * 3600)
+    );
+    assert_eq!(clamp_tcp_retry(Duration::ZERO), Duration::from_secs(1));
+    assert_eq!(clamp_tcp_retry(Duration::MAX), Duration::from_secs(24 * 3600));
+    // (No overflow panic, however long.)
+    let now = Instant::now();
+    assert!(later_by(Duration::MAX) >= now);
+}
+
+#[test]
+fn a_request_goes_again_only_to_endpoints_it_never_reached() {
+    // The main endpoint got it whole (then its connection closed); the program's
+    // connection closed before it went out: only the program's is tried again.
+    let mut a = calls::Attempts::default();
+    a.note(29210, true);
+    a.note(29211, false);
+    assert_eq!(a.resend(), vec![29211]);
+    // An endpoint reached once is never tried again, whatever else failed on it.
+    let mut a = calls::Attempts::default();
+    a.note(29210, false);
+    a.note(29210, true);
+    assert!(a.resend().is_empty());
+    // Not sent where another answered "unknown": still tried again.
+    let mut a = calls::Attempts::default();
+    a.note(29210, false);
+    a.note(29211, true);
+    assert_eq!(a.resend(), vec![29210]);
+}

@@ -4,14 +4,17 @@
 use super::*;
 
 impl SiteManager {
-    /// Mints a token valid for `ttl`, giving the machine `name` (if set) and `tags`.
+    /// Mints a token valid for `ttl`, giving the machine `name` (if set) and `tags`
+    /// (checked as [`set_tags`](Self::set_tags) checks them: the machine gets them as
+    /// it enrols, with no other check on the way). `InvalidInput` for a bad tag.
     pub fn mint_token(
         &self,
         name: Option<String>,
         tags: BTreeMap<String, String>,
         ttl: Duration,
     ) -> io::Result<(String, TokenRecord)> {
-        let t = Token::new(&self.ca_fingerprint(), self.0.cfg.public_urls.clone())?;
+        check_tags(&tags)?;
+        let t = Token::new(&self.ca_fingerprint(), self.public_urls())?;
         let now = wire::now_ms();
         let rec = TokenRecord {
             id: t.id_hex(),
@@ -88,7 +91,14 @@ impl SiteManager {
             if !token::same(&mac, &token::mac(&secret, "device", &spki, &ca_spki)) {
                 return Err(err("the token's proof didn't match"));
             }
-            rec.used_by = Some(idn_open_protocol::trust::pki::fingerprint(&spki));
+            let fp = idn_open_protocol::trust::pki::fingerprint(&spki);
+            // On the application's revoked list (kept for good): the machine would be
+            // enrolled and then refused at every link. Refused here instead, the token
+            // left unused (nothing of this write is kept).
+            if keep_revoked && w.get(sidecar::REVOKED, fp.as_str())?.is_some() {
+                return Err(err("this machine was revoked"));
+            }
+            rec.used_by = Some(fp);
             w.insert(
                 TOKENS,
                 id.as_str(),
@@ -399,6 +409,21 @@ impl SiteManager {
         }
     }
 
+    /// A machine whose join was withdrawn after its approval (§E.10.4: it declined the
+    /// certificate). Its approval may have taken a record back that was left or revoked
+    /// ([`machine_joined`](Self::machine_joined)); with no other certificate of the site
+    /// still active it is not on the site, so an active record is marked left again
+    /// ([`machine_left`](Self::machine_left)). One with another active certificate (it
+    /// joined again beside one it still holds) is left as it is.
+    pub(crate) fn machine_withdrawn(&self, fp: &str) {
+        if self.0.authority.has_active_certificate(fp) {
+            return;
+        }
+        if self.machine(fp).is_some_and(|m| !m.left && !m.revoked) {
+            self.machine_left(fp);
+        }
+    }
+
     /// The site's name as machines show it: the name the site is announced by on the LAN
     /// (this machine's name), so a machine joined by token shows the name it would show
     /// on finding the site there. A sidecar, never on a LAN (its machine's name is a
@@ -557,19 +582,7 @@ impl SiteManager {
     /// pushed by tag follow them, and what it sends from now on carries them; items already
     /// waiting keep the tags they arrived with (idn-site-manager.md §SM.6.2).
     pub async fn set_tags(&self, fp: &str, tags: BTreeMap<String, String>) -> io::Result<()> {
-        for (k, v) in &tags {
-            let ok = |x: &str| {
-                !x.is_empty()
-                    && x.len() <= 64
-                    && x.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-            };
-            if !ok(k) || !ok(v) {
-                return Err(idn_common::err::invalid_input(
-                    "a tag's key and value: letters, digits, -, _ and . (64 at most)",
-                ));
-            }
-        }
+        check_tags(&tags)?;
         self.update_machine(fp, |m| m.tags = tags)?
             .ok_or_else(|| idn_common::err::invalid_input("no such machine"))?;
         self.publish_status(fp);
@@ -625,6 +638,24 @@ pub(crate) fn hello_name(hello: &serde_json::Value) -> Option<String> {
         .map(|n| n.trim().chars().filter(|c| !c.is_control()).take(64).collect::<String>())
         .map(|n| n.trim().to_owned())
         .filter(|n| !n.is_empty())
+}
+
+/// A machine's tags as the site takes them (§SM.6.2): each key and value letters, digits,
+/// `-`, `_` and `.`, 64 at most. `InvalidInput` otherwise.
+fn check_tags(tags: &BTreeMap<String, String>) -> io::Result<()> {
+    let ok = |x: &str| {
+        !x.is_empty()
+            && x.len() <= 64
+            && x.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    };
+    if tags.iter().all(|(k, v)| ok(k) && ok(v)) {
+        Ok(())
+    } else {
+        Err(idn_common::err::invalid_input(
+            "a tag's key and value: letters, digits, -, _ and . (64 at most)",
+        ))
+    }
 }
 
 /// The most bytes a join item may take on the wire (header included), read before the

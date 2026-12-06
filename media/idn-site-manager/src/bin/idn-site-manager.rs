@@ -378,8 +378,13 @@ async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io:
     .await?;
     // The site password set once the store has put the folder back (on Postgres, a
     // restored database's files would otherwise overwrite it), and sent to the store.
+    // A password refused (too short) is said, not a reason to stop, as the full Site
+    // Manager: a container would only start again and again.
     if let Some(pw) = idn_site_manager::env_site_password() {
-        sm.set_admin_password(&pw)?;
+        match sm.set_admin_password(&pw) {
+            Ok(()) => idn_open_protocol::log::log("site password set"),
+            Err(e) => idn_open_protocol::log::log(&format!("site password not taken: {e}")),
+        }
     }
     closed_probe(&sm);
     idn_open_protocol::log::log(&format!(
@@ -720,6 +725,9 @@ mod tenants {
                 revocations_first: e.revocations_first,
                 voice: false,
             }),
+            // Never the process's DDNS updater: a tenant's names are its own business.
+            ddns: None,
+            tunnel: None,
             // The tenant's own, never `IDN_SNAPSHOT_DIR` (shared by every tenant).
             snapshot_dirs: e.snapshot_dirs.clone(),
             store_schema: e

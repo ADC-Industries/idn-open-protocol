@@ -472,7 +472,13 @@ impl Authority {
             return wrong(s);
         };
         let others: Vec<u64> = ids.iter().copied().filter(|i| *i != used).collect();
-        self.code_matched(used, &others)?;
+        if !self.code_matched(used, &others)? {
+            crate::log::log(&format!(
+                "trust: {} ({}) typed join code {used}, used meanwhile by another device",
+                w.name, w.fp
+            ));
+            return proto::send(s, &state("code_expired").to_xml());
+        }
         crate::log::log(&format!(
             "trust: {} ({}) typed join code {used}",
             w.name, w.fp
@@ -706,7 +712,33 @@ impl Authority {
             }
             revoked
         };
-        if revoked {
+        // Registered first, then sent the current CRL outside the state lock. A newer
+        // CRL pushed in between may arrive first; devices ignore the older number.
+        // Checked again under the lock that lists it online, the one a revocation takes:
+        // one between the check above and here would find no session to close, and this
+        // one would stay open (as `node_stream` does).
+        let registered = if revoked {
+            None
+        } else {
+            tls.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))?;
+            let w = Arc::new(Mutex::new(tls.try_clone()?));
+            let mut st = self.0.state.lock_ok();
+            let revoked_now = st.denied.contains(&info.fingerprint)
+                || st
+                    .devices
+                    .iter()
+                    .any(|r| r.info.serial == info.serial && r.revoked);
+            if revoked_now {
+                None
+            } else {
+                let id = st.next_conn;
+                st.next_conn += 1;
+                st.online.push((info.fingerprint.clone(), id, w.clone()));
+                let crl = format!(r#"<idn_crl crl="{}"/>"#, b64(&st.crl_der));
+                Some((w, id, crl))
+            }
+        };
+        let Some((w, conn_id, crl)) = registered else {
             // Inside TLS, so the notice is authentic; flushed before closing (lab X-t4).
             let _ = proto::send(&mut tls, "<idn_revoked/>");
             let _ = tls.shutdown(std::net::Shutdown::Write);
@@ -714,17 +746,6 @@ impl Authority {
             let _ = tls.set_read_timeout(Some(Duration::from_secs(2)));
             while matches!(tls.read(&mut b), Ok(n) if n > 0) {}
             return Ok(());
-        }
-        tls.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))?;
-        let w = Arc::new(Mutex::new(tls.try_clone()?));
-        // Registered first, then sent the current CRL outside the state lock. A newer
-        // CRL pushed in between may arrive first; devices ignore the older number.
-        let (conn_id, crl) = {
-            let mut st = self.0.state.lock_ok();
-            let id = st.next_conn;
-            st.next_conn += 1;
-            st.online.push((info.fingerprint.clone(), id, w.clone()));
-            (id, format!(r#"<idn_crl crl="{}"/>"#, b64(&st.crl_der)))
         };
         let address = raw.peer_addr().map(|a| a.ip()).ok();
         let r = (|| -> io::Result<()> {
@@ -882,6 +903,7 @@ impl Authority {
                                 info: info.clone(),
                                 address,
                                 port,
+                                tcp: matches!(m.attr("tcp"), Some("1" | "true")),
                             };
                             self.0.state.lock_ok().endpoints.insert(conn_id, e.clone());
                             self.directory_changed(vec![e.element()], conn_id);

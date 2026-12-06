@@ -34,6 +34,13 @@ pub const OP_SCREEN: u8 = 13;
 /// offer (`idn.link.offer`), the machine's address to punch towards (`idn.link.punch`)
 /// and how its last QUIC attempt went (`idn.link.result`). JSON payloads.
 pub const OP_LINK: u8 = 14;
+/// A fetch of a large file from the other side (idn-link.md §L.9.2): its payload the
+/// `<idn_fetch id=… offset=… version=…/>` of idn-extensions.md §E.12.5; the answer, then
+/// `<idn_file size=… version=… name=…/>`'s bytes from `offset`. Not stored.
+pub const OP_FETCH: u8 = 15;
+/// A live stream to a service (idn-link.md §L.9.3): `kind` the service, the payload JSON;
+/// once answered `ST_OK`, raw bytes both ways until either side ends it. Not stored.
+pub const OP_STREAM: u8 = 16;
 
 /// Stored (or answered) as asked.
 pub const ST_OK: u8 = 0;

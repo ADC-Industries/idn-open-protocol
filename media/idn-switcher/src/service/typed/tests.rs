@@ -140,6 +140,7 @@ fn samples() -> Vec<(&'static str, Value)> {
             json!({"tiles": [{"kind": "program", "rect": [0.0, 0.0, 1.0, 0.5]}, {"kind": "scene", "id": 9, "rect": [0.0, 0.5, 0.25, 0.25], "label": false, "tally": true}]}),
         ),
         ("multiview", json!({"output": true})),
+        ("publish_program", json!({"on": false})),
         ("remove_input", json!({"id": 9})),
         ("rename_input", json!({"id": "Cam 1", "label": "Camera 1"})),
         ("audio_offset", json!({"id": 1, "ms": 40})),

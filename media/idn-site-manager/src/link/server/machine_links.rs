@@ -5,6 +5,9 @@
 
 use super::*;
 
+/// How often the Site Manager measures a link's round trip.
+const RTT_EVERY: Duration = Duration::from_secs(10);
+
 impl SiteManager {
     /// A link, either transport: joining, or an enrolled machine.
     pub async fn link(&self, link: Link) {
@@ -148,6 +151,7 @@ impl SiteManager {
             quic_via: said("quic_via")
                 .filter(|v| !on_ws && ["direct", "punched"].contains(&v.as_str())),
             quic_error: said("quic_error").filter(|_| on_ws),
+            rtt_ms: None,
         };
         // A machine connected twice (a reconnect racing the old link): the newer wins.
         static LINKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -169,9 +173,12 @@ impl SiteManager {
         }
         self.emit(Event::Online(fp.clone()));
         tokio::spawn(self.clone().deliver_down(fp.clone(), link.clone()));
+        // Its files offered and not yet fetched, fetched while it is online (idn-link.md §L.9.2).
+        tokio::spawn(self.clone().follow_files(fp.clone(), link.clone()));
         if on_ws {
             tokio::spawn(self.clone().offer_quic(link.clone()));
         }
+        tokio::spawn(self.clone().measure_rtt(fp.clone(), link.clone(), me_id));
         // On the WebSocket, a link that has said nothing for longer than the machine's
         // pings allow is dead (a machine cut off: TCP would hold it for many minutes).
         // QUIC finds that itself (its idle timeout, `IDN_LINK_IDLE_S`).
@@ -213,6 +220,18 @@ impl SiteManager {
                     drop(permit);
                     let session = String::from_utf8_lossy(&first.payload).into_owned();
                     me.relay_screen(&fp, session, r).await;
+                    return;
+                }
+                // A live stream to a site service (idn-link.md §L.9.3): bytes both ways.
+                if first.op == wire::OP_STREAM {
+                    drop(permit);
+                    me.machine_stream(&fp, first, s, r).await;
+                    return;
+                }
+                // A fetch of a file offered to the machine (idn-link.md §L.9.2).
+                if first.op == wire::OP_FETCH {
+                    drop(permit);
+                    me.serve_file(&fp, s, r, &first).await;
                     return;
                 }
                 if !storable(first.op) {
@@ -444,6 +463,12 @@ impl SiteManager {
         for (i, it) in items.into_iter().enumerate() {
             if !wire::valid_kind(&it.kind) {
                 statuses[i] = wire::ST_REFUSED;
+                continue;
+            }
+            // A large file offered (idn-link.md §L.9.2): kept and fetched; its event is
+            // stored once the file is here whole.
+            if it.op == wire::OP_FILE && it.kind == idn_link::files::KIND {
+                statuses[i] = self.file_offered(fp, &it).await;
                 continue;
             }
             let values = it.op == wire::OP_VALUES;
@@ -762,6 +787,39 @@ impl SiteManager {
     /// Sends a WebSocket link the offer, and again whenever it changes, while it lasts.
     /// One that didn't get through (a stalled stream, a slow machine) is said and sent
     /// again at the next change, or after `retry_s` if nothing changes first.
+    /// The link's round trip, by a ping of the Site Manager's own every [`RTT_EVERY`]
+    /// (answered by the machine at once), kept in its `online` while this link is the
+    /// machine's (lab N32).
+    pub(super) async fn measure_rtt(self, fp: String, link: Link, id: u64) {
+        loop {
+            let t0 = std::time::Instant::now();
+            let r = tokio::time::timeout(Duration::from_secs(15), async {
+                let (mut s, mut r) = link.open().await?;
+                wire::write_item(&mut s, &Item::new(wire::OP_PING, "idn.ping", Vec::new())).await?;
+                tokio::io::AsyncWriteExt::shutdown(&mut s).await?;
+                wire::read_answer(&mut r).await
+            })
+            .await;
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            {
+                let mut on = self.0.online.lock_ok();
+                match on.get_mut(&fp) {
+                    Some((_, o, me)) if *me == id => {
+                        if let Ok(Ok(_)) = r {
+                            o.rtt_ms = Some((ms * 10.0).round() / 10.0);
+                        }
+                    }
+                    // Replaced or gone: done.
+                    _ => return,
+                }
+            }
+            tokio::select! {
+                _ = link.closed() => return,
+                _ = tokio::time::sleep(RTT_EVERY) => {}
+            }
+        }
+    }
+
     pub(super) async fn offer_quic(self, link: Link) {
         let mut changes = self.0.offers.subscribe();
         let mut said: Option<String> = None;

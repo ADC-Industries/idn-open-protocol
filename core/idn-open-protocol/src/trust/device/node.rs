@@ -453,8 +453,8 @@ fn run_node(weak: std::sync::Weak<Enrollment>, events: std::sync::mpsc::Receiver
                 {
                     crate::node::clock::heard(&c);
                 }
-                if let Some(port) = *e.endpoint.lock_ok() {
-                    node.send(Element::new("endpoint").with_attr("port", &port.to_string()));
+                if let Some(m) = e.endpoint_announcement("endpoint") {
+                    node.send(m);
                 }
                 if e.directory.lock_ok().is_some() {
                     node.send(Element::new("directory"));

@@ -101,6 +101,10 @@ pub struct Ffmpeg {
     /// The CPU's encoder of each codec it has (OpenH264 or libx264, Kvazaar, SVT-AV1),
     /// for outputs whose processor is the CPU ([`Ffmpeg::for_output`]).
     cpu_encoders: Vec<(Codec, Backend)>,
+    /// A file or stream output with no GPU encoder for its codec (or one that won't
+    /// open) takes the CPU's (switcher streams and recordings on a machine without one);
+    /// off on a machine set to the GPU (§N.13).
+    cpu_fallback: bool,
     decoders: Vec<Codec>,
     /// The program's choice (or `IDN_DECODER`); `None`: the machine's ([`Ffmpeg::decoding`]).
     decode: Option<DecoderChoice>,
@@ -189,6 +193,7 @@ impl Ffmpeg {
             cuda: self.cuda.clone(),
             cpu: self.cpu,
             cpu_encoders: self.cpu_encoders.clone(),
+            cpu_fallback: self.cpu_fallback,
             decoders: self.decoders.clone(),
             decode: Some(choice),
             hw_decode: self.hw_decode.clone(),

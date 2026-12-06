@@ -90,6 +90,8 @@ pub struct DirEntry {
     pub admin: bool,
     /// Where its channel endpoint listens.
     pub address: SocketAddr,
+    /// It also listens on TCP, with the same port number (§E.12.8).
+    pub tcp: bool,
 }
 
 impl DirEntry {
@@ -102,6 +104,7 @@ impl DirEntry {
             kind: e.attr("kind").unwrap_or("app").to_owned(),
             admin: e.attr("admin") == Some("true"),
             address: SocketAddr::new(ip, port),
+            tcp: matches!(e.attr("tcp"), Some("1" | "true")),
         })
     }
 }
@@ -212,7 +215,8 @@ pub struct Enrollment {
     /// The identity for `link/1` mode `open` built from this device's key (§E.11.4).
     open_identity: std::sync::OnceLock<Arc<crate::link::Identity>>,
     /// The channel endpoint port to announce to the authority (§E.12.2), once set.
-    endpoint: Mutex<Option<u16>>,
+    /// With whether it listens on TCP too (§E.12.8).
+    endpoint: Mutex<Option<(u16, bool)>>,
     /// The directory of channel endpoints, by fingerprint; `None` until asked for.
     directory: Mutex<Option<BTreeMap<String, DirEntry>>>,
     /// The site's device count, as its authority said with the directory (§E.12.2).

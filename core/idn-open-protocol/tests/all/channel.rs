@@ -36,6 +36,10 @@ impl Handler for App {
             "test.echo" => Reply::Ok([from.kind.as_bytes(), b":", &payload].concat()),
             "test.fail" => Reply::Error("it broke".into()),
             "test.deny" => Reply::Refused,
+            "test.slow" => {
+                std::thread::sleep(Duration::from_millis(1500));
+                Reply::Ok(Vec::new())
+            }
             _ => Reply::Unknown,
         }
     }
@@ -78,6 +82,15 @@ fn app(site: &Site, tag: &str) -> Arc<App> {
 fn sees(ch: &Channel, fp: &str) {
     let ok = wait_until(WAIT, || ch.devices().iter().any(|d| d.fingerprint == fp));
     assert!(ok, "{fp} not in the directory: {:?}", ch.devices());
+}
+
+/// [`sees`], with its TCP listener announced (it may come a moment after the endpoint):
+/// for a channel that is TCP only.
+fn sees_tcp(ch: &Channel, fp: &str) {
+    let ok = wait_until(WAIT, || {
+        ch.devices().iter().any(|d| d.fingerprint == fp && d.tcp)
+    });
+    assert!(ok, "{fp}'s TCP not in the directory: {:?}", ch.devices());
 }
 
 #[test]
@@ -494,4 +507,358 @@ fn a_device_with_two_endpoints() {
         std::fs::read(aa.inbox.join("note.ok")).unwrap(),
         b"from the program"
     );
+}
+
+/// Where UDP is blocked (§E.12.8): a device that can only reach out over TCP talks to the
+/// other over TCP (TLS 1.3 and yamux) with the same messages, answers and files, and the
+/// other answers over the same connection.
+#[test]
+fn over_tcp_where_udp_is_blocked() {
+    let site = site("chan-tcp", Some("hall"));
+    let (ea, eb) = (site.member("ta (App)"), site.member("tb (App)"));
+    let (aa, ab) = (app(&site, "ta"), app(&site, "tb"));
+    let a = Channel::start(
+        ChannelConfig {
+            tcp_only: true,
+            ..ChannelConfig::new(ea.clone())
+        },
+        aa.clone(),
+    )
+    .unwrap();
+    let b = Channel::start(ChannelConfig::new(eb.clone()), ab.clone()).unwrap();
+    assert_eq!(b.tcp_port(), Some(b.port()), "TCP on the UDP port's number");
+    let (fa, fb) = (ea.fingerprint(), eb.fingerprint());
+    sees_tcp(&a, &fb);
+    sees(&b, &fa);
+    // The directory says B listens on TCP too (`tcp="1"`).
+    let d = a.devices().into_iter().find(|d| d.fingerprint == fb).unwrap();
+    assert!(d.tcp, "{d:?}");
+
+    // A message.
+    a.send(&fb, "stage.message", b"over tcp").unwrap();
+    wait_for("B's app hears A's message over TCP", WAIT, || {
+        ab.seen
+            .lock_ok()
+            .iter()
+            .any(|s| s == "ta (App) stage.message over tcp")
+    });
+    assert_eq!(a.transports(&fb), ["tcp"]);
+
+    // Requests and each status.
+    let t = Duration::from_secs(5);
+    assert_eq!(
+        a.request(&fb, "test.echo", b"x", t).unwrap(),
+        Reply::Ok(b"app:x".to_vec())
+    );
+    assert_eq!(
+        a.request(&fb, "test.fail", b"", t).unwrap(),
+        Reply::Error("it broke".into())
+    );
+    assert_eq!(a.request(&fb, "test.deny", b"", t).unwrap(), Reply::Refused);
+    assert_eq!(
+        a.request(&fb, "test.other", b"", t).unwrap(),
+        Reply::Unknown
+    );
+    // B answers back over the same connection: it tells A's endpoint by its port, as
+    // over QUIC (the duplicate rule across both transports).
+    assert_eq!(
+        b.request(&fa, "test.echo", b"back", t).unwrap(),
+        Reply::Ok(b"app:back".to_vec())
+    );
+    assert_eq!(b.transports(&fa), ["tcp"]);
+
+    // A file cut off midway, then resumed from there.
+    let src_dir = site.dir.join("tcp-src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let src = src_dir.join("service.mp4");
+    let data: Vec<u8> = (0..4_000_000u32)
+        .map(|i| i.wrapping_mul(2_654_435_761) as u8)
+        .collect();
+    std::fs::write(&src, &data).unwrap();
+    ab.files.lock_ok().push(("video-1".into(), src.clone()));
+    let dest = site.dir.join("tcp-dest").join("service.mp4");
+    let mut cut = CutAfter {
+        inner: PathSink::new(&dest),
+        left: 1_000_000,
+    };
+    assert!(a.fetch(&fb, "video-1", &mut cut, &mut |_, _| {}).is_err());
+    let mut sink = PathSink::new(&dest);
+    assert_eq!(sink.held().unwrap().map(|(n, _)| n), Some(1_000_000));
+    let mut first = None;
+    let info = a
+        .fetch(&fb, "video-1", &mut sink, &mut |have, _| {
+            first.get_or_insert(have);
+        })
+        .unwrap();
+    assert!(first.unwrap() > 1_000_000, "resumed, not restarted");
+    assert_eq!(info.size, data.len() as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), data);
+    // The holder hears the whole file was taken (yamux has no acknowledgement of a
+    // stream's end: the fetcher's byte and end say it).
+    let whole = format!("served video-1 to ta (App) done {}", data.len());
+    assert!(
+        wait_until(WAIT, || ab.seen.lock_ok().contains(&whole)),
+        "{:?}",
+        ab.seen.lock_ok()
+    );
+
+    // A push: B fetches the file back over the connection the offer came on.
+    let dir = site.dir.join("tcp-push");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ok = dir.join("slides.ok");
+    std::fs::write(&ok, b"over tcp").unwrap();
+    assert_eq!(a.push(&fb, "s1", &ok, t).unwrap(), Reply::Ok(Vec::new()));
+    wait_for("the pushed slides received over TCP", WAIT, || {
+        ab.seen
+            .lock_ok()
+            .iter()
+            .any(|s| s == "received slides.ok true")
+    });
+    assert_eq!(
+        std::fs::read(ab.inbox.join("slides.ok")).unwrap(),
+        b"over tcp"
+    );
+    assert!(
+        wait_until(WAIT, || aa
+            .seen
+            .lock_ok()
+            .iter()
+            .any(|s| s == "served s1 to tb (App) done 8")),
+        "{:?}",
+        aa.seen.lock_ok()
+    );
+    assert_eq!(a.transports(&fb), ["tcp"], "still the one connection");
+}
+
+/// A request with no answer in time on a live connection (a slow application): the
+/// connection stays (only a dead one is closed, lab F8), over QUIC and over TCP.
+#[test]
+fn a_slow_answer_keeps_a_live_connection() {
+    let site = site("chan-slow", Some("hall"));
+    let (ea, eb) = (site.member("sa (App)"), site.member("sb (App)"));
+    let b = Channel::start(ChannelConfig::new(eb.clone()), app(&site, "sb")).unwrap();
+    let fb = eb.fingerprint();
+    for tcp_only in [false, true] {
+        let a = Channel::start(
+            ChannelConfig {
+                tcp_only,
+                ..ChannelConfig::new(ea.clone())
+            },
+            app(&site, "sa"),
+        )
+        .unwrap();
+        sees(&a, &fb);
+        let t = Duration::from_secs(5);
+        assert!(matches!(a.request(&fb, "test.echo", b"", t), Ok(Reply::Ok(_))));
+        let before = a.transports(&fb);
+        let e = a
+            .request(&fb, "test.slow", b"", Duration::from_millis(300))
+            .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(a.transports(&fb), before, "tcp_only {tcp_only}: still connected");
+        assert!(matches!(a.request(&fb, "test.echo", b"", t), Ok(Reply::Ok(_))));
+        drop(a);
+    }
+    drop(b);
+}
+
+/// Back to QUIC once it answers (§E.12.8): a TCP connection in use is checked over QUIC
+/// every `tcp_retry`; QUIC takes over, and a fetch running over TCP meanwhile finishes.
+#[test]
+fn back_to_quic_once_it_answers() {
+    let site = site("chan-back", Some("hall"));
+    let (ea, eb) = (site.member("qa (App)"), site.member("qb (App)"));
+    let (aa, ab) = (app(&site, "qa"), app(&site, "qb"));
+    let a = Channel::start(
+        ChannelConfig {
+            tcp_only: true,
+            tcp_retry: Duration::from_secs(1),
+            ..ChannelConfig::new(ea.clone())
+        },
+        aa,
+    )
+    .unwrap();
+    // (Files sent at 4 MB/s: the fetch below runs for 2 s.)
+    let b = Channel::start(
+        ChannelConfig {
+            max_rate: Some(4_000_000),
+            ..ChannelConfig::new(eb.clone())
+        },
+        ab.clone(),
+    )
+    .unwrap();
+    let (fa, fb) = (ea.fingerprint(), eb.fingerprint());
+    sees(&a, &fb);
+    sees(&b, &fa);
+    sees_tcp(&a, &fb);
+    let t = Duration::from_secs(5);
+    assert_eq!(
+        a.request(&fb, "test.echo", b"x", t).unwrap(),
+        Reply::Ok(b"app:x".to_vec())
+    );
+    assert_eq!(a.transports(&fb), ["tcp"]);
+
+    // UDP gets through again while a fetch runs over TCP.
+    let src_dir = site.dir.join("back-src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let src = src_dir.join("big.bin");
+    let data: Vec<u8> = (0..8_000_000u32)
+        .map(|i| i.wrapping_mul(2_654_435_761) as u8)
+        .collect();
+    std::fs::write(&src, &data).unwrap();
+    ab.files.lock_ok().push(("big-1".into(), src));
+    let dest = site.dir.join("back-dest").join("big.bin");
+    let mut sink = PathSink::new(&dest);
+    let a = std::sync::Arc::new(a);
+    let mut switched = false;
+    let info = a
+        .fetch(&fb, "big-1", &mut sink, &mut |_, _| {
+            if !switched {
+                switched = true;
+                a.set_tcp_only(false);
+                // (After `tcp_retry`, a call tries QUIC beside the TCP connection.)
+                let (a, fb) = (a.clone(), fb.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    let _ = a.request(&fb, "test.echo", b"y", Duration::from_secs(5));
+                });
+            }
+        })
+        .unwrap();
+    assert_eq!(info.size, data.len() as u64);
+    assert_eq!(std::fs::read(&dest).unwrap(), data, "not cut by the move");
+    wait_for("A over QUIC only", WAIT, || {
+        let _ = a.request(&fb, "test.echo", b"z", t);
+        a.transports(&fb) == ["quic"]
+    });
+    wait_for("B over QUIC only", WAIT, || b.transports(&fa) == ["quic"]);
+    assert_eq!(
+        a.request(&fb, "test.echo", b"q", t).unwrap(),
+        Reply::Ok(b"app:q".to_vec())
+    );
+}
+
+/// Over TCP both ways at once (lab F9): A serves a file B fetches while A makes calls of
+/// its own to B; the two connections opened at once are one again (E.12.3), and what ran
+/// on the one closed ends at once and goes on over the other: the fetch finishes.
+#[test]
+fn over_tcp_both_ways_at_once() {
+    let site = site("chan-tcp2", Some("hall"));
+    let (ea, eb) = (site.member("wa (App)"), site.member("wb (App)"));
+    let (aa, ab) = (app(&site, "wa"), app(&site, "wb"));
+    let tcp = |e| ChannelConfig {
+        tcp_only: true,
+        ..ChannelConfig::new(e)
+    };
+    // (A serves at 10 MB/s, as in the lab.)
+    let a = Arc::new(
+        Channel::start(
+            ChannelConfig {
+                max_rate: Some(10_000_000),
+                ..tcp(ea.clone())
+            },
+            aa.clone(),
+        )
+        .unwrap(),
+    );
+    let b = Arc::new(Channel::start(tcp(eb.clone()), ab).unwrap());
+    let (fa, fb) = (ea.fingerprint(), eb.fingerprint());
+    sees_tcp(&a, &fb);
+    sees_tcp(&b, &fa);
+    let src = site.dir.join("tcp2-src");
+    std::fs::create_dir_all(&src).unwrap();
+    let data: Vec<u8> = (0..6_000_000u32)
+        .map(|i| i.wrapping_mul(2_654_435_761) as u8)
+        .collect();
+    std::fs::write(src.join("big.bin"), &data).unwrap();
+    aa.files.lock_ok().push(("big".into(), src.join("big.bin")));
+    for round in 0..5 {
+        let dest = site.dir.join(format!("tcp2-dest-{round}")).join("big.bin");
+        let t = Duration::from_secs(5);
+        let (a2, fb2) = (a.clone(), fb.clone());
+        let calls = std::thread::spawn(move || {
+            // Each answered: one caught by the duplicate close before it went out is sent
+            // again over the other connection (lab N35).
+            for i in 0..6 {
+                let kind = if i % 2 == 0 { "test.echo" } else { "test.slow" };
+                if let Err(e) = a2.request(&fb2, kind, b"a", t) {
+                    return Err(format!("{kind}: {e}"));
+                }
+            }
+            Ok(())
+        });
+        let (b2, fa2) = (b.clone(), fa.clone());
+        let fetch = std::thread::spawn(move || {
+            let _ = b2.request(&fa2, "test.echo", b"w0", t);
+            let mut sink = PathSink::new(&dest);
+            b2.fetch(&fa2, "big", &mut sink, &mut |_, _| {})
+                .map(|i| (i.size, std::fs::read(&dest).unwrap()))
+        });
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        while !fetch.is_finished() {
+            assert!(std::time::Instant::now() < end, "round {round}: the fetch hangs");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Err(e) = calls.join().unwrap() {
+            panic!("round {round}: a call failed: {e}");
+        }
+        let (size, got) = fetch
+            .join()
+            .unwrap()
+            .unwrap_or_else(|e| panic!("round {round}: not fetched: {e}"));
+        assert_eq!(size, data.len() as u64);
+        assert!(got == data, "round {round}: whole");
+        // The next round starts from no connection, both opening at once again.
+        a.close_connections(&fb);
+        b.close_connections(&fa);
+    }
+}
+
+/// `tcp = false` (§E.12.8): no TCP listener, not announced, and no TCP fallback.
+#[test]
+fn tcp_off_means_no_listener_and_no_fallback() {
+    let site = site("chan-notcp", Some("hall"));
+    let (ea, eb) = (site.member("na (App)"), site.member("nb (App)"));
+    let a = Channel::start(
+        ChannelConfig {
+            tcp_only: true,
+            ..ChannelConfig::new(ea.clone())
+        },
+        app(&site, "na"),
+    )
+    .unwrap();
+    let b = Channel::start(
+        ChannelConfig {
+            tcp: false,
+            ..ChannelConfig::new(eb.clone())
+        },
+        app(&site, "nb"),
+    )
+    .unwrap();
+    assert_eq!(b.tcp_port(), None);
+    assert!(
+        std::net::TcpStream::connect_timeout(
+            &([127, 0, 0, 1], b.port()).into(),
+            Duration::from_secs(1)
+        )
+        .is_err(),
+        "no TCP listener"
+    );
+    let (fa, fb) = (ea.fingerprint(), eb.fingerprint());
+    sees(&a, &fb);
+    sees(&b, &fa);
+    let d = a.devices().into_iter().find(|d| d.fingerprint == fb).unwrap();
+    assert!(!d.tcp, "not announced: {d:?}");
+    let d = b.devices().into_iter().find(|d| d.fingerprint == fa).unwrap();
+    assert!(d.tcp, "A's is: {d:?}");
+    let t = Duration::from_secs(5);
+    // A reaches out over TCP only: B can't be reached.
+    assert!(a.request(&fb, "test.echo", b"", t).is_err());
+    assert!(a.transports(&fb).is_empty());
+    // B (TCP off) reaches A over QUIC, never over TCP.
+    assert_eq!(
+        b.request(&fa, "test.echo", b"", t).unwrap(),
+        Reply::Ok(b"app:".to_vec())
+    );
+    assert_eq!(b.transports(&fa), ["quic"]);
 }

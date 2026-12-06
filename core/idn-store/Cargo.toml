@@ -1,6 +1,6 @@
 [package]
 name = "idn-store"
-version = "0.4.0"
+version = "0.4.7"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "IDN's one store: named tables of keys and values in transactions, over redb (the default) or an application's Postgres; snapshots and restores of it (spec/extensions/idn-store.md)"

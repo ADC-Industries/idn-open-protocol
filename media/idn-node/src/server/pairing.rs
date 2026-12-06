@@ -25,7 +25,13 @@ impl NodeCore {
     /// and handed to the carrier (now or at the next start) on a thread of its own.
     pub(super) fn take_update(self: &Arc<Self>, e: &Element) -> io::Result<()> {
         use crate::update;
-        let (m, p) = update::check_offer(&self.dir, e, Some(&self.update_track()))?;
+        let (m, p) = update::check_offer(&self.dir, e, Some(&self.update_track()))
+            .inspect_err(|err| {
+                self.log(&format!(
+                    "update {} offered by the Site Manager refused: {err}",
+                    e.attr("version").unwrap_or("")
+                ))
+            })?;
         let host = self
             .settings()
             .server

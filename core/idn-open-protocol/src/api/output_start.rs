@@ -123,16 +123,7 @@ impl Output {
             routing,
             idn_ext: Some(announced),
         };
-        if let Some(r) = &p.responder {
-            r.add(published.clone());
-        } else if let Some(l) = &p.listing {
-            l.add(published.clone());
-        }
-        // Kept registered across Discovery Server restarts; a server that is down at
-        // start-up is retried rather than failing the output.
-        let registration = p
-            .server
-            .map(|sv| crate::discovery::ds::SourceRegistration::start(sv, &published));
+        let listed = cfg.listed.then(|| announce(publisher, &published));
         let shared = Arc::new(Shared {
             captions: Mutex::new(None),
             slot: Mutex::new(None),
@@ -161,7 +152,8 @@ impl Output {
             worker: None,
             sender: sender.clone(),
             publisher: publisher.clone(),
-            _registration: registration,
+            published,
+            listed: Mutex::new(listed),
             advertiser: None,
             status: None,
             _node: p
@@ -179,7 +171,8 @@ impl Output {
                 .unwrap_or_else(|| crate::ext::ColorInfo::from_config(&cfg.color)),
         };
         out.meter = out._node.as_ref().map(|r| r.meter());
-        if let (Some(sv), true) = (p.server, p.monitoring) {
+        // (An output started unlisted has no monitoring advertisement.)
+        if let (Some(sv), true, true) = (p.server, p.monitoring, cfg.listed) {
             let a = crate::discovery::ds::Advertiser::source(
                 sv,
                 &full_name,
@@ -279,12 +272,59 @@ impl Drop for Output {
             self.full_name.clone(),
             self.sender.port(),
         );
+        let listed = self.listed.lock_ok().take();
         timed("its announcement", &mut || {
-            if let Some(r) = &publisher.0.responder {
-                r.remove(&full_name, port);
-            } else if let Some(l) = &publisher.0.listing {
-                l.remove(&full_name, port);
+            if listed.is_some() {
+                withdraw(&publisher, &full_name, port);
             }
         });
+    }
+}
+
+/// Announces `published` (mDNS or the listing, and the Discovery Server): its
+/// registration, kept across server restarts (a server that is down is retried).
+fn announce(
+    publisher: &Publisher,
+    published: &Published,
+) -> Option<crate::discovery::ds::SourceRegistration> {
+    let p = &publisher.0;
+    if let Some(r) = &p.responder {
+        r.add(published.clone());
+    } else if let Some(l) = &p.listing {
+        l.add(published.clone());
+    }
+    p.server
+        .map(|sv| crate::discovery::ds::SourceRegistration::start(sv, published))
+}
+
+/// Takes it out of mDNS or the listing (its Discovery Server registration ends when it
+/// is dropped).
+fn withdraw(publisher: &Publisher, full_name: &str, port: u16) {
+    if let Some(r) = &publisher.0.responder {
+        r.remove(full_name, port);
+    } else if let Some(l) = &publisher.0.listing {
+        l.remove(full_name, port);
+    }
+}
+
+impl Output {
+    /// Announces it (`true`) or takes it out of source lists (`false`); it keeps running
+    /// either way, receivers already connected included. See [`OutputConfig::listed`].
+    pub fn set_listed(&self, on: bool) {
+        let mut l = self.listed.lock_ok();
+        match (on, l.is_some()) {
+            (true, false) => *l = Some(announce(&self.publisher, &self.published)),
+            (false, true) => {
+                // (The registration, dropped, leaves the Discovery Server.)
+                *l = None;
+                withdraw(&self.publisher, &self.full_name, self.sender.port());
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether it is announced ([`Output::set_listed`]).
+    pub fn listed(&self) -> bool {
+        self.listed.lock_ok().is_some()
     }
 }

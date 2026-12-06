@@ -824,6 +824,67 @@ fn start_with(
         p.state.watch.linked.set(Arc::new(move || {
             w.upgrade().map(|sm| sm.link_sides()).unwrap_or_default()
         }));
+        // One rollout either way (lab N28): a machine not reporting on the LAN is offered
+        // the release over the link, held until it connects (on the link's runtime: the
+        // panel's rollout sends from threads of its own).
+        let (w, rt) = (l.sm.downgrade(), l.rt.handle().clone());
+        p.state.updates.set_link(Arc::new(
+            move |fp: &str, product: &str, version: &str, when: &str, by: &str| {
+                let sm = w.upgrade().ok_or("the link isn't running")?;
+                let _in = rt.enter();
+                match sm.offer_update(product, version, &format!("machine:{fp}"), when, by) {
+                    Ok(m) if !m.is_empty() => Ok(()),
+                    Ok(_) => Err("it isn't reporting on the LAN and isn't a machine of the link".into()),
+                    Err(e) => Err(e.to_string()),
+                }
+            },
+        ));
+        // And the link's API sends a machine reporting on the LAN there.
+        let st = Arc::downgrade(&p.state);
+        l.sm.set_lan_update(Arc::new(
+            move |asked: Option<&[String]>,
+                  skip: &[String],
+                  product: &str,
+                  version: &str,
+                  when: &str,
+                  by: &str| {
+                let Some(s) = st.upgrade() else {
+                    return Vec::new();
+                };
+                let reports = s.authority.node_reports();
+                let to: Vec<String> = reports
+                    .iter()
+                    .filter(|r| r.report.child("update").is_some())
+                    .map(|r| r.fingerprint.clone())
+                    .filter(|fp| asked.is_none_or(|a| a.contains(fp)) && !skip.contains(fp))
+                    .collect();
+                if to.is_empty() {
+                    return Vec::new();
+                }
+                let name = |fp: &str| {
+                    reports
+                        .iter()
+                        .find(|r| r.fingerprint == fp)
+                        .and_then(|r| r.report.attr("name"))
+                        .unwrap_or(fp)
+                        .to_owned()
+                };
+                // A rollout of its own (not the panel's job), each machine sent or refused
+                // alone (another carrier, the track).
+                s.updates
+                    .send_lan(&s.authority, product, version, to, when, s.port, by)
+                    .into_iter()
+                    .map(|(fp, r)| {
+                        // (Said as the link's are: without the machine's "update: ".)
+                        let r = r
+                            .map(|_| ())
+                            .map_err(|e| e.trim_start_matches("update: ").to_owned());
+                        let n = name(&fp);
+                        (fp, n, r)
+                    })
+                    .collect()
+            },
+        ));
         if let Some(m) = &p.state.mqtt {
             let (w1, w2) = (l.sm.downgrade(), l.sm.downgrade());
             m.set_link(
