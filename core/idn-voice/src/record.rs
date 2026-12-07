@@ -16,7 +16,7 @@ pub fn path(dir: &Path, id: u64) -> PathBuf {
 /// or writing stalled every channel's sound (bug run 2026-11-25).
 pub struct Recorder {
     tx: std::sync::mpsc::SyncSender<Msg>,
-    done: std::sync::mpsc::Receiver<bool>,
+    done: std::sync::mpsc::Receiver<u32>,
     start: Instant,
     pub frames: u32,
     bytes: u64,
@@ -36,10 +36,10 @@ impl Recorder {
         let p = path(dir, id);
         // (Frames waiting for the disk: at most this many, then left out.)
         let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(512);
-        // (The thread tells at its end whether its file holds frames: a file it couldn't
-        // make counted frames all the same, and a recording was listed with none; bug
-        // run B.)
-        let (done_tx, done) = std::sync::mpsc::sync_channel::<bool>(1);
+        // (The thread tells at its end how many frames its file holds, 0 when it couldn't
+        // be made or written: a file it couldn't make counted frames all the same, and a
+        // recording was listed with none.)
+        let (done_tx, done) = std::sync::mpsc::sync_channel::<u32>(1);
         std::thread::Builder::new()
             .name("idn-voice-rec".into())
             .spawn(move || {
@@ -65,11 +65,11 @@ impl Recorder {
                     Some(mut f) => f.flush().is_ok() && written > 0,
                     None => false,
                 };
-                // (Nothing in it: gone, also when its owner stopped waiting.)
+                // (Nothing in it: gone.)
                 if !kept {
                     let _ = std::fs::remove_file(&p);
                 }
-                let _ = done_tx.send(kept);
+                let _ = done_tx.send(if kept { written } else { 0 });
             })?;
         Ok(Recorder {
             tx,
@@ -96,19 +96,15 @@ impl Recorder {
         Ok(())
     }
 
-    /// Ends it: its frames written, waited for a moment at most (a replay right after
-    /// finds the whole of it).
-    pub fn finish(self) -> io::Result<u32> {
+    /// Ends it and waits until its file is written: the frames the file holds. 0 when
+    /// the file couldn't be made or written (it is gone then). This waits for the disk, so
+    /// it is never called under the hub's lock: the store's writer calls it
+    /// ([`Store::put_transmission_when_recorded`](crate::store::Store::put_transmission_when_recorded)).
+    pub fn finish(self) -> u32 {
         let _ = self.tx.try_send(Msg::Finish);
         drop(self.tx);
-        // (Not kept, the file couldn't be made or written: none, and it is gone.)
-        match self
-            .done
-            .recv_timeout(std::time::Duration::from_millis(100))
-        {
-            Ok(false) => Ok(0),
-            _ => Ok(self.frames),
-        }
+        // (A thread that ended without a word, a panic: nothing kept.)
+        self.done.recv().unwrap_or(0)
     }
 }
 
@@ -146,7 +142,7 @@ mod tests {
         r.frame(b"one").unwrap();
         r.frame(b"").unwrap();
         r.frame(&[9u8; 300]).unwrap();
-        assert_eq!(r.finish().unwrap(), 2);
+        assert_eq!(r.finish(), 2);
         let f = read(&d, 7).unwrap();
         assert_eq!(f.len(), 2);
         assert_eq!(f[0].1, b"one");
@@ -154,5 +150,17 @@ mod tests {
         assert!(f[1].0 >= f[0].0);
         remove(&d, 7);
         assert!(read(&d, 7).is_err());
+    }
+
+    #[test]
+    fn a_file_that_cant_be_made_holds_nothing() {
+        let d = idn_common::testing::TempDir::new("voice-rec-nofile");
+        // (`rec` a file, not a folder: the recording's file can't be made.)
+        std::fs::write(d.join("rec"), b"").unwrap();
+        let mut r = Recorder::create(&d, 8).unwrap();
+        r.frame(b"one").unwrap();
+        assert_eq!(r.frames, 1);
+        assert_eq!(r.finish(), 0);
+        assert!(read(&d, 8).is_err());
     }
 }

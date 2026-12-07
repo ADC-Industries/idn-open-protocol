@@ -52,11 +52,16 @@ pub struct Counts {
 }
 
 /// The reading thread, until `stop`: `rx` channels, the device's `latency` (samples).
+/// Blocks are stamped with the largest latency the receive flows in `flows` play at
+/// (a flow plays at the larger of its transmitter's and the device's), the device's
+/// while there are none.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     rings: &'static Rings,
     rx: usize,
     out: Arc<Output>,
     latency: u64,
+    flows: Arc<std::sync::Mutex<std::collections::BTreeMap<u16, idn_aoip_device::engine::RxRun>>>,
     clock: Arc<SiteClock>,
     stop: Arc<AtomicBool>,
     counts: Arc<Counts>,
@@ -66,7 +71,17 @@ pub fn spawn(
         .spawn(move || {
             idn_common::rt::audio_this_thread();
             let mut pos: Option<u64> = None;
+            let mut stamp_latency = latency;
+            let mut looked: Option<std::time::Instant> = None;
             while !stop.load(Ordering::Relaxed) {
+                // The flows' latency, looked at once a second (never waited for: the
+                // engine's thread holds the map while it receives).
+                if looked.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                    && let Ok(f) = flows.try_lock()
+                {
+                    stamp_latency = f.values().map(|r| r.latency).max().unwrap_or(latency);
+                    looked = Some(std::time::Instant::now());
+                }
                 // Until its next block is final.
                 let wait = match (clock.now(), pos) {
                     (Some(now), Some(p)) => {
@@ -105,8 +120,8 @@ pub fn spawn(
                         .flatten()
                         .fold(0.0f32, |m, x| m.max(x.abs()));
                     counts.peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
-                    // Taken `latency` before it was due here.
-                    let ts = idn_timestamp(p.saturating_sub(latency));
+                    // Taken the flows' latency before it was due here.
+                    let ts = idn_timestamp(p.saturating_sub(stamp_latency));
                     let _ = out.send_audio_at(
                         AudioBlock {
                             sample_rate: rate(),

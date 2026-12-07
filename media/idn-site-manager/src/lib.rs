@@ -212,6 +212,9 @@ pub const BACKUP_SKIP: &[&str] = &[
     backups::DEFAULT_FOLDER,
     // Voice's recordings (§SM.12): large, and written while they are made.
     "voice/rec",
+    // The link's large-file store (idn-link.md §L.9.2): transfers between machines, never
+    // the site's state, and up to gigabytes (a backup past 512 MB is refused).
+    "files",
 ];
 
 /// The panel's default port (idn-site-manager.md §SM.3.8).
@@ -408,15 +411,19 @@ impl SiteManagerPanel {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = state.clone();
-        // A release comes in pieces of up to 4 MiB (idn-site-manager.md §SM.9); a backup to restore whole, up
-        // to 64 MiB (a site's presets and templates went past the
-        // 64 KiB allowed elsewhere, and couldn't be restored).
+        // A release comes in pieces of up to 4 MiB (idn-site-manager.md §SM.9); a backup to restore whole:
+        // the largest one allowed (512 MB of files, a megabyte more for its index and
+        // sealing) as base64, with room for the rest of the JSON.
         const LARGE: &[(&str, usize)] = &[
             (
                 "/api/v1/release/",
                 idn_open_protocol::release::Store::PIECE + 64 * 1024,
             ),
-            ("/api/v1/restore", 64 << 20),
+            (
+                "/api/v1/restore",
+                (idn_open_protocol::backup::MAX_SIZE as usize + (1 << 20)).div_ceil(3) * 4
+                    + 64 * 1024,
+            ),
         ];
         // Those large bodies only in a session.
         let s3 = state.clone();

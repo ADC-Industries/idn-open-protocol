@@ -3,7 +3,7 @@ name = "idn-ffmpeg"
 description = "Hardware video encoders and decoders for the IDN Open Protocol (codec/1), through the system's FFmpeg"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.8"
+version = "0.4.9"
 edition = "2024"
 # Never published to crates.io.
 publish = false
@@ -26,9 +26,9 @@ serde_json = "1"
 # Browser viewing over WebRTC (WHEP, R.12): sans-IO, pure Rust crypto (no OpenSSL).
 # IDN Voice feeds (voice_feed.rs): a WebSocket client.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
-str0m = { version = "=0.24.1", default-features = false, features = ["rust-crypto"], optional = true }
+str0m = { version = "0.24.1", default-features = false, features = ["rust-crypto"], optional = true }
 # Pictures the GPU decoded kept there (`gpu`, §E.27): the application's wgpu device.
-wgpu = { version = "=30.0.1", optional = true }
+wgpu = { version = "30.0.1", optional = true }
 
 # Wayland screens (R.19): the desktop's screen-share portal over D-Bus (MIT); PipeWire
 # itself is loaded at run time.
@@ -38,7 +38,7 @@ wgpu = { version = "=30.0.1", optional = true }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"], optional = true }
 # (remote_desktop: keyboard and mouse onto a shared Wayland screen, R.25.)
-ashpd = { version = "=0.13.13", default-features = false, features = ["tokio", "screencast", "remote_desktop"], optional = true }
+ashpd = { version = "0.13.13", default-features = false, features = ["tokio", "screencast", "remote_desktop"], optional = true }
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"], optional = true }
 libc = "0.2"
 
@@ -47,7 +47,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Threading"] }
 # Direct3D 12 decoding on the application's device (`gpu`, §E.27): wgpu's own version.
 # (Also this computer's displays by their identity, src/screens.rs: DXGI, GDI, DisplayConfig.)
-windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Dxgi", "Win32_Graphics_Gdi", "Win32_Devices_Display"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Dxgi", "Win32_Graphics_Gdi", "Win32_Devices_Display"] }
 
 [features]
 # Everything by default. A program that only decodes files and streams (the codecs, the

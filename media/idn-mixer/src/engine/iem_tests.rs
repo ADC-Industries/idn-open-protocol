@@ -420,6 +420,30 @@ fn phones_need_a_token_and_a_place() {
         log.iter()
             .any(|l| l["user"] == "bob" && l["action"] == "iem_session_end")
     );
+    // A session moves to another address only for its own user: another token knowing
+    // the client id is refused, and the same user (a phone that roamed) moves it.
+    assert_eq!(a.keepalive().status, Status::Ok);
+    std::thread::sleep(Duration::from_millis(1100));
+    let thief = Phone::new(&c, 1);
+    assert_eq!(
+        thief.subscribe(uni, "", &tok("bob", "desk", "read")).status,
+        Status::NotAllowed
+    );
+    assert_eq!(a.keepalive().status, Status::Ok, "still alice's");
+    let roamed = Phone::new(&c, 1);
+    assert_eq!(roamed.subscribe(uni, "", &alice).status, Status::Ok);
+    assert_eq!(a.keepalive().status, Status::Unknown, "moved");
+    assert_eq!(roamed.keepalive().status, Status::Ok);
+    let log = c.audit().newest(100);
+    assert!(
+        log.iter()
+            .any(|l| l["user"] == "alice" && l["action"] == "iem_session_moved"),
+        "{log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|l| l["user"] == "bob" && l["action"] == "iem_subscribe" && l["ok"] == false)
+    );
 }
 
 /// A phone's push-to-talk arrives on its mix's talkback input, which a channel takes;

@@ -98,9 +98,10 @@ impl Shared {
     }
 
     fn set_tally(&self, program: bool, preview: bool) {
-        let changed = self.program.swap(program, Ordering::Relaxed) != program
-            || self.preview.swap(preview, Ordering::Relaxed) != preview;
-        if changed {
+        // Both swapped whatever the first says (`||` skipped the preview's).
+        let a = self.program.swap(program, Ordering::Relaxed) != program;
+        let b = self.preview.swap(preview, Ordering::Relaxed) != preview;
+        if a || b {
             self.tally_changed.store(true, Ordering::Relaxed);
         }
     }

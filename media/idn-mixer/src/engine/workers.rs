@@ -860,9 +860,11 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
     for _ in 0..depth {
         let _ = to_clock.try_send(vec![vec![0f32; bs]; outputs]);
     }
-    {
+    // Joined when the clock stops, so the desk's output (in `Shared`) goes before the
+    // publisher when the console drops.
+    let out_thread = {
         let sh = sh.clone();
-        let _ = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("idn-mixer-out".into())
             .spawn(move || {
                 while let Ok(block) = from_clock.recv() {
@@ -879,8 +881,9 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
                         None,
                     );
                 }
-            });
-    }
+            })
+            .ok()
+    };
     // Blocks in a row that started a period or more late, and how many make 100 ms.
     let mut behind = 0u32;
     let behind_limit = (0.1 * rate()) as u32 / bs as u32;
@@ -1076,6 +1079,11 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
         }
         behind = if took > period { behind + 1 } else { 0 };
         k += 1;
+    }
+    // The output thread ends once its channel closes, with the blocks in hand sent.
+    drop(to_out);
+    if let Some(t) = out_thread {
+        let _ = t.join();
     }
 }
 

@@ -2,6 +2,35 @@
 
 use super::*;
 
+/// At most this many snapshots, and as many presets: a new name past it is refused (saving
+/// over one kept stays allowed). Each holds the whole desk and every save rewrites the
+/// file, so an OSC sender saving new names in a loop must not grow it without end.
+pub const MAX_SNAPSHOTS: usize = 256;
+/// A snapshot's or preset's name: at most this many characters.
+pub const MAX_SNAPSHOT_NAME: usize = 64;
+
+/// Checks a name to be saved in `map`: not empty; a new one also not too long and not
+/// past the limit.
+pub(super) fn check_new<V>(
+    map: &BTreeMap<String, V>,
+    name: &str,
+    what: &str,
+) -> Result<(), String> {
+    if name.is_empty() {
+        return Err(format!("a {what} needs a name"));
+    }
+    if map.contains_key(name) {
+        return Ok(());
+    }
+    if name.chars().count() > MAX_SNAPSHOT_NAME {
+        return Err(format!("a {what} name: at most {MAX_SNAPSHOT_NAME} characters"));
+    }
+    if map.len() >= MAX_SNAPSHOTS {
+        return Err(format!("at most {MAX_SNAPSHOTS} {what}s: delete one first"));
+    }
+    Ok(())
+}
+
 impl Console {
     /// Puts preset `name` on channel `n` (its processing; name, input, fader, pan, sends
     /// and routing stay). On a linked pair's second: on the pair (its first).
@@ -23,9 +52,7 @@ impl Console {
     /// Saves channel `n`'s processing as preset `name` (§M.11).
     pub fn preset_save(&self, name: &str, n: usize) -> Result<(), String> {
         let name = name.trim();
-        if name.is_empty() {
-            return Err("a preset needs a name".into());
-        }
+        check_new(&*self.shared.presets.lock_ok(), name, "preset")?;
         store_states(&self.shared, true);
         let s = self.settings();
         // (A pair's second: the pair's, its plugins being on the first.)
@@ -74,9 +101,8 @@ impl Console {
     /// Saves the desk as snapshot `name`; with `include_iem`, its IEM mixes and marks
     /// too (§M.26), recalled with it; without, a recall leaves the desk's.
     pub fn snapshot_save_with(&self, name: &str, include_iem: bool) -> Result<(), String> {
-        if name.trim().is_empty() {
-            return Err("a snapshot needs a name".into());
-        }
+        let name = name.trim();
+        check_new(&*self.shared.snapshots.lock_ok(), name, "snapshot")?;
         store_states(&self.shared, true);
         let mut s = self.settings();
         // The X32 is the desk's, not a snapshot's (§M.23.1).
@@ -88,9 +114,9 @@ impl Console {
         self.shared
             .snapshots
             .lock_ok()
-            .insert(name.trim().to_owned(), s);
+            .insert(name.to_owned(), s);
         self.save_snapshots()?;
-        self.set_snapshot(name.trim());
+        self.set_snapshot(name);
         self.changed();
         Ok(())
     }

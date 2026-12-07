@@ -347,6 +347,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
                 args.rx,
                 out,
                 latency,
+                engine.rx.clone(),
                 clock.clone(),
                 stop.clone(),
                 in_counts.clone(),

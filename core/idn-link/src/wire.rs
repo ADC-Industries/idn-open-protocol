@@ -194,8 +194,16 @@ pub async fn read_answer(r: &mut (impl AsyncRead + Unpin)) -> io::Result<(u8, Ve
     if n > MAX_PAYLOAD {
         return Err(bad("answer too large"));
     }
-    let mut p = vec![0u8; n];
-    r.read_exact(&mut p).await?;
+    // Grown as it comes, as an item's payload is: a peer that claims 16 MB and stalls
+    // doesn't pin that much per stream.
+    let mut p = Vec::with_capacity(n.min(64 << 10));
+    (&mut *r).take(n as u64).read_to_end(&mut p).await?;
+    if p.len() < n {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "the answer was cut short",
+        ));
+    }
     Ok((status, p))
 }
 
@@ -211,6 +219,15 @@ mod tests {
         assert_eq!(read_item(&mut b).await.unwrap(), it);
         write_answer(&mut b, ST_OK, b"").await.unwrap();
         assert_eq!(read_answer(&mut a).await.unwrap(), (ST_OK, vec![]));
+        // An answer cut short is an error, not a short payload.
+        let (mut c, mut d) = tokio::io::duplex(1 << 10);
+        let mut head = vec![ST_OK];
+        head.extend_from_slice(&10u32.to_le_bytes());
+        head.extend_from_slice(b"abc");
+        c.write_all(&head).await.unwrap();
+        drop(c);
+        let e = read_answer(&mut d).await.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
         assert!(valid_kind("plant.silo-levels_2"));
         assert!(!valid_kind("Plant.Silo") && !valid_kind("") && !valid_kind(&"a".repeat(129)));
     }

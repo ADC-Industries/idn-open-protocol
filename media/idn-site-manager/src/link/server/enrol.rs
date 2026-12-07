@@ -72,9 +72,12 @@ impl SiteManager {
         // One new record at a time: its topic picked against the records there now.
         let _one = self.0.new_records.lock_ok();
         let keep_revoked = self.sidecar().is_some();
-        // The token checked and used up in one transaction, kept only once the machine is
-        // enrolled: one machine per token.
-        let (rec, cert, dev) = self.0.store.write(|w| {
+        // The token checked and used up in one transaction, committed before the site CA
+        // enrols the machine (whose files aren't in it): a commit that fails then has
+        // enrolled nothing, and an enrolment refused after gives the token back. One
+        // machine per token.
+        let fp = idn_open_protocol::trust::pki::fingerprint(&spki);
+        let (rec, unrevoked) = self.0.store.write(|w| {
             let mut rec: TokenRecord = w
                 .get(TOKENS, id.as_str())?
                 .and_then(|v| serde_json::from_slice(&v).ok())
@@ -91,28 +94,61 @@ impl SiteManager {
             if !token::same(&mac, &token::mac(&secret, "device", &spki, &ca_spki)) {
                 return Err(err("the token's proof didn't match"));
             }
-            let fp = idn_open_protocol::trust::pki::fingerprint(&spki);
             // On the application's revoked list (kept for good): the machine would be
             // enrolled and then refused at every link. Refused here instead, the token
             // left unused (nothing of this write is kept).
             if keep_revoked && w.get(sidecar::REVOKED, fp.as_str())?.is_some() {
                 return Err(err("this machine was revoked"));
             }
-            rec.used_by = Some(fp);
+            rec.used_by = Some(fp.clone());
             w.insert(
                 TOKENS,
                 id.as_str(),
                 serde_json::to_vec(&rec).map_err(err)?.as_slice(),
             )?;
-            let name = rec.name.clone().unwrap_or_else(|| field("name"));
-            let (cert, dev) = self.0.authority.enrol_approved(&spki, &name, "app")?;
             // Enrolled again after a revoke: no longer on the revoked list (a sidecar's
-            // list is the application's, kept for good).
-            if !keep_revoked {
-                w.remove(sidecar::REVOKED, dev.fingerprint.as_str())?;
-            }
-            Ok(((rec, secret), cert, dev))
+            // list is the application's, kept for good). Put back if the enrolment is
+            // refused.
+            let unrevoked = if keep_revoked {
+                None
+            } else {
+                w.remove(sidecar::REVOKED, fp.as_str())?
+            };
+            Ok(((rec, secret), unrevoked))
         })?;
+        let name = rec.0.name.clone().unwrap_or_else(|| field("name"));
+        let (cert, dev) = match self.0.authority.enrol_approved(&spki, &name, "app") {
+            Ok(v) => v,
+            Err(e) => {
+                // The token unused again (only if this join's mark is still on it), and
+                // the machine back on the revoked list if it was. Should that fail too,
+                // the token stays used: one machine per token holds either way.
+                let undone = self.0.store.write(|w| {
+                    let mine = w
+                        .get(TOKENS, id.as_str())?
+                        .and_then(|v| serde_json::from_slice::<TokenRecord>(&v).ok())
+                        .filter(|t| t.used_by.as_deref() == Some(fp.as_str()));
+                    if let Some(mut t) = mine {
+                        t.used_by = None;
+                        w.insert(
+                            TOKENS,
+                            id.as_str(),
+                            serde_json::to_vec(&t).map_err(err)?.as_slice(),
+                        )?;
+                    }
+                    if let Some(v) = &unrevoked {
+                        w.insert(sidecar::REVOKED, fp.as_str(), v.as_slice())?;
+                    }
+                    Ok(())
+                });
+                if let Err(u) = undone {
+                    idn_open_protocol::log::log(&format!(
+                        "site manager: token {id} left used after a refused enrolment: {u}"
+                    ));
+                }
+                return Err(e);
+            }
+        };
         let now = wire::now_ms();
         let topic = self.unique_topic(&dev.name, &dev.fingerprint);
         let m = Machine {

@@ -377,9 +377,22 @@ impl State {
                         "machines have joined this site: restore only into a Site Manager that only its own machine has joined",
                     );
                 }
-                let pass = field(&r.body, "passphrase").unwrap_or_default();
-                let data = field(&r.body, "data").unwrap_or_default();
-                let r2 = idn_common::text::unbase64_r(data.trim())
+                // The body read once, its base64 borrowed from it rather than copied (up to
+                // ~700 MB): `field` would parse it whole for each field, then copy it.
+                #[derive(serde::Deserialize, Default)]
+                struct Restore<'a> {
+                    #[serde(default)]
+                    passphrase: serde_json::Value,
+                    #[serde(default, borrow)]
+                    data: std::borrow::Cow<'a, str>,
+                }
+                let body: Restore = serde_json::from_slice(&r.body).unwrap_or_default();
+                let pass = match &body.passphrase {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    _ => String::new(),
+                };
+                let r2 = idn_common::text::unbase64_r(body.data.trim())
                     .map_err(|_| std::io::Error::other("the file didn't arrive whole"))
                     .and_then(|b| idn_open_protocol::backup::open(&b, &pass))
                     .and_then(|(m, files)| {

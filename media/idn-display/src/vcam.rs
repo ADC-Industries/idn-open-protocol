@@ -233,13 +233,18 @@ mod mf {
             unsafe {
                 let seq = &*(self.view.add(shm::OFF_SEQ) as *const AtomicU64);
                 let written = &*(self.view.add(shm::OFF_WRITTEN) as *const AtomicU64);
-                seq.fetch_add(1, Ordering::AcqRel);
+                // Odd while writing, set rather than counted: a writer killed mid-picture
+                // leaves it odd, and the next one (the same mapping, kept open by the
+                // camera) would otherwise flip what odd means.
+                let odd = seq.load(Ordering::Relaxed) | 1;
+                seq.store(odd, Ordering::Relaxed);
+                std::sync::atomic::fence(Ordering::Release);
                 let n = nv12
                     .len()
                     .min(shm::nv12_len(self.width, self.height))
                     .min(self.len - shm::HEADER);
                 std::ptr::copy_nonoverlapping(nv12.as_ptr(), self.view.add(shm::HEADER), n);
-                seq.fetch_add(1, Ordering::AcqRel);
+                seq.store(odd + 1, Ordering::Release);
                 written.store(GetTickCount64(), Ordering::Release);
             }
         }

@@ -3,7 +3,7 @@ name = "idn-site-manager-napi"
 description = "IDN Site Manager inside a Node.js process (napi-rs): spec/extensions/idn-site-manager-napi.md"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.8"
+version = "0.4.9"
 edition = "2024"
 publish = false
 

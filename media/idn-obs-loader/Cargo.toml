@@ -4,7 +4,7 @@ description = "The IDN plugin's idn_obs.dll on Windows: loads the plugin built f
 # Part of the OBS plugin as distributed (GPL, see media/idn-obs).
 license = "GPL-2.0-or-later"
 authors = ["ADC Industries"]
-version = "0.4.8"
+version = "0.4.9"
 edition = "2024"
 # Never published to crates.io.
 publish = false

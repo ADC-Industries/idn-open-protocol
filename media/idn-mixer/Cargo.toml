@@ -3,7 +3,7 @@ name = "idn-mixer"
 description = "IDN virtual mixing desk (roadmap R.16): channel strips, buses, meters and scenes on the routing matrix, as an embeddable engine"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.8"
+version = "0.4.9"
 edition = "2024"
 # Never published to crates.io.
 publish = false
@@ -22,8 +22,8 @@ socket2 = { version = "0.6.5", features = ["all"] }
 idn-audio = { path = "../idn-audio" }
 # Mackie Control surfaces (§M.6).
 midir = "0.11"
-# The strips' filters (pinned: its latest docs build failed upstream; checked here).
-fundsp = { version = "=0.23.0", default-features = false, features = ["std"] }
+# The strips' filters (0.23.x: a later minor's docs build failed upstream; checked here).
+fundsp = { version = "0.23.0", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The typed commands' JSON schema (`GET /api/v1/schema`).

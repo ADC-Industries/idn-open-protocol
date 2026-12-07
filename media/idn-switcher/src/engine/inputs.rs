@@ -789,8 +789,13 @@ pub(super) fn camera_move(sh: &Shared, camera: u32, m: crate::ptz::Move) -> Resu
     };
     if let Some(c) = sh.cameras.lock_ok().get_mut(&camera) {
         c.error = r.as_ref().err().cloned();
-        if let (Ok(()), crate::ptz::Move::Recall { preset, .. }) = (&r, m) {
-            c.last_preset = Some(preset);
+        // A move away (drive, zoom, focus, stop, home, a failed recall) leaves the
+        // preset: the next cut to it sends it again.
+        use crate::ptz::Move;
+        match (&r, m) {
+            (Ok(()), Move::Recall { preset, .. }) => c.last_preset = Some(preset),
+            (_, Move::Store { .. } | Move::AutoFocus) => {}
+            _ => c.last_preset = None,
         }
     }
     r

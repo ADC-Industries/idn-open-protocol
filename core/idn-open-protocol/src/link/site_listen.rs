@@ -184,7 +184,11 @@ impl SiteListener {
                                 &relays_per_addr,
                                 peer.ip(),
                                 MAX_TRUST_RELAYS,
-                                SITE_HANDSHAKES_PER_ADDRESS,
+                                // A live relay, held as long as its machine runs: a remote
+                                // site's machines all come from its one public address, so
+                                // the relays' own limit, not the handshakes' 8 (which shut
+                                // out a campus's ninth machine).
+                                RELAYS_PER_ADDRESS,
                             ) {
                                 Some(_held) => relay_trust(conn, up, creds).await,
                                 None => conn.close(code::REFUSED.into(), b"too many"),

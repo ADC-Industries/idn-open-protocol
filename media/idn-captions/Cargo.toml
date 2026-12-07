@@ -3,7 +3,7 @@ name = "idn-captions"
 description = "IDN captions (G2): live speech-to-text on this machine (whisper.cpp) from an IDN sound source, sent as a text-only IDN source"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.8"
+version = "0.4.9"
 edition = "2024"
 # Never published to crates.io.
 publish = false
@@ -13,8 +13,8 @@ idn-common = { path = "../../core/idn-common" }
 idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["http-client"] }
 serde_json = "1"
 sha2 = "0.11"
-whisper-rs = { version = "=0.16.0", default-features = false }
-whisper-rs-sys = "=0.15.0"
+whisper-rs = { version = "0.16.0", default-features = false }
+whisper-rs-sys = "0.15.0"
 
 # The captions worker (worker.rs): its nice value and descriptors; its priority class and standard handles.
 [target.'cfg(unix)'.dependencies]

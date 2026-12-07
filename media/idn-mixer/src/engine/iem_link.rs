@@ -1061,6 +1061,25 @@ fn subscribe(sh: &Arc<Shared>, sock: &UdpSocket, req: wire::Subscribe, from: Soc
     };
     let mut s = hub.sessions.lock_ok();
     let fresh = !s.map.contains_key(&client);
+    // A session moves to another address only for the user holding it (a phone that
+    // roamed, its token renewed): the client ids are in the state, so any other token
+    // could take a phone's sound and its talkback otherwise.
+    let moved = s
+        .map
+        .get(&client)
+        .filter(|x| x.addr != from)
+        .map(|x| (x.addr, x.who.user != who.user));
+    if moved.is_some_and(|(_, other)| other) {
+        drop(s);
+        sh.audit_iem(
+            &who,
+            "iem_subscribe",
+            client,
+            Some("this client's session is another user's"),
+        );
+        return refuse(Status::NotAllowed, "this client's session is another user's");
+    }
+    let moved = moved.map(|(addr, _)| addr);
     let was_unicast = s
         .map
         .get(&client)
@@ -1094,6 +1113,13 @@ fn subscribe(sh: &Arc<Shared>, sock: &UdpSocket, req: wire::Subscribe, from: Soc
     drop(s);
     if fresh {
         sh.audit_iem(&who, "iem_subscribe", client, None);
+    } else if let Some(old) = moved {
+        sh.audit.record(
+            &who,
+            "iem_session_moved",
+            &json!({"client": format!("{client:016x}"), "from": old.to_string()}),
+            None,
+        );
     }
     hub.reply(sock, from, client, Status::Ok, "");
     // (A new listener changes the state's list of phones.)

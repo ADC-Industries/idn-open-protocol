@@ -285,7 +285,12 @@ fn parse_tally(xml: &str) -> Option<(String, Vec<String>, Vec<String>)> {
     ))
 }
 
-/// The running desk; stops when dropped.
+/// The running desk; stops when dropped, saving the desk and finishing a recording.
+///
+/// Installs no signal handlers: an application that embeds it keeps its own shutdown
+/// handling. On SIGINT/SIGTERM the desk is also saved if the application called
+/// `idn_open_protocol::shutdown::install` or calls `shutdown::run_hooks` itself;
+/// otherwise drop the console before the process exits.
 pub struct Console {
     shared: Arc<Shared>,
     _publisher: Publisher,
@@ -300,8 +305,8 @@ pub struct Console {
     /// (§M.23.1).
     x32_watch: Option<std::thread::JoinHandle<()>>,
     cards: Option<Cards>,
-    /// Saves the desk on SIGINT/SIGTERM (a stop within a second of a
-    /// change lost it).
+    /// Saves the desk through `shutdown`'s hooks (a stop within a second of a change
+    /// lost it); `shutdown::install` is the application's choice.
     _on_stop: idn_open_protocol::shutdown::Registration,
     /// Every change, who made it and from where (`audit.jsonl` in its folder; §M.25).
     audit: Arc<idn_open_protocol::web::audit::Audit>,
@@ -996,15 +1001,7 @@ impl Console {
             let shared = Arc::downgrade(&shared);
             idn_open_protocol::shutdown::register(move || {
                 if let Some(shared) = shared.upgrade() {
-                    // A recording finished, its headers written (bug run N2-7, N3-10: the
-                    // Node's restart of its network desk, on a rate change, cut its last
-                    // seconds).
-                    let recording = shared.recorder.lock_ok().take();
-                    if let Some(r) = recording {
-                        let _ = r.stop();
-                    }
-                    store_states(&shared, false);
-                    save_desk(&shared, &mut workers::SavedDesk::default());
+                    final_save(&shared);
                 }
             })
         };
@@ -1250,6 +1247,20 @@ impl Console {
     }
 }
 
+/// On a stop (a signal through `shutdown`, or the console dropped): a recording
+/// finished, its headers written, the plugins' states and the desk saved.
+fn final_save(shared: &Shared) {
+    // A recording finished, its headers written (bug run N2-7, N3-10: the
+    // Node's restart of its network desk, on a rate change, cut its last
+    // seconds).
+    let recording = shared.recorder.lock_ok().take();
+    if let Some(r) = recording {
+        let _ = r.stop();
+    }
+    store_states(shared, false);
+    save_desk(shared, &mut workers::SavedDesk::default());
+}
+
 impl Drop for Console {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
@@ -1273,6 +1284,8 @@ impl Drop for Console {
         }
         // (Its client stops with it: the X32 forgets the subscription 10 s later.)
         self.shared.x32.lock_ok().client.take();
+        // An embedder that drops the console without `shutdown::run_hooks` loses nothing.
+        final_save(&self.shared);
     }
 }
 

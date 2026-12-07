@@ -31,6 +31,52 @@ pub fn simulate_udp_blocked(on: bool) {
     SIMULATE_BLOCKED.store(on, Ordering::Relaxed);
 }
 
+/// Secure media connections served at once, in all and from one address (as the plain
+/// QUIC receiver's: one sender per session, a few more while reconnecting).
+const MAX_CONNECTIONS: usize = 16;
+const MAX_PER_ADDRESS: usize = 4;
+
+#[derive(Default)]
+struct Held {
+    total: usize,
+    by_ip: std::collections::HashMap<std::net::IpAddr, usize>,
+}
+
+/// One connection's place in [`Held`], given back when dropped.
+struct Slot {
+    held: Arc<Mutex<Held>>,
+    ip: std::net::IpAddr,
+}
+
+impl Slot {
+    fn take(held: &Arc<Mutex<Held>>, ip: std::net::IpAddr) -> Option<Slot> {
+        let mut h = held.lock_ok();
+        let mine = h.by_ip.get(&ip).copied().unwrap_or(0);
+        if h.total >= MAX_CONNECTIONS || mine >= MAX_PER_ADDRESS {
+            return None;
+        }
+        h.total += 1;
+        h.by_ip.insert(ip, mine + 1);
+        Some(Slot {
+            held: held.clone(),
+            ip,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut h = self.held.lock_ok();
+        h.total = h.total.saturating_sub(1);
+        if let Some(n) = h.by_ip.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                h.by_ip.remove(&self.ip);
+            }
+        }
+    }
+}
+
 /// How long a sender tries secure QUIC before falling back to encrypted inline media.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -176,14 +222,24 @@ impl SquicServer {
             old: Vec::new(),
         }));
         let (ep, tok) = (endpoint.clone(), token.clone());
+        let held: Arc<Mutex<Held>> = Arc::default();
         runtime().spawn(async move {
             while let Some(incoming) = ep.accept().await {
                 if SIMULATE_BLOCKED.load(Ordering::Relaxed) {
                     incoming.ignore();
                     continue;
                 }
+                // As the plain QUIC receiver's: so many at once, in all and from one
+                // address, before the handshake (a LAN host flooding handshakes, or one
+                // site device opening connections without end, can't fill it).
+                let ip = incoming.remote_address().ip();
+                let Some(slot) = Slot::take(&held, ip) else {
+                    incoming.refuse();
+                    continue;
+                };
                 let (tok, sink) = (tok.clone(), sink.clone());
                 tokio::spawn(async move {
+                    let _slot = slot;
                     // A peer without the site certificate fails here, inside rustls.
                     let Ok(conn) = incoming.await else { return };
                     while let Ok(rs) = conn.accept_uni().await {
@@ -487,6 +543,25 @@ pub fn connect(
 mod tests {
     use super::*;
     use crate::frame::kind;
+
+    #[test]
+    fn connections_are_capped_in_all_and_per_address() {
+        let held: Arc<Mutex<Held>> = Arc::default();
+        let a: std::net::IpAddr = [10, 0, 0, 1].into();
+        let mine: Vec<_> = (0..MAX_PER_ADDRESS)
+            .map(|_| Slot::take(&held, a).expect("under the limit"))
+            .collect();
+        assert!(Slot::take(&held, a).is_none(), "the address's limit");
+        let others: Vec<_> = (0..MAX_CONNECTIONS - MAX_PER_ADDRESS)
+            .map(|i| Slot::take(&held, [10, 0, 1, i as u8].into()).expect("under the limit"))
+            .collect();
+        assert!(Slot::take(&held, [10, 0, 2, 1].into()).is_none(), "the total");
+        drop(mine);
+        drop(others);
+        assert_eq!(held.lock_ok().total, 0);
+        assert!(held.lock_ok().by_ip.is_empty());
+        assert!(Slot::take(&held, a).is_some());
+    }
 
     #[test]
     fn offer_attrs_roundtrip() {

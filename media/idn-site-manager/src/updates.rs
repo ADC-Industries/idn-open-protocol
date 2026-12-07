@@ -240,12 +240,16 @@ impl Updates {
     /// download (a day: "at the next restart" fetches now).
     fn new_token(&self, product: &str, version: &str) -> String {
         let token = idn_open_protocol::random::token_hex(16);
-        self.tokens.lock_ok().insert(
+        let now = Instant::now();
+        let mut tokens = self.tokens.lock_ok();
+        // Those past their day dropped: one is made for every rollout and offer.
+        tokens.retain(|_, (_, _, until)| *until > now);
+        tokens.insert(
             token.clone(),
             (
                 product.to_owned(),
                 version.to_owned(),
-                Instant::now() + Duration::from_secs(24 * 3600),
+                now + Duration::from_secs(24 * 3600),
             ),
         );
         token
@@ -770,5 +774,10 @@ mod tests {
             u.piece(P, "0.3.0", "linux-x86_64", 0, 10, "t1"),
             Err("404 Not Found")
         );
+        // A new token drops the expired ones, the others kept.
+        let t = u.new_token(P, "0.3.0");
+        let tokens = u.tokens.lock_ok();
+        assert!(tokens.contains_key(&t) && tokens.contains_key("t1"));
+        assert!(!tokens.contains_key("t0"));
     }
 }

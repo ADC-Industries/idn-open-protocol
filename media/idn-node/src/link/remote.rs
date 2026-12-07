@@ -842,6 +842,7 @@ impl Remote {
             w.stop_capture(&session);
         }
         self.sessions.lock_ok().remove(&session);
+        self.release_held(&session);
         self.banners.lock_ok().remove(&session);
         self.station
             .session(&session, &user, controlling, notify, false);
@@ -857,16 +858,23 @@ impl Remote {
         if let Some(w) = self.worker() {
             w.stop_capture(&b.session);
         }
+        self.release_held(&b.session);
+        Ok(serde_json::json!({ "stopped": true }))
+    }
+
+    /// Lets go of the keys and mouse buttons a session's viewer still holds down on the
+    /// Node-injected desktop. Every way a session ends comes here (a stop, the link or
+    /// stream dropping, remote support switched off), so nothing stays pressed.
+    fn release_held(&self, session: &str) {
         // Taken out first, its lock let go: `input` takes the injector, then `held`, and
         // holding `held` here while taking the injector deadlocked the two.
-        let held = self.held.lock_ok().remove(&b.session);
+        let held = self.held.lock_ok().remove(session);
         if let Some(mut h) = held {
             let mut inj = self.injector.lock_ok();
             for e in h.release() {
                 let _ = inj.inject(&e);
             }
         }
-        Ok(serde_json::json!({ "stopped": true }))
     }
 
     async fn input(&self, payload: &[u8]) -> io::Result<serde_json::Value> {
@@ -906,6 +914,14 @@ impl Remote {
         let mut clipboard = None;
         let mut inj = self.injector.lock_ok();
         let mut held = self.held.lock_ok();
+        // Checked again under the locks: a session that ended since the check above has
+        // already let go of its keys, and nothing may be pressed for it afterwards.
+        if !self.sessions.lock_ok().contains_key(&b.session) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "no such screen session",
+            ));
+        }
         let h = held.entry(b.session.clone()).or_default();
         for e in &b.events {
             match inj.inject(e) {

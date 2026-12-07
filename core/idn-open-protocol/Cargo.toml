@@ -4,7 +4,7 @@ description = "IDN Open Protocol: an open implementation of an NDI-Compatible ne
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
 readme = "../../README.md"
-version = "0.4.8"
+version = "0.4.9"
 edition = "2024"
 # Never published to crates.io.
 publish = false
@@ -53,14 +53,14 @@ webpki-roots = { version = "1", optional = true }
 # Pictures on the GPU between programs on one machine (`gpu`, §E.27): the application's
 # wgpu device (MIT OR Apache-2.0), and Vulkan's external memory through ash (MIT OR
 # Apache-2.0), the version wgpu-hal uses.
-wgpu = { version = "=30.0.1", optional = true }
+wgpu = { version = "30.0.1", optional = true }
 bytemuck = { version = "1.25", optional = true }
 ash = { version = "0.38", optional = true }
 
 # Windows, for `gpu`: Direct3D 12's shared buffers and the handles' names (MIT OR
 # Apache-2.0; the version wgpu uses).
 [target.'cfg(windows)'.dependencies]
-windows = { version = "=0.62.2", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
+windows = { version = "0.62.2", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
 # The session agent (node::session): the session in front, a Node not run as the service;
 # `shutdown::install`: console control events, and a hidden window for log-off and shutdown.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_RemoteDesktop", "Win32_System_Registry", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Security_Authorization"] }

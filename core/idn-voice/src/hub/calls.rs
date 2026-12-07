@@ -7,7 +7,7 @@ impl Hub {
 
     pub fn call(&self, id: Sid, user: &str) -> Result<u64, String> {
         let mut st = self.st.lock_ok();
-        let Some(me) = st.sessions.get(&id) else {
+        let Some(me) = st.sessions.get_mut(&id) else {
             return Err("gone".into());
         };
         if !me.who.user {
@@ -16,6 +16,18 @@ impl Hub {
         if me.who.key() == user {
             return Err("that's you".into());
         }
+        // Each call rings the callee and is audited: [`CALLS_PER_MINUTE`] at most.
+        while me
+            .calls
+            .front()
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(60))
+        {
+            me.calls.pop_front();
+        }
+        if me.calls.len() >= CALLS_PER_MINUTE {
+            return Err("too many calls: wait a minute".into());
+        }
+        me.calls.push_back(Instant::now());
         // (People by their key: a site user's name, a handset's `driver:…`, §V.13.3.)
         let from = me.who.key().to_owned();
         let from_name = me.who.name.clone();
@@ -49,6 +61,9 @@ impl Hub {
             &st.sessions[&id],
             json!({"t": "call", "call": cid, "state": "ringing", "with": user}),
         );
+        // The audit is written with the hub's lock let go: it waits for the disk or the
+        // site's database, and every talker's sound goes through that lock.
+        drop(st);
         self.host
             .audit(&from_name, "voice.call", json!({"from": from, "to": user}));
         Ok(cid)
@@ -97,6 +112,8 @@ impl Hub {
                 json!({"t": "call", "call": cid, "state": "answered", "with": a_name}),
             );
         }
+        // (The audit off the hub's lock, as a call's.)
+        drop(st);
         self.host.audit(
             &me.name,
             "voice.answer",

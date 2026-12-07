@@ -3,7 +3,7 @@ name = "idn-node"
 description = "IDN Node: the per-machine service that holds a machine's IDN site identity, with a local API for programs"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.8"
+version = "0.4.9"
 edition = "2024"
 # Never published to crates.io.
 publish = false

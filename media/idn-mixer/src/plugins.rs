@@ -176,11 +176,15 @@ impl Plugins {
             if c.len() >= CRASHES_TO_GIVE_UP {
                 built.clear();
                 self.windows.lock_ok().clear();
+                self.stuck_since.lock_ok().clear();
                 return Err(GIVEN_UP.into());
             }
         }
         built.clear();
         self.windows.lock_ok().clear();
+        // A chain said stuck by the old host isn't stuck in the new one, which never says
+        // it runs again: kept, it would be set aside (and the host ended) ten seconds on.
+        self.stuck_since.lock_ok().clear();
         let host = Arc::new(
             Host::spawn(&self.program).map_err(|e| format!("the plugin host didn't start: {e}"))?,
         );
@@ -382,12 +386,16 @@ impl Plugins {
             }
             drop(failed);
         }
+        // A chain no longer wanted isn't stuck any more (it would end the host later).
+        let mut stuck = self.stuck_since.lock_ok();
+        stuck.retain(|id, _| want.contains_key(id));
         // (A chain still stuck stays said so: the next apply erased it.)
-        for c in self.stuck_since.lock_ok().keys() {
+        for c in stuck.keys() {
             errors.entry(*c).or_insert_with(|| {
                 "a plugin stopped answering: this strip plays without its plugins".into()
             });
         }
+        drop(stuck);
         *self.errors.lock_ok() = errors;
         let chains: BTreeMap<u32, u32> = built.iter().map(|(&id, b)| (id, b.latency)).collect();
         let io = host
@@ -765,4 +773,23 @@ pub fn strip<'a>(s: &'a mut Settings, v: &Value) -> Result<(&'a mut Vec<Insert>,
     let k = named_bus(v)?;
     let b = s.bus_mut(k).ok_or("no such bus")?;
     Ok((&mut b.inserts, bus_strip(k).0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stuck mark goes with its chain: once the chain isn't wanted, it no longer counts
+    /// toward setting it aside (and ending the host).
+    #[test]
+    fn a_removed_chains_stuck_mark_goes() {
+        let p = Plugins::new(PathBuf::from("/nonexistent/idn-plugin-host"));
+        p.stuck_since
+            .lock_ok()
+            .insert(1, std::time::Instant::now() - std::time::Duration::from_secs(20));
+        assert_eq!(p.stuck_too_long(), Some(1));
+        let _ = p.apply(&Settings::new(2), false);
+        assert_eq!(p.stuck_too_long(), None);
+        assert!(p.errors().is_empty());
+    }
 }

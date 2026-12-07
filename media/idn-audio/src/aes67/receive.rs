@@ -167,6 +167,16 @@ impl Aes67Receiver {
                             let second = (d.rate as usize / frames_per_packet.max(1)).max(1);
                             let missing = (ext - want).min(1000).min(second as u64);
                             st.lock_ok().lost += missing;
+                            if ext - want > missing {
+                                // Longer than the silence: start the blocks over at this
+                                // packet (its own timestamp), not stamped as if the second
+                                // of silence covered the whole gap.
+                                st.lock_ok().lost += (ext - want) - missing;
+                                block.clear();
+                                block_ts = None;
+                                next_seq = Some(ext);
+                                continue;
+                            }
                             if block_ts.is_none() {
                                 block_ts =
                                     Some(waiting[&ext].0.wrapping_sub(

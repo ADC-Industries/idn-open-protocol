@@ -290,22 +290,32 @@ impl State {
         let id = v["id"].as_str().unwrap_or("");
         let _one = self.keys_lock.lock_ok();
         let mut list = self.api_keys_checked()?;
-        let k = list
-            .iter_mut()
-            .find(|k| k["id"] == id && k["revoked"] != true)
+        let i = list
+            .iter()
+            .position(|k| k["id"] == id && k["revoked"] != true)
             .ok_or(format!("no API key {id:?}"))?;
-        k["revoked"] = json!(true);
-        k["revoked_at"] = json!(idn_common::epoch::secs());
+        let before = list[i].clone();
+        list[i]["revoked"] = json!(true);
+        list[i]["revoked_at"] = json!(idn_common::epoch::secs());
+        // The list saved first: its "not before" is kept from pruning only while the list
+        // says revoked (`revoked_key_options`), so one set with the list unsaved would be
+        // dropped later and the key work again.
+        self.store_api_keys(&list)?;
         // (Its "not before" a second on: a key made in the same second, its `iat` that
         // second, stopped too. A key is never issued again under its id.)
-        self.authority
-            .set_option(
-                &OptionScope::Site,
-                &token::not_before_key(&format!("key:{id}")),
-                &(idn_common::epoch::secs() + 1).to_string(),
-            )
-            .map_err(|e| e.to_string())?;
-        self.store_api_keys(&list)
+        if let Err(e) = self.authority.set_option(
+            &OptionScope::Site,
+            &token::not_before_key(&format!("key:{id}")),
+            &(idn_common::epoch::secs() + 1).to_string(),
+        ) {
+            // Not stopped: listed as not revoked again, so a retry finds it.
+            list[i] = before;
+            return Err(match self.store_api_keys(&list) {
+                Ok(()) => format!("the key isn't stopped ({e}): revoke it again"),
+                Err(u) => format!("the key isn't stopped ({e}), though listed as revoked ({u})"),
+            });
+        }
+        Ok(())
     }
 
     /// A machine asked for its newest release (idn-node.md §N.42): answered through its

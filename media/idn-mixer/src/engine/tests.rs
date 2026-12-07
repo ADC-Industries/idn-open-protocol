@@ -1105,3 +1105,23 @@ fn clock_device_is_checked() {
         "x".repeat(crate::desk::MAX_CLOCK_DEVICE)
     );
 }
+
+/// Snapshots and presets are capped in number and name length (§M.4): a new name past
+/// either is refused, saving over one kept still works.
+#[test]
+fn snapshots_are_capped() {
+    let mut map: BTreeMap<String, ()> = BTreeMap::new();
+    for i in 0..snapshots::MAX_SNAPSHOTS {
+        snapshots::check_new(&map, &format!("S{i}"), "snapshot").unwrap();
+        map.insert(format!("S{i}"), ());
+    }
+    assert!(snapshots::check_new(&map, "One more", "snapshot").is_err());
+    snapshots::check_new(&map, "S0", "snapshot").unwrap();
+    assert!(snapshots::check_new(&map, "", "snapshot").is_err());
+
+    let c = small("Snapshot cap test");
+    let long = "x".repeat(snapshots::MAX_SNAPSHOT_NAME + 1);
+    assert!(c.snapshot_save(&long).is_err());
+    assert!(c.preset_save(&long, 1).is_err());
+    c.snapshot_save(&"x".repeat(snapshots::MAX_SNAPSHOT_NAME)).unwrap();
+}

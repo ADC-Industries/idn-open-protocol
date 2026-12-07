@@ -110,16 +110,17 @@ impl Shm {
         }
     }
 
-    /// The newest picture into `out` (NV12 of the camera's size): `false` if there is none
-    /// (no writer, or none for a while).
-    fn read(&self, out: &mut [u8]) -> bool {
+    /// The newest picture into `out` (NV12 of the camera's size): `None` if there is none
+    /// (no writer, or none for a while); `Some(false)` if every try met a picture being
+    /// written (`out` then holds a torn copy: the caller keeps its last one).
+    fn read(&self, out: &mut [u8]) -> Option<bool> {
         // SAFETY: the view is `len` bytes; the sequence number is 8-aligned at its offset.
         unsafe {
             let seq = &*(self.view.add(shm::OFF_SEQ) as *const AtomicU64);
             let written = &*(self.view.add(shm::OFF_WRITTEN) as *const AtomicU64);
             let w = written.load(Ordering::Acquire);
             if w == 0 || GetTickCount64().saturating_sub(w) > shm::STALE_MS {
-                return false;
+                return None;
             }
             let n = out.len().min(self.len - shm::HEADER);
             for _ in 0..3 {
@@ -129,11 +130,14 @@ impl Shm {
                     continue;
                 }
                 std::ptr::copy_nonoverlapping(self.view.add(shm::HEADER), out.as_mut_ptr(), n);
-                if seq.load(Ordering::Acquire) == a {
-                    return true;
+                // The copy's reads before the check (a seqlock reader's fence: ARM64 may
+                // otherwise let a torn copy pass).
+                std::sync::atomic::fence(Ordering::Acquire);
+                if seq.load(Ordering::Relaxed) == a {
+                    return Some(true);
                 }
             }
-            false
+            Some(false)
         }
     }
 }
@@ -276,6 +280,8 @@ struct Stream {
     state: Mutex<MF_STREAM_STATE>,
     shm: Mutex<Option<Shm>>,
     frame: Mutex<Vec<u8>>,
+    /// Where a picture is read before it replaces `frame` (a torn one never shows).
+    scratch: Mutex<Vec<u8>>,
 }
 
 impl Stream {
@@ -288,6 +294,7 @@ impl Stream {
             state: Mutex::new(MF_STREAM_STATE_STOPPED),
             shm: Mutex::new(Shm::open().ok()),
             frame: Mutex::new(shm::black(shm::WIDTH, shm::HEIGHT)),
+            scratch: Mutex::new(shm::black(shm::WIDTH, shm::HEIGHT)),
         })
     }
 
@@ -356,8 +363,12 @@ impl IMFMediaStream_Impl for Stream_Impl {
                 }
             }
             let mut frame = self.frame.lock_ok();
-            let fresh = s.as_ref().is_some_and(|s| s.read(&mut frame));
-            if !fresh {
+            let mut scratch = self.scratch.lock_ok();
+            let got = s.as_ref().and_then(|s| s.read(&mut scratch));
+            // (Every try met a picture being written: the last one again, not black.)
+            if got == Some(true) {
+                std::mem::swap(&mut *frame, &mut *scratch);
+            } else if got.is_none() {
                 // Black made once, not per sample (else 3 MB a request while no writer runs).
                 static BLACK: std::sync::LazyLock<Vec<u8>> =
                     std::sync::LazyLock::new(|| shm::black(shm::WIDTH, shm::HEIGHT));

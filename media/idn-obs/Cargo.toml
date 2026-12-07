@@ -5,7 +5,7 @@ description = "OBS Studio plugin on the IDN Open Protocol: IDN sources and outpu
 # is GPL. The IDN Open Protocol library it uses stays MIT OR Apache-2.0.
 license = "GPL-2.0-or-later"
 authors = ["ADC Industries"]
-version = "0.4.8"
+version = "0.4.9"
 edition = "2024"
 # Never published to crates.io.
 publish = false
@@ -20,7 +20,7 @@ idn-common = { path = "../../core/idn-common" }
 # (§E.27) and hands them to OBS's renderer there.
 idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["gpu"] }
 # The GPU source's device and its textures shared with OBS (MIT OR Apache-2.0).
-wgpu = "=30.0.1"
+wgpu = "30.0.1"
 # The IDN Output settings page's API.
 serde_json = "1"
 # Compressed video (NDI|HX cameras, codec/1) decoded through FFmpeg: the system's on
@@ -38,7 +38,7 @@ ash = "0.38"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 # Direct3D 12 textures shared with OBS's Direct3D 11 (the version wgpu uses).
-windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
 
 [build-dependencies]
 # Bindings to libobs's C API are generated at build time from the installed headers

@@ -443,10 +443,19 @@ impl ViscaLink {
     }
 
     fn resolve(&self) -> io::Result<SocketAddr> {
-        let a = if self.address.contains(':') && !self.address.starts_with('[') {
+        // "host:port", "[v6]:port", a bare IP (v4 or v6) or a bare name.
+        let port = self.how.default_port();
+        if let Ok(sa) = self.address.parse::<SocketAddr>() {
+            return Ok(sa);
+        }
+        let bare = self.address.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            return Ok(SocketAddr::new(ip, port));
+        }
+        let a = if self.address.contains(':') {
             self.address.clone()
         } else {
-            format!("{}:{}", self.address, self.how.default_port())
+            format!("{}:{port}", self.address)
         };
         a.to_socket_addrs()?
             .next()

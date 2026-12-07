@@ -60,6 +60,7 @@ impl Hub {
             slots: [None; SLOTS],
             sent: Default::default(),
             talks: Default::default(),
+            calls: Default::default(),
         };
         let mut hello = Self::hello(&st, id, &who, &settings, dispatch);
         if let Some(r) = resume {

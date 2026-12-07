@@ -114,6 +114,9 @@ enum Job {
     Message(Vec<u8>, Vec<u8>, u64),
     /// A transmission: its id, its value.
     Transmission(u64, Vec<u8>),
+    /// A transmission whose recording is still being written: run (outside the write)
+    /// to wait for it, the transmission to keep or none.
+    Recorded(Box<dyn FnOnce() -> Option<Transmission> + Send>),
     /// Answered once everything handed in before is written.
     Flush(mpsc::SyncSender<()>),
 }
@@ -128,6 +131,18 @@ fn write_jobs(kv: &idn_store::Store, rx: &mpsc::Receiver<Job>) {
                 Err(_) => break,
             }
         }
+        // Recordings waited for before the write, so no transaction stays open on them.
+        let mut jobs: Vec<Job> = jobs
+            .into_iter()
+            .filter_map(|j| match j {
+                Job::Recorded(wait) => {
+                    let t = wait()?;
+                    let v = serde_json::to_vec(&t).ok()?;
+                    Some(Job::Transmission(t.id, v))
+                }
+                j => Some(j),
+            })
+            .collect();
         let mut answers = Vec::new();
         let r = kv.write(|w| {
             let stored = |w: &Write<'_>, k: &str| meta_u64(w.get(META, k).ok().flatten());
@@ -150,6 +165,8 @@ fn write_jobs(kv: &idn_store::Store, rx: &mpsc::Receiver<Job>) {
                         }
                     }
                     Job::Flush(a) => answers.push(a),
+                    // (Made into a `Transmission` or dropped above.)
+                    Job::Recorded(_) => {}
                 }
             }
             Ok(())
@@ -380,6 +397,17 @@ impl Store {
             serde_json::to_vec(t).map_err(db_err)?,
         ));
         Ok(())
+    }
+
+    /// A transmission whose recording is still being written: `wait` runs on the writer
+    /// (never under the hub's lock), waits for the file and gives the transmission to keep,
+    /// or none (its file couldn't be made). What reads transmissions waits for it as for
+    /// every write handed in before, so a recording is listed only once its file is.
+    pub fn put_transmission_when_recorded(
+        &self,
+        wait: impl FnOnce() -> Option<Transmission> + Send + 'static,
+    ) {
+        self.hand(Job::Recorded(Box::new(wait)));
     }
 
     pub fn transmission(&self, id: u64) -> io::Result<Option<Transmission>> {

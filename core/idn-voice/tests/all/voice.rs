@@ -633,6 +633,23 @@ async fn guests_are_limited() {
     assert_eq!(st, 400);
 }
 
+/// A session makes 30 calls a minute at most: each rings the callee and is audited.
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_are_limited() {
+    let (addr, _v) = server().await;
+    let bob = login(addr, "bob").await;
+    let dan = login(addr, "dan").await;
+    let mut b = Client::connect(addr, &bob, "").await;
+    let _d = Client::connect(addr, &dan, "").await;
+    for _ in 0..30 {
+        b.send(json!({"t": "call", "user": "dan"})).await;
+        assert_eq!(b.wait("call").await["state"], "ringing");
+    }
+    b.send(json!({"t": "call", "user": "dan"})).await;
+    let e = b.wait("error").await;
+    assert!(e["error"].as_str().unwrap().contains("too many calls"), "{e}");
+}
+
 /// A dispatcher's all-call holds a half-duplex channel's floor; when an administrator
 /// takes their talk right there away, the floor goes with it (it was kept; wide run
 /// 2026-12-03).

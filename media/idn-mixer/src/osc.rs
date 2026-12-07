@@ -420,10 +420,54 @@ struct Shared {
     /// The desk's settings as JSON, by the desk's version: made again only when it
     /// changed (every message serialised all of it).
     cached: Mutex<Option<(u64, Arc<Value>)>>,
+    /// What each sender address has been answered lately.
+    answered: Mutex<Answered>,
 }
 
 /// Subscribers at most (each new one is sent the whole desk).
 const MAX_SUBSCRIBERS: usize = 16;
+
+/// Answers (to queries, subscriptions and errors) to one sender address: on average at
+/// most this many bytes a second. A query of `/` is answered with the whole desk, so
+/// with no limit an 8-byte message from a forged address on this network made the desk
+/// send hundreds of kilobytes at it, again and again.
+pub const ANSWER_BYTES_PER_S: f64 = 256.0 * 1024.0;
+/// The bytes one sender address may be answered at once before the rate applies (one
+/// answer is always sent whole while any of it is left).
+pub const ANSWER_BURST: f64 = 256.0 * 1024.0;
+/// Sender addresses tracked at most; past it, a new address is answered only once an
+/// old one's budget is whole again.
+const MAX_ANSWERED: usize = 1024;
+
+/// Each sender address's budget for answers: bytes left and when it was last counted.
+#[derive(Default)]
+struct Answered(std::collections::HashMap<IpAddr, (f64, Instant)>);
+
+impl Answered {
+    /// Whether `bytes` may be sent to `ip` now (counted when so). An answer is sent
+    /// whole while the budget has anything left, and may take it below nothing.
+    fn take(&mut self, ip: IpAddr, bytes: usize, now: Instant) -> bool {
+        let refilled = |(left, at): (f64, Instant)| {
+            (left + now.saturating_duration_since(at).as_secs_f64() * ANSWER_BYTES_PER_S)
+                .min(ANSWER_BURST)
+        };
+        if !self.0.contains_key(&ip) && self.0.len() >= MAX_ANSWERED {
+            // An address whose budget is whole again is as good as untracked.
+            self.0.retain(|_, b| refilled(*b) < ANSWER_BURST);
+            if self.0.len() >= MAX_ANSWERED {
+                return false;
+            }
+        }
+        let b = self.0.entry(ip).or_insert((ANSWER_BURST, now));
+        let left = refilled(*b);
+        if left <= 0.0 {
+            *b = (left, now);
+            return false;
+        }
+        *b = (left - bytes as f64, now);
+        true
+    }
+}
 
 /// A sender on this network: loopback, private, link-local (IPv4), unique-local or
 /// link-local (IPv6). With no allow list, only these are listened to: OSC has no
@@ -443,6 +487,19 @@ fn on_lan(ip: IpAddr) -> bool {
 impl Shared {
     fn send(&self, to: SocketAddr, msgs: &[Message]) {
         for p in packets(msgs) {
+            let _ = self.socket.send_to(&p, to);
+        }
+    }
+
+    /// An answer to what `to` sent: within its address's budget (`ANSWER_BYTES_PER_S`),
+    /// or not sent.
+    fn answer(&self, to: SocketAddr, msgs: &[Message]) {
+        let p = packets(msgs);
+        let bytes = p.iter().map(Vec::len).sum();
+        if !self.answered.lock_ok().take(to.ip(), bytes, Instant::now()) {
+            return;
+        }
+        for p in p {
             let _ = self.socket.send_to(&p, to);
         }
     }
@@ -492,7 +549,7 @@ impl Shared {
                 if fresh {
                     let mut all = query("/", &self.settings());
                     all.extend(self.preamps("/"));
-                    self.send(from, &all);
+                    self.answer(from, &all);
                 }
                 return;
             }
@@ -507,7 +564,7 @@ impl Shared {
             Ok(None) => {
                 let mut q = query(&msg.addr, &settings);
                 q.extend(self.preamps(&msg.addr));
-                self.send(from, &q)
+                self.answer(from, &q)
             }
             Ok(Some((cmd, _))) if cmd.is_empty() => {}
             Ok(Some((cmd, body))) => {
@@ -521,10 +578,10 @@ impl Shared {
                         "/error",
                         vec![Arg::Str(format!("{}: {e}", msg.addr))],
                     ));
-                    self.send(from, &back);
+                    self.answer(from, &back);
                 }
             }
-            Err(e) => self.send(from, &[Message::new("/error", vec![Arg::Str(e)])]),
+            Err(e) => self.answer(from, &[Message::new("/error", vec![Arg::Str(e)])]),
         }
     }
 }
@@ -582,6 +639,7 @@ impl Osc {
             subscribers: Mutex::new(Vec::new()),
             stop: AtomicBool::new(false),
             cached: Mutex::new(None),
+            answered: Mutex::new(Answered::default()),
         });
         let rx = {
             let sh = shared.clone();
@@ -603,7 +661,7 @@ impl Osc {
                         match decode(&buf[..n]) {
                             Ok(msgs) => msgs.iter().for_each(|m| sh.handle(m, from)),
                             Err(e) => {
-                                sh.send(from, &[Message::new("/error", vec![Arg::Str(e)])]);
+                                sh.answer(from, &[Message::new("/error", vec![Arg::Str(e)])]);
                             }
                         }
                     }
@@ -689,6 +747,27 @@ impl Drop for Osc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers to one address are held to its budget; another address has its own, and
+    /// the budget comes back with time.
+    #[test]
+    fn answers_are_rate_limited_per_address() {
+        let mut a = Answered::default();
+        let t = Instant::now();
+        let ip: IpAddr = "192.168.1.20".parse().unwrap();
+        let big = ANSWER_BURST as usize;
+        assert!(a.take(ip, big, t), "the first answer goes whole");
+        assert!(!a.take(ip, 100, t), "then nothing until the budget comes back");
+        assert!(a.take("192.168.1.21".parse().unwrap(), 100, t), "its own budget");
+        assert!(a.take(ip, 100, t + Duration::from_millis(10)));
+        // Past the tracked addresses' limit, new ones wait for an old one to be whole.
+        for i in 0..MAX_ANSWERED {
+            let ip = IpAddr::from([10, 0, (i >> 8) as u8, i as u8]);
+            a.take(ip, big, t);
+        }
+        assert!(!a.take("10.9.9.9".parse().unwrap(), 1, t));
+        assert!(a.take("10.9.9.9".parse().unwrap(), 1, t + Duration::from_secs(5)));
+    }
 
     #[test]
     fn addresses_become_patches() {

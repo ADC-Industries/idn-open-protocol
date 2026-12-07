@@ -304,18 +304,17 @@ impl Hub {
         self.host.publish("events", &ev, false);
     }
 
+    /// Ends a talk's recordings. Called under the hub's lock, so nothing here waits for
+    /// the disk: the store's writer waits for each file and indexes the transmission
+    /// only if its file holds frames (a file that couldn't be made is gone, never listed).
     pub(super) fn finish_talk(&self, t: Talk) {
         let end = now_ms();
-        for mut r in t.recordings {
-            let frames = r.rec.frames;
-            let _ = r.rec.finish();
-            r.t.end_ms = end;
-            r.t.frames = frames;
-            if frames == 0 {
-                crate::record::remove(&self.dir, r.t.id);
-            } else {
-                let _ = self.store.put_transmission(&r.t);
-            }
+        for Recording { mut t, rec } in t.recordings {
+            t.end_ms = end;
+            self.store.put_transmission_when_recorded(move || {
+                let frames = rec.finish();
+                (frames > 0).then_some(Transmission { frames, ..t })
+            });
         }
     }
 

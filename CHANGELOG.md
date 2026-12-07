@@ -33,6 +33,72 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [v0.4.9-Beta48] — 2026-12-07 (pre-release)
+
+Crates 0.4.9. Built on 0.4.8: looser dependency pins for embedders, the desk saved when
+its `Console` is dropped, and a wide bug run's fixes across the workspace. Not lab-run:
+lab 642–650, the Windows zip.
+
+### Changed
+
+- **No exact version pins in library crates.** Dependencies such as `x11rb`, `fundsp`,
+  `clack-host`/`clack-extensions`, `vst3`, `wgpu`, `windows` and `winit` now take
+  compatible releases (`"0.13.1"`, not `"=0.13.1"`), so an embedder's lock can hold a
+  newer patch (an embedder's x11rb 0.13.2 through winit). Still exact: `opusic-c`
+  (its bundled libopus is part of the IEM/Voice wire format) and the napi crate's
+  `napi` crates (a Node addon, never a dependency).
+- **`idn_mixer::Console` saves on drop.** Dropping it now finishes a recording and saves
+  the plugins' states and the desk, as the SIGINT/SIGTERM hook did. It never installs
+  signal handlers itself (only the `idn-mixer` program calls
+  `idn_open_protocol::shutdown::install`); an embedder keeps its own shutdown handling
+  and either drops the console or calls `shutdown::run_hooks`.
+
+### Fixed
+
+- **Remote sites:** a remote site's machines all come through its one public address;
+  the gateway counted each live trust relay against the 8-per-address handshake limit,
+  so a campus's ninth machine went offline. Live relays now have their own limit (48).
+- **Secure QUIC media:** the receiver's endpoint now refuses past 16 connections, 4 from
+  one address, before the handshake (idn-extensions.md §E.8.4).
+- **Node remote control:** keys and mouse buttons a viewer held down are released however
+  the session ends (link lost, write failed, remote control turned off), not only on stop.
+- **Node:** turning "approve programs" on, or adding/blocking a program rule, ends every
+  loopback API session within a second (they kept full rights for up to 12 h; §N.8.1).
+  Programs still allowed ask for a new token.
+- **MQTT broker:** a session's owner is checked in the same step as the take-over (two
+  logins racing on one client id could take another's session).
+- **Site links:** an answer's buffer grows as bytes arrive, not to its claimed size.
+- **Site Manager:** backups leave out the link's large-file store (`files/`; backups failed
+  past 512 MB); restore accepts the largest allowed backup (§SM.8); an enrolment token's
+  used mark is committed before the machine is enrolled; a revoked API key can't return
+  after a failed save; expired update download tokens are dropped.
+- **Mixer:** at most 256 snapshots/presets, names at most 64 characters (§M.4); OSC
+  answers are rate-limited per address (§M.16); an IEM phone session can't be taken over
+  by another user's token, and a move to a new address is audited (idn-iem.md §I.5);
+  plugin "stuck" marks no longer outlive a host restart or the chain; the output thread
+  is joined before the publisher goes.
+- **IDN Voice:** talk recordings are finished and indexed off the hub lock (a slow disk
+  held up every talker's sound); a recording whose file couldn't be made is never
+  listed; call/answer audits written with the lock released; at most 30 calls a minute
+  a session (idn-voice.md §V.2, §V.12).
+- **Switcher:** a PTZ preset input moves the camera again after it was driven, zoomed,
+  focused, stopped or sent home (§S.21); VISCA cameras at IPv6 addresses (`[v6]:port` or
+  bare) are reached.
+- **OBS plugin:** the tally sent back no longer keeps an old preview flag.
+- **IDN Camera (Windows):** a picture being written shows the last one, not black; a
+  display service killed mid-picture no longer leaves the camera black until every app
+  closes it; ARM64 memory ordering on the reader.
+- **AES67 receiver:** a gap longer than a second starts the blocks over at the next
+  packet's own timestamp (they stayed stamped early for good).
+- **idn-aoip:** the IDN source is stamped with the latency its flows actually play at
+  (the largest in use), not the device's minimum.
+
+### Known
+
+- `idn-audio send --loopback` (Linux) still sets the PipeWire/Pulse environment
+  variables while other threads run; a fix that opens the device without them needs a
+  lab check first.
+
 ## [v0.4.8-Beta47] — 2026-12-07 (pre-release)
 
 Crates 0.4.8. Built on 0.4.7: a desk clock that follows a named device, identify/1,

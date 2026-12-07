@@ -197,11 +197,17 @@ struct Session {
     /// Its last talk starts' times: [`TALK_STARTS_PER_MINUTE`] at most (each ends the last
     /// talk and makes its recordings under the hub's lock, which carries everyone's sound).
     talks: std::collections::VecDeque<Instant>,
+    /// Its last calls' times: [`CALLS_PER_MINUTE`] at most (each rings the callee and
+    /// writes the audit).
+    calls: std::collections::VecDeque<Instant>,
 }
 
 /// Talk starts a session may make in a minute: far more than anyone presses a talk key,
 /// few enough that a client flipping it can't hold up everyone's sound.
 pub(crate) const TALK_STARTS_PER_MINUTE: usize = 120;
+
+/// Calls a session may make in a minute, as many as messages (§V.2).
+pub(crate) const CALLS_PER_MINUTE: usize = 30;
 
 struct Call {
     a: Sid,

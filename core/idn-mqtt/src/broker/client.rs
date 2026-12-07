@@ -105,34 +105,17 @@ impl Broker {
             .next_conn
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let user = login.as_ref().map(|l| l.username.clone()).filter(|_| !open);
-        // Another login's session (live or kept): refused, not taken over. A session made
-        // without a login (the loopback endpoint) is the open clients' alone: a login
-        // taking it would become its owner and lock the local client out.
-        let owner = self
-            .0
-            .state
-            .lock_ok()
-            .sessions
-            .get(&client_id)
-            .map(|s| s.user.clone());
-        if !may_take(owner.as_ref(), user.as_ref()) {
-            let _ = write_packet(
-                &mut wr,
-                v4,
-                &Packet::ConnAck(ConnAck {
-                    session_present: false,
-                    code: ConnectReturnCode::NotAuthorized,
-                    properties: None,
-                }),
-            )
-            .await;
-            return Err(err(
-                "refused: that client id's session is another login's (or an open client's)",
-            ));
-        }
-        let keep_while_on;
-        let session_present = {
+        let taken = 'take: {
             let mut st = self.0.state.lock_ok();
+            // Another login's session (live or kept): refused, not taken over. A session
+            // made without a login (the loopback endpoint) is the open clients' alone: a
+            // login taking it would become its owner and lock the local client out. Checked
+            // under the same lock as the take-over, so two connects with the same client id
+            // can't both find it unowned.
+            let owner = st.sessions.get(&client_id).map(|s| s.user.clone());
+            if !may_take(owner.as_ref(), user.as_ref()) {
+                break 'take None;
+            }
             if let Some(old) = st.live.insert(
                 client_id.clone(),
                 Live {
@@ -151,7 +134,7 @@ impl Broker {
             // A kept session taken up again with no expiry: what was kept for it is
             // delivered on this connection, and forgotten when it ends (it was dropped at
             // once, undelivered; bug round E, E8-7).
-            keep_while_on = present && s.expiry_s > 0 && expiry_s == 0;
+            let keep_while_on = present && s.expiry_s > 0 && expiry_s == 0;
             if !keep_while_on {
                 s.expiry_s = expiry_s;
             }
@@ -159,7 +142,22 @@ impl Broker {
             if s.user.is_none() {
                 s.user = user.clone();
             }
-            present
+            Some((present, keep_while_on))
+        };
+        let Some((session_present, keep_while_on)) = taken else {
+            let _ = write_packet(
+                &mut wr,
+                v4,
+                &Packet::ConnAck(ConnAck {
+                    session_present: false,
+                    code: ConnectReturnCode::NotAuthorized,
+                    properties: None,
+                }),
+            )
+            .await;
+            return Err(err(
+                "refused: that client id's session is another login's (or an open client's)",
+            ));
         };
         // Saved and told: an error here (the client gone at once, a full disk) still ends
         // in the clean-up below, not with its live entry and session left for good (bug

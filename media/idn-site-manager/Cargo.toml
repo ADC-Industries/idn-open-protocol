@@ -3,7 +3,7 @@ name = "idn-site-manager"
 description = "IDN Site Manager: the site's authority, its API, its machines on the LAN and over the link, its updates (spec/extensions/idn-site-manager.md)"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.8"
+version = "0.4.9"
 edition = "2024"
 # Never published to crates.io.
 publish = false

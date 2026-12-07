@@ -194,11 +194,24 @@ impl Panel {
 
 /// Starts the LAN panel when a password is set or the machine is in a site (its tokens,
 /// idn-site-manager.md §SM.3.5), and stops it when neither; a changed password ends the LAN sessions.
+/// It also ends the loopback sessions when programs come to need approval, or a program
+/// rule is added or turned to blocked (§N.8.1): a session opened while any program got
+/// full rights doesn't keep them, and a program still allowed asks for a new token.
 fn lan_supervisor(st: Arc<State>, stop: Arc<AtomicBool>) {
     let mut running: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = None;
     let mut hash: Option<String> = None;
+    let mut programs: Option<(bool, Vec<crate::server::ProgramRule>)> = None;
     while !stop.load(Ordering::Relaxed) {
-        let want = st.core.settings().lan_password;
+        let settings = st.core.settings();
+        let now = (settings.approve_programs, settings.programs);
+        if let Some(before) = &programs
+            && programs_tightened(before, &now)
+        {
+            // The loopback sessions don't record who asked for them, so all end.
+            st.local.end_all();
+        }
+        programs = Some(now);
+        let want = settings.lan_password;
         if want != hash {
             st.lan.end_all();
             hash = want.clone();
@@ -240,6 +253,25 @@ fn lan_supervisor(st: Arc<State>, stop: Arc<AtomicBool>) {
         s.store(true, Ordering::Relaxed);
         let _ = t.join();
     }
+}
+
+/// Whether who may use the Node narrowed between two looks at the settings
+/// (`approve_programs`, the program rules): approval turned on, or a rule added or turned
+/// to blocked.
+fn programs_tightened(
+    before: &(bool, Vec<crate::server::ProgramRule>),
+    now: &(bool, Vec<crate::server::ProgramRule>),
+) -> bool {
+    if now.0 && !before.0 {
+        return true;
+    }
+    now.1.iter().any(|r| {
+        match before.1.iter().find(|b| b.path == r.path) {
+            // New, or blocked now and allowed before.
+            None => true,
+            Some(b) => b.allow && !r.allow,
+        }
+    })
 }
 
 /// A loopback session's caller: `local`, or a session a program opened (`LIMITED`).
@@ -691,4 +723,36 @@ pub fn latency_of(v: &Value) -> Result<Option<u32>, &'static str> {
     ms.filter(|ms| idn_open_protocol::node::routing::LATENCY_MS.contains(ms))
         .map(Some)
         .ok_or("latency: 1 to 500 ms, or none for the program's own")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::programs_tightened;
+    use crate::server::ProgramRule;
+
+    fn rule(path: &str, allow: bool) -> ProgramRule {
+        ProgramRule {
+            path: path.into(),
+            allow,
+            app: "app".into(),
+        }
+    }
+
+    #[test]
+    fn loopback_sessions_end_when_programs_narrow() {
+        let none = (false, vec![]);
+        // Approval turned on.
+        assert!(programs_tightened(&none, &(true, vec![])));
+        // Approval turned off, or left as it was: nothing narrows.
+        assert!(!programs_tightened(&(true, vec![]), &none));
+        assert!(!programs_tightened(&none, &none));
+        // A rule added.
+        assert!(programs_tightened(&none, &(false, vec![rule("/a", true)])));
+        // A rule turned to blocked; turned to allowed, or removed, is no narrowing.
+        let allowed = (true, vec![rule("/a", true)]);
+        let blocked = (true, vec![rule("/a", false)]);
+        assert!(programs_tightened(&allowed, &blocked));
+        assert!(!programs_tightened(&blocked, &allowed));
+        assert!(!programs_tightened(&blocked, &(true, vec![])));
+    }
 }
