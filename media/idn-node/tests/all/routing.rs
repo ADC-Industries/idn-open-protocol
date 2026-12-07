@@ -143,7 +143,7 @@ fn routed_channels_reach_the_receiving_program() {
     let router = Router::start(
         rx_node.clone(),
         rx.clone(),
-        RouterConfig { lossless: true },
+        RouterConfig { lossless: true, ..Default::default() },
         {
             let (block_latency, block_path) = (block_latency.clone(), block_path.clone());
             move |ev| {
@@ -410,7 +410,7 @@ fn routed_high_channels_play_through_a_mixer() {
     let _router = Router::start(
         rx_node.clone(),
         rx.clone(),
-        RouterConfig { lossless: true },
+        RouterConfig { lossless: true, ..Default::default() },
         move |ev| {
             if let RouterEvent::Block(b) = ev {
                 lane.lock()
@@ -908,7 +908,7 @@ fn a_routed_lane_starts_and_stops_without_a_step() {
     let _router = Router::start(
         rx_node.clone(),
         rx.clone(),
-        RouterConfig { lossless: true },
+        RouterConfig { lossless: true, ..Default::default() },
         move |ev| match ev {
             RouterEvent::Block(b) => {
                 let mut l = lanes.lock_ok();
@@ -933,6 +933,7 @@ fn a_routed_lane_starts_and_stops_without_a_step() {
             RouterEvent::Gone(tx) => {
                 lanes.lock_ok().remove(tx);
             }
+            _ => {}
         },
     )
     .unwrap();

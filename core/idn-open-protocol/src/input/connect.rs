@@ -413,6 +413,12 @@ impl Worker {
         } else {
             version
         };
+        // Only where the application handles the requests (§E.29).
+        let version = if self.cfg.identify {
+            crate::link::announce_token(&version, crate::ext::IDENTIFY)
+        } else {
+            version
+        };
         let (mut sock, secure, creds, pre, peer_fp) = match (&link, &self.cfg.secure) {
             // Inside TLS already: no plain-text start (§E.11.5).
             (Some(l), _) => {
@@ -505,6 +511,9 @@ impl Worker {
         // A new session: extensions are renegotiated when the sender's ndi_version arrives.
         self.resume_from = self.peer_instance.take().or(self.resume_from.take());
         self.ext = Default::default();
+        // Nor `identify/1` until then: a session moved to the link (no state change) kept
+        // the last one's say (§E.29).
+        self.queue.identify.lock_ok().supported = false;
         self.bye = None;
         self.color = None;
         self.last_addr = Some(addr);
@@ -846,6 +855,7 @@ impl Worker {
                 } else {
                     self.last_via.into()
                 },
+                kind: self.cfg.kind.map(|k| k.name().into()).unwrap_or_default(),
             };
             (self.dec_time, self.dec_n) = (0.0, 0);
             self.send_active(kind::CONTROL, &r.to_xml());

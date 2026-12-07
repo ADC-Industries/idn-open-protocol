@@ -125,6 +125,17 @@ pub fn status() -> Option<ClockInfo> {
     HEARD.read_ok().clone()
 }
 
+/// The mapping of the clock last heard, when site time is usable ([`ClockInfo::usable`]):
+/// read without copying the rest (no allocation, for clocks that look at it every block
+/// on a real-time thread).
+pub fn usable_mapping() -> Option<Mapping> {
+    HEARD
+        .read_ok()
+        .as_ref()
+        .filter(|c| c.usable())
+        .and_then(|c| c.mapping)
+}
+
 /// Site time now (TAI ns since the PTP epoch), when the machine's Node is master or a
 /// locked slave; else `None`. Cheap: no request to the Node.
 pub fn site_now() -> Option<Ns> {

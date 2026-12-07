@@ -234,6 +234,8 @@ impl Switcher {
                                 RouterEvent::Gone(tx) => {
                                     lanes.lock_ok().remove(tx);
                                 }
+                                // Identify (not announced: this router leaves `identify` off) and later events.
+                                _ => {}
                             },
                         )?;
                     *shared.router.lock_ok() = Some(r);

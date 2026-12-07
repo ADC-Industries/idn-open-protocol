@@ -292,11 +292,21 @@ impl Worker {
             link_streams_xml,
             channels_requested: None,
             size_requested: None,
+            identify_logged: None,
         })
     }
 
     pub(super) fn emit(&self, e: InputEvent) {
         self.queue.push(e);
+    }
+
+    /// A session ended without a connection state saying so (yet): [`Input::identify`]
+    /// says not connected from now on, not Ok for a request nobody would send (§E.29).
+    pub(super) fn identify_down(&self) {
+        let mut i = self.queue.identify.lock_ok();
+        i.connected = false;
+        i.supported = false;
+        i.asked = None;
     }
 
     /// Hands a decoded picture or audio block over: at once, or with sync at its
@@ -355,6 +365,12 @@ impl Worker {
         let mut retry_at: Option<Instant> = None;
         while !self.stop.load(Ordering::Relaxed) {
             self.tick(&mut retry_at);
+            // A session ended outside `handle` (a move to the link that failed half way).
+            if let Some(lost) = self.pending_lost.take()
+                && !self.session_lost(lost, &mut retry_at)
+            {
+                break;
+            }
             if retry_at.is_some_and(|t| Instant::now() >= t) && self.conns.is_empty() {
                 retry_at = None;
                 self.start_resolve(Duration::from_secs(2));
@@ -393,6 +409,12 @@ impl Worker {
                             );
                             self.decoder = None;
                             self.end_session();
+                            // The next session at once, with pictures in memory.
+                            self.emit(InputEvent::State(ConnectionState::Lost(
+                                "the application's GPU is gone; reconnecting".into(),
+                            )));
+                            self.fast_until = None;
+                            retry_at = Some(Instant::now());
                         }
                         continue;
                     }
@@ -410,6 +432,13 @@ impl Worker {
                             .unwrap_or_default();
                         self.channels_requested = self.cfg.audio_channels.clone();
                         (kind::CONTROL, format!(r#"<x_idn_channels list="{list}"/>"#))
+                    }
+                    // An extension message: sources that took `identify/1` only (§E.29).
+                    Command::Identify(i) => {
+                        if !self.ext.has("identify") {
+                            continue;
+                        }
+                        (kind::CONTROL, i.to_xml())
                     }
                     Command::MaxSize(size) => {
                         self.cfg.max_size = size;
@@ -476,6 +505,12 @@ impl Worker {
                 }
                 Ok(Incoming::Upgrade(addr, r)) => {
                     self.on_upgrade(addr, *r);
+                    // A move that failed half way ended the session: lost, as in `handle`.
+                    if let Some(lost) = self.pending_lost.take()
+                        && !self.session_lost(lost, &mut retry_at)
+                    {
+                        break;
+                    }
                     continue;
                 }
                 Ok(Incoming::Decoded) => {
@@ -515,50 +550,59 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => break,
             };
-            if let Some(lost) = self.handle(msg) {
-                self.emit(InputEvent::State(ConnectionState::Lost(lost)));
-                if !self.cfg.reconnect {
-                    break;
-                }
-                self.lost_at = Some(Instant::now());
-                retry_at = Some(Instant::now() + Duration::from_secs(1));
-                // Closed before any media, several times running: the source is refusing
-                // us (it holds a refused connection about 2 s first, §E.8.5). Back off
-                // (2 s, doubling to 30 s) instead of retrying at once.
-                if !self.session_media && self.session_started.elapsed() < REFUSAL_WINDOW {
-                    self.quick_drops += 1;
-                } else {
-                    self.quick_drops = 0;
-                }
-                if self.quick_drops >= 3 {
-                    let wait = Duration::from_secs(2u64 << (self.quick_drops - 3).min(4))
-                        .min(Duration::from_secs(30));
-                    self.log(format!(
-                        "the source closes the connection at once (refused?); retrying in {} s",
-                        wait.as_secs()
-                    ));
-                    self.fast_until = None;
-                    retry_at = Some(Instant::now() + wait);
-                } else if self.ext.has("resume") {
-                    // resume/1: retry the last address every 250 ms for 10 s, from
-                    // `retry_ms` after a planned restart; not after a shutdown (§E.4).
-                    let start = match self.bye {
-                        Some(crate::ext::Departure::Shutdown) => None,
-                        Some(
-                            crate::ext::Departure::Restart { retry_ms }
-                            | crate::ext::Departure::Config { retry_ms },
-                        ) => Some(Duration::from_millis(retry_ms as u64)),
-                        None => Some(Duration::ZERO),
-                    };
-                    if let Some(d) = start {
-                        let now = Instant::now();
-                        self.next_fast = now + d;
-                        self.fast_until = Some(now + d + Duration::from_secs(10));
-                    }
-                }
+            if let Some(lost) = self.handle(msg)
+                && !self.session_lost(lost, &mut retry_at)
+            {
+                break;
             }
         }
         self.finish();
+    }
+
+    /// The active session is lost: says so and schedules the reconnect. False when the
+    /// input doesn't reconnect (the worker ends).
+    fn session_lost(&mut self, lost: String, retry_at: &mut Option<Instant>) -> bool {
+        self.emit(InputEvent::State(ConnectionState::Lost(lost)));
+        if !self.cfg.reconnect {
+            return false;
+        }
+        self.lost_at = Some(Instant::now());
+        *retry_at = Some(Instant::now() + Duration::from_secs(1));
+        // Closed before any media, several times running: the source is refusing
+        // us (it holds a refused connection about 2 s first, §E.8.5). Back off
+        // (2 s, doubling to 30 s) instead of retrying at once.
+        if !self.session_media && self.session_started.elapsed() < REFUSAL_WINDOW {
+            self.quick_drops += 1;
+        } else {
+            self.quick_drops = 0;
+        }
+        if self.quick_drops >= 3 {
+            let wait = Duration::from_secs(2u64 << (self.quick_drops - 3).min(4))
+                .min(Duration::from_secs(30));
+            self.log(format!(
+                "the source closes the connection at once (refused?); retrying in {} s",
+                wait.as_secs()
+            ));
+            self.fast_until = None;
+            *retry_at = Some(Instant::now() + wait);
+        } else if self.ext.has("resume") {
+            // resume/1: retry the last address every 250 ms for 10 s, from
+            // `retry_ms` after a planned restart; not after a shutdown (§E.4).
+            let start = match self.bye {
+                Some(crate::ext::Departure::Shutdown) => None,
+                Some(
+                    crate::ext::Departure::Restart { retry_ms }
+                    | crate::ext::Departure::Config { retry_ms },
+                ) => Some(Duration::from_millis(retry_ms as u64)),
+                None => Some(Duration::ZERO),
+            };
+            if let Some(d) = start {
+                let now = Instant::now();
+                self.next_fast = now + d;
+                self.fast_until = Some(now + d + Duration::from_secs(10));
+            }
+        }
+        true
     }
 
     /// Processes one incoming item. Returns `Some(reason)` when the active source is lost.

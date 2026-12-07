@@ -1,6 +1,6 @@
 [package]
 name = "idn-input"
-version = "0.4.7"
+version = "0.4.8"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Keyboard and mouse injected on this machine: IDN's remote support and IDN remote control (R.25)"

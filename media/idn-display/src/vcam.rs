@@ -95,6 +95,8 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
             discovery_server: cfg.discovery_server.clone(),
             skip_late: true,
             audio_channels: Some(Vec::new()),
+            // The source's requests are shown on the machine's screens (below).
+            identify: true,
             ..InputConfig::new(&cfg.source)
         })
         .map_err(|e| format!("{}: {e}", cfg.source))?;
@@ -108,6 +110,9 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
         loop {
             // Pictures as they come; the camera at its own steady rate.
             let wait = next.saturating_duration_since(Instant::now());
+            if let Some(i) = input.take_identify() {
+                receive::identify(&cfg.source, i);
+            }
             if let Some(InputEvent::Video(v)) = input.recv(wait) {
                 frame = pack_yuyv(&v.picture.planes, w, h);
                 last_picture = Instant::now();
@@ -287,6 +292,8 @@ mod mf {
                 discovery_server: cfg.discovery_server.clone(),
                 skip_late: true,
                 audio_channels: Some(Vec::new()),
+                // The source's requests are shown on the machine's screens (below).
+                identify: true,
                 ..InputConfig::new(&cfg.source)
             })
             .map_err(|e| format!("{}: {e}", cfg.source))
@@ -337,6 +344,11 @@ mod mf {
             let Some(s) = &shared else {
                 continue;
             };
+            if let Some(i) = &input
+                && let Some(asked) = i.take_identify()
+            {
+                receive::identify(&cfg.source, asked);
+            }
             if let Some(i) = &input
                 && let Some(InputEvent::Video(v)) = i.recv(Duration::from_millis(100))
             {

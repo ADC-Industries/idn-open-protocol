@@ -419,6 +419,9 @@ pub struct ClientShared {
     pub encrypted: AtomicBool,
     /// The receiver's latest tally: (on program, on preview).
     pub tally: Mutex<(bool, bool)>,
+    /// Receivers' requests to identify this source (`identify/1`, §E.29), with their
+    /// names, until the application takes them: shared by the sender's receivers.
+    identify_in: IdentifyQueue,
     /// It opened this output's ring and takes its pictures from there (§E.26): the ring's
     /// name it said yes to.
     machine_ok: Mutex<Option<String>>,
@@ -518,6 +521,11 @@ pub struct Sender {
     /// how its session was authenticated (a device of our site, `secure/2`; a linked
     /// computer, `pair/1`); the latest [`Sender::METADATA_KEPT`] until taken.
     pub metadata: Arc<Mutex<Vec<(String, String, Trust)>>>,
+    /// Receivers' requests to identify this source (§E.29), until taken.
+    identify_in: IdentifyQueue,
+    /// Queue to the thread that sends requests to identify receivers (§E.29), started on
+    /// first use.
+    identify_out: std::sync::OnceLock<IdentifyOut>,
     /// Queue to the thread that sends application metadata, started on first use.
     metadata_out: std::sync::OnceLock<SyncSender<String>>,
     /// Departure notices on SIGINT/SIGTERM, when `shutdown::install` is in effect.
@@ -563,6 +571,19 @@ const CONTROL_LIMITS: Limits = Limits {
     max_hdr_len: 64,
     max_data_len: (1 << 20) + 1,
 };
+
+/// Receivers' identify requests kept until the application takes them (§E.29), one per
+/// receiver (its newest), at most this many: the oldest are dropped.
+const IDENTIFY_KEPT: usize = 16;
+
+/// Receivers' identify requests (§E.29): (the receiver's session, its name, the request),
+/// one per session, the session keyed by its [`ClientShared`]'s address (a renamed
+/// receiver is still the same session).
+type IdentifyQueue = Arc<Mutex<VecDeque<(usize, String, crate::ext::Identify)>>>;
+
+/// Requests to identify receivers waiting for the thread that writes them: the
+/// receivers' writers and the message.
+type IdentifyOut = SyncSender<(Vec<Arc<Mutex<TcpStream>>>, String)>;
 
 /// One frame's messages for the QUIC driver, and whether its video is an HX keyframe
 /// (`None`: not HX).

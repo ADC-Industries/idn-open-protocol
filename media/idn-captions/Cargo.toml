@@ -3,7 +3,7 @@ name = "idn-captions"
 description = "IDN captions (G2): live speech-to-text on this machine (whisper.cpp) from an IDN sound source, sent as a text-only IDN source"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.7"
+version = "0.4.8"
 edition = "2024"
 # Never published to crates.io.
 publish = false

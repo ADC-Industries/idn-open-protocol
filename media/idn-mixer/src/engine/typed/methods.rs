@@ -10,6 +10,8 @@ impl Command {
             Command::PluginsScan {} => "plugins_scan",
             Command::Route { .. } => "route",
             Command::ReceiverLatency { .. } => "receiver_latency",
+            Command::IdentifyInput { .. } => "identify_input",
+            Command::IdentifyReceiver { .. } => "identify_receiver",
             Command::Lock { .. } => "lock",
             Command::Group { .. } => "group",
             Command::Matrix { .. } => "matrix",

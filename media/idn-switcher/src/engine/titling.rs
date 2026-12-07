@@ -29,6 +29,7 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
                     receiver_name: sh.cfg.name.clone(),
                     secure: sh.cfg.secure.clone(),
                     discovery_server: sh.cfg.discovery_server.clone(),
+                    kind: Some(idn_open_protocol::node::routing::ReceiverKind::Switcher),
                     ..InputConfig::new(f)
                 };
                 if let Ok(r) = TextReceiver::open(f, cfg) {
@@ -56,6 +57,7 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
                     receiver_name: sh.cfg.name.clone(),
                     secure: sh.cfg.secure.clone(),
                     discovery_server: sh.cfg.discovery_server.clone(),
+                    kind: Some(idn_open_protocol::node::routing::ReceiverKind::Switcher),
                     ..InputConfig::new(&name)
                 };
                 match TextReceiver::open(&name, cfg) {
@@ -421,6 +423,7 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
                     discovery_server: sh.cfg.discovery_server.clone(),
                     receive_video: false,
                     audio_channels: Some(Vec::new()),
+                    kind: Some(idn_open_protocol::node::routing::ReceiverKind::Switcher),
                     ..InputConfig::new(&name)
                 };
                 match Input::open(cfg) {

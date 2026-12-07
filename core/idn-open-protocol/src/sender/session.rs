@@ -70,8 +70,11 @@ pub(super) fn serve(
     .unwrap_or_else(|_| Err(io::Error::other("session ended by an internal error")));
     set_mc(&mut my_mc, None);
     // Close the control connection for real: the reader thread holds a clone of the
-    // socket, so without a shutdown the receiver would never see the session end.
-    if let Some(w) = client.writer.lock_ok().take() {
+    // socket, so without a shutdown the receiver would never see the session end. Taken
+    // out first: the stream's lock may wait on a write (up to its timeout), and others
+    // read the writer slot meanwhile.
+    let writer = client.writer.lock_ok().take();
+    if let Some(w) = writer {
         let _ = w.lock_ok().shutdown(std::net::Shutdown::Both);
     }
     // Its tally no longer counts: the others hear the combined tally without it.
@@ -567,6 +570,12 @@ fn announcement(cfg: &SenderConfig, cache: &EncodeCache, on_link: bool) -> Strin
     };
     // Every sender answers clock pings and agrees sync groups' delays (§E.14).
     let version = crate::link::announce_token(&version, crate::sync::TOKEN);
+    // Only where the program handles the requests (§E.29).
+    let version = if cfg.identify {
+        crate::link::announce_token(&version, crate::ext::IDENTIFY)
+    } else {
+        version
+    };
     let version = if cfg.link.is_some() && cfg.frame_streams {
         crate::link::announce_token(&version, crate::link::FRAMES_TOKEN)
     } else {

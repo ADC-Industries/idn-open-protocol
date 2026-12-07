@@ -42,6 +42,7 @@ impl Input {
             hx_broken: AtomicBool::new(false),
             mc_rejected: Arc::default(),
             spare_rgba: Mutex::default(),
+            identify: Mutex::default(),
         });
         let (cmd, cmd_rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -167,6 +168,36 @@ impl Input {
         if !events.is_empty() {
             self.send_metadata(&crate::remote::to_xml(events));
         }
+    }
+
+    /// Asks the source to identify itself for `seconds` (1 to 60), with three short beeps
+    /// on its outputs if `tone` and it plays sound (`identify/1`,
+    /// [`Identify`](crate::ext::Identify)). Errors: not connected now, or a source that
+    /// doesn't take it (NDI sources, older IDN ones, IDN ones that didn't opt in), or this
+    /// input without [`InputConfig::identify`].
+    pub fn identify(&self, seconds: u32, tone: bool) -> Result<(), crate::ext::IdentifyError> {
+        // The worker's view of the session now, not the stats (whose extension list is
+        // the last session's until the next one negotiates).
+        {
+            let cell = self.queue.identify.lock_ok();
+            if !cell.connected {
+                return Err(crate::ext::IdentifyError::NotConnected);
+            }
+            if !cell.supported {
+                return Err(crate::ext::IdentifyError::Unsupported);
+            }
+        }
+        let _ = self.cmd.send(Command::Identify(crate::ext::Identify::new(
+            seconds, tone,
+        )));
+        Ok(())
+    }
+
+    /// The source's latest request that this input identify itself, since the last call
+    /// (`identify/1`): the application shows where it is (a lamp, its screen) and beeps
+    /// only if it plays sound and the request asks for the tone.
+    pub fn take_identify(&self) -> Option<crate::ext::Identify> {
+        self.queue.identify.lock_ok().asked.take()
     }
 
     /// Switches between the full-quality and the low-bandwidth stream.

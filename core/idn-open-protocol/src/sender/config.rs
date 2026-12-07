@@ -111,6 +111,9 @@ pub struct SenderConfig {
     /// A routing source (§1.8): no media of its own; receivers are sent to the source
     /// this names, and to the next one when it changes. See [`crate::api::Router`].
     pub route: Option<Arc<Route>>,
+    /// Announce `identify/1` (§E.29): the program handles receivers' requests. Off: not
+    /// announced, never active, requests ignored.
+    pub identify: bool,
 }
 
 /// Everything a sender has sent, to all receivers together, since it started

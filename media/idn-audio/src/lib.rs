@@ -37,6 +37,7 @@ mod capture;
 /// Noise suppression, now shared from [`idn_dsp`].
 pub use idn_dsp::denoise;
 mod health;
+pub mod identify;
 mod playback;
 pub mod program;
 pub mod reopen;

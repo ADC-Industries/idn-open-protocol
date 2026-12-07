@@ -58,6 +58,7 @@ fn dropping_an_hx_frame_never_leaves_a_broken_sequence() {
         hx_broken: AtomicBool::new(false),
         mc_rejected: Arc::default(),
         spare_rgba: Mutex::default(),
+        identify: Mutex::default(),
     };
     // Keyframe 0, then P-frames 1 and 2: the queue is full.
     for (k, n) in [(true, 0), (false, 1), (false, 2)] {
@@ -87,6 +88,7 @@ fn dropping_an_hx_frame_keeps_frames_from_a_queued_keyframe() {
         hx_broken: AtomicBool::new(false),
         mc_rejected: Arc::default(),
         spare_rgba: Mutex::default(),
+        identify: Mutex::default(),
     };
     for (k, n) in [(true, 0), (false, 1), (true, 2), (false, 3)] {
         q.push(hx(k, n));
@@ -199,6 +201,7 @@ fn queue() -> Arc<Queue> {
         hx_broken: AtomicBool::new(false),
         mc_rejected: Arc::default(),
         spare_rgba: Mutex::default(),
+        identify: Mutex::default(),
     })
 }
 

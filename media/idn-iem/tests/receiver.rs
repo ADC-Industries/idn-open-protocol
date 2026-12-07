@@ -990,6 +990,41 @@ extern "C" fn on_event(_user: *mut std::ffi::c_void, json: *const std::ffi::c_ch
     CALLS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// The meters (idn-iem.md §I.7.1): asked for, the desk's level of each flow channel
+/// comes over the push channel; this phone's own output meter follows what it plays;
+/// off, the desk's are gone.
+#[test]
+fn meters_from_the_desk_and_the_phones_own() {
+    let d = Desk::new("meters", Opts::default());
+    let rx = Receiver::connect(d.config()).unwrap();
+    let _p = play(&rx);
+    let m = rx.meters();
+    assert!(!m.on && m.channels.is_empty() && m.received.is_none(), "{m:?}");
+    rx.set_meters(true);
+    // Channel 1: its 0.25 tone, about −12 dB peak, −15 dB RMS.
+    wait_for("the desk's meters", Duration::from_secs(5), || {
+        rx.meters()
+            .channels
+            .get(&1)
+            .is_some_and(|l| (-16.0..=-8.0).contains(&l.peak_db) && l.rms_db < l.peak_db)
+    });
+    let m = rx.meters();
+    assert!(m.on && m.received.is_some() && m.seq > 0, "{m:?}");
+    assert_eq!(
+        m.channels.keys().copied().collect::<Vec<_>>(),
+        rx.channels().iter().map(|c| c.id).collect::<Vec<_>>()
+    );
+    assert!(
+        m.output.iter().any(|l| l.peak_db > -40.0 && l.rms_db < l.peak_db),
+        "{m:?}"
+    );
+    let seq = m.seq;
+    wait_for("more of them", Duration::from_secs(2), || rx.meters().seq > seq);
+    rx.set_meters(false);
+    let m = rx.meters();
+    assert!(!m.on && m.channels.is_empty() && m.received.is_none(), "{m:?}");
+}
+
 /// The C ABI from end to end: connect, render, change, read JSON, events, refusals.
 #[test]
 fn the_c_abi() {
@@ -1063,6 +1098,12 @@ fn the_c_abi() {
         assert_eq!(idn_iem_set_transport(h, 7), IDN_IEM_BAD_ARGUMENT);
         assert_eq!(idn_iem_set_output_latency_ms(h, 12.0), IDN_IEM_OK);
         assert_eq!(take(idn_iem_status_json(h))["output_ms"], 12.0);
+        assert_eq!(idn_iem_set_meters(h, 1), IDN_IEM_OK);
+        assert_eq!(idn_iem_set_meters(std::ptr::null(), 1), IDN_IEM_BAD_ARGUMENT);
+        let m = take(idn_iem_meters_json(h));
+        assert_eq!(m["on"], true, "{m}");
+        assert!(m["output"][0][0].as_f64().unwrap() > -60.0, "{m}");
+        assert_eq!(idn_iem_set_meters(h, 0), IDN_IEM_OK);
         assert_eq!(
             idn_iem_set_event_callback(h, Some(on_event), std::ptr::null_mut()),
             IDN_IEM_OK

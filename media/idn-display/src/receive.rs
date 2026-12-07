@@ -161,6 +161,8 @@ pub fn run(
                 coefficients: cfg.gpu.is_some()
                     && idn_common::switches::on("IDN_DISPLAY_GPU_DECODE"),
                 sync: cfg.sync.clone(),
+                // The source's requests are shown (below): `identify/1` announced.
+                identify: true,
                 ..InputConfig::new(&cfg.source)
             }) {
                 Ok(i) => Arc::new(i),
@@ -201,6 +203,9 @@ pub fn run(
                 )))
             });
             while !stop.load(Ordering::Relaxed) {
+                if let Some(i) = input.take_identify() {
+                    identify(&cfg.source, i);
+                }
                 match input.recv(Duration::from_millis(200)) {
                     Some(InputEvent::Video(mut v)) => {
                         let (w, h) = (v.picture.width, v.picture.height);
@@ -388,4 +393,35 @@ pub fn run(
             }
         })
         .expect("a thread")
+}
+
+/// Until when the screens show the machine's name for a request, and whether one is on
+/// its way to the display service: one at a time, whichever screen's source asked.
+static IDENTIFY: Mutex<(Option<std::time::Instant>, bool)> = Mutex::new((None, false));
+
+/// `from` asks this display to identify itself (`identify/1`, §E.29.4): the machine's
+/// name on every screen for the request's seconds, through the display service (the
+/// same card as the Site Manager's "identify"; nothing when it doesn't run). A request
+/// while one is on its way, or within what the screens show already, adds none. Never
+/// a tone: a display's sound, if any, is the source's. Never blocks the caller.
+pub fn identify(from: &str, i: idn_open_protocol::ext::Identify) {
+    let secs = u64::from(i.seconds);
+    let end = std::time::Instant::now() + Duration::from_secs(secs);
+    {
+        let mut g = IDENTIFY.lock_ok();
+        if g.1 || g.0.is_some_and(|u| u >= end) {
+            return;
+        }
+        *g = (Some(end), true);
+    }
+    eprintln!("idn-display: asked to identify this display by {from}: {secs} s");
+    let spawned = std::thread::Builder::new()
+        .name("idn-display-identify".into())
+        .spawn(move || {
+            idn_common::screens::identify(secs);
+            IDENTIFY.lock_ok().1 = false;
+        });
+    if spawned.is_err() {
+        *IDENTIFY.lock_ok() = (None, false);
+    }
 }

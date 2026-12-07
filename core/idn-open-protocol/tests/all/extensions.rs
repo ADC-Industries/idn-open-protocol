@@ -7,7 +7,7 @@ use common::free_port;
 
 use idn_open_protocol::api::{Output, OutputConfig, Publisher, PublisherConfig, VideoFrame};
 use idn_open_protocol::color::AlphaMode;
-use idn_open_protocol::ext::Departure;
+use idn_open_protocol::ext::{Departure, Identify, IdentifyError};
 use idn_open_protocol::frame::{Frame, Limits, kind, read_frame};
 use idn_open_protocol::input::{ConnectionState, Input, InputConfig, InputEvent};
 use std::io::Write;
@@ -52,6 +52,7 @@ fn stats_flow_both_ways_between_idn_peers() {
     // Over the link: its statistics are what is tested (not §E.26's shared memory).
     let input = Input::open(InputConfig {
         machine: false,
+        kind: Some(idn_open_protocol::node::routing::ReceiverKind::SoundCard),
         ..InputConfig::new(&format!("127.0.0.1:{port}"))
     })
     .unwrap();
@@ -84,8 +85,146 @@ fn stats_flow_both_ways_between_idn_peers() {
         reports[0].1.v_rx > 20 && reports[0].1.transport == "link",
         "{reports:?}"
     );
+    // Who listens, and as what (§A.16).
+    let l = out.listeners();
+    assert_eq!(l.len(), 1, "{l:?}");
+    assert_eq!((l[0].kind.as_str(), l[0].transport.as_str()), ("sound_card", "link"));
     stop.store(true, Ordering::Relaxed);
     f.join().unwrap();
+}
+
+/// `identify/1` (§E.29): a receiver asks its source, the source asks its receivers, and
+/// each side's application learns of it. Both sides opt in.
+#[test]
+fn identify_reaches_the_other_side_both_ways() {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let port = free_port();
+    let out = Arc::new(
+        Output::new(
+            &publisher,
+            OutputConfig {
+                port,
+                identify: true,
+                ..OutputConfig::new("Identify")
+            },
+        )
+        .unwrap(),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let f = feed(out.clone(), stop.clone());
+    let input = Input::open(InputConfig {
+        machine: false,
+        identify: true,
+        ..InputConfig::new(&format!("127.0.0.1:{port}"))
+    })
+    .unwrap();
+    let ready = || {
+        out.receivers() == 1 && input.stats().extensions.iter().any(|e| e == "identify/1")
+    };
+    let end = Instant::now() + Duration::from_secs(5);
+    while !ready() && Instant::now() < end {
+        input.recv(Duration::from_millis(50));
+    }
+    assert!(ready(), "{:?}", input.stats().extensions);
+    // The receiver asks the source.
+    input.identify(25, true).unwrap();
+    let end = Instant::now() + Duration::from_secs(3);
+    let mut asked = Vec::new();
+    while asked.is_empty() && Instant::now() < end {
+        input.recv(Duration::from_millis(20));
+        asked = out.take_identify();
+    }
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].1, Identify::new(25, true));
+    // A burst from one receiver: one request kept for it, the newest.
+    for s in [5, 6, 7] {
+        input.identify(s, false).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let asked = out.take_identify();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].1, Identify::new(7, false));
+    // The source asks its receivers: by name, or every one.
+    assert_eq!(out.identify_receivers(Some("nobody"), 7, false), 0);
+    assert_eq!(out.identify_receivers(None, 7, false), 1);
+    let end = Instant::now() + Duration::from_secs(3);
+    let mut got = None;
+    while got.is_none() && Instant::now() < end {
+        input.recv(Duration::from_millis(20));
+        got = input.take_identify();
+    }
+    assert_eq!(got, Some(Identify::new(7, false)));
+    assert_eq!(input.take_identify(), None);
+    stop.store(true, Ordering::Relaxed);
+    f.join().unwrap();
+    // The source gone: not connected, not Ok for a request nobody sends.
+    drop(out);
+    let end = Instant::now() + Duration::from_secs(5);
+    while input.identify(5, false) != Err(IdentifyError::NotConnected) && Instant::now() < end {
+        input.recv(Duration::from_millis(50));
+    }
+    assert_eq!(input.identify(5, false), Err(IdentifyError::NotConnected));
+}
+
+/// `identify/1` is opt-in (§E.29): a side that didn't ask for it doesn't announce it, so
+/// it is active on neither side; requests are refused here and never reach the other.
+#[test]
+fn identify_needs_both_sides_to_opt_in() {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    for (out_on, in_on) in [(false, false), (true, false), (false, true)] {
+        let port = free_port();
+        let out = Arc::new(
+            Output::new(
+                &publisher,
+                OutputConfig {
+                    port,
+                    identify: out_on,
+                    ..OutputConfig::new(&format!("NoIdentify{}{}", out_on as u8, in_on as u8))
+                },
+            )
+            .unwrap(),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let f = feed(out.clone(), stop.clone());
+        let input = Input::open(InputConfig {
+            machine: false,
+            identify: in_on,
+            ..InputConfig::new(&format!("127.0.0.1:{port}"))
+        })
+        .unwrap();
+        // Connected, with the other extensions negotiated.
+        let ready = || {
+            out.receivers() == 1 && input.stats().extensions.iter().any(|e| e == "stats/1")
+        };
+        let end = Instant::now() + Duration::from_secs(5);
+        while !ready() && Instant::now() < end {
+            input.recv(Duration::from_millis(50));
+        }
+        assert!(ready(), "{:?}", input.stats().extensions);
+        assert!(
+            !input.stats().extensions.iter().any(|e| e == "identify/1"),
+            "{:?}",
+            input.stats().extensions
+        );
+        assert_eq!(input.identify(5, false), Err(IdentifyError::Unsupported));
+        assert_eq!(out.identify_receivers(None, 5, false), 0);
+        let end = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < end {
+            input.recv(Duration::from_millis(20));
+        }
+        assert_eq!(input.take_identify(), None);
+        assert!(out.take_identify().is_empty());
+        stop.store(true, Ordering::Relaxed);
+        f.join().unwrap();
+    }
 }
 
 #[test]

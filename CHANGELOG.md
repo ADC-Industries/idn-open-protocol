@@ -33,6 +33,103 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [v0.4.8-Beta47] — 2026-12-07 (pre-release)
+
+Crates 0.4.8. Built on 0.4.7: a desk clock that follows a named device, identify/1,
+receivers' kinds, per-channel meters for IEM phones, and two bug runs' fixes. Not
+lab-run: lab 642–646, the Windows zip.
+
+### Added
+
+- **The desk's clock from a named device** (idn-mixer.md §M.22, §M.28): `desk {"clock":
+  "device", "clock_device": "HOST (name)"}` follows an IDN audio transmitter the desk
+  receives, its rate measured from its sound's arrivals (`pace::Arrivals`, the same 30 s
+  least-squares fit as the card's, used once it spans 20 s; a card's after 5 s). Gaps
+  are filled from the stream's timecode: lost or dropped blocks still count as time
+  passed, while a sender's timecode re-sync or a jump in its timeline doesn't. A step
+  in the device's rate clears the readings and keeps the last good rate until new ones
+  settle. Desks on site time share exact block edges. Refused without a name;
+  clearing the name while `"device"` is chosen is refused; both kept with the desk, not
+  taken from snapshots (a saved `"device"` without a name loads as `"auto"`). Not
+  received or stopped: the automatic choice stands in and the problem
+  `clock_device_missing` (warning, `device`) is raised after 6 s. The state's `clock` is
+  `{source, chosen, device, ppm}`. Library: `pace::Pacer::set_device` and
+  `pace::Pacer::device`.
+- **`identify/1`** (idn-extensions.md §E.29), both ways on the control connection: a
+  receiver asks its source, a source asks its receivers, to show where it is for 1–60 s
+  (default 10), with three beeps only when the tone is asked for and the device plays
+  sound. Library: `ext::Identify`, `ext::IdentifyError`; `Output::identify_receivers`,
+  `Output::take_identify`; `Input::identify`, `Input::take_identify`;
+  `Router::identify` and `RouterEvent::Identify { tx, identify }`;
+  `idn_common::screens::identify` (the machine's screens through the local display
+  service). **Opt-in:** a program announces `identify/1` only when its
+  `InputConfig::identify`, `OutputConfig::identify` or `RouterConfig::identify` is set
+  (default false); idn-audio (`send`, `recv`, `recv --routable`, and `mic` without a
+  tone) and idn-display set it, every other program answers "doesn't support
+  identify". A router passes on at most one request per transmitter a second.
+- Desk (idn-mixer.md §M.30): commands `identify_input {input, seconds?, tone?}` and
+  `identify_receiver {output?, receiver?, seconds?, tone?}` (errors in words; `output`
+  `"desk"` or `""` is the desk's own output; taken while the desk is locked, but a tone
+  is refused then; with a tone `identify_receiver` must name one receiver);
+  `Console::identify_input`, `Console::identify_receiver`.
+- idn-audio: `send` and `recv` (also `recv --routable`) take `--identify-led NAME` (Linux
+  `/sys/class/leds/NAME`) and `--identify-blink-ms` (default 125); asked, they log, blink
+  the LED and show the machine on its screens; `recv` beeps only when the tone is asked
+  for; `send` and `mic` never beep.
+- **Receivers' kind** (idn-extensions.md §E.5): `x_idn_stats` carries `kind` (`program`,
+  `sound_card`, `asio_driver`, `network_device`, `desk`, `switcher`, `other`), filled
+  from `InputConfig::kind` (a `Router` sets it on its inputs from its receiver's kind;
+  idn-audio's `recv` says `sound_card`). `Output::listeners()` gives each
+  connected receiver as `api::Listener {name, kind, transport}` (`other` when not said, a
+  kind this version doesn't know, or in its first second).
+- Desk state `listeners` (`{"desk": [...], "<endpoint id>": [...]}`, each `{name, kind,
+  transport}`) and `Console::listeners()`.
+- **Meters for IEM phones** (idn-iem.md §I.7.1, idn-mixer.md §M.26): the desk's push
+  channel topic `iem_meters` (`{"type": "iem_meters", "seq", "ch": {"<id>": [peak_db,
+  rms_db]}}`, each flow channel after its processing, before its fader), measured only
+  while a channel reads them; the rate is the desk setting `iem_meter_hz` (0, 1, 2, 4,
+  5, 10 or 20 a second; default 10; 0 none to any phone). idn-iem: `Receiver::set_meters`
+  and `Receiver::meters` (C `idn_iem_set_meters`, `idn_iem_meters_json`). A push channel
+  topic's rate is asked again each time it is due (`web::Engine::topic_every`), and a
+  topic message of null sends nothing that time. The rates are exact whatever else the
+  phone sends; a subscribe list carries on past a refused topic; the phone's meters
+  show a refusal; an output's meter falls away when its rendering stops; the rules for
+  `idn_iem_free` are stated in its doc.
+
+### Changed (may break)
+
+- The desk state's `clock.card_ppm` is now `clock.ppm` (the followed card's or device's
+  rate against its label); `clock` gains `device`.
+- `RouterEvent` gains `Identify` and is now `#[non_exhaustive]`: a `match` on it needs a
+  `_` arm.
+- `InputConfig`, `OutputConfig` and `RouterConfig` gain `identify: bool` (default
+  false). `identify/1` is announced only when it is set: a program that relied on
+  identify being announced for it must now set the flag. `RouterConfig` is built with
+  `..Default::default()`.
+- Desk endpoint ids are normalised on load to unique `eN` ids (a saved file with
+  duplicate or odd ids gets new ones); endpoints are kept with the desk, not taken from
+  snapshots (recalling one doesn't mark it changed).
+- `audio::pace::Source` gains `Device`.
+- `ext::ReceiverReport` gains `kind` and is `#[non_exhaustive]`: read its fields, don't
+  build or destructure it exhaustively. `api::Listener` is new and `#[non_exhaustive]`.
+- `InputConfig` gains `kind` (default none); build it from `InputConfig::new(name)` with
+  `..`.
+- Typed desk commands: `Command::Desk` gains `clock`, `clock_device`, `iem_control` and
+  `iem_meter_hz`; `Command` gains `IdentifyInput` and `IdentifyReceiver`.
+- The extension list a peer announces includes `identify/1` when identify is set (see
+  above).
+
+### Fixed
+
+- `ConsoleConfig::block`'s doc lists the block sizes the desk takes (32, 64, 128, 256).
+- Desk: `latency_test` works while the desk is locked.
+- An input's `stop_using_gpu` (after a GPU loss) never reconnected it; now it does.
+- A failed link upgrade left the input stuck; it now recovers.
+- Session cleanup could stall every receiver for 5 s.
+- Extension elements a peer didn't announce are ignored.
+- idn-audio: plain `recv` reopens its device after it is unplugged and plugged back.
+- idn-audio: `mic` registers as a program.
+
 ## [v0.4.7-Beta46] — 2026-12-05 (pre-release)
 
 Crates 0.4.7. Built on 0.4.0; additions and fixes below. Not lab-run: off-site addresses,

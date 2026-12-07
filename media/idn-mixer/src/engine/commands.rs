@@ -11,7 +11,15 @@ impl Console {
     pub fn command(&self, cmd: &str, v: &Value) -> Result<(), String> {
         // The typed commands are the contract (`GET /api/v1/schema`, refactor 4): what
         // doesn't parse as its typed form is refused before it runs, whichever way it
-        // came (HTTP, the push channel, OSC, a host, a starter, a cue).
+        // came (HTTP, the push channel, OSC, a host, a starter, a cue). Identify's
+        // `seconds` and `tone` first, so a wrong one is refused in plain words (§M.30).
+        if matches!(cmd, "identify_input" | "identify_receiver") {
+            identify_seconds(v)?;
+            identify_tone(v)?;
+        }
+        if cmd == "identify_input" && !v["input"].is_u64() {
+            return Err("input: the desk input, from 1".into());
+        }
         typed::parse(cmd, v)?;
         let name = || v["name"].as_str().unwrap_or("").to_owned();
         // Everything but the addressing is the patch.
@@ -34,6 +42,20 @@ impl Console {
             // The Routing view's Network tab: through this machine's IDN Node.
             "route" => self.route(v),
             "receiver_latency" => self.receiver_latency(v),
+            // A device asked to identify itself (idn-extensions.md §E.29): the transmitter
+            // feeding a desk input, or receivers of the desk's output or an endpoint.
+            "identify_input" => match num("input") {
+                Some(k) => self.identify_input(k, identify_seconds(v)?, identify_tone(v)?),
+                None => Err("input: the desk input, from 1".into()),
+            },
+            "identify_receiver" => self
+                .identify_receiver(
+                    v["output"].as_str().filter(|o| !o.is_empty()),
+                    v["receiver"].as_str().filter(|r| !r.is_empty()),
+                    identify_seconds(v)?,
+                    identify_tone(v)?,
+                )
+                .map(|_| ()),
             "lock" => {
                 self.lock(v["on"].as_bool().unwrap_or(true));
                 Ok(())
@@ -443,8 +465,26 @@ impl Console {
     }
 
     /// Desk-wide settings: `solo_afl`, `auto_park`, `automix`, `duckers`, `afv`, `block`,
-    /// `rate`, `output_delay`, `x32`, `clock`.
+    /// `rate`, `output_delay`, `x32`, `clock`, `clock_device`, `iem_control`, `iem_meter_hz`.
+    /// A key given as null is unchanged (as the typed `desk` takes it), but for `rate` and
+    /// `clock_device`, where null is the machine's rate and no transmitter.
     pub fn desk(&self, patch: &Value) -> Result<(), String> {
+        let patch = &desk_without_nulls(patch);
+        // The desk's own output and its endpoints' (the full names receivers see,
+        // published or not): following them would be the desk following itself.
+        let own: Vec<String> = if patch.get("clock_device").is_some() {
+            let desk = &self.shared.cfg.name;
+            std::iter::once(self.shared.out.name().to_string())
+                .chain(
+                    self.settings()
+                        .endpoints
+                        .iter()
+                        .map(|e| self.shared.endpoints.full_name(desk, &e.name)),
+                )
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.edit(false, |s| {
             if let Some(v) = patch.get("solo_afl") {
                 s.solo_afl = v.as_bool().ok_or("solo_afl: true or false")?;
@@ -497,17 +537,55 @@ impl Console {
                     ),
                 };
             }
-            // The clock it follows: automatic, or chosen by hand.
+            // The clock it follows: automatic, or chosen by hand; "device" follows the
+            // IDN audio transmitter `clock_device` (its full name, `HOST (name)`).
+            if let Some(v) = patch.get("clock_device") {
+                s.clock_device = match v {
+                    Value::Null => String::new(),
+                    _ => v
+                        .as_str()
+                        .ok_or("clock_device: a transmitter's name (HOST (name)) or \"\"")?
+                        .trim()
+                        .to_owned(),
+                };
+                if s.clock_device.chars().count() > crate::desk::MAX_CLOCK_DEVICE
+                    || s.clock_device.chars().any(char::is_control)
+                {
+                    return Err(format!(
+                        "clock_device: a transmitter's name, at most {} characters",
+                        crate::desk::MAX_CLOCK_DEVICE
+                    ));
+                }
+                if own.iter().any(|o| o.eq_ignore_ascii_case(&s.clock_device)) {
+                    return Err("clock_device: the desk can't follow its own output".into());
+                }
+            }
             if let Some(v) = patch.get("clock") {
                 let c = v.as_str().unwrap_or("");
-                if !["auto", "card", "site", "own"].contains(&c) {
-                    return Err("clock: \"auto\", \"card\", \"site\" or \"own\"".into());
+                if !crate::desk::CLOCKS.contains(&c) {
+                    return Err(
+                        "clock: \"auto\", \"card\", \"site\", \"own\" or \"device\"".into(),
+                    );
                 }
                 s.clock = c.to_owned();
+            }
+            if (patch.get("clock").is_some() || patch.get("clock_device").is_some())
+                && s.clock == "device"
+                && s.clock_device.is_empty()
+            {
+                return Err("clock: \"device\" needs clock_device (a transmitter's name)".into());
             }
             // Whether phones may use a `control` token on the IEM flow.
             if let Some(v) = patch.get("iem_control") {
                 s.iem_control = v.as_bool().ok_or("iem_control: true or false")?;
+            }
+            // The phones' meter messages a second (0: none).
+            if let Some(v) = patch.get("iem_meter_hz") {
+                s.iem_meter_hz = v
+                    .as_u64()
+                    .and_then(|h| u32::try_from(h).ok())
+                    .filter(|h| crate::iem::METER_HZ_ALLOWED.contains(h))
+                    .ok_or("iem_meter_hz: 0, 1, 2, 4, 5, 10 or 20")?;
             }
             // Each desk output's delay, ms (§M.15).
             if let Some(v) = patch.get("output_delay") {
@@ -643,5 +721,50 @@ impl Console {
                 .map_err(|e| format!("starter {name:?}, step {} ({what}): {e}", k + 1))?;
         }
         Ok(())
+    }
+}
+
+/// An identify command's `seconds` (absent or null: 10); not a whole number: refused.
+/// (Out of range: refused by the command.)
+/// The `desk` keys where null means nothing (the typed `desk` takes it as unchanged).
+const DESK_NULL_UNCHANGED: &[&str] = &[
+    "solo_afl",
+    "auto_park",
+    "automix",
+    "duckers",
+    "afv",
+    "block",
+    "output_delay",
+    "x32",
+    "clock",
+    "iem_control",
+    "iem_meter_hz",
+];
+
+/// A `desk` patch without those keys given as null.
+fn desk_without_nulls(patch: &Value) -> Value {
+    let mut p = patch.clone();
+    if let Some(o) = p.as_object_mut() {
+        o.retain(|k, v| !(v.is_null() && DESK_NULL_UNCHANGED.contains(&k.as_str())));
+    }
+    p
+}
+
+fn identify_seconds(v: &Value) -> Result<u32, String> {
+    use idn_open_protocol::ext::Identify;
+    match &v["seconds"] {
+        Value::Null => Ok(Identify::DEFAULT_SECONDS),
+        s => s
+            .as_u64()
+            .and_then(|s| u32::try_from(s).ok())
+            .ok_or_else(|| format!("seconds: 1 to {}", Identify::MAX_SECONDS)),
+    }
+}
+
+/// An identify command's `tone` (absent or null: no tone); not a bool: refused.
+fn identify_tone(v: &Value) -> Result<bool, String> {
+    match &v["tone"] {
+        Value::Null => Ok(false),
+        t => t.as_bool().ok_or_else(|| "tone: true or false".into()),
     }
 }

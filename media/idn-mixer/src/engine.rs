@@ -80,8 +80,9 @@ pub struct ConsoleConfig {
     /// machine's programs from their block and a little room. On by default;
     /// `--latency MS` holds one latency instead.
     pub adaptive: bool,
-    /// Samples a block (96 or 64, `--block`); `None`: as the desk was saved (its Setup's
-    /// choice), else 96.
+    /// Samples a block (32, 64, 128 or 256: `desk::BLOCKS`; `--block`); any other value
+    /// is ignored. `None` (or ignored): as the desk was saved (its Setup's choice), else
+    /// the machine's default (the `IDN_DESK_BLOCK` switch, else 128).
     pub block: Option<usize>,
     /// The desk's sample rate, asked for (`--rate`): wins over its saved one (§N.40).
     pub rate: Option<u32>,
@@ -182,8 +183,12 @@ struct Shared {
     card_out: Mutex<Option<Arc<idn_audio::Lane>>>,
     /// The card the desk's clock follows (roadmap R.26), when it has one.
     card_time: Mutex<Option<crate::card::CardTime>>,
-    /// What the desk's clock follows now, and a card's rate against its label (ppm).
+    /// What the desk's clock follows now, and the followed reference's (card's or
+    /// device's) rate against its label (ppm).
     clock_source: Mutex<(&'static str, f64)>,
+    /// Each routed transmitter's frames as they arrive: the clock of a device the desk
+    /// follows (its `clock_device`).
+    arrivals: Arc<idn_open_protocol::audio::pace::Arrivals>,
     /// The network-audio device's state, as the clock thread last saw it (R.33).
     net_audio: Mutex<Option<crate::netaudio::NetSnapshot>>,
     /// Blocks the output thread was too far behind to take (eight queued).
@@ -228,6 +233,9 @@ struct Shared {
     x32: Mutex<x32_link::Slot>,
     /// The IEM flow on the network, its phones and their talkback (§M.26).
     iem: iem_link::Hub,
+    /// The desk's `iem_meter_hz`, as each edit swaps the settings in: the push channel
+    /// looks at it every tick for each phone without taking the desk.
+    iem_meter_hz: std::sync::atomic::AtomicU32,
     /// Every change, who made it and from where (§M.25).
     audit: Arc<idn_open_protocol::web::audit::Audit>,
     /// Typed failure events (§M.27): the push channels', the Site Manager's log through
@@ -365,7 +373,13 @@ fn keep_parking(s: &mut Settings, desk: &Settings) {
     s.block = desk.block;
     s.rate = desk.rate;
     s.x32 = desk.x32.clone();
+    // The clock too (R.26): the desk's, not taken from snapshots.
+    s.clock = desk.clock.clone();
+    s.clock_device = desk.clock_device.clone();
     s.iem_control = desk.iem_control;
+    s.iem_meter_hz = desk.iem_meter_hz;
+    // The output endpoints too: the desk's (an endpoint edited showed the snapshot changed).
+    s.endpoints = desk.endpoints.clone();
     // The IEM mixes and marks: the desk's, unless the snapshot holds them (§M.26).
     if !s.includes_iem {
         s.iem_mixes = desk.iem_mixes.clone();
@@ -555,9 +569,14 @@ fn recalled(snapshot: &Settings, desk: &Settings, scope: &SnapshotRecallScope) -
 }
 
 /// Whether command `cmd` runs while the desk is locked (§M.11): the lock itself, and a
-/// musician's own IEM mix (§M.26: the phones keep working through a locked service).
+/// musician's own IEM mix (§M.26: the phones keep working through a locked service),
+/// asking a device to identify itself and measuring the round trip (§M.28; neither
+/// changes the desk).
 pub fn works_locked(cmd: &str) -> bool {
-    matches!(cmd, "lock" | "iem_mix")
+    matches!(
+        cmd,
+        "lock" | "iem_mix" | "identify_input" | "identify_receiver" | "latency_test"
+    )
 }
 
 /// Settings without the plugins' saved states (they change by themselves), to compare.
@@ -657,6 +676,8 @@ impl Console {
                     .collect(),
                 // Switchers find the desk by it, for its feeds (§M.18).
                 roles: vec![crate::switchers::DESK_ROLE.into()],
+                // The desk asks its receivers to identify (§M.30).
+                identify: true,
                 ..OutputConfig::new(&cfg.name)
             },
         )?;
@@ -706,6 +727,7 @@ impl Console {
         if let Some(n) = &cfg.node {
             events.log.to_node(n.clone());
         }
+        let iem_meter_hz = desk.settings().iem_meter_hz;
         let shared = Arc::new(Shared {
             desk: Mutex::new(desk),
             editing: Mutex::new(()),
@@ -737,6 +759,7 @@ impl Console {
             card_out: Mutex::new(None),
             card_time: Mutex::new(None),
             clock_source: Mutex::new(("own", 0.0)),
+            arrivals: Arc::default(),
             net_audio: Mutex::new(None),
             out_dropped: AtomicU64::new(0),
             receiver: Mutex::new(None),
@@ -769,6 +792,7 @@ impl Console {
             live: Mutex::new(Vec::new()),
             x32: Mutex::default(),
             iem,
+            iem_meter_hz: std::sync::atomic::AtomicU32::new(iem_meter_hz),
             audit: audit.clone(),
             events,
             watcher: Mutex::default(),
@@ -813,6 +837,7 @@ impl Console {
                     rx.attach_mixer(&input);
                 }
                 let (lanes, heard) = (shared.lanes.clone(), shared.heard.clone());
+                let arrivals = shared.arrivals.clone();
                 let (input, latency) = (input.clone(), shared.cfg.latency_ms);
                 let adaptive = shared.cfg.adaptive;
                 // Each same-machine transmitter's target: (ms, last needed).
@@ -820,10 +845,23 @@ impl Console {
                 Some(Router::start(
                     node.clone(),
                     rx,
-                    RouterConfig { lossless: true },
+                    RouterConfig {
+                        lossless: true,
+                        // The desk asks its inputs' transmitters to identify (§M.30).
+                        identify: true,
+                    },
                     move |ev| match ev {
                         RouterEvent::Block(b) => {
                             heard.lock_ok().insert(b.tx.to_owned(), Instant::now());
+                            // Counted by its timecode (a lost block still counts) and timed
+                            // when it arrived, not when handled here.
+                            arrivals.note(
+                                b.tx,
+                                b.audio.header.timecode,
+                                b.audio.channels.first().map_or(0, Vec::len) as u64,
+                                b.audio.header.sample_rate,
+                                b.audio.received,
+                            );
                             let mut l = lanes.lock_ok();
                             // The desk's own, unless the site sets the receiver's (§A.12).
                             let want = b.latency_ms.unwrap_or(latency);
@@ -889,7 +927,12 @@ impl Console {
                             lanes.lock_ok().remove(tx);
                             targets.lock_ok().remove(tx);
                             heard.lock_ok().remove(tx);
+                            arrivals.forget(tx);
                         }
+                        // (The router logs it; the desk has no lamp or screen of its own.)
+                        RouterEvent::Identify { .. } => {}
+                        // (Kinds the router may add later: nothing for the desk to do.)
+                        _ => {}
                     },
                 )?)
             }

@@ -84,13 +84,33 @@ impl Engine for Console {
         self.shared.events.seq()
     }
 
-    /// `meters`: every 40 ms (a scoped token's: its part).
+    /// `meters`: every 40 ms, so each of the channel's 50 ms ticks (a scoped token's: its
+    /// part); `iem_meters` (idn-iem.md §I.7.1): the IEM flow's channels, `iem_meter_hz`
+    /// times a second (0: looked at once a second, nothing sent). The channel keeps each
+    /// topic's own schedule ([`idn_open_protocol::web::events::Cadence`]), so the period
+    /// is 1000/hz ms exactly, not less its jitter: a phone sending commands meanwhile gets
+    /// no more, a late tick no fewer. The rates are those that are whole ticks
+    /// ([`crate::iem::METER_HZ_ALLOWED`]), so the messages come evenly.
     fn topic_every(&self, name: &str) -> Option<Duration> {
-        (name == "meters").then_some(Duration::from_millis(40))
+        match name {
+            "meters" => Some(Duration::from_millis(40)),
+            "iem_meters" => {
+                // (The desk's setting as mirrored: not the desk taken every tick per phone.)
+                let hz = self.shared.iem_meter_hz.load(Ordering::Relaxed);
+                Some(match hz {
+                    0 => Duration::from_secs(1),
+                    h => Duration::from_millis(1000 / u64::from(h)),
+                })
+            }
+            _ => None,
+        }
     }
 
-    fn topic(&self, _name: &str, who: &Who) -> Value {
-        self.meters_for(who)
+    fn topic(&self, name: &str, who: &Who) -> Value {
+        match name {
+            "iem_meters" => self.iem_meters_for(who),
+            _ => self.meters_for(who),
+        }
     }
 
     /// Not a bus's or an IEM mix's token: the audit is the whole desk's.

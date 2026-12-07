@@ -79,6 +79,9 @@ impl Switcher {
                 // their extra precision (the others still as coefficients).
                 precise_hdr: (sh.cfg.hdr != idn_open_protocol::color::Transfer::Sdr)
                     .then_some(sh.cfg.hdr),
+                // What it is, in its health reports: the source lists the switcher among
+                // who listens (idn-routing.md §A.16).
+                kind: Some(idn_open_protocol::node::routing::ReceiverKind::Switcher),
                 // The compositor's GPU (set as it connects: `connection`): a source on this
                 // machine's pictures there, and a compressed one's decoded there (§E.27).
                 ..InputConfig::new(name)

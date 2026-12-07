@@ -75,6 +75,28 @@ fn signed_pair(s: &str) -> Option<(i32, i32)> {
     Some((s[..second].parse().ok()?, s[second..].parse().ok()?))
 }
 
+/// Asks this machine's display service (if it runs) to show its identify card, the
+/// machine's name, on every screen for `secs`: the Node's "identify" (a client's Site
+/// page) and a device asked to identify itself (`identify/1`). Nothing when it doesn't
+/// run; waits at most a few seconds.
+pub fn identify(secs: u64) {
+    use std::io::Write;
+    let body = format!(r#"{{"screen":"all","seconds":{secs}}}"#);
+    let Ok(mut c) = std::net::TcpStream::connect_timeout(
+        &([127, 0, 0, 1], crate::ports::DISPLAY).into(),
+        std::time::Duration::from_secs(2),
+    ) else {
+        return;
+    };
+    let _ = c.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = write!(
+        c,
+        "POST /api/v1/identify HTTP/1.1\r\nHost: 127.0.0.1\r\nX-IDN-Display: 1\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

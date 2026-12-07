@@ -91,6 +91,7 @@ fn receivers_cannot_fill_the_senders_memory_with_metadata() {
             mc: Default::default(),
             codec: None,
             route: None,
+            identify: false,
         },
     )
     .unwrap();
@@ -159,6 +160,7 @@ fn silent_and_excess_connections_are_dropped() {
             mc: Default::default(),
             codec: None,
             route: None,
+            identify: false,
         },
     )
     .unwrap();

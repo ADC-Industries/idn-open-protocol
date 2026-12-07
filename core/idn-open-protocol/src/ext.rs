@@ -10,6 +10,7 @@
 //! | Lossless audio | Bit-exact float audio, by default (not previews or multicast) | [`InputConfig::lossless_audio`](crate::input::InputConfig::lossless_audio) |
 //! | Colour and precision | Colour space, range, bit depth; 10-bit/HDR | [`ColorInfo`] |
 //! | Encryption | With a shared passphrase | [`secure`](crate::secure) |
+//! | Identify | A source or receiver asked to show where it is | [`Identify`] |
 //!
 //! [`InputStats::extensions`](crate::input::InputStats::extensions) lists what a
 //! connection actually uses.
@@ -18,7 +19,8 @@ use crate::control::{Element, element};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-/// Extensions this build implements, as `name/version` (§E.2).
+/// Extensions this build implements, as `name/version` (§E.2). `identify/1` is opt-in:
+/// announced, and active, only where the program handles the requests ([`IDENTIFY`]).
 #[doc(hidden)]
 pub const SUPPORTED: &[(&str, u32)] = &[
     ("resume", 1),
@@ -26,9 +28,16 @@ pub const SUPPORTED: &[(&str, u32)] = &[
     ("audio-f32", 1),
     ("color", 1),
     ("channels", 1),
+    // A device asked to identify itself, either way along a connection (§E.29).
+    ("identify", 1),
     // Pictures through shared memory between programs on one machine (§E.26).
     ("machine", 1),
 ];
+
+/// `identify/1` (§E.29): announced only by an output or input whose program handles the
+/// requests (`OutputConfig::identify`, `InputConfig::identify`), never by default.
+#[doc(hidden)]
+pub const IDENTIFY: &str = "identify/1";
 
 /// The most channels a `channels/1` list names (§E.21.1).
 pub const MAX_CHANNEL_LIST: usize = 256;
@@ -126,11 +135,13 @@ pub fn machine_off() -> bool {
     *OFF.get_or_init(|| idn_common::switches::off("IDN_MACHINE"))
 }
 
-/// The `x_idn_ext` value this build announces.
+/// The `x_idn_ext` value this build announces, without the opt-in `identify/1` (added
+/// per output or input, [`IDENTIFY`]).
 #[doc(hidden)]
 pub fn ext_list() -> String {
     SUPPORTED
         .iter()
+        .filter(|(n, _)| *n != "identify")
         .filter(|(n, _)| *n != "machine" || !machine_off())
         .map(|(n, v)| format!("{n}/{v}"))
         .collect::<Vec<_>>()
@@ -181,8 +192,14 @@ pub struct Active(BTreeMap<String, u32>);
 
 impl Active {
     /// Intersects our list with the peer's `x_idn_ext` value. Unknown names and malformed
-    /// tokens are ignored (§E.2).
+    /// tokens are ignored (§E.2). Without `identify/1`: see [`Active::negotiate_with`].
     pub fn negotiate(peer_list: Option<&str>) -> Self {
+        Self::negotiate_with(peer_list, false)
+    }
+
+    /// As [`Active::negotiate`], with `identify/1` when this side announced it (§E.29):
+    /// an extension this side didn't list is never active.
+    pub fn negotiate_with(peer_list: Option<&str>, identify: bool) -> Self {
         let mut theirs: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
         for tok in peer_list.unwrap_or("").split_whitespace() {
             if let Some((n, v)) = tok.split_once('/')
@@ -195,6 +212,7 @@ impl Active {
         let mut active = BTreeMap::new();
         for (n, v) in SUPPORTED
             .iter()
+            .filter(|(n, _)| *n != "identify" || identify)
             .filter(|(n, _)| *n != "machine" || !machine_off())
         {
             if theirs.get(n).is_some_and(|vs| vs.contains(v)) {
@@ -353,6 +371,7 @@ pub fn resume(prev_instance: &str, video_counter: Option<u64>) -> String {
 /// [`Output::receiver_reports`](crate::api::Output::receiver_reports). Counters start
 /// at 0 with each connection.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
 pub struct ReceiverReport {
     /// Video frames received.
     pub v_rx: u64,
@@ -370,28 +389,42 @@ pub struct ReceiverReport {
     pub q_depth: u64,
     /// Mean decode time per video frame over the last second, in milliseconds.
     pub dec_ms: f64,
-    /// How media arrives: `squic` (encrypted QUIC), `quic`, `tcp`, `udp`, `multicast`, or
-    /// `inline` (on the control connection).
+    /// How media arrives: `squic` (encrypted QUIC), `quic`, `tcp`, `udp`, `multicast`,
+    /// `link` (over a site link), or `inline` (on the control connection).
     pub transport: String,
+    /// What kind of receiver this is, a
+    /// [`ReceiverKind::name`](crate::node::routing::ReceiverKind::name) value (`program`,
+    /// `sound_card`, `desk`, ...); empty when the receiver doesn't say, `other` when
+    /// it names a kind this side doesn't know.
+    pub kind: String,
 }
 
 impl ReceiverReport {
     #[doc(hidden)]
     pub fn to_xml(&self) -> String {
-        element(
-            "x_idn_stats",
-            &[
-                ("v_rx", &self.v_rx.to_string()),
-                ("v_lost", &self.v_lost.to_string()),
-                ("v_late", &self.v_late.to_string()),
-                ("v_dec_err", &self.v_dec_err.to_string()),
-                ("a_rx", &self.a_rx.to_string()),
-                ("a_lost", &self.a_lost.to_string()),
-                ("q_depth", &self.q_depth.to_string()),
-                ("dec_ms", &format!("{:.1}", self.dec_ms)),
-                ("transport", &self.transport),
-            ],
-        )
+        let v_rx = self.v_rx.to_string();
+        let v_lost = self.v_lost.to_string();
+        let v_late = self.v_late.to_string();
+        let v_dec_err = self.v_dec_err.to_string();
+        let a_rx = self.a_rx.to_string();
+        let a_lost = self.a_lost.to_string();
+        let q_depth = self.q_depth.to_string();
+        let dec_ms = format!("{:.1}", self.dec_ms);
+        let mut a = vec![
+            ("v_rx", v_rx.as_str()),
+            ("v_lost", v_lost.as_str()),
+            ("v_late", v_late.as_str()),
+            ("v_dec_err", v_dec_err.as_str()),
+            ("a_rx", a_rx.as_str()),
+            ("a_lost", a_lost.as_str()),
+            ("q_depth", q_depth.as_str()),
+            ("dec_ms", dec_ms.as_str()),
+            ("transport", self.transport.as_str()),
+        ];
+        if !self.kind.is_empty() {
+            a.push(("kind", self.kind.as_str()));
+        }
+        element("x_idn_stats", &a)
     }
 
     #[doc(hidden)]
@@ -407,6 +440,11 @@ impl ReceiverReport {
             q_depth: n("q_depth"),
             dec_ms: e.attr("dec_ms").and_then(|v| v.parse().ok()).unwrap_or(0.0),
             transport: e.attr("transport").unwrap_or("").to_owned(),
+            // Untrusted: anything but a known kind name reads as `other`.
+            kind: e
+                .attr("kind")
+                .map(|k| crate::node::routing::ReceiverKind::parse(k).name().to_owned())
+                .unwrap_or_default(),
         }
     }
 }
@@ -484,6 +522,94 @@ pub fn pong_for(e: &Element) -> String {
         ],
     )
 }
+
+/// A request to identify a device (`identify/1`, §E.29): it shows where it is for
+/// `seconds` (a lamp, its screens, its log), and plays three short beeps on its outputs
+/// when `tone` is set and it plays sound. Sent either way along a connection: by
+/// [`Output::identify_receivers`](crate::api::Output::identify_receivers) to receivers,
+/// by [`Input::identify`](crate::input::Input::identify) to the source; the asked side
+/// learns of it from [`Output::take_identify`](crate::api::Output::take_identify) or
+/// [`Input::take_identify`](crate::input::Input::take_identify).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identify {
+    /// How long, 1 to [`Identify::MAX_SECONDS`]; 10 by default.
+    pub seconds: u32,
+    /// Three short 1 kHz beeps at −20 dBFS on its outputs (only a device that plays
+    /// sound); off by default.
+    pub tone: bool,
+}
+
+impl Default for Identify {
+    fn default() -> Self {
+        Identify {
+            seconds: Identify::DEFAULT_SECONDS,
+            tone: false,
+        }
+    }
+}
+
+impl Identify {
+    /// The seconds when a request names none.
+    pub const DEFAULT_SECONDS: u32 = 10;
+    /// The longest a request lasts; longer ones are held to it.
+    pub const MAX_SECONDS: u32 = 60;
+
+    /// A request for `seconds` (held to 1 to [`Identify::MAX_SECONDS`]), with or without
+    /// the tone.
+    pub fn new(seconds: u32, tone: bool) -> Self {
+        Identify {
+            seconds: seconds.clamp(1, Self::MAX_SECONDS),
+            tone,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn to_xml(&self) -> String {
+        element(
+            "x_idn_identify",
+            &[
+                ("seconds", &self.seconds.clamp(1, Self::MAX_SECONDS).to_string()),
+                ("tone", if self.tone { "true" } else { "false" }),
+            ],
+        )
+    }
+
+    /// `seconds` is any number, rounded to the nearest whole second (half away from zero:
+    /// 30.5 is 31) and held to 1 to [`Identify::MAX_SECONDS`] (−5 is 1, 99999999999 is
+    /// 60); absent or not a number: the default. `tone` only when it says `true`.
+    #[doc(hidden)]
+    pub fn parse(e: &Element) -> Self {
+        Identify::new(
+            e.attr("seconds")
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| !v.is_nan())
+                .map_or(Self::DEFAULT_SECONDS, |v| {
+                    v.round().clamp(1.0, Self::MAX_SECONDS as f64) as u32
+                }),
+            e.attr("tone") == Some("true"),
+        )
+    }
+}
+
+/// Why [`Input::identify`](crate::input::Input::identify) couldn't ask its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentifyError {
+    /// The input isn't connected to its source now.
+    NotConnected,
+    /// The source doesn't take `identify/1` (an NDI source, or an older IDN one).
+    Unsupported,
+}
+
+impl std::fmt::Display for IdentifyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            IdentifyError::NotConnected => "not connected to the source",
+            IdentifyError::Unsupported => "the source doesn't support identify",
+        })
+    }
+}
+
+impl std::error::Error for IdentifyError {}
 
 #[cfg(test)]
 mod tests {
@@ -567,6 +693,31 @@ mod tests {
             ReceiverReport::parse(&parse_element(&r.to_xml()).unwrap()),
             r
         );
+        // No kind said: no attribute; a kind travels both ways.
+        assert!(parse_element(&r.to_xml()).unwrap().attr("kind").is_none());
+        let k = ReceiverReport {
+            kind: "sound_card".into(),
+            ..r.clone()
+        };
+        assert_eq!(
+            parse_element(&k.to_xml()).unwrap().attr("kind"),
+            Some("sound_card")
+        );
+        assert_eq!(
+            ReceiverReport::parse(&parse_element(&k.to_xml()).unwrap()),
+            k
+        );
+        // A kind this side doesn't know, or junk, reads as `other`.
+        for junk in ["mixer9000", "<script>", " "] {
+            let j = ReceiverReport {
+                kind: junk.into(),
+                ..r.clone()
+            };
+            assert_eq!(
+                ReceiverReport::parse(&parse_element(&j.to_xml()).unwrap()).kind,
+                "other"
+            );
+        }
         let s = SenderReport {
             v_tx: 300,
             v_skipped: 1,
@@ -586,6 +737,33 @@ mod tests {
                 .and_then(|r| r.parse::<u64>().ok())
                 .is_some()
         );
+    }
+
+    #[test]
+    fn identify_roundtrips_and_is_held_to_its_range() {
+        let i = Identify::new(25, true);
+        let x = i.to_xml();
+        assert_eq!(x, r#"<x_idn_identify seconds="25" tone="true"/>"#);
+        assert_eq!(Identify::parse(&parse_element(&x).unwrap()), i);
+        let p = |x: &str| Identify::parse(&parse_element(x).unwrap());
+        assert_eq!(p("<x_idn_identify/>"), Identify::default());
+        assert_eq!(Identify::default(), Identify::new(10, false));
+        assert_eq!(p(r#"<x_idn_identify seconds="600"/>"#).seconds, 60);
+        assert_eq!(p(r#"<x_idn_identify seconds="0" tone="yes"/>"#), Identify::new(1, false));
+        assert_eq!(p(r#"<x_idn_identify seconds="x"/>"#).seconds, 10);
+        assert_eq!(p(r#"<x_idn_identify seconds="NaN"/>"#).seconds, 10);
+        assert_eq!(p(r#"<x_idn_identify seconds="-5"/>"#).seconds, 1);
+        assert_eq!(p(r#"<x_idn_identify seconds="99999999999"/>"#).seconds, 60);
+        assert_eq!(p(r#"<x_idn_identify seconds="1e3"/>"#).seconds, 60);
+        assert_eq!(p(r#"<x_idn_identify seconds="30.5"/>"#).seconds, 31);
+        assert_eq!(p(r#"<x_idn_identify seconds="30.4"/>"#).seconds, 30);
+        assert_eq!(p(r#"<x_idn_identify seconds=" 7 "/>"#).seconds, 7);
+        assert_eq!(Identify::new(0, false).seconds, 1);
+        // Opt-in: active only where this side announced it.
+        assert!(Active::negotiate_with(Some("identify/1"), true).has("identify"));
+        assert!(!Active::negotiate(Some("identify/1")).has("identify"));
+        assert!(!Active::negotiate_with(None, true).has("identify"));
+        assert!(!ext_list().contains(IDENTIFY));
     }
 }
 

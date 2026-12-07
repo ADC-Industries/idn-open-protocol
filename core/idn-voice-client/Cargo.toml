@@ -3,7 +3,7 @@ name = "idn-voice-client"
 description = "IDN Voice's client library for handset apps (such as a fleet app on Android for the Inrico B01): the link over QUIC with WebSocket fallback, resume, Opus, the jitter buffer; a Rust API and a C ABI"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.7"
+version = "0.4.8"
 edition = "2024"
 # Never published to crates.io.
 publish = false

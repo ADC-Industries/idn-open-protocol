@@ -537,6 +537,7 @@ pub fn main() -> std::io::Result<()> {
             mc,
             codec: None,
             route: None,
+            identify: false,
         },
     )?;
     // What this sender offers (as library outputs announce it, §E.2.2, §E.10.7).

@@ -81,6 +81,17 @@ fn samples() -> Vec<Command> {
             receiver: name(),
             ms: None,
         },
+        Command::IdentifyInput {
+            input: 3,
+            seconds: Some(20),
+            tone: None,
+        },
+        Command::IdentifyReceiver {
+            output: Some("e1".into()),
+            receiver: None,
+            seconds: None,
+            tone: Some(true),
+        },
         Command::Lock { on: None },
         Command::Group {
             group: 1,
@@ -147,6 +158,10 @@ fn samples() -> Vec<Command> {
             x32: Some(X32Patch {
                 address: Some("auto".into()),
             }),
+            clock: Some("device".into()),
+            clock_device: Some("STAGE (Desk A)".into()),
+            iem_control: Some(true),
+            iem_meter_hz: Some(10),
         },
         Command::Preamp {
             n: 1,
@@ -416,6 +431,10 @@ fn typed_round_trips() {
                 rate: Some(Rate::Hz(96000)),
                 output_delay: Some(vec![None, Some(5.0)]),
                 x32: None,
+                clock: None,
+                clock_device: None,
+                iem_control: None,
+                iem_meter_hz: None,
             },
             json!({"automix": true, "block": 64, "rate": 96000, "output_delay": [null, 5.0]}),
         ),

@@ -119,8 +119,10 @@ programs_dir, place, … })`, then the services it names run from IDN's programs
   Site Manager and the Node, whose state is their status; they sent `{"type": "status",
   "status"}` each second before); after `{"subscribe": [names]}`: `{"type": "meters", …}`
   (switcher every 100 ms, desk every 50 ms), the Site Manager's `network_devices`,
-  `levels`, `matrix`, `reports` (`{"type": name, name: …}`), and everywhere `audit`
-  (`{"type": "audit", "entries"}`: the lines written from then on); `{"unsubscribe":
+  `levels`, `matrix`, `reports` (`{"type": name, name: …}`), the desk's `iem_meters`
+  (`{"type": "iem_meters", "seq", "ch"}`, `iem_meter_hz` times a second; §4, In-ear
+  monitoring), and everywhere `audit` (`{"type": "audit", "entries"}`: the lines written
+  from then on); `{"unsubscribe":
   [names]}` stops them. `{"type": "error", "error"}` when a session ended. Typed failure
   events as they happen, unasked (`{"type": "event", "event", "level", "text", …}`; see
   "Events and problems" below).
@@ -177,6 +179,7 @@ log (through the Node; the same event about the same thing once a minute at most
 | desk | `disk_low` | folder, path, free_gb, free_bytes (`over`) |
 | desk | `x32_unreachable` | address, error (`over`) |
 | desk | `card_lost` | part (`input`, `output`, `network`), device, error, errors (`over`) |
+| desk | `clock_device_missing` | device: the transmitter chosen as the clock isn't followed (not received, or stopped) for 6 s (`over`) |
 | desk | `overloaded` | part `dsp`, block_ms, period_ms, dsp_load_pct, late_blocks, slow_blocks (`over`) |
 | desk | `iem_phone_dropped` | mix, peer, client, user, reason (`timeout`, `token`) |
 | listening | `listener_dropped` | channel, peer, reason (on the Node's channel and log) |
@@ -202,7 +205,7 @@ log (through the Node; the same event about the same thing once a minute at most
 `desk_link_lost`, `gone`, `renamed`, `overloaded`, `stream_auth_expired`,
 `stream_failed`; display `lost`/`gave_up`, `screen_failed`; desk `lost`, `failover`,
 `plugin_failed`, `recorder_failed`, `disk_low`, `x32_unreachable`, `card_lost`,
-`overloaded` (with `for_s`); Node (`status.problems`) as its events above; Site Manager
+`clock_device_missing`, `overloaded` (with `for_s`); Node (`status.problems`) as its events above; Site Manager
 `status.attention` (below).
 
 The desk sends its typed events only to callers that see the whole desk (not a bus's or
@@ -418,7 +421,9 @@ program around it (`idn mixer`) adds HTTP. HTTP `GET`: `state`, `schema`, `meter
 (`ch[i]` = [in peak, in RMS, out peak, out RMS, gate, comp, limiter, de-esser gain
 reductions], `out[j]` = [peak, RMS], `bus_gr`, `lufs` [M, S, I]), `spectrum?channel`,
 `plugins`, `plugin_levels`, `plugin_params`, `routing`, `routing/levels`, `recordings`,
-`controls`, `events`. Commands: `GET /api/v1/schema`. Locked (`lock`), only `lock` is taken.
+`controls`, `events`. Commands: `GET /api/v1/schema`. Locked (`lock`), only `lock`,
+`iem_mix`, `latency_test`, `identify_input` and `identify_receiver` are taken (identify
+without a tone: a tone is refused while locked).
 
 State, for drawing the desk without knowing its layout:
 - `strips`: every strip in order (channels, main, aux 1–16, groups, matrices, FX,
@@ -509,6 +514,16 @@ In-ear monitoring (spec §M.26; the wire format for phones: idn-iem.md):
     null}}`: partial; null takes a channel out; works while locked;
   - `iem_mix_delete {"id"}`.
   The push channel carries every change to the sound person and the musician alike.
+- **Meters for the phones** (idn-iem.md §I.7.1): a push channel that sends
+  `{"subscribe": ["iem_meters"]}` gets `{"type": "iem_meters", "seq", "ch": {"<id>":
+  [peak_db, rms_db]}}`: every flow channel as the flow carries it (after its processing,
+  before its fader and mute), dB (−144: nothing), one decimal; `seq` counts the blocks
+  measured and stands still while no audio flows. Measured only while some channel reads
+  them. Their rate is `desk {"iem_meter_hz": n}`: messages a second to each subscribed
+  channel, one of 0, 1, 2, 4, 5, 10, 20 (default 10; 0: none to any phone, subscriptions
+  stay), exactly that rate whatever else the phone sends; kept with the desk, not taken
+  from snapshots; in the state's `settings`. A bus token's channel gets none. A
+  subscribe list carries on past a topic that is refused (the others are subscribed).
 - **State** `iem {channels, layout, mixes (with talkback_input, talking),
   talkback_inputs, phones, unicast, max_phones, port, multicast, source, frames,
   packets, …}`; `snapshots_iem`.
@@ -534,15 +549,68 @@ In-ear monitoring (spec §M.26; the wire format for phones: idn-iem.md):
   the desk presents the site's certificate for its machine), `render` stereo 48 kHz from
   the app's audio callback,
   `set_level`/`set_pan`/`set_mute`/`set_solo`/`set_master`, push-to-talk, status and
-  events. Spec idn-iem.md §I.8; embedding guide `media/idn-iem/README.md`; a test
+  events; `set_meters(true)` subscribes to `iem_meters` and `meters()` holds the latest
+  (each channel's peak/RMS, the desk's `seq`, and the phone's own output, which falls
+  away when `render` stops being called; a refused subscription shows there as refused;
+  C `idn_iem_set_meters`, `idn_iem_meters_json`; `idn_iem_free`'s rules in the header). Spec idn-iem.md §I.8; embedding guide `media/idn-iem/README.md`; a test
   listener `idn iem listen`.
 
 **Stream bus, endpoints, clock (2026-11-18).** `bus {bus: "stream", …}` and each channel's
 `stream` send (`send {n, bus: "stream"}`); `meters.stream_lufs`; the `bus:stream` token.
 `endpoint_add {name, outputs: [desk outputs from 1]}` → `{id}`, `endpoint {id, name?,
 outputs?}`, `endpoint_remove {id}`; the state's `endpoints: [{id, name, source,
-channels}]` (`source`: the IDN output to receive). `desk {clock: "auto"|"card"|"site"|"own"}`;
-the state's `clock.chosen`. 16 DCAs.
+channels}]` (`source`: the IDN output to receive). Endpoint ids are `e1`, `e2`, …: a
+saved desk's are normalised to unique `eN` ids when it loads. Endpoints are kept with
+the desk, not taken from snapshots (recalling one doesn't mark the desk changed).
+`desk {clock:
+"auto"|"card"|"site"|"own"|"device", clock_device: "HOST (name)"}` ("device" follows an IDN
+audio transmitter the desk receives, its clock measured from its sound's arrivals and
+used once the readings span 20 s, a card's after 5 s; it needs `clock_device`). Gaps are
+filled from the stream's timecode: lost or dropped blocks count as time passed, a
+sender's timecode re-sync or a jump in its timeline doesn't; a step in the device's rate
+clears the readings and keeps the last good rate meanwhile. Desks on site time share
+exact block edges. The state's `clock: {source, chosen, device, ppm}` (`ppm`: the followed
+card's or device's rate against its label; `source` what it follows now: `card`,
+`device`, `site` or `own`). `"device"` is refused without `clock_device`, and clearing
+`clock_device` while `"device"` is chosen is refused; both are kept with the desk, not
+taken from snapshots. When the named transmitter isn't followed for 6 s the automatic
+choice stands in and the problem `clock_device_missing` is raised. 16 DCAs.
+
+**Who listens to each output.** The state's `listeners`: `{"desk": [...], "<endpoint id>":
+[...]}`, the desk's own output and each endpoint's, every receiver connected as `{name,
+kind, transport}`. `kind` is what the receiver says in its `stats/1` reports: `program`,
+`sound_card`, `asio_driver`, `network_device`, `desk`, `switcher`, else `other` (not said,
+a kind this version doesn't know, or a receiver in its first second); `transport` is
+empty until its first report. Typed: `Console::listeners() -> Vec<(Option<String>,
+Vec<Listener>)>` (`None`: the desk's own output, then each endpoint by id).
+
+**Identifying a device** (spec §M.30; `identify/1`, idn-extensions.md §E.29). The chosen
+device shows where it is (its log, a lamp, its machine's screens) for a few seconds, and
+beeps three times on its outputs only when the tone is asked for and it plays sound.
+Identify is opt-in per program (`InputConfig::identify`, `OutputConfig::identify`,
+`RouterConfig::identify`, default false): idn-audio (`send`, `recv`, `recv --routable`,
+and `mic` without a tone) and idn-display announce `identify/1`; every other program
+(OBS, the switcher, the desk, ASIO, the plugins, …) answers that it doesn't support
+identify. A router passes on at most one request per transmitter a second.
+- `identify_input {input, seconds?, tone?}`: the IDN transmitter routed onto desk input
+  `input` (from 1). Errors: `input: a desk input, 1 to N`; without a Node, that there is
+  none; `no transmitter on input 3` when nothing routed feeds it; the transmitter's name
+  with `not received here`, `not connected to the source` or `the source doesn't support
+  identify`.
+- `identify_receiver {output?, receiver?, seconds?, tone?}`: receivers of the desk's own
+  output (`output` absent, `"desk"` or `""`) or of an output endpoint (its id); the one named `receiver`
+  (as `listeners` names it) or every one. With `tone` it must name one receiver. Errors:
+  `no endpoint "e9"`; `NAME isn't receiving that output`; `NAME: the receiver doesn't
+  support identify`; `nothing is receiving that output`; `none of that output's receivers
+  supports identify`.
+- `seconds` 1 to 60 (absent: 10; outside: refused, `seconds: 1 to 60`); `tone` absent:
+  false. Both are taken while the desk is locked (they change nothing on it), but a tone
+  is refused then. They are audited like other commands; a bus's or an IEM mix's token
+  can't send them.
+- Library: `Console::identify_input(input, seconds, tone) -> Result<(), String>`,
+  `Console::identify_receiver(output: Option<&str>, receiver: Option<&str>, seconds,
+  tone) -> Result<usize, String>` (how many were asked); typed `Command::IdentifyInput`,
+  `Command::IdentifyReceiver`.
 
 **Processing additions (2026-11-19).** In a channel patch:
 - `gate {hold (ms), mode: "gate"|"expander"|"ducker", ratio (expander, 1–10), key

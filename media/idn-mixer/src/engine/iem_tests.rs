@@ -670,3 +670,304 @@ fn the_multicast_copy_leaves_by_the_interface_asked_for() {
     let i = &st["iem"]["multicast"]["interface"];
     assert!(i.is_null() || i.as_str() != Some("0.0.0.0"), "{i}");
 }
+
+/// The phones' meters (idn-iem.md §I.7.1): a push channel that subscribes to
+/// `iem_meters` gets the flow's channels' levels (before their faders) at the desk's
+/// `iem_meter_hz`; one that didn't gets none; 0 sends none, nor does unsubscribing.
+#[test]
+fn phones_that_ask_get_meters() {
+    use idn_open_protocol::web::{Handler, Request, Response};
+    type Ws = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
+    let c = console("IEM meters test", |_| {});
+    let _f = feed(&c, 1, 1, 0.25);
+    c.channel(1, &json!({"name": "Kick", "iem": true, "fader": -144.0}))
+        .unwrap();
+    assert_eq!(c.settings().iem_meter_hz, crate::iem::METER_HZ);
+    // Only the rates a whole number of the push channel's 50 ms ticks apart.
+    for hz in [3, 15, 21, 99] {
+        assert_eq!(
+            c.desk(&json!({"iem_meter_hz": hz})).unwrap_err(),
+            "iem_meter_hz: 0, 1, 2, 4, 5, 10 or 20",
+            "{hz}"
+        );
+    }
+    assert!(c.desk(&json!({"iem_meter_hz": -1})).is_err());
+    for hz in crate::iem::METER_HZ_ALLOWED {
+        c.desk(&json!({"iem_meter_hz": hz})).unwrap();
+        assert_eq!(c.settings().iem_meter_hz, hz);
+    }
+    c.desk(&json!({"iem_meter_hz": crate::iem::METER_HZ}))
+        .unwrap();
+    // A saved odd rate (a file edited by hand) is the nearest allowed below it.
+    for (saved, kept) in [(0, 0), (3, 2), (9, 5), (15, 10), (19, 10), (21, 20), (99, 20)] {
+        assert_eq!(crate::iem::meter_hz_allowed(saved), kept, "{saved}");
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let handler: Handler = {
+        let c = c.clone();
+        Arc::new(move |r: Request| {
+            let c = c.clone();
+            Response::websocket(&r, move |ws| c.events(ws))
+        })
+    };
+    idn_open_protocol::web::serve(listener, None, handler, stop.clone()).unwrap();
+    let open = || -> Ws {
+        let (ws, _) =
+            tungstenite::connect(format!("ws://127.0.0.1:{port}/api/v1/events")).unwrap();
+        if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_ref() {
+            s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        }
+        ws
+    };
+    // The `iem_meters` messages within `d`.
+    let within = |ws: &mut Ws, d: Duration| -> Vec<Value> {
+        let end = Instant::now() + d;
+        let mut out = Vec::new();
+        while Instant::now() < end {
+            match ws.read() {
+                Ok(tungstenite::Message::Text(t)) => {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["type"] == "iem_meters" {
+                        out.push(v);
+                    }
+                }
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+        out
+    };
+    let send = |ws: &mut Ws, v: Value| ws.send(tungstenite::Message::text(v.to_string())).unwrap();
+    let (mut asked, mut idle) = (open(), open());
+    send(&mut asked, json!({"subscribe": ["iem_meters"]}));
+    let got = within(&mut asked, Duration::from_millis(1500));
+    // 10 a second (on the channel's 50 ms tick).
+    assert!((8..=20).contains(&got.len()), "{} messages", got.len());
+    let last = got.last().unwrap();
+    let seqs: Vec<u64> = got.iter().map(|m| m["seq"].as_u64().unwrap()).collect();
+    assert!(seqs.windows(2).all(|w| w[0] <= w[1]) && seqs[0] < seqs[seqs.len() - 1]);
+    assert_eq!(last["ch"].as_object().unwrap().len(), 1, "{last}");
+    // A 0.25 sine, its fader off: about −12 dB peak, −15 dB RMS.
+    let (peak, rms) = (
+        last["ch"]["1"][0].as_f64().unwrap(),
+        last["ch"]["1"][1].as_f64().unwrap(),
+    );
+    assert!((-16.0..=-8.0).contains(&peak), "{last}");
+    assert!((-19.0..=-11.0).contains(&rms) && rms < peak, "{last}");
+    assert!(within(&mut idle, Duration::from_millis(800)).is_empty());
+    // Off for all; then on, and this channel unsubscribed.
+    c.desk(&json!({"iem_meter_hz": 0})).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = within(&mut asked, Duration::from_millis(100));
+    assert!(within(&mut asked, Duration::from_millis(1200)).is_empty());
+    c.desk(&json!({"iem_meter_hz": 20})).unwrap();
+    assert!(within(&mut asked, Duration::from_millis(1000)).len() >= 12);
+    send(&mut asked, json!({"unsubscribe": ["iem_meters"]}));
+    let _ = within(&mut asked, Duration::from_millis(200));
+    assert!(within(&mut asked, Duration::from_millis(800)).is_empty());
+    stop.store(true, Ordering::Relaxed);
+}
+
+/// Edits racing (the desk's `iem_meter_hz` from several threads, other edits between):
+/// the rate the push channels follow is the settings' after them, never an older edit's.
+#[test]
+fn meter_rate_follows_racing_edits() {
+    let c = console("IEM meter rate race test", |_| {});
+    let threads: Vec<_> = (0..4)
+        .map(|k| {
+            let c = c.clone();
+            std::thread::spawn(move || {
+                let allowed = crate::iem::METER_HZ_ALLOWED;
+                for i in 0..100 {
+                    let hz = allowed[(i * 3 + k) % allowed.len()];
+                    c.desk(&json!({"iem_meter_hz": hz})).unwrap();
+                    // (An edit of another kind between: its own mirror, the same turn.)
+                    let _ = c.iem_mix_add(&format!("Race {k}"), Some(&format!("race-{k}")));
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert_eq!(
+        c.shared.iem_meter_hz.load(Ordering::Relaxed),
+        c.settings().iem_meter_hz
+    );
+}
+
+/// The push channel serving `c` on this machine (as `who_of` makes the caller): its port.
+fn events_server(
+    c: &Arc<Console>,
+    who_of: impl Fn(&idn_open_protocol::web::Request) -> idn_open_protocol::web::Who
+    + Send
+    + Sync
+    + 'static,
+) -> (u16, Arc<AtomicBool>) {
+    use idn_open_protocol::web::{Handler, Request, Response};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let handler: Handler = {
+        let c = c.clone();
+        Arc::new(move |r: Request| {
+            let (c, who) = (c.clone(), who_of(&r));
+            Response::websocket(&r, move |ws| c.events_as(ws, who))
+        })
+    };
+    idn_open_protocol::web::serve(listener, None, handler, stop.clone()).unwrap();
+    (port, stop)
+}
+
+type TestWs = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
+
+/// A push channel to `port`, its reads waiting `wait` at most.
+fn events_client(port: u16, wait: Duration) -> TestWs {
+    let (ws, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}/api/v1/events")).unwrap();
+    if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_ref() {
+        s.set_read_timeout(Some(wait)).unwrap();
+    }
+    ws
+}
+
+/// The next message of type `kind` within 3 s.
+fn next_of_type(ws: &mut TestWs, kind: &str) -> Value {
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        match ws.read() {
+            Ok(tungstenite::Message::Text(t)) => {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                if v["type"] == kind {
+                    return v;
+                }
+            }
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    panic!("no {kind} message");
+}
+
+/// A phone sending a message every 15 ms (each makes its channel look between ticks)
+/// still gets its meters at the desk's rate: 10 a second at 10 Hz, not more.
+#[test]
+fn meters_keep_their_rate_while_a_phone_sends() {
+    let c = console("IEM meter rate test", |_| {});
+    let _f = feed(&c, 1, 1, 0.25);
+    c.channel(1, &json!({"name": "Kick", "iem": true})).unwrap();
+    assert_eq!(c.settings().iem_meter_hz, 10);
+    let (port, stop) = events_server(&c, |_| idn_open_protocol::web::Who::host(""));
+    let mut ws = events_client(port, Duration::from_millis(5));
+    let send =
+        |ws: &mut TestWs, v: Value| ws.send(tungstenite::Message::text(v.to_string())).unwrap();
+    send(&mut ws, json!({"subscribe": ["iem_meters"]}));
+    // Measuring under way first.
+    let _ = next_of_type(&mut ws, "iem_meters");
+    let start = Instant::now();
+    let (mut sent_at, mut n, mut id) = (start, 0usize, 0u64);
+    while start.elapsed() < Duration::from_secs(3) {
+        if sent_at.elapsed() >= Duration::from_millis(15) {
+            id += 1;
+            send(&mut ws, json!({"id": id}));
+            sent_at = Instant::now();
+        }
+        match ws.read() {
+            Ok(tungstenite::Message::Text(t)) => {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                n += usize::from(v["type"] == "iem_meters");
+            }
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert!(id >= 150, "{id} messages sent");
+    // 10 ± 1 a second over 3 s.
+    assert!((27..=33).contains(&n), "{n} meter messages in 3 s");
+    stop.store(true, Ordering::Relaxed);
+}
+
+/// A subscription naming a topic the caller may not have (an IEM mix's token: not the
+/// audit) still subscribes the rest, and says which was refused; a channel that turns to
+/// such a token loses the audit it had.
+#[test]
+fn a_refused_topic_leaves_the_others_subscribed() {
+    use idn_open_protocol::trust::pki::KeyFile;
+    use idn_open_protocol::trust::token::{self, Claims, Scope};
+    use idn_open_protocol::web::{SiteKeys, TokenCheck, Who};
+    let key = KeyFile::generate().unwrap();
+    let site = key.fingerprint()[..16].to_owned();
+    let (public, s2) = (key.public, site.clone());
+    let check = TokenCheck::new("desk", move || {
+        Some(SiteKeys {
+            ca_public: public,
+            site: s2.clone(),
+            machine: "m1".into(),
+            options: Default::default(),
+        })
+    });
+    let tok = |sub: &str, scope: &str| {
+        let c = Claims::new(
+            &site,
+            sub,
+            sub,
+            "desk",
+            "m1",
+            Scope::parse(scope).unwrap(),
+            idn_common::epoch::secs(),
+            600,
+        )
+        .unwrap();
+        token::sign(&c, &key).unwrap()
+    };
+    let c = console("IEM refused topic test", |cfg| {
+        cfg.token_check = Some(check.clone());
+    });
+    let _f = feed(&c, 1, 1, 0.25);
+    c.channel(1, &json!({"name": "Kick", "iem": true})).unwrap();
+    c.iem_mix_add("Drums", Some("drums")).unwrap();
+    let (port, stop) = events_server(&c, move |r| Who::pending(r, check.clone()));
+    let send =
+        |ws: &mut TestWs, v: Value| ws.send(tungstenite::Message::text(v.to_string())).unwrap();
+    let mut ws = events_client(port, Duration::from_millis(100));
+    send(&mut ws, json!({"token": tok("drummer", "iem:drums")}));
+    assert_eq!(next_of_type(&mut ws, "token")["ok"], true);
+    send(&mut ws, json!({"subscribe": ["audit", "iem_meters"]}));
+    let r = next_of_type(&mut ws, "subscribe");
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["refused"], json!(["audit"]), "{r}");
+    assert!(r["error"].is_string(), "{r}");
+    let m = next_of_type(&mut ws, "iem_meters");
+    assert!(m["ch"].is_object(), "{m}");
+    // Control first, the audit taken; then the mix's token: the audit ends, said.
+    let mut ws = events_client(port, Duration::from_millis(100));
+    send(&mut ws, json!({"token": tok("engineer", "control")}));
+    assert_eq!(next_of_type(&mut ws, "token")["ok"], true);
+    send(&mut ws, json!({"subscribe": ["audit"]}));
+    assert_eq!(next_of_type(&mut ws, "subscribe")["ok"], true);
+    send(&mut ws, json!({"token": tok("drummer", "iem:drums")}));
+    assert_eq!(next_of_type(&mut ws, "token")["ok"], true);
+    let r = next_of_type(&mut ws, "subscribe");
+    assert_eq!(
+        (r["ok"].clone(), r["refused"].clone()),
+        (json!(false), json!(["audit"])),
+        "{r}"
+    );
+    stop.store(true, Ordering::Relaxed);
+}

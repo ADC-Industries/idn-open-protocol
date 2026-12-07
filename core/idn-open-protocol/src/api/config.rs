@@ -215,6 +215,11 @@ pub struct OutputConfig {
     /// tapped (recordings, streams) but no receiver finds it until
     /// [`Output::set_listed`]. Default: on.
     pub listed: bool,
+    /// Take part in `identify/1` (§E.29): the program handles receivers' requests that it
+    /// identify itself ([`Output::take_identify`]: a lamp, its screen, a beep), and may
+    /// ask its receivers ([`Output::identify_receivers`]). Announced only when on, so that
+    /// a receiver never asks an output that would do nothing. Default: off.
+    pub identify: bool,
 }
 
 impl OutputConfig {
@@ -295,6 +300,7 @@ impl OutputConfig {
             roles: Vec::new(),
             remote_control: false,
             listed: true,
+            identify: false,
         }
     }
 }

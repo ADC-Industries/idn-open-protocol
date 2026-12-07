@@ -50,7 +50,8 @@ use clock::*;
 pub use config::{OutputConfig, PublisherConfig};
 use frames::*;
 pub use frames::{
-    AudioBlock, OutputStats, PlanarFrame, ReceiverMessage, SendError, TappedFrame, VideoFrame,
+    AudioBlock, Listener, OutputStats, PlanarFrame, ReceiverMessage, SendError, TappedFrame,
+    VideoFrame,
 };
 
 struct PublisherInner {

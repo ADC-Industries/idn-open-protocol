@@ -119,6 +119,22 @@ struct Queue {
     mc_rejected: Arc<AtomicUsize>,
     /// RGBA buffers handed back with [`Input::recycle_rgba`], for the next pictures.
     spare_rgba: Mutex<Vec<Vec<u8>>>,
+    /// The source's latest request that this input identify itself (§E.29), until taken,
+    /// whether a session is up to ask the source back on, and whether that session's
+    /// source took `identify/1`.
+    identify: Mutex<IdentifyCell>,
+}
+
+/// [`Queue::identify`].
+#[derive(Default)]
+struct IdentifyCell {
+    asked: Option<crate::ext::Identify>,
+    /// A session is up: set by the connection states, cleared too by the worker when it
+    /// ends a session without one (the GPU gone).
+    connected: bool,
+    /// The current session's source took `identify/1`: set from its `ndi_version`,
+    /// cleared at every state change (each new session sends its own).
+    supported: bool,
 }
 
 /// RGBA buffers kept for reuse, at most.
@@ -131,6 +147,17 @@ const OTHER_BYTES_KEPT: usize = 4 << 20;
 
 impl Queue {
     fn push(&self, mut e: InputEvent) {
+        if let InputEvent::State(s) = &e {
+            let mut i = self.identify.lock_ok();
+            i.connected = matches!(
+                s,
+                ConnectionState::Connected(_) | ConnectionState::Routed { .. }
+            );
+            // A new session or none: its source's extensions come with its ndi_version, and
+            // the last one's request is no longer this one's.
+            i.supported = false;
+            i.asked = None;
+        }
         let mut q = self.q.lock_ok();
         if let Some(len) = e.text_len() {
             let (mut n, mut bytes) = q
@@ -202,6 +229,8 @@ pub(crate) enum Command {
     ParallelDecode(bool),
     Coefficients(bool),
     AudioChannels(Option<Vec<u16>>),
+    /// Ask the source to identify itself (§E.29).
+    Identify(crate::ext::Identify),
     #[cfg(feature = "gpu")]
     GpuOff,
 }
@@ -524,6 +553,8 @@ struct Worker {
     /// The same for the picture size (§E.16.2): a switcher asking for full size the moment
     /// it adds an input, as the session starts.
     size_requested: Option<(u32, u32)>,
+    /// When the source's identify request was last logged: at most once a second (§E.29).
+    identify_logged: Option<Instant>,
     /// Live status on the Discovery Server's monitoring channel (§E.5.1).
     monitor: Option<crate::discovery::ds::Advertiser>,
     monitor_at: Instant,

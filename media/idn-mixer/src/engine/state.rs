@@ -185,6 +185,7 @@ impl Console {
             soundcheck: json!(soundcheck),
             recordings_dir: self.recordings_dir().to_string_lossy().into_owned(),
             receivers: json!(sh.out.receivers()),
+            listeners: self.listeners_state(),
             cards: json!(self.cards.as_ref().map(Cards::status)),
             network_audio,
             block_ms: sh.block_us.load(Ordering::Relaxed) as f64 / 1000.0,
@@ -204,7 +205,8 @@ impl Console {
             clock: json!({
                 "source": clock_source.0,
                 "chosen": s.clock,
-                "card_ppm": clock_source.1,
+                "device": (!s.clock_device.is_empty()).then_some(&s.clock_device),
+                "ppm": clock_source.1,
             }),
             start_late_ms_worst_10s: start_late,
             lanes: json!(lanes),
@@ -318,7 +320,8 @@ impl Console {
     /// One client's push channel as `who` (`web::engine::events_as`, the desk's
     /// [`Engine`](idn_open_protocol::web::engine::Engine), `engine/front.rs`): the state as
     /// this caller sees it when that changes, typed failure events (not to a bus's or an
-    /// IEM mix's token), `meters` every 40 ms once subscribed, the audit, commands
+    /// IEM mix's token), `meters` every 40 ms once subscribed (`iem_meters` at the desk's
+    /// `iem_meter_hz`, idn-iem.md §I.7.1), the audit, commands
     /// answered in order; a `denied` event for a command refused for its rights or the
     /// lock.
     pub fn events_as(
@@ -428,6 +431,10 @@ pub struct DeskState {
     pub recordings_dir: String,
     /// Receivers of the desk's output.
     pub receivers: Value,
+    /// Who listens to each output (§M.28): `{"desk": [...], "<endpoint id>": [...]}`, each
+    /// receiver `{name, kind, transport}` (`kind`: `program`, `sound_card`, `asio_driver`,
+    /// `network_device`, `desk`, `switcher` or `other`).
+    pub listeners: Value,
     /// Sound cards in use (R.26).
     pub cards: Value,
     /// A network-audio device used directly (R.33): its state, or null.
@@ -450,8 +457,9 @@ pub struct DeskState {
     pub clock_alive: bool,
     /// Its restarts after a panic.
     pub clock_restarts: Value,
-    /// What the desk's clock follows (R.26): `source` ("card", "site" or "own"), the
-    /// engineer's `chosen`, a card's `card_ppm`.
+    /// What the desk's clock follows (R.26): `source` ("card", "device", "site" or
+    /// "own"), the engineer's `chosen`, the `device` set to follow (a transmitter's name,
+    /// or null), and `ppm`: the followed card's or device's rate against its label.
     pub clock: Value,
     /// The latest a block started after its time, the worst over 10 s.
     pub start_late_ms_worst_10s: f64,

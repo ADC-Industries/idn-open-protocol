@@ -5,7 +5,7 @@ input channels with trim, polarity, input delay, high- and low-pass, gate, eight
 compressor, de-esser, limiter, noise suppression, mute, fader, pan and sends; a main bus, 16 aux buses
 (mono or stereo, pre- or post-fader), eight group buses, eight matrix mixes (mixes of
 buses, for lobby/overflow/stream feeds), eight FX buses and a monitor pair with solo (PFL);
-eight DCA groups, eight mute groups and talkback; meters with a spectrum analyser (RTA) and
+16 DCA groups, eight mute groups and talkback; meters with a spectrum analyser (RTA) and
 EBU-R128 loudness (LUFS); channel copy/paste and presets; and snapshots (saved desk states).
 
 It is an engine first: the `idn_mixer` library (`Console::start`, merge-patch commands,
@@ -63,6 +63,39 @@ Groups 1–8, Matrix 1–4 and FX 1–4 returns (52 channels; aux 9–16, matrix
 are patched by choice); route those onward the same way (stage monitors, the livestream
 switcher's "routed" sound, OBS). Inputs play by site time where the site clock runs, so
 channels from different machines line up to the sample.
+
+**The desk's clock** (`desk {"clock": …}`, spec §M.22, §M.28): `auto` (its card, else
+site time, else its own timer), `card`, `site`, `own`, or `device`: an IDN audio
+transmitter the desk receives, named by its full source name in `clock_device`
+(`desk {"clock": "device", "clock_device": "FOH (Stage box)"}`). A device's clock is
+measured from its sound's arrivals (a 30 s fit that averages out the network's jitter,
+used once it spans 20 s; a card's after 5 s). Gaps are filled from the stream's
+timecode: lost or dropped blocks count as time passed, a sender's timecode re-sync or a
+jump in its timeline doesn't; a step in the device's rate clears the readings and keeps
+the last good rate meanwhile. Desks on site time share exact block edges. `device` is refused without a name, and clearing the name while
+it is chosen is refused; both are kept with the desk, not taken from snapshots. When the
+device isn't received or stops, the automatic choice stands in and the problem
+`clock_device_missing` says so after 6 s. The state's `clock {source, chosen, device,
+ppm}`: what it follows now, the choice, the named device, and the followed card's or
+device's rate against its label.
+
+**Who listens.** The state's `listeners` lists, for the desk's own output (`desk`) and each
+output endpoint (by id), every receiver connected as `{name, kind, transport}`; `kind` is
+what the receiver reports (`program`, `sound_card`, `asio_driver`, `network_device`,
+`desk`, `switcher`, else `other`). Library: `Console::listeners()`.
+
+**Identifying a device** (spec §M.30, IDN's `identify/1`): `identify_input {input,
+seconds?, tone?}` asks the transmitter routed onto a desk input, `identify_receiver
+{output?, receiver?, seconds?, tone?}` the receivers of the desk's output (`output`
+absent, `"desk"` or `""`) or an endpoint (one by name, or every one), to show where they are for `seconds` (1–60, default 10): a
+line in its log, its lamp (e.g. idn-audio's `--identify-led`), its machine's screens.
+With `tone: true` it also beeps three times on its outputs (only a device that plays
+sound); `identify_receiver` with a tone must name one receiver. Both are taken while the
+desk is locked, but not with a tone. Identify is opt-in per program: idn-audio (`send`,
+`recv`, `recv --routable`, `mic` without a tone) and idn-display take part; any other
+program answers that it doesn't support identify. A router passes on at most one request
+per transmitter a second. Library: `Console::identify_input`,
+`Console::identify_receiver`; typed `Command::IdentifyInput`, `Command::IdentifyReceiver`.
 
 ## Program
 
@@ -138,6 +171,12 @@ protocol on UDP 10023, from public documentation only.
 - Talkback: 16 desk inputs after the routed ones, one per mix; a phone's push-to-talk
   plays there.
 - `send {n, bus, level?, on?, pan?, pre?}`: one channel's send into one aux bus.
+- Meters for the phones (idn-iem.md §I.7.1): a push channel that subscribes to
+  `iem_meters` gets `{"type": "iem_meters", "seq", "ch": {"<id>": [peak_db, rms_db]}}`,
+  each flow channel as the flow carries it (after its processing, before its fader),
+  measured only while a phone reads them. The rate is `desk {"iem_meter_hz": n}`: 0, 1,
+  2, 4, 5, 10 or 20 a second (default 10; 0 sends none to any phone). The phone's side is
+  idn-iem's `Receiver::set_meters` / `meters`.
 - Code: `iem.rs` (mixes, the channel list), `engine/iem_link.rs` (the flow, sessions,
   talkback), `engine/iem_api.rs` (commands, description, state).
 
@@ -158,7 +197,7 @@ longest chain's own latency; every strip is delayed alike, so everything stays i
 
 ## Groups, matrix mixes, talkback, sound cards, control surfaces
 
-- **DCA groups** (8): a fader and mute over their member channels (a channel's `dca`),
+- **DCA groups** (16): a fader and mute over their member channels (a channel's `dca`),
   carrying no sound of their own.
 - **Mute groups** (8): one mute over their member channels (e.g. "all band", "all
   vocals"), the membership a channel's `mute_groups`.
@@ -261,7 +300,7 @@ one):
 | `group`, `matrix`, `fx` | the bus fields, addressed by family: `{"group" \| "matrix" \| "fx": N, "name": …, "fader": 0, "mute": false}` (groups 1–8, matrix 1–8, FX 1–8) |
 | `mute_group` | `{"group": 1–8, "name": "All band", "on": true}`; membership: `channel` with `"mute_groups": [true, null, …]` |
 | `talkback` | `{"channel": 2, "on": true, "level": -10, "main": true, "aux": [true, null, …]}` (push-to-talk via repeated `on`) |
-| `dca` | `{"dca": 1–8, "name": "Band", "fader": -6, "mute": false}`; membership: `channel` with `"dca": [true, null, …]` |
+| `dca` | `{"dca": 1–16, "name": "Band", "fader": -6, "mute": false}`; membership: `channel` with `"dca": [true, null, …]` |
 | `desk` | `{"automix": true, "duckers": [{"on": true, "keys": [true, null, …], "targets": [null, null, true], "threshold": -40, "depth": -15, "attack": 20, "hold": 300, "release": 800}], "afv": {"on": true, "switcher": "HOST (Switcher)", "off": -144, "fade": 500}}` (§M.12); a channel joins with `channel {"automix": true, "automix_weight": 3, "follows": "Cam 1"}` |
 | `fx`, `bus`, `matrix` (effects, GEQ) | `{"fx": 1, "effect": {"kind": "reverb", "size": 0.8, "predelay": 30}}`; `{"bus": "main", "geq": {"on": true, "gains": [0, …, 3, …]}}` (§M.14) |
 | `record_start`, `record_stop` | `{"channels": [1, 2, 5] \| null, "name": "Sunday"}` (null: the channels on the desk); `GET /api/v1/recordings` lists them (§M.13) |

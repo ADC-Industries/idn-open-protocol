@@ -287,6 +287,8 @@ pub fn main() {
         audio_channels: Some(channels.clone()),
         // (Speech recognised: lossless would only double the network's load.)
         lossless_audio: false,
+        // A program listening (the speech recogniser), not a room's sound card.
+        kind: Some(idn_open_protocol::node::routing::ReceiverKind::Program),
         ..InputConfig::new(&source)
     })
     .unwrap_or_else(|e| fail(&e.to_string()));

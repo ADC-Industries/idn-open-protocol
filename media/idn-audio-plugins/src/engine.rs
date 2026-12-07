@@ -362,7 +362,7 @@ impl Engine {
         let router = Router::start(
             node,
             rx.clone(),
-            RouterConfig { lossless: true },
+            RouterConfig { lossless: true, ..Default::default() },
             move |ev| match ev {
                 RouterEvent::Block(b) => {
                     let mut l = lanes.lock_ok();
@@ -394,6 +394,8 @@ impl Engine {
                 RouterEvent::Gone(tx) => {
                     lanes.lock_ok().remove(tx);
                 }
+                // Identify (not announced: this router leaves `identify` off) and later events.
+                _ => {}
             },
         )
         .map_err(|e| e.to_string())?;

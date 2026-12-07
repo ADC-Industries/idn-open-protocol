@@ -65,7 +65,7 @@ impl Core {
         }
         if let Some((stop, t)) = mcast {
             stop.store(true, Ordering::Relaxed);
-            let _ = t.join();
+            join_unless_current(t);
         }
         self.jitter.lock_ok().reset();
         self.net_cv.notify_all();
@@ -439,6 +439,32 @@ impl Core {
         }
     }
 
+    /// The desk's `iem_meters` (idn-iem.md §I.7.1), kept while asked for.
+    pub(super) fn apply_meters(&self, v: &Value) {
+        let Some((seq, channels)) = Meters::parse_desk(v) else {
+            return;
+        };
+        // (Looked at under the lock: one turned off meanwhile stays empty.)
+        let mut d = self.desk_meters.lock_ok();
+        if self.meters_on.load(Ordering::SeqCst) {
+            *d = DeskMeters {
+                seq,
+                channels,
+                received: Some(Instant::now()),
+                refused: None,
+            };
+        }
+    }
+
+    /// The desk's reply to a subscription (the meters'): a refusal kept, said in
+    /// [`Meters::refused`].
+    pub(super) fn subscribe_reply(&self, v: &Value) {
+        let mut d = self.desk_meters.lock_ok();
+        if self.meters_on.load(Ordering::SeqCst) {
+            d.subscribe_reply(v);
+        }
+    }
+
     /// A command's reply: its control confirmed (or refused: the desk's value back).
     pub(super) fn ack(&self, v: &Value) {
         let Some(id) = v["id"].as_u64() else { return };
@@ -580,6 +606,8 @@ pub(super) fn push_loop(core: Arc<Core>) {
     let mut last_fetch: Option<Instant> = None;
     let mut said_down = false;
     let mut last_flush = Instant::now();
+    // Whether this channel is subscribed to the desk's meters (a new one isn't).
+    let mut meters_asked = false;
     while !core.stop.load(Ordering::Relaxed) {
         if core.refetch.load(Ordering::Relaxed)
             && last_fetch.is_none_or(|t| t.elapsed() > Duration::from_millis(500))
@@ -602,6 +630,7 @@ pub(super) fn push_loop(core: Arc<Core>) {
                         .tcp()
                         .set_read_timeout(Some(Duration::from_millis(15)));
                     ws = Some(w);
+                    meters_asked = false;
                     heard = Instant::now();
                     backoff = Duration::from_millis(500);
                     said_down = false;
@@ -646,6 +675,8 @@ pub(super) fn push_loop(core: Arc<Core>) {
                     match v["type"].as_str() {
                         Some("state") => core.apply_state(&v["state"]),
                         Some("reply") => core.ack(&v),
+                        Some("iem_meters") => core.apply_meters(&v),
+                        Some("subscribe") => core.subscribe_reply(&v),
                         _ => {}
                     }
                 }
@@ -658,6 +689,36 @@ pub(super) fn push_loop(core: Arc<Core>) {
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) => {}
             Err(e) => down = Some(e.to_string()),
+        }
+        // Refused before: asked again (a new token, or turned on again), the channel given
+        // the token first (it was opened with the old one; a channel opened without one
+        // answers that it takes none, and is asked as it is).
+        if down.is_none()
+            && core.meters_retry.swap(false, Ordering::SeqCst)
+            && meters_asked
+            && core.desk_meters.lock_ok().refused.is_some()
+        {
+            let token = core.token.lock_ok().clone();
+            if !token.is_empty()
+                && let Err(e) = w.send(tungstenite::Message::text(
+                    json!({ "token": token }).to_string(),
+                ))
+            {
+                down = Some(e.to_string());
+            }
+            meters_asked = false;
+        }
+        // The desk's meters asked for, or no longer (idn-iem.md §I.7.1). (Sent is not
+        // taken: the desk's reply says, `subscribe_reply`.)
+        let want_meters = core.meters_on.load(Ordering::Relaxed);
+        if down.is_none() && want_meters != meters_asked {
+            let k = if want_meters { "subscribe" } else { "unsubscribe" };
+            match w.send(tungstenite::Message::text(
+                json!({ k: ["iem_meters"] }).to_string(),
+            )) {
+                Ok(()) => meters_asked = want_meters,
+                Err(e) => down = Some(e.to_string()),
+            }
         }
         // This phone's changes: at most every 15 ms, the latest value of each control.
         if down.is_none() && last_flush.elapsed() >= Duration::from_millis(15) {

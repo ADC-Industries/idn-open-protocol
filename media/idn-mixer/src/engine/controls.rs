@@ -277,6 +277,12 @@ pub fn controls() -> Value {
         },
     });
     // (Set apart: the json! above is at the macro's recursion limit.)
+    // What the desk's clock follows (§M.28; `clock_device` names the transmitter for
+    // "device"), and the phones' meter rate (§M.26).
+    v["desk"]["clock"] = json!({"options": crate::desk::CLOCKS, "default": "auto",
+        "about": "auto: the card, else site time, else its own; device: the transmitter clock_device names"});
+    v["desk"]["iem_meter_hz"] = json!({"options": crate::iem::METER_HZ_ALLOWED,
+        "default": crate::iem::METER_HZ, "unit": "Hz", "about": "meter messages a second to each phone that asks; 0: none"});
     // In the IEM flow (§M.26), and an IEM mix's levels (`iem_mix`).
     v["channel"]["iem"] = json!({"options": [false, true], "default": false, "label": "IEM"});
     v["iem_mix"] = json!({
@@ -379,6 +385,17 @@ mod tests {
         assert_eq!(&labels[28..], ["12k", "16k", "20k"]);
         assert_eq!(t["desk"]["block"]["options"], json!([32, 64, 128, 256]));
         assert_eq!(t["desk"]["rate"]["options"], json!([44100, 48000, 96000]));
+        // The clock's choices and the phones' meter rates, each one the desk takes.
+        assert_eq!(
+            t["desk"]["clock"]["options"],
+            json!(["auto", "card", "site", "own", "device"])
+        );
+        assert_eq!(t["desk"]["clock"]["default"], "auto");
+        assert_eq!(t["desk"]["iem_meter_hz"]["options"], json!([0, 1, 2, 4, 5, 10, 20]));
+        assert_eq!(t["desk"]["iem_meter_hz"]["default"], 10);
+        for hz in t["desk"]["iem_meter_hz"]["options"].as_array().unwrap() {
+            c.desk(&json!({"iem_meter_hz": hz})).unwrap();
+        }
         // Every output tap is one the output patch takes.
         for tap in t["output"]["source"]["taps"].as_array().unwrap() {
             let src = format!("{}:1", tap["value"].as_str().unwrap());

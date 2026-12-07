@@ -14,6 +14,7 @@ pub struct AudioReceiver {
     name: String,
     channels: u16,
     labels: Vec<String>,
+    kind: ReceiverKind,
     reg: super::super::Registration,
     routes: Arc<Mutex<Vec<Route>>>,
     changes: Mutex<mpsc::Receiver<Vec<Route>>>,
@@ -120,6 +121,7 @@ impl AudioReceiver {
             name: name.to_owned(),
             channels,
             labels: labels.to_vec(),
+            kind,
             reg,
             routes,
             changes: Mutex::new(rx),
@@ -168,6 +170,11 @@ impl AudioReceiver {
     /// Its channel labels (may be empty).
     pub fn labels(&self) -> &[String] {
         &self.labels
+    }
+
+    /// What it is, as registered ([`register_as`](Self::register_as)).
+    pub fn kind(&self) -> ReceiverKind {
+        self.kind
     }
 
     /// The current routes, by receiver channel.

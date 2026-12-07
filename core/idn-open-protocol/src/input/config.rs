@@ -181,6 +181,18 @@ pub struct InputConfig {
     /// see [`AudioIn::source_channels`] for what a block holds. `None` (the default):
     /// every channel. Change it later with [`Input::set_audio_channels`].
     pub audio_channels: Option<Vec<u16>>,
+    /// What kind of receiver this is (§A.16), told to IDN sources in this receiver's
+    /// health reports so that an output can list who listens
+    /// ([`Output::listeners`](crate::api::Output::listeners)). Inputs a
+    /// [`Router`](crate::node::routing::Router) opens carry its receiver's kind. `None`
+    /// (the default): not said.
+    pub kind: Option<crate::node::routing::ReceiverKind>,
+    /// Take part in `identify/1` (§E.29): the application handles the source's requests
+    /// that this input identify itself ([`Input::take_identify`]: a lamp, its screen, a
+    /// beep), and may ask the source ([`Input::identify`]). Announced only when on, so
+    /// that a source never asks an input that would do nothing; off, [`Input::identify`]
+    /// says [`Unsupported`](crate::ext::IdentifyError::Unsupported). Default: off.
+    pub identify: bool,
 }
 
 impl InputConfig {
@@ -287,6 +299,7 @@ impl InputConfig {
             #[cfg(feature = "gpu")]
             gpu: None,
             audio_channels: None,
+            kind: None,
             lossless_audio: true,
             secure: None,
             precise: false,
@@ -306,6 +319,7 @@ impl InputConfig {
             picture_every: None,
             codec: None,
             regions: false,
+            identify: false,
         }
     }
 }

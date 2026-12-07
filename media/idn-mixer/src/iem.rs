@@ -22,6 +22,26 @@ pub const LEVEL_MIN: f32 = -144.0;
 pub const LEVEL_MAX: f32 = 10.0;
 /// The longest mix name.
 pub const MAX_NAME: usize = 64;
+/// The phones' meters (the desk's `iem_meter_hz`, idn-iem.md §I.7.1): messages a second
+/// by default; 0 sends none.
+pub const METER_HZ: u32 = 10;
+/// The rates the phones' meters take: those a whole number of the push channel's 50 ms
+/// ticks apart (another, 15 say, would come out as 10).
+pub const METER_HZ_ALLOWED: [u32; 7] = [0, 1, 2, 4, 5, 10, 20];
+
+/// `hz` as an allowed meter rate: itself if allowed, else the nearest allowed below it (a
+/// desk file edited by hand).
+pub fn meter_hz_allowed(hz: u32) -> u32 {
+    METER_HZ_ALLOWED
+        .iter()
+        .copied()
+        .filter(|&a| a <= hz)
+        .max()
+        .unwrap_or(0)
+}
+/// The phones' meters' ballistics: a peak falls, and the RMS averages, with this time
+/// constant (s).
+pub const METER_TIME_S: f32 = 0.3;
 
 /// One channel in a mix.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

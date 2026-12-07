@@ -9,12 +9,25 @@ use std::time::Duration;
 // ---------------------------------------------------------------------------------------
 // Receiving what is routed.
 
-/// What a [`Router`] hands on.
+/// What a [`Router`] hands on. More kinds may come: match with a `_` arm.
+#[non_exhaustive]
 pub enum RouterEvent<'a> {
     /// A block of sound from a transmitter.
     Block(RoutedBlock<'a>),
     /// A transmitter is no longer in any route: forget what was kept for it.
     Gone(&'a str),
+    /// A transmitter asks this receiver to identify itself (`identify/1`, §E.29): show
+    /// where it is, and beep on its outputs only if `identify.tone` asks. Called on the
+    /// transmitter's lane thread under the callback lock that every event shares: the
+    /// handler must not block (sound from every transmitter waits on it); hand the work
+    /// (the screens, the beeps) to another thread. At most one a second per transmitter
+    /// (more are dropped); only with [`RouterConfig::identify`] on.
+    Identify {
+        /// The transmitter (`HOST (name)`).
+        tx: &'a str,
+        /// How long, and whether to beep.
+        identify: crate::ext::Identify,
+    },
 }
 
 /// A block of sound from one transmitter, with where its channels go.
@@ -42,15 +55,29 @@ pub struct RouterConfig {
     /// Lossless float sound from IDN transmitters (`audio-f32/1`, twice the bandwidth).
     /// On by default.
     pub lossless: bool,
+    /// Take part in `identify/1` (§E.29) on every transmitter's input
+    /// ([`InputConfig::identify`](crate::input::InputConfig::identify)): the program
+    /// handles [`RouterEvent::Identify`], and may ask a transmitter
+    /// ([`Router::identify`]). Off: not announced, no such events, and
+    /// [`Router::identify`] fails as for a transmitter that doesn't take it. Off by
+    /// default.
+    pub identify: bool,
 }
 
 impl Default for RouterConfig {
     fn default() -> Self {
-        RouterConfig { lossless: true }
+        RouterConfig {
+            lossless: true,
+            identify: false,
+        }
     }
 }
 
 type Callback = Arc<Mutex<dyn FnMut(RouterEvent) + Send>>;
+
+/// Each routed transmitter's input while its lane is open, by transmitter; `None` while
+/// its lane won't open (tried again after a wait).
+type Inputs = Arc<Mutex<BTreeMap<String, Option<Arc<crate::input::Input>>>>>;
 
 /// What one transmitter's input has seen.
 #[derive(Default)]
@@ -91,6 +118,8 @@ struct TxLane {
 pub struct Router {
     /// Its thread, stopped and waited for with it.
     _worker: idn_common::worker::Worker,
+    /// The transmitters' inputs, to ask one to identify itself.
+    inputs: Inputs,
 }
 
 impl Router {
@@ -104,15 +133,37 @@ impl Router {
     ) -> io::Result<Router> {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cb: Callback = Arc::new(Mutex::new(on_event));
+        let inputs: Inputs = Arc::default();
         let thread = {
-            let stop = stop.clone();
+            let (stop, inputs) = (stop.clone(), inputs.clone());
             std::thread::Builder::new()
                 .name("idn-router".into())
-                .spawn(move || route_loop(node, rx, cfg, cb, stop))?
+                .spawn(move || route_loop(node, rx, cfg, cb, inputs, stop))?
         };
         Ok(Router {
             _worker: idn_common::worker::Worker::from_parts(stop, thread),
+            inputs,
         })
+    }
+
+    /// Asks transmitter `tx` (`HOST (name)`, as the routes name it) to identify itself for
+    /// `seconds` (1 to 60), with three short beeps if `tone` and it plays sound
+    /// (`identify/1`, §E.29). Errors in words: no route from it, not connected to it (yet),
+    /// or a transmitter that doesn't take it (always, with [`RouterConfig::identify`] off).
+    pub fn identify(&self, tx: &str, seconds: u32, tone: bool) -> Result<(), String> {
+        let input = match self.inputs.lock_ok().get(tx) {
+            Some(Some(i)) => i.clone(),
+            Some(None) => {
+                return Err(format!(
+                    "{tx}: {} (its route is being retried)",
+                    crate::ext::IdentifyError::NotConnected
+                ));
+            }
+            None => return Err(format!("{tx}: not received here (no route from it)")),
+        };
+        input
+            .identify(seconds, tone)
+            .map_err(|e| format!("{tx}: {e}"))
     }
 }
 
@@ -121,6 +172,7 @@ fn route_loop(
     rx: Arc<AudioReceiver>,
     cfg: RouterConfig,
     cb: Callback,
+    inputs: Inputs,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) {
     use std::sync::atomic::Ordering;
@@ -149,8 +201,12 @@ fn route_loop(
             .collect();
         for t in gone {
             lanes.remove(&t);
+            inputs.lock_ok().remove(&t);
             (cb.lock_ok())(RouterEvent::Gone(&t));
         }
+        // (And transmitters whose lane never opened, and their waits.)
+        inputs.lock_ok().retain(|t, _| want.contains_key(t));
+        failing.retain(|t, _| want.contains_key(t));
         for (tx, map) in &want {
             let mut wanted: Vec<u16> = map.iter().map(|(t, _)| *t).collect();
             wanted.sort();
@@ -173,12 +229,14 @@ fn route_loop(
                 None => match open_lane(&node, &rx, tx, wanted, map.clone(), &cfg, cb.clone()) {
                     Ok(l) => {
                         failing.remove(tx);
+                        inputs.lock_ok().insert(tx.clone(), Some(l.input.clone()));
                         lanes.insert(tx.clone(), l);
                     }
                     Err(e) => {
                         if !failing.contains_key(tx) {
                             crate::log::log(&format!("audio route from {tx}: {e}"));
                         }
+                        inputs.lock_ok().entry(tx.clone()).or_insert(None);
                         let (at, b) = failing.entry(tx.clone()).or_insert_with(|| {
                             let b =
                                 Backoff::new(Duration::from_millis(500), Duration::from_secs(30));
@@ -271,6 +329,9 @@ fn open_lane(
         lossless_audio: cfg.lossless,
         secure: Some(node.secure_config()),
         link: Some(node.link_config()),
+        // The transmitter's "who listens" shows what the receiver is (§A.16).
+        kind: Some(rx.kind()),
+        identify: cfg.identify,
         ..InputConfig::new(tx)
     })?);
     let map = Arc::new(Mutex::new(map));
@@ -304,6 +365,8 @@ fn open_lane(
                 let mut rt = false;
                 // The path to the transmitter, once connected (looked up once a connection).
                 let mut path = idn_common::net::Path::Unknown;
+                // When an identify request was last passed on: at most one a second.
+                let mut identify_at: Option<std::time::Instant> = None;
                 while !stop.load(Ordering::Relaxed) {
                     // (And on this machine or a wire, where adapting lanes run small buffers
                     // too: R.30 step 4.)
@@ -317,6 +380,19 @@ fn open_lane(
                             path.name(),
                             if got { "on" } else { "not allowed" }
                         ));
+                    }
+                    // The transmitter asked this receiver to identify itself (§E.29): passed
+                    // on (and logged) at most once a second, the others dropped.
+                    if let Some(identify) = input.take_identify()
+                        && identify_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                    {
+                        identify_at = Some(std::time::Instant::now());
+                        crate::log::log(&format!(
+                            "audio route from {tx}: asked to identify this receiver ({} s{})",
+                            identify.seconds,
+                            if identify.tone { ", tone" } else { "" }
+                        ));
+                        (cb.lock_ok())(RouterEvent::Identify { tx: &tx, identify });
                     }
                     match input.recv(Duration::from_millis(100)) {
                         Some(InputEvent::Audio(a)) => {

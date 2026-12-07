@@ -32,6 +32,7 @@ pub(super) fn watch_switcher(sh: &Arc<Shared>) {
                     discovery_server: sh.cfg.discovery_server.clone(),
                     receive_video: false,
                     audio_channels: Some(Vec::new()),
+                    kind: Some(idn_open_protocol::node::routing::ReceiverKind::Desk),
                     ..InputConfig::new(&name)
                 };
                 match Input::open(cfg) {
@@ -790,6 +791,7 @@ pub(super) fn change_settings(
     let mut s = (*now).clone();
     f(&mut s)?;
     let s = s.normalised(n, outputs);
+    let iem_meter_hz = s.iem_meter_hz;
     // The suppressors it turns on made first, the desk let go (K6-4).
     let need = sh.desk.lock_ok().denoisers_needed(&s);
     let rate = crate::desk::rate_hz();
@@ -798,6 +800,8 @@ pub(super) fn change_settings(
         .map(|i| (i, idn_dsp::denoise::RateDenoiser::new(rate)))
         .collect();
     let old = sh.desk.lock_ok().set_normalised_with(s, slow, made);
+    // Mirrored in this edit's turn: two edits racing can't leave it the older one's.
+    sh.iem_meter_hz.store(iem_meter_hz, Ordering::Relaxed);
     drop(old);
     drop(now);
     Ok(())
@@ -811,7 +815,8 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
     // Samples a block (32 to 256), as the desk was made.
     let bs = sh.desk.lock_ok().block();
     let period = Duration::from_micros(bs as u64 * 1_000_000 / u64::from(rate_hz()));
-    // When each block is due: its card, else site time, else its own timer (R.26).
+    // When each block is due: its card, else site time, else its own timer (R.26); a
+    // transmitter it receives when the engineer chose one.
     let mut pacer = idn_open_protocol::audio::pace::Pacer::new(
         "mixer: the desk's",
         "card",
@@ -819,6 +824,12 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
         rate_hz(),
         sh.card_time.lock_ok().clone(),
     );
+    // What it follows from here (started again after a panic: what the run before
+    // followed is no longer).
+    *sh.clock_source.lock_ok() = (pacer.source_name(), pacer.ppm());
+    // The IDN audio transmitter the pacer was handed to follow (the desk's `clock_device`
+    // while its `clock` is "device").
+    let mut clock_device: Option<String> = None;
     let (base, base_mono) = (Instant::now(), idn_open_protocol::ptp::mono_ns());
     let mut k: u64 = 0;
     // (Read once: a lookup in the environment every block or frame otherwise.)
@@ -877,15 +888,40 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
         // In 64 bits: `period * k as u32` wrapped after 2³² blocks (99 days), and the
         // clock then skipped ahead for ever, the desk silent.
         let due_mono = pacer.due(k);
+        // Its time stepped (site time set forward or back): blocks skipped for it weren't
+        // the desk falling behind.
+        let stepped = pacer.stepped();
         let due = base + Duration::from_nanos(due_mono.saturating_sub(base_mono).max(0) as u64);
         if k.is_multiple_of(500) {
             use idn_open_protocol::audio::pace::Source;
-            let prefer = match sh.desk.lock_ok().settings().clock.as_str() {
-                "card" => Some(Source::Reference),
-                "site" => Some(Source::Site),
-                "own" => Some(Source::Own),
-                _ => None,
+            let (prefer, device_changed) = {
+                let d = sh.desk.lock_ok();
+                let s = d.settings();
+                let device = (s.clock == "device" && !s.clock_device.is_empty())
+                    .then_some(s.clock_device.as_str());
+                // (Copied only when it changes: nothing allocated on this thread otherwise.)
+                let changed = device != clock_device.as_deref();
+                if changed {
+                    clock_device = device.map(str::to_owned);
+                }
+                let prefer = match s.clock.as_str() {
+                    "card" => Some(Source::Reference),
+                    "site" => Some(Source::Site),
+                    "own" => Some(Source::Own),
+                    "device" => Some(Source::Device),
+                    _ => None,
+                };
+                (prefer, changed)
             };
+            // The transmitter followed: its sound's arrivals as its clock (no reading
+            // while the desk doesn't receive it).
+            if device_changed {
+                pacer.set_device(
+                    clock_device
+                        .as_ref()
+                        .map(|name| (name.clone(), sh.arrivals.clock_of(name))),
+                );
+            }
             pacer.set_prefer(prefer);
             *sh.clock_source.lock_ok() = (pacer.source_name(), pacer.ppm());
             if let Some(n) = &net {
@@ -909,7 +945,9 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
         {
             // Far behind (a stall): skip ahead rather than rush.
             let skip = ((now - due).as_nanos() / period.as_nanos()) as u64;
-            sh.late.fetch_add(skip, Ordering::Relaxed);
+            if !stepped {
+                sh.late.fetch_add(skip, Ordering::Relaxed);
+            }
             k += skip;
             continue;
         }

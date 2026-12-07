@@ -129,7 +129,7 @@ pub fn receiver(
     let router = Router::start(
         node.clone(),
         rx.clone(),
-        RouterConfig { lossless: true },
+        RouterConfig { lossless: true, ..Default::default() },
         move |ev| match ev {
             RouterEvent::Block(b) => {
                 let floor_ms = floor.load(Ordering::Relaxed);
@@ -165,6 +165,8 @@ pub fn receiver(
             RouterEvent::Gone(tx) => {
                 lanes.lock_ok().remove(tx);
             }
+            // Identify (not announced: this router leaves `identify` off) and later events.
+            _ => {}
         },
     )
     .map_err(|e| format!("routes: {e}"))?;

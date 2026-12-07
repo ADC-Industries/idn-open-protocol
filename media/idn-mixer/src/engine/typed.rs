@@ -45,6 +45,32 @@ pub enum Command {
         #[serde(skip_serializing_if = "Option::is_none")]
         ms: Option<u16>,
     },
+    /// Asks the IDN transmitter feeding a desk input to identify itself (its lamp, its screens; beeps only if asked); works while locked.
+    IdentifyInput {
+        /// The desk input, from 1.
+        input: usize,
+        /// How long, 1 to 60 seconds; absent: 10.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seconds: Option<u32>,
+        /// Three short 1 kHz beeps on its outputs, if it plays sound; absent: false.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<bool>,
+    },
+    /// Asks receivers of the desk's output or of an output endpoint to identify themselves; works while locked.
+    IdentifyReceiver {
+        /// The output endpoint's id; absent, `"desk"` (the state's `listeners` key for it) or `""`: the desk's own output.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        /// The receiver's name, as the state's `listeners` lists it; absent: every receiver of that output.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receiver: Option<String>,
+        /// How long, 1 to 60 seconds; absent: 10.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seconds: Option<u32>,
+        /// Three short 1 kHz beeps on its outputs, if it plays sound; absent: false.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<bool>,
+    },
     /// Locks or unlocks the desk (while locked, nothing changes but the lock).
     Lock {
         /// Locked; absent: true.
@@ -171,7 +197,7 @@ pub enum Command {
         #[serde(skip_serializing_if = "Option::is_none")]
         delay: Option<f64>,
     },
-    /// Changes desk-wide settings (only the keys given change).
+    /// Changes desk-wide settings (only the keys given change; null leaves a key unchanged, but for `rate` and `clock_device`, where it clears).
     Desk {
         /// Solo is after the fader (AFL) rather than before it (PFL).
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -200,6 +226,18 @@ pub enum Command {
         /// The Behringer X32 whose preamps the desk controls over Ethernet (§M.23.1); kept with the desk, not in snapshots.
         #[serde(skip_serializing_if = "Option::is_none")]
         x32: Option<X32Patch>,
+        /// The clock the desk follows (R.26): `auto`, `card`, `site`, `own` or `device` (the transmitter `clock_device`); kept with the desk, not in snapshots.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        clock: Option<String>,
+        /// The IDN audio transmitter (`HOST (name)`) the clock follows when `clock` is `device` (`""` or null: none); one the desk receives, not the desk's own output or one of its endpoints; at most 256 characters.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        clock_device: Option<String>,
+        /// Whether phones may use a `control` token on the IEM flow (§M.26).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        iem_control: Option<bool>,
+        /// Meter messages a second to phones that asked for them (§M.26): 0 (off), 1, 2, 4, 5, 10 or 20.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        iem_meter_hz: Option<u32>,
     },
     /// Sets the X32 preamp behind input channel `n` (§M.23.1; at least one of the values). Not a channel setting: never saved, snapshotted or copied. Refused while the desk is locked, or when the channel's input is not an X32 USB channel carrying a preamp.
     Preamp {
@@ -243,7 +281,7 @@ pub enum Command {
     /// hand, or while it records).
     Restart {},
     /// The round trip measured: a click out of `output`, heard back on `input` (both from
-    /// 1) looped back to it; answers `{ms, samples}`.
+    /// 1) looped back to it; answers `{ms, samples}`. Works while locked.
     LatencyTest {
         /// A desk output, from 1 (silent but for the click while it runs).
         output: usize,

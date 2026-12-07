@@ -114,6 +114,33 @@ pub fn run(
     }
 }
 
+/// When a topic sent every so often is next due, on its own schedule: each due time the
+/// one before plus the period (not "now" plus it), so a channel that looks more often
+/// than its tick (each message from the client makes it look) sends no more, and one that
+/// looks a little late sends no less: `every` gives `1 / every` messages a second however
+/// the looks fall. Fallen behind by a whole period (a stall), it starts again from now.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Cadence {
+    at: Option<std::time::Instant>,
+}
+
+impl Cadence {
+    /// Whether the topic is due at `now` (the first look: at once); if so, it is sent and
+    /// the next due time set.
+    pub fn due(&mut self, every: Duration, now: std::time::Instant) -> bool {
+        let Some(at) = self.at else {
+            self.at = Some(now);
+            return true;
+        };
+        let next = at + every;
+        if now < next {
+            return false;
+        }
+        self.at = Some(if now >= next + every { now } else { next });
+        true
+    }
+}
+
 /// The reply to a message that isn't a command (no `cmd`), so a client waiting on its id
 /// isn't left waiting (bug run O2-L9).
 pub fn not_a_command(v: &Value) -> Value {
@@ -484,6 +511,33 @@ mod tests {
         );
         assert_eq!(not_a_command(&json!({"id": "a"}))["id"], "a");
         assert!(not_a_command(&json!({})).get("id").is_none());
+    }
+
+    /// A topic looked at far more often than its period (a client sending every 15 ms) is
+    /// sent once a period; looked at late, not less; after a stall, not in a burst.
+    #[test]
+    fn cadence_keeps_its_rate() {
+        use std::time::Instant;
+        let every = Duration::from_millis(100);
+        let t0 = Instant::now();
+        let mut c = Cadence::default();
+        // Looked at every 15 ms for 10 s: 100 sends (the first at once).
+        let n = (0..=666u64)
+            .filter(|i| c.due(every, t0 + Duration::from_millis(15 * *i)))
+            .count();
+        assert!((100..=101).contains(&n), "{n}");
+        // Looked at every 52 ms (a tick and its lateness): still 10 a second.
+        let mut c = Cadence::default();
+        let n = (0..=192u64)
+            .filter(|i| c.due(every, t0 + Duration::from_millis(52 * *i)))
+            .count();
+        assert!((99..=101).contains(&n), "{n}");
+        // A stall of a second: one send, then the period again from there.
+        let mut c = Cadence::default();
+        assert!(c.due(every, t0));
+        assert!(c.due(every, t0 + Duration::from_secs(1)));
+        assert!(!c.due(every, t0 + Duration::from_millis(1050)));
+        assert!(c.due(every, t0 + Duration::from_millis(1100)));
     }
 
     /// A change older than the last applied to its control is skipped; other controls are

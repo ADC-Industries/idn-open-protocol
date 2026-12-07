@@ -613,7 +613,7 @@ impl NodeCore {
         // service drives, for the seconds asked.
         if let Some(secs) = m.attr("identify").and_then(|s| s.parse::<u64>().ok()) {
             let secs = secs.clamp(1, 60);
-            std::thread::spawn(move || identify_screens(secs));
+            std::thread::spawn(move || idn_common::screens::identify(secs));
             return reply.with_attr("ok", "true");
         }
         // An update, or back to the programs before it (idn-site-manager.md §SM.9).
@@ -870,26 +870,6 @@ impl NodeCore {
             Err(e) => rq.error("bad", &e.to_string()),
         }
     }
-}
-
-/// Asks this machine's display service (if it runs) to show its identify card on every
-/// screen for `secs`.
-fn identify_screens(secs: u64) {
-    use std::io::Write;
-    let body = format!(r#"{{"screen":"all","seconds":{secs}}}"#);
-    let Ok(mut c) = std::net::TcpStream::connect_timeout(
-        &([127, 0, 0, 1], idn_common::ports::DISPLAY).into(),
-        std::time::Duration::from_secs(2),
-    ) else {
-        return;
-    };
-    let _ = c.set_write_timeout(Some(std::time::Duration::from_secs(2)));
-    let _ = write!(
-        c,
-        "POST /api/v1/identify HTTP/1.1\r\nHost: 127.0.0.1\r\nX-IDN-Display: 1\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
 }
 
 /// The changes that take the settings from `now` to the Node's keys of document

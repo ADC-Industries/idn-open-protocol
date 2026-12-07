@@ -11,6 +11,9 @@
 //! - The X32's control link: `x32_unreachable` (`over` once it answers).
 //! - The desk's sound card (or network-audio device): `card_lost` (`over`).
 //! - The DSP: `overloaded` (blocks skipped, or taking longer than their time; `over`).
+//! - The clock: `clock_device_missing` (the transmitter chosen as the desk's clock isn't
+//!   followed: not received, or stopped, or the desk's clock itself not running; `over`
+//!   once followed, or another clock or transmitter chosen).
 //! - IEM phones: `iem_phone_dropped` (said by the sessions' sweep, `iem_link`).
 
 use super::*;
@@ -28,6 +31,10 @@ pub const X32_GRACE: Duration = Duration::from_secs(3);
 pub const CARD_GRACE: Duration = Duration::from_secs(3);
 /// A lost card is back after this long without an error.
 pub const CARD_CALM: Duration = Duration::from_secs(5);
+/// The transmitter chosen as the desk's clock not followed this long is missing (the
+/// clock looks at its source every 500 blocks: up to 2.9 s of 256-frame blocks at
+/// 44.1 kHz).
+pub const CLOCK_GRACE: Duration = Duration::from_secs(6);
 /// Blocks a round (about 1 s) over their time that make the DSP overloaded.
 pub const SLOW_PER_ROUND: u64 = 10;
 /// Overloaded ends after this long without a late or slow block.
@@ -95,6 +102,9 @@ pub struct Look {
     pub record: Option<RecordLook>,
     pub x32: Option<X32Look>,
     pub cards: Vec<CardLook>,
+    /// The transmitter chosen as the desk's clock (`clock` "device"), and whether the
+    /// clock follows it now.
+    pub clock_device: Option<(String, bool)>,
     pub late_blocks: u64,
     pub slow_blocks: u64,
     pub block_ms: f64,
@@ -124,6 +134,10 @@ pub struct Watcher {
     x32_since: Option<Instant>,
     x32_problem: Option<Value>,
     cards: BTreeMap<&'static str, CardSeen>,
+    /// The transmitter chosen as the clock, not followed since.
+    clock_since: Option<(String, Instant)>,
+    /// The transmitter missing, and its problem.
+    clock_problem: Option<(String, Value)>,
     late: Option<(u64, u64)>,
     overloaded: Option<(Instant, Value)>,
     calm_since: Option<Instant>,
@@ -139,8 +153,62 @@ impl Watcher {
         self.recorder(l, &mut out);
         self.x32(l, now, &mut out);
         self.cards(l, now, &mut out);
+        self.clock(l, now, &mut out);
         self.load(l, now, &mut out);
         out
+    }
+
+    /// The transmitter chosen as the desk's clock: missing once not followed for
+    /// [`CLOCK_GRACE`], over when followed (or no longer chosen: another clock, or another
+    /// transmitter, which has its own grace).
+    fn clock(&mut self, l: &Look, now: Instant, out: &mut Vec<Ev>) {
+        let chosen = l.clock_device.as_ref().map(|(name, _)| name);
+        // The one missing no longer chosen: over for it.
+        if self
+            .clock_problem
+            .as_ref()
+            .is_some_and(|(was, _)| chosen != Some(was))
+            && let Some((was, _)) = self.clock_problem.take()
+        {
+            out.push((
+                "clock_device_missing",
+                "ok",
+                format!("the desk's clock no longer waits for {was}: another clock chosen"),
+                json!({"device": was, "over": true}),
+            ));
+        }
+        if self.clock_since.as_ref().is_some_and(|(n, _)| chosen != Some(n)) {
+            self.clock_since = None;
+        }
+        let Some((name, followed)) = &l.clock_device else {
+            return;
+        };
+        if *followed {
+            self.clock_since = None;
+            if self.clock_problem.take().is_some() {
+                out.push((
+                    "clock_device_missing",
+                    "ok",
+                    format!("the desk's clock follows {name} again"),
+                    json!({"device": name, "over": true}),
+                ));
+            }
+            return;
+        }
+        let since = self.clock_since.get_or_insert_with(|| (name.clone(), now)).1;
+        if self.clock_problem.is_some() || now.duration_since(since) < CLOCK_GRACE {
+            return;
+        }
+        let text = format!(
+            "the desk's clock can't follow {name}: the desk doesn't receive it (route it to \
+             the desk) or it stopped; on its automatic choice meanwhile"
+        );
+        let f = json!({"device": name});
+        self.clock_problem = Some((
+            name.clone(),
+            problem("clock_device_missing", "warning", &text, f.clone()),
+        ));
+        out.push(("clock_device_missing", "warning", text, f));
     }
 
     fn sources(&mut self, l: &Look, now: Instant, out: &mut Vec<Ev>) {
@@ -456,6 +524,7 @@ impl Watcher {
         out.extend(self.disk_problem.iter().cloned());
         out.extend(self.x32_problem.iter().cloned());
         out.extend(self.cards.values().filter_map(|c| c.down.clone()));
+        out.extend(self.clock_problem.iter().map(|(_, p)| p.clone()));
         if let Some((since, p)) = &self.overloaded {
             let mut p = p.clone();
             p["for_s"] = json!(since.elapsed().as_secs());
@@ -559,6 +628,16 @@ pub(super) fn look(sh: &Shared) -> Look {
             error: (state != "running").then(|| state.to_owned()),
             errors: 0,
         });
+    }
+    // The transmitter chosen as the clock, and whether the clock follows it (the settings
+    // and the clock's source asked with the desk let go).
+    let st = sh.desk.lock_ok().settings_arc();
+    if st.clock == "device" && !st.clock_device.is_empty() {
+        // A clock that isn't running (stuck, or waiting to be started again after a
+        // panic) follows nothing, whatever it said last.
+        let followed = sh.clock_source.lock_ok().0 == "device"
+            && sh.clock_beat.alive(Duration::from_secs(1));
+        l.clock_device = Some((st.clock_device.clone(), followed));
     }
     l.late_blocks = sh.late.load(Ordering::Relaxed);
     l.slow_blocks = sh.slow_blocks.load(Ordering::Relaxed);
@@ -916,5 +995,66 @@ mod tests {
         assert_eq!(w.round(&l, at(37))[0].1, "ok");
         l.slow_blocks = SLOW_PER_ROUND;
         assert_eq!(names(&w.round(&l, at(38))), ["overloaded"]);
+    }
+
+    /// The transmitter chosen as the clock and not followed: missing after the grace,
+    /// over once followed; nothing while none is chosen.
+    #[test]
+    fn a_clock_device_not_followed_is_a_problem() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut w = Watcher::default();
+        let mut l = Look {
+            period_ms: 2.0,
+            clock_device: Some(("STAGE (Desk A)".into(), false)),
+            ..Default::default()
+        };
+        assert!(w.round(&l, at(0)).is_empty());
+        assert!(w.round(&l, at(1)).is_empty());
+        let e = w.round(&l, at(CLOCK_GRACE.as_secs()));
+        assert_eq!((e[0].0, e[0].1), ("clock_device_missing", "warning"));
+        assert_eq!(e[0].3["device"], "STAGE (Desk A)");
+        assert!(w.problems().iter().any(|p| p["problem"] == "clock_device_missing"));
+        l.clock_device = Some(("STAGE (Desk A)".into(), true));
+        let e = w.round(&l, at(10));
+        assert_eq!((e[0].0, e[0].1), ("clock_device_missing", "ok"));
+        assert!(w.problems().is_empty());
+        l.clock_device = None;
+        assert!(w.round(&l, at(11)).is_empty());
+    }
+
+    /// The missing transmitter replaced by another: over for the first, the new one its
+    /// own grace and problem; another clock chosen: over for it too.
+    #[test]
+    fn a_clock_device_replaced_or_unchosen_is_over() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut w = Watcher::default();
+        let mut l = Look {
+            period_ms: 2.0,
+            clock_device: Some(("STAGE (Desk A)".into(), false)),
+            ..Default::default()
+        };
+        assert!(w.round(&l, at(0)).is_empty());
+        assert_eq!(names(&w.round(&l, at(6))), ["clock_device_missing"]);
+        // Another transmitter chosen, not followed either.
+        l.clock_device = Some(("STAGE (Desk B)".into(), false));
+        let e = w.round(&l, at(7));
+        assert_eq!(e.len(), 1);
+        assert_eq!((e[0].0, e[0].1), ("clock_device_missing", "ok"));
+        assert_eq!(e[0].3["device"], "STAGE (Desk A)");
+        assert!(w.problems().is_empty(), "the new one within its grace");
+        assert!(w.round(&l, at(12)).is_empty());
+        let e = w.round(&l, at(13));
+        assert_eq!((e[0].1, &e[0].3["device"]), ("warning", &json!("STAGE (Desk B)")));
+        let p = w.problems();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0]["device"], "STAGE (Desk B)");
+        // Another clock chosen (not a device): over for it.
+        l.clock_device = None;
+        let e = w.round(&l, at(14));
+        assert_eq!((e[0].0, e[0].1), ("clock_device_missing", "ok"));
+        assert_eq!(e[0].3["device"], "STAGE (Desk B)");
+        assert!(w.problems().is_empty());
     }
 }

@@ -7,6 +7,17 @@ use super::*;
 pub const HPF_DEFAULT: f32 = 80.0;
 /// A low-pass switched on with no frequency used before (Hz).
 pub const LPF_DEFAULT: f32 = 12_000.0;
+/// The clocks the desk may follow ([`Settings::clock`]).
+pub const CLOCKS: [&str; 5] = ["auto", "card", "site", "own", "device"];
+/// The longest [`Settings::clock_device`] (a transmitter's name, `HOST (name)`), in
+/// characters.
+pub const MAX_CLOCK_DEVICE: usize = 256;
+
+/// Whether `id` is an output endpoint id as `endpoint_add` makes them: `e` and a number.
+pub fn is_endpoint_id(id: &str) -> bool {
+    id.strip_prefix('e')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// An EQ's bands from a saved desk or a patch: up to [`EQ_BANDS`]. A list with fewer (a
 /// patch giving its first bands) gets flat peaks after its own (at 0 dB: nothing heard,
@@ -257,6 +268,7 @@ impl Settings {
             },
             endpoints: Vec::new(),
             clock: "auto".into(),
+            clock_device: String::new(),
             solo_afl: false,
             auto_park: false,
             block: default_block(),
@@ -264,6 +276,7 @@ impl Settings {
             x32: Default::default(),
             iem_mixes: Vec::new(),
             iem_control: false,
+            iem_meter_hz: crate::iem::METER_HZ,
             includes_iem: false,
             // The buses of before 2026-11-08 on the first outputs as they were; those
             // added since (aux 9–16, matrix 5–8, FX 5–8) on none: outputs left free for a
@@ -423,7 +436,18 @@ impl Settings {
             b.effect = std::mem::take(&mut b.effect).bounded();
             b.geq = std::mem::take(&mut b.geq).bounded();
         }
-        if !["auto", "card", "site", "own"].contains(&self.clock.as_str()) {
+        self.clock_device = self.clock_device.trim().to_owned();
+        // A name no transmitter has (control characters, too long; a file edited by
+        // hand): none.
+        if self.clock_device.chars().count() > MAX_CLOCK_DEVICE
+            || self.clock_device.chars().any(char::is_control)
+        {
+            self.clock_device.clear();
+        }
+        self.normalise_endpoint_ids();
+        if !CLOCKS.contains(&self.clock.as_str())
+            || (self.clock == "device" && self.clock_device.is_empty())
+        {
             self.clock = "auto".into();
         }
         for d in &mut self.dca {
@@ -455,7 +479,35 @@ impl Settings {
         let have = self.outputs.len();
         self.outputs.extend((have..outputs).map(default_patch));
         crate::iem::normalise(&mut self.iem_mixes, n);
+        self.iem_meter_hz = crate::iem::meter_hz_allowed(self.iem_meter_hz);
         self
+    }
+
+    /// Each output endpoint's id as `endpoint_add` makes them (`eN`) and its own: one
+    /// edited by hand (`desk`, `""`, a second `e1`) given the first free `eN`, once,
+    /// logged. Unfixed, it wasn't published (logged every second), or two endpoints'
+    /// labels took turns on one output.
+    fn normalise_endpoint_ids(&mut self) {
+        let mut taken = std::collections::BTreeSet::new();
+        let mut fix = Vec::new();
+        for (i, e) in self.endpoints.iter().enumerate() {
+            if !(is_endpoint_id(&e.id) && taken.insert(e.id.clone())) {
+                fix.push(i);
+            }
+        }
+        for i in fix {
+            let id = (1..)
+                .map(|k| format!("e{k}"))
+                .find(|id| !taken.contains(id))
+                .unwrap_or_default();
+            taken.insert(id.clone());
+            let e = &mut self.endpoints[i];
+            idn_open_protocol::log::log(&format!(
+                "mixer: the output endpoint {:?}'s id {:?} is now {id:?} (ids are e1, e2, ..., each once)",
+                e.name, e.id
+            ));
+            e.id = id;
+        }
     }
 
     /// Each linked pair's second channel (even-numbered) given its first's settings but

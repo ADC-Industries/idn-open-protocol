@@ -168,10 +168,17 @@ pub unsafe extern "C" fn idn_iem_connect(
     }
 }
 
-/// Ends the session and frees the handle.
+/// Ends the session and frees the handle, waiting for the library's threads.
+///
+/// Not to be called while any other call on the same handle is under way on another
+/// thread (`idn_iem_render` included: stop the audio output first), nor from inside an
+/// event callback. (Called from a callback all the same, the thread it runs on is let go
+/// rather than waited for, so it doesn't wait for itself; the callback must not touch
+/// the handle after.)
 ///
 /// # Safety
-/// `h` is null or from `idn_iem_connect`, freed once.
+/// `h` is null or from `idn_iem_connect`, freed once; no other call on it under way or
+/// to come.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idn_iem_free(h: *mut IdnIemReceiver) {
     if h.is_null() {
@@ -290,6 +297,31 @@ pub unsafe extern "C" fn idn_iem_channels_json(h: *const IdnIemReceiver) -> *mut
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn idn_iem_status_json(h: *const IdnIemReceiver) -> *mut c_char {
     json_of(h, |rx| rx.status().to_json())
+}
+
+/// The desk's meters on (`on` non-zero) or off (idn-iem.md §I.7.1; `Receiver::set_meters`).
+///
+/// # Safety
+/// `h` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idn_iem_set_meters(h: *const IdnIemReceiver, on: i32) -> i32 {
+    guard(|| {
+        // SAFETY: as the caller promises.
+        unsafe { handle(h) }.map_or(IDN_IEM_BAD_ARGUMENT, |h| {
+            h.rx.set_meters(on != 0);
+            IDN_IEM_OK
+        })
+    })
+}
+
+/// The meters as JSON (`Meters::to_json`): `{"on", "seq", "age_ms", "channels":
+/// {"<id>": [peak dB, RMS dB]}, "output": [[peak dB, RMS dB] left, right]}`.
+///
+/// # Safety
+/// `h` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idn_iem_meters_json(h: *const IdnIemReceiver) -> *mut c_char {
+    json_of(h, |rx| rx.meters().to_json())
 }
 
 /// The next event as JSON (`{"type": …}`), waiting up to `timeout_ms`; null for none.

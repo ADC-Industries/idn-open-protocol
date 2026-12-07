@@ -60,6 +60,7 @@ idn_iem_set_level(rx, 3, -6.0f);         // a fader (a pair by either side)
 idn_iem_set_pan(rx, 3, 0.25f);           // a pair: its balance
 idn_iem_set_mute(rx, 5, 1); idn_iem_set_solo(rx, 2, 1); idn_iem_set_master(rx, -3.0f);
 idn_iem_set_event_callback(rx, on_event, ctx);   // {"type":"mix_changed"}, ...
+idn_iem_set_meters(rx, 1);               // then idn_iem_meters_json(rx): see Meters
 
 // Push-to-talk: the microphone at its own rate and channels.
 idn_iem_talk_start(rx);
@@ -112,8 +113,12 @@ and a third while on multicast. `idn_iem_render` is for the audio thread: it dec
 mixes there (one Opus decoder per channel in the mix: 24 channels took 2.3 % of one
 core of the lab's x86 mini PC, `the_cost_of_24_channels`; expect a few % of a phone's big
 core), allocates nothing of its own in steady state and holds a lock only to take the
-next frame. Everything else may be called from any thread. The event callback runs on the
-library's threads: hand the JSON to the UI thread.
+next frame. Everything else may be called from any thread, but `idn_iem_free`: not
+while any other call on the same handle is under way (`idn_iem_render` included: stop
+the audio output first), and not from inside an event callback (called from one all the
+same, that thread is let go rather than waited for, and the callback must not use the
+handle after). The event callback runs on the library's threads: hand the JSON to the UI
+thread.
 
 ### Latency budget
 
@@ -150,6 +155,38 @@ changes are heard at once and sent as partial `iem_mix` commands, at most every 
 control, each with its per-control sequence number; while one is on its way, the desk's
 older value for that control doesn't pull the fader back. A change the desk refuses
 comes back as an `error` event (`"error": "desk"`) and the desk's value returns.
+
+### Meters
+
+A meter per channel needs no other connection: `Receiver::set_meters(true)`
+(`idn_iem_set_meters(rx, 1)`) subscribes the push channel to the desk's `iem_meters`,
+which then come at the desk's `iem_meter_hz` (10 a second by default; 1, 2, 4, 5, 10
+or 20; 0 turns them off for every phone). Each gives every flow channel's peak and RMS in dB, one
+decimal, taken where the flow is: after the channel's processing, before its fader (the
+musician hears the channel as the desk sends it, whatever the main mix does). A phone
+that never asks costs the desk nothing; off again (`set_meters(false)`), it unsubscribes
+and the desk's last are forgotten.
+
+`Receiver::meters()` (`idn_iem_meters_json`) holds the latest: per channel id
+`peak_db`/`rms_db`, the desk's `seq` (it stands still while no audio flows) and when
+they came (`age_ms` in the JSON), and `output`: this phone's own mix as `render` plays
+it, left and right, measured locally (a peak falling and an RMS over about 300 ms, as
+the desk's; when `render` isn't called for more than 300 ms, the sound output stopped,
+it falls as in silence, and is −144 dB after 2 s).
+
+The desk answers the subscription (`{"type": "subscribe", "ok": …}`). Refused (a desk
+that names what it refused in `"refused"`: when that holds `iem_meters`), `meters()`
+says so: `on` false and `refused` the desk's reason; they are asked again when the push
+channel reconnects, after `set_token` (the new token given to the channel first) or
+`set_meters(true)`.
+
+```c
+idn_iem_set_meters(rx, 1);
+char *m = idn_iem_meters_json(rx);
+// {"on":true,"seq":5120,"age_ms":40,"channels":{"1":[-12.0,-15.1],"3":[-30.2,-34.0]},
+//  "output":[[-9.5,-13.0],[-9.8,-13.2]],"refused":null}
+idn_iem_string_free(m);
+```
 
 ## Trying it on a computer
 

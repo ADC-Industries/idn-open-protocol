@@ -3,7 +3,7 @@ name = "idn-display"
 description = "Shows an IDN or NDI-Compatible source full screen on a display: projectors, confidence monitors (Wave 3, spec/extensions/idn-display.md)"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.7"
+version = "0.4.8"
 edition = "2024"
 # Never published to crates.io.
 publish = false

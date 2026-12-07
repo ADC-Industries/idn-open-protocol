@@ -74,6 +74,7 @@ impl Output {
                 mc: cfg.multicast.clone().unwrap_or_default(),
                 codec: cfg.codec.clone(),
                 route,
+                identify: cfg.identify,
             },
         )?);
         let p = &publisher.0;
@@ -86,6 +87,11 @@ impl Output {
                     .is_some_and(|s| s.passphrase_key().is_some()),
                 p.secure.as_ref().is_some_and(|s| s.site.is_some()),
             );
+            let l = if cfg.identify {
+                format!("{l} {}", crate::ext::IDENTIFY)
+            } else {
+                l
+            };
             if sender.link_on() {
                 format!("{l} {}", crate::link::TOKEN)
             } else {

@@ -62,6 +62,63 @@ impl Sender {
         self.port
     }
 
+    /// Asks receivers to identify themselves (`identify/1`, §E.29): the one whose name is
+    /// `receiver`, or every one; only receivers in a session that took the extension.
+    /// Never blocks: one thread per sender does the writing (a receiver that doesn't read
+    /// holds it, not the caller), with at most 16 requests waiting (more are dropped).
+    /// Returns how many receivers it was queued for: those connected, active and
+    /// announcing the extension; 0 when it was dropped or the thread couldn't start.
+    pub fn identify_receivers(&self, receiver: Option<&str>, i: crate::ext::Identify) -> usize {
+        // The writers first, no lock held while writing.
+        let writers: Vec<_> = self
+            .clients
+            .lock_ok()
+            .iter()
+            .filter(|c| c.shared.active.load(Ordering::Relaxed))
+            .filter(|c| c.shared.ext.lock_ok().has("identify"))
+            .filter(|c| receiver.is_none_or(|r| *c.shared.name.lock_ok() == r))
+            .filter_map(|c| c.shared.writer.lock_ok().clone())
+            .collect();
+        let n = writers.len();
+        if n == 0 {
+            return 0;
+        }
+        let tx = self.identify_out.get_or_init(|| {
+            let (tx, rx) = sync_channel::<(Vec<Arc<Mutex<TcpStream>>>, String)>(16);
+            let stop = self.stop.clone();
+            let started = std::thread::Builder::new()
+                .name("idn-identify".into())
+                .spawn(move || {
+                    while let Ok((writers, xml)) = rx.recv() {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        for w in writers {
+                            let _ = send_text(&w, kind::CONTROL, &xml);
+                        }
+                    }
+                });
+            if let Err(e) = started {
+                crate::log::log(&format!("identify: can't start the sending thread: {e}"));
+            }
+            tx
+        });
+        match tx.try_send((writers, i.to_xml())) {
+            Ok(()) => n,
+            Err(_) => 0,
+        }
+    }
+
+    /// Receivers' requests to identify this source since the last call, oldest first, with
+    /// each receiver's name (§E.29).
+    pub fn take_identify(&self) -> Vec<(String, crate::ext::Identify)> {
+        self.identify_in
+            .lock_ok()
+            .drain(..)
+            .map(|(_, name, i)| (name, i))
+            .collect()
+    }
+
     /// Receivers in an accepted session. Connections still negotiating, or being held
     /// after a refusal (§E.8.5), are not counted.
     /// Group key changes of the encrypted multicast stream so far (§E.17.5), and the

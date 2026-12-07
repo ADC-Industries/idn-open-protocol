@@ -212,6 +212,24 @@ impl Sender {
             .collect()
     }
 
+    /// The receivers [`receivers`](Self::receivers) counts, by name, each with its
+    /// latest health report (`None` until the first arrives).
+    pub fn listeners(&self) -> Vec<(String, Option<crate::ext::ReceiverReport>)> {
+        self.clients
+            .lock_ok()
+            .iter()
+            .filter(|c| {
+                c.shared.active.load(Ordering::Relaxed) && c.shared.writer.lock_ok().is_some()
+            })
+            .map(|c| {
+                (
+                    c.shared.name.lock_ok().clone(),
+                    c.shared.report.lock_ok().clone(),
+                )
+            })
+            .collect()
+    }
+
     pub fn receivers(&self) -> usize {
         self.clients
             .lock_ok()

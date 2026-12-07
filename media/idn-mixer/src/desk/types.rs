@@ -784,9 +784,14 @@ pub struct Settings {
     pub x32: X32Setting,
     /// The clock the desk follows (automatic by default, an engineer may
     /// choose): `"auto"` (R.26: its card, else site time, else its own), `"card"`,
-    /// `"site"` or `"own"`; one not available falls back to the automatic choice. Kept
-    /// with the desk, not taken from snapshots.
+    /// `"site"`, `"own"` or `"device"` (the IDN audio transmitter `clock_device`); one
+    /// not available falls back to the automatic choice. Kept with the desk, not taken
+    /// from snapshots.
     pub clock: String,
+    /// The IDN audio transmitter (`HOST (name)`) the desk's clock follows when `clock` is
+    /// `"device"`: one the desk receives, its clock measured from its sound's arrivals.
+    /// Empty: none. Kept with the desk, not taken from snapshots.
+    pub clock_device: String,
     /// Named output endpoints, each its own IDN output. Kept with the
     /// desk, not taken from snapshots.
     pub endpoints: Vec<Endpoint>,
@@ -799,6 +804,11 @@ pub struct Settings {
     /// `iem:<mix>` and `read` tokens there (and this machine's own requests). Kept with the
     /// desk, not taken from snapshots.
     pub iem_control: bool,
+    /// Meter messages a second to each phone that asks for them on its push channel
+    /// (idn-iem.md §I.7.1): one of [`crate::iem::METER_HZ_ALLOWED`] (1, 2, 4, 5, 10 or 20;
+    /// another in a file is taken as the nearest below it), 10 by default; 0: none to any
+    /// phone. Kept with the desk, not taken from snapshots.
+    pub iem_meter_hz: u32,
     /// In a snapshot: it holds the IEM mixes and marks, recalled with it (§M.26). Always
     /// false on the desk itself.
     #[serde(skip_serializing_if = "std::ops::Not::not")]

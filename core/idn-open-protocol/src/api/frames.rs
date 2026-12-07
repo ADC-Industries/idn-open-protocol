@@ -306,3 +306,20 @@ pub struct OutputStats {
     /// Compressed-video encoders running now (`codec/1`).
     pub codec_encoders: usize,
 }
+
+/// A receiver listening to an output, from [`Output::listeners`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Listener {
+    /// The receiver's name as it gave it (`HOST (name)` for IDN receivers).
+    pub name: String,
+    /// What it is (§A.16), a
+    /// [`ReceiverKind::name`](crate::node::routing::ReceiverKind::name) value: `program`,
+    /// `sound_card`, `asio_driver`, `network_device`, `desk`, `switcher`; `other` when it
+    /// doesn't say (NDI receivers, an IDN receiver before its first report).
+    pub kind: String,
+    /// How media reaches it, as its report says (`squic`, `quic`, `tcp`, `udp`,
+    /// `multicast`, `inline`, `link`); empty before its first report and for NDI
+    /// receivers.
+    pub transport: String,
+}

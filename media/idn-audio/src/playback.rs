@@ -96,6 +96,17 @@ impl LaneMaker {
         })
     }
 
+    /// A new lane holding `latency_ms` whatever the playback's (not adapted): for sound
+    /// made on this machine in blocks the playback's latency may be too small for (the
+    /// identify beeps, `crate::identify`).
+    pub fn lane_at(&self, latency_ms: u32) -> Lane {
+        self.mixer.lane(&LaneConfig {
+            latency_ms,
+            adaptive: false,
+            ..self.cfg.clone()
+        })
+    }
+
     /// The device's channel count.
     pub fn device_channels(&self) -> u16 {
         self.mixer.channels()

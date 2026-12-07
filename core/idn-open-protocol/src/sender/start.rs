@@ -58,6 +58,7 @@ impl Sender {
         let tally_hub: Arc<TallyHub> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
         let metadata: Arc<Mutex<Vec<(String, String, Trust)>>> = Default::default();
+        let identify_in: IdentifyQueue = Default::default();
         let mc_demand: Arc<Mutex<(usize, usize)>> = Default::default();
         let cache: Arc<EncodeCache> = Default::default();
         // Hardware encoders, if the machine has one (§E.18.1: no software fallback).
@@ -108,6 +109,7 @@ impl Sender {
                 cache.clone(),
                 totals.clone(),
             );
+            let identify_in = identify_in.clone();
             let by_ip: Arc<Mutex<BTreeMap<IpAddr, usize>>> = Default::default();
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
@@ -176,6 +178,7 @@ impl Sender {
                         totals: totals.clone(),
                         link: Mutex::new(link.as_ref().map(|l| l.conn.clone())),
                         tally_hub: tally_hub.clone(),
+                        identify_in: identify_in.clone(),
                         ..Default::default()
                     });
                     tally_hub.join(&shared);
@@ -248,6 +251,8 @@ impl Sender {
             departing,
             color_info,
             metadata,
+            identify_in,
+            identify_out: std::sync::OnceLock::new(),
             metadata_out: std::sync::OnceLock::new(),
             _on_signal: on_signal,
             link,

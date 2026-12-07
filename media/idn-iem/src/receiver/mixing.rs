@@ -222,7 +222,16 @@ pub(crate) struct Engine {
     pub last: Option<(u64, u8, std::time::Instant)>,
     /// Samples of the last frame (for concealing at the same length).
     samples: usize,
+    /// The mix as played, left and right: its peak (held, falling) and mean square
+    /// (averaged), linear ([`super::Meters::output`]).
+    pub level: [(f32, f32); 2],
 }
+
+/// The output meter's ballistics: its peak falls, and its RMS averages, with this time
+/// constant (s), as the desk's meters for the phones.
+pub(super) const OUTPUT_METER_S: f32 = 0.3;
+/// The loudest sample the output meter takes (+60 dB), so a frame's sum stays finite.
+const METER_SAMPLE_MAX: f32 = 1000.0;
 
 impl Engine {
     pub fn new() -> Engine {
@@ -236,6 +245,7 @@ impl Engine {
             spare: Vec::new(),
             last: None,
             samples: crate::FRAME_SAMPLES,
+            level: [(0.0, 0.0); 2],
         }
     }
 
@@ -306,6 +316,30 @@ impl Engine {
                 self.spare = spare;
             }
         }
+        self.measure();
+    }
+
+    /// The frame just made into the output meter.
+    fn measure(&mut self) {
+        let frames = self.out.len() / 2;
+        if frames == 0 {
+            return;
+        }
+        let fall = (-(frames as f32 / crate::RATE as f32) / OUTPUT_METER_S).exp();
+        for (side, (peak, ms)) in self.level.iter_mut().enumerate() {
+            let (mut top, mut sum) = (0f32, 0f32);
+            for &v in self.out.iter().skip(side).step_by(2) {
+                // (Not a NaN or infinity, and clamped: the meter stays finite.)
+                if v.is_finite() {
+                    let a = v.abs().min(METER_SAMPLE_MAX);
+                    top = top.max(a);
+                    sum += a * a;
+                }
+            }
+            let mean = (sum / frames as f32).min(METER_SAMPLE_MAX * METER_SAMPLE_MAX);
+            *peak = top.max(*peak * fall);
+            *ms = mean + (*ms - mean) * fall;
+        }
     }
 
     /// One frame of every channel in the mix (its entry decoded, or concealed when it
@@ -353,6 +387,20 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A NaN or infinity in what plays, or a wild sample, leaves the output meter finite.
+    #[test]
+    fn the_output_meter_stays_finite() {
+        let mut e = Engine::new();
+        e.out = vec![f32::NAN, f32::INFINITY, 0.5, f32::MAX, f32::NEG_INFINITY, -f32::MAX];
+        for _ in 0..1000 {
+            e.measure();
+        }
+        for (peak, ms) in e.level {
+            assert!(peak.is_finite() && ms.is_finite(), "{:?}", e.level);
+        }
+        assert!((e.level[0].0 - 0.5).abs() < 1e-6, "{:?}", e.level);
+    }
 
     fn ch(id: u16, pair: Option<u16>, side: Option<Side>) -> Channel {
         Channel {

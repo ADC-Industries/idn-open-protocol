@@ -364,7 +364,7 @@ impl Driver {
                 let (input, lanes2, latency) = (input.clone(), lanes.clone(), c.latency_ms);
                 let (desk2, target2) = (desk.clone(), target_ms.clone());
                 Some(
-                    Router::start(n.clone(), rx, RouterConfig { lossless: true }, move |ev| {
+                    Router::start(n.clone(), rx, RouterConfig::default(), move |ev| {
                         match ev {
                             RouterEvent::Block(b) => {
                                 let mut l = lanes2.lock_ok();
@@ -419,6 +419,8 @@ impl Driver {
                                 drop(l);
                                 desk2.gone(tx);
                             }
+                            // Identify (not announced: this router leaves `identify` off) and later events.
+                            _ => {}
                         }
                     })
                     .map_err(|e| format!("IDN inputs: {e}"))?,

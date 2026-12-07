@@ -115,6 +115,9 @@ pub(super) fn receive(
             coefficients: coefficients && gpu.is_none(),
             // Its GPU: a source on this machine's pictures there (§E.27).
             gpu: gpu.as_ref().map(|g| g.hand.clone()),
+            // What it is, in its health reports: the source lists OBS as a program among
+            // who listens (idn-routing.md §A.16).
+            kind: Some(idn_open_protocol::node::routing::ReceiverKind::Program),
             ..InputConfig::new(&cfg.source)
         })
     };

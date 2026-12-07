@@ -5,7 +5,7 @@
 //! output (all its outputs) stays as it was.
 
 use super::*;
-use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, Publisher};
+use idn_open_protocol::api::{AudioBlock, Listener, Output, OutputConfig, Publisher};
 use idn_open_protocol::node::routing::AudioOrigin;
 
 /// At most this many endpoints.
@@ -18,13 +18,22 @@ struct Live {
     /// The desk outputs it carries (from 0), in order.
     outputs: Vec<usize>,
     labels: Vec<String>,
-    out: Output,
+    /// Shared so callers can let go of `live` before calling into it (identifying writes
+    /// to its receivers' sockets, and the out thread takes `live` every block).
+    out: Arc<Output>,
 }
 
 /// The endpoints' IDN outputs, kept as the desk's settings say.
 pub(super) struct Endpoints {
     publisher: Publisher,
+    /// Taken by the out thread every block: held only to read or change the list, never
+    /// while an output is made or let go (that opens sockets, tells its receivers and
+    /// waits for its worker: a second or more, the PA dropping out meanwhile).
     live: Mutex<Vec<Live>>,
+    /// One reconcile at a time (two at once made the same endpoint twice).
+    reconciling: Mutex<()>,
+    /// The ids refused (not `eN`), each logged once.
+    refused: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl Endpoints {
@@ -32,6 +41,8 @@ impl Endpoints {
         Endpoints {
             publisher,
             live: Mutex::new(Vec::new()),
+            reconciling: Mutex::new(()),
+            refused: Mutex::default(),
         }
     }
 
@@ -40,64 +51,94 @@ impl Endpoints {
         format!("{desk} {name}")
     }
 
+    /// The full name receivers see for endpoint `name` of desk `desk`: `HOST (<desk> <name>)`.
+    pub(super) fn full_name(&self, desk: &str, name: &str) -> String {
+        self.publisher.full_name(&Self::output_name(desk, name))
+    }
+
     /// Brings the outputs in line with `s`: new endpoints published, removed ones gone, a
     /// renamed one or one with other outputs made again (its receivers reconnect), new
-    /// labels told as its origin.
+    /// labels told as its origin. What changes is worked out under `live`; outputs are let
+    /// go and made outside it.
     pub(super) fn reconcile(&self, desk: &str, s: &Settings, outputs: usize) {
-        let mut live = self.live.lock_ok();
-        live.retain(|l| {
-            s.endpoints.iter().any(|e| {
-                e.id == l.id
-                    && e.name == l.name
-                    && e.outputs
-                        .iter()
-                        .filter_map(|o| o.checked_sub(1))
-                        .filter(|&o| o < outputs)
-                        .eq(l.outputs.iter().copied())
-            })
-        });
-        for e in &s.endpoints {
-            let outs: Vec<usize> = e
-                .outputs
+        let _one = self.reconciling.lock_ok();
+        let carried = |e: &crate::desk::Endpoint| -> Vec<usize> {
+            e.outputs
                 .iter()
                 // (From 1; a 0 in a desk file written by hand is no output; bug run Q.)
                 .filter_map(|o| o.checked_sub(1))
                 .filter(|&o| o < outputs)
-                .collect();
-            let labels: Vec<String> = outs.iter().map(|&o| s.output_label(o)).collect();
-            if let Some(l) = live.iter_mut().find(|l| l.id == e.id) {
-                if l.labels != labels {
-                    l.out.set_audio_origin(&AudioOrigin {
-                        kind: "desk".into(),
-                        device: desk.to_owned(),
-                        channels: labels.clone(),
-                    });
-                    l.labels = labels;
+                .collect()
+        };
+        // Ids are `eN` (`endpoint_add`, and a loaded desk's are made so): anything else
+        // isn't published (`desk` would collide with the desk's own output in the state's
+        // `listeners`). An id twice (a loaded desk's never is): its first.
+        let mut wanted: Vec<&crate::desk::Endpoint> = Vec::new();
+        for e in &s.endpoints {
+            if !crate::desk::is_endpoint_id(&e.id) {
+                if self.refused.lock_ok().insert(e.id.clone()) {
+                    idn_open_protocol::log::log(&format!(
+                        "mixer: the output endpoint {:?} isn't published: its id {:?} isn't e1, e2, ...",
+                        e.name, e.id
+                    ));
                 }
-                continue;
+            } else if !wanted.iter().any(|w| w.id == e.id) {
+                wanted.push(e);
             }
-            if outs.is_empty() {
-                continue;
+        }
+        let mut relabel: Vec<(Arc<Output>, Vec<String>)> = Vec::new();
+        let mut make: Vec<(&crate::desk::Endpoint, Vec<usize>, Vec<String>)> = Vec::new();
+        let gone: Vec<Live> = {
+            let mut live = self.live.lock_ok();
+            let (keep, gone): (Vec<Live>, Vec<Live>) = live.drain(..).partition(|l| {
+                wanted
+                    .iter()
+                    .any(|&e| e.id == l.id && e.name == l.name && carried(e) == l.outputs)
+            });
+            *live = keep;
+            for &e in &wanted {
+                let outs = carried(e);
+                let labels: Vec<String> = outs.iter().map(|&o| s.output_label(o)).collect();
+                if let Some(l) = live.iter_mut().find(|l| l.id == e.id) {
+                    if l.labels != labels {
+                        relabel.push((l.out.clone(), labels.clone()));
+                        l.labels = labels;
+                    }
+                } else if !outs.is_empty() {
+                    make.push((e, outs, labels));
+                }
             }
+            gone
+        };
+        // Let go first: a renamed or changed one's old output before its new one.
+        drop(gone);
+        let origin = |labels: &[String]| AudioOrigin {
+            kind: "desk".into(),
+            device: desk.to_owned(),
+            channels: labels.to_vec(),
+        };
+        for (out, labels) in relabel {
+            out.set_audio_origin(&origin(&labels));
+        }
+        let mut made = Vec::new();
+        for (e, outs, labels) in make {
             let name = Self::output_name(desk, &e.name);
             let cfg = OutputConfig {
                 audio_labels: labels.clone(),
                 roles: vec![ENDPOINT_ROLE.into()],
+                // The desk asks an endpoint's receivers to identify (§M.30).
+                identify: true,
                 ..OutputConfig::new(&name)
             };
             match Output::new(&self.publisher, cfg) {
                 Ok(out) => {
-                    out.set_audio_origin(&AudioOrigin {
-                        kind: "desk".into(),
-                        device: desk.to_owned(),
-                        channels: labels.clone(),
-                    });
-                    live.push(Live {
+                    out.set_audio_origin(&origin(&labels));
+                    made.push(Live {
                         id: e.id.clone(),
                         name: e.name.clone(),
                         outputs: outs,
                         labels,
-                        out,
+                        out: Arc::new(out),
                     });
                 }
                 Err(err) => idn_open_protocol::log::log(&format!(
@@ -105,6 +146,7 @@ impl Endpoints {
                 )),
             }
         }
+        self.live.lock_ok().extend(made);
     }
 
     /// One block of the desk's outputs to each endpoint (its outputs' channels).
@@ -141,12 +183,73 @@ impl Endpoints {
                 .collect::<Vec<_>>()
         )
     }
+
+    /// Who listens to each endpoint now: its id and its output's receivers.
+    pub(super) fn listeners(&self) -> Vec<(String, Vec<Listener>)> {
+        let outs: Vec<(String, Arc<Output>)> = self
+            .live
+            .lock_ok()
+            .iter()
+            .map(|l| (l.id.clone(), l.out.clone()))
+            .collect();
+        outs.into_iter()
+            .map(|(id, out)| (id, out.listeners()))
+            .collect()
+    }
+
+    /// Endpoint `id`'s receivers asked to identify themselves (`identify/1`): the one named
+    /// `receiver`, or every one; how many were asked. `None`: no such endpoint published.
+    pub(super) fn identify_receivers(
+        &self,
+        id: &str,
+        receiver: Option<&str>,
+        seconds: u32,
+        tone: bool,
+    ) -> Option<usize> {
+        let out = self
+            .live
+            .lock_ok()
+            .iter()
+            .find(|l| l.id == id)
+            .map(|l| l.out.clone())?;
+        Some(out.identify_receivers(receiver, seconds, tone))
+    }
 }
 
 /// What programs looking for a desk's endpoints find them by (§E.2.2's roles).
 pub const ENDPOINT_ROLE: &str = "desk-endpoint/1";
 
 impl Console {
+    /// Who listens to the desk's outputs (§M.28): the desk's own output first (`None`),
+    /// then each endpoint's by its id, each receiver with its name, what it is (a
+    /// sound card, a program, another desk, ...; `other` when it doesn't say) and how the
+    /// sound reaches it.
+    pub fn listeners(&self) -> Vec<(Option<String>, Vec<Listener>)> {
+        let mut all = vec![(None, self.shared.out.listeners())];
+        all.extend(
+            self.shared
+                .endpoints
+                .listeners()
+                .into_iter()
+                .map(|(id, l)| (Some(id), l)),
+        );
+        all
+    }
+
+    /// [`listeners`](Self::listeners) as the state shows them: `{"desk": [...], "<endpoint
+    /// id>": [...]}`, each `{name, kind, transport}`.
+    pub(super) fn listeners_state(&self) -> Value {
+        let mut m = serde_json::Map::new();
+        for (id, l) in self.listeners() {
+            let l: Vec<Value> = l
+                .iter()
+                .map(|r| json!({"name": r.name, "kind": r.kind, "transport": r.transport}))
+                .collect();
+            m.insert(id.unwrap_or_else(|| "desk".into()), Value::Array(l));
+        }
+        Value::Object(m)
+    }
+
     fn edit_endpoints(
         &self,
         f: impl FnOnce(&mut Settings) -> Result<(), String>,
@@ -271,4 +374,20 @@ fn endpoint_outputs(v: &Value, outputs: usize) -> Result<Vec<usize>, String> {
         return Err("outputs: 1 to 64 of them".into());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod id_tests {
+    use crate::desk::is_endpoint_id;
+
+    /// Only `eN` ids are published; `desk` (the desk's own list in `listeners`) isn't.
+    #[test]
+    fn endpoint_ids() {
+        for ok in ["e1", "e2", "e32", "e100"] {
+            assert!(is_endpoint_id(ok), "{ok}");
+        }
+        for bad in ["desk", "e", "", "E1", "e1x", "x1", "e-1", " e1"] {
+            assert!(!is_endpoint_id(bad), "{bad:?}");
+        }
+    }
 }

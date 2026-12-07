@@ -251,7 +251,8 @@ fn run(
     let lanes: Arc<Mutex<BTreeMap<String, Lane>>> = Arc::default();
     let _router = {
         let (lanes, mixer, latency) = (lanes.clone(), mixer.clone(), latency.clone());
-        match Router::start(node, rx, RouterConfig { lossless }, move |ev| match ev {
+        let cfg = RouterConfig { lossless, ..Default::default() };
+        match Router::start(node, rx, cfg, move |ev| match ev {
             RouterEvent::Block(b) => {
                 let mut l = lanes.lock_ok();
                 // The source's own, unless the site sets the receiver's (§A.12); never under
@@ -281,6 +282,8 @@ fn run(
             RouterEvent::Gone(tx) => {
                 lanes.lock_ok().remove(tx);
             }
+            // Identify (not announced: this router leaves `identify` off) and later events.
+            _ => {}
         }) {
             Ok(r) => r,
             Err(e) => {

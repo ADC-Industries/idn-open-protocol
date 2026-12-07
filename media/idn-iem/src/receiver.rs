@@ -34,6 +34,9 @@
 //!   control doesn't pull the fader back.
 //! - **Talkback** ([`Receiver::talk_start`], [`Receiver::talk_feed`],
 //!   [`Receiver::talk_stop`]).
+//! - **Meters** ([`Receiver::set_meters`], [`Receiver::meters`]): the desk's level of
+//!   each flow channel over the push channel while asked for, and this phone's own mix
+//!   as it plays.
 //!
 //! Threads: two of its own (the UDP session and audio; the push channel and the
 //! description) and, while multicast, a third. [`Receiver::render`] runs on the caller's
@@ -58,7 +61,7 @@ use mixing::{Compiled, Engine};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -166,6 +169,72 @@ struct Ctl {
     no_mix_said: bool,
 }
 
+/// The desk's last `iem_meters` message (idn-iem.md §I.7.1).
+#[derive(Default)]
+struct DeskMeters {
+    seq: u64,
+    channels: BTreeMap<u16, Level>,
+    received: Option<Instant>,
+    /// The desk refused them (its subscription's reply): why ([`Meters::refused`]).
+    refused: Option<String>,
+}
+
+impl DeskMeters {
+    /// The desk's reply to this phone's subscription (`{"type": "subscribe", "ok", …}`):
+    /// refused, the meters are none and say why; taken, a refusal before is over.
+    fn subscribe_reply(&mut self, v: &Value) {
+        if let Some(why) = meters_refusal(v) {
+            self.channels.clear();
+            self.received = None;
+            self.refused = Some(why);
+        } else if v["ok"] == true {
+            self.refused = None;
+        }
+    }
+}
+
+/// Whether a subscription's reply refuses the desk's meters: why, if so. A reply that
+/// names what it refused (`"refused": [topics]`) refuses them only when it names
+/// `iem_meters`; one that doesn't (an older desk's), all it was asked.
+fn meters_refusal(v: &Value) -> Option<String> {
+    if v["type"] != "subscribe" || v["ok"] != false {
+        return None;
+    }
+    if let Some(l) = v["refused"].as_array()
+        && !l.iter().any(|t| t == "iem_meters")
+    {
+        return None;
+    }
+    Some(
+        v["error"]
+            .as_str()
+            .unwrap_or("the desk refused its meters")
+            .to_owned(),
+    )
+}
+
+/// The output meter as read: as the last [`Receiver::render`] left it while it is being
+/// called; not called for [`OUTPUT_STALE`] (the sound output stopped), falling as it
+/// would in silence from then, and silent after [`OUTPUT_GONE`].
+fn output_levels(stored: [f32; 4], since_render: Option<Duration>) -> [Level; 2] {
+    let k = match since_render {
+        Some(d) if d > OUTPUT_GONE => 0.0,
+        Some(d) if d > OUTPUT_STALE => {
+            (-(d - OUTPUT_STALE).as_secs_f32() / mixing::OUTPUT_METER_S).exp()
+        }
+        _ => 1.0,
+    };
+    [
+        Level::of(stored[0] * k, stored[1] * k),
+        Level::of(stored[2] * k, stored[3] * k),
+    ]
+}
+
+/// The output meter falls once `render` hasn't been called for this long.
+const OUTPUT_STALE: Duration = Duration::from_millis(300);
+/// … and is silent (−144 dB) after this long.
+const OUTPUT_GONE: Duration = Duration::from_secs(2);
+
 type Callback = Arc<dyn Fn(&Event) + Send + Sync>;
 
 /// The event callback, and its calls in flight counted by the setting they started under
@@ -211,6 +280,17 @@ pub(crate) struct Core {
     push_up: AtomicBool,
     /// The sound output's latency, µs.
     output_us: AtomicU64,
+    /// The desk's meters asked for ([`Receiver::set_meters`]), and the last that came.
+    meters_on: AtomicBool,
+    desk_meters: Mutex<DeskMeters>,
+    /// The mix as played (the audio thread's, as `f32` bits): peak and mean square, left
+    /// and right.
+    output_level: [AtomicU32; 4],
+    /// When `render` last ran: µs after `born` (0: never).
+    rendered_us: AtomicU64,
+    born: Instant,
+    /// A new token, or the meters asked for again: a refusal of them is tried again.
+    meters_retry: AtomicBool,
 }
 
 /// A lock a panicked holder left is still taken. (`idn_common::sync::LockOk`'s shape: this
@@ -261,8 +341,17 @@ impl Drop for Life {
     fn drop(&mut self) {
         self.core.shut();
         for t in self.threads.lock_ok().drain(..) {
-            let _ = t.join();
+            join_unless_current(t);
         }
+    }
+}
+
+/// A library thread waited for, unless it is this one (the receiver dropped, or
+/// `idn_iem_free` called, from an event callback on it: joining itself would fail): that
+/// one is let go, and ends by itself once it returns from the callback (stopped).
+pub(crate) fn join_unless_current(t: JoinHandle<()>) {
+    if t.thread().id() != std::thread::current().id() {
+        let _ = t.join();
     }
 }
 
@@ -356,6 +445,12 @@ impl Receiver {
             refetch: AtomicBool::new(false),
             push_up: AtomicBool::new(false),
             output_us: AtomicU64::new(0),
+            meters_on: AtomicBool::new(false),
+            desk_meters: Mutex::default(),
+            output_level: Default::default(),
+            rendered_us: AtomicU64::new(0),
+            born: Instant::now(),
+            meters_retry: AtomicBool::new(false),
             cfg,
         });
         let life = Arc::new(Life {
@@ -422,6 +517,13 @@ impl Receiver {
             }
             core.jitter.lock_ok().pop()
         });
+        // The output meter's, for `meters` (no lock for it).
+        for (k, &(peak, ms)) in eng.level.iter().enumerate() {
+            core.output_level[2 * k].store(peak.to_bits(), Ordering::Relaxed);
+            core.output_level[2 * k + 1].store(ms.to_bits(), Ordering::Relaxed);
+        }
+        let us = core.born.elapsed().as_micros() as u64;
+        core.rendered_us.store(us.max(1), Ordering::Relaxed);
     }
 
     /// The mix as played now (`None` until the desk's state came).
@@ -626,6 +728,49 @@ impl Receiver {
         }
     }
 
+    /// The desk's meters on or off (idn-iem.md §I.7.1): on, the push channel subscribes
+    /// to the desk's `iem_meters` (again after it reconnects), which come at the desk's
+    /// rate (`iem_meter_hz`, 10 a second by default); off, it unsubscribes and the last
+    /// are forgotten. This phone's own output meter ([`Meters::output`]) is there either
+    /// way. Refused by the desk ([`Meters::refused`]), they are asked again when the push
+    /// channel reconnects, with a new token ([`Receiver::set_token`]), or when turned on
+    /// again.
+    pub fn set_meters(&self, on: bool) {
+        self.core.meters_on.store(on, Ordering::SeqCst);
+        if on {
+            self.core.meters_retry.store(true, Ordering::SeqCst);
+        } else {
+            *self.core.desk_meters.lock_ok() = DeskMeters::default();
+        }
+    }
+
+    /// The meters now: the desk's last per channel (while asked for and not refused) and
+    /// this phone's mix as it plays (falling to silence when [`Receiver::render`] is no
+    /// longer called).
+    pub fn meters(&self) -> Meters {
+        let core = &self.core;
+        let lvl = |k: usize| f32::from_bits(core.output_level[k].load(Ordering::Relaxed));
+        let since = match core.rendered_us.load(Ordering::Relaxed) {
+            0 => None,
+            us => Some(
+                core.born
+                    .elapsed()
+                    .saturating_sub(Duration::from_micros(us)),
+            ),
+        };
+        let output = output_levels([lvl(0), lvl(1), lvl(2), lvl(3)], since);
+        let on = core.meters_on.load(Ordering::Relaxed);
+        let d = core.desk_meters.lock_ok();
+        Meters {
+            on: on && d.refused.is_none(),
+            channels: d.channels.clone(),
+            seq: d.seq,
+            received: d.received,
+            output,
+            refused: d.refused.clone(),
+        }
+    }
+
     /// The sound output's latency (ms), for [`Status::latency_ms`].
     pub fn set_output_latency_ms(&self, ms: f32) {
         let us = if ms.is_finite() {
@@ -639,6 +784,7 @@ impl Receiver {
     /// A new token (the old one expiring): used from now on, the session renewed with it.
     pub fn set_token(&self, token: &str) {
         *self.core.token.lock_ok() = token.to_owned();
+        self.core.meters_retry.store(true, Ordering::SeqCst);
         let mut n = self.core.net.lock_ok();
         n.next_subscribe = Instant::now();
         n.session = Session::Connecting;
@@ -789,6 +935,99 @@ mod tests {
         assert_eq!((c.buffer_ms, c.udp_port, c.talk), (20.0, Some(29224), true));
         assert!(Config::from_json(&json!({"desk": "x", "transport": "radio"})).is_err());
         assert!(Config::from_json(&json!({})).is_err());
+    }
+
+    /// The desk's `iem_meters` (idn-iem.md §I.7.1): its channels by id, a bad entry
+    /// skipped; another message is not one.
+    #[test]
+    fn the_desks_meters_are_read() {
+        let v = json!({"type": "iem_meters", "seq": 42,
+            "ch": {"1": [-12.0, -15.1], "3": [-144.0, -144.0], "x": [0, 0], "4": "loud"}});
+        let (seq, ch) = Meters::parse_desk(&v).unwrap();
+        assert_eq!(seq, 42);
+        assert_eq!(ch.keys().copied().collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(
+            ch[&1],
+            Level {
+                peak_db: -12.0,
+                rms_db: -15.1
+            }
+        );
+        assert_eq!(ch[&3].peak_db, -144.0);
+        assert!(Meters::parse_desk(&json!({"type": "meters", "seq": 1, "ch": {}})).is_none());
+        assert!(Meters::parse_desk(&json!({"type": "iem_meters", "ch": {}})).is_none());
+        // Linear to dB, one decimal; nothing is −144.
+        let l = Level::of(0.25, 0.25 * 0.25 / 2.0);
+        assert_eq!((l.peak_db, l.rms_db), (-12.0, -15.1));
+        assert_eq!(Level::of(0.0, 0.0), Level::default());
+        let m = Meters {
+            on: true,
+            channels: ch,
+            seq,
+            ..Default::default()
+        };
+        let j = m.to_json();
+        assert_eq!(j["channels"]["1"], json!([-12.0, -15.1]));
+        assert_eq!((j["seq"].as_u64(), j["age_ms"].is_null()), (Some(42), true));
+        assert_eq!(j["output"][0], json!([-144.0, -144.0]));
+        assert!(j["refused"].is_null());
+    }
+
+    /// The desk's reply to the meters' subscription: one refusing them (named, or an
+    /// older desk's naming none) leaves them off, saying why; one refusing another topic
+    /// only, or taking them, doesn't; taken again, the refusal is over.
+    #[test]
+    fn a_refusal_of_the_meters_is_kept() {
+        let no = json!({"type": "subscribe", "ok": false, "refused": ["iem_meters"],
+            "error": "no meters for you"});
+        assert_eq!(meters_refusal(&no).as_deref(), Some("no meters for you"));
+        let old = json!({"type": "subscribe", "ok": false, "error": "outside"});
+        assert_eq!(meters_refusal(&old).as_deref(), Some("outside"));
+        let other = json!({"type": "subscribe", "ok": false, "refused": ["audit"], "error": "x"});
+        assert_eq!(meters_refusal(&other), None);
+        assert_eq!(
+            meters_refusal(&json!({"type": "subscribe", "ok": true})),
+            None
+        );
+        assert_eq!(meters_refusal(&json!({"type": "reply", "ok": false})), None);
+        let mut d = DeskMeters {
+            seq: 3,
+            channels: BTreeMap::from([(1, Level::default())]),
+            received: Some(Instant::now()),
+            refused: None,
+        };
+        d.subscribe_reply(&no);
+        assert!(d.channels.is_empty() && d.received.is_none());
+        assert_eq!(d.refused.as_deref(), Some("no meters for you"));
+        d.subscribe_reply(&other);
+        assert!(d.refused.is_some());
+        d.subscribe_reply(&json!({"type": "subscribe", "ok": true}));
+        assert!(d.refused.is_none());
+        let m = Meters {
+            refused: Some("no".into()),
+            ..Default::default()
+        };
+        assert_eq!(m.to_json()["refused"], "no");
+    }
+
+    /// The output meter as `render` left it while it is called; not called for a while,
+    /// it falls, and is silent after 2 s.
+    #[test]
+    fn the_output_meter_falls_without_render() {
+        let loud = [0.5, 0.125, 0.25, 0.03125];
+        let ms = Duration::from_millis;
+        let now = output_levels(loud, Some(ms(10)));
+        assert_eq!(now[0], Level::of(0.5, 0.125));
+        assert_eq!(
+            output_levels(loud, Some(ms(300)))[1],
+            Level::of(0.25, 0.03125)
+        );
+        assert_eq!(output_levels(loud, None)[0], Level::of(0.5, 0.125));
+        let later = output_levels(loud, Some(ms(900)));
+        assert!(later[0].peak_db < now[0].peak_db - 10.0, "{later:?}");
+        assert!(later[0].peak_db > -144.0, "{later:?}");
+        let gone = output_levels(loud, Some(ms(2100)));
+        assert_eq!(gone, [Level::default(), Level::default()]);
     }
 
     #[test]

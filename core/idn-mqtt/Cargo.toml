@@ -3,7 +3,7 @@ name = "idn-mqtt"
 description = "IDN's MQTT crate: how a name is written as a topic level, and the MQTT 5 broker the Site Manager and a Node's local endpoint run (idn-site-manager.md §SM.6)"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.7"
+version = "0.4.8"
 edition = "2024"
 publish = false
 

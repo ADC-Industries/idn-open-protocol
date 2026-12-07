@@ -3,8 +3,8 @@
 //! `POST /api/v1/<cmd>` (the change header, per-control sequence numbers, a read-only or
 //! out-of-scope caller refused and audited); and the push channel (`GET /api/v1/events`):
 //! the state when what this caller sees changes, typed events, topics a client subscribes
-//! to (`stats`, `meters`, `audit`), and commands answered in order. Each engine says what
-//! is its own through [`Engine`].
+//! to (`stats`, `meters`, `audit`, the desk's `iem_meters`), and commands answered in
+//! order. Each engine says what is its own through [`Engine`].
 
 use super::events::{self, Sequencer};
 use super::{Request, Response, WebSocket, Who, audit};
@@ -85,13 +85,16 @@ pub trait Engine: Send + Sync + 'static {
     fn event_seq(&self) -> u64 {
         0
     }
-    /// A topic a push channel subscribes to (`stats`, `meters`): how often it is sent;
-    /// `None`: no such topic here.
+    /// A topic a push channel subscribes to (`stats`, `meters`): how often it is sent,
+    /// `1 / every` messages a second on the topic's own schedule (whatever the client
+    /// sends meanwhile: [`events::Cadence`]); asked each time the channel looks (each tick,
+    /// each message), so it may follow a setting. `None`: no such topic here.
     fn topic_every(&self, name: &str) -> Option<Duration> {
         let _ = name;
         None
     }
-    /// The topic's message for `who` (its `type` set to the topic's name here).
+    /// The topic's message for `who` (its `type` set to the topic's name here); null:
+    /// nothing sent this time.
     fn topic(&self, name: &str, who: &Who) -> Value {
         let _ = (name, who);
         Value::Null
@@ -201,17 +204,22 @@ fn merged(extra: Value) -> Value {
 /// "state", "version", "state"}`; at most every 40 ms, and looked at again each second
 /// for changes the version doesn't count), the typed events after it opened, a `denied`
 /// event when its command is refused for its rights or a lock, the topics it subscribes
-/// to (`{"subscribe": ["stats" | "meters" | "audit", …]}`), and its commands (`{"id",
-/// "cmd", "body"}`) answered in order. Opened on the network without a token, it sends
+/// to (`{"subscribe": ["stats" | "meters" | "audit" | "iem_meters", …]}`), and its
+/// commands (`{"id", "cmd", "body"}`) answered in order. Opened on the network without a token, it sends
 /// nothing until its first message gives one (`{"token": …}`, idn-site-manager.md §SM.3.5).
+///
+/// A subscription's reply: `{"type": "subscribe", "ok": true}`; a topic refused (the
+/// audit to a scoped token) leaves the others subscribed, and is said: `"ok": false`,
+/// `"refused": [names]`, `"error"` (the first one's why). A token given later that may
+/// not have the audit ends its subscription, said the same way.
 pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
     // (The channel's 50 ms tick, less its jitter: a tick a little early isn't skipped.)
     const EVERY: Duration = Duration::from_millis(40);
     const RECHECK: Duration = Duration::from_secs(1);
     let caller = super::auth::Channel::new(who);
     let audit_seen = std::cell::Cell::new(None::<u64>);
-    // Subscribed topics, each with when it was last sent.
-    let topics: std::cell::RefCell<Vec<(String, Duration, Option<Instant>)>> =
+    // Subscribed topics, each with its period and schedule.
+    let topics: std::cell::RefCell<Vec<(String, Duration, events::Cadence)>> =
         std::cell::RefCell::default();
     // The state last sent (its version and text without the version), when, and when last
     // looked at.
@@ -256,10 +264,20 @@ pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
                 }
                 sent = Some((v, seen));
             }
-            for (name, every, at) in topics.borrow_mut().iter_mut() {
-                if at.is_none_or(|t| t.elapsed() >= *every) {
-                    *at = Some(Instant::now());
+            let now = Instant::now();
+            for (name, every, cadence) in topics.borrow_mut().iter_mut() {
+                // (Asked again each look: a topic's rate may be a setting that changes.)
+                if let Some(period) = e.topic_every(name) {
+                    *every = period;
+                }
+                // (On the topic's own schedule: a message from the client, which makes the
+                // channel look between ticks, adds no sends.)
+                if cadence.due(*every, now) {
                     let mut m = e.topic(name, &who);
+                    // (Null: nothing to send now, the topic turned off.)
+                    if m.is_null() {
+                        continue;
+                    }
                     if m.is_object() {
                         m["type"] = json!(name);
                     }
@@ -276,26 +294,48 @@ pub fn events_as<E: Engine>(e: &Arc<E>, ws: WebSocket, who: Who) {
         },
         |v| {
             if let Some(r) = caller.intercept(&v) {
+                // Another token (perhaps a weaker one): the audit only while it may have it.
+                if v.get("token").is_some()
+                    && audit_seen.get().is_some()
+                    && let Err(why) = e.audit_for(&caller.who())
+                {
+                    audit_seen.set(None);
+                    denied.borrow_mut().push(
+                        json!({"type": "subscribe", "ok": false, "refused": ["audit"], "error": why})
+                            .to_string(),
+                    );
+                }
                 return Some(r);
             }
             for (k, on) in [("subscribe", true), ("unsubscribe", false)] {
                 if let Some(l) = v[k].as_array() {
                     let who = caller.who();
+                    // A topic refused doesn't stop the others.
+                    let (mut refused, mut why_first) = (Vec::new(), None);
                     for name in l.iter().filter_map(Value::as_str) {
                         if name == "audit" {
                             if on && let Err(why) = e.audit_for(&who) {
-                                return Some(json!({"type": k, "ok": false, "error": why}));
+                                refused.push(name.to_owned());
+                                if why_first.is_none() {
+                                    why_first = Some(why);
+                                }
+                                continue;
                             }
                             audit_seen.set(on.then(|| e.audit().seq()));
                         } else if let Some(every) = e.topic_every(name) {
                             let mut t = topics.borrow_mut();
                             t.retain(|(n, _, _)| n != name);
                             if on {
-                                t.push((name.to_owned(), every, None));
+                                t.push((name.to_owned(), every, events::Cadence::default()));
                             }
                         }
                     }
-                    return Some(json!({"type": k, "ok": true}));
+                    return Some(match why_first {
+                        None => json!({"type": k, "ok": true}),
+                        Some(why) => {
+                            json!({"type": k, "ok": false, "refused": refused, "error": why})
+                        }
+                    });
                 }
             }
             let Some((cmd, body, id)) = events::command_of(&v) else {

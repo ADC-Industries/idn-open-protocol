@@ -1,6 +1,6 @@
 [package]
 name = "idn-common"
-version = "0.4.7"
+version = "0.4.8"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Small pieces every IDN program shares: saving files safely, the state folder, real-time threads, HTML escaping, running and restarting helper programs"

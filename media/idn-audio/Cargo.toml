@@ -3,7 +3,7 @@ name = "idn-audio"
 description = "Sound-card input and output for the IDN Open Protocol: a sound card as a source, a source on a sound card, with clock-drift correction"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.7"
+version = "0.4.8"
 edition = "2024"
 # Never published to crates.io.
 publish = false

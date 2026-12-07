@@ -3,7 +3,7 @@ name = "idn-asio-abi"
 description = "The ASIO driver interface (types, the driver's vtable, finding and loading drivers on Windows and Linux), written from cwASIO's public headers; no Steinberg SDK"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.7"
+version = "0.4.8"
 edition = "2024"
 # Never published to crates.io.
 publish = false

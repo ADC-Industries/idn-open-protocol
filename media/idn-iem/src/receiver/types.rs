@@ -1,5 +1,5 @@
-//! The receiver's public types: its errors, trust, transport, configuration, events and
-//! status.
+//! The receiver's public types: its errors, trust, transport, configuration, events,
+//! status and meters.
 
 use super::*;
 
@@ -384,6 +384,123 @@ impl Status {
                          "drops": c.drops, "skips": c.skips, "restarts": c.restarts},
             "subscribes": self.subscribes,
             "error": self.error, "desk": self.desk, "mix": self.mix,
+        })
+    }
+}
+
+/// A meter's reading: peak and RMS, dB (−144: nothing).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Level {
+    pub peak_db: f32,
+    pub rms_db: f32,
+}
+
+impl Default for Level {
+    fn default() -> Self {
+        Level {
+            peak_db: mixing::LEVEL_MIN,
+            rms_db: mixing::LEVEL_MIN,
+        }
+    }
+}
+
+impl Level {
+    /// From linear values (a peak, a mean square), one decimal.
+    pub(crate) fn of(peak: f32, mean_square: f32) -> Level {
+        let db = |v: f32| {
+            let d = if v > 1e-7 && v.is_finite() {
+                20.0 * v.log10()
+            } else {
+                mixing::LEVEL_MIN
+            };
+            (d.max(mixing::LEVEL_MIN) * 10.0).round() / 10.0
+        };
+        Level {
+            peak_db: db(peak),
+            rms_db: db(mean_square.max(0.0).sqrt()),
+        }
+    }
+
+    fn to_json(self) -> Value {
+        // (Rounded as f64: one decimal in the JSON.)
+        let r1 = |v: f32| (f64::from(v) * 10.0).round() / 10.0;
+        json!([r1(self.peak_db), r1(self.rms_db)])
+    }
+}
+
+/// The meters ([`Receiver::meters`], idn-iem.md §I.7.1): the desk's, of each flow
+/// channel (after its processing, before its fader: what the flow carries), while asked
+/// for ([`Receiver::set_meters`]); and this phone's own mix as it plays.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Meters {
+    /// Asked for (the desk sends them).
+    pub on: bool,
+    /// By channel id (the desk channel's number): the desk's last `iem_meters`.
+    pub channels: BTreeMap<u16, Level>,
+    /// That message's `seq`: the desk's count of the blocks it measured (it stands still
+    /// while no audio flows).
+    pub seq: u64,
+    /// When it came (`None`: none yet, or not asked for).
+    pub received: Option<Instant>,
+    /// This phone's mix as [`Receiver::render`] plays it: left, right (peak falling, RMS
+    /// over about 300 ms); falling to silence (−144 dB) when `render` isn't called for
+    /// more than 300 ms (the sound output stopped).
+    pub output: [Level; 2],
+    /// The desk refused them (its reply to the subscription): why; `on` is false
+    /// meanwhile. Asked again after the push channel reconnects, a new token
+    /// ([`Receiver::set_token`]) or [`Receiver::set_meters`]`(true)`.
+    pub refused: Option<String>,
+}
+
+impl Meters {
+    /// The desk's `iem_meters` message (`{"type": "iem_meters", "seq", "ch": {"<id>":
+    /// [peak dB, RMS dB]}}`): its seq and channels; `None`: not one.
+    pub fn parse_desk(v: &Value) -> Option<(u64, BTreeMap<u16, Level>)> {
+        if v["type"] != "iem_meters" {
+            return None;
+        }
+        let seq = v["seq"].as_u64()?;
+        let mut out = BTreeMap::new();
+        for (id, l) in v["ch"].as_object()? {
+            let (Ok(id), Some(p), Some(r)) =
+                (id.parse::<u16>(), l[0].as_f64(), l[1].as_f64())
+            else {
+                continue;
+            };
+            let level = |x: f64| {
+                let x = x as f32;
+                if x.is_finite() {
+                    x.max(mixing::LEVEL_MIN)
+                } else {
+                    mixing::LEVEL_MIN
+                }
+            };
+            out.insert(
+                id,
+                Level {
+                    peak_db: level(p),
+                    rms_db: level(r),
+                },
+            );
+        }
+        Some((seq, out))
+    }
+
+    /// As JSON (the C ABI's): `{"on", "seq", "age_ms", "channels": {"<id>": [peak dB, RMS
+    /// dB]}, "output": [[peak dB, RMS dB] left, right], "refused": why or null}`.
+    pub fn to_json(&self) -> Value {
+        let ch: serde_json::Map<String, Value> = self
+            .channels
+            .iter()
+            .map(|(id, l)| (id.to_string(), l.to_json()))
+            .collect();
+        json!({
+            "on": self.on,
+            "seq": self.seq,
+            "age_ms": self.received.map(|t| t.elapsed().as_millis() as u64),
+            "channels": ch,
+            "output": [self.output[0].to_json(), self.output[1].to_json()],
+            "refused": self.refused,
         })
     }
 }

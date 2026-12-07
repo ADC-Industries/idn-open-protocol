@@ -15,14 +15,16 @@ usage: idn-audio devices
                       [--block-ms MS | --low-latency | --ultra-low] [--device-buffer FRAMES]
                       [--port PORT] [--server HOST[:PORT]] [--no-mdns] [--no-correction]
                       [--seconds N] [--passphrase TEXT | env IDN_PASSPHRASE] [--require-encryption]
-                      [--trust-dir DIR [--admin-code CODE]] [--no-node]
+                      [--trust-dir DIR [--admin-code CODE]] [--no-node] [--identify-led NAME]
+                      [--identify-blink-ms MS]
        idn-audio recv SOURCE [--device DEV] [--latency MS | --low-latency | --ultra-low] [--device-buffer FRAMES]
                       [--server HOST[:PORT]] [--no-correction]
                       [--baseline-audio] [--seconds N] [--passphrase TEXT | env IDN_PASSPHRASE]
                       [--require-encryption] [--trust-dir DIR [--admin-code CODE]] [--no-node]
+                      [--identify-led NAME] [--identify-blink-ms MS]
        idn-audio recv --routable NAME [--device DEV] [--channels N] [--latency MS | --low-latency | --ultra-low]
                       [--device-buffer FRAMES]
-                      [--baseline-audio] [--seconds N]
+                      [--baseline-audio] [--seconds N] [--identify-led NAME] [--identify-blink-ms MS]
        idn-audio mic [--name NAME] [--device DEV] [--latency MS] [--seconds N]
        idn-audio speaker [--name NAME] [--channels N] [send's options]
        idn-audio apps [--tsv]
@@ -71,6 +73,13 @@ usage: idn-audio devices
   speaker   (Linux) a speaker NAME (default \"IDN Speaker\") in the desktop's sound
             server that programs play into, sent as the IDN source NAME while it runs.
   --labels  names the channels in the routing matrix.
+  --identify-led  send, recv: asked to identify itself (a desk picks it, IDN's identify/1),
+            the device blinks this LED (Linux, /sys/class/leds/NAME; elsewhere nothing),
+            --identify-blink-ms on and as long off (default 125, held within 20-5000; the
+            LED's trigger is put back after; a LED another program is blinking is left
+            to it), and shows the machine's name on its screens while the display
+            service runs; recv beeps on its outputs (--routable: its channels only) when
+            the request asks for the tone; mic never beeps. Every request is logged.
   --low-latency  send: 2 ms blocks (default 10); recv: a 10 ms buffer (default 60). Use it
             on a wired network for monitoring and live sound; the CPU cost rises (about
             10% of a core per stream at 2 ms blocks). Explicit --block-ms / --latency win.
@@ -201,12 +210,20 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
         (None::<String>, 0u16, None::<String>, None::<bool>, 0u64);
     let mut labels: Vec<String> = Vec::new();
     let (mut block_ms, mut low_latency) = (None::<u32>, false);
+    let (mut led, mut blink_ms) = (None::<String>, crate::identify::BLINK_MS);
     let mut secure = idn_open_protocol::cli::SecureArgs::default();
     while let Some(a) = args.next() {
         if secure.take(&a, &mut args) {
             continue;
         }
         match a.as_str() {
+            "--identify-led" => {
+                led = Some(
+                    crate::identify::led_name(args.value("--identify-led"))
+                        .unwrap_or_else(|e| args.fail(&e)),
+                )
+            }
+            "--identify-blink-ms" => blink_ms = args.value("--identify-blink-ms"),
             "--name" => name = Some(args.value("--name")),
             "--device" => cfg.device = Some(args.value("--device")),
             "--loopback" => cfg.loopback = true,
@@ -316,6 +333,8 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
             OutputConfig {
                 port,
                 audio_labels: labels,
+                // Its receivers' requests are shown (below): `identify/1` announced.
+                identify: true,
                 ..OutputConfig::new(&name)
             },
         )
@@ -401,8 +420,13 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
     // 2 s, then every 3 s while it keeps failing.
     let mut retries = capture_retries();
     let mut retry = Instant::now() + retries.next();
+    // Receivers asking this source to identify itself (it plays no sound: no tone).
+    let identifier = crate::identify::Identifier::new(led, blink_ms);
     loop {
         std::thread::sleep(Duration::from_millis(100));
+        for (who, i) in out.take_identify() {
+            identifier.act(&who, i, None);
+        }
         let done = seconds > 0 && start.elapsed() >= Duration::from_secs(seconds);
         if capture.is_none() && Instant::now() >= retry {
             if let Ok(c) = make() {
@@ -440,11 +464,15 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
             retry = Instant::now() + retries.next();
         }
     }
+    identifier.stop();
     finish(capture, out);
 }
 
 /// `recv --routable`: a receiver on the Node, playing whatever is routed to it
-/// (spec/extensions/idn-routing.md §A.8).
+/// (spec/extensions/idn-routing.md §A.8), registered as `kind`. Its device lost (a USB
+/// interface unplugged) is opened again when it comes back (`crate::reopen`), the
+/// transmitters' lanes made afresh on it.
+#[allow(clippy::too_many_arguments)]
 fn recv_routable(
     name: &str,
     cfg: &PlaybackConfig,
@@ -452,6 +480,8 @@ fn recv_routable(
     lossless: bool,
     seconds: u64,
     adaptive: bool,
+    kind: idn_open_protocol::node::routing::ReceiverKind,
+    identifier: crate::identify::Identifier,
 ) {
     use idn_open_protocol::node::routing::{AudioReceiver, Router, RouterConfig, RouterEvent};
     let fail = |m: String| -> ! {
@@ -462,20 +492,15 @@ fn recv_routable(
         idn_open_protocol::node::Node::connect("idn-audio")
             .unwrap_or_else(|e| fail(format!("a routable receiver needs the IDN Node: {e}"))),
     );
-    let playback = Playback::start(cfg).unwrap_or_else(|e| fail(e.to_string()));
-    let dev_ch = playback.device_channels();
+    let mut playback = Some(Playback::start(cfg).unwrap_or_else(|e| fail(e.to_string())));
+    let first = playback.as_ref().expect("just opened");
+    let dev_ch = first.device_channels();
     let n = channels.unwrap_or(dev_ch).clamp(1, dev_ch);
     let rx = Arc::new(
-        AudioReceiver::register_as(
-            &node,
-            name,
-            n,
-            &[],
-            idn_open_protocol::node::routing::ReceiverKind::SoundCard,
-        )
-        .unwrap_or_else(|e| fail(e.to_string())),
+        AudioReceiver::register_as(&node, name, n, &[], kind)
+            .unwrap_or_else(|e| fail(e.to_string())),
     );
-    let st = playback.stats();
+    let st = first.stats();
     println!(
         "receiver {name:?}: {n} of {:?}'s {} channels ({} Hz), {} ms buffer; routes: {}",
         st.device,
@@ -487,31 +512,45 @@ fn recv_routable(
     // One lane per transmitter, made as its sound first arrives.
     let lanes: Arc<std::sync::Mutex<std::collections::BTreeMap<String, crate::Lane>>> =
         Arc::default();
-    let maker = playback.lanes();
+    // The device lanes are made on now (`None` while it is away); taken with `lanes`
+    // held (that order), so no lane is made on a device just let go.
+    let maker = Arc::new(std::sync::Mutex::new(Some(first.lanes())));
     // Adapting: its need to the site and the site's floor for it (§A.14).
     if adaptive {
-        rx.attach_mixer(&maker.mixer());
+        rx.attach_mixer(&first.lanes().mixer());
     }
     // The playback's own latency, unless the site sets the receiver's (§A.12).
     let own_ms = st.target_ms;
     let router = {
-        let lanes = lanes.clone();
+        let (lanes, maker, identifier) = (lanes.clone(), maker.clone(), identifier.clone());
         Router::start(
             node.clone(),
             rx.clone(),
-            RouterConfig { lossless },
+            // Transmitters' requests are shown (below): `identify/1` announced.
+            RouterConfig {
+                lossless,
+                identify: true,
+            },
             move |ev| match ev {
                 RouterEvent::Block(b) => {
                     let mut l = lanes.lock_ok();
-                    // Adapting (no latency asked for, R.30): from the path's start, in line
-                    // with the other transmitters; the site's latency still wins.
-                    let lane = l.entry(b.tx.to_owned()).or_insert_with(|| {
-                        if adaptive {
-                            maker.lane_adaptive(b.path.start_ms())
-                        } else {
-                            maker.lane()
+                    let lane = match l.entry(b.tx.to_owned()) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            // The device away: the block dropped.
+                            let Some(m) = maker.lock_ok().clone() else {
+                                return;
+                            };
+                            // Adapting (no latency asked for, R.30): from the path's
+                            // start, in line with the other transmitters; the site's
+                            // latency still wins.
+                            e.insert(if adaptive {
+                                m.lane_adaptive(b.path.start_ms())
+                            } else {
+                                m.lane()
+                            })
                         }
-                    });
+                    };
                     if adaptive {
                         lane.follow_site(b.latency_ms);
                     } else {
@@ -531,21 +570,71 @@ fn recv_routable(
                 RouterEvent::Gone(tx) => {
                     lanes.lock_ok().remove(tx);
                 }
+                // A transmitter asks this receiver to identify itself: it plays sound, so
+                // the tone when asked, on its channels only, on the device as it is now.
+                RouterEvent::Identify { tx, identify } => {
+                    let m = maker.lock_ok().clone();
+                    identifier.act(tx, identify, m.as_ref().map(|m| (m, n)));
+                }
+                _ => {}
             },
         )
         .unwrap_or_else(|e| fail(e.to_string()))
     };
     idn_open_protocol::shutdown::install();
     let (start, mut next) = (Instant::now(), Instant::now() + Duration::from_secs(10));
+    let mut again = crate::reopen::Reopen::default();
     loop {
         std::thread::sleep(Duration::from_millis(100));
+        // The device lost (unplugged) or not open: opened again once it is back.
+        let (lost, moved) = match &playback {
+            Some(p) => (
+                p.status().state == crate::DeviceState::Lost,
+                p.lanes().clock().is_some_and(|c| c.0 > 0),
+            ),
+            None => (true, true),
+        };
+        if again.due(lost, moved) {
+            {
+                let mut l = lanes.lock_ok();
+                *maker.lock_ok() = None;
+                l.clear();
+            }
+            // The old one closed first (a driver may take one at a time).
+            playback = None;
+            let line = match Playback::start(cfg) {
+                Ok(p) => {
+                    {
+                        let mut l = lanes.lock_ok();
+                        *maker.lock_ok() = Some(p.lanes());
+                        l.clear();
+                    }
+                    if adaptive {
+                        rx.attach_mixer(&p.lanes().mixer());
+                    }
+                    let line = format!("receiver {name:?}: {:?} opened again", p.stats().device);
+                    playback = Some(p);
+                    line
+                }
+                Err(e) => format!("receiver {name:?}: the sound card: {e} (tried again later)"),
+            };
+            again.opened();
+            if again.say(&line) {
+                println!("{line}");
+            }
+        }
         let done = seconds > 0 && start.elapsed() >= Duration::from_secs(seconds);
         if Instant::now() >= next || done {
             let routes = rx.routes();
             println!(
-                "{:4.0} s: {} route(s)",
+                "{:4.0} s: {} route(s){}",
                 start.elapsed().as_secs_f64(),
-                routes.len()
+                routes.len(),
+                if playback.is_none() {
+                    ", the sound card away (opened again when it is back)"
+                } else {
+                    ""
+                }
             );
             for (tx, lane) in lanes.lock_ok().iter() {
                 let st = lane.stats();
@@ -568,7 +657,9 @@ fn recv_routable(
             break;
         }
     }
+    // The router first: a request arriving late would start a blink again after the stop.
     drop(router);
+    identifier.stop();
     drop(lanes);
     drop(playback);
 }
@@ -652,7 +743,18 @@ fn mic(mut args: idn_open_protocol::cli::Args) {
         latency_ms: latency,
         ..Default::default()
     };
-    recv_routable(&name, &cfg, Some(2), false, seconds, false);
+    recv_routable(
+        &name,
+        &cfg,
+        Some(2),
+        false,
+        seconds,
+        false,
+        // Programs record it: a virtual microphone, not a room's sound card.
+        idn_open_protocol::node::routing::ReceiverKind::Program,
+        // Its outputs are a virtual microphone, not a room: never the tone.
+        crate::identify::Identifier::new(None, crate::identify::BLINK_MS).without_tone(),
+    );
 }
 
 fn recv(mut args: idn_open_protocol::cli::Args) {
@@ -661,12 +763,20 @@ fn recv(mut args: idn_open_protocol::cli::Args) {
         (None::<String>, None::<String>, 0u64, true);
     let (mut routable, mut channels) = (None::<String>, None::<u16>);
     let (mut latency, mut low_latency, mut ultra) = (None::<u32>, false, false);
+    let (mut led, mut blink_ms) = (None::<String>, crate::identify::BLINK_MS);
     let mut secure = idn_open_protocol::cli::SecureArgs::default();
     while let Some(a) = args.next() {
         if secure.take(&a, &mut args) {
             continue;
         }
         match a.as_str() {
+            "--identify-led" => {
+                led = Some(
+                    crate::identify::led_name(args.value("--identify-led"))
+                        .unwrap_or_else(|e| args.fail(&e)),
+                )
+            }
+            "--identify-blink-ms" => blink_ms = args.value("--identify-blink-ms"),
             "--device" => cfg.device = Some(args.value("--device")),
             "--latency" => latency = Some(args.value("--latency")),
             "--low-latency" => low_latency = true,
@@ -707,7 +817,17 @@ fn recv(mut args: idn_open_protocol::cli::Args) {
         if source.is_some() {
             args.fail("--routable takes no SOURCE: the routes say what plays");
         }
-        recv_routable(&name, &cfg, channels, lossless, seconds, adaptive);
+        let identifier = crate::identify::Identifier::new(led, blink_ms);
+        recv_routable(
+            &name,
+            &cfg,
+            channels,
+            lossless,
+            seconds,
+            adaptive,
+            idn_open_protocol::node::routing::ReceiverKind::SoundCard,
+            identifier,
+        );
         return;
     }
     let source = source.unwrap_or_else(|| args.fail("missing source"));
@@ -718,34 +838,74 @@ fn recv(mut args: idn_open_protocol::cli::Args) {
         &format!("{host} (idn-audio)"),
         idn_open_protocol::trust::DeviceRole::Input,
     );
-    let playback = Playback::start(&cfg).unwrap_or_else(|e| {
+    let mut playback = Some(Playback::start(&cfg).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1)
-    });
+    }));
     let input = Input::open(InputConfig {
         discovery_server: server,
         secure: secure_cfg,
         lossless_audio: lossless,
+        kind: Some(idn_open_protocol::node::routing::ReceiverKind::SoundCard),
+        // The source's requests are shown (below): `identify/1` announced.
+        identify: true,
         ..InputConfig::new(&source)
     })
     .unwrap_or_else(|e| args.fail(&format!("input: {e}")));
-    let st = playback.stats();
+    let st = playback.as_ref().expect("just opened").stats();
     println!(
         "playing {source:?} on {:?} ({} ch {} Hz), {} ms buffer",
         st.device, st.device_channels, st.device_rate, st.target_ms
     );
     idn_open_protocol::shutdown::install();
     let (start, mut next) = (Instant::now(), Instant::now() + Duration::from_secs(10));
+    // The source asking this receiver to identify itself: it plays sound, so the tone
+    // when asked.
+    let identifier = crate::identify::Identifier::new(led, blink_ms);
+    // The device lost (a USB interface unplugged): opened again once it is back.
+    let mut again = crate::reopen::Reopen::default();
     loop {
-        match input.recv(Duration::from_millis(100)) {
-            Some(InputEvent::Audio(a)) => playback.push_timed(
-                a.header.sample_rate,
-                &a.channels,
-                idn_open_protocol::audio::site_time(
-                    a.header.timestamp,
-                    a.header.metadata.as_deref(),
-                ),
+        let (lost, moved) = match &playback {
+            Some(p) => (
+                p.status().state == crate::DeviceState::Lost,
+                p.lanes().clock().is_some_and(|c| c.0 > 0),
             ),
+            None => (true, true),
+        };
+        if again.due(lost, moved) {
+            // The old one closed first (a driver may take one at a time).
+            playback = None;
+            let line = match Playback::start(&cfg) {
+                Ok(p) => {
+                    let line = format!("{:?} opened again", p.stats().device);
+                    playback = Some(p);
+                    line
+                }
+                Err(e) => format!("the sound card: {e} (tried again later)"),
+            };
+            again.opened();
+            if again.say(&line) {
+                println!("{line}");
+            }
+        }
+        if let Some(i) = input.take_identify() {
+            // The device as it is now (none while it is away: no tone).
+            let maker = playback.as_ref().map(Playback::lanes);
+            identifier.act(&source, i, maker.as_ref().map(|m| (m, m.device_channels())));
+        }
+        match input.recv(Duration::from_millis(100)) {
+            Some(InputEvent::Audio(a)) => {
+                if let Some(p) = &playback {
+                    p.push_timed(
+                        a.header.sample_rate,
+                        &a.channels,
+                        idn_open_protocol::audio::site_time(
+                            a.header.timestamp,
+                            a.header.metadata.as_deref(),
+                        ),
+                    )
+                }
+            }
             Some(InputEvent::State(s)) => {
                 let st = input.stats();
                 println!(
@@ -767,7 +927,18 @@ fn recv(mut args: idn_open_protocol::cli::Args) {
         }
         let done = seconds > 0 && start.elapsed() >= Duration::from_secs(seconds);
         if Instant::now() >= next || done {
-            let st = playback.stats();
+            let Some(p) = &playback else {
+                println!(
+                    "{:4.0} s: the sound card away (opened again when it is back)",
+                    start.elapsed().as_secs_f64()
+                );
+                next += Duration::from_secs(10);
+                if done {
+                    break;
+                }
+                continue;
+            };
+            let st = p.stats();
             println!(
                 "{:4.0} s: {} blocks in ({} ch {} Hz), {} frames out (device block {}), {}, correction {:+.1} ppm, underruns {}, pauses {}, dropped {:.0} ms, errors {}, streams {}{}",
                 start.elapsed().as_secs_f64(),
@@ -791,6 +962,7 @@ fn recv(mut args: idn_open_protocol::cli::Args) {
             break;
         }
     }
+    identifier.stop();
     finish(playback, input);
 }
 
@@ -1093,6 +1265,8 @@ fn aes67(mut args: idn_open_protocol::cli::Args) {
             let name = name.unwrap_or_else(|| args.fail("aes67 send: --name is required"));
             let input = Input::open(InputConfig {
                 secure: secure.clone(),
+                // Sound for the network's devices (an AES67 stream).
+                kind: Some(idn_open_protocol::node::routing::ReceiverKind::NetworkDevice),
                 ..InputConfig::new(&source)
             })
             .unwrap_or_else(|e| fail(format!("input: {e}")));

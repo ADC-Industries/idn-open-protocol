@@ -70,6 +70,47 @@ milliseconds), the buffer target grows by that block so nothing is lost.
 Encryption and site trust flags are the same as the other tools (`--passphrase`,
 `--trust-dir`, `--server`).
 
+`recv` (also `recv --routable`) reports itself to its source as a sound card (`kind`
+`sound_card` in its `stats/1` reports), so a desk's `listeners` shows it as one. The Site
+Manager lists only routable receivers (through the machine's Node): `recv --routable` as
+a sound card, `mic` as a program (a virtual microphone); a plain `recv` doesn't appear
+there. `aes67 send` reports itself as a network device.
+
+A playback device that goes away (a USB interface unplugged) is opened again once it is
+back: tried after 3 s away, then less and less often (up to every 60 s); the status line
+says it is away meanwhile.
+
+## Identify
+
+A desk (or any IDN peer with `identify/1`, spec/extensions/idn-extensions.md §E.29) can
+ask a `send` or `recv` to show where it is: the transmitter feeding a desk input, or a
+receiver of one of the desk's outputs. Asked, it:
+
+- writes a line in its log with who asked;
+- blinks the LED named by `--identify-led NAME` (Linux, `/sys/class/leds/NAME`, at its
+  `max_brightness`, put back as it was afterwards; elsewhere the option does nothing) for
+  the request's seconds, `--identify-blink-ms` on and as long off (default 125, about 4
+  blinks a second; held within 20–5000). Two programs naming the same LED take turns: a
+  blink holds a lock file (`idn-identify-led-NAME.lock` in `$XDG_RUNTIME_DIR`, else
+  `/run/user/<uid>`, else `/tmp`), and a program that finds it taken leaves the LED to
+  the other;
+- shows the machine on its screens through the local display service (the same identify
+  card as the Site Manager's "identify"; nothing when the service doesn't run);
+- beeps three times (1 kHz, −20 dBFS, 150 ms each with 150 ms between, soft edges) on
+  its outputs, mixed with what plays, **only when the request asks for the tone** and
+  only `recv` (it plays sound). The beeps go through a lane of their own holding 40 ms
+  whatever `--latency` is (at `--ultra-low`'s 2 ms their 10 ms blocks broke up). `send`
+  never beeps, and neither does `mic` (its sound goes into other programs' recordings;
+  it still shows on the screens).
+
+`send`, `recv`, `recv --routable` and `mic` announce `identify/1` (they handle it); a
+program built on the library announces it only when it sets `identify` in its input's,
+output's or router's configuration.
+
+```
+idn-audio recv --routable "Stage monitors" --identify-led ACT --identify-blink-ms 200
+```
+
 ## Library
 
 `Capture::start(&CaptureConfig, sink)` calls `sink(AudioBlock)` for each block (on the

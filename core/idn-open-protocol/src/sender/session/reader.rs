@@ -75,6 +75,15 @@ impl Reader {
         let mut resend_budget = (Instant::now(), 0u64);
         let mut name = String::new();
         let mut identified = false;
+        // When an identify request was last logged (§E.29).
+        let mut identify_logged: Option<Instant> = None;
+        // When a resume was last logged: at most once a second.
+        let mut resume_logged: Option<Instant> = None;
+        // This session's key in the identify queue: a receiver that renames itself is
+        // still one session, one request (§E.29).
+        let session_key = Arc::as_ptr(&client) as usize;
+        // The receiver announced `sync/1` (§E.14.2).
+        let mut peer_sync = false;
         loop {
             // Frames read during negotiation come first.
             let f = match pre.next() {
@@ -94,7 +103,11 @@ impl Reader {
             let ext_on = |n: &str| client.ext.lock_ok().has(n);
             match e.name.as_str() {
                 "ndi_version" => {
-                    let active = crate::ext::Active::negotiate(e.attr("x_idn_ext"));
+                    let active =
+                        crate::ext::Active::negotiate_with(e.attr("x_idn_ext"), cfg.identify);
+                    peer_sync = e
+                        .attr("x_idn_ext")
+                        .is_some_and(|l| l.split_whitespace().any(|t| t == crate::sync::TOKEN));
                     client
                         .plain_ndi
                         .store(e.attr("x_idn_ext").is_none(), Ordering::Relaxed);
@@ -111,10 +124,13 @@ impl Reader {
                     // anyway (frames are never held back). Pre-encoded HX cannot make
                     // a keyframe on demand (§E.4).
                     let blip = e.attr("instance") == Some(crate::ext::instance_id());
-                    crate::log::log(&format!(
-                        "receiver {name}: resume ({})",
-                        if blip { "same sender" } else { "after restart" }
-                    ));
+                    if resume_logged.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                        resume_logged = Some(Instant::now());
+                        crate::log::log(&format!(
+                            "receiver {name}: resume ({})",
+                            if blip { "same sender" } else { "after restart" }
+                        ));
+                    }
                 }
                 "x_idn_stats" if ext_on("stats") => {
                     let r = crate::ext::ReceiverReport::parse(&e);
@@ -131,22 +147,52 @@ impl Reader {
                 "x_idn_ping" if ext_on("stats") => {
                     let _ = send_text(&w, kind::CONTROL, &crate::ext::pong_for(&e));
                 }
+                // The receiver asks this source to identify itself (§E.29): taken from an
+                // active receiver only (named, its streams enabled), one request kept per
+                // receiver session for the application (a newer one replaces it, a
+                // renamed receiver included), logged at most once a second per receiver.
+                "x_idn_identify"
+                    if ext_on("identify")
+                        && identified
+                        && client.active.load(Ordering::Relaxed) =>
+                {
+                    let i = crate::ext::Identify::parse(&e);
+                    let who = client.name.lock_ok().clone();
+                    if identify_logged.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                        identify_logged = Some(Instant::now());
+                        crate::log::log(&format!(
+                            "receiver {who}: asks this source to identify itself ({} s{})",
+                            i.seconds,
+                            if i.tone { ", tone" } else { "" }
+                        ));
+                    }
+                    let mut q = client.identify_in.lock_ok();
+                    q.retain(|(k, _, _)| *k != session_key);
+                    q.push_back((session_key, who, i));
+                    while q.len() > IDENTIFY_KEPT {
+                        q.pop_front();
+                    }
+                }
                 // A new channel list (§E.21.1); empty = every channel again.
-                "x_idn_channels" => {
+                "x_idn_channels" if ext_on("channels") => {
                     if let Some(w) = wants.lock_ok().as_mut() {
                         w.channels = e.attr("list").and_then(crate::ext::parse_channel_list);
                     }
                 }
-                // A new size (§E.16.2); 0 x 0 = the full picture again.
-                "x_idn_size" => {
+                // A new size (§E.16.2); 0 x 0 = the full picture again. `adapt/1` has
+                // no token of its own: any IDN receiver may ask (an NDI one never does).
+                "x_idn_size" if !client.ext.lock_ok().names().is_empty() => {
                     let num = |k: &str| e.attr(k).and_then(|v| v.parse::<u32>().ok());
                     let s = num("width")
                         .zip(num("height"))
                         .filter(|&(w, h)| w > 0 && h > 0);
                     *reader_size.lock_ok() = Some(s);
                 }
-                // Messages a receiver lost on encrypted multicast (§E.17.6).
-                "x_idn_mc_resend" => {
+                // Messages a receiver lost on encrypted multicast (§E.17.6): from one
+                // that took it (`x_idn_mc="1"`, §E.17.2).
+                "x_idn_mc_resend"
+                    if wants.lock_ok().as_ref().is_some_and(|w| w.mc_encrypted) =>
+                {
                     let num = |k: &str| e.attr(k).and_then(|v| v.parse::<u64>().ok());
                     if let (Some((g, repairs, lc)), Some(st), Some(from), Some(n)) =
                         (&mc_repair, num("stream"), num("from"), num("count"))
@@ -165,14 +211,15 @@ impl Reader {
                         }
                     }
                 }
-                // A receiver without a usable reference picture (§E.15.4).
-                "x_idn_refresh" => {
+                // A receiver without a usable reference picture (§E.15.4): one that
+                // asked for regions (`x_idn_regions="1"`, §E.15.1).
+                "x_idn_refresh" if wants.lock_ok().as_ref().is_some_and(|w| w.regions) => {
                     if let Some(r) = &reader_refresh {
                         r.store(true, Ordering::Relaxed);
                     }
                 }
-                // A synced receiver's report (§E.14.4).
-                "x_idn_sync" => {
+                // A synced receiver's report (§E.14.4): one that listed `sync/1`.
+                "x_idn_sync" if peer_sync => {
                     let num = |k: &str| e.attr(k).and_then(|v| v.parse::<f64>().ok());
                     if let (Some(group), Some(delay)) = (e.attr("group"), num("delay_ms")) {
                         crate::sync::report(
@@ -186,20 +233,20 @@ impl Reader {
                     }
                 }
                 // A receiver on this machine took the ring (§E.26), or couldn't.
-                "x_idn_machine_ok" => {
+                "x_idn_machine_ok" if ext_on("machine") => {
                     *client.machine_ok.lock_ok() = e.attr("gen").map(str::to_owned);
                     client
                         .machine_gpu
                         .store(e.attr("gpu") == Some("1"), Ordering::Relaxed);
                     client.machine_refused.store(false, Ordering::Relaxed);
                 }
-                "x_idn_machine_no" => {
+                "x_idn_machine_no" if ext_on("machine") => {
                     *client.machine_ok.lock_ok() = None;
                     client.machine_refused.store(true, Ordering::Relaxed);
                 }
                 n if n.starts_with("x_idn_") => {}
                 "ndi_identify" => {
-                    name = e.attr("name").unwrap_or("").to_owned();
+                    name = capped_name(e.attr("name").unwrap_or(""));
                     *client.name.lock_ok() = name.clone();
                     if let Some((keys, fp)) = &link_open
                         && keys.check(&name, fp)
@@ -311,5 +358,29 @@ impl Reader {
             }
         }
         closed.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The longest receiver name kept, in characters: longer ones are cut (a name is
+/// `HOST (name)`, far shorter; this only bounds what a peer can make the sender hold).
+const MAX_NAME_CHARS: usize = 256;
+
+/// `name`, cut to [`MAX_NAME_CHARS`] characters.
+fn capped_name(name: &str) -> String {
+    match name.char_indices().nth(MAX_NAME_CHARS) {
+        Some((at, _)) => name[..at].to_owned(),
+        None => name.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn long_names_are_cut_on_a_character() {
+        assert_eq!(super::capped_name("HOST (A)"), "HOST (A)");
+        let long = "é".repeat(300);
+        let cut = super::capped_name(&long);
+        assert_eq!(cut.chars().count(), super::MAX_NAME_CHARS);
+        assert!(long.starts_with(&cut));
     }
 }

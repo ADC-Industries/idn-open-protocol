@@ -646,6 +646,12 @@ fn output_endpoints_are_their_own_outputs() {
     );
     assert_eq!(e["channels"].as_array().unwrap().len(), 2);
     assert_eq!(st["settings"]["endpoints"][0]["outputs"], json!([1, 2]));
+    // Who listens: the desk's own output and the endpoint's, none yet.
+    assert_eq!(st["listeners"], json!({"desk": [], "e1": []}));
+    let l = c.listeners();
+    assert_eq!(l.len(), 2);
+    assert_eq!((l[0].0.as_deref(), l[0].1.len()), (None, 0));
+    assert_eq!((l[1].0.as_deref(), l[1].1.len()), (Some("e1"), 0));
     // Refused: the same name, no outputs, an output past the desk's.
     assert!(
         c.endpoint_add(&json!({"name": "PA", "outputs": [3]}))
@@ -697,6 +703,46 @@ fn the_clock_can_be_chosen_by_hand() {
     assert_eq!(c.state()["clock"]["chosen"], "own");
     assert!(c.desk(&json!({"clock": "atomic"})).is_err());
     assert_eq!(c.settings().clock, "own");
+}
+
+/// The clock set to follow an IDN audio transmitter: "device" needs its name; kept and
+/// shown; not received, the desk stays on its automatic choice and says why.
+#[test]
+fn the_clock_can_follow_a_named_device() {
+    let c = Console::start(ConsoleConfig {
+        name: "Clock device test".into(),
+        channels: 2,
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let st = c.state();
+    assert_eq!(st["clock"]["device"], Value::Null);
+    assert!(st["clock"]["ppm"].is_number());
+    assert!(st["clock"].get("card_ppm").is_none());
+    // "device" without a name is refused, and changes nothing.
+    assert!(c.desk(&json!({"clock": "device"})).is_err());
+    assert_eq!(c.settings().clock, "auto");
+    assert!(c.desk(&json!({"clock_device": 5})).is_err());
+    // The name alone, then the choice; both at once too.
+    c.desk(&json!({"clock_device": " STAGE (Desk A) "})).unwrap();
+    assert_eq!(c.settings().clock_device, "STAGE (Desk A)");
+    assert_eq!(c.settings().clock, "auto");
+    c.desk(&json!({"clock": "device"})).unwrap();
+    let st = c.state();
+    assert_eq!(st["clock"]["chosen"], "device");
+    assert_eq!(st["clock"]["device"], "STAGE (Desk A)");
+    c.desk(&json!({"clock": "device", "clock_device": "STAGE (Desk B)"}))
+        .unwrap();
+    assert_eq!(c.state()["clock"]["device"], "STAGE (Desk B)");
+    // Its name taken away while chosen: refused.
+    assert!(c.desk(&json!({"clock_device": ""})).is_err());
+    assert_eq!(c.settings().clock_device, "STAGE (Desk B)");
+    // Not received here: not followed.
+    assert_ne!(c.state()["clock"]["source"], "device");
+    // Back to automatic: the name kept, null only when cleared.
+    c.desk(&json!({"clock": "auto", "clock_device": null})).unwrap();
+    assert_eq!(c.state()["clock"]["device"], Value::Null);
 }
 
 /// `channel_reset` (§M.28): the channel as on a fresh desk, its name, colour and input kept.
@@ -840,4 +886,222 @@ fn the_state_has_its_schemas_keys() {
         .cloned()
         .collect();
     assert_eq!(have, declared);
+}
+
+/// Identify (idn-extensions.md §E.29, §M.30): the commands' checks say why in words, and
+/// they work while the desk is locked (they change nothing on it), but not with the tone;
+/// the tone to receivers only to one named receiver.
+#[test]
+fn identify_commands_say_why_not() {
+    let c = small("Identify test");
+    let err = |cmd: &str, v: Value| c.command(cmd, &v).unwrap_err();
+    // No IDN Node in a test: nothing routed feeds an input.
+    let e = err("identify_input", json!({"input": 3}));
+    assert!(e.contains("IDN Node"), "{e}");
+    assert!(err("identify_input", json!({"input": 0})).starts_with("input:"));
+    assert!(err("identify_input", json!({"input": 1, "seconds": 0})).starts_with("seconds:"));
+    assert!(err("identify_input", json!({"input": 1, "seconds": 61})).starts_with("seconds:"));
+    // Missing or not a number: in plain words, not the typed parser's.
+    for v in [json!({}), json!({"input": "one"}), json!({"input": -1})] {
+        assert_eq!(err("identify_input", v), "input: the desk input, from 1");
+    }
+    // `desk` (the state's `listeners` key for it) and "" are the desk's own output.
+    for output in ["desk", ""] {
+        assert_eq!(
+            err("identify_receiver", json!({"output": output})),
+            "nothing is receiving that output",
+            "{output:?}"
+        );
+    }
+    // A wrong `seconds` or `tone` refused in plain words, not taken as the default.
+    for (cmd, v) in [
+        ("identify_input", json!({"input": 1, "seconds": "ten"})),
+        ("identify_input", json!({"input": 1, "seconds": 2.5})),
+        ("identify_input", json!({"input": 1, "seconds": -1})),
+        ("identify_receiver", json!({"seconds": 5_000_000_000u64})),
+    ] {
+        assert_eq!(err(cmd, v), "seconds: 1 to 60", "{cmd}");
+    }
+    for (cmd, v) in [
+        ("identify_input", json!({"input": 1, "tone": "yes"})),
+        ("identify_receiver", json!({"receiver": "PC (Lobby)", "tone": 1})),
+    ] {
+        assert_eq!(err(cmd, v), "tone: true or false", "{cmd}");
+    }
+    // The tone for one named receiver only.
+    assert_eq!(
+        err("identify_receiver", json!({"tone": true})),
+        "tone: name one receiver"
+    );
+    assert_eq!(
+        err("identify_receiver", json!({})),
+        "nothing is receiving that output"
+    );
+    assert_eq!(
+        err("identify_receiver", json!({"receiver": "PC (Lobby)", "tone": true})),
+        "PC (Lobby) isn't receiving that output"
+    );
+    assert_eq!(
+        err("identify_receiver", json!({"output": "e9"})),
+        "no endpoint \"e9\""
+    );
+    assert!(works_locked("identify_input") && works_locked("identify_receiver"));
+    // Locked: identify still asks (the same errors here), the tone is refused.
+    c.command("lock", &json!({"on": true})).unwrap();
+    assert!(err("identify_input", json!({"input": 3})).contains("IDN Node"));
+    assert_eq!(
+        err("identify_receiver", json!({"receiver": "PC (Lobby)"})),
+        "PC (Lobby) isn't receiving that output"
+    );
+    for (cmd, v) in [
+        ("identify_input", json!({"input": 3, "tone": true})),
+        ("identify_receiver", json!({"receiver": "PC (Lobby)", "tone": true})),
+    ] {
+        assert_eq!(err(cmd, v), "tone: not while the desk is locked", "{cmd}");
+    }
+    c.command("lock", &json!({"on": false})).unwrap();
+}
+
+/// An endpoint edited after a snapshot was saved doesn't show the snapshot changed: the
+/// endpoints are the desk's, not the snapshot's.
+#[test]
+fn an_endpoint_edit_leaves_the_snapshot_unchanged() {
+    let c = small("Endpoint snapshot test");
+    c.snapshot_save("Service").unwrap();
+    c.endpoint_add(&json!({"name": "PA", "outputs": [1, 2]}))
+        .unwrap();
+    assert_eq!(
+        c.state()["snapshot"],
+        json!({"name": "Service", "changed": false})
+    );
+    c.endpoint(&json!({"id": "e1", "name": "Main PA"})).unwrap();
+    assert_eq!(c.state()["snapshot"]["changed"], json!(false));
+    c.snapshot_recall("Service").unwrap();
+    assert_eq!(c.settings().endpoints.len(), 1, "kept through a recall");
+}
+
+/// A desk file edited by hand with endpoint ids that aren't `eN` (`desk`, "") or the same
+/// twice loads with each its own `eN`, and every one is published.
+#[test]
+fn bad_endpoint_ids_are_made_unique_on_load() {
+    let dir = idn_common::testing::TempDir::new("mixer-endpoint-ids");
+    let mut desk = serde_json::to_value(Settings::new(4)).unwrap();
+    desk["endpoints"] = json!([
+        {"id": "desk", "name": "A", "outputs": [1]},
+        {"id": "", "name": "B", "outputs": [2]},
+        {"id": "e1", "name": "C", "outputs": [3]},
+        {"id": "e1", "name": "D", "outputs": [4]},
+    ]);
+    std::fs::write(dir.join(DESK_FILE), desk.to_string()).unwrap();
+    let c = Console::start(ConsoleConfig {
+        name: "Endpoint ids test".into(),
+        channels: 4,
+        mdns: Some(false),
+        state_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    let ids: Vec<String> = c.settings().endpoints.iter().map(|e| e.id.clone()).collect();
+    assert_eq!(ids, ["e2", "e3", "e1", "e4"]);
+    c.reconcile_endpoints();
+    let st = c.state();
+    let published: Vec<&str> = st["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(published.len(), 4, "{published:?}");
+    for id in ["e1", "e2", "e3", "e4"] {
+        assert!(published.contains(&id), "{id} in {published:?}");
+    }
+    // Each listed once in `listeners`, beside the desk's own.
+    assert_eq!(st["listeners"].as_object().unwrap().len(), 5);
+    drop(c);
+}
+
+/// The round trip is measured while the desk is locked (§M.28): its answer, whatever it
+/// is, isn't the lock's.
+#[test]
+fn a_locked_desk_still_measures() {
+    let c = small("Locked latency test");
+    assert!(works_locked("latency_test"));
+    c.command("lock", &json!({"on": true})).unwrap();
+    let who = idn_open_protocol::web::Who::host("test");
+    let body = json!({"output": 999, "input": 999});
+    let e = c
+        .command_answer_as(&who, "latency_test", &body)
+        .unwrap_err();
+    assert_ne!(e, "the desk is locked");
+    let e = c.command_as(&who, "latency_test", &body).unwrap_err();
+    assert_ne!(e, "the desk is locked");
+    c.command("lock", &json!({"on": false})).unwrap();
+}
+
+/// `desk` takes null as the typed command does: unchanged for `iem_meter_hz`,
+/// `iem_control` and `clock`; `clock_device` null still clears.
+#[test]
+fn desk_nulls_are_unchanged() {
+    let c = small("Desk null test");
+    c.desk(&json!({"iem_meter_hz": 4, "iem_control": true, "clock": "own"}))
+        .unwrap();
+    c.desk(&json!({"iem_meter_hz": null, "iem_control": null, "clock": null}))
+        .unwrap();
+    let s = c.settings();
+    assert_eq!((s.iem_meter_hz, s.iem_control, s.clock.as_str()), (4, true, "own"));
+    // The typed form, with those as None, runs the same.
+    let t = typed::parse(
+        "desk",
+        &json!({"iem_meter_hz": null, "iem_control": null, "clock": null}),
+    )
+    .unwrap();
+    assert!(matches!(
+        t,
+        typed::Command::Desk {
+            iem_meter_hz: None,
+            iem_control: None,
+            clock: None,
+            ..
+        }
+    ));
+    c.desk(&json!({"clock_device": "STAGE (Desk A)"})).unwrap();
+    c.desk(&json!({"clock_device": null})).unwrap();
+    assert_eq!(c.settings().clock_device, "");
+}
+
+/// `clock_device`: a transmitter's name, not too long, no control characters, and not the
+/// desk's own output or one of its endpoints'.
+#[test]
+fn clock_device_is_checked() {
+    let c = small("Clock name test");
+    let long = "x".repeat(crate::desk::MAX_CLOCK_DEVICE + 1);
+    for bad in [long.as_str(), "STAGE\n(Desk)", "A\u{7}"] {
+        assert!(
+            c.desk(&json!({"clock_device": bad}))
+                .unwrap_err()
+                .starts_with("clock_device:"),
+            "{bad:?}"
+        );
+    }
+    c.desk(&json!({"clock_device": "x".repeat(crate::desk::MAX_CLOCK_DEVICE)}))
+        .unwrap();
+    c.endpoint_add(&json!({"name": "PA", "outputs": [1]}))
+        .unwrap();
+    let own = c.output().name().to_owned();
+    let endpoint = c.state()["endpoints"][0]["source"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(endpoint.ends_with("(Clock name test PA)"), "{endpoint}");
+    for name in [own.to_lowercase(), own, endpoint] {
+        assert_eq!(
+            c.desk(&json!({"clock_device": name})).unwrap_err(),
+            "clock_device: the desk can't follow its own output",
+            "{name}"
+        );
+    }
+    assert_eq!(
+        c.settings().clock_device,
+        "x".repeat(crate::desk::MAX_CLOCK_DEVICE)
+    );
 }

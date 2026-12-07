@@ -11,6 +11,9 @@
  *   - Results: IDN_IEM_OK (0) or a negative IDN_IEM_* code.
  *   - Every function may be called from any thread. idn_iem_render is for the audio
  *     thread: it decodes there and never waits for the network.
+ *   - Except idn_iem_free: not while any other call on the same handle is under way
+ *     (idn_iem_render included: stop the audio output first), and not from inside an
+ *     event callback.
  *   - No call unwinds into C (a panic is IDN_IEM_PANIC).
  *
  * MIT OR Apache-2.0, (c) ADC Industries.
@@ -68,7 +71,11 @@ IdnIemReceiver *idn_iem_connect(const char *config_json, const uint8_t *ca_der,
                                 size_t ca_len, int32_t *err_code, char *err,
                                 size_t err_len);
 
-/* Ends the session (BYE) and frees the handle. */
+/* Ends the session (BYE) and frees the handle, waiting for the library's threads. Not to
+   be called while any other call on the same handle is under way on another thread
+   (idn_iem_render included: stop the audio output first), nor from inside an event
+   callback (if it is all the same, the callback's thread is let go rather than waited
+   for; the callback must not use the handle after). */
 void idn_iem_free(IdnIemReceiver *h);
 
 /* The mix: `frames` frames of stereo interleaved float, 48 kHz, into out[2 * frames]. */
@@ -86,6 +93,16 @@ int32_t idn_iem_set_master(const IdnIemReceiver *h, float db);
 char *idn_iem_mix_json(const IdnIemReceiver *h);      /* {"id","name","master_db","channels":{...}} or null */
 char *idn_iem_channels_json(const IdnIemReceiver *h); /* [{"id","name","color","pair","side"}] */
 char *idn_iem_status_json(const IdnIemReceiver *h);   /* {"connected","transport","buffer_ms","loss_pct","latency_ms",...} */
+
+/* Meters: the desk's level of each flow channel (after its processing, before its fader),
+   sent over the push channel at the desk's iem_meter_hz while on (on: non-zero), and this
+   phone's own mix as it plays (falling to -144 when idn_iem_render isn't called for more
+   than 300 ms). JSON: {"on","seq","age_ms","channels":{"<id>":[peak_db,rms_db]},
+   "output":[[peak_db,rms_db] left, right],"refused"} (free with idn_iem_string_free).
+   "refused": null, or why the desk refused them ("on" is then false; asked again after
+   a reconnect, idn_iem_set_token or idn_iem_set_meters(h, 1)). */
+int32_t idn_iem_set_meters(const IdnIemReceiver *h, int32_t on);
+char *idn_iem_meters_json(const IdnIemReceiver *h);
 
 /* The next event, waiting up to timeout_ms; NULL for none. */
 char *idn_iem_next_event(const IdnIemReceiver *h, uint32_t timeout_ms);

@@ -457,6 +457,51 @@ impl Output {
         self.sender.receiver_reports()
     }
 
+    /// Asks connected receivers to identify themselves for `seconds` (1 to 60), with three
+    /// short beeps on their outputs if `tone` (only receivers that play sound beep): the
+    /// one named `receiver` (as [`Output::receiver_reports`] names it), or every one.
+    /// Only IDN receivers that take it (`identify/1`, [`Identify`](crate::ext::Identify)),
+    /// and only with [`OutputConfig::identify`] on; never blocks (the requests go out on
+    /// the output's own thread, at most 16 waiting: more are dropped); returns how many
+    /// receivers it was queued for (0 when dropped).
+    pub fn identify_receivers(&self, receiver: Option<&str>, seconds: u32, tone: bool) -> usize {
+        self.sender
+            .identify_receivers(receiver, crate::ext::Identify::new(seconds, tone))
+    }
+
+    /// Receivers' requests that this output identify itself, since the last call, oldest
+    /// first, as (receiver name, request): the latest from each receiver, at most 16. The
+    /// application shows where the source is (a lamp, its screen), and beeps only if it
+    /// plays sound. Only with [`OutputConfig::identify`] on.
+    pub fn take_identify(&self) -> Vec<(String, crate::ext::Identify)> {
+        self.sender.take_identify()
+    }
+
+    /// The receivers [`receivers`](Self::receivers) counts: each one's name, what it is
+    /// and how media reaches it, from its health reports. A receiver that hasn't reported
+    /// yet (about the first second, and NDI receivers always) is listed as `other` with no
+    /// transport.
+    pub fn listeners(&self) -> Vec<Listener> {
+        self.sender
+            .listeners()
+            .into_iter()
+            .map(|(name, r)| {
+                let (kind, transport) = r.map_or((String::new(), String::new()), |r| {
+                    (r.kind, r.transport)
+                });
+                Listener {
+                    name,
+                    kind: if kind.is_empty() {
+                        "other".into()
+                    } else {
+                        kind
+                    },
+                    transport,
+                }
+            })
+            .collect()
+    }
+
     /// Withdraws the output and tells receivers why. With
     /// [`Departure::Restart`](crate::ext::Departure::Restart), IDN receivers keep retrying
     /// quickly and reconnect within about a second of the output reappearing.

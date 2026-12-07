@@ -232,7 +232,9 @@ impl Worker {
                             l.split_whitespace().any(|t| t == crate::sync::TOKEN)
                         }));
                     }
-                    self.ext = crate::ext::Active::negotiate(e.attr("x_idn_ext"));
+                    self.ext =
+                        crate::ext::Active::negotiate_with(e.attr("x_idn_ext"), self.cfg.identify);
+                    self.queue.identify.lock_ok().supported = self.ext.has("identify");
                     self.peer_instance = e.attr("x_idn_instance").map(str::to_owned);
                     // A channel list changed while the session started (§E.21.1).
                     if !self.ext.names().is_empty()
@@ -337,24 +339,24 @@ impl Worker {
                         self.send_active(kind::CONTROL, &m);
                     }
                 }
-                "x_idn_color" if self.ext.has("color") => {
+                "x_idn_color" if from_active && self.ext.has("color") => {
                     self.color
                         .get_or_insert_with(Default::default)
                         .apply_x_idn_color(&e);
                     return;
                 }
-                "x_idn_bye" if self.ext.has("resume") => {
+                "x_idn_bye" if from_active && self.ext.has("resume") => {
                     let d = crate::ext::parse_bye(&e);
                     self.log(format!("source is leaving: {d:?}"));
                     self.bye = Some(d);
                     return;
                 }
-                "x_idn_sender_stats" if self.ext.has("stats") => {
+                "x_idn_sender_stats" if from_active && self.ext.has("stats") => {
                     let r = crate::ext::SenderReport::parse(&e);
                     self.stat(|s| s.sender_report = Some(r));
                     return;
                 }
-                "x_idn_pong" if self.ext.has("stats") => {
+                "x_idn_pong" if from_active && self.ext.has("stats") => {
                     if let Some(t) = e.attr("t").and_then(|t| t.parse::<u64>().ok()) {
                         let rtt_us = (self.started.elapsed().as_micros() as u64).saturating_sub(t);
                         self.stat(|s| s.rtt_ms = Some(rtt_us as f64 / 1000.0));
@@ -376,9 +378,27 @@ impl Worker {
                     }
                     return;
                 }
-                "x_idn_ping" if self.ext.has("stats") => {
+                "x_idn_ping" if from_active && self.ext.has("stats") => {
                     let m = crate::ext::pong_for(&e);
                     self.send_active(kind::CONTROL, &m);
+                    return;
+                }
+                // The source asks this input to identify itself (§E.29): kept for the
+                // application, the latest one; logged at most once a second.
+                "x_idn_identify" if from_active && self.ext.has("identify") => {
+                    let i = crate::ext::Identify::parse(&e);
+                    if self
+                        .identify_logged
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                    {
+                        self.identify_logged = Some(Instant::now());
+                        self.log(format!(
+                            "the source asks this input to identify itself ({} s{})",
+                            i.seconds,
+                            if i.tone { ", tone" } else { "" }
+                        ));
+                    }
+                    self.queue.identify.lock_ok().asked = Some(i);
                     return;
                 }
                 // Extension messages are never shown as metadata.
@@ -415,6 +435,7 @@ impl Worker {
                         Err(e) => {
                             // Retry from the routing source with the normal backoff.
                             self.end_session();
+                            self.identify_down();
                             self.pending_lost = Some(format!("routed to {name} at {t}: {e}"));
                         }
                     }

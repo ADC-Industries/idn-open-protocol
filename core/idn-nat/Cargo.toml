@@ -1,6 +1,6 @@
 [package]
 name = "idn-nat"
-version = "0.4.7"
+version = "0.4.8"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Getting UDP through NATs: STUN, hole punching from a socket shared with QUIC, port mapping on the router (PCP, NAT-PMP, UPnP IGD), and when a link on a fallback tries QUIC again; spec/extensions/idn-nat.md"

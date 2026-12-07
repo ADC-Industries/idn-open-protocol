@@ -15,8 +15,14 @@ mkdir -p "$dir"
 log=$dir/$name.mem
 : > "$log"
 hw=$(dirname "$(grep -l k10temp /sys/class/hwmon/hwmon*/name)")
+# The sampler ends with this script, however it ends: it stops when the script is gone
+# (killed by a signal the trap can't see), and it doesn't hold the callers' open files
+# (a caller's build lock on fd 9 kept the lock for an hour after its script was killed).
+parent=$$
 (
+  exec 9>&-
   while sleep 1; do
+    kill -0 "$parent" 2>/dev/null || exit 0
     cg=$(systemctl --user show -p ControlGroup --value "$name-$$.scope" 2>/dev/null)
     [ -n "$cg" ] && [ -d "/sys/fs/cgroup$cg" ] || continue
     d=/sys/fs/cgroup$cg
@@ -24,6 +30,8 @@ hw=$(dirname "$(grep -l k10temp /sys/class/hwmon/hwmon*/name)")
   done
 ) &
 sampler=$!
+trap 'kill $sampler 2>/dev/null' EXIT
+trap 'exit 143' TERM INT HUP
 # A hard CPU ceiling for everything in the scope (compilers, their threads, linkers):
 # CAP_CPU, default 400% (four cores of the host's 16; builds at 4 jobs still
 # drove the load to 65, each compile and link running threads of its own).

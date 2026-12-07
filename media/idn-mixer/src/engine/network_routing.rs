@@ -197,11 +197,113 @@ impl Console {
         .map_err(|e| format!("the IDN Node: {e}"))
     }
 
+    /// Asks the IDN transmitter feeding desk input `input` (from 1) to identify itself for
+    /// `seconds` (1 to 60), with three short beeps on its outputs if `tone` and it plays
+    /// sound (`identify/1`, idn-extensions.md §E.29). An error in words when nothing
+    /// routed feeds the input, or its transmitter isn't connected or doesn't take it; the
+    /// tone not while the desk is locked (§M.30).
+    pub fn identify_input(&self, input: usize, seconds: u32, tone: bool) -> Result<(), String> {
+        check_identify_seconds(seconds)?;
+        check_identify_tone(tone, self.locked())?;
+        let inputs = self.shared.desk.lock_ok().io().0;
+        if input == 0 || input > inputs {
+            return Err(format!("input: a desk input, 1 to {inputs}"));
+        }
+        self.node()?;
+        let rx = self
+            .shared
+            .receiver
+            .lock_ok()
+            .clone()
+            .ok_or_else(|| format!("no transmitter on input {input}"))?;
+        let tx = rx
+            .routes()
+            .into_iter()
+            .find(|r| usize::from(r.ch) == input - 1)
+            .map(|r| r.tx)
+            .ok_or_else(|| format!("no transmitter on input {input}"))?;
+        let router = self
+            ._router
+            .as_ref()
+            .ok_or_else(|| format!("no transmitter on input {input}"))?;
+        router.identify(&tx, seconds, tone)
+    }
+
+    /// Asks receivers of the desk's output (`output` `None`, `"desk"` as the state's
+    /// `listeners` key it, or `""`) or of an output endpoint (its id) to identify themselves for `seconds` (1 to 60), with three short beeps if `tone`
+    /// and they play sound (`identify/1`, idn-extensions.md §E.29): the one named
+    /// `receiver` (as [`listeners`](Self::listeners) names it), or every one. How many
+    /// were asked; an error in words when none could be. The tone only for one named
+    /// receiver (not every speaker of an output at one click), and not while the desk is
+    /// locked (§M.30).
+    pub fn identify_receiver(
+        &self,
+        output: Option<&str>,
+        receiver: Option<&str>,
+        seconds: u32,
+        tone: bool,
+    ) -> Result<usize, String> {
+        check_identify_seconds(seconds)?;
+        check_identify_tone(tone, self.locked())?;
+        if tone && receiver.is_none() {
+            return Err("tone: name one receiver".into());
+        }
+        // `desk` (the desk's own output in the state's `listeners`; no endpoint has that
+        // id) and `""` are the desk's own output.
+        let output = output.filter(|o| !o.is_empty() && *o != "desk");
+        let asked = match output {
+            None => self.shared.out.identify_receivers(receiver, seconds, tone),
+            Some(id) => self
+                .shared
+                .endpoints
+                .identify_receivers(id, receiver, seconds, tone)
+                .ok_or_else(|| format!("no endpoint {id:?}"))?,
+        };
+        if asked > 0 {
+            return Ok(asked);
+        }
+        let listening: Vec<String> = self
+            .listeners()
+            .into_iter()
+            .filter(|(o, _)| o.as_deref() == output)
+            .flat_map(|(_, l)| l.into_iter().map(|r| r.name))
+            .collect();
+        Err(match receiver {
+            Some(r) if !listening.iter().any(|n| n == r) => {
+                format!("{r} isn't receiving that output")
+            }
+            Some(r) => format!("{r}: the receiver doesn't support identify"),
+            None if listening.is_empty() => "nothing is receiving that output".into(),
+            None => "none of that output's receivers supports identify".into(),
+        })
+    }
+
     fn node(&self) -> Result<&Arc<Node>, String> {
         self.shared
             .cfg
             .node
             .as_ref()
             .ok_or_else(|| "no IDN Node on this machine: the desk has no network inputs".into())
+    }
+}
+
+/// An identify request's tone: not while the desk is locked (identify without it is).
+fn check_identify_tone(tone: bool, locked: bool) -> Result<(), String> {
+    if tone && locked {
+        Err("tone: not while the desk is locked".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// An identify request's seconds (`identify_input`, `identify_receiver`): 1 to 60.
+fn check_identify_seconds(seconds: u32) -> Result<(), String> {
+    if (1..=idn_open_protocol::ext::Identify::MAX_SECONDS).contains(&seconds) {
+        Ok(())
+    } else {
+        Err(format!(
+            "seconds: 1 to {}",
+            idn_open_protocol::ext::Identify::MAX_SECONDS
+        ))
     }
 }
