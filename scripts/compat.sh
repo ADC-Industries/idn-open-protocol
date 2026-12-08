@@ -25,14 +25,14 @@ HOST="$(hostname | tr a-z A-Z)"
 FAILED=0
 result() { if [ "$2" = ok ]; then echo "PASS  $1"; else echo "FAIL  $1 ($2)"; FAILED=1; fi; }
 
-# Media: SRC's idn-send to DST's idn-recv, a few seconds of pictures and sound.
+# Media: SRC's idn send to DST's idn recv, a few seconds of pictures and sound.
 media() {
   local name="Compat $RANDOM" src="$1" dst="$2"
-  "$src/idn-send" --name "$name" --no-node --size 640x360 --fps 30/1 --seconds 10 >"$W/send.log" 2>&1 &
+  "$src/idn" send --name "$name" --no-node --size 640x360 --fps 30/1 --seconds 10 >"$W/send.log" 2>&1 &
   echo $! >>"$W/pids"
   sleep 2
   local got
-  got="$(cd "$W" && timeout 30 "$dst/idn-recv" "$HOST ($name)" --seconds 5 --no-node 2>&1 | awk '/x video via/ {print $1; exit}')"
+  got="$(cd "$W" && timeout 30 "$dst/idn" recv "$HOST ($name)" --seconds 5 --no-node 2>&1 | awk '/x video via/ {print $1; exit}')"
   if [ "${got:-0}" -gt 100 ]; then echo ok; else echo "${got:-0} pictures in 5 s"; fi
 }
 result "old source -> new receiver" "$(media "$OLD" "$NEW")"
@@ -44,7 +44,7 @@ site() {
   local sm="$1" node="$2" port=$((20000 + RANDOM % 20000)) d="$W/site$RANDOM"
   mkdir -p "$d/st"
   echo compatpass >"$d/pw"
-  "$sm/idn-discovery-server" --port "$port" --trust-dir "$d/trust" --panel-port $((port + 1)) \
+  "$sm/idn" discovery-server --port "$port" --trust-dir "$d/trust" --panel-port $((port + 1)) \
     --panel-password-file "$d/pw" --no-announce </dev/null >"$d/ds.log" 2>&1 &
   echo $! >>"$W/pids"
   # The settings document (node.toml); a build from before it reads node.xml.

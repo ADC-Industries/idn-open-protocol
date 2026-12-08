@@ -286,8 +286,8 @@ pub fn controls() -> Value {
     // In the IEM flow (§M.26), and an IEM mix's levels (`iem_mix`).
     v["channel"]["iem"] = json!({"options": [false, true], "default": false, "label": "IEM"});
     v["iem_mix"] = json!({
-        "master_db": level(0.0, f64::from(crate::iem::LEVEL_MAX)),
-        "level_db": level(0.0, f64::from(crate::iem::LEVEL_MAX)),
+        "master_db": level(0.0, f64::from(idn_iem::levels::LEVEL_MAX)),
+        "level_db": level(0.0, f64::from(idn_iem::levels::LEVEL_MAX)),
         "pan": ctl(-1.0, 1.0, 0.02, 0.0, "", "lin"),
         "max_mixes": crate::iem::MAX_MIXES,
     });
@@ -391,7 +391,10 @@ mod tests {
             json!(["auto", "card", "site", "own", "device"])
         );
         assert_eq!(t["desk"]["clock"]["default"], "auto");
-        assert_eq!(t["desk"]["iem_meter_hz"]["options"], json!([0, 1, 2, 4, 5, 10, 20]));
+        assert_eq!(
+            t["desk"]["iem_meter_hz"]["options"],
+            json!([0, 1, 2, 4, 5, 10, 20])
+        );
         assert_eq!(t["desk"]["iem_meter_hz"]["default"], 10);
         for hz in t["desk"]["iem_meter_hz"]["options"].as_array().unwrap() {
             c.desk(&json!({"iem_meter_hz": hz})).unwrap();

@@ -9,31 +9,44 @@ impl Ffmpeg {
         if !self.decoders.contains(&codec) {
             return Err(io::Error::other(format!("no {} decoder", codec.name())));
         }
-        // The GPU where asked for and it decodes this codec, else software.
+        // The GPU first where it decodes this codec (the rule: GPU first, then kept
+        // by measuring), else software; software only when set to it.
         let choice = self.decoding();
         let dec = self
             .hw_decode
             .as_deref()
-            .filter(|_| choice == DecoderChoice::Gpu)
+            .filter(|_| choice != DecoderChoice::Software)
             .and_then(|hw| ffi::Decoder::open(codec_id(codec), Some(hw)).ok());
         let dec = match dec {
             Some(d) => d,
             None => ffi::Decoder::open(codec_id(codec), None)?,
         };
+        // Automatic with the GPU's decoder open: measured against software on the stream's
+        // own pictures (`idn_open_protocol::choose`); else fixed.
+        let measured = choice == DecoderChoice::Auto && dec.hardware;
         idn_open_protocol::log::log(&format!(
             "{} decoder: {}",
             codec.name(),
             match (dec.hardware, choice, &self.hw_decode) {
+                (true, DecoderChoice::Auto, Some(hw)) => {
+                    format!("GPU ({}) first, measured against software", hw.name)
+                }
                 (true, _, Some(hw)) => format!("GPU ({})", hw.name),
-                (false, DecoderChoice::Auto, Some(hw)) => {
-                    format!("software, all cores ({} if software falls behind)", hw.name)
+                (false, DecoderChoice::Software, _) => "software, all cores".to_owned(),
+                (false, _, Some(hw)) => {
+                    format!("software, all cores (the GPU's ({}) didn't open)", hw.name)
                 }
-                (false, DecoderChoice::Gpu, None) => {
-                    "software, all cores (no GPU decoder found)".to_owned()
-                }
-                _ => "software, all cores".to_owned(),
+                (false, _, None) => "software, all cores (no GPU decoder found)".to_owned(),
+                (true, _, None) => "GPU".to_owned(),
             }
         ));
+        let candidates = if measured {
+            vec![Way::Gpu, Way::Software]
+        } else if dec.hardware {
+            vec![Way::Gpu]
+        } else {
+            vec![Way::Software]
+        };
         let downloads = if dec.hardware {
             Some(Downloads::start(codec)?)
         } else {
@@ -45,7 +58,9 @@ impl Ffmpeg {
             hw: self.hw_decode.clone(),
             downloads,
             sw: ffi::Frame::new()?,
-            auto: (choice == DecoderChoice::Auto && self.hw_decode.is_some()).then(Pace::default),
+            pace: Pace::default(),
+            choice: Choice::new(candidates, -GPU_MAY_COST_MORE, decoded_by(codec)),
+            want: None,
             thin: self.picture_rate.and_then(Thin::new),
             #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
             gpu: None,
@@ -173,13 +188,55 @@ impl AudioDecoder for FfAac {
     }
 }
 
+/// A network decoder's way: the GPU's decoder or software, chosen by measuring
+/// (`idn_open_protocol::choose`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Way {
+    Gpu,
+    Software,
+}
+
+impl std::fmt::Display for Way {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Way::Gpu => "the GPU",
+            Way::Software => "software",
+        })
+    }
+}
+
+impl idn_open_protocol::choose::Candidate for Way {
+    const CPU: Self = Way::Software;
+}
+
+use idn_open_protocol::choose::Choice;
+
+/// The share of software's CPU the GPU's decoder may cost more and still be kept (GPU
+/// first; its pictures also leave the CPU free of the decode's threads).
+const GPU_MAY_COST_MORE: f64 = 0.10;
+
+/// The measured choice's log line for `codec`.
+fn decoded_by(codec: Codec) -> &'static str {
+    match codec {
+        Codec::H264 => "h264 decoded by",
+        Codec::Hevc => "hevc decoded by",
+        Codec::Av1 => "av1 decoded by",
+    }
+}
+
 pub(super) struct FfDecoder {
     pub(super) dec: ffi::Decoder,
     pub(super) codec: Codec,
     /// The GPU decoder (kept open as long as the decoder), for moving to the GPU.
     pub(super) hw: Option<Arc<ffi::HwDecode>>,
-    /// [`DecoderChoice::Auto`] while decoding in software: whether it keeps up.
-    pub(super) auto: Option<Pace>,
+    /// The time between access units.
+    pub(super) pace: Pace,
+    /// [`DecoderChoice::Auto`] with a GPU decoder: the GPU first, measured against
+    /// software; else one way, fixed.
+    pub(super) choice: Choice<Way>,
+    /// The way the choice moved to, taken at the next keyframe (a decoder needs one to
+    /// start).
+    pub(super) want: Option<Way>,
     /// For GPU decoding: downloads and conversions on helper threads.
     pub(super) downloads: Option<Downloads>,
     /// Scratch frame for downloads on this thread (software decoding has none).
@@ -198,43 +255,108 @@ pub(super) struct FfDecoder {
     pub(super) hand_in: Option<idn_open_protocol::gpu::GpuHandIn>,
 }
 
+impl FfDecoder {
+    /// From now (a keyframe) on, `way`'s decoder.
+    fn switch_to(&mut self, way: Way) -> io::Result<()> {
+        if (way == Way::Gpu) == self.dec.hardware {
+            return Ok(());
+        }
+        match way {
+            Way::Gpu => {
+                let Some((gpu, name)) = self.hw.as_deref().and_then(|hw| {
+                    ffi::Decoder::open(codec_id(self.codec), Some(hw))
+                        .ok()
+                        .map(|d| (d, hw.name))
+                }) else {
+                    // It won't open again: software for good.
+                    self.choice.gpu_failed();
+                    return Ok(());
+                };
+                self.dec = gpu;
+                // Handed the application's GPU: converted there, as `open_gpu` does.
+                #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+                if let Some(h) = &self.hand_in {
+                    self.gpu = ToGpu::for_decoder(name, h);
+                }
+                #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+                let on_gpu = self.gpu.is_some();
+                #[cfg(not(all(feature = "gpu", any(target_os = "linux", windows))))]
+                let on_gpu = false;
+                if !on_gpu {
+                    self.downloads = Some(Downloads::start(self.codec)?);
+                }
+                idn_open_protocol::log::log(&format!(
+                    "{} decoder: GPU ({name}) from this keyframe on",
+                    self.codec.name()
+                ));
+            }
+            Way::Software => {
+                self.dec = ffi::Decoder::open(codec_id(self.codec), None)?;
+                self.downloads = None;
+                idn_open_protocol::log::log(&format!(
+                    "{} decoder: software from this keyframe on",
+                    self.codec.name()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// One access unit done: `size` the picture's (none came out), `secs` its time
+    /// through the decoder (and its share of the downloads), `c0` the process's CPU
+    /// before it (while measuring). Handed to the measured choice.
+    fn measure(
+        &mut self,
+        size: Option<(usize, usize)>,
+        secs: f64,
+        c0: Option<std::time::Duration>,
+    ) {
+        let period = self.pace.interval;
+        let Some((w, h)) = size.filter(|_| period > 0.0) else {
+            return;
+        };
+        let way = if self.dec.hardware {
+            Way::Gpu
+        } else {
+            Way::Software
+        };
+        let cpu = c0
+            .map(|c| idn_open_protocol::process_cpu_time().saturating_sub(c))
+            .unwrap_or_default();
+        let step = self.choice.picture(
+            (self.codec.fourcc(), w as u32, h as u32),
+            way,
+            cpu,
+            (way == Way::Gpu).then_some(secs),
+            (secs * 1e3) as f32,
+            period,
+        );
+        if let Some(line) = step.log {
+            idn_open_protocol::log::log(&line);
+        }
+        if let Some(w) = step.switch {
+            self.want = Some(w);
+        }
+    }
+}
+
 impl VideoDecoder for FfDecoder {
     fn decode(&mut self, data: &[u8], keyframe: bool, pts: i64) -> io::Result<Option<Decoded>> {
         if let Some(t) = &mut self.thin {
             t.arrived(pts);
         }
-        if let Some(p) = &mut self.auto {
-            p.arrived();
-            // Software fell behind: the GPU from this keyframe on (it needs one to start).
-            if p.to_gpu && keyframe {
-                let gpu = self.hw.as_deref().and_then(|hw| {
-                    ffi::Decoder::open(codec_id(self.codec), Some(hw))
-                        .ok()
-                        .map(|d| (d, hw.name))
-                });
-                if let Some((gpu, name)) = gpu {
-                    self.dec = gpu;
-                    // Handed the application's GPU: converted there, as `open_gpu` does.
-                    #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
-                    if let Some(h) = &self.hand_in {
-                        self.gpu = ToGpu::for_decoder(name, h);
-                    }
-                    #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
-                    let on_gpu = self.gpu.is_some();
-                    #[cfg(not(all(feature = "gpu", any(target_os = "linux", windows))))]
-                    let on_gpu = false;
-                    if !on_gpu {
-                        self.downloads = Some(Downloads::start(self.codec)?);
-                    }
-                    idn_open_protocol::log::log(&format!(
-                        "{} decoder: GPU ({name}) from this keyframe on",
-                        self.codec.name()
-                    ));
-                }
-                self.auto = None;
-            }
+        self.pace.arrived();
+        // The measured choice moved: the other decoder from this keyframe on.
+        if keyframe && let Some(w) = self.want.take() {
+            self.switch_to(w)?;
         }
         let t0 = std::time::Instant::now();
+        // The CPU a picture costs, while a way is being measured: the process's (FFmpeg's
+        // decoding threads aren't the library's).
+        let c0 = self
+            .choice
+            .trying()
+            .then(idn_open_protocol::process_cpu_time);
         let frame = match self.dec.decode_frame(data, pts) {
             Ok(f) => f,
             // The GPU refused a keyframe (a profile it lacks): software from here on. An
@@ -248,6 +370,8 @@ impl VideoDecoder for FfDecoder {
                 ));
                 self.dec = ffi::Decoder::open(codec_id(self.codec), None)?;
                 self.downloads = None;
+                self.choice.gpu_failed();
+                self.want = None;
                 // The same keyframe again, in software: otherwise nothing shows until the
                 // next one (seconds away on many cameras).
                 self.dec.decode_frame(data, pts)?
@@ -256,6 +380,7 @@ impl VideoDecoder for FfDecoder {
         };
         // A picture not wanted: decoded (the next ones refer to it), nothing more.
         let frame = frame.filter(|_| self.thin.as_mut().is_none_or(Thin::keep));
+        let size = frame.as_ref().map(|(f, _)| f.size());
         // Kept on the application's GPU (§E.27): converted there, here, and handed over
         // with the planes' sizes only. Should that fail, downloaded from then on.
         #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
@@ -275,6 +400,7 @@ impl VideoDecoder for FfDecoder {
                     // (4:2:0 or 4:2:2, as decoded.)
                     let (cw, ch) = (pic.planes[1].width as usize, pic.planes[1].height as usize);
                     self.last_gpu = Some(pic);
+                    self.measure(size, t0.elapsed().as_secs_f64(), c0);
                     return Ok(Some(Decoded {
                         width: w,
                         height: h,
@@ -303,49 +429,11 @@ impl VideoDecoder for FfDecoder {
                 }),
                 None => Ok(None),
             };
-            let secs = t0.elapsed().as_secs_f64();
-            // Pictures larger than 1080p: the GPU from the next keyframe, keeping up or not
-            // (chosen by CPU). Software took every core: a 2160p30 H.264
-            // receiver 1.1 cores in software, ~0.3 on VA-API with the download (~20 ms
-            // later, profile round 7); a 2160p camera in a switcher, whose pictures stay
-            // on its GPU (nothing to download), 2.9 cores against 1.0 (lab 350). At 1080p
-            // and below software stays: it costs little there and is the quicker.
-            if let Some(p) = &mut self.auto
-                && !p.to_gpu
-                && let Ok(Some(d)) = &r
-                && d.width * d.height > 1920 * 1088
-            {
-                p.to_gpu = true;
-                #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
-                let stays = self.hand_in.is_some();
-                #[cfg(not(all(feature = "gpu", any(target_os = "linux", windows))))]
-                let stays = false;
-                idn_open_protocol::log::log(&format!(
-                    "{} decoder: {}x{} pictures{}: moving to the GPU at the next keyframe",
-                    self.codec.name(),
-                    d.width,
-                    d.height,
-                    if stays {
-                        " stay on the GPU there"
-                    } else {
-                        " above 1080p cost less CPU there"
-                    }
-                ));
-            }
-            if let Some(p) = &mut self.auto
-                && p.decoded(secs)
-            {
-                idn_open_protocol::log::log(&format!(
-                    "{} decoder: software takes {:.1} ms a picture, pictures come every {:.1} ms; \
-                     moving to the GPU at the next keyframe",
-                    self.codec.name(),
-                    p.work * 1e3,
-                    p.interval * 1e3
-                ));
-            }
+            self.measure(size, t0.elapsed().as_secs_f64(), c0);
             return r;
         };
-        dl.decode_s += t0.elapsed().as_secs_f64();
+        let secs = t0.elapsed().as_secs_f64();
+        dl.decode_s += secs;
         if let Some((f, pts)) = frame {
             dl.submit(f, pts)?;
         }
@@ -353,7 +441,11 @@ impl VideoDecoder for FfDecoder {
         // Hand over the oldest finished picture; decoding waits only when the helpers
         // are all busy (each picture then lags at most that many behind).
         let full = dl.in_flight.len() > download_depth();
-        dl.next(full).transpose()
+        let next = dl.next(full).transpose();
+        // A picture's share of the helpers' time (they work on several at once).
+        let helpers = (dl.last.download + dl.last.convert) / download_depth() as f64;
+        self.measure(size, secs + helpers, c0);
+        next
     }
 
     fn poll(&mut self) -> io::Result<Option<Decoded>> {

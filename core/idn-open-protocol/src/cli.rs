@@ -289,7 +289,7 @@ impl SecureArgs {
     fn passphrase(&self) -> Option<String> {
         self.passphrase
             .clone()
-            .or_else(|| std::env::var("IDN_PASSPHRASE").ok())
+            .or_else(|| idn_common::switches::value("IDN_PASSPHRASE"))
             .filter(|p| !p.is_empty())
     }
 

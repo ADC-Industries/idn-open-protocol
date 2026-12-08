@@ -212,21 +212,16 @@ pub enum SiteLinkMode {
     /// Nothing (the default).
     #[default]
     Off,
-    /// The main site's gateway: remote sites connect to it on a forwarded UDP port.
-    Gateway,
-    /// This site's remote link: it connects to the main site's gateway.
+    /// This site's remote link: it reaches the main site's gateway (run by the Site
+    /// Manager) on this machine's link to it (idn-node.md §N.14.2).
     Remote,
 }
 
-/// The site link setting (R.18): run by the tray as `idn link serve|connect`.
+/// The site link setting (R.18): run by the Node as `idn link connect`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SiteLinkSetting {
-    /// Off, the gateway or a remote link.
+    /// Off or a remote link.
     pub mode: SiteLinkMode,
-    /// The main site's address (`host` or `host:port`), for [`SiteLinkMode::Remote`].
-    pub address: Option<String>,
-    /// The gateway's UDP port (default 29205).
-    pub port: Option<u16>,
     /// The bandwidth each way, Mbit/s (default 40).
     pub limit: Option<u32>,
     /// The groups whose sources cross (default `public`).
@@ -234,10 +229,13 @@ pub struct SiteLinkSetting {
     /// How sound crosses: `auto` (the default: Opus once the link is tight), `pcm` or
     /// `opus` (X.12.8).
     pub sound: Option<String>,
+    /// Sources straight from their machines when the limit is at least this many Mbit/s
+    /// (idn-link.md §L.4.6): a number, or `off`; `None`: the default (100).
+    pub direct: Option<String>,
 }
 
 /// The site link's setting names (`sitelink.KEY`).
-pub const SITELINK_KEYS: [&str; 6] = ["mode", "address", "port", "limit", "groups", "sound"];
+pub const SITELINK_KEYS: [&str; 5] = ["mode", "limit", "groups", "sound", "direct"];
 
 /// AES67 streams to and from IDN (spec/extensions/idn-aes67.md), run by the Node service
 /// itself like the site link (network only: up at boot, no one logged in).

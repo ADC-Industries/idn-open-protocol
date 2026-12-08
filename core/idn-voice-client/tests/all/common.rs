@@ -66,7 +66,6 @@ impl Server {
             .unwrap();
         let dir = TempDir::new("voice-client");
         let mut cfg = VoiceConfig::new(dir.path().to_path_buf());
-        cfg.udp = None;
         cfg.cert_sha256 = None;
         cfg.urls = vec![];
         let (addr, voice) = rt.block_on(async {

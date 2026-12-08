@@ -30,7 +30,7 @@ idn-aoip-device = { path = "../../core/idn-aoip-device" }
 # Ctrl+Alt+Del for remote control (R.25): SendSAS, from the service.
 idn-input = { path = "../../core/idn-input" }
 # http-client: updates fetched from the Site Manager (idn-site-manager.md §SM.9).
-idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["http-client"] }
+idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["http-client", "axum"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "macros", "time", "sync", "signal", "fs"] }
 serde = { version = "1", features = ["derive"] }
 schemars = "1"

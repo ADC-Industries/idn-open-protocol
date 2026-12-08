@@ -295,11 +295,12 @@ impl SiteOptions {
         v
     }
 
-    /// The devices set as the site's gateway (`sitelink.mode` = `gateway` for that device).
-    pub fn gateways(&self) -> Vec<&str> {
+    /// The devices set as a remote site's link end (`sitelink.mode` = `remote` for that
+    /// device): they relay their campus's trust connections (X.12.2).
+    pub fn remote_ends(&self) -> Vec<&str> {
         self.devices
             .iter()
-            .filter(|(_, (_, o))| o.get("sitelink.mode").is_some_and(|m| m == "gateway"))
+            .filter(|(_, (_, o))| o.get("sitelink.mode").is_some_and(|m| m == "remote"))
             .map(|(fp, _)| fp.as_str())
             .collect()
     }

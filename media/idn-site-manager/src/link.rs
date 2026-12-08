@@ -102,33 +102,6 @@ pub fn kept_api_key(dir: &Path) -> io::Result<String> {
     }
 }
 
-/// The link component's settings from the environment for the Site Manager in `dir`
-/// (§SM.2.1, §SM.2.5): `IDN_HTTP` (0.0.0.0:8080), `IDN_QUIC` (QUIC links; 0.0.0.0:29206
-/// unless set, `off` for none: as a sidecar's), `IDN_PUBLIC_URLS`, `IDN_API_KEY` (else
-/// kept in `<dir>/api.key`), `IDN_MQTT` (the broker's TCP port: turns the broker on there;
-/// off unless set), `IDN_MQTT_COMMANDS`, and the link's
-/// ([`server::Config::link_from_env`]: `IDN_QUIC_PUBLIC`, `IDN_STUN`, `IDN_PORTMAP`, …).
-/// (Voice is the Site Manager's own: `IDN_VOICE`, [`crate::host::Config::voice`].)
-pub fn component_from_env(dir: &Path) -> io::Result<crate::host::LinkComponent> {
-    let http: SocketAddr = setting("IDN_HTTP", "0.0.0.0:8080")
-        .parse()
-        .map_err(|e| idn_common::err::other(format_args!("IDN_HTTP: {e}")))?;
-    let server = server::Config {
-        data_dir: dir.to_owned(),
-        quic: address("IDN_QUIC", "0.0.0.0:29206")?,
-        public_urls: public_urls(),
-        mqtt: address("IDN_MQTT", "off")?,
-        mqtt_commands: on_off("IDN_MQTT_COMMANDS", false),
-        ..server::Config::default()
-    }
-    .link_from_env()?;
-    Ok(crate::host::LinkComponent {
-        http,
-        api_key: api_key(dir)?,
-        server,
-    })
-}
-
 /// The folder holds the site CA, token secrets and logins: this user's alone (Windows:
 /// `fsutil::lock_down_dir`, the service's at each start). A link there is followed
 /// (systemd's `DynamicUser` + `StateDirectory` make the folder a link into

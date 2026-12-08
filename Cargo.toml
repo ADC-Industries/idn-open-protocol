@@ -10,7 +10,7 @@
 [workspace]
 resolver = "3"
 members = [
-    "core/idn-common", "core/idn-aoip-device", "core/idn-input", "core/idn-dsp", "core/idn-feeds", "core/idn-open-protocol", "core/idn-ffmpeg", "core/idn-shq-gpu", "core/idn-omt", "core/idn-mqtt", "core/idn-voice", "core/idn-voice-client", "core/idn-pin", "core/idn-asio-abi", "core/idn-nat", "core/idn-store", "core/idn-link",
+    "core/idn-common", "core/idn-aoip-device", "core/idn-input", "core/idn-dsp", "core/idn-feeds", "core/idn-open-protocol", "core/idn-ffmpeg", "core/idn-shq-gpu", "core/idn-omt", "core/idn-mqtt", "core/idn-voice", "core/idn-voice-audio", "core/idn-voice-client", "core/idn-pin", "core/idn-asio-abi", "core/idn-nat", "core/idn-store", "core/idn-link",
     "media/idn-node", "media/idn-site-manager", "media/idn-site-manager-napi", "media/idn-data", "media/idn-captions", "media/idn-switcher", "media/idn-mixer", "media/idn-iem",
     "media/idn-plugin-host", "media/idn-audio-plugins", "media/idn-audio", "media/idn-asio", "media/idn-display",
     "media/idn-vcam", "media/idn-camera-source", "media/idn-obs", "media/idn-obs-loader", "media/idn-aoip", "media/idn-cli",

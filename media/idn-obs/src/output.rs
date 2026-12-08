@@ -265,7 +265,7 @@ unsafe extern "C" fn start(data: *mut c_void) -> bool {
         };
         ffi::obs_output_set_audio_conversion(o.output, &aconv);
 
-        let full_name = format!("{} ({name})", crate::hostname());
+        let full_name = format!("{} ({name})", idn_open_protocol::discovery::hostname());
         let net = crate::net_config(
             use_node,
             passphrase.as_deref(),

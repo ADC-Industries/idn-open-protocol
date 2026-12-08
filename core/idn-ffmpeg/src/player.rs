@@ -399,14 +399,14 @@ struct Play {
     resampler: Option<Resampler>,
     /// Decoded media by media time (µs), and compressed pictures waiting for theirs.
     queue: BTreeMap<(i64, u8), Item>,
-    coded: VecDeque<(i64, CodedPicture)>,
+    coded: crate::coded::CodedByPts<CodedPicture>,
     /// Pictures above `PlayerConfig::picture_rate`, left out.
     thin: Option<Thin>,
     /// Late pictures in a row sent without their planes (the sound keeping its time).
     late_run: u32,
     /// AAC frames waiting for their decoded sound, by time (µs), when the file's sound
     /// is AAC with its AudioSpecificConfig (§E.19.2).
-    coded_audio: VecDeque<(i64, CodedAudio)>,
+    coded_audio: crate::coded::CodedByPts<CodedAudio>,
     aac_config: Option<Vec<u8>>,
     /// The clock: media time `media0` (µs) is shown at `wall0`, once started.
     wall0: Instant,
@@ -613,10 +613,10 @@ impl Play {
             downloads: gpu_downloads.then(|| Downloads::start(rotation, range)),
             resampler: None,
             queue: BTreeMap::new(),
-            coded: VecDeque::new(),
+            coded: crate::coded::CodedByPts::new(32),
             thin,
             late_run: 0,
-            coded_audio: VecDeque::new(),
+            coded_audio: crate::coded::CodedByPts::new(64),
             aac_config,
             wall0: Instant::now(),
             media0: 0,

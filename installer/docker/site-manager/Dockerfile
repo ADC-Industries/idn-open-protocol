@@ -28,12 +28,13 @@ RUN apt-get update \
  && mkdir -p /data && chown idn /data && chmod 700 /data
 COPY --from=build /usr/local/bin/idn-site-manager /usr/local/bin/idn-site-manager
 USER idn
-ENV IDN_DATA=/data IDN_HTTP=0.0.0.0:8080 IDN_QUIC=0.0.0.0:29206
+ENV IDN_DATA=/data IDN_HTTP=0.0.0.0:8080 IDN_QUIC=[::]:29206
 VOLUME ["/data"]
-# The LAN API (HTTPS), the discovery server, Voice over HTTPS and over IDN's link, Voice's
-# calls, the machines' QUIC link, HTTP (the link API, the WebSocket link at /idn/link,
-# /mqtt, the screen viewer: what a tunnel points at), MQTT when the broker is on.
-EXPOSE 29202/tcp 5959/tcp 29203/tcp 29203/udp 29207/udp 29206/udp 8080/tcp 1883/tcp
+# The LAN API (HTTPS), the discovery server, Voice over HTTPS (29203), the site's door
+# (29206/udp: the machines' QUIC link, Voice's link for handsets, site media), HTTP (the
+# link API, the WebSocket link at /idn/link, /mqtt, the screen viewer: what a tunnel
+# points at), MQTT when the broker is on.
+EXPOSE 29202/tcp 5959/tcp 29203/tcp 29206/udp 8080/tcp 1883/tcp
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["/usr/local/bin/idn-site-manager", "healthcheck"]
 STOPSIGNAL SIGTERM
 # IDN_SITE_PASSWORD: the LAN API's site password (at least 8 characters), set at each start.

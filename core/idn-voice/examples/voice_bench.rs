@@ -1,5 +1,5 @@
 //! IDN Voice under load (profile round 8): the server in one process, guests in another,
-//! over the WebSocket path (the forwarding and recording are the same for WebRTC).
+//! over the WebSocket path (the forwarding and recording are the same over IDN's link).
 //!
 //! `voice_bench server PORT DIR` serves Voice on 127.0.0.1:PORT (2 worker threads, as the
 //! IDN Site Manager's) with two guest channels: 1 "Load" (full duplex) and 2 "Half" (half
@@ -24,7 +24,12 @@ impl Host for BenchHost {
     fn session_user(&self, _: &axum::http::HeaderMap) -> Option<User> {
         None
     }
-    fn login(&self, _: &str, _: &str, _: std::net::IpAddr) -> Result<User, idn_voice::LoginRefused> {
+    fn login(
+        &self,
+        _: &str,
+        _: &str,
+        _: std::net::IpAddr,
+    ) -> Result<User, idn_voice::LoginRefused> {
         Err(idn_voice::LoginRefused::Wrong)
     }
     fn users(&self) -> Vec<User> {
@@ -63,8 +68,7 @@ fn server(port: u16, dir: &str) {
         .unwrap();
     rt.block_on(async {
         let _ = std::fs::remove_dir_all(dir);
-        let mut cfg = VoiceConfig::new(dir.into());
-        cfg.udp = None;
+        let cfg = VoiceConfig::new(dir.into());
         let v = Voice::start(cfg, Arc::new(BenchHost)).unwrap();
         for (name, half) in [("Load", false), ("Half", true)] {
             v.hub
@@ -83,6 +87,8 @@ fn server(port: u16, dir: &str) {
                     store_forward_s: None,
                     jitter_start_ms: None,
                     jitter_max_ms: None,
+                    latency: None,
+                    talkback: false,
                 })
                 .unwrap();
         }

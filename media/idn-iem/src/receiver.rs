@@ -32,8 +32,6 @@
 //!   at once and sent as partial `iem_mix` commands with per-control sequence numbers.
 //!   While a change of this phone's is on its way, the desk's older value for that
 //!   control doesn't pull the fader back.
-//! - **Talkback** ([`Receiver::talk_start`], [`Receiver::talk_feed`],
-//!   [`Receiver::talk_stop`]).
 //! - **Meters** ([`Receiver::set_meters`], [`Receiver::meters`]): the desk's level of
 //!   each flow channel over the push channel while asked for, and this phone's own mix
 //!   as it plays.
@@ -46,7 +44,6 @@ pub mod http;
 pub mod jitter;
 pub mod mixing;
 mod net;
-pub mod talk;
 mod types;
 
 pub use jitter::Counters;
@@ -142,7 +139,6 @@ struct Net {
     rtt_ms: Option<f32>,
     audio_at: Option<Instant>,
     mcast_audio_at: Option<Instant>,
-    talk_allowed: bool,
     mcast: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
     subscribes: u64,
     error: Option<String>,
@@ -270,7 +266,6 @@ pub(crate) struct Core {
     compiled_version: AtomicU64,
     jitter: Mutex<Jitter>,
     engine: Mutex<Engine>,
-    talk: Mutex<talk::Talk>,
     events: Mutex<VecDeque<Event>>,
     events_cv: Condvar,
     callback: Mutex<Sink>,
@@ -410,7 +405,6 @@ impl Receiver {
                 rtt_ms: None,
                 audio_at: None,
                 mcast_audio_at: None,
-                talk_allowed: cfg.talk,
                 mcast: None,
                 subscribes: 0,
                 error: None,
@@ -436,7 +430,6 @@ impl Receiver {
                 cfg.max_buffer_ms,
             )),
             engine: Mutex::new(Engine::new()),
-            talk: Mutex::new(talk::Talk::new()),
             events: Mutex::default(),
             events_cv: Condvar::new(),
             callback: Mutex::default(),
@@ -542,7 +535,7 @@ impl Receiver {
         if !db.is_finite() {
             return Err(Error::Config("level: a number of dB".into()));
         }
-        let db = db.clamp(mixing::LEVEL_MIN, mixing::LEVEL_MAX);
+        let db = db.clamp(crate::levels::LEVEL_MIN, crate::levels::LEVEL_MAX);
         self.core
             .edit(Some(ch), "level_db", |m, id| entry(m, id).level_db = db)
     }
@@ -572,7 +565,7 @@ impl Receiver {
         if !db.is_finite() {
             return Err(Error::Config("master: a number of dB".into()));
         }
-        let db = db.clamp(mixing::LEVEL_MIN, mixing::LEVEL_MAX);
+        let db = db.clamp(crate::levels::LEVEL_MIN, crate::levels::LEVEL_MAX);
         self.core.edit(None, "master_db", |m, _| m.master_db = db)
     }
 
@@ -596,47 +589,6 @@ impl Receiver {
         Ok(())
     }
 
-    /// Push-to-talk pressed.
-    pub fn talk_start(&self) -> Result<(), Error> {
-        if !self.core.net.lock_ok().talk_allowed {
-            return Err(Error::NotAllowed(if self.core.cfg.talk {
-                "this token may not talk back".into()
-            } else {
-                "connected without talk (Config::talk)".into()
-            }));
-        }
-        self.core.talk.lock_ok().start().map_err(Error::Io)
-    }
-
-    /// The microphone's samples while talking (interleaved, `channels` a frame, at any
-    /// `rate`): mono 48 kHz Opus, a TALK packet every 10 ms. Ignored while not talking.
-    pub fn talk_feed(&self, pcm: &[f32], rate: u32, channels: u16) -> Result<(), Error> {
-        let core = &self.core;
-        let mut t = core.talk.lock_ok();
-        if !t.on {
-            return Ok(());
-        }
-        let mut err = None;
-        t.feed(pcm, rate, channels, |d, n, last, seq| {
-            if let Err(e) = core.send_talk(d, n, last, seq) {
-                err = Some(e);
-            }
-        });
-        err.map_or(Ok(()), Err)
-    }
-
-    /// Push-to-talk released: what's left goes, the last frame marked LAST.
-    pub fn talk_stop(&self) -> Result<(), Error> {
-        let core = &self.core;
-        let mut err = None;
-        core.talk.lock_ok().stop(|d, n, last, seq| {
-            if let Err(e) = core.send_talk(d, n, last, seq) {
-                err = Some(e);
-            }
-        });
-        err.map_or(Ok(()), Err)
-    }
-
     /// How it goes now.
     pub fn status(&self) -> Status {
         // (One lock at a time: the threads take them in their own orders.)
@@ -645,7 +597,6 @@ impl Receiver {
             let j = core.jitter.lock_ok();
             (j.level_ms(), j.target_ms(), j.loss(), j.counters)
         };
-        let talking = core.talk.lock_ok().on;
         let mix = {
             let c = core.ctl.lock_ok();
             c.mix.as_ref().map(|m| m.id.clone()).or(c.mix_id.clone())
@@ -672,8 +623,6 @@ impl Receiver {
             desk_ms: desc.desk_ms,
             output_ms,
             latency_ms: desc.desk_ms + rtt.map_or(1.0, |r| r / 2.0) + buffer_ms + output_ms,
-            talk_allowed: n.talk_allowed,
-            talking,
             channels,
             counters,
             subscribes: n.subscribes,
@@ -927,12 +876,12 @@ mod tests {
     fn configs_from_json() {
         let c = Config::from_json(
             &json!({"desk": "10.0.0.2", "token": "t", "transport": "multicast",
-            "ca_sha256": "AB:CD", "buffer_ms": 20, "udp_port": 29224, "talk": true}),
+            "ca_sha256": "AB:CD", "buffer_ms": 20, "udp_port": 29224}),
         )
         .unwrap();
         assert_eq!(c.transport, Transport::Multicast);
         assert_eq!(c.trust, Some(Trust::Sha256("AB:CD".into())));
-        assert_eq!((c.buffer_ms, c.udp_port, c.talk), (20.0, Some(29224), true));
+        assert_eq!((c.buffer_ms, c.udp_port), (20.0, Some(29224)));
         assert!(Config::from_json(&json!({"desk": "x", "transport": "radio"})).is_err());
         assert!(Config::from_json(&json!({})).is_err());
     }

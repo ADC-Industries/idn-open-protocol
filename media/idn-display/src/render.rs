@@ -5,7 +5,6 @@
 
 use crate::receive::{Kind, Picture};
 use crate::view::{Placement, View};
-use idn_open_protocol::gpu::block_on;
 
 /// The view's part of the turned picture over the viewport (`area`: left, top, width,
 /// height of it, 0 to 1) and its turn (`turn.x`: 0, 1, 2 or 3 quarter turns clockwise),
@@ -297,23 +296,21 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Result<Renderer, String> {
-        let pick = |fallback| {
-            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: fallback,
-                compatible_surface: Some(&surface),
-                apply_limit_buckets: false,
-            }))
-        };
-        let adapter = pick(false)
-            .or_else(|_| pick(true))
-            .map_err(|e| format!("no GPU for the display: {e}"))?;
-        let name = adapter.get_info().name;
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("idn-display"),
+        let adapter = idn_open_protocol::gpu::adapter(&idn_open_protocol::gpu::AdapterOpts {
+            instance: Some(instance),
+            surface: Some(&surface),
+            software: idn_open_protocol::gpu::Software::Fallback,
             ..Default::default()
-        }))
-        .map_err(|e| e.to_string())?;
+        })
+        .map_err(|e| format!("for the display: {e}"))?;
+        let name = adapter.get_info().name;
+        let idn_open_protocol::gpu::GpuHandIn { device, queue } = idn_open_protocol::gpu::open_on(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                label: Some("idn-display"),
+                ..Default::default()
+            },
+        )?;
         let caps = surface.get_capabilities(&adapter);
         // Not an sRGB format: the picture's samples are already gamma-coded, and go to the
         // screen as they are.

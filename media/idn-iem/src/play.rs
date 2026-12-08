@@ -1,11 +1,10 @@
-//! Playing a mix through the system's sound card, and the microphone for talkback, with
-//! cpal (feature `play`): Linux (ALSA), Windows (WASAPI), macOS (Core Audio). A phone app
+//! Playing a mix through the system's sound card with cpal (feature `play`): Linux (ALSA), Windows (WASAPI), macOS (Core Audio). A phone app
 //! uses its own low-latency output (AAudio/Oboe, AVAudioEngine) and
 //! [`Receiver::render`](crate::receiver::Receiver::render) instead.
 
 use crate::receiver::Receiver;
-use crate::receiver::talk::Resampler;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use idn_voice_audio::Resampler;
 
 /// The mix playing on a sound card until dropped.
 pub struct Player {
@@ -22,17 +21,11 @@ fn device_name(d: &cpal::Device) -> String {
         .unwrap_or_else(|_| "(unnamed)".into())
 }
 
-fn find(host: &cpal::Host, name: Option<&str>, input: bool) -> Result<cpal::Device, String> {
+fn find(host: &cpal::Host, name: Option<&str>) -> Result<cpal::Device, String> {
     match name {
-        None if input => host.default_input_device().ok_or("no sound input".into()),
         None => host.default_output_device().ok_or("no sound output".into()),
         Some(n) => {
-            let all = if input {
-                host.input_devices()
-            } else {
-                host.output_devices()
-            }
-            .map_err(|e| e.to_string())?;
+            let all = host.output_devices().map_err(|e| e.to_string())?;
             all.into_iter()
                 .find(|d| device_name(d).contains(n))
                 .ok_or(format!("no sound device {n:?}"))
@@ -132,7 +125,7 @@ impl Player {
     /// 48 kHz where the device takes it, else converted to its rate.
     pub fn start(rx: &Receiver, device: Option<&str>) -> Result<Player, String> {
         let host = cpal::default_host();
-        let dev = find(&host, device, false)?;
+        let dev = find(&host, device)?;
         let def = dev.default_output_config().map_err(|e| e.to_string())?;
         let channels = def.channels().max(1);
         // About 5 ms a callback (the system may give more).
@@ -183,60 +176,5 @@ impl Player {
             }
         }
         Err(format!("sound output {}: {last}", device_name(&dev)))
-    }
-}
-
-/// The microphone feeding `rx`'s talkback (heard only while talking) until dropped.
-pub struct Mic {
-    _stream: cpal::Stream,
-    pub device: String,
-}
-
-fn build_in<T: cpal::SizedSample + Send + 'static>(
-    device: &cpal::Device,
-    config: cpal::StreamConfig,
-    rx: Receiver,
-) -> Result<cpal::Stream, cpal::Error>
-where
-    f32: cpal::FromSample<T>,
-{
-    let (rate, ch) = (config.sample_rate, config.channels);
-    let mut buf: Vec<f32> = Vec::new();
-    device.build_input_stream::<T, _, _>(
-        config,
-        move |data: &[T], _: &cpal::InputCallbackInfo| {
-            buf.clear();
-            buf.extend(data.iter().map(|s| s.to_sample::<f32>()));
-            let _ = rx.talk_feed(&buf, rate, ch);
-        },
-        |e| eprintln!("idn-iem: sound input: {e}"),
-        None,
-    )
-}
-
-impl Mic {
-    /// `device` (a part of its name; `None`: the default input) into `rx`'s talkback.
-    pub fn start(rx: &Receiver, device: Option<&str>) -> Result<Mic, String> {
-        let host = cpal::default_host();
-        let dev = find(&host, device, true)?;
-        let def = dev.default_input_config().map_err(|e| e.to_string())?;
-        let config = cpal::StreamConfig {
-            channels: def.channels(),
-            sample_rate: def.sample_rate(),
-            buffer_size: cpal::BufferSize::Default,
-        };
-        let rx = rx.clone();
-        let s = match def.sample_format() {
-            cpal::SampleFormat::I16 => build_in::<i16>(&dev, config, rx),
-            cpal::SampleFormat::I32 => build_in::<i32>(&dev, config, rx),
-            cpal::SampleFormat::U16 => build_in::<u16>(&dev, config, rx),
-            _ => build_in::<f32>(&dev, config, rx),
-        }
-        .map_err(|e| e.to_string())?;
-        s.play().map_err(|e| e.to_string())?;
-        Ok(Mic {
-            _stream: s,
-            device: device_name(&dev),
-        })
     }
 }

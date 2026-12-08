@@ -303,6 +303,89 @@ impl ServerCertVerifier for Pin {
     }
 }
 
+/// The TLS crypto provider every IDN connection and client uses: ring, with
+/// ChaCha20-Poly1305 first on CPUs without AES instructions (x86-64 and 64-bit ARM have
+/// them). Made once.
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    static P: std::sync::OnceLock<Arc<CryptoProvider>> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let mut p = rustls::crypto::ring::default_provider();
+        if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            p.cipher_suites
+                .sort_by_key(|s| s.suite() != rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+        }
+        Arc::new(p)
+    })
+    .clone()
+}
+
+/// The signature checks of a certificate verifier that takes Ed25519 over TLS 1.3 only
+/// (every IDN connection's): TLS 1.2 refused, TLS 1.3 checked with the algorithms at
+/// `self.FIELD` (`idn_pin::ed25519_tls13_signatures!(algs)` inside the `impl`). One copy
+/// of the three methods for every verifier.
+#[macro_export]
+macro_rules! ed25519_tls13_signatures {
+    ($($algs:ident).+) => {
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &::rustls::pki_types::CertificateDer<'_>,
+            _: &::rustls::DigitallySignedStruct,
+        ) -> Result<::rustls::client::danger::HandshakeSignatureValid, ::rustls::Error> {
+            Err(::rustls::Error::General("TLS 1.2 is not used".into()))
+        }
+        fn verify_tls13_signature(
+            &self,
+            m: &[u8],
+            c: &::rustls::pki_types::CertificateDer<'_>,
+            d: &::rustls::DigitallySignedStruct,
+        ) -> Result<::rustls::client::danger::HandshakeSignatureValid, ::rustls::Error> {
+            ::rustls::crypto::verify_tls13_signature(m, c, d, &self.$($algs).+)
+        }
+        fn supported_verify_schemes(&self) -> Vec<::rustls::SignatureScheme> {
+            vec![::rustls::SignatureScheme::ED25519]
+        }
+    };
+}
+
+/// Any server certificate taken (a plant device's self-signed one, a probe that only
+/// wants an answer): the connection is encrypted, not authenticated. The handshake's
+/// signatures are still checked, TLS 1.2 and 1.3, with the provider's algorithms.
+#[derive(Debug)]
+pub struct AnyCert(pub Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AnyCert {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,8 +494,10 @@ mod tests {
     /// names, `urn:idn:lan:<fingerprint>`, server authentication only, a week's life.
     fn lan_params() -> rcgen::CertificateParams {
         let mut p = rcgen::CertificateParams::new(vec!["desk.site".to_owned()]).unwrap();
-        p.subject_alt_names.push(rcgen::SanType::IpAddress([192, 168, 1, 9].into()));
-        p.subject_alt_names.push(uri(&format!("urn:idn:lan:{}", "ab".repeat(32))));
+        p.subject_alt_names
+            .push(rcgen::SanType::IpAddress([192, 168, 1, 9].into()));
+        p.subject_alt_names
+            .push(uri(&format!("urn:idn:lan:{}", "ab".repeat(32))));
         p.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
         p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         p
@@ -501,11 +586,17 @@ mod tests {
         let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
         let mut critical = lan_params();
         critical.distinguished_name = rcgen::DistinguishedName::new();
-        let lan = lan_params().signed_by(&key, &issuer).unwrap().der().to_vec();
+        let lan = lan_params()
+            .signed_by(&key, &issuer)
+            .unwrap()
+            .der()
+            .to_vec();
         assert!(is_lan_certificate(&lan));
         assert!(!is_lan_certificate(&self_signed("desk.site")));
         // A SAN marked critical (no subject name) still reads.
-        critical.subject_alt_names.retain(|n| matches!(n, rcgen::SanType::URI(_)));
+        critical
+            .subject_alt_names
+            .retain(|n| matches!(n, rcgen::SanType::URI(_)));
         let critical = critical.signed_by(&key, &issuer).unwrap().der().to_vec();
         assert!(is_lan_certificate(&critical));
         // Cut short anywhere, or nothing like DER: false, never a panic.
@@ -514,7 +605,9 @@ mod tests {
         }
         assert!(!is_lan_certificate(&[]));
         assert!(!is_lan_certificate(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff]));
-        assert!(!is_lan_certificate(&[0x30, 0x89, 1, 2, 3, 4, 5, 6, 7, 8, 9]));
+        assert!(!is_lan_certificate(&[
+            0x30, 0x89, 1, 2, 3, 4, 5, 6, 7, 8, 9
+        ]));
         assert!(!is_lan_certificate(&[0x1f, 0x00]));
         assert!(!is_lan_certificate(&[0xff; 64]));
     }

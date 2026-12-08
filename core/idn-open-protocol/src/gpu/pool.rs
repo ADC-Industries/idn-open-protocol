@@ -24,13 +24,20 @@ pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
     }
 }
 
-/// wgpu's instance as IDN's programs open it: on Windows, Direct3D 12 (unless
-/// `WGPU_BACKEND` says) and its shaders compiled by DXC, `dxcompiler.dll` beside the
-/// program (unless `WGPU_DX12_COMPILER` says). Without it wgpu takes FXC, which couldn't
-/// compile the SpeedHQ encoder ("unable to unroll loop", 2026-11-05).
+/// wgpu's instance as IDN's programs open it: [`with_idn_defaults`] on wgpu's own from the
+/// environment, with no display handle.
 pub fn instance_descriptor() -> wgpu::InstanceDescriptor {
+    with_idn_defaults(wgpu::InstanceDescriptor::new_without_display_handle_from_env())
+}
+
+/// `desc` as IDN's programs open wgpu: on Windows, Direct3D 12 (unless `WGPU_BACKEND`
+/// says: what shares pictures with the switcher, the monitor and OBS, §E.27) and its
+/// shaders compiled by DXC, `dxcompiler.dll` beside the program (unless
+/// `WGPU_DX12_COMPILER` says). Without it wgpu takes FXC, which couldn't compile the
+/// SpeedHQ encoder ("unable to unroll loop"). Elsewhere `desc` as it is.
+pub fn with_idn_defaults(desc: wgpu::InstanceDescriptor) -> wgpu::InstanceDescriptor {
     #[allow(unused_mut)]
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    let mut desc = desc;
     #[cfg(windows)]
     {
         if std::env::var_os("WGPU_BACKEND").is_none() {
@@ -50,32 +57,134 @@ pub fn instance_descriptor() -> wgpu::InstanceDescriptor {
     desc
 }
 
+/// An instance from [`instance_descriptor`], on `backends` where given (OBS's interop
+/// needs one: Direct3D 12 on Windows, Vulkan on Linux).
+pub fn instance(backends: Option<wgpu::Backends>) -> wgpu::Instance {
+    let mut d = instance_descriptor();
+    if let Some(b) = backends {
+        d.backends = b;
+    }
+    wgpu::Instance::new(d)
+}
+
+/// Whether a software GPU (wgpu's fallback adapter, llvmpipe, WARP) will do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Software {
+    /// Never: no GPU without a real one.
+    #[default]
+    No,
+    /// The best adapter there is, whatever it is.
+    Allowed,
+    /// A real one first, else wgpu's software fallback (a display that must show
+    /// something).
+    Fallback,
+}
+
+/// What [`adapter`] looks for. The default: the high-performance GPU on an instance of
+/// [`instance_descriptor`], not a software one.
+#[derive(Default)]
+pub struct AdapterOpts<'a> {
+    /// The instance to look on (one a surface was made from); `None`: one of
+    /// [`instance`]`(backends)`.
+    pub instance: Option<&'a wgpu::Instance>,
+    /// Backends for the instance made here (not with `instance` given).
+    pub backends: Option<wgpu::Backends>,
+    /// A surface the adapter must be able to draw on.
+    pub surface: Option<&'a wgpu::Surface<'a>>,
+    /// Whether a software GPU will do.
+    pub software: Software,
+}
+
+/// This machine's high-performance GPU as `opts` asks; `Err` says why there is none.
+pub fn adapter(opts: &AdapterOpts<'_>) -> Result<wgpu::Adapter, String> {
+    let own;
+    let inst = match opts.instance {
+        Some(i) => i,
+        None => {
+            own = instance(opts.backends);
+            &own
+        }
+    };
+    let pick = |fallback: bool| {
+        block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: fallback,
+            compatible_surface: opts.surface,
+            ..Default::default()
+        }))
+    };
+    let found = match pick(false) {
+        Err(_) if opts.software == Software::Fallback => pick(true),
+        a => a,
+    };
+    let a = found.map_err(|e| format!("no GPU: {e}"))?;
+    let info = a.get_info();
+    if info.device_type == wgpu::DeviceType::Cpu && opts.software == Software::No {
+        return Err(format!("only a software GPU ({})", info.name));
+    }
+    Ok(a)
+}
+
+/// An adapter's name for the log: `Radeon 680M (Vulkan)`.
+pub fn adapter_name(a: &wgpu::Adapter) -> String {
+    let info = a.get_info();
+    format!("{} ({:?})", info.name, info.backend)
+}
+
+/// A device on `adapter` as `desc` asks, through [`super::request_device`] (shared
+/// memory the GPU reads where it can, [`super::import_host`]); `Err` names the adapter
+/// and why.
+pub fn open_on(
+    adapter: &wgpu::Adapter,
+    desc: &wgpu::DeviceDescriptor<'_>,
+) -> Result<GpuHandIn, String> {
+    let (device, queue) = super::request_device(adapter, desc)
+        .map_err(|e| format!("{}: {e}", adapter_name(adapter)))?;
+    Ok(GpuHandIn { device, queue })
+}
+
+/// The first error a device reported (a lost device, out of memory), kept for its owner
+/// to read: wgpu's default handler panics.
+pub type ErrorSlot = Arc<std::sync::Mutex<Option<String>>>;
+
+/// `device`'s uncaptured errors caught into a new [`ErrorSlot`] (the first kept until
+/// taken). Only for a device this program opened: a host's device keeps the host's
+/// handler.
+pub fn catch_errors(device: &wgpu::Device) -> ErrorSlot {
+    let slot = ErrorSlot::default();
+    let s = slot.clone();
+    device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+        let mut kept = s.lock().unwrap_or_else(|p| p.into_inner());
+        kept.get_or_insert_with(|| e.to_string());
+    }));
+    slot
+}
+
 /// A device on this machine's best GPU, with wgpu's default limits and features (and
 /// shared memory readable by the GPU where it can: [`super::import_host`]): Direct3D
 /// 12 on Windows (unless `WGPU_BACKEND` says), what shares pictures with the switcher, the
 /// monitor and OBS. `None` without one, or with only a software one unless `software`.
 pub fn open_device(label: &str, software: bool) -> Option<GpuHandIn> {
-    let instance = wgpu::Instance::new(instance_descriptor());
-    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
+    let a = adapter(&AdapterOpts {
+        software: if software {
+            Software::Allowed
+        } else {
+            Software::No
+        },
         ..Default::default()
-    }))
+    })
     .ok()?;
-    if adapter.get_info().device_type == wgpu::DeviceType::Cpu && !software {
-        return None;
-    }
-    let (device, queue) = super::request_device(
-        &adapter,
+    open_on(
+        &a,
         &wgpu::DeviceDescriptor {
             label: Some(label),
             // Other programs' pictures imported where the GPU can (DMA-BUF on Linux: a
             // Wayland desktop's screen share, VA-API's surfaces).
-            required_features: adapter.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
+            required_features: a.features() & wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
             ..Default::default()
         },
     )
-    .ok()?;
-    Some(GpuHandIn { device, queue })
+    .ok()
 }
 
 /// Buffers handed out (as pictures, in `Arc`s) and taken back once nothing holds them: one
@@ -208,4 +317,3 @@ impl Staging {
         Ok(true)
     }
 }
-

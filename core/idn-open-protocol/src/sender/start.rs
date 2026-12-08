@@ -136,16 +136,18 @@ impl Sender {
                     };
                     // Bounded: sessions in all and per address (each costs two threads
                     // and, once media flows, an encode).
+                    // Per address as every server counts (an IPv6 host by its /64).
+                    let key = crate::web::limits::address_key(peer.ip());
                     {
                         let mut m = by_ip.lock_ok();
                         let total: usize = m.values().sum();
-                        let mine = m.entry(peer.ip()).or_default();
+                        let mine = m.entry(key).or_default();
                         let local = total < MAX_SESSIONS
                             && *mine >= MAX_SESSIONS_PER_ADDRESS
                             && idn_common::net::path_to(peer.ip()) == idn_common::net::Path::Local;
                         if let Some(why) = session_refused(total, *mine, local) {
                             if *mine == 0 {
-                                m.remove(&peer.ip());
+                                m.remove(&key);
                             }
                             crate::log::log(&format!("receiver {peer}: refused, {why}"));
                             // The receiver told why (it said only "the source closes the
@@ -163,10 +165,10 @@ impl Sender {
                         let by_ip = by_ip.clone();
                         move || {
                             let mut m = by_ip.lock_ok();
-                            if let Some(n) = m.get_mut(&peer.ip()) {
+                            if let Some(n) = m.get_mut(&key) {
                                 *n -= 1;
                                 if *n == 0 {
-                                    m.remove(&peer.ip());
+                                    m.remove(&key);
                                 }
                             }
                         }

@@ -134,7 +134,7 @@ pub(super) fn installed_with_node(exe: &str) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.to_ascii_lowercase().starts_with("idn"));
-    let here = idn_common::supervisor::programs_dir();
+    let here = idn_common::paths::programs_dir();
     named_idn
         && here.is_some_and(|h| {
             p.parent()

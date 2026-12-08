@@ -15,7 +15,7 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.9-Beta48`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.9-Beta50`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
@@ -40,9 +40,13 @@ the protocol library itself.
 
 **In-ear mixes on phones.** The musician's phone app embeds IDN's mixing
 library, crate `idn-iem` (`media/idn-iem`): it takes the desk's IEM flow (Opus, unicast or
-multicast), mixes it by the musician's mix saved on the desk and followed live, and sends
-push-to-talk back. Rust API `idn_iem::receiver::Receiver` (`connect`, `render`,
-`set_level` …, `talk_*`, `status`, events); a C ABI for Kotlin (JNI) and Swift
+multicast) and mixes it by the musician's mix saved on the desk and followed live. Rust
+API `idn_iem::receiver::Receiver` (`connect`, `render`, `set_level` …, `status`,
+events). Push-to-talk goes through IDN Voice, not the desk: `idn_iem::talkback::Talkback`
+(`connect` with the Site Manager's `GET /api/v1/voice` answer (in-process, with or
+without the LAN API: `host::Handle::voice_info()`), an `app:voice` site token and the
+talkback channel; `talk_start`, `talk_feed` at any rate, `talk_stop`, `status`,
+events), which the desk hears as the channel's routed program input. Both have a C ABI for Kotlin (JNI) and Swift
 (`include/idn_iem.h`, built as a `cdylib` for Android or a `staticlib` for iOS with
 `cargo rustc --crate-type`). Its build targets, threads and latency budget:
 [media/idn-iem/README.md](../media/idn-iem/README.md); the protocol: spec idn-iem.md.
@@ -115,12 +119,12 @@ out.send(f)?;                  // returns at once
   follows each IDN receiver: down 4 steps when it has trouble (skipped, lost or late
   frames), up 1 step after 3 clean seconds, never below `cfg.quality_floor` (default 50).
   Below the floor frames are skipped instead. NDI receivers keep the fixed quality.
-  `idn-send --adapt --floor 60`.
+  `idn send --adapt --floor 60`.
 - **Changed regions (`regions/1`, off by default).** With `cfg.regions = true`, IDN
   receivers that also have it on get only the parts of each picture that changed: a
   lyrics slide or lower third costs about 1–2 KB per frame instead of tens, with a
   whole picture every 2 s. Receivers still get every picture whole; NDI receivers are
-  unaffected. `idn-send --regions`.
+  unaffected. `idn send --regions`.
 - **Names.** The full name `HOST (name)` must fit in 63 bytes (one DNS label;
   `api::MAX_FULL_NAME`). `Output::new` refuses a longer one, an empty one, or one with
   control characters, with an error saying how long the name may be on this host.
@@ -140,7 +144,7 @@ out.send(f)?;                  // returns at once
   sets how often the key changes, besides whenever a display leaves.
   `out.stats().mc_receivers` and `mc_key_changes` show it working. On the input side,
   `Transport::Multicast` with the link takes it; `stats().mc_rejected` above zero means
-  someone is injecting packets. `idn-send --multicast --mc-encrypted`.
+  someone is injecting packets. `idn send --multicast --mc-encrypted`.
 - **Receivers.** `out.receivers()` tells you how many are connected (useful for a "live"
   indicator).
 
@@ -208,12 +212,12 @@ loop {
   asks an IDN sender for a picture fitting inside that size (aspect kept, never scaled
   up); `input.set_max_size(Some((w, h)))` changes it live, `None` returns to full size.
   A confidence monitor or a phone saves the bandwidth and the decode. Receivers asking
-  for the same size share one encode. `idn-recv --max-size 960x540`.
+  for the same size share one encode. `idn recv --max-size 960x540`.
 - **Changed regions (`regions/1`).** `InputConfig { regions: true, .. }` takes only the
   changed parts from an IDN output that has the option on; the input pastes them into the
   previous picture and hands over whole pictures as usual. `stats().region_refreshes`
   counts the times it had to ask for a whole picture (after a lost one).
-  `idn-recv --regions`.
+  `idn recv --regions`.
 
 ## 3a. Compressed video (`codec/1`, H.264/HEVC/AV1)
 
@@ -246,10 +250,13 @@ input.codec = Some(CodecInput::new(ff, CodecUse::Prefer));
   says `H264`, `HEVC` or `AV01`. With a decoder, NDI|HX sources are decoded too.
 - **Costs.** About 7–8 ms of GPU time per 1080p frame per distinct size (receivers at
   the same size share one encoder); about 5 ms more latency than SpeedHQ.
-- **Decoding** is in software on every core by default, moving to the GPU at the next
-  keyframe if software falls behind: on an AMD APU, reading pictures back from the GPU
-  cost more than decoding them on the CPU (4K H.264: 184 pictures/s and 5 ms in
-  software, 90 and ~40 ms through the GPU). Outputs above 1080p encode four slices so
+- **Decoding** goes to the GPU's decoder first by default, then measures software on
+  every core against it on the stream's own pictures and keeps the GPU unless it falls
+  behind or costs clearly more CPU (a tenth); chosen again when the picture size changes,
+  when the GPU falls behind and every 10 minutes (a move waits for a keyframe). On an
+  AMD APU reading 4K pictures back from the GPU can cost more than decoding them on the
+  CPU (184 pictures/s and 5 ms in software, 90 and ~40 ms through the GPU): the
+  measuring finds that. Outputs above 1080p encode four slices so
   that software decoders split each picture. `IDN_DECODER=gpu|software` overrides. The
   GPU decoder is VA-API (AMD, Intel on Linux), NVDEC (NVIDIA, Linux and Windows) or
   D3D11VA (any GPU on Windows), whichever the machine has.
@@ -369,7 +376,7 @@ let input = Input::open(InputConfig { secure: Some(sc), ..InputConfig::new(name)
   devices" button that calls `sc.sticky.forget_all()` for when a device is replaced.
 - Encrypted media travels over QUIC with standard TLS 1.3, like unencrypted media but
   with real keys. If UDP is blocked, it falls back after 2 s to the encrypted control
-  connection (TCP). `input.stats().secure_fallback` tells the UI, and `idn-doctor
+  connection (TCP). `input.stats().secure_fallback` tells the UI, and `idn doctor
   --passphrase …` explains it. Media is never sent unencrypted once both sides share
   the passphrase.
 
@@ -710,11 +717,16 @@ the `idn` group, reading and writing as the owning account does:
   on sending machines (the IDN link; without it IDN devices fall back to TCP).
 - **HX PTZ cameras:** set the keyframe interval to about 1 second. A receiver that joins
   can only start at a keyframe, and these cameras don't produce one on request.
-- **Run `idn-doctor`** on the presentation server. It checks interfaces, a shared network,
+- **Run `idn doctor`** on the presentation server. It checks interfaces, a shared network,
   sources and reachability, and with `--test "HOST (name)"` it measures a stream's frame
   rate, bitrate and errors. It explains each problem in plain language. `--json` prints
   the report as JSON (alone on stdout; log and status lines go to stderr);
-  `--only network,clock,…` runs some groups.
+  `--only network,clock,…` runs some groups. `--site-manager https://HOST:PORT` (its
+  API key in `IDN_API_KEY`; `--insecure` takes its certificate unchecked, as on
+  loopback) runs the off-site checks: the public address (STUN), the port on the router
+  (mapped or forwarded), the tunnel, DDNS, the door answering a QUIC probe through the
+  public address (many routers don't loop back: a warning, not a failure), and each
+  service's way in from outside, each with what went wrong last and a fix.
 - **The same checks in your program:** `idn_open_protocol::doctor::run(&Options)` (or
   `run_with(&opts, |progress| …)` to show each check as it ends) returns a `Report` that
   serde serialises as is. Each check has a stable `id` (`doctor::ids`, e.g.
@@ -723,8 +735,13 @@ the `idn` group, reading and writing as the owning account does:
   explanation and a `fix`. `facts` holds the machine's interfaces, multicast route, the
   IDN Node, the site clock, the firewall (ufw/firewalld; Windows Firewall's profiles),
   the sources found and each media test. `Options` picks groups (`Group::Network`,
-  `Node`, `Clock`, `Firewall`, `SharedNetwork`, `Discovery`, `Media`), the time each
-  listens or waits, the sources to receive and encryption. Nothing needs a desktop.
+  `Node`, `Clock`, `Firewall`, `SharedNetwork`, `Discovery`, `OffSite`, `Media`), the
+  time each listens or waits, the sources to receive and encryption. The off-site group
+  (`off_site.*` ids, `facts.off_site`) reads the Site Manager's status from
+  `Options::site`: `SiteSource::Status(json)`, `GET /api/reach`'s answer as you have it
+  (a program embedding the Site Manager), or `SiteSource::Api { url, key, insecure }`
+  (feature `http-client`) to ask it; none given, it is skipped and says how. The door
+  probe waits `Options::door_timeout` (3 s) at each address. Nothing needs a desktop.
   The run asks the IDN Node through `Node::probe` (or the connection you pass in
   `Options::node`), which leaves your program's own Node state (its LAN certificate
   membership, its log hand-over) alone.

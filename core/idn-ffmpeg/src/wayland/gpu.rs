@@ -121,8 +121,8 @@ mod tests {
     use super::*;
 
     /// A screen's picture (RGB, as a texture) made planar on the GPU gives the samples the
-    /// CPU's conversion gives (within rounding); this GPU's import modifiers listed. Skips
-    /// without a GPU.
+    /// CPU's conversion gives (the same fixed-point arithmetic); this GPU's import
+    /// modifiers listed. Skips without a GPU.
     #[test]
     fn rgb_made_planar_on_the_gpu_as_on_the_cpu() {
         let Some(hand) = idn_open_protocol::gpu::open_device("wayland_gpu test", false) else {
@@ -195,8 +195,7 @@ mod tests {
                 .map(|(a, b)| (*a as i32 - *b as i32).abs())
                 .max()
                 .unwrap();
-            eprintln!("plane {k}: worst difference {worst}");
-            assert!(worst <= 2, "plane {k}: {worst}");
+            assert_eq!(worst, 0, "plane {k}: the CPU's samples");
         }
     }
 }

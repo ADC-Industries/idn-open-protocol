@@ -678,20 +678,17 @@ impl Listing {
                 let mut open: std::collections::VecDeque<std::net::TcpStream> = Default::default();
                 let mut swept = std::time::Instant::now();
                 while !stop.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((mut c, _)) => {
-                            let doc = listing_document(&sources.lock_ok());
-                            // A peer that doesn't read must not hold up the others.
-                            let _ = c.set_write_timeout(Some(Duration::from_secs(1)));
-                            let sent = c.write_all(doc.as_bytes()).and_then(|_| c.write_all(&[0]));
-                            if sent.is_ok() && c.set_nonblocking(true).is_ok() {
-                                if open.len() >= MAX_LISTING_OPEN {
-                                    open.pop_front();
-                                }
-                                open.push_back(c);
+                    if let Some((mut c, _)) = idn_common::net::accept_or_wait(&listener) {
+                        let doc = listing_document(&sources.lock_ok());
+                        // A peer that doesn't read must not hold up the others.
+                        let _ = c.set_write_timeout(Some(Duration::from_secs(1)));
+                        let sent = c.write_all(doc.as_bytes()).and_then(|_| c.write_all(&[0]));
+                        if sent.is_ok() && c.set_nonblocking(true).is_ok() {
+                            if open.len() >= MAX_LISTING_OPEN {
+                                open.pop_front();
                             }
+                            open.push_back(c);
                         }
-                        Err(_) => std::thread::sleep(Duration::from_millis(20)),
                     }
                     if swept.elapsed() >= Duration::from_secs(1) {
                         swept = std::time::Instant::now();

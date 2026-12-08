@@ -3,11 +3,8 @@
 //! this module both are the same: streams both ways, the peer's certificate, a close.
 
 use super::*;
-use std::future::Future as _;
 use std::net::SocketAddr;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::sync::{mpsc, oneshot};
-use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt as _, TokioAsyncReadCompatExt as _};
 
 /// How long QUIC gets to complete its handshake before TCP is tried (§E.12.8).
 pub(super) const QUIC_FIRST: Duration = Duration::from_secs(3);
@@ -51,10 +48,7 @@ pub(super) fn retire(old: Wire) {
         old.close(0, b"retired");
     });
 }
-/// How long a yamux session's close may take before the connection counts as ended.
-const MUX_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
-
-type MuxStream = Compat<yamux::Stream>;
+type MuxStream = crate::mux::Stream;
 
 /// The connection (or the stream) went away: another endpoint may still answer
 /// ([`is_closed`]).
@@ -99,7 +93,7 @@ impl Life {
 /// A stream's sending half.
 pub(super) enum Tx {
     Quic(quinn::SendStream),
-    Tcp(tokio::io::WriteHalf<MuxStream>, Arc<Life>),
+    Tcp(tokio::io::WriteHalf<MuxStream>, Arc<Life>, crate::mux::ClassHandle),
 }
 
 /// A stream's receiving half.
@@ -112,7 +106,7 @@ impl Tx {
     pub(super) async fn write_all(&mut self, b: &[u8]) -> io::Result<()> {
         match self {
             Tx::Quic(s) => Ok(s.write_all(b).await?),
-            Tx::Tcp(s, life) => life.guard(async { s.write_all(b).await.map_err(gone) }).await,
+            Tx::Tcp(s, life, _) => life.guard(async { s.write_all(b).await.map_err(gone) }).await,
         }
     }
 
@@ -120,17 +114,19 @@ impl Tx {
     pub(super) async fn finish(&mut self) -> io::Result<()> {
         match self {
             Tx::Quic(s) => s.finish().map_err(io::Error::other),
-            Tx::Tcp(s, life) => life.guard(async { s.shutdown().await.map_err(gone) }).await,
+            Tx::Tcp(s, life, _) => life.guard(async { s.shutdown().await.map_err(gone) }).await,
         }
     }
 
-    /// File streams go last on their connection (§E.12.5). yamux has no priorities: it
-    /// sends its streams' frames (16 KiB) in turn, so another stream's data waits behind a
-    /// frame or so of the file's (and what TCP already holds), not behind the file; the
-    /// cap and the slow-down for video trouble apply as over QUIC (§E.12.8).
+    /// File streams go last on their connection (§E.12.5): QUIC's priority, or over TCP
+    /// the bulk class of the session's priority writer ([`crate::mux`]); the cap and the
+    /// slow-down for video trouble apply as over QUIC (§E.12.8).
     pub(super) fn files_last(&mut self) {
-        if let Tx::Quic(s) = self {
-            let _ = s.set_priority(-1);
+        match self {
+            Tx::Quic(s) => {
+                let _ = s.set_priority(crate::mux::priority::FILES);
+            }
+            Tx::Tcp(_, _, class) => class.set(crate::mux::Class::Bulk),
         }
     }
 
@@ -391,6 +387,7 @@ fn port_of_name(name: Option<&str>) -> Option<u16> {
 /// the connection as QUIC's idle timeout does (§E.12.3, §E.12.8).
 fn tune(tcp: &tokio::net::TcpStream) {
     let _ = tcp.set_nodelay(true);
+    crate::mux::limit_unsent(tcp);
     let ka = socket2::TcpKeepalive::new()
         .with_time(KEEP_ALIVE)
         .with_interval(KEEP_ALIVE);
@@ -499,17 +496,12 @@ pub(super) async fn tcp_accept_loop(
     }
 }
 
-/// yamux over a byte stream, driven by a task of its own (as the link's WebSocket
-/// transport, idn-link.md §L.4.2): opening streams is asked of it over a channel, and
-/// streams the peer opens come out of another. Its streams' windows are yamux's 256 KiB.
+/// The connection's yamux session ([`crate::mux`], as the link's WebSocket transport,
+/// idn-link.md §L.4.2), and its life as its streams see it.
 struct Mux {
-    open: mpsc::Sender<oneshot::Sender<io::Result<yamux::Stream>>>,
-    inbound: tokio::sync::Mutex<mpsc::UnboundedReceiver<yamux::Stream>>,
+    inner: Arc<crate::mux::Mux>,
     /// Its end; one more holder per half of a stream not yet dropped.
     life: Arc<Life>,
-    /// A close was asked for.
-    closing: AtomicBool,
-    stop: Arc<tokio::sync::Notify>,
 }
 
 impl Mux {
@@ -517,113 +509,48 @@ impl Mux {
     where
         T: AsyncRead + AsyncWrite + std::marker::Send + Unpin + 'static,
     {
-        let mut cfg = yamux::Config::default();
-        cfg.set_max_num_streams(512);
-        let mut conn = yamux::Connection::new(io.compat(), cfg, mode);
-        let (open, mut open_rx) = mpsc::channel::<oneshot::Sender<io::Result<yamux::Stream>>>(64);
-        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let inner = Arc::new(crate::mux::Mux::start(io, mode));
         let life = Arc::new(Life {
             ended: AtomicBool::new(false),
             dead: tokio_util::sync::CancellationToken::new(),
             rx: AtomicU64::new(0),
         });
-        let stop = Arc::new(tokio::sync::Notify::new());
         // (Not a holder of its life: only streams' halves count as live.)
-        let (life2, dead, stop2) = (Arc::downgrade(&life), life.dead.clone(), stop.clone());
+        let (life2, dead, watch) = (Arc::downgrade(&life), life.dead.clone(), inner.clone());
         tokio::spawn(async move {
-            let mut pending: Option<oneshot::Sender<io::Result<yamux::Stream>>> = None;
-            let mut stopping = std::pin::pin!(stop2.notified());
-            let drive = std::future::poll_fn(|cx| {
-                use std::task::Poll;
-                if stopping.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(());
-                }
-                // Streams asked for.
-                loop {
-                    if pending.is_none()
-                        && let Poll::Ready(Some(tx)) = open_rx.poll_recv(cx)
-                    {
-                        pending = Some(tx);
-                    }
-                    let Some(tx) = pending.take() else { break };
-                    match conn.poll_new_outbound(cx) {
-                        Poll::Ready(r) => {
-                            let _ = tx.send(r.map_err(gone));
-                        }
-                        Poll::Pending => {
-                            pending = Some(tx);
-                            break;
-                        }
-                    }
-                }
-                // The peer's streams; this also moves every stream's bytes.
-                loop {
-                    match conn.poll_next_inbound(cx) {
-                        Poll::Ready(Some(Ok(s))) => {
-                            let _ = in_tx.send(s);
-                        }
-                        Poll::Ready(Some(Err(_))) | Poll::Ready(None) => return Poll::Ready(()),
-                        Poll::Pending => return Poll::Pending,
-                    }
-                }
-            });
-            drive.await;
+            watch.ended().await;
             if let Some(l) = life2.upgrade() {
                 l.ended.store(true, Ordering::Release);
             }
             dead.cancel();
-            // A peer that stopped reading would hold the close for ever.
-            let _ = tokio::time::timeout(
-                MUX_CLOSE_TIMEOUT,
-                std::future::poll_fn(|cx| conn.poll_close(cx)),
-            )
-            .await;
         });
-        Mux {
-            open,
-            inbound: tokio::sync::Mutex::new(in_rx),
-            life,
-            closing: AtomicBool::new(false),
-            stop,
-        }
+        Mux { inner, life }
     }
 
-    fn halves(&self, s: yamux::Stream) -> (Tx, Rx) {
-        let (r, w) = tokio::io::split(s.compat());
+    fn halves(&self, s: crate::mux::MuxStream) -> (Tx, Rx) {
+        let (r, w) = tokio::io::split(s.stream);
         (
-            Tx::Tcp(w, self.life.clone()),
+            Tx::Tcp(w, self.life.clone(), s.class),
             Rx::Tcp(r, self.life.clone()),
         )
     }
 
     async fn open(&self) -> io::Result<(Tx, Rx)> {
-        let (tx, rx) = oneshot::channel();
-        self.open
-            .send(tx)
-            .await
-            .map_err(|_| gone("the connection ended"))?;
-        let s = rx.await.map_err(|_| gone("the connection ended"))??;
+        let s = self.inner.open().await.map_err(gone)?;
         Ok(self.halves(s))
     }
 
     async fn accept(&self) -> io::Result<(Tx, Rx)> {
-        let s = self
-            .inbound
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or_else(|| gone("the connection ended"))?;
+        let s = self.inner.accept().await.map_err(gone)?;
         Ok(self.halves(s))
     }
 
     fn is_open(&self) -> bool {
-        !self.closing.load(Ordering::Relaxed) && !self.life.ended.load(Ordering::Relaxed)
+        self.inner.is_open() && !self.life.ended.load(Ordering::Relaxed)
     }
 
     fn close(&self) {
-        self.closing.store(true, Ordering::Relaxed);
-        self.stop.notify_one();
+        self.inner.close();
     }
 }
 

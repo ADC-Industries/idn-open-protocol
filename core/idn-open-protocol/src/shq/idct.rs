@@ -77,8 +77,7 @@ pub fn idct_precision() -> Precision {
     static ENV: OnceLock<Option<Precision>> = OnceLock::new();
     of_code(PROGRAM.load(Ordering::Relaxed))
         .or(*ENV.get_or_init(|| {
-            std::env::var("IDN_CPU_IDCT")
-                .ok()
+            idn_common::switches::value("IDN_CPU_IDCT")
                 .and_then(|v| Precision::from_setting(v.trim()))
         }))
         .or_else(machine_precision)

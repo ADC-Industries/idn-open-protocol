@@ -939,10 +939,7 @@ pub fn idn_asio_new_instance(instance: &str) -> *mut c_void {
     // (A panic kept inside: unwinding out of an extern function aborts the host.)
     std::panic::catch_unwind(|| {
         // The IDN state folder (on Windows %LOCALAPPDATA%\idn-open-protocol, as the mixer's).
-        let dir = idn_open_protocol::link::LinkConfig::default_dir().or_else(|| {
-            std::env::var_os("LOCALAPPDATA")
-                .map(|d| std::path::PathBuf::from(d).join("idn-open-protocol"))
-        });
+        let dir = Some(idn_common::paths::state_dir_or_temp());
         Box::into_raw(Box::new(Driver::new(Config::load_instance(
             dir.as_deref(),
             &program_name(),

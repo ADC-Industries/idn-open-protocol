@@ -261,6 +261,9 @@ type ClockSlot = (
     Option<String>,
 );
 
+/// Makes the Node's status as its panel gives it (`NodeStatus` as JSON).
+pub type StatusJson = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
+
 /// The Node.
 pub struct NodeCore {
     dir: PathBuf,
@@ -368,6 +371,13 @@ pub struct NodeCore {
     on_leave: Mutex<Option<crate::link::sites::OnLeave>>,
     /// Reads the link's state (its slot, connected or not; §N.43.1), once the link started.
     link_state: Mutex<Option<crate::link::sites::LinkState>>,
+    /// Reads the link client's whole status (the status's `link`), once the link started.
+    link_status: Mutex<Option<crate::link::sites::LinkStatus>>,
+    /// Joins a site by token through the link, once the link started.
+    token_join: Mutex<Option<crate::link::sites::TokenJoin>>,
+    /// Makes the status as the panel gives it (`NodeStatus` as JSON), once the panel runs:
+    /// the local API's `GET /status` answers it (§N.46).
+    status_json: Mutex<Option<StatusJson>>,
     /// Remote support (§N.48), once the link's modules run: remote-support requests over
     /// the trust connection go to it (idn-site-manager.md §SM.10.7).
     remote_support: Mutex<Option<std::sync::Weak<crate::link::remote::Remote>>>,

@@ -56,6 +56,36 @@ impl Linked {
     }
 }
 
+/// A machine revoked by fingerprint, as `(fingerprint, by)`: `Ok(false)` for no such
+/// machine. The link component's (`SiteManager::revoke_machine`) when it runs.
+pub(crate) type Revoker = Arc<dyn Fn(&str, &str) -> std::io::Result<bool> + Send + Sync>;
+
+/// A machine revoked on the site authority alone (no link component): the one rule the
+/// link's revoke follows too (§SM.4.5). A machine the site CA ever enrolled (one that
+/// left the site with its certificates withdrawn included), else no such machine
+/// (`Ok(false)`): its certificate revoked if it holds one, and its fingerprint denied, so
+/// no join by passphrase, code, approval or token lets it back in. The site CA's lists
+/// are sent to the store's copy of the folder (`dir`) at once: a container replaced within
+/// the sync must not trust it.
+pub(crate) fn revoke_on_authority(
+    a: &idn_open_protocol::trust::Authority,
+    dir: &std::path::Path,
+    fp: &str,
+) -> std::io::Result<bool> {
+    let known = a.devices().iter().any(|d| d.fingerprint == fp) || a.ever_enrolled(fp);
+    if !known {
+        return Ok(false);
+    }
+    match a.revoke(fp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    a.deny_fingerprints(&[fp.to_owned()])?;
+    crate::files::changed(dir);
+    Ok(true)
+}
+
 /// The `health/` values a Node's report carries (idn-node.md §N.11.2:
 /// `<health><value name value time_ms/>…</health>`, `value` JSON), by name as a topic's
 /// levels, as the link's are kept.
@@ -157,8 +187,14 @@ mod tests {
             ..Default::default()
         };
         let v = values_of(Some(&r), Some(&link));
-        assert_eq!(v["health/cpu_percent"]["value"], 12.5, "the report's is newer");
-        assert_eq!(v["health/volume/C/free_bytes"]["value"], 900, "the link's is newer");
+        assert_eq!(
+            v["health/cpu_percent"]["value"], 12.5,
+            "the report's is newer"
+        );
+        assert_eq!(
+            v["health/volume/C/free_bytes"]["value"], 900,
+            "the link's is newer"
+        );
         // A name's levels as the link keeps them (§SM.6.6).
         assert_eq!(v["health/process/a%2Bb"]["value"], true);
         let h = under(&v, "health");

@@ -168,8 +168,9 @@ protocol on UDP 10023, from public documentation only.
 - Mixes kept with the desk (`settings.iem_mixes`): `iem_mix_add` (answers the id),
   `iem_mix` (partial), `iem_mix_delete`; an `iem:<mix>` token changes that mix alone and
   sees the IEM channels and its mix. Snapshots hold them with `include_iem`.
-- Talkback: 16 desk inputs after the routed ones, one per mix; a phone's push-to-talk
-  plays there.
+- Phones talk back through IDN Voice (a talkback channel, idn-iem.md), not the flow:
+  route the channel's program output to a desk input. While someone talks, that input's
+  name says who ("Voice: Alice, Bob") and `input_sources[n].talkers` lists them.
 - `send {n, bus, level?, on?, pan?, pre?}`: one channel's send into one aux bus.
 - Meters for the phones (idn-iem.md §I.7.1): a push channel that subscribes to
   `iem_meters` gets `{"type": "iem_meters", "seq", "ch": {"<id>": [peak_db, rms_db]}}`,
@@ -177,8 +178,8 @@ protocol on UDP 10023, from public documentation only.
   measured only while a phone reads them. The rate is `desk {"iem_meter_hz": n}`: 0, 1,
   2, 4, 5, 10 or 20 a second (default 10; 0 sends none to any phone). The phone's side is
   idn-iem's `Receiver::set_meters` / `meters`.
-- Code: `iem.rs` (mixes, the channel list), `engine/iem_link.rs` (the flow, sessions,
-  talkback), `engine/iem_api.rs` (commands, description, state).
+- Code: `iem.rs` (mixes, the channel list), `engine/iem_link.rs` (the flow, sessions),
+  `engine/iem_api.rs` (commands, description, state).
 
 ## Plugins
 

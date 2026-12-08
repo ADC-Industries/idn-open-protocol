@@ -1,24 +1,27 @@
 //! Screens (spec/extensions/idn-display.md §D.3): an output of the switcher full screen on
-//! a display of its machine — a projector, a confidence monitor — each through its own
-//! `idn-display` process (next to this program), started again if it stops.
+//! a display of its machine — a projector, a confidence monitor. The machine's display
+//! service (§D.8, `idn-display --service`, run by the IDN Node) drives the screens: the
+//! switcher sets each screen's feed to the output and its sound, through the service's
+//! API on this machine, so one program owns the screens (with no desktop on Linux, it
+//! holds the cards and leases each screen's connector). The virtual camera (`vcam`, a
+//! webcam for Zoom, Teams, browsers, §D.5) isn't a screen: its own `idn-display`, kept
+//! running by the shared rules (`idn_common::supervisor`).
 
-use idn_common::backoff::Backoff;
-use idn_common::cmd::RunWithin as _;
+use idn_common::supervisor::{ChildSpec, Keeper};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 /// One screen and what it shows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
-    /// The screen: its number from 1 or name (`--list-screens`), `kms:CONNECTOR` for a
-    /// display with no desktop on Linux, or `vcam`: the virtual camera (a webcam).
+    /// The screen: its number from 1 or name (as the display service lists them),
+    /// `kms:CONNECTOR` for a display with no desktop on Linux (the connector's name), or
+    /// `vcam`: the virtual camera (a webcam).
     pub screen: String,
     /// The output's full name (`HOST (Switcher)`), as [`crate::Switcher::outputs`] gives it.
     pub output: String,
@@ -38,68 +41,156 @@ impl Screen {
             audio: v["audio"].as_str().map(str::to_owned),
         })
     }
+
+    /// The screen as the display service's API names it (`ScreenRef`): its number, or
+    /// its name.
+    fn service_ref(&self) -> Value {
+        let s = self.screen.strip_prefix("kms:").unwrap_or(&self.screen);
+        match s.parse::<u64>() {
+            Ok(n) if !self.screen.starts_with("kms:") => json!(n),
+            _ => json!(s),
+        }
+    }
+
+    /// The display service's sound setting for it (`device` null: no sound).
+    fn service_audio(&self) -> Value {
+        let device = self
+            .audio
+            .as_deref()
+            .map(|a| if a.is_empty() { "default" } else { a });
+        json!({"device": device, "channels": [0, 1], "volume_db": 0.0, "mute": false})
+    }
+
+    fn is_vcam(&self) -> bool {
+        self.screen == VCAM
+    }
 }
+
+/// The virtual camera's screen name.
+const VCAM: &str = "vcam";
+/// How often the screens are brought in line with the display service (and its state
+/// read for the status).
+const TEND_EVERY: Duration = Duration::from_secs(2);
+/// The longest one call to the display service may take.
+const CALL_WAIT: Duration = Duration::from_secs(3);
+/// The header a change to the display service carries (§D.8.3).
+const DISPLAY_HEADER: &str = "X-IDN-Display";
+/// The display service isn't answering: said in each screen's status.
+const NO_SERVICE: &str =
+    "the display service isn't running on this machine (the IDN Node runs it: turn on Displays)";
 
 /// Where an output is on this machine, by its full name (`None`: not here now).
 pub type Resolve = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-struct Running {
-    child: Child,
-    /// Its standard input, held open: when this process ends, however it ends, the pipe
-    /// closes and the display stops (`--parent-pipe`).
-    _pipe: Option<std::process::ChildStdin>,
-    /// What it was started with (the screen, the output's address, the sound card).
+/// The virtual camera's program, and what it was started with.
+struct Vcam {
+    keeper: Keeper,
     with: (Screen, String),
-    /// Its last line on standard error.
-    said: Arc<Mutex<String>>,
-    /// When it was started.
-    started: Instant,
 }
 
 struct Inner {
     exe: PathBuf,
     resolve: Resolve,
     want: Mutex<Vec<Screen>>,
-    running: Mutex<BTreeMap<String, Running>>,
-    /// When each screen's last start failed, how long it waits before trying again, and
-    /// why.
-    failed: Mutex<BTreeMap<String, (Instant, Duration, String)>>,
-    /// Each screen's waits before a start again: 3 s, growing while its display keeps
-    /// stopping; back to 3 s after a display that ran a minute (locked after `failed`).
-    waits: Mutex<BTreeMap<String, Backoff>>,
+    /// The screens this switcher gave a feed (by `screen`), and what: cleared when no
+    /// longer wanted.
+    ours: Mutex<BTreeMap<String, Screen>>,
+    /// The display service's state as last read (`Err`: why it couldn't be).
+    service: Mutex<Result<Value, String>>,
+    /// Each screen's last failed call, by `screen`.
+    errors: Mutex<BTreeMap<String, String>>,
+    vcam: Mutex<Option<Vcam>>,
     stop: AtomicBool,
+    wake: (Mutex<bool>, Condvar),
 }
 
-/// The screens, kept showing what they were given; stops their processes when dropped.
+/// The screens, kept showing what they were given; their feeds cleared when dropped.
 pub struct Displays {
     inner: Arc<Inner>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 /// `idn-display` in IDN's programs folder (this program's, or the one a program hosting
-/// IDN set).
+/// IDN set), else on the `PATH`.
 pub fn display_exe() -> PathBuf {
-    let name = if cfg!(windows) {
-        "idn-display.exe"
-    } else {
-        "idn-display"
-    };
-    idn_common::supervisor::programs_dir()
-        .map(|d| d.join(name))
-        .unwrap_or_else(|| name.into())
+    idn_common::paths::program_or_name("idn-display")
+}
+
+/// The display service's API on this machine.
+fn service_url(path: &str) -> String {
+    format!(
+        "http://127.0.0.1:{}/api/v1/{path}",
+        idn_common::ports::DISPLAY
+    )
+}
+
+/// `GET /api/v1/state` of the display service.
+fn service_state() -> Result<Value, String> {
+    let (code, body) = idn_open_protocol::web::httpc::request(
+        "GET",
+        &service_url("state"),
+        &[],
+        None,
+        false,
+        CALL_WAIT,
+    )
+    .map_err(|_| NO_SERVICE.to_owned())?;
+    if code != 200 {
+        return Err(format!("the display service answered {code}"));
+    }
+    serde_json::from_slice(&body).map_err(|_| "the display service's state can't be read".into())
+}
+
+/// `POST /api/v1/<cmd>` to the display service.
+fn service_call(cmd: &str, body: &Value) -> Result<(), String> {
+    let headers = [
+        (DISPLAY_HEADER.to_owned(), "1".to_owned()),
+        ("Content-Type".to_owned(), "application/json".to_owned()),
+    ];
+    let (code, answer) = idn_open_protocol::web::httpc::request(
+        "POST",
+        &service_url(cmd),
+        &headers,
+        Some(body.to_string().as_bytes()),
+        false,
+        CALL_WAIT,
+    )
+    .map_err(|_| NO_SERVICE.to_owned())?;
+    if (200..300).contains(&code) {
+        return Ok(());
+    }
+    let why = serde_json::from_slice::<Value>(&answer)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("answered {code}"));
+    Err(format!("the display service: {why}"))
+}
+
+/// The display service's screen for `s`, in its state.
+fn service_screen<'a>(state: &'a Value, s: &Screen) -> Option<&'a Value> {
+    let list = state["screens"].as_array()?;
+    match s.service_ref() {
+        Value::Number(n) => list
+            .iter()
+            .find(|x| x["listed"]["number"].as_u64() == n.as_u64()),
+        r => list.iter().find(|x| x["id"] == r),
+    }
 }
 
 impl Displays {
-    /// Starts looking after the screens; `resolve` finds an output's address.
+    /// Starts looking after the screens; `resolve` finds an output's address (for the
+    /// virtual camera, and to say an output isn't here).
     pub fn start(exe: PathBuf, resolve: Resolve) -> Displays {
         let inner = Arc::new(Inner {
             exe,
             resolve,
             want: Mutex::new(Vec::new()),
-            running: Mutex::new(BTreeMap::new()),
-            failed: Mutex::new(BTreeMap::new()),
-            waits: Mutex::new(BTreeMap::new()),
+            ours: Mutex::new(BTreeMap::new()),
+            service: Mutex::new(Err(NO_SERVICE.to_owned())),
+            errors: Mutex::new(BTreeMap::new()),
+            vcam: Mutex::new(None),
             stop: AtomicBool::new(false),
+            wake: (Mutex::new(false), Condvar::new()),
         });
         let thread = {
             let inner = inner.clone();
@@ -108,7 +199,12 @@ impl Displays {
                 .spawn(move || {
                     while !inner.stop.load(Ordering::Relaxed) {
                         tend(&inner);
-                        std::thread::sleep(Duration::from_millis(500));
+                        let (m, cv) = &inner.wake;
+                        let g = m.lock_ok();
+                        let (mut g, _) = cv
+                            .wait_timeout_while(g, TEND_EVERY, |woken| !*woken)
+                            .unwrap_or_else(|e| e.into_inner());
+                        *g = false;
                     }
                 })
                 .expect("a thread")
@@ -119,43 +215,65 @@ impl Displays {
         }
     }
 
-    /// What the screens show from now on (one entry a screen; screens not named go dark).
+    /// What the screens show from now on (one entry a screen; screens not named go back
+    /// to what the display service shows with no feed).
     pub fn set(&self, mut screens: Vec<Screen>) {
         let mut seen = std::collections::BTreeSet::new();
         screens.retain(|s| seen.insert(s.screen.clone()));
         *self.inner.want.lock_ok() = screens;
-        self.inner.failed.lock_ok().clear();
-        self.inner.waits.lock_ok().clear();
-        tend(&self.inner);
+        self.inner.errors.lock_ok().clear();
+        let (m, cv) = &self.inner.wake;
+        *m.lock_ok() = true;
+        cv.notify_all();
     }
 
     pub fn screens(&self) -> Vec<Screen> {
         self.inner.want.lock_ok().clone()
     }
 
-    /// Each screen given an output: whether its display runs, and what went wrong.
+    /// Each screen given an output: whether it shows now, and what went wrong.
     pub fn status(&self) -> Value {
-        let running = self.inner.running.lock_ok();
-        let failed = self.inner.failed.lock_ok();
+        let service = self.inner.service.lock_ok().clone();
+        let errors = self.inner.errors.lock_ok().clone();
+        let vcam_up = self.inner.vcam.lock_ok().as_ref().map(|v| v.keeper.state());
         Value::Array(
             self.inner
                 .want
                 .lock_ok()
                 .iter()
                 .map(|s| {
-                    let r = running.get(&s.screen);
-                    let error = failed
+                    let here = (self.inner.resolve)(&s.output).is_some();
+                    let (running, why) = if s.is_vcam() {
+                        match &vcam_up {
+                            Some(st) => (st.up, (!st.up).then(|| st.line.clone())),
+                            None => (false, None),
+                        }
+                    } else {
+                        match &service {
+                            Err(e) => (false, Some(e.clone())),
+                            Ok(state) => match service_screen(state, s) {
+                                None => (false, Some("no such screen on this machine".to_owned())),
+                                Some(x) => {
+                                    let running = x["running"].as_bool().unwrap_or(false);
+                                    let why = [&x["error"], &x["status"]["reason"]]
+                                        .into_iter()
+                                        .filter_map(|v| v.as_str())
+                                        .find(|e| !e.is_empty())
+                                        .map(str::to_owned);
+                                    (running, why.filter(|_| !running))
+                                }
+                            },
+                        }
+                    };
+                    let error = errors
                         .get(&s.screen)
-                        .map(|(_, _, e)| e.clone())
-                        .or_else(|| {
-                            (self.inner.resolve)(&s.output)
-                                .is_none()
-                                .then(|| "the output isn't here now".to_owned())
-                        })
+                        .cloned()
+                        .or_else(|| (!here).then(|| "the output isn't here now".to_owned()))
+                        .or(why)
                         .unwrap_or_default();
                     json!({
                         "screen": s.screen, "output": s.output, "audio": s.audio,
-                        "running": r.is_some(),
+                        "running": running,
                         "error": error,
                     })
                 })
@@ -163,170 +281,181 @@ impl Displays {
         )
     }
 
-    /// The machine's screens, as `idn-display --list-screens` reports them.
+    /// The machine's screens as the display service lists them (as `idn-display
+    /// --list-screens` gives them: `{"screens": [{"screen", "name", "width", "height",
+    /// "refresh_mhz", "x", "y", "modes"}]}`), and the virtual camera.
     pub fn list(&self) -> Result<Value, String> {
-        let out = Command::new(&self.inner.exe)
-            .arg("--list-screens")
-            .stderr(Stdio::null())
-            .output_within(std::time::Duration::from_secs(10))
-            .map_err(|e| format!("{}: {e}", self.inner.exe.display()))?;
-        serde_json::from_slice(&out.stdout).map_err(|_| "idn-display listed no screens".into())
+        let state = service_state()?;
+        let screens: Vec<Value> = state["screens"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| {
+                let l = x.get("listed").filter(|l| l.is_object())?;
+                Some(json!({
+                    "screen": l["number"], "name": x["id"],
+                    "width": l["width"], "height": l["height"],
+                    "refresh_mhz": (l["refresh_hz"].as_f64().unwrap_or(0.0) * 1000.0).round(),
+                    "x": l["x"], "y": l["y"], "modes": l["modes"],
+                }))
+            })
+            .collect();
+        Ok(json!({"screens": screens, "vcam": VCAM}))
     }
 }
 
-/// Brings the processes in line with what is wanted: stops those no longer wanted or
-/// changed, starts those missing (not within the screen's wait after a failed start: 3 s,
-/// growing to a minute).
+/// Brings the screens in line with what is wanted: the display service's feeds and sound,
+/// the virtual camera's program.
 fn tend(inner: &Inner) {
     let want = inner.want.lock_ok().clone();
-    let mut running = inner.running.lock_ok();
-    let mut failed = inner.failed.lock_ok();
-    let mut waits = inner.waits.lock_ok();
-    let mut wait_for = |screen: &str, ran: Option<Duration>| {
-        let b = waits
-            .entry(screen.to_owned())
-            .or_insert_with(screen_backoff);
-        if ran.is_some_and(|r| r >= STEADY) {
-            b.reset();
-        }
-        b.next()
-    };
-    // Ended by themselves: their last words are why.
-    let ended: Vec<String> = running
-        .iter_mut()
-        .filter_map(|(k, r)| r.child.try_wait().ok().flatten().map(|_| k.clone()))
-        .collect();
-    for k in ended {
-        if let Some(r) = running.remove(&k) {
-            let said = r.said.lock_ok().clone();
-            let wait = wait_for(&k, Some(r.started.elapsed()));
-            failed.insert(
-                k,
-                (
-                    Instant::now(),
-                    wait,
-                    if said.is_empty() {
-                        "the display stopped".into()
-                    } else {
-                        said
-                    },
-                ),
-            );
-        }
-    }
-    for s in &want {
-        let address = (inner.resolve)(&s.output);
-        let current = running.get(&s.screen).map(|r| &r.with);
-        let wanted = address.clone().map(|a| (s.clone(), a));
-        if current == wanted.as_ref() {
-            continue;
-        }
-        if let Some(mut r) = running.remove(&s.screen) {
-            let _ = r.child.kill();
-            let _ = r.child.wait();
-        }
-        let Some((s, address)) = wanted else {
-            continue;
-        };
-        if failed
-            .get(&s.screen)
-            .is_some_and(|(t, w, _)| t.elapsed() < *w)
-        {
-            continue;
-        }
-        let mut cmd = Command::new(&inner.exe);
-        cmd.arg(&address)
-            .arg("--parent-pipe")
-            .arg("--name")
-            .arg(format!("Screen {}", s.screen));
-        match s.screen.strip_prefix("kms:") {
-            Some(c) => cmd.arg("--kms").arg(c),
-            // A webcam for Zoom, Teams, browsers (idn-display §D.5).
-            None if s.screen == "vcam" => cmd.arg("--virtual-camera"),
-            None => cmd.arg("--screen").arg(&s.screen),
-        };
-        if let Some(a) = &s.audio {
-            cmd.arg("--audio")
-                .arg(if a.is_empty() { "default" } else { a });
-        }
-        match cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(mut child) => {
-                let pipe = child.stdin.take();
-                let said = Arc::new(Mutex::new(String::new()));
-                if let Some(err) = child.stderr.take() {
-                    let said = said.clone();
-                    std::thread::spawn(move || {
-                        for line in BufReader::new(err).lines().map_while(Result::ok) {
-                            if let Some(l) = line.strip_prefix("idn-display: ") {
-                                *said.lock_ok() = l.to_owned();
-                            }
-                        }
-                    });
+    tend_vcam(inner, want.iter().find(|s| s.is_vcam()));
+    let state = service_state();
+    // (The calls made with no lock held: the status reads these meanwhile.)
+    let mut failed = BTreeMap::new();
+    if let Ok(state) = &state {
+        let mut fed = Vec::new();
+        for s in want.iter().filter(|s| !s.is_vcam()) {
+            let now = service_screen(state, s);
+            let mut done = Ok(());
+            if now.is_none_or(|x| x["feed"].as_str() != Some(s.output.as_str())) {
+                done = service_call(
+                    "feed",
+                    &json!({"screen": s.service_ref(), "source": s.output}),
+                );
+            }
+            let audio = s.service_audio();
+            if done.is_ok()
+                && now.is_none_or(|x| x["settings"]["audio"]["device"] != audio["device"])
+            {
+                done = service_call(
+                    "settings",
+                    &json!({"screen": s.service_ref(), "audio": audio}),
+                );
+            }
+            match done {
+                Ok(()) => fed.push(s.clone()),
+                Err(e) => {
+                    failed.insert(s.screen.clone(), e);
                 }
-                failed.remove(&s.screen);
-                running.insert(
-                    s.screen.clone(),
-                    Running {
-                        child,
-                        _pipe: pipe,
-                        with: (s, address),
-                        said,
-                        started: Instant::now(),
-                    },
-                );
-            }
-            Err(e) => {
-                let wait = wait_for(&s.screen, None);
-                failed.insert(
-                    s.screen.clone(),
-                    (
-                        Instant::now(),
-                        wait,
-                        format!("{}: {e}", inner.exe.display()),
-                    ),
-                );
             }
         }
-    }
-    // Screens no longer wanted go dark.
-    let gone: Vec<String> = running
-        .keys()
-        .filter(|k| !want.iter().any(|s| &s.screen == *k))
-        .cloned()
-        .collect();
-    for k in gone {
-        if let Some(mut r) = running.remove(&k) {
-            let _ = r.child.kill();
-            let _ = r.child.wait();
+        // Screens no longer wanted: their feed cleared (the service's own idle picture).
+        let gone: Vec<Screen> = inner
+            .ours
+            .lock_ok()
+            .values()
+            .filter(|o| !want.iter().any(|s| s.screen == o.screen))
+            .cloned()
+            .collect();
+        let cleared: Vec<String> = gone
+            .into_iter()
+            .filter(|o| {
+                service_call("feed", &json!({"screen": o.service_ref(), "source": ""})).is_ok()
+            })
+            .map(|o| o.screen)
+            .collect();
+        let mut ours = inner.ours.lock_ok();
+        for k in cleared {
+            ours.remove(&k);
+        }
+        for s in fed {
+            ours.insert(s.screen.clone(), s);
         }
     }
-    failed.retain(|k, _| want.iter().any(|s| &s.screen == k));
-    waits.retain(|k, _| want.iter().any(|s| &s.screen == k));
+    *inner.errors.lock_ok() = failed;
+    *inner.service.lock_ok() = state;
 }
 
-/// A display that ran this long before it stopped was working: its next wait is the
-/// first again.
-const STEADY: Duration = Duration::from_secs(60);
-
-/// A screen's waits before its display is started again: 3 s, doubling, up to a minute.
-fn screen_backoff() -> Backoff {
-    Backoff::new(Duration::from_secs(3), Duration::from_secs(60))
+/// The virtual camera: its program kept running with the output's address and sound;
+/// stopped when not wanted, started again when changed.
+fn tend_vcam(inner: &Inner, want: Option<&Screen>) {
+    let wanted = want.and_then(|s| Some((s.clone(), (inner.resolve)(&s.output)?)));
+    let mut vcam = inner.vcam.lock_ok();
+    if vcam.as_ref().map(|v| &v.with) == wanted.as_ref() {
+        return;
+    }
+    // The old program ended first (its goodbye waited for): a camera device that takes
+    // one writer is free for the new one.
+    if let Some(old) = vcam.take() {
+        old.keeper.stop();
+    }
+    *vcam = wanted.map(|(s, address)| {
+        let mut args = vec![
+            address.clone(),
+            "--parent-pipe".to_owned(),
+            "--name".to_owned(),
+            format!("Screen {}", s.screen),
+            "--virtual-camera".to_owned(),
+        ];
+        if let Some(a) = &s.audio {
+            args.extend([
+                "--audio".to_owned(),
+                if a.is_empty() { "default" } else { a }.to_owned(),
+            ]);
+        }
+        Vcam {
+            keeper: Keeper::start(
+                ChildSpec::new(&inner.exe)
+                    .args(args)
+                    .stdin_goodbye(Duration::from_secs(1))
+                    .log_as("switcher: virtual camera"),
+            ),
+            with: (s, address),
+        }
+    });
 }
 
 impl Drop for Displays {
     fn drop(&mut self) {
         self.inner.stop.store(true, Ordering::Relaxed);
+        {
+            let (m, cv) = &self.inner.wake;
+            *m.lock_ok() = true;
+            cv.notify_all();
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        for (_, mut r) in std::mem::take(&mut *self.inner.running.lock_ok()) {
-            let _ = r.child.kill();
-            let _ = r.child.wait();
+        // The screens this switcher fed go back to the service's idle picture.
+        for o in std::mem::take(&mut *self.inner.ours.lock_ok()).into_values() {
+            let _ = service_call("feed", &json!({"screen": o.service_ref(), "source": ""}));
         }
+        self.inner.vcam.lock_ok().take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screens_are_named_as_the_display_service_takes_them() {
+        let s = |screen: &str| Screen {
+            screen: screen.into(),
+            output: "H (Switcher)".into(),
+            audio: None,
+        };
+        assert_eq!(s("2").service_ref(), json!(2));
+        assert_eq!(s("DP-2").service_ref(), json!("DP-2"));
+        assert_eq!(s("kms:HDMI-A-1").service_ref(), json!("HDMI-A-1"));
+        assert_eq!(s("kms:1").service_ref(), json!("1"));
+        assert_eq!(s("1").service_audio()["device"], Value::Null);
+        let mut a = s("1");
+        a.audio = Some(String::new());
+        assert_eq!(a.service_audio()["device"], "default");
+        let state = json!({"screens": [
+            {"id": "DP-2", "listed": {"number": 1}, "feed": ""},
+            {"id": "HDMI-A-1", "listed": {"number": 2}, "feed": "H (Switcher)"}
+        ]});
+        assert_eq!(service_screen(&state, &s("2")).unwrap()["id"], "HDMI-A-1");
+        assert_eq!(
+            service_screen(&state, &s("DP-2")).unwrap()["listed"]["number"],
+            1
+        );
+        assert_eq!(
+            service_screen(&state, &s("kms:HDMI-A-1")).unwrap()["feed"],
+            "H (Switcher)"
+        );
+        assert!(service_screen(&state, &s("3")).is_none());
     }
 }

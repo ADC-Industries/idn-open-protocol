@@ -90,10 +90,10 @@ const USAGE: &str = "usage: idn-codec probe\n\
      \x20      idn-codec ingest URL [--name NAME] [--port P] [--no-pass-through] [--timeout S] [--seconds S] [--no-mdns] [--no-node]\n\
      \x20                     [--status (a `status {json}` line on stderr each second)] [--parent-pipe (stop when standard input closes)]\n\
      \x20                     (URL: srt://:9000?mode=listener, srt://HOST:PORT, rist://…, rtsp://camera/…, rtmp://…, udp://@:5000)\n\
-     \x20      idn-codec link (serve [--port P (29205)] | connect HOST[:PORT]) [--limit MBIT/S (40)] [--groups G,G]\n\
-     \x20                     [--mbps M (for 1080p)] [--codec h264|hevc] [--sound auto|pcm|opus] [--discovery-server HOST] [--seconds S]\n\
+     \x20      idn-codec link (serve [--local 127.0.0.1:PORT] | connect [--via 127.0.0.1:PORT]) [--limit MBIT/S (40)] [--groups G,G]\n\
+     \x20                     [--mbps M (for 1080p)] [--codec h264|hevc] [--sound auto|pcm|opus] [--direct MBPS|off] [--discovery-server HOST] [--seconds S]\n\
      \x20                     [--trust-dir DIR --name NAME [--site-server HOST (the authority's; default --discovery-server)]] [--no-node]\n\
-     \x20                     serve: [--trust-upstream HOST[:PORT] (the site authority, default the Discovery Server)]\n\
+     \x20                     (started by the Site Manager (serve) or the IDN Node (connect): IDN_SITE_LINK_TOKEN, IDN_SITE_LINK_RELAY)\n\
      \x20                     connect: [--campus-server PORT|off (the campus's Discovery Server; default 5959)]\n\
      \x20      idn-codec convert IN OUT.mp4 [--fps N|N/D] [--max WxH] [--deinterlace auto|on|off] [--cpu] [--codec h264|hevc]\n\
      \x20                     [--kbps K (video; default by size and rate)] [--audio-kbps K (192)] [--audio-rate 44100|48000|96000 (48000)]\n\

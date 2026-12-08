@@ -29,18 +29,13 @@ pub fn pack_yuyv(planes: &[Plane], w: usize, h: usize) -> Vec<u8> {
         _ => return out,
     };
     // Where it goes: as large as fits.
-    let k = (w as f64 / y.width as f64).min(h as f64 / y.height as f64);
-    let (fw, fh) = (
-        ((y.width as f64 * k) as usize).min(w),
-        ((y.height as f64 * k) as usize).min(h),
-    );
-    let (ox, oy) = (((w - fw) / 2) & !1, (h - fh) / 2);
-    for row in 0..fh {
-        let sy = row * y.height / fh;
+    let lb = idn_open_protocol::scale::Letterbox::fit(y.width, y.height, w, h);
+    for row in 0..lb.h {
+        let sy = lb.src_y(row);
         let cy = sy * cb.height / y.height;
-        let line = &mut out[((oy + row) * w + ox) * 2..];
-        for col in 0..fw {
-            let sx = col * y.width / fw;
+        let line = &mut out[((lb.y + row) * w + lb.x) * 2..];
+        for col in 0..lb.w {
+            let sx = lb.src_x(col);
             line[col * 2] = y.data[sy * y.width + sx];
             // Chroma once a pair, from the pair's first pixel.
             if col % 2 == 0 {

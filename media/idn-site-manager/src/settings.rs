@@ -338,30 +338,28 @@ const GROUPS: &[G] = &[
     G {
         g: "sitelink",
         title: "Link to another location",
-        hint: "One gateway per site; remote sites give its address.",
+        hint: "A remote site's machine linking it to this site through the Site Manager.",
         fields: &[
             sel(
                 "sitelink.mode",
                 "Mode",
                 &[
                     ("", "Off"),
-                    ("gateway", "This site\u{2019}s gateway"),
                     ("remote", "A remote site"),
                 ],
             ),
-            ph(
-                "sitelink.address",
-                Text,
-                "The main site\u{2019}s address",
-                "church.example.org",
-            ),
-            nr("sitelink.port", "UDP port", "29205", 1, 65535),
             nr("sitelink.limit", "Limit each way, Mbit/s", "40", 1, 10000),
             ph("sitelink.groups", Text, "Groups", "all"),
             sel(
                 "sitelink.sound",
                 "Sound",
                 &[("", "Automatic"), ("pcm", "Uncompressed"), ("opus", "Opus")],
+            ),
+            ph(
+                "sitelink.direct",
+                Text,
+                "Direct from the source's machine at a limit of, Mbit/s (or off)",
+                "100",
             ),
         ],
     },
@@ -853,7 +851,8 @@ mod tests {
                 && k.contains(&"clock_domain")
                 && k.contains(&"panel_site_only")
                 && k.contains(&"netaudio.on")
-                && k.contains(&"sitelink.address")
+                && k.contains(&"sitelink.limit")
+                && !k.contains(&"sitelink.mode")
                 && k.contains(&"data.on")
                 && k.contains(&"capture.webcams")
         );

@@ -3,20 +3,13 @@
 use super::*;
 
 impl SiteLinkSetting {
-    /// `<sitelink mode=… address=… port=… limit=… groups=… sound=…/>`, with the set ones
+    /// `<sitelink mode=… limit=… groups=… sound=… direct=…/>`, with the set ones
     /// only.
     pub fn to_element(&self) -> Element {
         let mut e = Element::new("sitelink");
         match self.mode {
             SiteLinkMode::Off => {}
-            SiteLinkMode::Gateway => e = e.with_attr("mode", "gateway"),
             SiteLinkMode::Remote => e = e.with_attr("mode", "remote"),
-        }
-        if let Some(a) = &self.address {
-            e = e.with_attr("address", a);
-        }
-        if let Some(p) = self.port {
-            e = e.with_attr("port", &p.to_string());
         }
         if let Some(l) = self.limit {
             e = e.with_attr("limit", &l.to_string());
@@ -26,6 +19,9 @@ impl SiteLinkSetting {
         }
         if let Some(v) = &self.sound {
             e = e.with_attr("sound", v);
+        }
+        if let Some(v) = &self.direct {
+            e = e.with_attr("direct", v);
         }
         e
     }
@@ -41,37 +37,17 @@ impl SiteLinkSetting {
         b
     }
 
-    /// Changes one by its name (`mode`: off, gateway or remote; `address`, `port`,
-    /// `limit`, `groups`, `sound`) from text; empty text: the default.
+    /// Changes one by its name (`mode`: off or remote; `limit`, `groups`, `sound`,
+    /// `direct`) from
+    /// text; empty text: the default.
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
         let v = value.trim();
         match key {
             "mode" => {
                 self.mode = match v {
                     "" | "off" => SiteLinkMode::Off,
-                    "gateway" => SiteLinkMode::Gateway,
                     "remote" => SiteLinkMode::Remote,
-                    _ => return Err(format!("sitelink.mode {v:?}: off, gateway or remote")),
-                }
-            }
-            "address" => {
-                if v.contains(['"', '\0', ' ', '/']) || v.len() > 253 || option_like(v) {
-                    return Err(format!(
-                        "sitelink.address {v:?}: a host name or address, with :port if not 29205"
-                    ));
-                }
-                self.address = Some(v.to_owned()).filter(|v| !v.is_empty());
-            }
-            "port" => {
-                self.port = if v.is_empty() {
-                    None
-                } else {
-                    Some(
-                        v.parse()
-                            .ok()
-                            .filter(|p| *p > 0)
-                            .ok_or(format!("sitelink.port {v:?}: 1-65535"))?,
-                    )
+                    _ => return Err(format!("sitelink.mode {v:?}: off or remote")),
                 }
             }
             "limit" => {
@@ -99,22 +75,30 @@ impl SiteLinkSetting {
                     _ => return Err(format!("sitelink.sound {v:?}: auto, pcm or opus")),
                 }
             }
+            "direct" => {
+                self.direct = match v {
+                    "" => None,
+                    "off" => Some(v.to_owned()),
+                    _ => Some(
+                        v.parse::<u32>()
+                            .ok()
+                            .filter(|m| (1..=100_000).contains(m))
+                            .map(|m| m.to_string())
+                            .ok_or(format!("sitelink.direct {v:?}: Mbit/s, or off"))?,
+                    ),
+                }
+            }
             _ => return Err(format!("no site link setting {key:?}")),
         }
         Ok(())
     }
 
-    /// The `idn link …` command, if the link is on.
+    /// The `idn link …` command, if the link is on (it reaches the Node's relay by the
+    /// Node's `IDN_SITE_LINK_RELAY`).
     pub fn command(&self) -> Option<Vec<String>> {
-        let mut c: Vec<String> = match (self.mode, &self.address) {
-            (SiteLinkMode::Gateway, _) => vec![
-                "link".into(),
-                "serve".into(),
-                "--port".into(),
-                self.port.unwrap_or(29205).to_string(),
-            ],
-            (SiteLinkMode::Remote, Some(a)) => vec!["link".into(), "connect".into(), a.clone()],
-            _ => return None,
+        let mut c: Vec<String> = match self.mode {
+            SiteLinkMode::Remote => vec!["link".into(), "connect".into()],
+            SiteLinkMode::Off => return None,
         };
         if let Some(l) = self.limit {
             c.extend(["--limit".into(), l.to_string()]);
@@ -124,6 +108,9 @@ impl SiteLinkSetting {
         }
         if let Some(v) = &self.sound {
             c.extend(["--sound".into(), v.clone()]);
+        }
+        if let Some(v) = &self.direct {
+            c.extend(["--direct".into(), v.clone()]);
         }
         Some(c)
     }

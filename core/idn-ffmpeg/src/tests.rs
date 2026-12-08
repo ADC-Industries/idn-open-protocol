@@ -71,29 +71,6 @@ fn the_cpu_h264_encoder_encodes() {
     eprintln!("{b:?}: {} access units", out.len());
 }
 
-#[test]
-fn software_moves_to_the_gpu_only_when_it_stays_behind() {
-    // Pictures every 16.7 ms: 10 ms of work keeps up, 20 ms doesn't; one slow
-    // picture (a keyframe) isn't enough.
-    let run = |works: &[f64]| {
-        let mut p = Pace::default();
-        let mut moved = 0;
-        for &w in works {
-            p.interval = 1.0 / 60.0;
-            if p.decoded(w) {
-                moved += 1;
-            }
-        }
-        (moved, p.to_gpu)
-    };
-    assert_eq!(run(&[0.010; 100]), (0, false));
-    let mut spike = vec![0.010; 100];
-    spike[40] = 0.080;
-    assert_eq!(run(&spike), (0, false));
-    assert_eq!(run(&[0.020; 100]), (1, true), "said once");
-    assert_eq!(run(&[0.020; 29]), (0, false), "not before 30 pictures");
-}
-
 /// The 4:2:2 and 4:2:0 fast paths give what the general average gives.
 #[test]
 fn nv12_fast_paths_match_the_general_average() {

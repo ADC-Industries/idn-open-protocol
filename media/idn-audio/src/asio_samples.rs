@@ -1,6 +1,8 @@
 //! An ASIO driver's samples to and from f32 (spec/extensions/asio-interface.md §A.1):
 //! the little-endian types; one channel's buffer at a time, non-interleaved as ASIO keeps
-//! them.
+//! them. The plain 16, 24 and 32-bit integers and 32-bit float are idn_common::pcm's
+//! (one scaling everywhere); here only what it doesn't have: 64-bit float and the 32-bit
+//! containers of 16 to 24 significant bits.
 
 // Used by the ASIO host only (Windows and Linux, with `asio`); tested everywhere.
 #![cfg_attr(
@@ -11,6 +13,7 @@
 #![allow(non_upper_case_globals)]
 
 use idn_asio_abi::*;
+use idn_common::pcm::{self, Pcm};
 
 /// Bytes a sample of `t` takes; `None`: a type not converted (big-endian, DSD).
 pub fn size_of(t: SampleType) -> Option<usize> {
@@ -24,13 +27,24 @@ pub fn size_of(t: SampleType) -> Option<usize> {
     }
 }
 
-/// The full scale of an integer type (its significant bits).
+/// The type as one of idn_common::pcm's layouts, where it is one.
+fn layout(t: SampleType) -> Option<Pcm> {
+    match t {
+        ST_Int16LSB => Some(Pcm::I16),
+        ST_Int24LSB => Some(Pcm::I24),
+        ST_Int32LSB => Some(Pcm::I32),
+        ST_Float32LSB => Some(Pcm::F32),
+        _ => None,
+    }
+}
+
+/// The full scale of a 32-bit container type (its significant bits).
 fn scale(t: SampleType) -> f32 {
     match t {
-        ST_Int16LSB | ST_Int32LSB16 => 32_768.0,
+        ST_Int32LSB16 => 32_768.0,
         ST_Int32LSB18 => 131_072.0,
         ST_Int32LSB20 => 524_288.0,
-        ST_Int24LSB | ST_Int32LSB24 => 8_388_608.0,
+        ST_Int32LSB24 => 8_388_608.0,
         _ => 2_147_483_648.0,
     }
 }
@@ -52,19 +66,12 @@ fn finite(v: f32) -> f32 {
 
 /// Sample `k` of buffer `b` (of type `t`) as f32.
 pub fn read(t: SampleType, b: &[u8], k: usize) -> f32 {
-    match t {
-        ST_Int16LSB => i16::from_le_bytes([b[2 * k], b[2 * k + 1]]) as f32 / scale(t),
-        ST_Int24LSB => {
-            let v = i32::from_le_bytes([0, b[3 * k], b[3 * k + 1], b[3 * k + 2]]) >> 8;
-            v as f32 / scale(t)
-        }
+    if let Some(fmt) = layout(t) {
+        let n = fmt.bytes();
         // A driver's NaN or infinity: silence.
-        ST_Float32LSB => finite(f32::from_le_bytes([
-            b[4 * k],
-            b[4 * k + 1],
-            b[4 * k + 2],
-            b[4 * k + 3],
-        ])),
+        return finite(pcm::read_one(fmt, false, &b[n * k..n * k + n]));
+    }
+    match t {
         ST_Float64LSB => {
             let mut a = [0u8; 8];
             a.copy_from_slice(&b[8 * k..8 * k + 8]);
@@ -93,16 +100,12 @@ pub fn write(t: SampleType, b: &mut [u8], k: usize, v: f32) {
     } else {
         0.0
     };
+    if let Some(fmt) = layout(t) {
+        let n = fmt.bytes();
+        pcm::write_one(fmt, false, v, &mut b[n * k..n * k + n]);
+        return;
+    }
     match t {
-        ST_Int16LSB => {
-            let s = (v * scale(t)).round().clamp(-32_768.0, 32_767.0) as i16;
-            b[2 * k..2 * k + 2].copy_from_slice(&s.to_le_bytes());
-        }
-        ST_Int24LSB => {
-            let s = (v * scale(t)).round().clamp(-8_388_608.0, 8_388_607.0) as i32;
-            b[3 * k..3 * k + 3].copy_from_slice(&s.to_le_bytes()[..3]);
-        }
-        ST_Float32LSB => b[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes()),
         ST_Float64LSB => b[8 * k..8 * k + 8].copy_from_slice(&(v as f64).to_le_bytes()),
         _ => {
             let full = scale(t) as f64;

@@ -53,9 +53,10 @@ impl LinkConn {
             tokio::spawn(async move {
                 // Newer frames get higher priority, so a backlog never delays the current
                 // one (§E.13.2).
-                let mut priority: i32 = 2;
+                use crate::mux::priority::FRAMES_FROM;
+                let mut priority: i32 = FRAMES_FROM;
                 while let Some(m) = rx.recv().await {
-                    priority = priority.wrapping_add(1).max(2);
+                    priority = priority.wrapping_add(1).max(FRAMES_FROM);
                     // Never under four round trips: each lost packet costs a round trip
                     // to repair, and two frame periods is less than that on a WAN (at
                     // 30 ms RTT nearly every frame was abandoned).
@@ -73,11 +74,15 @@ impl LinkConn {
             });
             tx
         } else {
-            open(STREAM_VIDEO, 0, pending.clone())
+            open(STREAM_VIDEO, crate::mux::priority::VIDEO, pending.clone())
         };
         LinkMedia {
             video,
-            audio: open(STREAM_AUDIO, 1, pending_audio.clone()),
+            audio: open(
+                STREAM_AUDIO,
+                crate::mux::priority::AUDIO,
+                pending_audio.clone(),
+            ),
             conn: self.0.clone(),
             min_rtt_us: AtomicU64::new(u64::MAX),
             pace: Mutex::new((0.0, Instant::now())),
@@ -104,7 +109,7 @@ impl LinkConn {
                 return;
             };
             // Ahead of the media: a repair is only useful soon.
-            let _ = s.set_priority(10);
+            let _ = s.set_priority(crate::mux::priority::REPAIR);
             if s.write_all(&[STREAM_REPAIR, 0, 0, 0]).await.is_err() {
                 return;
             }

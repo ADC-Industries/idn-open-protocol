@@ -12,12 +12,18 @@ CPU (`Reconstructor`); the switcher's compositor keeps them on the GPU (`idct`).
 ## Which API
 
 - **`Reconstructor` — samples back to the CPU.** For a receiver that hands pictures on in
-  memory. `Reconstructor::new(gpu)`, then `reconstruct(&CoefPicture) -> Result<Picture,
-  String>`. The `Picture` is exactly what `shq::reconstruct` produces on the CPU (bit for
+  memory. `Reconstructor::new(gpu)`, then `reconstruct(&CoefPicture) -> io::Result<Picture>`. The `Picture` is exactly what `shq::reconstruct` produces on the CPU (bit for
   bit in f64; in f32, a sample may be one step off). `recycle(picture)` hands its plane
-  buffers back to be filled again, so a steady stream doesn't reallocate. An `Err` means
-  the GPU can't be relied on (a lost or out-of-memory device): reconstruct on the CPU from
-  then on.
+  buffers back to be filled again, so a steady stream doesn't reallocate. An `Err` of kind
+  `FileTooLarge` is one picture too large for this GPU's buffers (that one on the CPU, the
+  GPU kept); any other `Err` means the GPU can't be relied on (a lost or out-of-memory
+  device): reconstruct on the CPU from then on.
+
+- **`OrCpu` — that rule, done for you.** Every IDN receiver (switcher, display, OBS
+  plugin) uses it: `OrCpu::new(Some(reconstructor))` or `OrCpu::adopt(&hand)`, then
+  `reconstruct(&c)` / `reconstruct_gpu(&c)` give `None` when that picture is the CPU's,
+  `reconstruct_gpu_or_cpu` does the CPU reconstruction itself, and `take_note()` says once
+  what to log (`Note::TooLarge`, `Note::Failed`).
 
 - **`idct::Recon` — samples stay on the GPU.** The lower-level building block.
   `Recon::new(&wgpu::Device, Precision)`, then `record(&device, &mut encoder, &coefs,
@@ -29,17 +35,16 @@ CPU (`Reconstructor`); the switcher's compositor keeps them on the GPU (`idct`).
 
 ## The device, and one per process
 
-`Reconstructor` runs on a shared `Gpu`. `Gpu::shared(env) -> Option<Arc<Gpu>>` opens the
+`Reconstructor` runs on a shared `Gpu`. `Gpu::shared() -> Option<Arc<Gpu>>` opens the
 process's device on first use and returns that same one every time (`None` if there is no
-usable, non-software GPU); `env` names the variable that forces f32 (below). `Gpu::open`
-makes an unshared one.
+usable, non-software GPU). `Gpu::open()` makes an unshared one.
 
 **There is one wgpu device per process, by design.** Some Vulkan loaders race when a
 process stands up more than one device, so `Gpu::shared` is a singleton and every
 `Reconstructor` uses it. If your host application already has a wgpu device, don't stand up
 a second one for SpeedHQ work — give the crate yours:
 
-- **Hand your device in:** `Gpu::adopt(device, queue, env)` wraps a clone of your own
+- **Hand your device in:** `Gpu::adopt(device, queue)` wraps a clone of your own
   `Device`/`Queue` (both are cheap, reference-counted handles) as a `Gpu`; build
   `Reconstructor`s on an `Arc` of it. The one device in the process is then yours, and the
   samples come back to the CPU exactly as with `shared`. An adopted device keeps *your*
@@ -48,15 +53,16 @@ a second one for SpeedHQ work — give the crate yours:
 - **Or keep the pictures on your device:** drive `idct::Recon::new(&your_device, precision)`
   directly and record the pass yourself (as the switcher's compositor does), so the samples
   never leave the GPU.
-- **No device of your own?** `Gpu::shared(env)` opens and owns the single process device
+- **No device of your own?** `Gpu::shared()` opens and owns the single process device
   for you.
 
 ## Arithmetic (f64 / f32)
 
 `Precision::F64` matches the CPU exactly; `Precision::F32` is for GPUs without f64 shaders
-(a sample one step off now and then). `Precision::for_features(device.features(), env)`
-chooses f64 where the device has it, unless the environment variable named by `env` is
-`f32` — the OBS plugin reads `IDN_OBS_IDCT`, the switcher `IDN_SWITCHER_IDCT`.
+(a sample one step off now and then). `Precision::for_features(device.features())`
+chooses f64 where the device has it, unless `IDN_GPU_IDCT` is `f32` (one switch for every
+program: switcher, display, OBS plugin) or, with it unset, the machine's video settings say
+`fast`.
 `Gpu::precision` and `Gpu::has_f64` report what a device does; one without f64 is forced to
 f32 regardless of what you ask for.
 

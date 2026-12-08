@@ -34,14 +34,14 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// File ids of library items on the channel: `lib:` and the item's id.
 pub const FILE_PREFIX: &str = "lib:";
-/// The folder inside the library that holds what IDN Data keeps about it (metadata,
-/// thumbnails, download requests); never an item.
+/// The folder inside the library that holds its index, trash, uploads and what IDN Data
+/// keeps about it (facts, thumbnails, download requests); never an item.
 pub const META_DIR: &str = ".library";
-/// The metadata file IDN Data writes in [`META_DIR`].
+/// The facts file IDN Data writes in [`META_DIR`], by item id ([`read_meta`]).
 pub const META_FILE: &str = "library.json";
 /// How long a link to play an item directly lasts.
 pub const LINK_LIFE: Duration = Duration::from_secs(12 * 3600);
@@ -88,6 +88,11 @@ pub mod kinds {
     /// `{"add": NAME, "path"}` / `{"remove": NAME}` / `{}` → `{"roots": {NAME: path}}`:
     /// folders indexed in place (a NAS share; read-only; items `@NAME/…`).
     pub const ROOTS: &str = "idn.library.roots";
+    /// `{"id", "title", "tags"}` → the item: its title ("" its file's name) and tags.
+    pub const SET: &str = "idn.library.set";
+    /// `{"id", "folder", "confirm"?}` → `{"id", "path"}`: moved, its id kept (an item
+    /// held in use only with its name or id typed back).
+    pub const MOVE: &str = "idn.library.move";
 }
 
 /// What an item is, by its file's ending.
@@ -142,8 +147,7 @@ pub fn take_endings(endings: &[&str], kind: &str) -> Result<(), String> {
 /// One item of the library.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Item {
-    /// Its lasting id (16 hex digits; media library v2): it stays through renames and
-    /// moves. (A library before v2 gave its path here.)
+    /// Its lasting id (16 hex digits): it stays through renames and moves.
     pub id: String,
     /// Its path in the library, with `/` between folders ("Sunday/Welcome.mp4").
     pub path: String,
@@ -179,14 +183,9 @@ pub struct Item {
 }
 
 impl Item {
-    /// Its file's name (from its path: a v2 id is no name).
+    /// Its file's name (from its path).
     pub fn name(&self) -> &str {
-        let p = if self.path.is_empty() {
-            &self.id
-        } else {
-            &self.path
-        };
-        p.rsplit('/').next().unwrap_or(p)
+        self.path.rsplit('/').next().unwrap_or(&self.path)
     }
 
     fn to_json(&self) -> Value {
@@ -202,12 +201,10 @@ impl Item {
 
     fn from_json(v: &Value) -> Option<Item> {
         let s = |k: &str| v[k].as_str().unwrap_or("").to_owned();
-        let id = v["id"].as_str()?.to_owned();
         Some(Item {
-            // (A library before v2: the id is the path.)
-            path: v["path"].as_str().map_or_else(|| id.clone(), str::to_owned),
+            id: v["id"].as_str()?.to_owned(),
+            path: v["path"].as_str()?.to_owned(),
             sha256: v["sha256"].as_str().map(str::to_owned),
-            id,
             title: s("title"),
             kind: s("kind"),
             folder: s("folder"),
@@ -247,7 +244,7 @@ pub struct Change {
 /// The library's contents.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Catalog {
-    /// Goes up when anything in it changes (the newest change, Unix milliseconds).
+    /// Goes up when anything in it changes (the place of the index's newest change).
     pub version: u64,
     /// The library machine's name.
     pub name: String,
@@ -346,35 +343,13 @@ fn shown(name: &str) -> bool {
     !name.starts_with('.') && !name.ends_with(".part") && !name.ends_with(".ytdl")
 }
 
-/// The item at library path `path` (a media file; its size and time), with what IDN
-/// Data keeps about it (`meta`: its entry in [`META_FILE`], or null). Its id is its path
-/// (a library before v2).
-pub(crate) fn item_at(path: &str, size: u64, modified: u64, meta: &Value) -> Option<Item> {
-    let name = path.rsplit('/').next()?;
-    let mut it = Item {
-        id: path.to_owned(),
-        path: path.to_owned(),
-        kind: kind_of(name)?.to_owned(),
-        title: name.rsplit_once('.').map_or(name, |(s, _)| s).to_owned(),
-        folder: path.rsplit_once('/').map_or("", |(f, _)| f).to_owned(),
-        size,
-        modified,
-        ..Default::default()
-    };
-    apply_meta(&mut it, meta);
-    Some(it)
-}
-
-/// What IDN Data keeps about the item (`m`: its entry in [`META_FILE`]) taken in: only if
-/// kept for this very file (its size and time); tags stay even if the file changed.
+/// What IDN Data found of the item (`m`: its entry in [`META_FILE`]) taken in: only if
+/// found for this very file (its size and time).
 fn apply_meta(it: &mut Item, m: &Value) {
     if m.is_object()
         && m["size"].as_u64() == Some(it.size)
         && m["modified"].as_u64() == Some(it.modified)
     {
-        if let Some(t) = m["title"].as_str().filter(|t| !t.is_empty()) {
-            it.title = t.to_owned();
-        }
         it.duration = m["duration"].as_f64();
         it.width = m["width"].as_u64().map(|x| x as u32);
         it.height = m["height"].as_u64().map(|x| x as u32);
@@ -383,105 +358,6 @@ fn apply_meta(it: &mut Item, m: &Value) {
         it.audio_tracks = m["audio_tracks"].as_u64().map(|x| x as u32);
         it.thumb = m["thumb"].as_bool().unwrap_or(false);
     }
-    if let Some(t) = m["tags"].as_array() {
-        it.tags = t
-            .iter()
-            .filter_map(|x| x.as_str().map(str::to_owned))
-            .collect();
-    }
-}
-
-/// The catalog of the library at `dir`: its files and folders (hidden ones and partial
-/// downloads left out), with what IDN Data keeps about each ([`META_FILE`]: title,
-/// duration, size in pixels, codec, tags, thumbnail) where it has it.
-pub fn scan(dir: &Path, name: &str) -> Catalog {
-    let meta = load_meta(dir);
-    let mut c = Catalog {
-        name: name.to_owned(),
-        ..Default::default()
-    };
-    let mut newest = 0u128;
-    let root = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
-    walk(&root, dir, "", 0, &mut c, &mut newest);
-    for it in &mut c.items {
-        apply_meta(it, &meta["items"][&it.id]);
-    }
-    let meta_time = std::fs::metadata(dir.join(META_DIR).join(META_FILE))
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_millis());
-    c.version = newest.max(meta_time) as u64;
-    c.items.sort_by(|a, b| a.id.cmp(&b.id));
-    c.folders.sort();
-    c
-}
-
-/// Lists `dir` (`rel` within the library at `root`, canonical) into `c`. A link is listed as
-/// what it points to, and only when that is inside the library: the files listed are
-/// those [`item_path`] serves (a link was listed by its own size, and
-/// one leading out listed but never served).
-fn walk(root: &Path, dir: &Path, rel: &str, depth: usize, c: &mut Catalog, newest: &mut u128) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in rd.filter_map(Result::ok) {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if !shown(&name) {
-            continue;
-        }
-        let Ok(m) = std::fs::metadata(e.path()) else {
-            continue;
-        };
-        if e.file_type().is_ok_and(|t| t.is_symlink())
-            && !e.path().canonicalize().is_ok_and(|p| p.starts_with(root))
-        {
-            continue;
-        }
-        let t = m
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-        *newest = (*newest).max(t.map_or(0, |d| d.as_millis()));
-        let id = if rel.is_empty() {
-            name.clone()
-        } else {
-            format!("{rel}/{name}")
-        };
-        if m.is_dir() {
-            if depth < 8 {
-                c.folders.push(id.clone());
-                walk(root, &e.path(), &id, depth + 1, c, newest);
-            }
-        } else if let Some(kind) = kind_of(&name) {
-            let title = name
-                .rsplit_once('.')
-                .map_or(name.as_str(), |(s, _)| s)
-                .to_owned();
-            c.items.push(Item {
-                path: id.clone(),
-                id,
-                title,
-                kind: kind.into(),
-                folder: rel.to_owned(),
-                size: m.len(),
-                modified: t.map_or(0, |d| d.as_secs()),
-                ..Default::default()
-            });
-        }
-    }
-}
-
-/// The file of item `id` in the library at `dir`, if it is one: inside the library,
-/// shown, a media file.
-pub fn item_path(dir: &Path, id: &str) -> Option<PathBuf> {
-    if !safe_name(id) {
-        return None;
-    }
-    kind_of(id)?;
-    let p = dir.join(id);
-    let (d, f) = (dir.canonicalize().ok()?, p.canonicalize().ok()?);
-    (f.starts_with(&d) && f.is_file()).then_some(f)
 }
 
 /// Whether `id` is a name that stays inside the library's folder on every system: parts
@@ -532,7 +408,8 @@ pub fn safe_file_name(name: &str) -> Option<String> {
     (!s.is_empty() && shown(&s) && idn_common::fsutil::safe_name(&s)).then_some(s)
 }
 
-/// Where item `id`'s thumbnail is kept (IDN Data makes it): `.library/thumbs/HASH.jpg`.
+/// Where item `id`'s thumbnail is kept (IDN Data makes it; by its lasting id, so it goes
+/// with the item when moved): `.library/thumbs/HASH.jpg`.
 pub fn thumb_file(dir: &Path, id: &str) -> PathBuf {
     let h = idn_common::hex::hex(&crate::hash::sha256(id.as_bytes())[..16]);
     dir.join(META_DIR).join("thumbs").join(format!("{h}.jpg"))
@@ -929,6 +806,29 @@ impl Library {
             .collect())
     }
 
+    /// Gives item `id` a title (empty: its file's name) and tags. The item now.
+    pub fn set_info(&self, id: &str, title: &str, tags: &[String]) -> io::Result<Item> {
+        let v = self.ask_json(
+            kinds::SET,
+            json!({"id": id, "title": title, "tags": tags})
+                .to_string()
+                .as_bytes(),
+        )?;
+        Item::from_json(&v).ok_or_else(|| io::Error::other("the library's item isn't readable"))
+    }
+
+    /// Moves item `id` into the library's `folder` ("" the top), its id kept; one held in
+    /// use only with `confirm`, its file's name (or id) typed back. Its path now.
+    pub fn move_item(&self, id: &str, folder: &str, confirm: Option<&str>) -> io::Result<String> {
+        let v = self.ask_json(
+            kinds::MOVE,
+            json!({"id": id, "folder": folder, "confirm": confirm})
+                .to_string()
+                .as_bytes(),
+        )?;
+        Ok(v["path"].as_str().unwrap_or("").to_owned())
+    }
+
     /// The trash as the library sends it: `{"trash_days", "items": [{"id", "path",
     /// "size", "sha256", "at", "by", "holders"}]}`.
     pub fn trash(&self) -> io::Result<Value> {
@@ -1115,9 +1015,9 @@ pub fn job_from_json(v: &Value) -> Job {
     }
 }
 
-/// The library's metadata ([`META_FILE`]) as IDN Data writes it: by item id, the file's
-/// size and time it was made for, and title, duration, size in pixels, codec, tags,
-/// thumbnail.
+/// The library's facts ([`META_FILE`]) as IDN Data writes them: by item id (the lasting
+/// one), the file's size and time they were found for, and duration, size in pixels,
+/// codec, alpha, sound tracks, thumbnail.
 pub fn read_meta(dir: &Path) -> BTreeMap<String, Value> {
     load_meta(dir)["items"]
         .as_object()
@@ -1142,7 +1042,10 @@ mod tests {
 
     #[test]
     fn file_names_made_safe() {
-        assert_eq!(safe_file_name("../x/Easter.mp4").as_deref(), Some("Easter.mp4"));
+        assert_eq!(
+            safe_file_name("../x/Easter.mp4").as_deref(),
+            Some("Easter.mp4")
+        );
         assert_eq!(safe_file_name("C:\\a\\b?.mp4").as_deref(), Some("b_.mp4"));
         assert_eq!(safe_file_name("take. ").as_deref(), Some("take"));
         assert_eq!(safe_file_name("con.mp4").as_deref(), Some("_con.mp4"));
@@ -1156,59 +1059,92 @@ mod tests {
         assert_eq!(safe_file_name(&"a".repeat(300)).unwrap().len(), 200);
     }
 
+    /// The catalog from the index: lasting ids, titles and tags from the index, IDN
+    /// Data's facts by id (only for this very file); hidden files, partial downloads and
+    /// other files left out; the same read beside the keeper ([`server::read_catalog`]).
     #[test]
     fn a_folder_becomes_a_catalog() {
         let dir = idn_common::testing::TempDir::new("library");
         std::fs::create_dir_all(dir.join("Sunday")).unwrap();
-        std::fs::create_dir_all(dir.join(".library")).unwrap();
+        std::fs::create_dir_all(dir.join("Empty")).unwrap();
         std::fs::write(dir.join("Sunday/Welcome.mp4"), b"video").unwrap();
         std::fs::write(dir.join("Sunday/Welcome.mp4.part"), b"half").unwrap();
         std::fs::write(dir.join("Background.png"), b"png").unwrap();
         std::fs::write(dir.join("notes.txt"), b"not media").unwrap();
         std::fs::write(dir.join(".hidden.mp4"), b"x").unwrap();
-        let c = scan(&dir, "SERVER");
-        assert_eq!(c.folders, ["Sunday"]);
-        let ids: Vec<&str> = c.items.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(ids, ["Background.png", "Sunday/Welcome.mp4"]);
-        let w = c.item("Sunday/Welcome.mp4").unwrap();
+        let s = server::LibraryServer::open(&dir, "SERVER").unwrap();
+        let c = s.catalog();
+        assert_eq!(c.folders, ["Empty", "Sunday"]);
+        let mut paths: Vec<&str> = c.items.iter().map(|i| i.path.as_str()).collect();
+        paths.sort();
+        assert_eq!(paths, ["Background.png", "Sunday/Welcome.mp4"]);
+        let w = c
+            .items
+            .iter()
+            .find(|i| i.path == "Sunday/Welcome.mp4")
+            .unwrap()
+            .clone();
+        assert_eq!(w.id.len(), 16);
         assert_eq!(
             (w.kind.as_str(), w.folder.as_str(), w.title.as_str(), w.size),
             ("video", "Sunday", "Welcome", 5)
         );
-        // IDN Data's metadata for this very file is taken; tags always.
+        let b = c
+            .items
+            .iter()
+            .find(|i| i.path == "Background.png")
+            .unwrap()
+            .id
+            .clone();
+        // IDN Data's facts for this very file are taken, by id; stale ones aren't.
         let meta = json!({"items": {
-            "Sunday/Welcome.mp4": {"size": 5, "modified": w.modified, "title": "Welcome!", "duration": 12.5,
-                                   "width": 1920, "height": 1080, "codec": "h264", "thumb": true, "tags": ["intro"]},
-            "Background.png": {"size": 999, "modified": 1, "title": "stale", "tags": ["loop"]}
+            (w.id.clone()): {"size": 5, "modified": w.modified, "duration": 12.5,
+                           "width": 1920, "height": 1080, "codec": "h264", "thumb": true},
+            (b.clone()): {"size": 999, "modified": 1, "duration": 3.0}
         }});
         std::fs::write(dir.join(".library/library.json"), meta.to_string()).unwrap();
-        let c = scan(&dir, "SERVER");
-        let w = c.item("Sunday/Welcome.mp4").unwrap();
+        let it = s.set_info(&w.id, "Welcome!", &["intro".into()]).unwrap();
         assert_eq!(
-            (w.title.as_str(), w.duration, w.width, w.thumb),
-            ("Welcome!", Some(12.5), Some(1920), true)
+            (
+                it.title.as_str(),
+                it.duration,
+                it.width,
+                it.thumb,
+                it.tags.clone()
+            ),
+            (
+                "Welcome!",
+                Some(12.5),
+                Some(1920),
+                true,
+                vec!["intro".to_string()]
+            )
         );
-        assert_eq!(w.tags, ["intro"]);
-        let b = c.item("Background.png").unwrap();
+        assert_eq!(s.item(&b).unwrap().duration, None);
+        // Moved: the id, title, tags and facts stay with it.
+        let e = s.move_item(&w.id, "Archive", None).unwrap();
+        assert_eq!(e.path, "Archive/Welcome.mp4");
+        let c = s.catalog();
+        let moved = c.item(&w.id).unwrap();
         assert_eq!(
-            (b.title.as_str(), b.tags.clone()),
-            ("Background", vec!["loop".to_string()])
+            (moved.title.as_str(), moved.duration),
+            ("Welcome!", Some(12.5))
         );
         assert_eq!(Catalog::from_json(&c.to_json()).unwrap(), c);
         let text: Value = serde_json::from_slice(&c.to_json_text()).unwrap();
         assert_eq!(text, c.to_json());
-        // Item paths: only the library's media files.
-        assert!(item_path(&dir, "Sunday/Welcome.mp4").is_some());
-        for bad in [
-            "../x.mp4",
-            "notes.txt",
-            ".hidden.mp4",
-            "Sunday/Welcome.mp4.part",
-            "/etc/x.mp4",
-            "Sunday//Welcome.mp4",
-            ".library/library.json",
-        ] {
-            assert!(item_path(&dir, bad).is_none(), "{bad}");
-        }
+        // A program beside the keeper reads the same catalog from the index's file.
+        // (Their SHA-256s may not be written yet: compared without.)
+        let beside = server::read_catalog(&dir, "SERVER").unwrap();
+        let named = |c: &Catalog| -> Vec<(String, String, String)> {
+            c.items
+                .iter()
+                .map(|i| (i.id.clone(), i.path.clone(), i.title.clone()))
+                .collect()
+        };
+        assert_eq!(named(&beside), named(&c));
+        assert!(beside.folders.contains(&"Archive".to_owned()));
+        // A catalog's item without a path isn't one.
+        assert!(Item::from_json(&json!({"id": "0123456789abcdef"})).is_none());
     }
 }

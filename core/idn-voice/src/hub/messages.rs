@@ -96,9 +96,7 @@ impl Hub {
                 ),
                 Target::User(name) => (
                     None,
-                    connections(&st, |s| {
-                        s.who.answers_to(name) || s.who.answers_to(&key)
-                    }),
+                    connections(&st, |s| s.who.answers_to(name) || s.who.answers_to(&key)),
                 ),
                 _ => (None, Vec::new()),
             }
@@ -168,7 +166,8 @@ impl Hub {
 
     // ---- recordings
 
-    /// Whether `id` may hear transmission `t`: its channel's member, or one it went to or
+    /// Whether `id` may hear transmission `t`: its channel's member (in a talkback
+    /// channel only one who hears it live: its program listener), or one it went to or
     /// came from; administrators any.
     pub fn may_hear(&self, id: Sid, t: &Transmission) -> bool {
         let st = self.st.lock_ok();
@@ -177,11 +176,13 @@ impl Hub {
         };
         let key = s.who.key();
         s.who.admin
-            || t.channel.is_some_and(|c| s.channels.contains_key(&c))
+            || t.channel
+                .is_some_and(|c| s.channels.contains_key(&c) && hears(&st.channels, s, c))
             || (s.who.user && (t.from_key() == key || t.to.iter().any(|x| x == key)))
     }
 
-    /// Transmissions since `since_ms` that `id` may hear, not its own.
+    /// Transmissions since `since_ms` that `id` may hear, not its own (in a talkback
+    /// channel, those it hears live only: members don't hear each other, §V.4).
     pub fn missed(&self, id: Sid, since_ms: i64) -> Vec<Transmission> {
         let (chans, name, user) = {
             let st = self.st.lock_ok();
@@ -189,7 +190,11 @@ impl Hub {
                 return Vec::new();
             };
             (
-                s.channels.keys().copied().collect::<BTreeSet<u32>>(),
+                s.channels
+                    .keys()
+                    .copied()
+                    .filter(|c| hears(&st.channels, s, *c))
+                    .collect::<BTreeSet<u32>>(),
                 s.who.key().to_owned(),
                 s.who.user,
             )

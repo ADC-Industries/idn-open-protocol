@@ -5,6 +5,8 @@
 
 use idn_common::sync::LockOk as _;
 pub mod audit;
+#[cfg(feature = "axum")]
+pub mod axum;
 pub mod auth;
 pub mod engine;
 pub mod events;

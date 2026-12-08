@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 /// How often the library is asked what changed ([`Library::changes`]; the items that did
 /// are read again).
 pub const CHANGES_EVERY: Duration = Duration::from_secs(5);
-/// How often the whole catalog is read again from a library that doesn't tell its changes
-/// (before v2).
+/// How often the whole catalog is read again while the library doesn't answer what
+/// changed (away a moment).
 pub const CATALOG_EVERY: Duration = Duration::from_secs(30);
 /// At most this many changed items are asked for one by one; more: the catalog read whole.
 const CHANGES_ONE_BY_ONE: usize = 64;
@@ -309,7 +309,7 @@ fn work(cache: std::sync::Weak<Cache>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
         let Some(c) = cache.upgrade() else { return };
         // The library's changes followed (the catalog read whole only at first, when
-        // many changed or some were missed, or now and then from a library before v2).
+        // many changed or some were missed, or now and then while it doesn't answer).
         refresh(&c);
         // The next to fetch: wanted, then pinned, missing here and in the library.
         let next = {
@@ -351,9 +351,9 @@ fn work(cache: std::sync::Weak<Cache>, stop: Arc<AtomicBool>) {
                 .filter(|e| e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
                 .map(|e| format!(".{e}"))
                 .unwrap_or_default();
-            // Named by the id when it is a v2 one (16 hex digits), else by a hash of it:
-            // a v1 library's ids are paths, and the catalog is another machine's word
-            // (bug run 2026-11-24: `../..` wrote outside the cache).
+            // Named by the id when it is one (16 hex digits), else by a hash of it: the
+            // catalog is another machine's word (bug run 2026-11-24: `../..` wrote outside
+            // the cache).
             let stem = if id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
                 id.clone()
             } else {
@@ -411,8 +411,8 @@ type Changed = Vec<(String, Option<super::Item>)>;
 /// The catalog brought up to date, every [`CHANGES_EVERY`]: the library asked what
 /// changed since the catalog's place (a few bytes when nothing did), the items that changed
 /// asked for one by one; the whole catalog read when there is none yet, when many changed
-/// or some were missed, or every [`CATALOG_EVERY`] from a library that doesn't tell its
-/// changes (before v2). A copy whose item changed (another SHA-256 or size) goes.
+/// or some were missed, or every [`CATALOG_EVERY`] while the library doesn't answer what
+/// changed. A copy whose item changed (another SHA-256 or size) goes.
 fn refresh(c: &Cache) {
     let (have, at, whole_at, asks, now) = {
         let mut st = c.state.lock_ok();
@@ -459,8 +459,8 @@ fn refresh(c: &Cache) {
                 }
             }
             Ok(_) => whole = true,
-            // A library before v2 (no changes told), or away: read whole now and then, and
-            // at once when asked to look (`want`, `pin`; bug run 2026-11-24).
+            // Away (no changes told): read whole now and then, and at once when asked to
+            // look (`want`, `pin`; bug run 2026-11-24).
             Err(_) => whole = now || whole_at.is_none_or(|t| t.elapsed() >= CATALOG_EVERY),
         }
     }

@@ -74,15 +74,17 @@ impl Queued {
         self.at.elapsed() > self.keep
     }
 
-    /// As the client gets it: kind, talker, channel, seq (little-endian), the packet.
+    /// As the client gets it: kind, talker, channel, seq (little-endian), the packet
+    /// (`idn_voice_audio::AudioFrame`, the clients' own reading of it).
     fn bytes(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(13 + self.body.len());
-        b.push(self.kind);
-        b.extend_from_slice(&self.talker.to_le_bytes());
-        b.extend_from_slice(&self.channel.to_le_bytes());
-        b.extend_from_slice(&self.seq.to_le_bytes());
-        b.extend_from_slice(&self.body);
-        b
+        idn_voice_audio::AudioFrame {
+            kind: self.kind,
+            talker: self.talker,
+            channel: self.channel,
+            seq: self.seq,
+            packet: &self.body,
+        }
+        .to_bytes()
     }
 }
 

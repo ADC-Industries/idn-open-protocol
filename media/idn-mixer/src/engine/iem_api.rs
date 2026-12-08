@@ -127,10 +127,6 @@ impl Console {
                 "token": "a site token for the desk, iem:<mix>, read or control (none from this machine)",
             },
             "codec": codec,
-            "talkback": {
-                "codec": "opus", "rate": idn_iem::RATE, "channels": 1,
-                "max_frame_samples": idn_iem::MAX_TALK_SAMPLES,
-            },
             // The desk's part of the latency (§I.6): its block, the conversion to 48 kHz,
             // a frame's wait and the coder's look-ahead; the phone adds the network, its
             // buffer and its sound output.
@@ -156,40 +152,23 @@ impl Console {
         self.shared.iem.meters()
     }
 
-    /// The state's `iem` (§M.26): the flow's channels, the mixes (each with its talkback
-    /// input), the phones and the flow's place on the network.
+    /// The state's `iem` (§M.26): the flow's channels, the mixes (each with the phones on
+    /// it), the phones and the flow's place on the network.
     pub(super) fn iem_state(&self, s: &Settings) -> Value {
         let hub = &self.shared.iem;
         let chans = iem::flow_channels(s);
         let layout = hub.layout_of(&chans);
-        let talking = hub.talking_slots();
-        let mixes: Vec<Value> = s
-            .iem_mixes
-            .iter()
-            .map(|m| self.mix_json(m, &talking))
-            .collect();
+        let mixes: Vec<Value> = s.iem_mixes.iter().map(|m| self.mix_json(m)).collect();
         let mut v = hub.status();
         v["channels"] = json!(chans.iter().map(iem::FlowChannel::json).collect::<Vec<_>>());
         v["layout"] = json!(layout);
         v["mixes"] = json!(mixes);
-        v["talkback_inputs"] = json!([
-            hub.first_talkback,
-            hub.first_talkback + iem::TALKBACK_INPUTS - 1
-        ]);
         v
     }
 
-    /// A mix as the state shows it: its settings, its talkback input's desk input number
-    /// and whether a phone talks into it now.
-    fn mix_json(&self, m: &IemMix, talking: &[bool]) -> Value {
+    /// A mix as the state shows it: its settings and the phones on it now.
+    fn mix_json(&self, m: &IemMix) -> Value {
         let mut v = serde_json::to_value(m).unwrap_or_default();
-        v["talkback_input"] = json!(self.shared.iem.first_talkback + m.talkback.max(1) - 1);
-        v["talking"] = json!(
-            talking
-                .get(m.talkback.wrapping_sub(1))
-                .copied()
-                .unwrap_or(false)
-        );
         // Who is on it now (§M.28): the phones listening to this mix.
         v["who"] = json!(self.shared.iem.phones_on(&m.id));
         v
@@ -200,7 +179,6 @@ impl Console {
     pub fn iem_token_state(&self, scope: &str, mix: &str) -> Value {
         let s = self.settings();
         let (chans, layout) = self.iem_channels();
-        let talking = self.shared.iem.talking_slots();
         let m = s.iem_mixes.iter().find(|m| m.id == mix);
         json!({
             "version": self.version(),
@@ -209,7 +187,7 @@ impl Console {
             "scope": scope,
             "channels": chans.iter().map(iem::FlowChannel::json).collect::<Vec<_>>(),
             "layout": layout,
-            "mix": m.map(|m| self.mix_json(m, &talking)),
+            "mix": m.map(|m| self.mix_json(m)),
             "error": m.is_none().then(|| format!("no IEM mix {mix:?} on this desk")),
         })
     }

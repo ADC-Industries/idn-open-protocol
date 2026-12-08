@@ -1,4 +1,4 @@
-//! The IEM flow, its phones and talkback, and the mixes in snapshots (§M.26).
+//! The IEM flow, its phones, and the mixes in snapshots (§M.26).
 
 use super::*;
 use idn_iem::wire::{self, Packet, Status};
@@ -103,14 +103,13 @@ impl Phone {
         panic!("no reply");
     }
 
-    fn subscribe(&self, flags: u8, mix: &str, token: &str) -> wire::Reply {
+    fn subscribe(&self, flags: u8, token: &str) -> wire::Reply {
         // (Paced: the desk takes five requests a second from one address.)
         std::thread::sleep(Duration::from_millis(220));
         self.send(&Packet::Subscribe(wire::Subscribe {
             flow: 0,
             client: self.client,
             flags,
-            mix: mix.into(),
             token: token.into(),
         }));
         self.reply()
@@ -214,7 +213,7 @@ fn marked_channels_go_out_before_their_faders() {
     });
     let phone = Phone::new(&c, 11);
     assert_eq!(
-        phone.subscribe(wire::WANT_UNICAST, "", "").status,
+        phone.subscribe(wire::WANT_UNICAST, "").status,
         Status::Ok
     );
     let got = phone.audio(Duration::from_millis(1200));
@@ -281,12 +280,12 @@ fn marked_channels_go_out_before_their_faders() {
     });
 }
 
-/// From the network a phone needs a token (an IEM mix's, read or control; a bus token
-/// and another engine's are refused); the unicast copy goes to at most `max_phones`;
-/// multicast listeners don't count; a session not renewed ends; talking is only into
-/// the token's own mix; requests are bounded; the audit has them.
-#[test]
-fn phones_need_a_token_and_a_place() {
+/// A site's token check for a desk on machine `m1`, and a maker of its tokens
+/// (`tok(user, engine, scope)`).
+fn site_tokens() -> (
+    Arc<idn_open_protocol::web::TokenCheck>,
+    impl Fn(&str, &str, &str) -> String,
+) {
     use idn_open_protocol::trust::pki::KeyFile;
     use idn_open_protocol::trust::token::{self, Claims, Scope};
     use idn_open_protocol::web::{SiteKeys, TokenCheck};
@@ -301,7 +300,7 @@ fn phones_need_a_token_and_a_place() {
             options: Default::default(),
         })
     });
-    let tok = |sub: &str, engine: &str, scope: &str| {
+    let tok = move |sub: &str, engine: &str, scope: &str| {
         let c = Claims::new(
             &site,
             sub,
@@ -315,6 +314,16 @@ fn phones_need_a_token_and_a_place() {
         .unwrap();
         token::sign(&c, &key).unwrap()
     };
+    (check, tok)
+}
+
+/// From the network a phone needs a token (an IEM mix's, read or control; a bus token
+/// and another engine's are refused); the unicast copy goes to at most `max_phones`;
+/// multicast listeners don't count; a session not renewed ends; requests are bounded;
+/// the audit has them.
+#[test]
+fn phones_need_a_token_and_a_place() {
+    let (check, tok) = site_tokens();
     let c = console("IEM phones test", |cfg| {
         cfg.token_check = Some(check);
         cfg.iem.trust_loopback = false;
@@ -323,55 +332,35 @@ fn phones_need_a_token_and_a_place() {
     });
     let (a, b, x) = (Phone::new(&c, 1), Phone::new(&c, 2), Phone::new(&c, 3));
     let uni = wire::WANT_UNICAST;
-    assert_eq!(a.subscribe(uni, "", "").status, Status::TokenNeeded);
+    assert_eq!(a.subscribe(uni, "").status, Status::TokenNeeded);
     assert_eq!(
-        a.subscribe(uni, "", "idn1.no.good").status,
+        a.subscribe(uni, "idn1.no.good").status,
         Status::TokenRefused
     );
     let other_engine = tok("alice", "switcher", "iem:drums");
     assert_eq!(
-        a.subscribe(uni, "", &other_engine).status,
+        a.subscribe(uni, &other_engine).status,
         Status::TokenRefused
     );
     let bus = tok("streamer", "desk", "bus:aux:1");
-    assert_eq!(a.subscribe(uni, "", &bus).status, Status::NotAllowed);
+    assert_eq!(a.subscribe(uni, &bus).status, Status::NotAllowed);
     let alice = tok("alice", "desk", "iem:drums");
-    assert_eq!(a.subscribe(uni, "", &alice).status, Status::Ok);
+    assert_eq!(a.subscribe(uni, &alice).status, Status::Ok);
     assert_eq!(
-        b.subscribe(uni, "", &tok("bob", "desk", "read")).status,
+        b.subscribe(uni, &tok("bob", "desk", "read")).status,
         Status::Ok
     );
     let control = tok("carol", "desk", "control");
     // A control token: refused on the flow until the desk allows it (an
     // option, off by default), then taken.
-    assert_eq!(x.subscribe(uni, "", &control).status, Status::NotAllowed);
+    assert_eq!(x.subscribe(uni, &control).status, Status::NotAllowed);
     c.desk(&serde_json::json!({"iem_control": true})).unwrap();
-    let full = x.subscribe(uni, "", &control);
+    let full = x.subscribe(uni, &control);
     assert_eq!(full.status, Status::Full, "{}", full.message);
     // Multicast listeners aren't capped by the unicast's limit.
     assert_eq!(
-        x.subscribe(wire::WANT_MULTICAST, "", &control).status,
+        x.subscribe(wire::WANT_MULTICAST, &control).status,
         Status::Ok
-    );
-    // Talking: only into the token's own mix, and a mix that is there.
-    let talk = uni | wire::WANT_TALK;
-    assert_eq!(a.subscribe(talk, "keys", &alice).status, Status::NotAllowed);
-    assert_eq!(
-        a.subscribe(talk, "", &alice).status,
-        Status::NotAllowed,
-        "no mix drums yet"
-    );
-    assert_eq!(c.iem_mix_add("Drums", None).unwrap(), "drums");
-    assert_eq!(a.subscribe(talk, "", &alice).status, Status::Ok);
-    assert_eq!(
-        x.subscribe(wire::WANT_TALK, "", &control).status,
-        Status::Bad,
-        "control: which mix"
-    );
-    assert_eq!(
-        b.subscribe(uni | wire::WANT_TALK, "drums", &tok("bob", "desk", "read"))
-            .status,
-        Status::NotAllowed
     );
     let st = c.state();
     assert_eq!(st["iem"]["phones"].as_array().unwrap().len(), 3);
@@ -399,7 +388,6 @@ fn phones_need_a_token_and_a_place() {
             flow: 0,
             client: 3,
             flags: wire::WANT_MULTICAST,
-            mix: String::new(),
             token: control.clone(),
         }));
         last = x.reply().status;
@@ -426,12 +414,12 @@ fn phones_need_a_token_and_a_place() {
     std::thread::sleep(Duration::from_millis(1100));
     let thief = Phone::new(&c, 1);
     assert_eq!(
-        thief.subscribe(uni, "", &tok("bob", "desk", "read")).status,
+        thief.subscribe(uni, &tok("bob", "desk", "read")).status,
         Status::NotAllowed
     );
     assert_eq!(a.keepalive().status, Status::Ok, "still alice's");
     let roamed = Phone::new(&c, 1);
-    assert_eq!(roamed.subscribe(uni, "", &alice).status, Status::Ok);
+    assert_eq!(roamed.subscribe(uni, &alice).status, Status::Ok);
     assert_eq!(a.keepalive().status, Status::Unknown, "moved");
     assert_eq!(roamed.keepalive().status, Status::Ok);
     let log = c.audit().newest(100);
@@ -444,81 +432,6 @@ fn phones_need_a_token_and_a_place() {
         log.iter()
             .any(|l| l["user"] == "bob" && l["action"] == "iem_subscribe" && l["ok"] == false)
     );
-}
-
-/// A phone's push-to-talk arrives on its mix's talkback input, which a channel takes;
-/// silent once the button is let go. A session that may not talk is told so.
-#[test]
-fn talkback_is_a_desk_input_while_the_button_is_held() {
-    let c = console("IEM talkback test", |_| {});
-    assert_eq!(c.iem_mix_add("Drums", None).unwrap(), "drums");
-    let st = c.state();
-    assert_eq!(st["iem"]["mixes"][0]["talkback_input"], 5);
-    assert_eq!(st["iem"]["talkback_inputs"], json!([5, 20]));
-    assert_eq!(st["inputs"], 4 + crate::iem::TALKBACK_INPUTS);
-    c.channel(4, &json!({"source": 5, "name": "Drummer TB"}))
-        .unwrap();
-    let phone = Phone::new(&c, 21);
-    assert_eq!(
-        phone.subscribe(wire::WANT_TALK, "drums", "").status,
-        Status::Ok
-    );
-    let level = |c: &Console| c.meters()["ch"][3][0].as_f64().unwrap();
-    let talker = {
-        let phone = Phone {
-            sock: phone.sock.try_clone().unwrap(),
-            ..phone
-        };
-        std::thread::spawn(move || {
-            let mut enc = idn_iem::codec::Encoder::new(480, 64_000).unwrap();
-            let start = Instant::now();
-            let frames = 150u32;
-            for k in 0..frames {
-                let pcm: Vec<f32> = (0..480)
-                    .map(|i| {
-                        let t = (k as usize * 480 + i) as f32 / 48_000.0;
-                        0.5 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
-                    })
-                    .collect();
-                let data = enc.encode(&pcm).unwrap().to_vec();
-                phone.send(&Packet::Talk(wire::Talk {
-                    flow: 0,
-                    client: phone.client,
-                    seq: k,
-                    frame_samples: 480,
-                    flags: if k + 1 == frames { wire::TALK_LAST } else { 0 },
-                    data,
-                }));
-                // Paced at 10 ms a frame.
-                let next = start + Duration::from_millis(10 * (u64::from(k) + 1));
-                std::thread::sleep(next.saturating_duration_since(Instant::now()));
-            }
-        })
-    };
-    wait_for("the talkback on channel 4", || level(&c) > -20.0);
-    let st = c.state();
-    assert_eq!(st["iem"]["mixes"][0]["talking"], true);
-    wait_for("the input's name", || {
-        c.state()["input_names"][4] == "Talkback Drums"
-    });
-    talker.join().unwrap();
-    wait_for("silence after the button", || level(&c) < -60.0);
-    assert_eq!(c.state()["iem"]["mixes"][0]["talking"], false);
-    // A listening session that may not talk.
-    let other = Phone::new(&c, 22);
-    assert_eq!(
-        other.subscribe(wire::WANT_MULTICAST, "", "").status,
-        Status::Ok
-    );
-    other.send(&Packet::Talk(wire::Talk {
-        flow: 0,
-        client: 22,
-        seq: 0,
-        frame_samples: 480,
-        flags: 0,
-        data: vec![0; 10],
-    }));
-    assert_eq!(other.reply().status, Status::NotAllowed);
 }
 
 /// A snapshot holds the IEM mixes and marks only when saved with `include_iem`; its
@@ -578,7 +491,7 @@ fn snapshots_hold_iem_mixes_only_when_asked() {
 }
 
 /// The mixes' commands: add (an id from the name, or given), partial updates, delete;
-/// at most 16, each with its own talkback input; every change a new state version.
+/// at most 16; every change a new state version.
 #[test]
 fn iem_mixes_are_kept_on_the_desk() {
     let c = console("IEM mixes test", |cfg| cfg.iem.port = None);
@@ -621,16 +534,12 @@ fn iem_mixes_are_kept_on_the_desk() {
     );
     c.iem_mix_delete("lead-vocal").unwrap();
     assert!(c.iem_mix_delete("lead-vocal").is_err());
-    let slots: Vec<usize> = c.settings().iem_mixes.iter().map(|m| m.talkback).collect();
-    assert_eq!(slots, [2, 3]);
-    // A new one takes the free talkback input.
     c.iem_mix_add("Drums", None).unwrap();
-    assert_eq!(c.settings().iem_mixes[2].talkback, 1);
     for k in 0..13 {
         c.iem_mix_add(&format!("M{k}"), None).unwrap();
     }
     assert!(c.iem_mix_add("One too many", None).is_err());
-    // Kept with the desk: in the state, with the talkback inputs.
+    // Kept with the desk: in the state.
     let st = c.state();
     assert_eq!(st["settings"]["iem_mixes"].as_array().unwrap().len(), 16);
     assert_eq!(st["iem"]["mixes"][0]["id"], "lead-vocal-2");
@@ -640,14 +549,17 @@ fn iem_mixes_are_kept_on_the_desk() {
 /// `iem_phone_dropped` event with its mix and address (§M.27).
 #[test]
 fn a_phone_going_quiet_is_an_event() {
+    let (check, tok) = site_tokens();
     let c = console("IEM drop test", |cfg| {
+        cfg.token_check = Some(check);
         cfg.iem.timeout = Duration::from_millis(600);
     });
     assert_eq!(c.iem_mix_add("Drums", None).unwrap(), "drums");
     let phone = Phone::new(&c, 31);
+    // The session's mix is its token's (`iem:drums`).
     assert_eq!(
         phone
-            .subscribe(wire::WANT_UNICAST | wire::WANT_TALK, "drums", "")
+            .subscribe(wire::WANT_UNICAST, &tok("dee", "desk", "iem:drums"))
             .status,
         Status::Ok
     );

@@ -15,7 +15,7 @@ idn-open-protocol = { path = "../../core/idn-open-protocol" }
 # Plugins run in a helper process (§M.6).
 idn-plugin-host = { path = "../idn-plugin-host" }
 # The IEM flow's wire format and Opus coding (§M.26, idn-iem.md), shared with the phones.
-idn-iem = { path = "../idn-iem" }
+idn-iem = { path = "../idn-iem", default-features = false }
 # The IEM multicast copy's outgoing interface (IP_MULTICAST_IF, idn-iem.md §I.4.1).
 socket2 = { version = "0.6.5", features = ["all"] }
 # A sound card on the desk directly (§M.6).

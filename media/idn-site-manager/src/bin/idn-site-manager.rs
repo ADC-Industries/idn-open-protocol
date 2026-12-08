@@ -8,12 +8,18 @@
 //!
 //!   idn-site-manager [--trust-dir /var/lib/idn-site-manager] [--panel-port 29202] …
 //!
-//! The link component is configured by environment variables:
+//! Each setting comes from the command line (`--http-port`, `--quic-port`), else the
+//! environment, else `<folder>/settings.env` (`KEY=value` lines: a service's settings
+//! where it has no environment, as on Windows), else its default; below them are the
+//! files the API writes (`mqtt.json`, `settings.json`). The start line says where each
+//! came from (`idn_site_manager::config`, §SM.2.6).
+//!
+//! The link component is configured by these variables:
 //!
 //! - `IDN_HTTP`: its HTTP address (default `0.0.0.0:8080`): `/healthz`, the WebSocket
 //!   link at `/idn/link`, the API, `/mqtt`, `/voice`, the screen viewer. What a
 //!   Cloudflare Tunnel points at.
-//! - `IDN_QUIC`: the UDP address for QUIC links (default `0.0.0.0:29206`; `off` for none).
+//! - `IDN_QUIC`: the UDP address for QUIC links (default `[::]:29206`, IPv6 and IPv4; `off` for none).
 //! - `IDN_PUBLIC_URLS`: the addresses tokens give machines, comma separated, e.g.
 //!   `wss://hub.example.com/idn/link,idn://hub.example.com:29206`.
 //! - `IDN_API_KEY`: the application's API key; without it one is made and kept in
@@ -30,7 +36,7 @@
 //!   (idn-site-manager-sidecar.md): the folder `IDN_DATA`, the inbox to the API's event
 //!   stream (`/api/stream`), no MQTT, and, unless set otherwise below, no Voice, JSON log
 //!   lines and machine links held until the application applies its revocations;
-//!   `IDN_QUIC` defaults to `0.0.0.0:29206` here.
+//!   `IDN_QUIC` defaults to `[::]:29206` here.
 //! - `IDN_VOICE`: `off`: no IDN Voice at `/voice` (off with `IDN_SIDECAR`, else on).
 //! - `IDN_SITE_PASSWORD`: sets the site password at each start (8+ characters; the
 //!   example's placeholder is refused): the administrator `admin`'s, for the LAN API and
@@ -67,8 +73,9 @@
 //! - `service` (Windows): as the service.
 
 use idn_common::switches;
+use idn_site_manager::config::{self, SmConfig};
+use idn_site_manager::link::on_off;
 use idn_site_manager::link::server::{Config, SidecarOptions, SiteManager};
-use idn_site_manager::link::{address, on_off, setting};
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
@@ -78,28 +85,6 @@ const NAME: &str = "idn-site-manager";
 /// The folder: `IDN_DATA`, else the service's.
 fn data_dir() -> std::path::PathBuf {
     idn_site_manager::link::default_data_dir()
-}
-
-/// `<data>/settings.env` (`KEY=value` lines, `#` comments): the settings of a service
-/// that has no environment of its own (Windows; the installer writes it). A variable
-/// already set wins.
-fn settings_file() {
-    let Ok(text) = std::fs::read_to_string(data_dir().join("settings.env")) else {
-        return;
-    };
-    for l in text.lines() {
-        let l = l.trim();
-        if l.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = l.split_once('=') {
-            let (k, v) = (k.trim(), v.trim());
-            if k.starts_with("IDN_") && k != "IDN_DATA" && std::env::var_os(k).is_none() {
-                // SAFETY: at the start, before any other thread runs.
-                unsafe { std::env::set_var(k, v) };
-            }
-        }
-    }
 }
 
 /// Tells when the running link-only Site Managers (every tenant's) have closed (their
@@ -127,11 +112,11 @@ fn wait_closed(most: std::time::Duration) {
     }
 }
 
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("the runtime")
+/// The link-only Site Manager's runtime: every core (a sidecar, or tenants, serves the
+/// whole site's machines on it).
+fn runtime() -> std::io::Result<idn_common::runtime::OwnedRuntime> {
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    idn_common::runtime::build("idn-site-link", Some(cores))
 }
 
 /// Link-only: a sidecar, set so, or with tenants (each of which is one).
@@ -160,7 +145,10 @@ fn main() -> ExitCode {
     // Freed memory given back to the system, not held by glibc (idn_common::memory).
     let _ = idn_common::memory::tune();
     idn_open_protocol::cli::set_tool(NAME, 1);
-    settings_file();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `<folder>/settings.env` under the environment (idn_site_manager::config).
+    // SAFETY: at the start, before any other thread runs.
+    unsafe { config::load_settings_file(&config::folder_from_args(&args)) };
     // JSON log lines (a sidecar's, for the application's log collector), the library's
     // lines with them; else the console's plain lines.
     if on_off("IDN_LOG_JSON", sidecar()) {
@@ -170,7 +158,6 @@ fn main() -> ExitCode {
     } else if sidecar() {
         idn_open_protocol::log::set_format(idn_open_protocol::log::Format::Plain);
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [v] if v == "version" => {
             println!("{NAME} {}", idn_open_protocol::build_line());
@@ -276,12 +263,13 @@ fn link_only_main() -> std::io::Result<()> {
 /// [`link_only`] on a runtime of its own, then stopped as a sidecar stops (from the
 /// console or the Windows service alike).
 fn link_only_run(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io::Result<()> {
-    let rt = runtime();
+    let rt = runtime()?;
     let r = rt.block_on(link_only(stop));
-    // Tasks still blocked on the disk aren't waited for long: the stop is bounded. With
-    // the tasks go the last handles to the Site Manager, and its database closes cleanly
-    // (left open, redb checks and repairs it at the next start, slowly for a large one).
-    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    // Tasks still blocked on the disk aren't waited for long: the stop is bounded
+    // (`OwnedRuntime`'s wait). With the tasks go the last handles to the Site Manager, and
+    // its database closes cleanly (left open, redb checks and repairs it at the next
+    // start, slowly for a large one).
+    drop(rt);
     wait_closed(std::time::Duration::from_millis(500));
     r
 }
@@ -315,24 +303,12 @@ fn service() -> std::io::Result<()> {
             let _ = stop_tx.send(());
         },
         move || {
-            let dir = data_dir();
-            let link = Some(idn_site_manager::link::component_from_env(&dir)?);
-            let site = idn_site_manager::host::start(
-                idn_site_manager::host::Config {
-                    dir,
-                    passphrase: switches::value("IDN_PASSPHRASE").filter(|p| !p.is_empty()),
-                    discovery_port: idn_open_protocol::discovery::ds::DEFAULT_PORT,
-                    api_port: Some(idn_site_manager::PANEL_PORT),
-                    announce: true,
-                    open_new_site: None,
-                    password: idn_site_manager::env_site_password(),
-                    restored: false,
-                    host: None,
-                    voice: on_off("IDN_VOICE", true),
-                    link,
-                },
-                |line| idn_open_protocol::log::log(&line),
-            )?;
+            let config = SmConfig::load(&data_dir(), &config::CommandLine::default(), false)?;
+            idn_open_protocol::log::log(&config.describe());
+            let link = Some(config.link_component()?);
+            let site = idn_site_manager::host::start(config.host_config(link), |line| {
+                idn_open_protocol::log::log(&line)
+            })?;
             let _ = stop_rx.recv();
             site.stop();
             Ok(())
@@ -342,17 +318,16 @@ fn service() -> std::io::Result<()> {
 
 /// Link-only Site Managers: a sidecar (`IDN_SIDECAR`) or tenants (`IDN_TENANTS`).
 async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io::Result<()> {
-    let http: SocketAddr = setting("IDN_HTTP", "0.0.0.0:8080")
-        .parse()
-        .map_err(|e| idn_common::err::other(format_args!("IDN_HTTP: {e}")))?;
+    let data = data_dir();
+    let config = SmConfig::load(&data, &config::CommandLine::default(), true)?;
+    let http = config.http.value;
     if let Some(file) = tenants_file() {
         return tenants::run(&file, http, stop).await;
     }
-    let data = data_dir();
-    let quic = address("IDN_QUIC", "0.0.0.0:29206")?;
+    let quic = config.quic.value;
     // A sidecar has no MQTT broker listening (its inbox goes to the event stream).
-    let mqtt = address("IDN_MQTT", "off")?;
-    let public_urls = idn_site_manager::link::public_urls();
+    let mqtt = config.mqtt_to_start();
+    let public_urls = config.public_urls.value.clone();
     if public_urls.is_empty() {
         say("IDN_PUBLIC_URLS is empty: tokens won't tell machines where to connect");
     }
@@ -360,7 +335,7 @@ async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io:
     let api_key = idn_site_manager::link::api_key(&data)?;
     let sidecar_options = SidecarOptions {
         revocations_first: on_off("IDN_REVOCATIONS_FIRST", true),
-        voice: on_off("IDN_VOICE", false),
+        voice: config.voice.value,
     };
     let voice = sidecar_options.voice;
     let sm = SiteManager::start(
@@ -369,7 +344,7 @@ async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io:
             quic,
             public_urls: public_urls.clone(),
             mqtt,
-            mqtt_commands: on_off("IDN_MQTT_COMMANDS", false),
+            mqtt_commands: config.mqtt_commands.value,
             sidecar: Some(sidecar_options),
             ..Config::default()
         }
@@ -396,27 +371,19 @@ async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io:
         if voice { "on" } else { "off" },
         public_urls.join(", ")
     ));
-    // TCP_NODELAY: Voice's packets (§V.8) and the API's live updates go at once, not held
-    // by Nagle until the last one is acknowledged (up to 40 ms, profile round 8).
-    use axum::serve::ListenerExt;
-    let listener = tokio::net::TcpListener::bind(http).await?.tap_io(|tcp| {
-        let _ = tcp.set_nodelay(true);
-    });
+    let listener = tokio::net::TcpListener::bind(http).await?;
     // A stop (SIGTERM, Ctrl+C, the Windows service's): no new links or streams, the
     // store's commit in progress finished, the links closed, then the HTTP server; all of
     // it within 10 s, the server's own wait for open connections cut short at 8.
-    use std::future::IntoFuture as _;
-    let (go, gone) = tokio::sync::watch::channel(false);
-    let serve = axum::serve(
+    let (go, serve) = idn_site_manager::link::http::serve(
         listener,
-        idn_site_manager::link::http::router_with(sm.clone(), api_key, voice)
-            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        let mut gone = gone;
-        let _ = gone.wait_for(|g| *g).await;
-    })
-    .into_future();
+        idn_site_manager::link::http::router_with(sm.clone(), api_key, voice),
+    );
+    let serve = async {
+        serve
+            .await
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+    };
     let stopping = async {
         match stop {
             Some(rx) => {
@@ -451,25 +418,33 @@ async fn stopped() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// `healthcheck` (a container's): the link component's `GET /healthz` answers 200 on
+/// `IDN_HTTP` (a wildcard address asked on loopback, IPv4 or IPv6); HTTP off: nothing to
+/// ask, unhealthy (said why).
 fn healthy() -> bool {
-    use std::io::{Read, Write};
-    let addr = setting("IDN_HTTP", "0.0.0.0:8080").replace("0.0.0.0", "127.0.0.1");
-    let Ok(a) = addr.parse::<SocketAddr>() else {
-        return false;
+    /// The most the check waits.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+    let a = match idn_site_manager::link::address("IDN_HTTP", config::DEFAULT_HTTP) {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            eprintln!("{NAME}: healthcheck: IDN_HTTP is off: no HTTP port to ask");
+            return false;
+        }
+        Err(e) => {
+            eprintln!("{NAME}: healthcheck: {e}");
+            return false;
+        }
     };
-    let Ok(mut s) = std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(3))
-    else {
-        return false;
+    let ip = match a.ip() {
+        std::net::IpAddr::V4(v) if v.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
+        std::net::IpAddr::V6(v) if v.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
     };
-    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(3)));
-    if s.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .is_err()
-    {
-        return false;
-    }
-    let mut out = String::new();
-    let _ = s.read_to_string(&mut out);
-    out.starts_with("HTTP/1.1 200")
+    let url = format!("http://{}/healthz", SocketAddr::new(ip, a.port()));
+    matches!(
+        idn_open_protocol::web::httpc::request("GET", &url, &[], None, false, WAIT),
+        Ok((200, _))
+    )
 }
 
 /// Refuses a folder command (`backup`, `restore`, `restore-snapshot`) when the Site
@@ -496,9 +471,8 @@ fn backup_or_restore(backup: bool, file: &str, replace: bool) -> std::io::Result
         "the backup's passphrase (at least 8 characters):",
     )?;
     // The server holds its databases open while it runs; a copy then could be half-written.
-    idn_store::snapshot::ensure_closed(&data.join("site.redb")).map_err(|e| {
-        idn_common::err::other(format_args!("stop the Site Manager first ({e})"))
-    })?;
+    idn_store::snapshot::ensure_closed(&data.join("site.redb"))
+        .map_err(|e| idn_common::err::other(format_args!("stop the Site Manager first ({e})")))?;
     if backup {
         // Not the releases kept for updates (each tens of MB: a backup over its limit) nor
         // the MQTT broker's queues, nor the logs and reports.
@@ -638,10 +612,10 @@ mod tenants {
     fn load(file: &Path) -> io::Result<Vec<Entry>> {
         let b = std::fs::read(file)
             .map_err(|e| idn_common::err::other(format_args!("{}: {e}", file.display())))?;
-        let f: File = serde_json::from_slice(&b).map_err(|e| {
-            idn_common::err::invalid_data(format_args!("{}: {e}", file.display()))
-        })?;
-        let (mut hosts, mut dirs, mut schemas) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let f: File = serde_json::from_slice(&b)
+            .map_err(|e| idn_common::err::invalid_data(format_args!("{}: {e}", file.display())))?;
+        let (mut hosts, mut dirs, mut schemas) =
+            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         let on_postgres = idn_store::Backend::env_is_postgres();
         for e in &f.tenants {
             let bad = |why: String| {
@@ -764,12 +738,7 @@ mod tenants {
     /// The file read again: tenants gone from it stopped and removed, new ones started;
     /// one still there left as it runs. A file that can't be read changes nothing.
     #[cfg(unix)]
-    async fn reload(
-        file: &Path,
-        tenants: &Tenants,
-        base: &Config,
-        env_trust: &TrustedProxies,
-    ) {
+    async fn reload(file: &Path, tenants: &Tenants, base: &Config, env_trust: &TrustedProxies) {
         let entries = match load(file) {
             Ok(e) => e,
             Err(e) => {
@@ -777,8 +746,10 @@ mod tenants {
                 return;
             }
         };
-        let wanted: BTreeSet<String> =
-            entries.iter().filter_map(|e| normal_host(&e.host)).collect();
+        let wanted: BTreeSet<String> = entries
+            .iter()
+            .filter_map(|e| normal_host(&e.host))
+            .collect();
         for h in tenants.hosts() {
             if !wanted.contains(&h) {
                 tenants.remove(&h).await;
@@ -848,6 +819,7 @@ mod tenants {
         use axum::serve::ListenerExt;
         let listener = tokio::net::TcpListener::bind(http).await?.tap_io(|tcp| {
             let _ = tcp.set_nodelay(true);
+            idn_open_protocol::mux::limit_unsent(tcp);
         });
         // A stop: every tenant's links closed and commits finished (together), then the
         // HTTP server, as with one Site Manager.

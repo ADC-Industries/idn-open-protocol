@@ -15,11 +15,32 @@
 //! `<sas/>` the secure attention sequence (Ctrl+Alt+Del: the viewer can't pass it on as
 //! keys, its own system takes them), `<c>TEXT</c>` text for the clipboard (the viewer's,
 //! sent before a paste; at most [`MAX_CLIPBOARD`] bytes).
+//!
+//! Consent: one rule with remote support (idn-site-manager.md §SM.10.2). The source asks
+//! the person at the controlled machine before a receiver's control is used (each
+//! receiver once while it stays connected), unless the site's [`UNATTENDED_OPTION`] is on
+//! for the machine; until it is allowed, that receiver's control is left out.
 
 use crate::xml::Element;
 
 /// The capability attribute (in `ndi_capabilities`) of a source that takes control.
 pub const CAPABILITY: (&str, &str) = ("idn_input", "true");
+
+/// The site option (the machine's own over the site's) that lets the site's devices see
+/// and control a machine's screen without asking the person at it: remote support's
+/// unattended sessions (§SM.10.2) and remote control over IDN alike. Off when unset.
+pub const UNATTENDED_OPTION: &str = "remote.unattended";
+
+/// One message of control: the receiver that sent it (its name as it connected, as
+/// [`Output::receiver_reports`](crate::api::Output::receiver_reports) names it) and its
+/// events in order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ControlFrom {
+    /// The receiver's name.
+    pub receiver: String,
+    /// Its events.
+    pub events: Vec<Control>,
+}
 
 /// The most events one message carries.
 pub const MAX_EVENTS: usize = 256;

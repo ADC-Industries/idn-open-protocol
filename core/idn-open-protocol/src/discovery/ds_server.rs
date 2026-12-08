@@ -201,17 +201,9 @@ pub fn serve_with(
     let mut next_conn = 0u64;
     listener.set_nonblocking(true)?;
     while !stop.load(Ordering::Relaxed) {
-        let (conn, ip) = match listener.accept() {
-            Ok((c, a)) => (c, a.ip()),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                continue;
-            }
-            Err(_) => {
-                // E.g. out of file descriptors: don't spin.
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                continue;
-            }
+        let Some((conn, ip)) = idn_common::net::accept_or_wait(&listener).map(|(c, a)| (c, a.ip()))
+        else {
+            continue;
         };
         let _ = conn.set_nonblocking(false);
         // Notice peers that vanish without closing (sleep, power loss), so their sources

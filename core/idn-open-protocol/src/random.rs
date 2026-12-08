@@ -40,6 +40,34 @@ pub fn token_hex(n: usize) -> String {
     idn_common::hex::hex(&b)
 }
 
+/// `n` random bytes as lower-case base32 (RFC 4648's alphabet, no padding: `8n/5`
+/// characters, rounded up): a secret, token or id shorter than hex.
+pub fn token_b32(n: usize) -> String {
+    let mut b = vec![0u8; n];
+    fill(&mut b);
+    base32_lower(&b)
+}
+
+/// `b` as lower-case RFC 4648 base32 without padding.
+fn base32_lower(b: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut out = String::with_capacity((b.len() * 8).div_ceil(5));
+    // Bits not yet written, the newest lowest; never more than 12 of them.
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &x in b {
+        acc = ((acc << 8) | u32::from(x)) & 0xFFFF;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[((acc >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHABET[((acc << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
 /// `n` random decimal digits, every code as likely: a code a person types (a six-digit
 /// pairing or key-request code).
 pub fn code_digits(n: usize) -> String {
@@ -82,6 +110,31 @@ mod tests {
         assert_eq!(b.len(), 8);
         assert!(b.bytes().all(|c| CODE_ALPHABET.contains(&c)));
         assert_eq!(below(1), 0);
+    }
+
+    /// RFC 4648's test vectors, lower case without padding (as `data_encoding`'s
+    /// `BASE32_NOPAD` lower-cased, which the tokens were made with before).
+    #[test]
+    fn base32_as_rfc_4648() {
+        for (raw, enc) in [
+            ("", ""),
+            ("f", "my"),
+            ("fo", "mzxq"),
+            ("foo", "mzxw6"),
+            ("foob", "mzxw6yq"),
+            ("fooba", "mzxw6ytb"),
+            ("foobar", "mzxw6ytboi"),
+        ] {
+            assert_eq!(base32_lower(raw.as_bytes()), enc, "{raw:?}");
+        }
+        assert_eq!(base32_lower(&[0xFF; 32]), "7".repeat(51) + "q");
+        let t = token_b32(24);
+        assert_eq!(t.len(), 39);
+        assert!(
+            t.bytes()
+                .all(|c| b"abcdefghijklmnopqrstuvwxyz234567".contains(&c))
+        );
+        assert_ne!(token_b32(24), t);
     }
 
     /// Each digit near a tenth of the draws (a sanity check of the rejection, not a

@@ -544,11 +544,7 @@ pub(super) fn look(sh: &Shared) -> Look {
     // Routed transmitters, and when each was last heard.
     if let Some(rx) = sh.receiver.lock_ok().clone() {
         let heard = sh.heard.lock_ok();
-        let routable = sh.iem.first_talkback - 1;
         for r in rx.routes() {
-            if r.ch as usize >= routable {
-                continue;
-            }
             let e = l.sources.entry(r.tx.clone()).or_default();
             e.inputs.push(r.ch as usize + 1);
             e.heard_ago = heard.get(&r.tx).map(Instant::elapsed);
@@ -750,7 +746,7 @@ mod tests {
         )
         .unwrap();
         let live = |a: bool| {
-            let mut l = vec![true; 4 + crate::iem::TALKBACK_INPUTS];
+            let mut l = vec![true; 4];
             l[0] = a;
             c.shared.desk.lock_ok().set_live(l);
         };

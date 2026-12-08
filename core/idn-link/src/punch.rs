@@ -18,6 +18,22 @@ pub const PUNCH: &str = "idn.link.punch";
 /// The machine's request: how its last QUIC attempt went.
 pub const RESULT: &str = "idn.link.result";
 
+/// Direct links between two machines of the site (idn-link.md §L.4.6): a machine asks the
+/// Site Manager (op `OP_LINK`) for a path to a source's `IP:port` on another machine, with
+/// its own public address for it (`{"to", "addr"}`); answered `{"addr"}`, the other
+/// machine's public address, once that machine took the offer.
+pub const DIRECT_ASK: &str = "idn.direct.ask";
+/// The Site Manager's request to the machine with the source (as remote support's, by its
+/// link or its trust connection): `{"from", "addr", "port"}`, answered `{"addr"}`.
+pub const DIRECT_OFFER: &str = "idn.direct.offer";
+/// A machine's request (op `OP_LINK`): the Site Manager's STUN servers, answered
+/// `{"stun": [...]}` (on QUIC too, where no offer comes).
+pub const DIRECT_STUN: &str = "idn.direct.stun";
+/// A machine may ask for direct paths at most this many times a minute.
+pub const DIRECT_ASKS_PER_MINUTE: u32 = 30;
+/// The Site Manager waits this long for the machine with the source.
+pub const DIRECT_WAIT: Duration = Duration::from_secs(8);
+
 /// A machine may ask the Site Manager to punch at most this often.
 pub const PUNCH_MIN_GAP: Duration = Duration::from_secs(5);
 /// The Site Manager answers a punch with the public address it learned this recently
@@ -234,7 +250,10 @@ mod tests {
         .clamped();
         assert_eq!((t.ping_s, t.retry_s, t.retry_max_s), (5, 5, 5));
         assert_eq!(t.portmap_lease_s, 120);
-        assert_eq!((t.quic_timeout_s, t.punch_ms, t.stun_every_s), (30, 500, 30));
+        assert_eq!(
+            (t.quic_timeout_s, t.punch_ms, t.stun_every_s),
+            (30, 500, 30)
+        );
         // Missing fields take the defaults.
         let o: Offer = serde_json::from_str(r#"{"quic":["a:1"],"timings":{"ping_s":20}}"#).unwrap();
         assert_eq!(o.timings.ping_s, 20);
@@ -256,7 +275,10 @@ mod tests {
         // A failure: 30 s (up to a quarter less), then growing.
         r.failed(now);
         let w1 = r.due_in(now).unwrap();
-        assert!(w1 >= Duration::from_millis(22_500) && w1 <= Duration::from_secs(30), "{w1:?}");
+        assert!(
+            w1 >= Duration::from_millis(22_500) && w1 <= Duration::from_secs(30),
+            "{w1:?}"
+        );
         r.failed(now);
         let w2 = r.due_in(now).unwrap();
         assert!(w2 >= Duration::from_secs(45), "{w2:?}");

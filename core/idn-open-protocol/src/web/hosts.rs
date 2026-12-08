@@ -142,7 +142,7 @@ pub fn lan_host_ok(host: Option<&str>) -> bool {
     {
         return true;
     }
-    std::env::var("IDN_VIEW_HOSTS")
+    idn_common::switches::value("IDN_VIEW_HOSTS")
         .unwrap_or_default()
         .split(',')
         .any(|n| n.trim().trim_end_matches('.').eq_ignore_ascii_case(name))

@@ -247,7 +247,7 @@ impl Switcher {
             return Some(j.clone());
         }
         let small = f.scaled((0.0, 0.0, 1.0, 1.0), 960, 540);
-        let j = Arc::new(crate::jpeg::encode(&small, 75));
+        let j = Arc::new(small.jpeg(75));
         *cache = Some((n, j.clone()));
         Some(j)
     }

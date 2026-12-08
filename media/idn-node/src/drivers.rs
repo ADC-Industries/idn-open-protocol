@@ -64,7 +64,7 @@ pub fn by_key(k: &str) -> Option<&'static Driver> {
 
 /// The driver's package beside the programs.
 pub fn package(d: &Driver) -> Option<PathBuf> {
-    let p = idn_common::supervisor::programs_dir()?
+    let p = idn_common::paths::programs_dir()?
         .join("drivers")
         .join(d.folder)
         .join(d.inf);

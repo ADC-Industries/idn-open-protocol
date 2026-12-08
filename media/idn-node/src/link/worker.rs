@@ -443,7 +443,7 @@ struct Desk {
     /// The chat window, opened on the first message. Replies go back as `chatreply`.
     chat: Option<crate::link::chat::ChatWindow>,
     /// The questions on the screen now, by session.
-    asks: HashMap<String, crate::link::prompt::Question>,
+    asks: HashMap<String, idn_input::ask::Question>,
     /// The sessions' notices on the screen now (§N.48.3), by session.
     notices: HashMap<String, crate::link::notice::Banner>,
 }
@@ -493,8 +493,8 @@ fn handle_command(
             let seconds = v.get("seconds").and_then(|s| s.as_u64()).unwrap_or(60);
             let out = out.clone();
             let sid = session.clone();
-            let q = crate::link::prompt::Question::ask(
-                &crate::link::prompt::remote_text(user, control),
+            let q = idn_input::ask::Question::ask(
+                idn_input::ask::remote_text(user, control),
                 Duration::from_secs(seconds),
                 move |allow, why| {
                     let _ = out.send(tungstenite_text(serde_json::json!({

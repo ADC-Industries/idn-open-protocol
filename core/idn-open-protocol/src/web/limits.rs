@@ -101,6 +101,62 @@ pub fn address_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Connections held at once, in all and from one address ([`address_key`]): a server
+/// takes a [`ConnSlot`] for each and refuses one when none is left. Cheap to clone (one
+/// count shared).
+#[derive(Clone)]
+pub struct ConnSlots {
+    held: Arc<Mutex<(usize, HashMap<IpAddr, usize>)>>,
+    total: usize,
+    each: usize,
+}
+
+/// One connection counted by [`ConnSlots`] until dropped.
+pub struct ConnSlot {
+    held: Arc<Mutex<(usize, HashMap<IpAddr, usize>)>>,
+    key: IpAddr,
+}
+
+impl ConnSlots {
+    /// At most `total` connections at once, `each` from one address.
+    pub fn new(total: usize, each: usize) -> Self {
+        ConnSlots {
+            held: Arc::default(),
+            total,
+            each,
+        }
+    }
+
+    /// A slot for a connection from `ip`; `None`: full, refuse it.
+    pub fn take(&self, ip: IpAddr) -> Option<ConnSlot> {
+        let key = address_key(ip);
+        let mut h = self.held.lock_ok();
+        let mine = h.1.get(&key).copied().unwrap_or(0);
+        if h.0 >= self.total || mine >= self.each {
+            return None;
+        }
+        h.0 += 1;
+        h.1.insert(key, mine + 1);
+        Some(ConnSlot {
+            held: self.held.clone(),
+            key,
+        })
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        let mut h = self.held.lock_ok();
+        h.0 -= 1;
+        if let Some(n) = h.1.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                h.1.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// Whether a login comes from this machine (loopback, an IPv4-mapped one too): never
 /// refused for a name's count, so a guess from the network can't lock the local panel or
 /// tray out.

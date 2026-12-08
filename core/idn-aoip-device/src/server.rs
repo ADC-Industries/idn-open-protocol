@@ -149,102 +149,7 @@ impl Server {
                 mdns_r.clone(),
             );
             s.keep(spawn("idn-aoip-arc", move || {
-                let mut buf = vec![0u8; 2048];
-                let mut last_check: Option<Instant> = None;
-                while !st.load(Ordering::Relaxed) {
-                    let Some((len, from)) = recv(&arc_s, &mut buf) else {
-                        continue;
-                    };
-                    // A name another device on the network has: refused, not taken (bug
-                    // run K3-2: both answered for it, and the other device renamed itself;
-                    // every subscription to it broke). Its own answer is from this address.
-                    // (A valid name only, and one check a second at most: bug run M1-2, each
-                    // cost this thread 600 ms and a stream of renames held every
-                    // controller's requests. Past that, refused. A reset to the start name
-                    // is checked too: M1-8.)
-                    let asked = arc::rename_device_to(&buf[..len]).or_else(|| {
-                        arc::is_rename_reset(&buf[..len])
-                            .then(|| dev.lock_ok().identity.default_name.clone())
-                    });
-                    if let Some(name) = asked
-                        && device::device_name_ok(&name)
-                        && !dev.lock_ok().identity.name.eq_ignore_ascii_case(&name)
-                        && (last_check
-                            .is_some_and(|t: Instant| t.elapsed() < Duration::from_secs(1))
-                            || {
-                                last_check = Some(Instant::now());
-                                mdns::resolve(
-                                    ip,
-                                    &name,
-                                    "_netaudio-arc",
-                                    Duration::from_millis(600),
-                                )
-                                .is_some_and(|r| r.addr != SocketAddr::from((ip, ports.arc)))
-                            })
-                    {
-                        if let Some(r) = arc::refusal(&buf[..len]) {
-                            let _ = arc_s.send_to(&r, from);
-                        }
-                        continue;
-                    }
-                    let a = arc::answer(&mut dev.lock_ok(), &buf[..len]);
-                    if let Some(r) = a.reply {
-                        let _ = arc_s.send_to(&r, from);
-                    }
-                    if a.changes.is_empty() {
-                        continue;
-                    }
-                    let d = dev.lock_ok().clone();
-                    let mut renamed_rx = Vec::new();
-                    let mut notify = false;
-                    let mut announce = false;
-                    for c in a.changes {
-                        match &c {
-                            Change::RxName(ch) | Change::Subscription(ch) => {
-                                renamed_rx.push(*ch);
-                                notify = true;
-                            }
-                            // §4.7: after a TX rename too (controllers read the lists again
-                            // on it; bug run I1-10). The mask names RX channels: none here.
-                            Change::TxName(_) => {
-                                notify = true;
-                                announce = true;
-                            }
-                            Change::DeviceName(_) | Change::FlowDeleted(_) => announce = true,
-                            // Announced by the program once its group is checked and held
-                            // (§2.6; bug run I1-5: it was advertised before).
-                            Change::FlowCreated(_) | Change::Latency(_) => {}
-                        }
-                        let _ = ev.send(Event::Changed(c));
-                    }
-                    if notify {
-                        let content = settings::channels_changed(&renamed_rx);
-                        let m = settings::message(
-                            &d,
-                            settings::SETTINGS,
-                            sq.lock_ok().bump(),
-                            settings::kind::CHANNELS_CHANGED,
-                            &content,
-                        );
-                        let _ = n.send_to(
-                            &m,
-                            SocketAddrV4::new(settings::NOTIFY.0, settings::NOTIFY.1),
-                        );
-                    }
-                    if announce {
-                        // The device as it is once the responder is held (mdns, then the
-                        // device): an older copy set after a newer one advertised the old
-                        // name (bug run N2-3).
-                        let held = md.lock_ok();
-                        if let Some(r) = held.as_ref() {
-                            let d = dev.lock_ok().clone();
-                            r.set(
-                                mdns::services(&d, ports, &bundles(&d)),
-                                mdns::host_label(&d.identity.name),
-                            );
-                        }
-                    }
-                }
+                serve_arc(arc_s, dev, st, ev, n, sq, md, ip, ports)
             })?);
         }
 
@@ -252,27 +157,7 @@ impl Server {
         {
             let (dev, st, ev) = (device.clone(), stop.clone(), events.clone());
             s.keep(spawn("idn-aoip-flowctl", move || {
-                let mut buf = vec![0u8; 2048];
-                while !st.load(Ordering::Relaxed) {
-                    let Some((len, from)) = recv(&flow_s, &mut buf) else {
-                        continue;
-                    };
-                    let (reply, event) = {
-                        let mut d = dev.lock_ok();
-                        let (count, rate) = (d.tx.len(), d.format.rate);
-                        let ip = match from.ip() {
-                            std::net::IpAddr::V4(a) => Some(a),
-                            std::net::IpAddr::V6(_) => None,
-                        };
-                        d.tx_flows.answer_from(&buf[..len], ip, count, rate)
-                    };
-                    if let Some(r) = reply {
-                        let _ = flow_s.send_to(&r, from);
-                    }
-                    if let Some(e) = event {
-                        let _ = ev.send(Event::Flow(e));
-                    }
-                }
+                serve_flowctl(flow_s, dev, st, ev)
             })?);
         }
 
@@ -286,67 +171,7 @@ impl Server {
                 clock.clone(),
             );
             s.keep(spawn("idn-aoip-settings", move || {
-                let mut buf = vec![0u8; 2048];
-                let mut said: std::collections::HashMap<[u8; 8], Instant> = Default::default();
-                while !st.load(Ordering::Relaxed) {
-                    let Some((len, from)) = recv(&set_s, &mut buf) else {
-                        continue;
-                    };
-                    let Some(asked) = settings::asked(&buf[..len]) else {
-                        continue;
-                    };
-                    let d = dev.lock_ok().clone();
-                    let (kind, content) = match asked {
-                        Asked::Board => (settings::kind::BOARD, settings::board(&d, version)),
-                        Asked::Product => (settings::kind::PRODUCT, settings::product(&d, version)),
-                        Asked::Network => (settings::kind::NETWORK, settings::network(&d)),
-                        Asked::ClearConfig => {
-                            (settings::kind::CLEAR_CONFIG, settings::clear_config())
-                        }
-                        Asked::SampleRate => {
-                            (settings::kind::SAMPLE_RATE, settings::sample_rate(&d))
-                        }
-                        Asked::Encoding => (settings::kind::ENCODING, settings::encoding(&d)),
-                        Asked::Clock => match clk() {
-                            Some((locked, ppb, leader)) => (
-                                settings::kind::CLOCK,
-                                settings::clock(&d, locked, ppb, leader),
-                            ),
-                            // No clock or no known leader: no reply (§4.6).
-                            None => continue,
-                        },
-                    };
-                    let m = settings::message(
-                        &d,
-                        settings::SETTINGS,
-                        sq.lock_ok().bump(),
-                        kind,
-                        &content,
-                    );
-                    // To the group at most once a kind every 250 ms (bug run K1-4: each
-                    // request of a stranger's flood was multicast); the asker always.
-                    let now = Instant::now();
-                    let to_group = said.get(&kind).is_none_or(|t: &Instant| {
-                        now.duration_since(*t) >= Duration::from_millis(250)
-                    });
-                    if to_group {
-                        said.insert(kind, now);
-                        let _ = n.send_to(
-                            &m,
-                            SocketAddrV4::new(settings::NOTIFY.0, settings::NOTIFY.1),
-                        );
-                    }
-                    // To the asker too for these, and for the others when the group's was
-                    // held back (bug run L3-9: a second controller got nothing).
-                    if !to_group
-                        || matches!(
-                            asked,
-                            Asked::Board | Asked::Product | Asked::SampleRate | Asked::Encoding
-                        )
-                    {
-                        let _ = set_s.send_to(&m, from);
-                    }
-                }
+                serve_settings(set_s, dev, st, n, sq, clk, version)
             })?);
         }
 
@@ -354,17 +179,15 @@ impl Server {
         // device does, §4.10): a controller has the current values before it asks.
         {
             let d = device.lock_ok().clone();
-            for (kind, content) in [
-                (settings::kind::SAMPLE_RATE, settings::sample_rate(&d)),
-                (settings::kind::ENCODING, settings::encoding(&d)),
-            ] {
-                let m =
-                    settings::message(&d, settings::SETTINGS, seq.lock_ok().bump(), kind, &content);
-                let _ = notify.send_to(
-                    &m,
-                    SocketAddrV4::new(settings::NOTIFY.0, settings::NOTIFY.1),
-                );
-            }
+            say_once(
+                &notify,
+                &seq,
+                &d,
+                [
+                    (settings::kind::SAMPLE_RATE, settings::sample_rate(&d)),
+                    (settings::kind::ENCODING, settings::encoding(&d)),
+                ],
+            );
         }
 
         // CMC registration (§4.9).
@@ -372,67 +195,27 @@ impl Server {
             let (dev, st) = (device.clone(), stop.clone());
             let settings_port = ports.settings;
             s.keep(spawn("idn-aoip-cmc", move || {
-                let mut buf = vec![0u8; 2048];
-                while !st.load(Ordering::Relaxed) {
-                    let Some((len, from)) = recv(&cmc_s, &mut buf) else {
-                        continue;
-                    };
-                    let req = &buf[..len];
-                    if !settings::is_cmc_registration(req) {
-                        continue;
-                    }
-                    let Some(h) = arc::request_header(req) else {
-                        continue;
-                    };
-                    let body = settings::cmc_registration(&dev.lock_ok(), settings_port);
-                    let _ = cmc_s.send_to(&arc::reply(h, arc::OK, &body), from);
-                }
+                serve_cmc(cmc_s, dev, st, settings_port)
             })?);
         }
 
         // At start: board and product info, once (§4.2); then the heartbeat each second.
         {
             let d = device.lock_ok().clone();
-            for (kind, content) in [
-                (settings::kind::BOARD, settings::board(&d, version)),
-                (settings::kind::PRODUCT, settings::product(&d, version)),
-            ] {
-                let m =
-                    settings::message(&d, settings::SETTINGS, seq.lock_ok().bump(), kind, &content);
-                let _ = notify.send_to(
-                    &m,
-                    SocketAddrV4::new(settings::NOTIFY.0, settings::NOTIFY.1),
-                );
-            }
+            say_once(
+                &notify,
+                &seq,
+                &d,
+                [
+                    (settings::kind::BOARD, settings::board(&d, version)),
+                    (settings::kind::PRODUCT, settings::product(&d, version)),
+                ],
+            );
         }
         {
             let (dev, st, n, sq) = (device.clone(), stop.clone(), notify.clone(), seq.clone());
             s.keep(spawn("idn-aoip-heartbeat", move || {
-                let mut next = Instant::now();
-                while !st.load(Ordering::Relaxed) {
-                    next += Duration::from_secs(1);
-                    if let Some(w) = next.checked_duration_since(Instant::now()) {
-                        std::thread::sleep(w);
-                    } else if Instant::now().duration_since(next) > Duration::from_secs(1) {
-                        // A stall (a paused machine, sleep): on from now, not the missed
-                        // ones back to back (bug run K1-10).
-                        next = Instant::now();
-                    }
-                    let d = dev.lock_ok().clone();
-                    let s = sq.lock_ok().bump();
-                    let content = settings::heartbeat(s, &beat());
-                    let m = settings::message(
-                        &d,
-                        settings::BEAT,
-                        s,
-                        settings::kind::HEARTBEAT,
-                        &content,
-                    );
-                    let _ = n.send_to(
-                        &m,
-                        SocketAddrV4::new(settings::HEARTBEAT.0, settings::HEARTBEAT.1),
-                    );
-                }
+                heartbeat(dev, st, n, sq, beat)
             })?);
         }
         Ok(s)
@@ -491,6 +274,301 @@ impl Server {
     /// Where a datagram from this device's flow sockets goes for a multicast flow.
     pub fn multicast_to(group: Ipv4Addr, port: u16) -> SocketAddr {
         SocketAddr::V4(SocketAddrV4::new(group, port))
+    }
+}
+
+/// The ARC thread (§3): requests answered, renames to a name another device has refused,
+/// and what changed passed on, notified and announced.
+#[allow(clippy::too_many_arguments)]
+fn serve_arc(
+    arc_s: UdpSocket,
+    dev: Arc<Mutex<Device>>,
+    st: Arc<AtomicBool>,
+    ev: Sender<Event>,
+    n: Arc<UdpSocket>,
+    sq: Arc<Mutex<Seq>>,
+    md: Arc<Mutex<Option<Responder>>>,
+    ip: Ipv4Addr,
+    ports: Ports,
+) {
+    let mut buf = vec![0u8; 2048];
+    let mut last_check: Option<Instant> = None;
+    while !st.load(Ordering::Relaxed) {
+        let Some((len, from)) = recv(&arc_s, &mut buf) else {
+            continue;
+        };
+        if name_taken(&buf[..len], &dev, &mut last_check, ip, ports) {
+            if let Some(r) = arc::refusal(&buf[..len]) {
+                let _ = arc_s.send_to(&r, from);
+            }
+            continue;
+        }
+        let a = arc::answer(&mut dev.lock_ok(), &buf[..len]);
+        if let Some(r) = a.reply {
+            let _ = arc_s.send_to(&r, from);
+        }
+        if a.changes.is_empty() {
+            continue;
+        }
+        arc_changed(a.changes, &dev, &ev, &n, &sq, &md, ports);
+    }
+}
+
+/// Whether an ARC request renames the device to a name another device on the network has:
+/// refused, not taken (bug run K3-2: both answered for it, and the other device renamed
+/// itself; every subscription to it broke). Its own answer is from this address.
+/// (A valid name only, and one check a second at most: bug run M1-2, each
+/// cost this thread 600 ms and a stream of renames held every
+/// controller's requests. Past that, refused. A reset to the start name
+/// is checked too: M1-8.)
+fn name_taken(
+    req: &[u8],
+    dev: &Mutex<Device>,
+    last_check: &mut Option<Instant>,
+    ip: Ipv4Addr,
+    ports: Ports,
+) -> bool {
+    let asked = arc::rename_device_to(req)
+        .or_else(|| arc::is_rename_reset(req).then(|| dev.lock_ok().identity.default_name.clone()));
+    if let Some(name) = asked
+        && device::device_name_ok(&name)
+        && !dev.lock_ok().identity.name.eq_ignore_ascii_case(&name)
+        && (last_check.is_some_and(|t: Instant| t.elapsed() < Duration::from_secs(1)) || {
+            *last_check = Some(Instant::now());
+            mdns::resolve(ip, &name, "_netaudio-arc", Duration::from_millis(600))
+                .is_some_and(|r| r.addr != SocketAddr::from((ip, ports.arc)))
+        })
+    {
+        return true;
+    }
+    false
+}
+
+/// What an ARC request changed: passed on to the program, the channel-change
+/// notification sent (§4.7), and the device's services announced again.
+fn arc_changed(
+    changes: Vec<Change>,
+    dev: &Mutex<Device>,
+    ev: &Sender<Event>,
+    n: &UdpSocket,
+    sq: &Mutex<Seq>,
+    md: &Mutex<Option<Responder>>,
+    ports: Ports,
+) {
+    let d = dev.lock_ok().clone();
+    let mut renamed_rx = Vec::new();
+    let mut notify = false;
+    let mut announce = false;
+    for c in changes {
+        match &c {
+            Change::RxName(ch) | Change::Subscription(ch) => {
+                renamed_rx.push(*ch);
+                notify = true;
+            }
+            // §4.7: after a TX rename too (controllers read the lists again
+            // on it; bug run I1-10). The mask names RX channels: none here.
+            Change::TxName(_) => {
+                notify = true;
+                announce = true;
+            }
+            Change::DeviceName(_) | Change::FlowDeleted(_) => announce = true,
+            // Announced by the program once its group is checked and held
+            // (§2.6; bug run I1-5: it was advertised before).
+            Change::FlowCreated(_) | Change::Latency(_) => {}
+        }
+        let _ = ev.send(Event::Changed(c));
+    }
+    if notify {
+        let content = settings::channels_changed(&renamed_rx);
+        let m = settings::message(
+            &d,
+            settings::SETTINGS,
+            sq.lock_ok().bump(),
+            settings::kind::CHANNELS_CHANGED,
+            &content,
+        );
+        let _ = n.send_to(
+            &m,
+            SocketAddrV4::new(settings::NOTIFY.0, settings::NOTIFY.1),
+        );
+    }
+    if announce {
+        // The device as it is once the responder is held (mdns, then the
+        // device): an older copy set after a newer one advertised the old
+        // name (bug run N2-3).
+        let held = md.lock_ok();
+        if let Some(r) = held.as_ref() {
+            let d = dev.lock_ok().clone();
+            r.set(
+                mdns::services(&d, ports, &bundles(&d)),
+                mdns::host_label(&d.identity.name),
+            );
+        }
+    }
+}
+
+/// The flow-control thread (§6): receivers' requests answered, and the unicast flows
+/// they start, change or stop passed on.
+fn serve_flowctl(
+    flow_s: UdpSocket,
+    dev: Arc<Mutex<Device>>,
+    st: Arc<AtomicBool>,
+    ev: Sender<Event>,
+) {
+    let mut buf = vec![0u8; 2048];
+    while !st.load(Ordering::Relaxed) {
+        let Some((len, from)) = recv(&flow_s, &mut buf) else {
+            continue;
+        };
+        let (reply, event) = {
+            let mut d = dev.lock_ok();
+            let (count, rate) = (d.tx.len(), d.format.rate);
+            let ip = match from.ip() {
+                std::net::IpAddr::V4(a) => Some(a),
+                std::net::IpAddr::V6(_) => None,
+            };
+            d.tx_flows.answer_from(&buf[..len], ip, count, rate)
+        };
+        if let Some(r) = reply {
+            let _ = flow_s.send_to(&r, from);
+        }
+        if let Some(e) = event {
+            let _ = ev.send(Event::Flow(e));
+        }
+    }
+}
+
+/// The settings thread (§4.2): each request answered to the group and to the asker.
+fn serve_settings(
+    set_s: UdpSocket,
+    dev: Arc<Mutex<Device>>,
+    st: Arc<AtomicBool>,
+    n: Arc<UdpSocket>,
+    sq: Arc<Mutex<Seq>>,
+    clk: ClockSource,
+    version: (u8, u8, u16),
+) {
+    let mut buf = vec![0u8; 2048];
+    let mut said: std::collections::HashMap<[u8; 8], Instant> = Default::default();
+    while !st.load(Ordering::Relaxed) {
+        let Some((len, from)) = recv(&set_s, &mut buf) else {
+            continue;
+        };
+        let Some(asked) = settings::asked(&buf[..len]) else {
+            continue;
+        };
+        let d = dev.lock_ok().clone();
+        let Some((kind, content)) = settings_reply(asked, &d, &clk, version) else {
+            continue;
+        };
+        let m = settings::message(&d, settings::SETTINGS, sq.lock_ok().bump(), kind, &content);
+        // To the group at most once a kind every 250 ms (bug run K1-4: each
+        // request of a stranger's flood was multicast); the asker always.
+        let now = Instant::now();
+        let to_group = said
+            .get(&kind)
+            .is_none_or(|t: &Instant| now.duration_since(*t) >= Duration::from_millis(250));
+        if to_group {
+            said.insert(kind, now);
+            let _ = n.send_to(
+                &m,
+                SocketAddrV4::new(settings::NOTIFY.0, settings::NOTIFY.1),
+            );
+        }
+        // To the asker too for these, and for the others when the group's was
+        // held back (bug run L3-9: a second controller got nothing).
+        if !to_group
+            || matches!(
+                asked,
+                Asked::Board | Asked::Product | Asked::SampleRate | Asked::Encoding
+            )
+        {
+            let _ = set_s.send_to(&m, from);
+        }
+    }
+}
+
+/// The kind and content of the answer to a settings request; `None` for none.
+fn settings_reply(
+    asked: Asked,
+    d: &Device,
+    clk: &ClockSource,
+    version: (u8, u8, u16),
+) -> Option<([u8; 8], Vec<u8>)> {
+    Some(match asked {
+        Asked::Board => (settings::kind::BOARD, settings::board(d, version)),
+        Asked::Product => (settings::kind::PRODUCT, settings::product(d, version)),
+        Asked::Network => (settings::kind::NETWORK, settings::network(d)),
+        Asked::ClearConfig => (settings::kind::CLEAR_CONFIG, settings::clear_config()),
+        Asked::SampleRate => (settings::kind::SAMPLE_RATE, settings::sample_rate(d)),
+        Asked::Encoding => (settings::kind::ENCODING, settings::encoding(d)),
+        Asked::Clock => match clk() {
+            Some((locked, ppb, leader)) => (
+                settings::kind::CLOCK,
+                settings::clock(d, locked, ppb, leader),
+            ),
+            // No clock or no known leader: no reply (§4.6).
+            None => return None,
+        },
+    })
+}
+
+/// Settings said once to the notification group, unasked.
+fn say_once(notify: &UdpSocket, seq: &Mutex<Seq>, d: &Device, said: [([u8; 8], Vec<u8>); 2]) {
+    for (kind, content) in said {
+        let m = settings::message(d, settings::SETTINGS, seq.lock_ok().bump(), kind, &content);
+        let _ = notify.send_to(
+            &m,
+            SocketAddrV4::new(settings::NOTIFY.0, settings::NOTIFY.1),
+        );
+    }
+}
+
+/// The CMC thread (§4.9): registrations answered with the settings port.
+fn serve_cmc(cmc_s: UdpSocket, dev: Arc<Mutex<Device>>, st: Arc<AtomicBool>, settings_port: u16) {
+    let mut buf = vec![0u8; 2048];
+    while !st.load(Ordering::Relaxed) {
+        let Some((len, from)) = recv(&cmc_s, &mut buf) else {
+            continue;
+        };
+        let req = &buf[..len];
+        if !settings::is_cmc_registration(req) {
+            continue;
+        }
+        let Some(h) = arc::request_header(req) else {
+            continue;
+        };
+        let body = settings::cmc_registration(&dev.lock_ok(), settings_port);
+        let _ = cmc_s.send_to(&arc::reply(h, arc::OK, &body), from);
+    }
+}
+
+/// The heartbeat thread (§4.8): one each second to the heartbeat group.
+fn heartbeat(
+    dev: Arc<Mutex<Device>>,
+    st: Arc<AtomicBool>,
+    n: Arc<UdpSocket>,
+    sq: Arc<Mutex<Seq>>,
+    beat: BeatSource,
+) {
+    let mut next = Instant::now();
+    while !st.load(Ordering::Relaxed) {
+        next += Duration::from_secs(1);
+        if let Some(w) = next.checked_duration_since(Instant::now()) {
+            std::thread::sleep(w);
+        } else if Instant::now().duration_since(next) > Duration::from_secs(1) {
+            // A stall (a paused machine, sleep): on from now, not the missed
+            // ones back to back (bug run K1-10).
+            next = Instant::now();
+        }
+        let d = dev.lock_ok().clone();
+        let s = sq.lock_ok().bump();
+        let content = settings::heartbeat(s, &beat());
+        let m = settings::message(&d, settings::BEAT, s, settings::kind::HEARTBEAT, &content);
+        let _ = n.send_to(
+            &m,
+            SocketAddrV4::new(settings::HEARTBEAT.0, settings::HEARTBEAT.1),
+        );
     }
 }
 

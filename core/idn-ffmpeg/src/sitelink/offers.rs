@@ -6,7 +6,7 @@ impl Session {
     /// This side's sources that may cross, when the list changed.
     pub(super) fn send_catalogue(&self, b: &Browser) {
         let offered = offered_here().lock_ok().clone();
-        let now: HashMap<String, Vec<String>> = b
+        let now: Catalogue = b
             .sources()
             .into_iter()
             .filter(|s| {
@@ -14,13 +14,16 @@ impl Session {
                     && !offered.contains(&s.name)
                     && groups_match(&s.groups, &self.settings.groups)
             })
-            .map(|s| (s.name, s.groups))
+            .map(|s| {
+                let at = s.socket_addr().map(|a| a.to_string());
+                (s.name, (s.groups, at))
+            })
             .collect();
         let mut last = self.catalogue.lock_ok();
         if *last != now {
             let list: Vec<Value> = now
                 .iter()
-                .map(|(n, g)| json!({"name": n, "groups": g}))
+                .map(|(n, (g, at))| json!({"name": n, "groups": g, "addr": at}))
                 .collect();
             *last = now;
             drop(last);
@@ -68,6 +71,9 @@ impl Session {
                         full.to_owned(),
                         Offer {
                             output: Arc::new(output),
+                            to: s["addr"].as_str().and_then(|a| a.parse().ok()),
+                            direct: None,
+                            direct_failed: Default::default(),
                             tally: (false, false),
                             subscribed: false,
                             unused_since: None,
@@ -136,13 +142,34 @@ impl Session {
                     msgs.push(json!({"t": "meta", "source": name, "xml": xml}));
                 }
             }
+            // A direct feed that ended: failed (the link's copy then) or stopped.
+            if o.direct.as_ref().is_some_and(|d| d.load(Ordering::Relaxed)) {
+                o.direct = None;
+            }
             if o.output.receivers() > 0 {
                 o.unused_since = None;
+                if o.direct.is_some() {
+                    continue;
+                }
+                if !o.subscribed
+                    && let Some(to) = o.to
+                    && self.direct_wanted()
+                    && o.direct_failed
+                        .lock_ok()
+                        .is_none_or(|t| t.elapsed() > direct::DIRECT_RETRY)
+                {
+                    o.direct = Some(self.start_direct(name, to, o));
+                    continue;
+                }
                 if !o.subscribed && o.retry_at.is_none_or(|t| Instant::now() >= t) {
                     o.subscribed = true;
                     o.retry_at = None;
                     msgs.push(json!({"t": "subscribe", "source": name}));
                 }
+            } else if let Some(d) = o.direct.take() {
+                // No one here any more: the direct feed ends at once (it costs the far
+                // machine's upload, not the link's).
+                d.store(true, Ordering::Relaxed);
             } else if o.subscribed {
                 let t = *o.unused_since.get_or_insert_with(Instant::now);
                 if t.elapsed() > Duration::from_secs(10) {

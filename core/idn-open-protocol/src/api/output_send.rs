@@ -163,23 +163,27 @@ impl Output {
     }
 
     /// Keyboard and mouse events receivers sent since the last call (R.25, with
-    /// [`OutputConfig::remote_control`]), in order, from devices of this machine's site
-    /// or computers linked to it (§E.28) only, and how many messages of control came from
-    /// elsewhere and were left out.
+    /// [`OutputConfig::remote_control`]), a message at a time in order with the receiver
+    /// that sent it (for the person at the machine to allow, [`crate::remote`]), from
+    /// devices of this machine's site or computers linked to it (§E.28) only, and how many
+    /// messages of control came from elsewhere and were left out.
     /// Takes the messages [`Output::recv_messages`] would: an output that takes control
     /// reads its metadata here.
-    pub fn recv_control(&self) -> (Vec<crate::remote::Control>, usize) {
-        let (mut events, mut refused) = (Vec::new(), 0);
+    pub fn recv_control(&self) -> (Vec<crate::remote::ControlFrom>, usize) {
+        let (mut got, mut refused) = (Vec::new(), 0);
         for m in self.recv_messages() {
-            if let Some(ev) = crate::remote::from_xml(&m.xml) {
+            if let Some(events) = crate::remote::from_xml(&m.xml) {
                 if m.site || m.linked {
-                    events.extend(ev);
+                    got.push(crate::remote::ControlFrom {
+                        receiver: m.receiver,
+                        events,
+                    });
                 } else {
                     refused += 1;
                 }
             }
         }
-        (events, refused)
+        (got, refused)
     }
 
     /// As [`recv_control`](Output::recv_control), waiting up to `timeout` for some to
@@ -187,7 +191,7 @@ impl Output {
     pub fn wait_control(
         &self,
         timeout: std::time::Duration,
-    ) -> (Vec<crate::remote::Control>, usize) {
+    ) -> (Vec<crate::remote::ControlFrom>, usize) {
         let end = Instant::now() + timeout;
         loop {
             let (lock, cv) = &crate::sender::METADATA_ARRIVED;

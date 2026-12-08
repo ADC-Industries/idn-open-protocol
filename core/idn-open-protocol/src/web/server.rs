@@ -1,5 +1,6 @@
 //! Serving: connection limits, deadlines, TLS, reading a request, WebSocket upgrades.
 
+use super::limits::address_key;
 use super::*;
 
 /// Connections served at once; more are closed at once.
@@ -29,18 +30,6 @@ impl Drop for Leave {
                 m.remove(&self.2);
             }
         }
-    }
-}
-
-/// What a peer is counted under for [`MAX_PER_ADDRESS`]: an IPv4 address (one mapped into
-/// IPv6 too) as it is, an IPv6 address by its /64.
-fn address_key(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V6(a) => {
-            let s = a.segments();
-            IpAddr::V6(std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
-        }
-        v4 => v4,
     }
 }
 
@@ -173,8 +162,7 @@ pub fn serve_until(
         .spawn(move || {
             let listener = listener;
             while !stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((s, peer)) => {
+                if let Some((s, peer)) = idn_common::net::accept_or_wait(&listener) {
                         // A thread per connection, but only so many at once: a LAN panel
                         // must not be made to hold threads without end (a few kept for
                         // this machine's own).
@@ -227,11 +215,6 @@ pub fn serve_until(
                         // (A thread that didn't start dropped its `leave` with it.)
                         drop(started);
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(200)),
-                }
             }
             // Stopped: the port free at once, the connections (their WebSockets told by
             // `stop`) waited for.
@@ -554,7 +537,13 @@ mod tests {
     use super::*;
 
     fn read(raw: &[u8]) -> io::Result<Request> {
-        read_request(&mut &raw[..], "127.0.0.1".parse().unwrap(), false, &[], None)
+        read_request(
+            &mut &raw[..],
+            "127.0.0.1".parse().unwrap(),
+            false,
+            &[],
+            None,
+        )
     }
 
     #[test]
@@ -596,6 +585,9 @@ mod tests {
         assert_eq!(connection_cap(ip("127.0.0.1")), MAX_CONNECTIONS);
         assert_eq!(connection_cap(ip("::1")), MAX_CONNECTIONS);
         assert_eq!(connection_cap(ip("::ffff:127.0.0.1")), MAX_CONNECTIONS);
-        assert_eq!(connection_cap(ip("192.0.2.7")), MAX_CONNECTIONS - LOOPBACK_RESERVED);
+        assert_eq!(
+            connection_cap(ip("192.0.2.7")),
+            MAX_CONNECTIONS - LOOPBACK_RESERVED
+        );
     }
 }

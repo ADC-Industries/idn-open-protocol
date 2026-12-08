@@ -84,6 +84,9 @@ impl NodeCore {
             site_holds: Mutex::default(),
             on_leave: Mutex::default(),
             link_state: Mutex::default(),
+            link_status: Mutex::default(),
+            token_join: Mutex::default(),
+            status_json: Mutex::default(),
             remote_support: Mutex::default(),
             media: crate::media::Media::new(crate::media::media_dir(dir, false)),
             pin_lock: idn_open_protocol::web::PinLock::default(),
@@ -582,9 +585,7 @@ impl NodeCore {
     /// track), now (idn-node.md §N.42): the answer arrives as `update.available` in the
     /// status. No carrier: nothing to ask for.
     pub fn check_updates(&self) -> Result<(), String> {
-        let by = self
-            .update_managed_by()
-            .ok_or(crate::update::NO_CARRIER)?;
+        let by = self.update_managed_by().ok_or(crate::update::NO_CARRIER)?;
         let e = self.enrollment().ok_or("not in a site")?;
         e.send_to_authority(
             &Element::new("idn_update_check")

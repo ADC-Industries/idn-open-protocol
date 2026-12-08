@@ -9,6 +9,7 @@ use common::{dir, free_tcp, wait};
 
 use futures::{SinkExt, StreamExt};
 use idn_link::config::{ForwardConfig, ServiceConfig};
+use idn_link::stream::Class;
 use idn_node::link::client::{LinkClient, LinkConfig, runtime};
 use idn_node::link::streams;
 use idn_site_manager::link::server::{Config, Service, SiteManager, Target};
@@ -138,7 +139,7 @@ fn site_services_through_a_forward_with_tags_and_the_cap() {
     });
     // A service the hosting program serves itself: answers in capitals.
     hub.sm
-        .serve_streams("app.shout", |inc| {
+        .serve_streams("app.shout", Class::Normal, |inc| {
             let mut st = inc.stream;
             tokio::spawn(async move {
                 let mut b = [0u8; 5];
@@ -176,9 +177,9 @@ fn site_services_through_a_forward_with_tags_and_the_cap() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
 
     // Opened directly; one in-process.
-    let mut st = runtime().block_on(n.open_stream("app.api")).unwrap();
+    let mut st = runtime().block_on(n.open_stream("app.api", Class::Normal)).unwrap();
     echoes(&mut st, b"hello");
-    let mut sh = runtime().block_on(n.open_stream("app.shout")).unwrap();
+    let mut sh = runtime().block_on(n.open_stream("app.shout", Class::Normal)).unwrap();
     runtime().block_on(async {
         sh.write_all(b"quiet").await.unwrap();
         let mut b = [0u8; 5];
@@ -188,23 +189,23 @@ fn site_services_through_a_forward_with_tags_and_the_cap() {
     drop(sh);
 
     // Not for this machine's tags; no such service.
-    let e = runtime().block_on(n.open_stream("app.stage")).unwrap_err();
+    let e = runtime().block_on(n.open_stream("app.stage", Class::Normal)).unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
-    let e = runtime().block_on(n.open_stream("app.none")).unwrap_err();
+    let e = runtime().block_on(n.open_stream("app.none", Class::Normal)).unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
 
     // The cap: 4 open at once, the 5th refused; one ended, one more taken.
     wait("one stream open", 10, || hub.sm.streams_open(&fp) == 1);
     let mut held = vec![st];
     for _ in 0..3 {
-        held.push(runtime().block_on(n.open_stream("app.api")).unwrap());
+        held.push(runtime().block_on(n.open_stream("app.api", Class::Normal)).unwrap());
     }
-    let e = runtime().block_on(n.open_stream("app.api")).unwrap_err();
+    let e = runtime().block_on(n.open_stream("app.api", Class::Normal)).unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
     assert!(e.to_string().contains("too many streams"), "{e}");
     drop(held.pop());
     wait("a stream ended", 10, || hub.sm.streams_open(&fp) < 4);
-    let mut st = runtime().block_on(n.open_stream("app.api")).unwrap();
+    let mut st = runtime().block_on(n.open_stream("app.api", Class::Normal)).unwrap();
     echoes(&mut st, b"again");
     drop(held);
     drop(st);
@@ -238,7 +239,7 @@ fn the_application_and_another_machine_open_a_machines_service() {
     stage.streams().set_services(svc);
     stage
         .streams()
-        .serve("remote.who", |inc| {
+        .serve("remote.who", Class::Normal, |inc| {
             let who = inc.from_machine().map(|(_, name)| name).unwrap_or_default();
             let mut st = inc.stream;
             tokio::spawn(async move {
@@ -250,7 +251,7 @@ fn the_application_and_another_machine_open_a_machines_service() {
     let fp = hub.fp("STAGE-PC");
 
     // The application, in-process.
-    let mut st = hub.rt.block_on(hub.sm.open_stream(&fp, "remote.preview")).unwrap();
+    let mut st = hub.rt.block_on(hub.sm.open_stream(&fp, "remote.preview", Class::Normal)).unwrap();
     hub.rt.block_on(async {
         st.write_all(b"frame").await.unwrap();
         let mut b = [0u8; 5];
@@ -260,7 +261,7 @@ fn the_application_and_another_machine_open_a_machines_service() {
     drop(st);
     let e = hub
         .rt
-        .block_on(hub.sm.open_stream(&fp, "remote.none"))
+        .block_on(hub.sm.open_stream(&fp, "remote.none", Class::Normal))
         .unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
 
@@ -295,7 +296,7 @@ fn the_application_and_another_machine_open_a_machines_service() {
     });
 
     // Machine to machine, relayed by the Site Manager: the stage sees who opened it.
-    let mut st = runtime().block_on(desk.open_stream("stage.who")).unwrap();
+    let mut st = runtime().block_on(desk.open_stream("stage.who", Class::Normal)).unwrap();
     let said = runtime().block_on(async {
         let mut s = String::new();
         tokio::time::timeout(Duration::from_secs(10), st.read_to_string(&mut s))
@@ -309,7 +310,7 @@ fn the_application_and_another_machine_open_a_machines_service() {
 
     // A second machine with the relay target's name: refused, not guessed between.
     let twin = hub.join(&d.join("twin"), "STAGE-PC", "stage");
-    let e = runtime().block_on(desk.open_stream("stage.who")).unwrap_err();
+    let e = runtime().block_on(desk.open_stream("stage.who", Class::Normal)).unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused, "{e}");
     assert!(
         e.to_string().contains("more than one machine has this name"),

@@ -2,6 +2,7 @@
 //! refusals, snapshots, the application's revocations, health and the event journal.
 
 use super::*;
+use crate::link::server::sidecar::blocking;
 
 #[derive(Deserialize)]
 pub(super) struct StreamQuery {
@@ -38,7 +39,10 @@ pub(super) async fn stream(
         );
     }
     if app.sm.stopping() {
-        return err(StatusCode::SERVICE_UNAVAILABLE, "the Site Manager is stopping");
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the Site Manager is stopping",
+        );
     }
     ws.max_message_size(1 << 20)
         .on_upgrade(move |socket| async move {
@@ -82,6 +86,10 @@ enum FromApp {
     },
 }
 
+/// The stream over the WebSocket: the shared pump's messages
+/// ([`crate::link::server::sidecar::EventPump`]) sent, the application's acknowledgements
+/// and refusals taken, a ping now and then (when items acknowledged another way leave the
+/// window).
 async fn stream_socket(
     app: App,
     socket: WebSocket,
@@ -89,75 +97,21 @@ async fn stream_socket(
     mut replaced: tokio::sync::oneshot::Receiver<()>,
 ) -> std::io::Result<()> {
     use futures::{SinkExt, StreamExt};
-    let sm = app.sm.clone();
     let (mut tx, mut rx) = socket.split();
-    let mut stored = sm.events();
-    let mut journal = sm.journal_watch();
-    let window = q.window.unwrap_or(64).clamp(1, 1000);
-    let (id, last) = blocking(&sm, |sm| Ok((sm.stream_id()?, sm.journal_last()?))).await?;
-    // The application's cursor, if it belongs to this stream and isn't ahead of the
-    // journal (a volume put back without a new stream id: the numbers went back, and the
-    // events given them anew would be skipped). Otherwise from the start, and the hello
-    // says so (`events_reset`); repeats are told apart by `id`.
-    let mut events_after = match (q.stream.as_deref(), q.events_after) {
-        (Some(s), Some(n)) if s == id && n <= last => n,
-        _ => 0,
-    };
-    let events_reset = q.events_after.is_some_and(|n| n != events_after);
-    if events_reset {
-        idn_open_protocol::log::log(&format!(
-            "site manager: event stream: the application's cursor ({} of stream {}) isn't \
-             this journal's (stream {id}, newest {last}): sent from the start",
-            q.events_after.unwrap_or(0),
-            q.stream.as_deref().unwrap_or("none"),
-        ));
-    }
-    let hello = serde_json::json!({
-        "msg": "hello",
-        "stream": id,
-        "events_after": events_after,
-        "events_reset": events_reset,
-        "window": window,
-        "version": env!("CARGO_PKG_VERSION"),
-        // The machine versions it works with (§SC.3.5).
-        "compat": sm.compat_range(),
-        "revocations_applied": sm.revocations_applied(),
-    });
+    let (hello, mut pump) = app
+        .sm
+        .event_pump(q.stream.as_deref(), q.events_after, q.window)
+        .await?;
+    let items = pump.handle();
     send(&mut tx, &hello).await?;
-    // Items sent and not yet acknowledged; every one still waiting is sent again after a
-    // reconnect, in order, so the cursor for items is the inbox itself.
-    let mut in_flight = std::collections::BTreeSet::<u64>::new();
-    let mut cursor = 0u64;
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
     loop {
-        // What is due: the journal's new events, then items up to the window.
-        let evs = blocking(&sm, move |sm| sm.journal_after(events_after, 256)).await?;
-        let more_events = evs.len() == 256;
-        for e in evs {
-            events_after = e.get("n").and_then(|n| n.as_u64()).unwrap_or(events_after);
-            send(&mut tx, &e).await?;
+        let (due, more) = pump.due().await?;
+        for m in &due {
+            send(&mut tx, m).await?;
         }
-        let room = window.saturating_sub(in_flight.len());
-        let mut more_items = false;
-        if room > 0 {
-            let after = cursor;
-            let batch = blocking(&sm, move |sm| {
-                let items = sm.inbox(after, room)?;
-                Ok(items
-                    .into_iter()
-                    .map(|(seq, fp, at, it)| (seq, sm.stream_item(seq, &fp, at, &it)))
-                    .collect::<Vec<_>>())
-            })
-            .await?;
-            more_items = batch.len() == room;
-            for (seq, item) in batch {
-                cursor = seq;
-                in_flight.insert(seq);
-                send(&mut tx, &item).await?;
-            }
-        }
-        if more_events || (more_items && in_flight.len() < window) {
+        if more {
             continue;
         }
         tokio::select! {
@@ -168,46 +122,25 @@ async fn stream_socket(
                 let _ = tx.close().await;
                 return Ok(());
             }
-            _ = stored.recv() => {}
-            _ = journal.changed() => {}
+            () = pump.changed() => {}
             _ = ping.tick() => {
                 tx.send(Message::Ping(Vec::new().into()))
                     .await
                     .map_err(std::io::Error::other)?;
-                // Items acknowledged another way (`POST /api/inbox/{seq}/done`) leave the
-                // window.
-                let seqs: Vec<u64> = in_flight.iter().copied().collect();
-                for s in blocking(&sm, move |sm| sm.inbox_gone(&seqs)).await? {
-                    in_flight.remove(&s);
-                }
+                items.sweep().await?;
             }
             msg = rx.next() => match msg {
                 Some(Ok(Message::Text(t))) => {
                     let answer = match serde_json::from_str::<FromApp>(&t) {
-                        Ok(FromApp::Ack { seqs }) => {
-                            let s2 = seqs.clone();
-                            match blocking(&sm, move |sm| sm.stream_ack(&s2)).await {
-                                Ok(()) => {
-                                    for s in &seqs {
-                                        in_flight.remove(s);
-                                    }
-                                    serde_json::json!({ "msg": "acked", "seqs": seqs })
-                                }
-                                Err(e) => serde_json::json!({ "msg": "error", "seqs": seqs,
-                                    "error": e.to_string() }),
-                            }
-                        }
+                        Ok(FromApp::Ack { seqs }) => match items.ack(seqs.clone()).await {
+                            Ok(()) => serde_json::json!({ "msg": "acked", "seqs": seqs }),
+                            Err(e) => serde_json::json!({ "msg": "error", "seqs": seqs,
+                                "error": e.to_string() }),
+                        },
                         Ok(FromApp::Reject { seq, code, reason }) => {
-                            let r = blocking(&sm, move |sm| {
-                                sm.reject_item(seq, code.as_deref(), &reason, "api")
-                            })
-                            .await;
-                            match r {
-                                Ok(n) => {
-                                    in_flight.remove(&seq);
-                                    serde_json::json!({ "msg": "rejected", "seq": seq,
-                                        "dead_letter": n })
-                                }
+                            match items.reject(seq, code, reason, super::LINK_KEY_CALLER).await {
+                                Ok(n) => serde_json::json!({ "msg": "rejected", "seq": seq,
+                                    "dead_letter": n }),
                                 Err(e) => serde_json::json!({ "msg": "error", "seq": seq,
                                     "error": e.to_string() }),
                             }
@@ -234,17 +167,6 @@ async fn send(
     tx.send(Message::Text(v.to_string().into()))
         .await
         .map_err(std::io::Error::other)
-}
-
-/// Runs a database step off the runtime's threads.
-async fn blocking<T: Send + 'static>(
-    sm: &crate::link::server::SiteManager,
-    f: impl FnOnce(&crate::link::server::SiteManager) -> std::io::Result<T> + Send + 'static,
-) -> std::io::Result<T> {
-    let sm = sm.clone();
-    tokio::task::spawn_blocking(move || f(&sm))
-        .await
-        .map_err(std::io::Error::other)?
 }
 
 #[derive(Deserialize)]
@@ -294,7 +216,12 @@ pub(super) async fn snapshot(
     let path = std::path::PathBuf::from(&b.path);
     match blocking(&app.sm, move |sm| sm.snapshot(&path)).await {
         Ok(v) => {
-            app.sm.audit(&by, "", "site.snapshot", serde_json::json!({ "path": v["path"] }));
+            app.sm.audit(
+                &by,
+                "",
+                "site.snapshot",
+                serde_json::json!({ "path": v["path"] }),
+            );
             Json(v).into_response()
         }
         // (Only a path not allowed is PermissionDenied: a write the system refused is an
@@ -323,10 +250,17 @@ pub(super) async fn revocations_apply(
         return e;
     }
     if b.fingerprints.len() > 100_000 {
-        return err(StatusCode::BAD_REQUEST, "100 000 fingerprints at most in one call");
+        return err(
+            StatusCode::BAD_REQUEST,
+            "100 000 fingerprints at most in one call",
+        );
     }
     let by = who(&app, &h);
-    match blocking(&app.sm, move |sm| sm.apply_revocations(&b.fingerprints, &by)).await {
+    match blocking(&app.sm, move |sm| {
+        sm.apply_revocations(&b.fingerprints, &by)
+    })
+    .await
+    {
         Ok(v) => Json(v).into_response(),
         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => err(StatusCode::BAD_REQUEST, e),
         Err(e) => fail(e),
@@ -383,8 +317,10 @@ pub(super) async fn events(
         if role < Role::Operator {
             events.iter_mut().for_each(without_payload);
         }
-        Ok(serde_json::json!({ "stream": sm.stream_id()?, "events_reset": reset,
-            "events": events }))
+        Ok(
+            serde_json::json!({ "stream": sm.stream_id()?, "events_reset": reset,
+            "events": events }),
+        )
     })
     .await;
     match r {

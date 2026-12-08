@@ -43,7 +43,14 @@ impl Enrollment {
     ) -> io::Result<Arc<Self>> {
         std::fs::create_dir_all(&cfg.state_dir)?;
         let key = KeyFile::load_or_create(&cfg.state_dir.join("device.key"))?;
-        let server = crate::discovery::ds::server_addr(&cfg.discovery_server)?;
+        // No server: a membership held from its files alone (a machine that joined over
+        // the link, §N.44): its certificate and the site's CA, revocations as the link
+        // brings them ([`Enrollment::reload_crl`]), no connection to an authority.
+        let server = if cfg.discovery_server.trim().is_empty() {
+            None
+        } else {
+            Some(crate::discovery::ds::server_addr(&cfg.discovery_server)?)
+        };
         let options_path = cfg.state_dir.join("options.xml");
         let e = Arc::new(Enrollment {
             node: None,
@@ -102,11 +109,26 @@ impl Enrollment {
         });
         let _ = e.me.set(Arc::downgrade(&e));
         e.load_creds();
-        let weak = Arc::downgrade(&e);
-        std::thread::Builder::new()
-            .name("idn-trust".into())
-            .spawn(move || run(weak, server))?;
+        match server {
+            Some(server) => {
+                let weak = Arc::downgrade(&e);
+                std::thread::Builder::new()
+                    .name("idn-trust".into())
+                    .spawn(move || run(weak, server))?;
+            }
+            None if e.creds().is_some() => e.set(TrustState::Enrolled { connected: false }),
+            None => e.set(TrustState::Error("no site certificate in its folder".into())),
+        }
         Ok(e)
+    }
+
+    /// The revocation list in its folder (`crl.der`) read again: a membership held from
+    /// its files gets newer ones from the link.
+    pub fn reload_crl(&self) {
+        let Some(c) = self.creds() else { return };
+        if let Ok(crl) = std::fs::read(self.path("crl.der")) {
+            let _ = c.anchor.accept_crl(&crl);
+        }
     }
 
     /// Joins by code wait for this device's person to confirm the code
@@ -128,7 +150,7 @@ impl Enrollment {
     /// to it); once, whatever the answer. Refused when it isn't six digits, when this
     /// membership is the IDN Node's (type it there), or once enrolled.
     pub fn join_with_code(&self, code: &str) -> io::Result<()> {
-        let code = super::super::join_code::normalize(code).ok_or_else(|| {
+        let code = super::super::codes::normalize(code).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "a join code is six digits")
         })?;
         if self.node.is_some() {

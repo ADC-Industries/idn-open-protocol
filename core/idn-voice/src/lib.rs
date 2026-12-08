@@ -1,8 +1,8 @@
 //! IDN Voice (spec/extensions/idn-voice.md): voice channels (IEM, Walkie-Talkie), calls and
 //! instant talk between users, text messages and recordings, for both Site Managers. The
 //! server forwards each talker's Opus packets to the others, unchanged (it never mixes),
-//! over WebRTC (UDP) where it connects and over the control WebSocket otherwise; handsets
-//! also over IDN's link (QUIC, [`Voice::serve_link`]).
+//! over the control WebSocket, or over IDN's link (QUIC on the site's door,
+//! [`Voice::serve_link`]).
 //!
 //! A Site Manager embeds it: [`Voice::start`] with its folder and a [`Host`] (its users,
 //! logins, audit, MQTT), or [`Voice::start_with_store`] to keep its tables in a store the
@@ -15,7 +15,6 @@ pub mod hub;
 pub mod link;
 pub mod model;
 pub mod record;
-pub mod rtc;
 mod session;
 pub mod store;
 mod web;
@@ -24,7 +23,6 @@ pub mod ws;
 pub use link::{LinkOffer, VoiceLink};
 
 use idn_common::switches;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -105,6 +103,27 @@ pub trait Host: Send + Sync + 'static {
     fn password_stamp(&self, _name: &str) -> Option<u64> {
         None
     }
+    /// The site user a Site Manager site token (`idn1.…`, audience engine `app:voice`,
+    /// any machine) signs in, as the site has them now (their current roles); `None` for
+    /// a token not valid now (malformed, another site's or engine's, expired, withdrawn)
+    /// or whose user is gone. Asked when a session signs in with one (the link's `auth`
+    /// frame, the WebSocket's `Authorization: Bearer`) and again every few seconds while
+    /// it lasts: `None` then ends the session. None by default.
+    fn site_token(&self, _token: &str) -> Option<User> {
+        None
+    }
+    /// This server's addresses for handsets the host knows now, after
+    /// [`VoiceConfig::urls`] (the Site Manager's public addresses and its tunnel's, as
+    /// `https://HOST/voice`): asked each time handsets are told. None by default.
+    fn public_urls(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Whether `t` has the form of a Site Manager site token (`idn1.…`), for
+/// [`Host::site_token`].
+pub(crate) fn is_site_token(t: &str) -> bool {
+    t.starts_with(idn_open_protocol::trust::token::PREFIX)
 }
 
 /// A stamp of a stored password (its hash, or the file holding it) for
@@ -117,48 +136,17 @@ pub fn password_stamp(stored: &[u8]) -> u64 {
     h.finish()
 }
 
-/// `IDN_VOICE_UDP` as set: off (`off`, `0`, `false`, `no`: WebSocket only), `ADDR:PORT`,
-/// or a bare `PORT` (every address); unset, `default`. Anything else is logged and the
-/// default kept (only the exact `off` and `ADDR:PORT` were taken; a bare port turned
-/// WebRTC off without a word; bug round F, F8-6).
-pub fn udp_setting(v: Option<&str>, default: Option<SocketAddr>) -> Option<SocketAddr> {
-    let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else {
-        return default;
-    };
-    if idn_common::switches::says_off(v) {
-        return None;
-    }
-    if let Ok(a) = v.parse::<SocketAddr>() {
-        return Some(a);
-    }
-    if let Ok(p) = v.parse::<u16>() {
-        return Some(SocketAddr::from(([0, 0, 0, 0], p)));
-    }
-    idn_common::log::log(&format!(
-        "IDN_VOICE_UDP={v:?}: not ADDR:PORT, PORT or off; {default:?} kept"
-    ));
-    default
-}
-
 /// Where Voice keeps things and listens.
 #[derive(Debug, Clone)]
 pub struct VoiceConfig {
     /// Its folder (`voice/` in the Site Manager's).
     pub dir: PathBuf,
-    /// UDP for WebRTC (§V.1: 29207); `None`: WebSocket only.
-    pub udp: Option<SocketAddr>,
-    /// The address to give clients for WebRTC when the port is forwarded from outside
-    /// (`IDN_VOICE_PUBLIC`); else the one each client reached the server by.
-    pub public: Option<std::net::IpAddr>,
     /// The path the router is mounted at (`/voice`), for links in the page.
     pub base: String,
     /// `idn-codec` for IEM feeds (§V.9), if this Site Manager has it.
     pub codec: Option<PathBuf>,
     /// How feeds reach this server (e.g. `ws://127.0.0.1:8080/voice/ws`).
     pub feed_url: Option<String>,
-    /// Its web client served too (`/`, its script, style and QR codes); off, the API and
-    /// `/ws` only (the UI is the host program's).
-    pub pages: bool,
     /// The SHA-256 of the certificate clients see (`AA:BB:…`), told to handsets at
     /// enrolment and in their QR code to pin (§V.13): the host's own certificate (IDN
     /// Media: the panel's), else `IDN_VOICE_CERT_SHA256` (a proxy's in front); `None`:
@@ -174,15 +162,9 @@ impl VoiceConfig {
     pub fn new(dir: PathBuf) -> Self {
         VoiceConfig {
             dir,
-            udp: Some(SocketAddr::from((
-                [0, 0, 0, 0],
-                idn_common::ports::VOICE_RTC,
-            ))),
-            public: switches::value("IDN_VOICE_PUBLIC").and_then(|v| v.trim().parse().ok()),
             base: "/voice".into(),
             codec: None,
             feed_url: None,
-            pages: true,
             cert_sha256: switches::value("IDN_VOICE_CERT_SHA256")
                 .and_then(|v| model::fingerprint_text(&v)),
             urls: urls_setting(switches::value("IDN_VOICE_URLS").as_deref()),
@@ -199,6 +181,13 @@ pub fn urls_setting(v: Option<&str>) -> Vec<String> {
         .collect()
 }
 
+/// Voice's own HTTPS (handsets on the site's network, one WebSocket each): connections at
+/// once in all, and from one address (IPv6: one /64).
+pub const HTTPS_CONNECTIONS: usize = 1024;
+pub const HTTPS_PER_ADDRESS: usize = 32;
+/// A TLS handshake not finished by then: dropped.
+pub const HTTPS_HANDSHAKE: Duration = Duration::from_secs(10);
+
 /// A running Voice server. Cheap to clone.
 #[derive(Clone)]
 pub struct Voice {
@@ -206,12 +195,23 @@ pub struct Voice {
     pub cfg: Arc<VoiceConfig>,
     pub(crate) logins: Arc<http::Logins>,
     pub(crate) feeds: Arc<feeds::Feeds>,
-    pub(crate) rtc: Option<rtc::RtcHandle>,
 }
 
 impl Voice {
-    /// Opens its store (`voice.redb` in its folder) and starts the WebRTC thread (if a UDP
-    /// port is set and free), the quarter-second tick, the retention and the IEM feeds.
+    /// The addresses handsets are told: [`VoiceConfig::urls`], then the host's
+    /// ([`Host::public_urls`]), each once.
+    pub fn urls(&self) -> Vec<String> {
+        let mut out = self.cfg.urls.clone();
+        for u in self.hub.host.public_urls() {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+        out
+    }
+
+    /// Opens its store (`voice.redb` in its folder) and starts the quarter-second tick,
+    /// the retention and the IEM feeds.
     pub fn start(cfg: VoiceConfig, host: Arc<dyn Host>) -> std::io::Result<Voice> {
         let store = store::Store::open(&cfg.dir)?;
         Voice::start_on(cfg, store, host)
@@ -235,25 +235,12 @@ impl Voice {
         host: Arc<dyn Host>,
     ) -> std::io::Result<Voice> {
         let hub = hub::Hub::new(store, cfg.dir.clone(), host)?;
-        let rtc = match cfg.udp {
-            Some(addr) => match rtc::start(addr, cfg.public, hub.clone()) {
-                Ok(h) => Some(h),
-                Err(e) => {
-                    idn_open_protocol::log::log(&format!(
-                        "voice: WebRTC off (UDP {addr}: {e}); WebSocket only"
-                    ));
-                    None
-                }
-            },
-            None => None,
-        };
         let cfg = Arc::new(cfg);
         let v = Voice {
             feeds: feeds::Feeds::new(cfg.clone()),
             hub,
             cfg,
             logins: Arc::new(http::Logins::default()),
-            rtc,
         };
         // (Threads, not tasks: a Site Manager may build its routes before its runtime runs.)
         // (Weak: the thread ends once the Site Manager lets Voice go.)
@@ -277,7 +264,7 @@ impl Voice {
         Ok(v)
     }
 
-    /// The HTTP routes: the page, the WebSocket, logins, the administration and program API.
+    /// The HTTP routes: the WebSocket, logins, the administration and program API.
     pub fn router(&self) -> axum::Router {
         http::router(self.clone())
     }
@@ -310,8 +297,9 @@ impl Voice {
     }
 
     /// Serves the routes at their base path over HTTPS on `listener` (IDN Site Manager:
-    /// port 29203 with its panel's certificate), on `rt`; `/` goes to the page. HTTP/1.1
-    /// (WebSockets upgrade there).
+    /// port 29203 with its own certificate), on `rt`. HTTP/1.1 (WebSockets upgrade there).
+    /// At most [`HTTPS_CONNECTIONS`] connections at once, [`HTTPS_PER_ADDRESS`] from one
+    /// address (IPv6: one /64); the TLS handshake within [`HTTPS_HANDSHAKE`].
     pub fn serve_tls(
         &self,
         listener: std::net::TcpListener,
@@ -324,13 +312,11 @@ impl Voice {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
         listener.set_nonblocking(true)?;
         let base = self.cfg.base.clone();
-        let to = format!("{base}/");
-        let app = axum::Router::new()
-            .route(
-                "/",
-                axum::routing::get(move || async move { axum::response::Redirect::to(&to) }),
-            )
-            .nest_service(&base, self.router());
+        let app = axum::Router::new().nest_service(&base, self.router());
+        let slots = idn_open_protocol::web::limits::ConnSlots::new(
+            HTTPS_CONNECTIONS,
+            HTTPS_PER_ADDRESS,
+        );
         rt.spawn(async move {
             let Ok(l) = tokio::net::TcpListener::from_std(listener) else {
                 return;
@@ -344,12 +330,15 @@ impl Voice {
                         continue;
                     }
                 };
+                let Some(slot) = slots.take(peer.ip()) else {
+                    continue;
+                };
                 // Each packet at once (Nagle held them up to 40 ms, profile round 8).
                 let _ = tcp.set_nodelay(true);
                 let (acceptor, app) = (acceptor.clone(), app.clone());
                 tokio::spawn(async move {
-                    let Ok(Ok(tls)) =
-                        tokio::time::timeout(Duration::from_secs(10), acceptor.accept(tcp)).await
+                    let _slot = slot;
+                    let Ok(Ok(tls)) = tokio::time::timeout(HTTPS_HANDSHAKE, acceptor.accept(tcp)).await
                     else {
                         return;
                     };

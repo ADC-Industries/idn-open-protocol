@@ -93,7 +93,7 @@ impl Worker {
                 .cfg
                 .codec
                 .as_ref()
-                .is_some_and(|c| c.decoder.codecs().contains(&codec))
+                .is_some_and(|c| !c.pass_through && c.decoder.codecs().contains(&codec))
             {
                 return self.decode_compressed(
                     codec,

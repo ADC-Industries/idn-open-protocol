@@ -311,12 +311,12 @@ Only one machine of a site runs the Site Manager. Two ways on Windows:
   automatic, the same failure actions as the Node's (section 3); its folder
   `%ProgramData%\IDN Site Manager` with the state folder's access list (section 3), and
   its settings in `settings.env` there (`KEY=value` lines, read at start: `IDN_HTTP`,
-  `IDN_QUIC`, `IDN_PUBLIC_URLS`, `IDN_MQTT`, `IDN_API_KEY`, …; idn-site-manager.md
-  §SM.2.1). One firewall rule for `idn-site-manager.exe` (section 7).
+  `IDN_QUIC`, `IDN_PUBLIC_URLS`, `IDN_MQTT`, `IDN_API_KEY`, …; the command line and the
+  environment win over it, idn-site-manager.md §SM.2.6). One firewall rule for `idn-site-manager.exe` (section 7).
 
 Not both on one machine (the same ports). Its ports: 5959 (discovery and the site's trust
-connections), 29202 (the HTTPS API on the LAN, `/api/v1/`), 29203 TCP+UDP (Voice), 29207
-UDP (Voice's calls), 29206 UDP (machines' link over QUIC), 8080 (HTTP: the link API
+connections), 29202 (the HTTPS API on the LAN, `/api/v1/`), 29203 TCP (Voice over HTTPS),
+29206 UDP (the site's door: the machines' link and Voice over QUIC), 8080 (HTTP: the link API
 `/api/…`, the link's WebSocket `/idn/link`, `/mqtt`, the screen viewer), 1883 (MQTT, when
 the broker is on). A Node that runs the Site Manager puts its own local MQTT endpoint on
 127.0.0.1:1885 instead of 1883. Beside a Site Manager run as its own service, give the

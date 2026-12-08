@@ -3,7 +3,7 @@
 //!
 //! - The link client ([`LinkClient`]) always starts; it follows the Node's active
 //!   remembered site (§N.43) and keeps the link up while that site has link addresses (a
-//!   token join, `idn-node join --token` or `POST /enrol`, gives it some).
+//!   token join, `idn-node join --token` or `POST /join`, gives it some).
 //! - The modules ([`Supervisor`]) run on every Node, each only when on (§N.47).
 //! - The local API (§N.46) on [`listen_default`] (`idn-node run --api-listen`), with the
 //!   API token (`api.token`): a token that is there but can't be read leaves the API off
@@ -180,6 +180,13 @@ impl Drop for Started {
     }
 }
 
+/// The link client in `slot`, once started and while the link runs.
+fn client_of(slot: &std::sync::Weak<std::sync::Mutex<Slot>>) -> Option<LinkClient> {
+    let slot = slot.upgrade()?;
+    let g = slot.lock_ok();
+    g.started.as_ref().map(|s| s.node.clone())
+}
+
 fn say(m: &str) {
     idn_open_protocol::log::log(&format!("link: {m}"));
 }
@@ -208,6 +215,18 @@ pub fn start(
     std::fs::create_dir_all(state)?;
     crate::link::update::set_service(service);
     let slot: Arc<std::sync::Mutex<Slot>> = Arc::default();
+    // The link's whole status and its token join, for the Node's status and its one join
+    // (§N.46): reached through the slot, so the Node's core keeps no link alive.
+    {
+        let weak = Arc::downgrade(&slot);
+        sites.set_link_status(Arc::new(move || {
+            client_of(&weak).map(|c| serde_json::to_value(c.status()).unwrap_or_default())
+        }));
+        let weak = Arc::downgrade(&slot);
+        sites.set_token_join(Arc::new(move |token: &str| {
+            client_of(&weak).map(|c| c.enrol(token).map(|_| ()))
+        }));
+    }
     let (to, state) = (slot.clone(), state.to_owned());
     std::thread::Builder::new()
         .name("idn-link-start".into())
@@ -258,12 +277,12 @@ fn start_now(
                 // What is sent down isn't held for it any longer.
                 node.no_downlink();
                 say(&format!(
-                "no local MQTT endpoint: {} ({e}). Another program has the port (a Site \
+                    "no local MQTT endpoint: {} ({e}). Another program has the port (a Site \
                  Manager on this machine?): set [mqtt] loopback = \"127.0.0.1:1885\" in \
                  node.toml, or turn the module off",
-                mqtt.loopback
-                    .as_deref()
-                    .unwrap_or(crate::link::bridge::default_loopback(state))
+                    mqtt.loopback
+                        .as_deref()
+                        .unwrap_or(crate::link::bridge::default_loopback(state))
                 ))
             }
         }
@@ -337,8 +356,8 @@ fn start_now(
     // As a Windows service, the desktop worker on the interactive desktop so remote
     // support can see and drive it (it reaches the local API on `listen`).
     #[cfg(windows)]
-    let desktop = service
-        .then(|| start_desktop_worker(state, listen, sup.remote().launches().clone()));
+    let desktop =
+        service.then(|| start_desktop_worker(state, listen, sup.remote().launches().clone()));
     #[cfg(not(windows))]
     let _ = service;
     Ok(Started {
@@ -383,7 +402,11 @@ async fn serve_api(
     };
     say(&format!(
         "local API on http://{listen}{}",
-        if failed { " (the port was had at last)" } else { "" }
+        if failed {
+            " (the port was had at last)"
+        } else {
+            ""
+        }
     ));
     let stopped = async move {
         let _ = stop.await;
@@ -393,13 +416,10 @@ async fn serve_api(
     }
 }
 
-/// `idn-session.exe`, next to this program.
+/// `idn-session.exe`, in IDN's programs folder.
 #[cfg(windows)]
 pub fn session_exe() -> std::path::PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("idn-session.exe")))
-        .unwrap_or_else(|| std::path::PathBuf::from("idn-session.exe"))
+    idn_common::paths::program_or_name("idn-session")
 }
 
 /// Keeps the desktop worker (`idn-session.exe --desktop`, next to this program) running
@@ -435,7 +455,7 @@ fn start_desktop_worker(
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .creation_flags(0x0800_0000)
+            .creation_flags(idn_common::supervisor::CREATE_NO_WINDOW)
             .status();
     }
     crate::link::session::HelperSupervisor::start_desktop(cmdline, launches)
@@ -446,10 +466,20 @@ mod tests {
     /// The local API listens on loopback only.
     #[test]
     fn the_api_listens_on_loopback_only() {
-        for ok in ["127.0.0.1:29208", "127.0.0.2:1", "[::1]:29208", "[::ffff:127.0.0.1]:9"] {
+        for ok in [
+            "127.0.0.1:29208",
+            "127.0.0.2:1",
+            "[::1]:29208",
+            "[::ffff:127.0.0.1]:9",
+        ] {
             assert!(super::check_listen(ok.parse().unwrap()).is_ok(), "{ok}");
         }
-        for bad in ["0.0.0.0:29208", "192.168.1.5:29208", "[::]:29208", "[fe80::1]:1"] {
+        for bad in [
+            "0.0.0.0:29208",
+            "192.168.1.5:29208",
+            "[::]:29208",
+            "[fe80::1]:1",
+        ] {
             assert!(super::check_listen(bad.parse().unwrap()).is_err(), "{bad}");
         }
     }

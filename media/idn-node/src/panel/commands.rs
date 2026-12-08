@@ -85,12 +85,10 @@ impl State {
             }
             // (These two change the computer itself: refused on a machine the site has
             // locked, idn-site-manager.md §SM.3.4, as every other change made here.)
-            "vscreens" | "drivers/install" if self.core.site_locked() => {
-                Response::json_err(
-                    "403 Forbidden",
-                    "this machine is locked by the site: change it from the Site Manager",
-                )
-            }
+            "vscreens" | "drivers/install" if self.core.site_locked() => Response::json_err(
+                "403 Forbidden",
+                "this machine is locked by the site: change it from the Site Manager",
+            ),
             // A virtual screen added or removed (§N.36): on Windows here and now (the
             // service is LocalSystem); on Linux left for the root helper, done at the next
             // start of the computer.
@@ -225,10 +223,16 @@ impl State {
                     Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
                 }
             }
-            // A join code from the site's Site Manager (§N.11.8): `{"code": "482 913"}`.
+            // The one join (§N.46): a join code from the site's Site Manager (§N.11.8),
+            // `{"code": "482 913"}`, or a token, `{"token": "IDNJ1-…"}`.
             "site/join" => {
                 let v: Value = serde_json::from_slice(body).unwrap_or_default();
-                match self.core.join_code(v["code"].as_str().unwrap_or("")) {
+                let what = v["token"]
+                    .as_str()
+                    .filter(|t| !t.trim().is_empty())
+                    .or(v["code"].as_str())
+                    .unwrap_or("");
+                match self.core.join_any(what) {
                     Ok(()) => Response::json(r#"{"ok":true}"#),
                     Err(e) => Response::json_err("400 Bad Request", &e),
                 }

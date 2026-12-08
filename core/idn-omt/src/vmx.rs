@@ -2,6 +2,7 @@
 //! (vendor/libvmx, MIT). One [`Vmx`] codes pictures of one size; pictures are UYVY (8-bit
 //! 4:2:2, two bytes a pixel), with an alpha plane after them for UYVA.
 
+use idn_open_protocol::shq::{Fourcc, Plane};
 use std::os::raw::{c_int, c_void};
 
 #[repr(C)]
@@ -331,28 +332,46 @@ unsafe fn pack_sse2(out: &mut [u8], y: &[u8], cb: &[u8], cr: &[u8]) -> usize {
     n * 16
 }
 
-/// Planar 8-bit Y'CbCr 4:2:2 (Y `w×h`, Cb and Cr `w/2×h`) as UYVY, alpha (`w×h`) after it
-/// if given.
-pub fn planes_to_uyvy(
-    y: &[u8],
-    cb: &[u8],
-    cr: &[u8],
-    a: Option<&[u8]>,
-    w: usize,
-    h: usize,
-) -> Vec<u8> {
+/// A picture's planes as UYVY (the alpha plane after it, if any) in one pass, as the codec
+/// takes it: 4:2:0 chroma rows doubled, 4:4:4 chroma halved. Through planar 4:2:2 copies
+/// first, collected a byte at a time, the conversions were most of a 1080p30 sender's CPU.
+pub fn to_uyvy(f: Fourcc, planes: &[Plane], a: Option<&Plane>, w: usize, h: usize) -> Vec<u8> {
     let mut out = vec![0u8; w * h * 2 + a.map_or(0, |_| w * h)];
     let (pic, rest) = out.split_at_mut(w * h * 2);
+    let (mut cb_half, mut cr_half) = (vec![0u8; w / 2], vec![0u8; w / 2]);
+    let halve = |row: &[u8], out: &mut [u8]| {
+        for (o, c) in out.iter_mut().zip(row.as_chunks::<2>().0.iter()) {
+            *o = (c[0] as u16 + c[1] as u16).div_ceil(2) as u8;
+        }
+    };
     for (r, o) in pic.chunks_exact_mut(w * 2).enumerate() {
-        uyvy_row(
-            o,
-            &y[r * w..][..w],
-            &cb[r * w / 2..][..w / 2],
-            &cr[r * w / 2..][..w / 2],
-        );
+        let y = &planes[0].data[r * planes[0].width..][..w];
+        let row = |p: &Plane, r: usize| -> usize { r.min(p.height.saturating_sub(1)) * p.width };
+        let (cb, cr) = (&planes[1], &planes[2]);
+        match f {
+            Fourcc::Shq0 => uyvy_row(
+                o,
+                y,
+                &cb.data[row(cb, r / 2)..][..w / 2],
+                &cr.data[row(cr, r / 2)..][..w / 2],
+            ),
+            Fourcc::Shq4 | Fourcc::Shq9 => {
+                halve(&cb.data[r * cb.width..][..w], &mut cb_half);
+                halve(&cr.data[r * cr.width..][..w], &mut cr_half);
+                uyvy_row(o, y, &cb_half, &cr_half);
+            }
+            _ => uyvy_row(
+                o,
+                y,
+                &cb.data[r * cb.width..][..w / 2],
+                &cr.data[r * cr.width..][..w / 2],
+            ),
+        }
     }
     if let Some(a) = a {
-        rest.copy_from_slice(&a[..w * h]);
+        for (r, o) in rest.chunks_exact_mut(w).enumerate() {
+            o.copy_from_slice(&a.data[r * a.width..][..w]);
+        }
     }
     out
 }
@@ -462,7 +481,13 @@ mod tests {
         let a: Vec<u8> = (0..w * h)
             .map(|i| if i % w < w / 2 { 255 } else { 0 })
             .collect();
-        let mut uyvy = planes_to_uyvy(&y, &cb, &cr, Some(&a), w, h);
+        let plane = |data: &[u8], pw: usize| Plane {
+            width: pw,
+            height: h,
+            data: data.to_vec(),
+        };
+        let planes = [plane(&y, w), plane(&cb, w / 2), plane(&cr, w / 2)];
+        let mut uyvy = to_uyvy(Fourcc::Shq2, &planes, Some(&plane(&a, w)), w, h);
         assert_eq!(
             uyvy_to_planes(&uyvy, w, h, true),
             (y.clone(), cb.clone(), cr.clone(), Some(a.clone()))

@@ -72,8 +72,8 @@ pub enum Scope {
     /// engines take it as [`Scope::Read`] and refuse every change.
     Bus(String),
     /// One IEM mix (`iem:<mix id>`): that mix's changes, its IEM channels and the desk's
-    /// IEM flow and talkback into it; enforced by the desk (idn-mixer.md §M.26). Other
-    /// engines take it as [`Scope::Read`] and refuse every change.
+    /// IEM flow; enforced by the desk (idn-mixer.md §M.26). Other engines take it as
+    /// [`Scope::Read`] and refuse every change.
     Iem(String),
 }
 

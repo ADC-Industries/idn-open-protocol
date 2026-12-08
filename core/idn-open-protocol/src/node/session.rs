@@ -121,7 +121,7 @@ impl Drop for Agent {
 
 fn run(cfg: Config, stop: &AtomicBool) {
     if let Some(d) = &cfg.programs_dir {
-        idn_common::supervisor::set_programs_dir(d.clone());
+        idn_common::paths::set_programs_dir(d.clone());
     }
     // One agent a session runs the services: wait while another does.
     let Some(_guard) = session_guard(stop) else {
@@ -375,7 +375,7 @@ fn idn_output(endpoint: Option<&str>, args: &[&str]) -> Option<std::process::Out
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+        cmd.creation_flags(idn_common::supervisor::CREATE_NO_WINDOW);
     }
     cmd.stdin(std::process::Stdio::null())
         .output_within(Duration::from_secs(10))
@@ -569,12 +569,12 @@ pub fn start_user_node() -> bool {
         }
         *last = Some(Instant::now());
     }
-    let Some(node) = idn_common::supervisor::programs_dir().map(|d| d.join("idn-node.exe")) else {
+    let Some(node) = idn_common::paths::find_program("idn-node", false) else {
         return false;
     };
     std::process::Command::new(node)
         .args(["run", "--user"])
-        .creation_flags(0x0800_0000)
+        .creation_flags(idn_common::supervisor::CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

@@ -150,7 +150,7 @@ pub type Handler = Arc<dyn Fn(Incoming) + std::marker::Send + Sync>;
 /// The streams' state: the handlers, the open streams per machine, the audit's last notes.
 #[derive(Default)]
 pub(crate) struct State {
-    handlers: Mutex<HashMap<String, Handler>>,
+    handlers: Mutex<HashMap<String, (stream::Class, Handler)>>,
     open: Mutex<HashMap<String, Counter>>,
     audited: Mutex<HashMap<(String, String, &'static str), std::time::Instant>>,
 }
@@ -159,10 +159,12 @@ impl SiteManager {
     /// Serves `name` in-process (idn-link.md §L.9.3): each stream a machine opens to it goes
     /// to `handler`. A service of that name in [`Config::services`] (target `handler`)
     /// sets which machines may; without one, every machine of the site may. Replaces one
-    /// served under that name.
+    /// served under that name. Its side of each stream is sent in `class` (or the class
+    /// the opener asked for, [`stream::class_in`]).
     pub fn serve_streams(
         &self,
         name: &str,
+        class: stream::Class,
         handler: impl Fn(Incoming) + std::marker::Send + Sync + 'static,
     ) -> io::Result<()> {
         if !wire::valid_kind(name) || name.starts_with("idn.") {
@@ -174,16 +176,22 @@ impl SiteManager {
             .streams
             .handlers
             .lock_ok()
-            .insert(name.to_owned(), Arc::new(handler));
+            .insert(name.to_owned(), (class, Arc::new(handler)));
         Ok(())
     }
 
     /// Opens a machine's service (its Node's `[[service]]` or its host's handler,
     /// idn-link.md §L.9.3): raw bytes both ways until either side ends. `NotConnected`:
     /// the machine isn't linked; `NotFound`: no such service there; `PermissionDenied`:
-    /// refused (too many streams); `ConnectionRefused`: its target unreachable.
-    pub async fn open_stream(&self, fp: &str, service: &str) -> io::Result<LinkStream> {
-        self.open_stream_by(fp, service, "app").await
+    /// refused (too many streams); `ConnectionRefused`: its target unreachable. Both sides
+    /// send in `class` (realtime before normal before bulk on the link).
+    pub async fn open_stream(
+        &self,
+        fp: &str,
+        service: &str,
+        class: stream::Class,
+    ) -> io::Result<LinkStream> {
+        self.open_stream_by(fp, service, "app", class).await
     }
 
     /// [`open_stream`](Self::open_stream), audited as `user`'s.
@@ -192,9 +200,10 @@ impl SiteManager {
         fp: &str,
         service: &str,
         user: &str,
+        class: stream::Class,
     ) -> io::Result<LinkStream> {
         let r = self
-            .open_on(fp, service, serde_json::json!({}), stream::OPEN_TIMEOUT)
+            .open_on(fp, service, serde_json::json!({}), stream::OPEN_TIMEOUT, class)
             .await;
         let detail = match &r {
             Ok(_) => None,
@@ -205,13 +214,14 @@ impl SiteManager {
     }
 
     /// Opens `service` on machine `fp`'s link with `payload`, counted on its link, waiting
-    /// at most `wait` for the answer.
+    /// at most `wait` for the answer, sent in `class`.
     async fn open_on(
         &self,
         fp: &str,
         service: &str,
         payload: serde_json::Value,
         wait: Duration,
+        class: stream::Class,
     ) -> io::Result<LinkStream> {
         let link = self
             .0
@@ -229,7 +239,7 @@ impl SiteManager {
             )
         })?;
         let idle = Some(self.0.cfg.stream_idle);
-        stream::open_within(&link, service, &payload, idle, Some(slot), wait).await
+        stream::open_within(&link, service, &payload, idle, Some(slot), wait, class).await
     }
 
     /// A slot on machine `fp`'s counter, if under the cap. Taken under the map's lock, which
@@ -312,6 +322,8 @@ impl SiteManager {
             return self.stream_refused(fp, &service, s, wire::ST_REFUSED, why).await;
         }
         let idle = Some(self.0.cfg.stream_idle);
+        // The opener's class, else (to a handler) the handler's.
+        let asked = stream::class_in(&payload);
         match svc.map(|x| x.target) {
             Some(Target::Tcp(addr)) => {
                 let tcp = match tokio::time::timeout(
@@ -331,7 +343,8 @@ impl SiteManager {
                     }
                 };
                 let _ = tcp.set_nodelay(true);
-                let Ok(mut st) = stream::accept(s, r, idle, Some(slot)).await else {
+                let class = asked.unwrap_or_default();
+                let Ok(mut st) = stream::accept(s, r, idle, Some(slot), class).await else {
                     return;
                 };
                 self.stream_noted(fp, &service, "link", "from the machine", None);
@@ -348,15 +361,20 @@ impl SiteManager {
                         return self.stream_refused(fp, &service, s, wire::ST_ERROR, &why).await;
                     }
                 };
+                // Both hops in the opener's class: a relay is no shared queue of its own.
+                let class = asked.unwrap_or_default();
                 let from = serde_json::json!({"from": {"fp": fp, "name": m.name}});
-                let mut other = match self.open_on(&to, &theirs, from, RELAY_OPEN_TIMEOUT).await {
+                let mut other = match self
+                    .open_on(&to, &theirs, from, RELAY_OPEN_TIMEOUT, class)
+                    .await
+                {
                     Ok(o) => o,
                     Err(e) => {
                         let why = format!("{machine}: {e}");
                         return self.stream_refused(fp, &service, s, wire::ST_ERROR, &why).await;
                     }
                 };
-                let Ok(mut st) = stream::accept(s, r, idle, Some(slot)).await else {
+                let Ok(mut st) = stream::accept(s, r, idle, Some(slot), class).await else {
                     return;
                 };
                 self.stream_noted(fp, &service, "link", "from the machine", None);
@@ -364,7 +382,7 @@ impl SiteManager {
                 let _ = stream::splice(&mut st, &mut other).await;
             }
             Some(Target::Handler) | None => {
-                let Some(h) = handler else {
+                let Some((theirs, h)) = handler else {
                     let (st, why) = if svc_known(&self.0.cfg.services, &service) {
                         (wire::ST_ERROR, "not served now")
                     } else {
@@ -372,7 +390,8 @@ impl SiteManager {
                     };
                     return self.stream_refused(fp, &service, s, st, why).await;
                 };
-                let Ok(st) = stream::accept(s, r, idle, Some(slot)).await else {
+                let class = asked.unwrap_or(theirs);
+                let Ok(st) = stream::accept(s, r, idle, Some(slot), class).await else {
                     return;
                 };
                 self.stream_noted(fp, &service, "link", "from the machine", None);

@@ -6,10 +6,6 @@ use idn_open_protocol::discovery::ds::{self, Role, Session, SourceChange, Source
 use idn_open_protocol::xml::Element;
 use std::time::{Duration, Instant};
 
-fn hostname() -> String {
-    idn_open_protocol::discovery::hostname()
-}
-
 /// The scope words after `set KEY VALUE` / `unset KEY` as request attributes.
 fn scope_attrs(e: Element, words: &[&str]) -> Result<Element, String> {
     Ok(match words {
@@ -95,7 +91,7 @@ pub fn main() -> std::io::Result<()> {
             idn_open_protocol::trust::EnrollmentConfig {
                 discovery_server: server.clone(),
                 state_dir: dir.into(),
-                name: format!("{} (dsctl)", hostname()),
+                name: format!("{} (dsctl)", idn_open_protocol::discovery::hostname()),
                 role: idn_open_protocol::trust::DeviceRole::App,
                 passphrase: passphrase
                     .or_else(|| idn_common::switches::value("IDN_PASSPHRASE"))

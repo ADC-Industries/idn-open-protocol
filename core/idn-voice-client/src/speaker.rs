@@ -1,28 +1,21 @@
-//! The speaker's side: one stream per (kind, talker, channel), each its jitter buffer and
-//! Opus decoder, mixed into 48 kHz mono, each channel at its own volume. Pulled by the
-//! app's audio thread; packets put in by the network's.
+//! The speaker's side: one stream per (kind, talker, channel), each a talker of
+//! idn-voice-audio (its jitter buffer and Opus decoder, played by the handset's rules:
+//! [`TalkerPolicy::HANDSET`]), mixed into 48 kHz mono, each channel at its own volume.
+//! Pulled by the app's audio thread; packets put in by the network's.
 //!
-//! Catching up (a resume's backlog, a stall's growth): while frames beyond the target wait,
-//! a frame that decodes near silent is skipped, and past [`SPLICE_EXCESS`] two are played
-//! as one, crossfaded, at most one in [`SPLICE_EVERY`] (about 1.25× speed).
+//! Each stream decodes its packets at their own length (10 or 20 ms, read from each
+//! packet: a site's talkers may send either), and the mix is made in [`STEP`]s. Catching
+//! up (a resume's backlog, a stall's growth): silent frames skipped, and past
+//! `HANDSET_SPLICE_EXCESS_MS` two played as one (idn_voice_audio::talker).
 
-use crate::FRAME_SAMPLES;
-use crate::codec::Decoder;
-use crate::jitter::{Jitter, Pop};
+use idn_voice_audio::jitter::Counters;
+use idn_voice_audio::{Talker, TalkerPolicy, soft_clip};
 use std::collections::HashMap;
 
-/// Frames beyond the target past which speech is sped up too, not only silence skipped.
-pub const SPLICE_EXCESS: u32 = 5;
-/// Output frames per splice at most (5 in, 4 out: 1.25×).
-pub const SPLICE_EVERY: u32 = 4;
-/// RMS below which a frame counts as silent for skipping (about −50 dBFS).
-const SILENT_RMS: f32 = 0.003;
-/// Silent frames skipped in one output frame at most.
-const SKIP_MAX: usize = 4;
-/// Frames concealed in a stall before going quiet (Opus's concealment fades anyway).
-const CONCEAL_MAX: u32 = 5;
-/// An idle stream's decoder is let go after this many frames (30 s).
-const FORGET_FRAMES: u32 = 1_500;
+/// The mix's step: 10 ms at 48 kHz.
+pub const STEP: usize = 480;
+/// An idle stream's decoder is let go after this many steps (30 s).
+const FORGET_STEPS: u32 = 3_000;
 /// Streams decoded at most (a decoder each); past it the longest idle is let go.
 const MAX_STREAMS: usize = 32;
 
@@ -30,76 +23,10 @@ const MAX_STREAMS: usize = 32;
 pub(crate) type Key = (u8, u32, u32);
 
 struct Stream {
-    jitter: Jitter,
-    dec: Decoder,
+    talker: Talker,
+    /// Steps idle.
     idle_for: u32,
-    /// Output frames since the last splice.
-    since_splice: u32,
     channel: u32,
-}
-
-/// A frame decoded: whether it holds sound.
-enum Got {
-    Nothing,
-    Sound,
-}
-
-impl Stream {
-    /// One frame of what `p` says into `out`.
-    fn decode(&mut self, p: Pop, out: &mut [f32]) -> Got {
-        let r = match &p {
-            Pop::Silence => return Got::Nothing,
-            Pop::Play(b) => self.dec.decode(Some(b.as_slice()), false, out),
-            Pop::Lost(Some(next)) => self.dec.decode(Some(next.as_slice()), true, out),
-            Pop::Lost(None) => self.dec.decode(None, false, out),
-            Pop::Stall(n) if *n <= CONCEAL_MAX => self.dec.decode(None, false, out),
-            Pop::Stall(_) => return Got::Nothing,
-        };
-        // (A packet that doesn't decode: quiet for its frame.)
-        match r {
-            Ok(()) => Got::Sound,
-            Err(_) => Got::Nothing,
-        }
-    }
-
-    /// The next output frame into `out` (false: nothing to add).
-    fn next(&mut self, out: &mut [f32], spare: &mut [f32]) -> bool {
-        let p = self.jitter.pop();
-        let played = matches!(p, Pop::Play(_));
-        if let Got::Nothing = self.decode(p, out) {
-            return false;
-        }
-        self.since_splice = self.since_splice.saturating_add(1);
-        if !played || self.jitter.excess() == 0 {
-            return true;
-        }
-        // Behind: silent frames go, while there is still more than the target waiting.
-        let mut skipped = 0;
-        while rms(out) < SILENT_RMS && self.jitter.excess() > 0 && skipped < SKIP_MAX {
-            let p = self.jitter.pop();
-            if let Got::Nothing = self.decode(p, out) {
-                return false;
-            }
-            skipped += 1;
-        }
-        // Far behind: two frames as one, the first fading into the second.
-        if self.jitter.excess() >= SPLICE_EXCESS && self.since_splice >= SPLICE_EVERY {
-            let p = self.jitter.pop();
-            if let Got::Sound = self.decode(p, spare) {
-                let n = out.len() as f32;
-                for (i, (o, s)) in out.iter_mut().zip(spare.iter()).enumerate() {
-                    let w = i as f32 / n;
-                    *o = *o * (1.0 - w) + s * w;
-                }
-                self.since_splice = 0;
-            }
-        }
-        true
-    }
-}
-
-fn rms(x: &[f32]) -> f32 {
-    (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
 }
 
 /// Jitter settings, ms: (start, max).
@@ -126,13 +53,11 @@ pub(crate) struct Speaker {
     site: Limits,
     channels: HashMap<u32, Limits>,
     volumes: HashMap<u32, f32>,
-    /// The mixed frame being handed out, and how far.
+    /// The mixed step being handed out, and how far.
     frame: Vec<f32>,
     at: usize,
-    one: Vec<f32>,
-    spare: Vec<f32>,
     /// Counters of streams let go.
-    gone: SpeakerStats,
+    gone: Counters,
 }
 
 impl Speaker {
@@ -142,11 +67,9 @@ impl Speaker {
             site: (200, 2000),
             channels: HashMap::new(),
             volumes: HashMap::new(),
-            frame: vec![0.0; FRAME_SAMPLES],
-            at: FRAME_SAMPLES,
-            one: vec![0.0; FRAME_SAMPLES],
-            spare: vec![0.0; FRAME_SAMPLES],
-            gone: SpeakerStats::default(),
+            frame: vec![0.0; STEP],
+            at: STEP,
+            gone: Counters::default(),
         }
     }
 
@@ -165,8 +88,15 @@ impl Speaker {
         self.channels = channels;
         for s in self.streams.values_mut() {
             let (start, max) = self.channels.get(&s.channel).copied().unwrap_or(site);
-            s.jitter.set_limits(start, max);
+            s.talker.set_limits(start, max);
         }
+    }
+
+    /// The site's jitter settings alone (a `settings` or `link` message's `link` block):
+    /// each channel's own kept, every stream playing now set again.
+    pub fn set_site_limits(&mut self, site: Limits) {
+        let channels = std::mem::take(&mut self.channels);
+        self.set_limits(site, channels);
     }
 
     pub fn set_volume(&mut self, channel: u32, gain: f32) {
@@ -180,7 +110,7 @@ impl Speaker {
     pub fn replay_ended(&mut self) {
         for (k, s) in self.streams.iter_mut() {
             if k.0 == 2 {
-                s.jitter.end();
+                s.talker.jitter_mut().end();
             }
         }
     }
@@ -193,32 +123,32 @@ impl Speaker {
                 let quietest = self
                     .streams
                     .iter()
-                    .max_by_key(|(_, s)| (s.jitter.idle(), s.idle_for))
+                    .max_by_key(|(_, s)| (s.talker.idle(), s.idle_for))
                     .map(|(k, _)| *k);
                 if let Some(k) = quietest
                     && let Some(s) = self.streams.remove(&k)
                 {
-                    add(&mut self.gone, &s.jitter);
+                    self.gone.add(&s.talker.jitter().counters);
                 }
             }
-            let (start, max) = self.limits(key.2);
-            let Ok(dec) = Decoder::new(key.0 == 3) else {
+            // (An IEM channel's stream is stereo, mixed down here.)
+            let Ok(talker) =
+                Talker::new(key.0 == 3, false, self.limits(key.2), TalkerPolicy::HANDSET)
+            else {
                 return;
             };
             self.streams.insert(
                 key,
                 Stream {
-                    jitter: Jitter::new(start, max),
-                    dec,
+                    talker,
                     idle_for: 0,
-                    since_splice: SPLICE_EVERY,
                     channel: key.2,
                 },
             );
         }
         if let Some(s) = self.streams.get_mut(&key) {
             s.idle_for = 0;
-            s.jitter.push(seq, packet);
+            s.talker.push(seq, packet);
         }
     }
 
@@ -226,91 +156,91 @@ impl Speaker {
     pub fn pull(&mut self, out: &mut [f32]) {
         let mut done = 0;
         while done < out.len() {
-            if self.at == FRAME_SAMPLES {
+            if self.at == STEP {
                 self.mix();
             }
-            let n = (out.len() - done).min(FRAME_SAMPLES - self.at);
+            let n = (out.len() - done).min(STEP - self.at);
             out[done..done + n].copy_from_slice(&self.frame[self.at..self.at + n]);
             self.at += n;
             done += n;
         }
     }
 
-    /// The next 20 ms.
+    /// The next step.
     fn mix(&mut self) {
         self.frame.fill(0.0);
         self.at = 0;
         let mut forget = Vec::new();
         for (k, s) in self.streams.iter_mut() {
-            if s.next(&mut self.one, &mut self.spare) {
-                let gain = self.volumes.get(&s.channel).copied().unwrap_or(1.0);
-                for (m, v) in self.frame.iter_mut().zip(self.one.iter()) {
-                    *m += v * gain;
-                }
-            }
-            if s.jitter.idle() {
+            let gain = self.volumes.get(&s.channel).copied().unwrap_or(1.0);
+            s.talker.mix_into(&mut [&mut self.frame[..]], gain);
+            if s.talker.idle() {
                 s.idle_for += 1;
-                if s.idle_for > FORGET_FRAMES {
+                if s.idle_for > FORGET_STEPS {
                     forget.push(*k);
                 }
             }
         }
         for k in forget {
             if let Some(s) = self.streams.remove(&k) {
-                add(&mut self.gone, &s.jitter);
+                self.gone.add(&s.talker.jitter().counters);
             }
         }
         // Talkers together may pass full scale: held to it softly, not wrapped.
-        for m in self.frame.iter_mut() {
-            if m.abs() > 0.9 {
-                *m = m.signum() * (0.9 + 0.1 * ((m.abs() - 0.9) / 0.1).tanh());
-            }
-        }
+        soft_clip(&mut self.frame);
     }
 
     pub fn stats(&self) -> SpeakerStats {
-        let mut st = self.gone;
-        st.streams = self.streams.len();
-        st.buffered_ms = 0;
-        st.target_ms = 0;
+        let mut all = self.gone;
+        let mut st = SpeakerStats {
+            streams: self.streams.len(),
+            ..SpeakerStats::default()
+        };
         for s in self.streams.values() {
-            add(&mut st, &s.jitter);
-            let w = s.jitter.waiting() * crate::FRAME_MS;
+            let j = s.talker.jitter();
+            all.add(&j.counters);
+            let w = j.waiting_ms();
             if w >= st.buffered_ms {
                 st.buffered_ms = w;
-                st.target_ms = s.jitter.target() * crate::FRAME_MS;
+                st.target_ms = j.target_ms();
             }
         }
+        st.packets = all.packets;
+        st.lost = all.lost;
+        st.stalls = all.stalls;
+        st.late = all.late;
+        st.duplicates = all.duplicates;
+        st.dropped = all.dropped;
         st
     }
-}
-
-fn add(st: &mut SpeakerStats, j: &Jitter) {
-    st.packets += j.counters.packets;
-    st.lost += j.counters.lost;
-    st.stalls += j.counters.stalls;
-    st.late += j.counters.late;
-    st.duplicates += j.counters.duplicates;
-    st.dropped += j.counters.dropped;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::Encoder;
+    use idn_voice_audio::{Encoder, EncoderConfig};
 
-    fn tone(frames: usize, amp: f32) -> Vec<Vec<u8>> {
-        let mut enc = Encoder::new(48_000, 10).unwrap();
-        let pcm: Vec<f32> = (0..frames * FRAME_SAMPLES)
+    /// 20 ms at 48 kHz.
+    const F20: usize = 960;
+
+    /// `frames` packets of `ms` of a 440 Hz tone.
+    fn tone_ms(frames: usize, amp: f32, ms: usize) -> Vec<Vec<u8>> {
+        let n = 48 * ms;
+        let mut enc = Encoder::new(EncoderConfig::handset(48_000, 10)).unwrap();
+        let pcm: Vec<f32> = (0..frames * n)
             .map(|i| amp * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin())
             .collect();
-        pcm.chunks(FRAME_SAMPLES)
+        pcm.chunks(n)
             .map(|c| enc.encode(c).unwrap().to_vec())
             .collect()
     }
 
+    fn tone(frames: usize, amp: f32) -> Vec<Vec<u8>> {
+        tone_ms(frames, amp, 20)
+    }
+
     fn rms_of(x: &[f32]) -> f32 {
-        rms(x)
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
     }
 
     #[test]
@@ -328,9 +258,36 @@ mod tests {
         for c in out.chunks_mut(333) {
             sp.pull(c);
         }
-        let loud = rms_of(&out[FRAME_SAMPLES * 10..FRAME_SAMPLES * 20]);
+        let loud = rms_of(&out[F20 * 10..F20 * 20]);
         assert!(loud > 0.12 && loud < 0.35, "rms {loud}: one talker heard");
         assert_eq!(sp.stats().streams, 2);
+    }
+
+    /// A talker of 10 ms packets and one of 20 ms are each heard for as long as they
+    /// talked.
+    #[test]
+    fn packets_of_10_and_20_ms_play_for_their_own_length() {
+        for ms in [10, 20] {
+            let mut sp = Speaker::new();
+            sp.set_limits((20, 2000), HashMap::new());
+            // One second, each packet as it comes in real time.
+            let packets = tone_ms(1000 / ms, 0.3, ms);
+            let mut out = vec![0.0; STEP];
+            let mut loud = 0;
+            for step in 0..150 {
+                let i = step * 10 / ms;
+                if (step * 10) % ms == 0 && i < packets.len() {
+                    sp.put((1, 5, 1), i as u32, packets[i].clone());
+                }
+                sp.pull(&mut out);
+                if rms_of(&out) > 0.05 {
+                    loud += 1;
+                }
+            }
+            // 100 steps of 10 ms, give or take the edges and the codec's start.
+            assert!((97..=102).contains(&loud), "{ms} ms: {loud} steps of sound");
+            assert_eq!(sp.stats().packets as usize, 1000 / ms);
+        }
     }
 
     #[test]
@@ -341,7 +298,7 @@ mod tests {
         for (i, p) in tone(150, 0.3).iter().enumerate() {
             sp.put((1, 5, 1), i as u32, p.clone());
         }
-        let mut out = vec![0.0; FRAME_SAMPLES];
+        let mut out = vec![0.0; F20];
         let mut pulls = 0;
         while sp.stats().buffered_ms > 200 + 100 {
             sp.pull(&mut out);

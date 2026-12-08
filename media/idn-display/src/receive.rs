@@ -195,13 +195,12 @@ pub fn run(
             });
             let lane = playback.as_ref().map(|p| p.lane());
             let mut on_gpu_said = false;
-            let mut recon = cfg.gpu.as_ref().map(|h| {
-                idn_shq_gpu::Reconstructor::new(Arc::new(idn_shq_gpu::Gpu::adopt(
-                    h.device.clone(),
-                    h.queue.clone(),
-                    "IDN_DISPLAY_IDCT",
-                )))
-            });
+            // A picture too large for the GPU's buffers on the CPU alone; every one once the
+            // GPU fails (one 8K picture kept a display on the CPU for good: A2).
+            let mut recon = match &cfg.gpu {
+                Some(h) => idn_shq_gpu::OrCpu::adopt(h),
+                None => idn_shq_gpu::OrCpu::new(None),
+            };
             while !stop.load(Ordering::Relaxed) {
                 if let Some(i) = input.take_identify() {
                     identify(&cfg.source, i);
@@ -213,10 +212,20 @@ pub fn run(
                         // here: HDR tone-mapped on the CPU.
                         let mut on_gpu = v.gpu.take();
                         // SpeedHQ as coefficients: reconstructed there, as a picture
-                        // handed over there; on the CPU once the GPU fails.
+                        // handed over there; on the CPU what the GPU can't take.
                         if let Some(c) = v.picture.coefficients.take() {
-                            match recon.as_mut().map(|r| r.reconstruct_gpu(&c)) {
-                                Some(Ok(g)) => {
+                            let rebuilt = recon.reconstruct_gpu_or_cpu(&c);
+                            match recon.take_note() {
+                                Some(idn_shq_gpu::Note::TooLarge(e)) => eprintln!(
+                                    "idn-display: SpeedHQ pictures too large for the GPU reconstructed on the CPU ({e})"
+                                ),
+                                Some(idn_shq_gpu::Note::Failed(e)) => eprintln!(
+                                    "idn-display: SpeedHQ reconstructed on the CPU from now ({e})"
+                                ),
+                                None => {}
+                            }
+                            match rebuilt {
+                                idn_shq_gpu::Rebuilt::Gpu(g) => {
                                     if !on_gpu_said {
                                         eprintln!(
                                             "idn-display: SpeedHQ reconstructed on the GPU"
@@ -234,15 +243,7 @@ pub fn run(
                                         .collect();
                                     on_gpu = Some(g);
                                 }
-                                failed => {
-                                    if let Some(Err(e)) = failed {
-                                        eprintln!(
-                                            "idn-display: SpeedHQ reconstructed on the CPU from now ({e})"
-                                        );
-                                        recon = None;
-                                    }
-                                    v.picture = idn_open_protocol::shq::reconstruct(&c);
-                                }
+                                idn_shq_gpu::Rebuilt::Cpu(p) => v.picture = p,
                             }
                         }
                         if let Some(g) = &on_gpu

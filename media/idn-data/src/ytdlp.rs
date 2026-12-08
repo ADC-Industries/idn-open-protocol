@@ -280,25 +280,10 @@ fn local_name() -> &'static str {
     }
 }
 
-/// The `ffmpeg` program yt-dlp joins video and sound with: next to this program (the
+/// The `ffmpeg` program yt-dlp joins video and sound with: in IDN's programs folder (the
 /// Windows installer puts it there), else the system's.
 pub fn ffmpeg_program() -> Option<PathBuf> {
-    let name = if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    };
-    let here = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join(name)))
-        .filter(|p| p.exists());
-    here.or_else(|| {
-        std::env::var_os("PATH").and_then(|paths| {
-            std::env::split_paths(&paths)
-                .map(|d| d.join(name))
-                .find(|p| p.exists())
-        })
-    })
+    idn_common::paths::find_program("ffmpeg", true)
 }
 
 /// Whether `p` is a program that answers `--version` (for checking a system yt-dlp).

@@ -2,9 +2,6 @@
 //! `idn send …`, `idn recv …`, `idn mixer …`. Most run inside this program (one copy of
 //! the library instead of one in each); the Node, idn-session, and the tools that need
 //! FFmpeg are programs of their own next to it, which `idn` starts.
-//!
-//! The old names still work: run as `idn-send` (a link or a copy of this program), it is
-//! `idn send`.
 
 mod asio;
 mod channel;
@@ -198,21 +195,13 @@ fn usage() -> String {
     for (name, what, _, _) in OUTSIDE {
         s += &format!("  {name:<17}{what}\n");
     }
-    s += "\nThe old names (idn-send, idn-recv, …) are the same commands.";
     s
 }
 
-/// The program `name` next to this one.
+/// IDN's program `name` in its programs folder (next to this one).
 fn sibling(name: &str) -> std::path::PathBuf {
-    let file = if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_owned()
-    };
-    std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join(&file)))
-        .unwrap_or_else(|| file.into())
+    let file = idn_common::paths::exe_name(name);
+    idn_common::paths::programs_dir().map_or_else(|| file.clone().into(), |d| d.join(&file))
 }
 
 /// A program's exit code as this one's: one that doesn't fit (a crash on Windows,
@@ -289,32 +278,12 @@ fn main() -> ExitCode {
     // Started as a captions engine's worker (`--idn-captions-worker`): whisper's passes at
     // low priority, then exits. First, before any thread starts (idn_captions::worker).
     idn_captions::worker::serve_if_asked();
-    // Run as `idn-send`: the command `send`, its arguments after the program's name.
-    // Otherwise the command is the first argument.
-    let program = std::env::args_os()
-        .next()
-        .and_then(|a| {
-            std::path::Path::new(&a)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_lowercase())
-        })
-        .unwrap_or_default();
-    let (command, skip) = match program.strip_prefix("idn-") {
-        // (Not `session`: `idn-session` is the program `idn session` runs, so this
-        // program under that name would only start itself again.)
-        Some(c)
-            if c != "session"
-                && (INSIDE.iter().any(|t| t.0 == c) || OUTSIDE.iter().any(|t| t.0 == c)) =>
-        {
-            (c.to_owned(), 1)
+    let (command, skip) = match std::env::args().nth(1) {
+        Some(c) => (c, 2),
+        None => {
+            eprintln!("{}", usage());
+            return ExitCode::from(2);
         }
-        _ => match std::env::args().nth(1) {
-            Some(c) => (c, 2),
-            None => {
-                eprintln!("{}", usage());
-                return ExitCode::from(2);
-            }
-        },
     };
     match command.as_str() {
         "help" | "--help" | "-h" => {

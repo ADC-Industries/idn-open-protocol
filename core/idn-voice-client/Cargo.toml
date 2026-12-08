@@ -11,13 +11,16 @@ publish = false
 # `cargo rustc --crate-type cdylib|staticlib` (README), as idn-iem's, so the workspace's
 # own builds link no shared or static library they don't use.
 
-# Of IDN's own only idn-pin (rustls and ring only), as idn-iem's phone library, and
-# idn-nat without its network parts (std and idn-common): every dependency builds for
-# aarch64-linux-android with the NDK, and none is desktop-only.
+# Of IDN's own: idn-pin (rustls and ring only), as idn-iem's phone library,
+# idn-voice-audio (libopus only), idn-common (std only) and idn-nat without its network
+# parts: every dependency builds for aarch64-linux-android with the NDK, and none is
+# desktop-only.
 [dependencies]
-# libopus 1.6 from its bundled source with CMake (BSD-3-Clause): the NDK's CMake toolchain
-# builds it for Android. Pinned as idn-iem pins it.
-opusic-c = { version = "=1.6.1", default-features = false, features = ["bundled"] }
+# Locks, the back-off, host:port reading: shared with the rest of IDN.
+idn-common = { path = "../idn-common" }
+# Opus, the jitter buffer, a talker's playing, the sound frame's header, the microphone's
+# resampler: shared with idn-iem and the Voice programs (libopus 1.6, bundled, pinned).
+idn-voice-audio = { path = "../idn-voice-audio", features = ["link"] }
 # QUIC (IDN's link, ALPN idn-voice/1) as idn-open-protocol uses it.
 quinn = { version = "0.11", default-features = false, features = ["rustls", "ring", "runtime-tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -35,11 +38,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 serde_json = "1"
-
-# The static musl builds compile C with the system GCC and glibc's headers (.cargo/
-# config.toml): without _FORTIFY_SOURCE, whose checked calls musl lacks.
-[target.'cfg(target_env = "musl")'.dependencies]
-opusic-c = { version = "=1.6.1", default-features = false, features = ["bundled", "no-fortify-source"] }
 
 [dev-dependencies]
 # The real server in the tests, in-process.

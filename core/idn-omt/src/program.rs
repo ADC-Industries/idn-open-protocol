@@ -7,7 +7,7 @@
 //!   idn-omt recv "HOST (Name)" | omt://host:port [--name NAME] [--no-node] [--seconds S]
 //!   idn-omt send "HOST (Source)" [--name NAME] [--quality low|standard|high] [--no-node] [--seconds S]
 
-use crate::vmx::{Profile, uyvy_row, uyvy_to_planes};
+use crate::vmx::{Profile, to_uyvy, uyvy_to_planes};
 use crate::{Event, Receiver, Sender, SenderConfig};
 use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig, VideoFrame,
@@ -324,46 +324,3 @@ fn send(
     }
 }
 
-/// A picture's planes as UYVY (the alpha plane after it, if any) in one pass, as the codec
-/// takes it: 4:2:0 chroma rows doubled, 4:4:4 chroma halved. Through planar 4:2:2 copies
-/// first, collected a byte at a time, the conversions were most of a 1080p30 sender's CPU.
-fn to_uyvy(f: Fourcc, planes: &[Plane], a: Option<&Plane>, w: usize, h: usize) -> Vec<u8> {
-    let mut out = vec![0u8; w * h * 2 + a.map_or(0, |_| w * h)];
-    let (pic, rest) = out.split_at_mut(w * h * 2);
-    let (mut cb_half, mut cr_half) = (vec![0u8; w / 2], vec![0u8; w / 2]);
-    let halve = |row: &[u8], out: &mut [u8]| {
-        for (o, c) in out.iter_mut().zip(row.as_chunks::<2>().0.iter()) {
-            *o = (c[0] as u16 + c[1] as u16).div_ceil(2) as u8;
-        }
-    };
-    for (r, o) in pic.chunks_exact_mut(w * 2).enumerate() {
-        let y = &planes[0].data[r * planes[0].width..][..w];
-        let row = |p: &Plane, r: usize| -> usize { r.min(p.height.saturating_sub(1)) * p.width };
-        let (cb, cr) = (&planes[1], &planes[2]);
-        match f {
-            Fourcc::Shq0 => uyvy_row(
-                o,
-                y,
-                &cb.data[row(cb, r / 2)..][..w / 2],
-                &cr.data[row(cr, r / 2)..][..w / 2],
-            ),
-            Fourcc::Shq4 | Fourcc::Shq9 => {
-                halve(&cb.data[r * cb.width..][..w], &mut cb_half);
-                halve(&cr.data[r * cr.width..][..w], &mut cr_half);
-                uyvy_row(o, y, &cb_half, &cr_half);
-            }
-            _ => uyvy_row(
-                o,
-                y,
-                &cb.data[r * cb.width..][..w / 2],
-                &cr.data[r * cr.width..][..w / 2],
-            ),
-        }
-    }
-    if let Some(a) = a {
-        for (r, o) in rest.chunks_exact_mut(w).enumerate() {
-            o.copy_from_slice(&a.data[r * a.width..][..w]);
-        }
-    }
-    out
-}

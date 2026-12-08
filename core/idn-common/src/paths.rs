@@ -1,11 +1,17 @@
 //! Where IDN programs keep their state: `IDN_STATE_DIR`, else `$XDG_STATE_HOME`
 //! `/idn-open-protocol`, else `~/.local/state/idn-open-protocol`, else (Windows)
 //! `%LOCALAPPDATA%\idn-open-protocol`. Each program has a folder of its own in it.
+//!
+//! And where IDN's programs are: [`programs_dir`] (next to this program, unless a program
+//! hosting IDN set it), and [`find_program`] for one of them, the one rule every program
+//! uses to find its helpers (`idn-codec`, `idn-display`, `idn`).
 
 use std::path::PathBuf;
 
-/// The state folder, when one can be named (Unix-style variables only: the library's
-/// link keys use exactly this, so it stays as it was).
+/// The state folder from the Unix-style variables only (`IDN_STATE_DIR`,
+/// `XDG_STATE_HOME`, `HOME`): `None` where none is set (Windows, usually). The library's
+/// link keys use exactly this, so it stays as it was; everything else uses
+/// [`state_dir_or_temp`].
 pub fn state_dir() -> Option<PathBuf> {
     let env = |k: &str| {
         std::env::var_os(k)
@@ -22,7 +28,9 @@ pub fn state_dir() -> Option<PathBuf> {
 pub fn state_dir_or_temp() -> PathBuf {
     state_dir()
         .or_else(|| {
-            std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("idn-open-protocol"))
+            std::env::var_os("LOCALAPPDATA")
+                .filter(|v| !v.is_empty())
+                .map(|d| PathBuf::from(d).join("idn-open-protocol"))
         })
         .unwrap_or_else(std::env::temp_dir)
 }
@@ -30,4 +38,85 @@ pub fn state_dir_or_temp() -> PathBuf {
 /// Program `name`'s own folder in the state folder (`switcher`, `mixer`).
 pub fn program_dir(name: &str) -> PathBuf {
     state_dir_or_temp().join(name)
+}
+
+/// IDN's programs folder, set by an embedder whose own program isn't in it (the Node hosted
+/// in another program, `idn_node::host::start`).
+static PROGRAMS_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Sets IDN's programs folder for this process (once; `false` when it was set already).
+pub fn set_programs_dir(dir: PathBuf) -> bool {
+    PROGRAMS_DIR.set(dir).is_ok()
+}
+
+/// IDN's programs folder: the one set ([`set_programs_dir`]), else this program's own.
+pub fn programs_dir() -> Option<PathBuf> {
+    PROGRAMS_DIR.get().cloned().or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(PathBuf::from))
+    })
+}
+
+/// A program's file name here: `name`, with `.exe` on Windows.
+pub fn exe_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    }
+}
+
+/// IDN's program `name` (`idn-codec`, without `.exe`): in IDN's programs folder
+/// ([`programs_dir`]) if it is there, else (with `also_path`) the first on the `PATH`.
+/// `None` when it is nowhere: the caller says so ("needs idn-codec beside …") rather than
+/// failing later on a bare name.
+pub fn find_program(name: &str, also_path: bool) -> Option<PathBuf> {
+    let file = exe_name(name);
+    let path = also_path.then(|| std::env::var_os("PATH")).flatten();
+    find_in(programs_dir(), path, &file)
+}
+
+/// [`find_program`] with the folder and `PATH` given (the tests').
+fn find_in(dir: Option<PathBuf>, path: Option<std::ffi::OsString>, file: &str) -> Option<PathBuf> {
+    dir.map(|d| d.join(file))
+        .into_iter()
+        .chain(path.iter().flat_map(|p| {
+            std::env::split_paths(p)
+                .map(|d| d.join(file))
+                .collect::<Vec<_>>()
+        }))
+        .find(|p| p.is_file())
+}
+
+/// IDN's program `name` to run: [`find_program`] (`PATH` included), else its bare name,
+/// so that starting it fails naming it.
+pub fn program_or_name(name: &str) -> PathBuf {
+    find_program(name, true).unwrap_or_else(|| exe_name(name).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_is_found_in_the_folder_then_on_the_path() {
+        let d = crate::testing::TempDir::new("paths-find");
+        let (a, b) = (d.join("a"), d.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("tool"), b"").unwrap();
+        let path = std::env::join_paths([&a, &b]).unwrap();
+        assert_eq!(
+            find_in(Some(a.clone()), Some(path.clone()), "tool"),
+            Some(b.join("tool"))
+        );
+        assert_eq!(find_in(Some(a.clone()), None, "tool"), None);
+        std::fs::write(a.join("tool"), b"").unwrap();
+        assert_eq!(
+            find_in(Some(a.clone()), Some(path), "tool"),
+            Some(a.join("tool"))
+        );
+        assert_eq!(find_in(None, None, "tool"), None);
+    }
 }

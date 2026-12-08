@@ -48,7 +48,7 @@ COPY --from=build /out/tmp /tmp
 # Not root; nothing written but /data (the state volume), /snapshots (when asked) and
 # /tmp (a tmpfs in the compose example), so the root filesystem can be read-only.
 USER 10001:10001
-ENV IDN_DATA=/data IDN_HTTP=0.0.0.0:8080 IDN_QUIC=0.0.0.0:29206 IDN_SIDECAR=on
+ENV IDN_DATA=/data IDN_HTTP=0.0.0.0:8080 IDN_QUIC=[::]:29206 IDN_SIDECAR=on
 VOLUME ["/data"]
 # HTTP: /idn/link (what the tunnel's route points at), the API and its event stream
 # (the application's, on the private network), /healthz. UDP: the link's QUIC upgrade.

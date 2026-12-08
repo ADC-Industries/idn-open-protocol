@@ -1,7 +1,6 @@
 //! The hosted Site Manager's tests.
 
 use super::*;
-use idn_common::sync::LockOk as _;
 
 /// Started in this process: its authority, discovery server and API answer; a
 /// password set through the handle; stopped (no Voice, no mDNS from tests).
@@ -106,6 +105,7 @@ fn a_site_manager_hosted_in_this_process() {
     assert!(site.authority().join_codes().is_empty());
     tokens_by_role(&site);
     shared_front(&site);
+    voice_where(&site);
     site.set_password("another-long-password").unwrap();
     // The site password is the admin's: their tokens withdrawn.
     let nb = idn_open_protocol::trust::token::not_before_key(crate::users::ADMIN);
@@ -475,7 +475,7 @@ fn events_health_and_callers(site: &Handle) {
     let _ = used;
     let (fresh, _, left) = relay.pairing_code_left(Duration::from_secs(5)).unwrap();
     assert!(
-        left > Duration::ZERO && left <= Duration::from_secs(300),
+        left > Duration::ZERO && left <= Duration::from_secs(600),
         "{left:?}"
     );
     let wrong = if fresh == "000000" {
@@ -545,7 +545,7 @@ fn events_health_and_callers(site: &Handle) {
     let (c2, _) = relay.pairing_code(Duration::from_secs(5)).unwrap();
     assert_ne!(c1, c2, "a new code after its life");
     site.authority()
-        .set_pairing_code_life(Duration::from_secs(300));
+        .set_pairing_code_life(Duration::from_secs(600));
     // A pairing nobody answers ends: the relay is told (refused), not left waiting.
     site.authority()
         .set_key_request_life(Duration::from_millis(800));
@@ -711,6 +711,8 @@ fn events_health_and_callers(site: &Handle) {
         .expect("an app token");
     let tok = got["token"].as_str().unwrap().to_owned();
     let c = site.verify_token(&tok, "hostapp").expect("valid");
+    // A name of the host's own, with a control token: an operator, never an administrator.
+    assert_eq!(c.role, crate::users::Role::Operator);
     assert_eq!(
         (c.sub.as_str(), c.engine.as_str()),
         ("hostapp:ann", "app:hostapp")
@@ -919,6 +921,8 @@ fn tokens_by_role(site: &Handle) {
         .is_err()
     );
     // A user changed: their tokens withdrawn on every machine (a site option).
+    let viv_nb = token::not_before(&a.options(), "fp", "viv");
+    assert!(viv_nb.is_some(), "set when viv was made");
     site.run(
         "admin",
         &SiteCommand::User {
@@ -931,7 +935,8 @@ fn tokens_by_role(site: &Handle) {
     .unwrap();
     let nb = token::not_before(&a.options(), "fp", "ollie").expect("ollie's not-before");
     assert!(nb + 5 >= idn_common::epoch::secs());
-    assert_eq!(token::not_before(&a.options(), "fp", "viv"), None);
+    // Viv's stays the one set when the account was made (tokens of an earlier "viv").
+    assert_eq!(token::not_before(&a.options(), "fp", "viv"), viv_nb);
     // The audit: who asked, never the token.
     let p = site.api.as_ref().unwrap();
     let log = p.state.users.audit_log(50);
@@ -1034,6 +1039,241 @@ fn shared_front(site: &Handle) {
             .iter()
             .any(|l| { l["action"] == "close" && l["user"] == "viv" && l["ok"] == false })
     );
+}
+
+/// `GET /api/v1/voice` (§SM.12) on the LAN API: a signed-in user or a valid token for
+/// Voice; not a token for the API or another engine, nor a withdrawn one. Voice runs with
+/// `IDN_VOICE_HTTPS=off` here: on, no `https`, its addresses a list.
+fn voice_where(site: &Handle) {
+    use crate::typed::{SiteCommand, TokenAud};
+    let st = site.api.as_ref().unwrap().state.clone();
+    let get = |user: Option<&str>, bearer: Option<&str>| {
+        let mut headers = std::collections::HashMap::new();
+        if let Some(u) = user {
+            let sid = st.sessions.create_for(u);
+            headers.insert("cookie".to_owned(), format!("idn_site={sid}"));
+        }
+        if let Some(b) = bearer {
+            headers.insert("authorization".to_owned(), format!("Bearer {b}"));
+        }
+        headers.insert("host".to_owned(), "10.0.0.5:29202".to_owned());
+        let resp = st.serve(idn_open_protocol::web::Request {
+            method: "GET".into(),
+            path: "/api/v1/voice".into(),
+            query: "".into(),
+            headers,
+            body: Vec::new(),
+            peer: std::net::IpAddr::from([127, 0, 0, 1]),
+            tls: true,
+        });
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or_default();
+        (resp.status, v)
+    };
+    let token = |engine: &str| {
+        let ask = SiteCommand::Token {
+            aud: TokenAud {
+                engine: engine.into(),
+                machine: None,
+            },
+            scope: "read".into(),
+            ttl_s: Some(600),
+        };
+        site.run("viv", &ask).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (status, v) = get(Some("viv"), None);
+    assert!(status.starts_with("200"), "{status}");
+    assert_eq!(v["enabled"], true, "{v}");
+    assert!(v.get("https").is_none() && v["urls"].is_array(), "{v}");
+    let (status, _) = get(None, None);
+    assert!(status.starts_with("401"), "{status}");
+    let voice = token(crate::tokens::VOICE_APP);
+    let (status, v) = get(None, Some(&voice));
+    assert!(status.starts_with("200"), "{status}");
+    assert_eq!(v["enabled"], true, "{v}");
+    for other in [token(crate::tokens::SITE_API), token("desk")] {
+        let (status, _) = get(None, Some(&other));
+        assert!(status.starts_with("401"), "another audience: {status}");
+    }
+    // A token for a named machine isn't issued for Voice.
+    let named = SiteCommand::Token {
+        aud: TokenAud {
+            engine: crate::tokens::VOICE_APP.into(),
+            machine: Some("ab12".into()),
+        },
+        scope: "read".into(),
+        ttl_s: None,
+    };
+    assert!(site.run("viv", &named).is_err());
+    site.withdraw_tokens("viv").unwrap();
+    let (status, _) = get(None, Some(&voice));
+    assert!(status.starts_with("401"), "withdrawn: {status}");
+}
+
+/// One HTTP/1.1 request to the link component's HTTP port: its status and JSON body.
+fn link_http(
+    at: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: &str,
+) -> (u16, serde_json::Value) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(at).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let auth = bearer.map_or(String::new(), |b| format!("Authorization: Bearer {b}\r\n"));
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: {at}\r\n{auth}Content-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    let text = String::from_utf8_lossy(&out);
+    let status = text
+        .split(' ')
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+    (status, serde_json::from_str(body).unwrap_or_default())
+}
+
+/// The link component's `GET /api/voice` (any caller of its API, or a valid token for
+/// Voice) and `POST /api/token` (a site user's access token for the API: engine tokens
+/// as their role, at most the token's, allows; not the API key, a named key or a host's
+/// own user), audited.
+#[test]
+fn where_voice_is_and_engine_tokens_on_the_link_side() {
+    use crate::typed::TokenAud;
+    use crate::users::Role;
+    let (_dir, site) = with_link("idn-sm-link-voice");
+    let link = site.link().unwrap();
+    let at = site.link_http().expect("its HTTP port");
+    let key = "test-key-0123456789abcdef0123456789";
+    link.set_user("sam", "password-one", Some(Role::Operator))
+        .unwrap();
+    let issue = |user: &str, engine: &str, scope: &str| {
+        let aud = TokenAud {
+            engine: engine.into(),
+            machine: None,
+        };
+        site.issue_token(user, &aud, scope, Some(Duration::from_secs(600)))
+            .unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let voice = |bearer: Option<&str>| link_http(at, "GET", "/api/voice", bearer, "");
+    // Where Voice is (off here): any caller of the API, or a token for Voice.
+    assert_eq!(voice(None).0, 401);
+    let (status, v) = voice(Some(key));
+    assert_eq!((status, v), (200, serde_json::json!({"enabled": false})));
+    let api_read = issue("sam", crate::tokens::SITE_API, "read");
+    assert_eq!(voice(Some(&api_read)).0, 200);
+    let sam_voice = issue("sam", crate::tokens::VOICE_APP, "read");
+    assert_eq!(voice(Some(&sam_voice)).0, 200);
+    assert_eq!(
+        voice(Some(&issue(
+            "phone:alice",
+            crate::tokens::VOICE_APP,
+            "read"
+        )))
+        .0,
+        200,
+        "a name the host issued it for"
+    );
+    assert_eq!(voice(Some(&issue("sam", "desk", "read"))).0, 401);
+    // Engine tokens.
+    let token =
+        |bearer: Option<&str>, body: &str| link_http(at, "POST", "/api/token", bearer, body);
+    let ask_voice = r#"{"aud": {"engine": "app:voice"}, "scope": "read"}"#;
+    assert_eq!(token(None, ask_voice).0, 401);
+    assert_eq!(
+        token(Some(key), ask_voice).0,
+        403,
+        "the API key is no person"
+    );
+    let host_user = issue("hostapp:x", crate::tokens::SITE_API, "control");
+    assert_eq!(token(Some(&host_user), ask_voice).0, 403, "no site user");
+    // A name the host issued a control token for is an operator, never an administrator
+    // (the one rule, as in Voice).
+    assert_eq!(
+        link_http(at, "GET", "/api/remote-access", Some(&host_user), "").0,
+        403
+    );
+    assert_eq!(
+        link_http(at, "GET", "/api/reach", Some(&host_user), "").0,
+        200
+    );
+    assert_eq!(
+        token(Some(&sam_voice), ask_voice).0,
+        401,
+        "not a token for the API"
+    );
+    let (status, got) = token(Some(&api_read), ask_voice);
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(got["aud"]["engine"], crate::tokens::VOICE_APP);
+    let made = got["token"].as_str().unwrap();
+    assert!(crate::voice::voice_token_ok(
+        site.authority(),
+        link.site_users(),
+        made
+    ));
+    // Her role at most her token's: a read token gets a viewer's.
+    let ask_desk = r#"{"aud": {"engine": "desk"}, "scope": "control"}"#;
+    assert_eq!(token(Some(&api_read), ask_desk).0, 403);
+    let api_control = issue("sam", crate::tokens::SITE_API, "control");
+    assert_eq!(token(Some(&api_control), ask_desk).0, 200);
+    let ask_node = r#"{"aud": {"engine": "node"}, "scope": "control"}"#;
+    assert_eq!(
+        token(Some(&api_control), ask_node).0,
+        403,
+        "the administrators'"
+    );
+    assert_eq!(token(Some(&api_control), "not json").0, 400);
+    // An operator keeps their role in Voice with a control token for it.
+    let ask_voice_control = r#"{"aud": {"engine": "app:voice"}, "scope": "control"}"#;
+    assert_eq!(token(Some(&api_control), ask_voice_control).0, 200);
+    // No token for this API from a token (it would renew itself for ever).
+    for scope in ["read", "control"] {
+        let ask = format!(r#"{{"aud": {{"engine": "app:site-manager"}}, "scope": "{scope}"}}"#);
+        let (status, got) = token(Some(api_control.as_str()), ask.as_str());
+        assert_eq!(status, 403, "{got}");
+    }
+    // A new token ends no later than the one presented.
+    let aud = TokenAud {
+        engine: crate::tokens::SITE_API.into(),
+        machine: None,
+    };
+    let short = site
+        .issue_token("sam", &aud, "read", Some(Duration::from_secs(120)))
+        .unwrap();
+    let (status, got) = token(Some(short["token"].as_str().unwrap()), ask_voice);
+    assert_eq!(status, 200, "{got}");
+    assert!(
+        got["exp"].as_u64().unwrap() <= short["exp"].as_u64().unwrap(),
+        "{got} outlives {short}"
+    );
+    let log = site.api.as_ref().unwrap().state.users.audit_log(50);
+    assert!(
+        log.iter()
+            .any(|l| l["action"] == "token" && l["user"] == "sam" && l["ok"] == true),
+        "{log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|l| l["action"] == "token" && l["user"] == "sam" && l["ok"] == false)
+    );
+    assert!(!serde_json::to_string(&log).unwrap().contains("idn1."));
+    // Withdrawn: no longer.
+    site.withdraw_tokens("sam").unwrap();
+    assert_eq!(voice(Some(&sam_voice)).0, 401);
+    site.stop();
 }
 
 /// A TLS connection to the API on `port` (its self-signed certificate taken).
@@ -1190,7 +1430,9 @@ fn one_audit_with_the_link_component() {
     assert!(media[0]["time_ms"].as_i64().is_some() && media[0]["at"].as_u64().is_some());
     assert!(
         media.iter().any(|e| e["action"] == "pairing"
-            || e["action"].as_str().is_some_and(|a| a.ends_with("/pairing"))),
+            || e["action"]
+                .as_str()
+                .is_some_and(|a| a.ends_with("/pairing"))),
         "{media:?}"
     );
     for (m, (seq, l)) in media.iter().zip(&linked) {
@@ -1241,7 +1483,8 @@ fn a_user_changed_on_the_link_side() {
     let (_dir, site) = with_link("idn-sm-link-users");
     let link = site.link().unwrap();
     let state = &site.api.as_ref().unwrap().state;
-    link.set_user("sam", "password-one", Some(Role::Operator)).unwrap();
+    link.set_user("sam", "password-one", Some(Role::Operator))
+        .unwrap();
     let s = state.sessions.create_for("sam");
     link.set_user("sam", "password-two", None).unwrap();
     assert_eq!(
@@ -1254,7 +1497,108 @@ fn a_user_changed_on_the_link_side() {
     assert!(link.remove_user("sam").unwrap());
     assert!(!state.sessions.valid(Some(&s)), "ended on removal too");
     link.set_user("viv", "password-three", None).unwrap();
-    assert_eq!(link.verify_user("viv", "password-three"), Some(Role::Viewer));
+    assert_eq!(
+        link.verify_user("viv", "password-three"),
+        Some(Role::Viewer)
+    );
+    site.stop();
+}
+
+/// A site user made under a name a host issued tokens for earlier: those tokens are
+/// withdrawn (they would sign in as the new user, with the new user's role); the new
+/// user's own first token, issued at once, holds.
+#[test]
+fn a_new_user_withdraws_earlier_tokens_under_the_name() {
+    use crate::typed::TokenAud;
+    use crate::users::Role;
+    let (_dir, site) = with_link("idn-sm-link-new-user");
+    let link = site.link().unwrap();
+    let aud = TokenAud {
+        engine: crate::tokens::VOICE_APP.into(),
+        machine: None,
+    };
+    let issue = || {
+        site.issue_token("pat", &aud, "control", Some(Duration::from_secs(600)))
+            .unwrap()
+    };
+    let old = issue();
+    let ok = |t: &serde_json::Value| {
+        crate::voice::voice_token_ok(
+            site.authority(),
+            link.site_users(),
+            t["token"].as_str().unwrap(),
+        )
+    };
+    assert!(ok(&old), "a host's name");
+    // (Its second over: a token of an earlier second.)
+    while idn_common::epoch::secs() <= old["iat"].as_u64().unwrap() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    link.set_user("pat", "password-pat-1", Some(Role::Admin))
+        .unwrap();
+    assert!(!ok(&old), "withdrawn when the user was made");
+    assert!(ok(&issue()), "a token made after holds");
+    site.stop();
+}
+
+/// Without the LAN API (a host embedding the Site Manager): a host's tokens are issued
+/// and withdrawn all the same; a name of Voice's own principals, a key's or the API
+/// key's is refused at issue.
+#[test]
+fn host_tokens_without_the_lan_api() {
+    use crate::typed::TokenAud;
+    let dir = idn_common::testing::TempDir::new("idn-sm-host-no-api");
+    let none = idn_common::testing::TempDir::new("idn-sm-host-no-api-users");
+    let site = start(
+        Config {
+            dir: dir.to_path_buf(),
+            passphrase: None,
+            discovery_port: idn_common::testing::test_port(),
+            api_port: None,
+            announce: false,
+            open_new_site: None,
+            password: None,
+            restored: false,
+            host: None,
+            voice: false,
+            link: None,
+        },
+        |_| {},
+    )
+    .expect("it starts");
+    assert!(site.api.is_none());
+    let aud = TokenAud {
+        engine: crate::tokens::VOICE_APP.into(),
+        machine: None,
+    };
+    let tok = site
+        .issue_token("phone:alice", &aud, "read", Some(Duration::from_secs(600)))
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let users = crate::users::Users::new(&none);
+    assert!(crate::voice::voice_token_ok(site.authority(), &users, &tok));
+    site.withdraw_tokens("phone:alice").unwrap();
+    assert!(!crate::voice::voice_token_ok(
+        site.authority(),
+        &users,
+        &tok
+    ));
+    for bad in [
+        "handset:7",
+        "driver:D1",
+        "Ann (guest)",
+        "key:ab12",
+        "key:link",
+        "",
+    ] {
+        assert!(
+            site.issue_token(bad, &aud, "read", None).is_err(),
+            "{bad:?}"
+        );
+    }
+    assert!(site.voice_info().is_none(), "Voice off");
     site.stop();
 }
 
@@ -1270,7 +1614,9 @@ fn a_lan_joined_machine_links_under_the_name_it_joined_with() {
         .enrol_approved(&key.spki(), "node5", "app")
         .unwrap();
     let hello = serde_json::json!({ "name": "NODE5", "version": "test" });
-    let m = link.record_at_link(&dev.fingerprint, &hello).expect("its record");
+    let m = link
+        .record_at_link(&dev.fingerprint, &hello)
+        .expect("its record");
     assert_eq!(m.name, "node5");
     site.stop();
 }
@@ -1287,7 +1633,12 @@ fn a_machine_that_left_and_is_revoked_cant_join_again() {
         .enrol_approved(&key.spki(), "booth", "app")
         .unwrap();
     site.authority().leave(&dev.fingerprint).unwrap();
-    assert!(site.authority().devices().iter().all(|d| d.fingerprint != dev.fingerprint));
+    assert!(
+        site.authority()
+            .devices()
+            .iter()
+            .all(|d| d.fingerprint != dev.fingerprint)
+    );
     assert!(link.revoke_machine(&dev.fingerprint, "test").unwrap());
     assert!(site.authority().is_denied(&dev.fingerprint));
     assert!(

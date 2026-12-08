@@ -108,12 +108,7 @@ fn print_gpus(cfg: &EngineConfig) {
 }
 
 fn default_models_dir() -> PathBuf {
-    idn_open_protocol::link::LinkConfig::default_dir()
-        .or_else(|| {
-            std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("idn-open-protocol"))
-        })
-        .unwrap_or_else(std::env::temp_dir)
-        .join("models")
+    idn_common::paths::state_dir_or_temp().join("models")
 }
 
 pub fn main() {

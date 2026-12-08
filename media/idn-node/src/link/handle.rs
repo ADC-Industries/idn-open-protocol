@@ -37,7 +37,10 @@ impl std::fmt::Debug for LinkHandle {
 }
 
 fn not_running() -> io::Error {
-    io::Error::new(io::ErrorKind::NotConnected, "the link isn't running (the Node stopped)")
+    io::Error::new(
+        io::ErrorKind::NotConnected,
+        "the link isn't running (the Node stopped)",
+    )
 }
 
 fn not_started() -> io::Error {
@@ -71,7 +74,7 @@ impl LinkHandle {
     }
 
     /// Joins a site with an enrolment token (`IDNJ1-…`, idn-site-manager.md §SM.4.4),
-    /// as `POST /enrol`: refused (`PermissionDenied`) while the site lock holds this
+    /// as `POST /join`: refused (`PermissionDenied`) while the site lock holds this
     /// machine. Blocks until the Site Manager answered.
     pub fn enrol(&self, token: &str) -> io::Result<Status> {
         self.client()?.enrol(token)
@@ -167,13 +170,18 @@ impl LinkHandle {
     /// Opens a site service over the link (idn-link.md §L.9.3): raw bytes both ways until
     /// either side ends. `NotConnected` while the link is down; `NotFound`, no such
     /// service; `PermissionDenied`, refused (the machine's tags, too many streams);
-    /// `ConnectionRefused`, the service's target unreachable.
-    pub async fn open_stream(&self, service: &str) -> io::Result<idn_link::stream::LinkStream> {
+    /// `ConnectionRefused`, the service's target unreachable. Both sides send in `class`
+    /// (realtime before normal before bulk on the link).
+    pub async fn open_stream(
+        &self,
+        service: &str,
+        class: idn_link::stream::Class,
+    ) -> io::Result<idn_link::stream::LinkStream> {
         let client = self.client()?;
         let service = service.to_owned();
         // (On the link's runtime: the stream's idle timer is that runtime's.)
         crate::link::client::runtime()
-            .spawn(async move { client.open_stream(&service).await })
+            .spawn(async move { client.open_stream(&service, class).await })
             .await
             .map_err(io::Error::other)?
     }
@@ -181,12 +189,14 @@ impl LinkHandle {
     /// Serves `name` in-process (idn-link.md §L.9.3): each stream the site opens to it goes
     /// to `handler`, with the bytes and, for one relayed from another machine, who opened
     /// it ([`crate::link::streams::Incoming::from_machine`]). Kept while the link runs; the link
-    /// must have started (`NotConnected` until then).
+    /// must have started (`NotConnected` until then). Its side of each stream is sent in
+    /// `class`, unless the opener asked for another.
     pub fn serve_streams(
         &self,
         name: &str,
+        class: idn_link::stream::Class,
         handler: impl Fn(crate::link::streams::Incoming) + Send + Sync + 'static,
     ) -> io::Result<()> {
-        self.client()?.streams().serve(name, handler)
+        self.client()?.streams().serve(name, class, handler)
     }
 }

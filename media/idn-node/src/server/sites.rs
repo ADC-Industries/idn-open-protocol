@@ -304,7 +304,7 @@ impl NodeCore {
     }
 
     /// A slot's site has approved this machine (its certificate is there).
-    fn slot_joined(&self, slot: &str) -> bool {
+    pub(super) fn slot_joined(&self, slot: &str) -> bool {
         let d = self.slot_dir(slot);
         d.join("ca.crt").exists() && d.join("device.crt").exists()
     }
@@ -455,23 +455,22 @@ impl NodeCore {
                 // addresses, nothing uses them).
                 let has_link = crate::link::sites::has_link_file(&self.slot_dir(&slot))
                     || (link_runs
-                        && r.pushed.get(LINK_URLS).is_some_and(|v| !v.trim().is_empty()));
+                        && r.pushed
+                            .get(LINK_URLS)
+                            .is_some_and(|v| !v.trim().is_empty()));
                 RememberedSite {
                     via: match (!r.server.is_empty(), has_link) {
                         (true, true) => SiteVia::Both,
                         (false, true) => SiteVia::Link,
                         _ => SiteVia::Lan,
                     },
-                    link: link
-                        .as_ref()
-                        .filter(|l| active && l.slot == slot)
-                        .map(|l| {
-                            if l.connected {
-                                LinkConn::Connected
-                            } else {
-                                LinkConn::Connecting
-                            }
-                        }),
+                    link: link.as_ref().filter(|l| active && l.slot == slot).map(|l| {
+                        if l.connected {
+                            LinkConn::Connected
+                        } else {
+                            LinkConn::Connecting
+                        }
+                    }),
                     found: !r.id.is_empty() && found.contains(&r.id),
                     locked: active && locked,
                     joined: self.slot_joined(&slot),
@@ -1148,6 +1147,12 @@ impl crate::link::sites::SiteStore for NodeCore {
     fn keep_crl(&self, slot: &str, der: &[u8]) {
         if valid_slot(slot) && self.slot_dir(slot).is_dir() {
             crate::link::sites::write_crl(&self.slot_dir(slot), der);
+            // The membership of that slot (its programs' trust) takes it at once.
+            if self.member_slot(&self.settings()).as_deref() == Some(slot)
+                && let Some(e) = self.member.read_ok().enrollment.clone()
+            {
+                e.reload_crl();
+            }
         }
     }
 
@@ -1200,6 +1205,25 @@ impl crate::link::sites::SiteStore for NodeCore {
 
     fn set_link_state(&self, f: crate::link::sites::LinkState) {
         *self.link_state.lock_ok() = Some(f);
+    }
+
+    fn set_link_status(&self, f: crate::link::sites::LinkStatus) {
+        *self.link_status.lock_ok() = Some(f);
+    }
+
+    fn set_token_join(&self, f: crate::link::sites::TokenJoin) {
+        *self.token_join.lock_ok() = Some(f);
+    }
+
+    fn node_status(&self) -> Option<serde_json::Value> {
+        // (Made outside the lock: the status takes the Node's own.)
+        let f = self.status_json.lock_ok().clone()?;
+        Some(f())
+    }
+
+    fn join_by_code(&self, code: &str) -> io::Result<()> {
+        self.join_code(code)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
     }
 
     fn set_remote_support(&self, r: std::sync::Weak<crate::link::remote::Remote>) {
@@ -1326,10 +1350,48 @@ impl NodeCore {
         f()
     }
 
+    /// The link client's whole status (`link::client::Status` as JSON), null while the
+    /// link isn't running.
+    pub(crate) fn link_status(&self) -> serde_json::Value {
+        let f = self.link_status.lock_ok().clone();
+        f.and_then(|f| f()).unwrap_or_default()
+    }
+
+    /// Joins the site an `IDNJ1-…` token names, through the link (the one join, §N.46:
+    /// a join code goes to [`NodeCore::join_code`]).
+    pub(crate) fn join_token(&self, token: &str) -> Result<(), String> {
+        let f = self
+            .token_join
+            .lock_ok()
+            .clone()
+            .ok_or("the link isn't running: a token join needs it")?;
+        match f(token) {
+            Some(r) => r.map_err(|e| e.to_string()),
+            None => Err("the link isn't running: a token join needs it".into()),
+        }
+    }
+
+    /// Joins a site by a join code or an `IDNJ1-…` token, whichever `what` is.
+    pub(crate) fn join_any(&self, what: &str) -> Result<(), String> {
+        let what = what.trim();
+        if what.starts_with("IDNJ1-") {
+            self.join_token(what)
+        } else {
+            self.join_code(what)
+        }
+    }
+
+    /// Makes the status the panel gives the one the local API answers (the panel, as
+    /// it starts).
+    pub(crate) fn set_status_json(&self, f: StatusJson) {
+        *self.status_json.lock_ok() = Some(f);
+    }
+
     /// The link to the active site is connected now.
     pub(super) fn link_connected(&self, s: &Settings) -> bool {
         s.site.as_deref().is_some_and(|slot| {
-            self.link_now().is_some_and(|l| l.connected && l.slot == slot)
+            self.link_now()
+                .is_some_and(|l| l.connected && l.slot == slot)
         })
     }
 
@@ -1338,10 +1400,7 @@ impl NodeCore {
     /// opened with the certificate the token join brought (the same site CA): no request
     /// to join, nothing for the Site Manager to approve. The link stays as it is. Exactly
     /// one site found with the active site's id; true when it was taken.
-    pub(super) fn adopt_lan(
-        &self,
-        found: &[idn_open_protocol::discovery::site::SiteInfo],
-    ) -> bool {
+    pub(super) fn adopt_lan(&self, found: &[idn_open_protocol::discovery::site::SiteInfo]) -> bool {
         let _one_at_a_time = self.changing.lock_ok();
         let now = self.settings();
         if !self.link_only_site(&now) {
@@ -1369,7 +1428,9 @@ impl NodeCore {
         }
         let s = self.compose(&now, Some(&slot));
         if let Err(e) = self.put_settings(&now, s) {
-            self.log(&format!("sites: reaching {slot}'s site on the LAN too: {e}"));
+            self.log(&format!(
+                "sites: reaching {slot}'s site on the LAN too: {e}"
+            ));
             return false;
         }
         self.log(&format!(

@@ -3,13 +3,12 @@
 //! with the channels they are in; a handset's session kept through a dropped link (its
 //! sound queued) and resumed with its token; the SOS button.
 
-use super::{
-    FrameQueue, HandsetTag, Hub, Out, SLOTS, Sid, State, Who, is_dispatch, may, now_ms, send,
-};
+use super::{FrameQueue, HandsetTag, Hub, Out, Sid, State, Who, is_dispatch, may, now_ms, send};
 use crate::model::{Access, Driver, Handset, valid_name};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::hash::sha256_hex;
 use idn_open_protocol::random;
+use idn_open_protocol::trust::codes::{AddressFails, Reserved};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::IpAddr;
@@ -22,32 +21,36 @@ pub const CREDENTIAL_PREFIX: &str = "idnv1.";
 /// Handsets a site keeps at most.
 const MAX_HANDSETS: usize = 1000;
 
-/// Wrong enrolment codes in the last minute (§V.13.1): by address (IPv6 by its /64: one
-/// host has a whole one) and site-wide. Behind a tunnel every app shares the
-/// tunnel's address: the site-wide count is what holds there.
-#[derive(Default)]
+/// Wrong enrolment codes in the last minute (§V.13.1): by address (the one limiter of
+/// typed codes, [`AddressFails`]: IPv6 by its /64, as one host has a whole one) and
+/// site-wide. Behind a tunnel every app shares the tunnel's address: the site-wide count
+/// is what holds there. A try is counted before its code is checked (tries made at once
+/// can't pass the limit together) and taken back when it was right.
 pub(crate) struct EnrolTries {
-    by: HashMap<IpAddr, VecDeque<Instant>>,
+    by: AddressFails,
     all: VecDeque<Instant>,
     pruned: Option<Instant>,
 }
 
-const MINUTE: Duration = Duration::from_secs(60);
-
-/// The address a try is counted under.
-fn bucket(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(_) => ip,
-        IpAddr::V6(a) => match a.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => {
-                let mut seg = a.segments();
-                seg[4..].fill(0);
-                IpAddr::V6(std::net::Ipv6Addr::from(seg))
-            }
-        },
+impl Default for EnrolTries {
+    fn default() -> Self {
+        EnrolTries {
+            by: AddressFails::with_limits(1, MINUTE),
+            all: VecDeque::new(),
+            pruned: None,
+        }
     }
 }
+
+/// A try counted by [`EnrolTries::attempt`].
+pub(crate) struct EnrolTry {
+    at: Instant,
+    by: Reserved,
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+/// How often addresses with nothing in the last minute are forgotten.
+const PRUNE_EVERY: Duration = Duration::from_secs(10);
 
 fn forget_old(q: &mut VecDeque<Instant>, now: Instant) {
     while q.front().is_some_and(|t| now.duration_since(*t) > MINUTE) {
@@ -55,54 +58,48 @@ fn forget_old(q: &mut VecDeque<Instant>, now: Instant) {
     }
 }
 
+/// Unix seconds now, as [`AddressFails`] counts.
+fn now_s() -> u64 {
+    (now_ms() / 1000).max(0) as u64
+}
+
 impl EnrolTries {
     /// Whether `ip` may try a code now (fewer than `per_ip` wrong from its address and
     /// `all` site-wide this minute): the try's mark when it may, counted as wrong until
     /// [`Self::succeeded`] takes that mark back.
-    pub fn attempt(&mut self, ip: IpAddr, per_ip: u32, all: u32) -> Option<Instant> {
+    pub fn attempt(&mut self, ip: IpAddr, per_ip: u32, all: u32) -> Option<EnrolTry> {
         let now = Instant::now();
         forget_old(&mut self.all, now);
-        let q = self.by.entry(bucket(ip)).or_default();
-        forget_old(q, now);
-        if q.len() >= per_ip as usize || self.all.len() >= all as usize {
+        if self.all.len() >= all as usize {
             return None;
         }
-        q.push_back(now);
+        self.by.set_limits(per_ip as usize, MINUTE);
+        let by = self.by.reserve(ip, now_s()).ok()?;
         self.all.push_back(now);
-        Some(now)
+        Some(EnrolTry { at: now, by })
     }
 
-    /// The try marked `at` was right: that one try isn't counted (the address's other
-    /// wrong ones, and other addresses', still are).
-    pub fn succeeded(&mut self, ip: IpAddr, at: Instant) {
-        let bucket = bucket(ip);
-        if let Some(q) = self.by.get_mut(&bucket) {
-            if let Some(i) = q.iter().rposition(|t| *t == at) {
-                q.remove(i);
-            }
-            if q.is_empty() {
-                self.by.remove(&bucket);
-            }
-        }
-        if let Some(i) = self.all.iter().rposition(|t| *t == at) {
+    /// The try `t` was right: that one try isn't counted (the address's other wrong ones,
+    /// and other addresses', still are).
+    pub fn succeeded(&mut self, t: EnrolTry) {
+        self.by.settle(t.by);
+        if let Some(i) = self.all.iter().rposition(|x| *x == t.at) {
             self.all.remove(i);
         }
     }
 
-    /// Addresses with nothing in the last minute forgotten (from the tick, every 10 s).
+    /// Addresses with nothing in the last minute forgotten (from the tick, every
+    /// [`PRUNE_EVERY`]).
     pub fn prune(&mut self) {
         let now = Instant::now();
         if self
             .pruned
-            .is_some_and(|t| now.duration_since(t) < Duration::from_secs(10))
+            .is_some_and(|t| now.duration_since(t) < PRUNE_EVERY)
         {
             return;
         }
         self.pruned = Some(now);
-        self.by.retain(|_, q| {
-            forget_old(q, now);
-            !q.is_empty()
-        });
+        self.by.prune(now_s());
         forget_old(&mut self.all, now);
     }
 }
@@ -165,22 +162,16 @@ fn new_code(len: usize) -> String {
 
 /// A session's resume token (§V.13).
 pub(crate) fn resume_token() -> String {
-    let b = random::secure_random::<24>();
-    data_encoding::BASE32_NOPAD.encode(&b).to_lowercase()
+    random::token_b32(24)
 }
 
 fn new_id() -> String {
-    let b = random::secure_random::<5>();
-    format!("h{}", data_encoding::BASE32_NOPAD.encode(&b).to_lowercase())
+    format!("h{}", random::token_b32(5))
 }
 
 /// A credential: the handset's id (to find it) and 256 secret bits.
 fn new_credential(id: &str) -> String {
-    let b = random::secure_random::<32>();
-    format!(
-        "{CREDENTIAL_PREFIX}{id}.{}",
-        data_encoding::BASE32_NOPAD.encode(&b).to_lowercase()
-    )
+    format!("{CREDENTIAL_PREFIX}{id}.{}", random::token_b32(32))
 }
 
 impl Hub {
@@ -559,11 +550,6 @@ impl Hub {
             send(s, json!({"t": "rejoined", "channels": rejoined}));
         }
         drop(st);
-        if let Some(r) = self.rtc() {
-            for o in older {
-                r.forget(o);
-            }
-        }
     }
 
     /// A handset's connection back with a resume token (§V.13.6): its session — identity,
@@ -628,8 +614,7 @@ impl Hub {
         s.tx = tx;
         s.conn += 1;
         s.away = None;
-        s.rtc = false;
-        s.slots = [None; SLOTS];
+        s.datagram = None;
         let frames = Arc::new(FrameQueue::take_from(&s.frames, have));
         s.frames = frames.clone();
         // The token it came with is the one it is known to have; those sent after it
@@ -662,9 +647,6 @@ impl Hub {
         }
         self.broadcast_presence(&st);
         drop(st);
-        if let Some(r) = self.rtc() {
-            r.forget(sid);
-        }
         Some((sid, frames, generation))
     }
 
@@ -696,15 +678,11 @@ impl Hub {
             }
             if let Some(s) = st.sessions.get_mut(&sid) {
                 s.away = Some(Instant::now());
-                s.rtc = false;
-                s.slots = [None; SLOTS];
+                s.datagram = None;
             }
             self.broadcast_presence(&st);
         }
         drop(st);
-        if let Some(r) = self.rtc() {
-            r.forget(sid);
-        }
     }
 
     /// Ends every session of handset `id` at once (revoked, removed, a new credential).
@@ -718,11 +696,6 @@ impl Hub {
             self.drop_session_locked(&mut st, s);
         }
         drop(st);
-        if let Some(r) = self.rtc() {
-            for s in ids {
-                r.forget(s);
-            }
-        }
     }
 
     /// Every connected driver's assigned channels found again (a channel renamed, made,
@@ -823,11 +796,7 @@ impl Hub {
                 // A password channel stays only for the same person, and only one they
                 // entered with its password (not one their assignment put them in).
                 let typed = same_person && !st.sessions[&sid].by_driver.contains(&c);
-                match st
-                    .channels
-                    .get(&c)
-                    .and_then(|ch| may(&who, ch, typed))
-                {
+                match st.channels.get(&c).and_then(|ch| may(&who, ch, typed)) {
                     None => self.leave_locked(&mut st, sid, c, "driver changed"),
                     Some(talk) => {
                         if let Some(s) = st.sessions.get_mut(&sid) {

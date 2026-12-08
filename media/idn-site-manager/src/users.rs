@@ -109,7 +109,13 @@ impl Users {
     /// password's file), for IDN Voice's password stamp: its logins and sessions end when
     /// it changes.
     pub(crate) fn password_hash(&self, name: &str) -> Option<String> {
-        Some(self.load_or_none().get(name)?.get("hash")?.as_str()?.to_owned())
+        Some(
+            self.load_or_none()
+                .get(name)?
+                .get("hash")?
+                .as_str()?
+                .to_owned(),
+        )
     }
 
     /// Checks a login (`name` empty or `admin`: the site password, whose hash is given).
@@ -358,6 +364,75 @@ pub fn capabilities(role: Role) -> (Vec<&'static str>, Value) {
         }
     }
     (all, Value::Object(limited))
+}
+
+/// Adds or changes a site user (§SM.3.1), the one way every path does it (the LAN API,
+/// the link API, a host): the tokens issued until now under the name withdrawn first, on
+/// every machine (§SM.3.5; a new user's too: tokens a host issued earlier under that name
+/// would otherwise sign in as the new user), then the user saved. No password, or an empty
+/// one, keeps theirs; no role keeps theirs (a new user: a viewer). The withdrawal not
+/// written: an error, nothing changed. `Ok(true)`: the user existed (their sessions are
+/// the caller's to end).
+pub(crate) fn set_user(
+    a: &idn_open_protocol::trust::Authority,
+    dir: &Path,
+    users: &Users,
+    name: &str,
+    password: Option<&str>,
+    role: Option<Role>,
+) -> io::Result<bool> {
+    let name = name.trim();
+    if name.is_empty() || name == ADMIN {
+        // (As the users' own check says it, before anyone's tokens are touched.)
+        return users.set(name, password, role).map(|()| false);
+    }
+    let existed = users.try_role(name)?.is_some();
+    let withdrawn = if existed {
+        crate::tokens::withdraw_on(a, dir, name)
+    } else {
+        crate::tokens::withdraw_for_new_user(a, dir, name)
+    };
+    withdrawn.map_err(|e| {
+        io::Error::other(format!("{name}'s tokens not withdrawn ({e}): not changed"))
+    })?;
+    users.set(name, password, role)?;
+    Ok(existed)
+}
+
+/// Removes a site user; `false` if there was none (or the built-in administrator, no
+/// listed user). Their tokens are withdrawn first: when that can't be written, an error
+/// and the user kept (else their tokens would go on as a host's name's, §SM.3.5).
+pub(crate) fn remove_user(
+    a: &idn_open_protocol::trust::Authority,
+    dir: &Path,
+    users: &Users,
+    name: &str,
+) -> io::Result<bool> {
+    let name = name.trim();
+    if name == ADMIN || users.try_role(name)?.is_none() {
+        return Ok(false);
+    }
+    crate::tokens::withdraw_on(a, dir, name).map_err(|e| {
+        io::Error::other(format!("{name}'s tokens not withdrawn ({e}): not removed"))
+    })?;
+    users.remove(name)
+}
+
+/// Sets the site password (the built-in administrator's, §SM.3.1), the one way every path
+/// does it: saved, then the administrator's engine tokens withdrawn (§SM.3.5). The
+/// withdrawal not written: an error (the password is changed; the old tokens still hold).
+/// Ending the sessions is the caller's.
+pub(crate) fn set_site_password(
+    a: &idn_open_protocol::trust::Authority,
+    dir: &Path,
+    password: &str,
+) -> io::Result<()> {
+    crate::set_password(dir, password)?;
+    crate::tokens::withdraw_on(a, dir, ADMIN).map_err(|e| {
+        io::Error::other(format!(
+            "the site password is changed, but the administrator's tokens weren't withdrawn: {e}"
+        ))
+    })
 }
 
 /// An apply (idn-site-manager.md §SM.5.1) that only switches routers.

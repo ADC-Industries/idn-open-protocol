@@ -2,6 +2,7 @@
 //! block, with no network in it, so it can be tested and embedded on its own.
 
 use crate::dsp::{DeEss, Dynamics, Filter, KeyFilter, Meter, Shape, SlopeFilter, db};
+use idn_iem::levels::pan_law;
 use idn_plugin_host::protocol::ChainAudio;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

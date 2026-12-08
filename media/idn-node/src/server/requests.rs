@@ -62,11 +62,20 @@ const REQUESTS: &[Request] = &[
     // file can go to (§N.25).
     Request { name: "media", access: Open, run: NodeCore::req_media },
     Request { name: "media_send", access: Approved, run: NodeCore::req_media_send },
+    // The media folder's index changed by a program here (IDN Data: titles, moves,
+    // deletes into the trash, uploads; §N.26).
+    Request { name: "library", access: Approved, run: NodeCore::req_library },
     // The machine, its identity and its site.
     Request { name: "identity", access: Open, run: NodeCore::req_identity },
     Request { name: "clock", access: Open, run: NodeCore::req_clock },
     Request { name: "sign", access: Approved, run: NodeCore::req_sign },
     Request { name: "options", access: Open, run: NodeCore::req_options },
+    // The site's remote.unattended for this machine, either way it reaches it (§N.48.3):
+    // the screen sharer's check before control without asking.
+    Request { name: "remote_unattended", access: Open, run: NodeCore::req_remote_unattended },
+    // A direct link to a source on another machine of the site (idn-link.md §L.4.6): the
+    // site link's remote end, for full quality when a hole can be punched.
+    Request { name: "direct_path", access: Approved, run: NodeCore::req_direct_path },
     Request { name: "update_check", access: Open, run: NodeCore::req_update_check },
     Request { name: "site_transmitters", access: Open, run: NodeCore::req_site_transmitters },
     Request { name: "directory", access: Approved, run: NodeCore::req_directory },
@@ -229,6 +238,26 @@ impl NodeCore {
         e
     }
 
+    /// The media folder's index, for a program on this machine (IDN Data, §N.26):
+    /// `<library json="{op, …}"/>` → `<ok json="…"/>` (`LibraryServer::local`: rescan,
+    /// set, move, delete, import).
+    fn req_library(&self, rq: &Req<'_>) -> Element {
+        let v: serde_json::Value = match serde_json::from_str(rq.m.attr("json").unwrap_or("")) {
+            Ok(v) => v,
+            Err(e) => return rq.error("bad", &format!("json: {e}")),
+        };
+        let Some(index) = self.media.index() else {
+            return rq.error(
+                "failed",
+                "the media folder's index can't be opened (the Node's log says why)",
+            );
+        };
+        match index.local(&v) {
+            Ok(r) => rq.ok().with_attr("json", &r.to_string()),
+            Err(e) => rq.error("bad", &e),
+        }
+    }
+
     /// Sends a file of the media folder to a machine of the site (by fingerprint
     /// or name), whose Node keeps it in its own media folder.
     fn req_media_send(&self, rq: &Req<'_>) -> Element {
@@ -340,6 +369,56 @@ impl NodeCore {
     fn req_options(&self, rq: &Req<'_>) -> Element {
         let o = self.enrollment().map(|e| e.options()).unwrap_or_default();
         o.to_element().with_attr("id", &rq.id)
+    }
+
+    /// `<remote_unattended on="true|false"/>`: whether the site lets remote control start
+    /// here without asking (idn-site-manager.md §SM.10.2): pushed over the link
+    /// (`remote_unattended`), or the site's options on the LAN (this machine's own over
+    /// the site's); off when neither says on.
+    fn req_remote_unattended(&self, rq: &Req<'_>) -> Element {
+        let linked = self
+            .remote_support
+            .lock_ok()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|r| r.unattended());
+        let lan = self.enrollment().is_some_and(|e| {
+            e.options()
+                .for_device(&e.fingerprint())
+                .bool(idn_open_protocol::remote::UNATTENDED_OPTION)
+                .unwrap_or(false)
+        });
+        Element::new("remote_unattended")
+            .with_attr("id", &rq.id)
+            .with_attr("on", if linked || lan { "true" } else { "false" })
+    }
+
+    /// `<direct_path to="IP:port"/>`: a port on this machine carrying the source at `to`
+    /// on another machine of the site directly, answered `<direct_path id to addr
+    /// worked="true|false" error/>` (asked again: the same port, and how its paths went).
+    fn req_direct_path(&self, rq: &Req<'_>) -> Element {
+        let Some(to) = rq
+            .m
+            .attr("to")
+            .and_then(|t| t.parse::<std::net::SocketAddr>().ok())
+        else {
+            return rq.error("bad", "to: the source's IP:port");
+        };
+        match crate::link::direct::open(to) {
+            Ok(addr) => {
+                let (worked, error) = crate::link::direct::state(to).unwrap_or((false, None));
+                let mut e = Element::new("direct_path")
+                    .with_attr("id", &rq.id)
+                    .with_attr("to", &to.to_string())
+                    .with_attr("addr", &addr.to_string())
+                    .with_attr("worked", if worked { "true" } else { "false" });
+                if let Some(error) = error {
+                    e = e.with_attr("error", &error);
+                }
+                e
+            }
+            Err(e) => rq.error("state", &e.to_string()),
+        }
     }
 
     /// Ask the site for its newest release for this machine now (§N.42).
@@ -636,6 +715,7 @@ mod tests {
             "audio_apps",
             "crash",
             "data_panel",
+            "direct_path",
             "directory",
             "displays",
             "encoders",
@@ -645,6 +725,7 @@ mod tests {
             "key_request",
             "key_used",
             "key_withdraw",
+            "library",
             "log",
             "log_file",
             "media_send",

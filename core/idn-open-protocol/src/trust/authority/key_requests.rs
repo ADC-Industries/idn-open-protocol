@@ -15,17 +15,12 @@ pub const KEY_REQUEST_LIFE: Duration = Duration::from_secs(600);
 const MAX_WAITING: usize = 64;
 const MAX_PER_CONNECTION: usize = 8;
 
-/// How long a relay's pairing code lasts; and how many wrong tries burn it.
-pub const PAIRING_CODE_LIFE: Duration = Duration::from_secs(300);
-const PAIRING_CODE_TRIES: u32 = 5;
+/// How long a relay's pairing code lasts: a join code's ([`crate::trust::codes`], whose
+/// codes these are: six digits, burned after five wrong tries).
+pub const PAIRING_CODE_LIFE: Duration = crate::trust::codes::CODE_LIFE;
 
 /// A relay's pairing code, as the authority holds it.
-#[derive(Debug, Clone)]
-pub(crate) struct PairingCode {
-    code: String,
-    until: Instant,
-    wrong: u32,
-}
+pub(crate) type PairingCode = crate::trust::codes::OneTimeCode;
 
 /// A relayed request waiting, as the authority holds it.
 #[derive(Debug, Clone)]
@@ -246,27 +241,19 @@ impl Authority {
     /// relay whose clock differs from this machine's counts down from that).
     pub fn pairing_code_left(&self, fingerprint: &str) -> (String, u64, u64) {
         let mut st = self.0.state.lock_ok();
-        let now = Instant::now();
+        let now = idn_common::epoch::millis();
         let life = st.pairing_code_life;
         let fresh = st
             .pairing_codes
             .get(fingerprint)
-            .is_none_or(|c| c.until <= now || c.wrong >= PAIRING_CODE_TRIES);
+            .is_none_or(|c| !c.live(now));
         if fresh {
-            st.pairing_codes.insert(
-                fingerprint.to_owned(),
-                PairingCode {
-                    // (Every code as likely: `% 1_000_000` on a random u32 made the low
-                    // ones a little more likely.)
-                    code: crate::random::code_digits(6),
-                    until: now + life,
-                    wrong: 0,
-                },
-            );
+            st.pairing_codes
+                .insert(fingerprint.to_owned(), PairingCode::new(now, life));
         }
         let c = &st.pairing_codes[fingerprint];
-        let left = c.until.saturating_duration_since(now).as_secs();
-        (c.code.clone(), idn_common::epoch::secs() + left, left)
+        let left = c.expires_ms.saturating_sub(now) / 1000;
+        (c.code.clone(), c.expires_ms / 1000, left)
     }
 
     /// How long a pairing code lasts (tests: shorter than [`PAIRING_CODE_LIFE`]).
@@ -280,18 +267,13 @@ impl Authority {
     fn pairing_code_matches(&self, fingerprint: &str, typed: &str) -> bool {
         let typed: String = typed.chars().filter(char::is_ascii_digit).collect();
         let mut st = self.0.state.lock_ok();
-        let now = Instant::now();
+        let now = idn_common::epoch::millis();
         let Some(c) = st.pairing_codes.get_mut(fingerprint) else {
             return false;
         };
-        if c.until <= now || c.wrong >= PAIRING_CODE_TRIES {
-            return false;
-        }
-        let right = super::proto::same_code(&typed, &c.code);
+        let right = c.check(&typed, now);
         if right {
             st.pairing_codes.remove(fingerprint);
-        } else {
-            c.wrong += 1;
         }
         right
     }

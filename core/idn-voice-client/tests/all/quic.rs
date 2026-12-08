@@ -196,7 +196,7 @@ async fn serve(
         "link": {"ping_s": 1, "idle_timeout_s": 30, "resume_s": 120,
                  "jitter_start_ms": 60, "jitter_max_ms": 2000, "quic": quic,
                  "link_connect_ms": 2000, "link_retry_s": 60, "link_keepalive_ms": 5000},
-        "media": "websocket", "resume": "fake-token",
+        "resume": "fake-token",
         "resumed": auth["resume"].is_string(),
     });
     if !write(&mut send, 0, hello.to_string().as_bytes()).await {
@@ -212,7 +212,7 @@ async fn serve(
                 let v: Value = serde_json::from_slice(&b).unwrap();
                 let reply = match (v["t"].as_str(), v["on"].as_bool()) {
                     (Some("ping"), _) => json!({"t": "pong"}),
-                    (Some("talk"), Some(true)) => json!({"t": "talking", "on": true}),
+                    (Some("talk"), Some(true)) => json!({"t": "talking", "on": true, "n": v["n"]}),
                     (Some("talk"), _) => json!({"t": "talking", "on": false, "why": "released"}),
                     _ => continue,
                 };

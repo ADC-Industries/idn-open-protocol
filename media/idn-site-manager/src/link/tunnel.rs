@@ -1,22 +1,17 @@
 //! A Cloudflare Tunnel run by the Site Manager (idn-site-manager.md §SM.17, part 4):
-//! `cloudflared` (installed separately) started, kept running and ended with it, its
-//! address added to the ones machines are given (idn-link.md §L.4.5).
+//! `cloudflared` (installed separately) started, kept running by the shared rules
+//! (`idn_common::supervisor::Keeper`) and ended with it, its address added to the ones
+//! machines are given (idn-link.md §L.4.5).
 
+use idn_common::supervisor::{ChildSpec, Event, Keeper};
 use idn_common::sync::LockOk as _;
 use serde::Serialize;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
 
-/// After an exit: the first wait, doubling to the last; back to the first after a run
-/// this long.
-const RESTART_FIRST: Duration = Duration::from_secs(2);
-const RESTART_MAX: Duration = Duration::from_secs(60);
-const RAN_WELL: Duration = Duration::from_secs(60);
 /// The program not found: looked for again this often.
 const LOOK_AGAIN: Duration = Duration::from_secs(60);
 /// cloudflared's own error lines: at most one to the log this often.
@@ -87,7 +82,7 @@ impl Settings {
         )
     }
 
-    fn parse(
+    pub(crate) fn parse(
         mode: Option<&str>,
         token: Option<&str>,
         host: Option<&str>,
@@ -248,7 +243,7 @@ fn find_program(s: &Settings) -> Option<PathBuf> {
     dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
 }
 
-/// The tunnel's state for the API (`GET /api/site`, `tunnel`).
+/// The tunnel's state for the API (`GET /api/reach`, `tunnel`).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Status {
     pub mode: String,
@@ -262,13 +257,23 @@ pub struct Status {
     pub error: Option<String>,
 }
 
-/// Runs the tunnel until the task is ended (cloudflared ends with it: killed when its
-/// handle drops). `on_address`: the link's address through it, when it is known or
-/// changes.
+/// One run of cloudflared, as its lines are read.
+struct RunNow {
+    /// It was started before (the next start is a restart).
+    started_once: bool,
+    /// A quick tunnel's name may still come: the first banner only, and only before the
+    /// first registered connection (a later line naming an address isn't the tunnel's).
+    may_name: bool,
+    /// When an error line last went to the log.
+    last_err: Option<Instant>,
+}
+
+/// Runs the tunnel until the task is ended (cloudflared ends with it: its keeper dropped).
+/// `on_address`: the link's address through it, when it is known or changes.
 pub(crate) async fn run(
     s: Settings,
     status: Arc<Mutex<Option<Status>>>,
-    on_address: impl Fn(String) + Send + Sync,
+    on_address: impl Fn(String) + Send + Sync + 'static,
 ) {
     let fixed = match &s.mode {
         Mode::Token { host: Some(h), .. } => Some(link_url(h)),
@@ -282,181 +287,111 @@ pub(crate) async fn run(
     if let Some(a) = &fixed {
         on_address(a.clone());
     }
-    let set = |f: &mut dyn FnMut(&mut Status)| {
-        let mut st = status.lock_ok();
-        f(st.get_or_insert_with(Status::default));
-    };
-    let mut wait = RESTART_FIRST;
-    let mut said_missing = false;
-    let mut started_once = false;
-    loop {
-        let Some(prog) = find_program(&s) else {
-            let why = match &s.program {
-                Some(p) => format!("cloudflared not found at {} (IDN_CLOUDFLARED)", p.display()),
-                None => "cloudflared not found: install it, or set IDN_CLOUDFLARED to it".to_owned(),
-            };
-            if !said_missing {
-                idn_open_protocol::log::log(&format!("tunnel: {why}"));
-                said_missing = true;
-            }
-            set(&mut |st| {
-                st.connected = false;
-                st.error = Some(why.clone());
-            });
-            tokio::time::sleep(LOOK_AGAIN).await;
-            continue;
-        };
-        said_missing = false;
-        if started_once {
-            set(&mut |st| st.restarts += 1);
+    let set = {
+        let status = status.clone();
+        move |f: &mut dyn FnMut(&mut Status)| {
+            let mut st = status.lock_ok();
+            f(st.get_or_insert_with(Status::default));
         }
-        started_once = true;
-        let began = Instant::now();
-        let ended = run_once(&s, &prog, &set, &on_address).await;
+    };
+    let mut said_missing = false;
+    let prog = loop {
+        if let Some(p) = find_program(&s) {
+            break p;
+        }
+        let why = match &s.program {
+            Some(p) => format!("cloudflared not found at {} (IDN_CLOUDFLARED)", p.display()),
+            None => "cloudflared not found: install it, or set IDN_CLOUDFLARED to it".to_owned(),
+        };
+        if !said_missing {
+            idn_open_protocol::log::log(&format!("tunnel: {why}"));
+            said_missing = true;
+        }
         set(&mut |st| {
             st.connected = false;
-            st.error = Some(ended.clone());
+            st.error = Some(why.clone());
         });
-        idn_open_protocol::log::log(&format!("tunnel: {ended}"));
-        if began.elapsed() >= RAN_WELL {
-            wait = RESTART_FIRST;
-        }
-        tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(RESTART_MAX);
-    }
-}
-
-/// The longest line kept of cloudflared's output (the rest of a longer one dropped).
-const LINE_MAX: usize = 4096;
-
-/// Reads one of cloudflared's outputs to its end, a line at a time (bytes that aren't
-/// UTF-8 replaced), each sent on; never stops reading before the end, so cloudflared
-/// never blocks on a full pipe (lines nobody takes any more are dropped).
-async fn drain(out: impl tokio::io::AsyncRead + Unpin, tx: tokio::sync::mpsc::Sender<String>) {
-    let mut r = BufReader::new(out);
-    let mut buf = Vec::new();
-    let mut errors = 0u32;
-    loop {
-        buf.clear();
-        match r.read_until(b'\n', &mut buf).await {
-            Ok(0) => return,
-            Ok(_) => {
-                buf.truncate(LINE_MAX);
-                let l = String::from_utf8_lossy(&buf);
-                let l = l.trim_end_matches(['\r', '\n']).to_owned();
-                if !tx.is_closed() {
-                    let _ = tx.send(l).await;
-                }
-            }
-            // A read error: tried again after a moment (the pipe's end is `Ok(0)`), not
-            // for ever.
-            Err(_) => {
-                errors += 1;
-                if errors > 100 {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-        }
-        errors = 0;
-    }
-}
-
-/// One run of cloudflared, to its end; says how it ended.
-async fn run_once(
-    s: &Settings,
-    prog: &Path,
-    set: &impl Fn(&mut dyn FnMut(&mut Status)),
-    on_address: &(impl Fn(String) + Send + Sync),
-) -> String {
-    let (args, env) = command(s);
-    let mut cmd = tokio::process::Command::new(prog);
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    // The Site Manager's own secrets aren't cloudflared's business.
-    for (k, _) in std::env::vars_os() {
-        if k.to_string_lossy().starts_with("IDN_") {
-            cmd.env_remove(&k);
-        }
-    }
-    cmd.env_remove("TUNNEL_TOKEN");
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    #[cfg(windows)]
-    {
-        // No console window for it.
-        cmd.creation_flags(0x0800_0000);
-    }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return format!("cloudflared ({}) didn't start: {e}", prog.display()),
+        tokio::time::sleep(LOOK_AGAIN).await;
     };
-    idn_open_protocol::log::log(&format!(
-        "tunnel: cloudflared started ({} tunnel)",
-        s.mode.name()
-    ));
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
-    for out in [
-        child.stdout.take().map(|o| Box::new(o) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
-        child.stderr.take().map(|o| Box::new(o) as Box<dyn tokio::io::AsyncRead + Send + Unpin>),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let tx = tx.clone();
-        tokio::spawn(drain(out, tx));
+    let (args, env) = command(&s);
+    // The Site Manager's own secrets aren't cloudflared's business: no `IDN_*`, and its
+    // token only when it is this tunnel's.
+    let mut spec = ChildSpec::new(prog)
+        .args(args)
+        .foreign()
+        .env_remove("TUNNEL_TOKEN");
+    for (k, v) in &env {
+        spec = spec.env(k, v);
     }
-    drop(tx);
-    let mut last_err: Option<Instant> = None;
-    // A quick tunnel's name: the first banner only, and only before the first registered
-    // connection (a later line naming an address isn't the tunnel's).
-    let mut may_name = matches!(s.mode, Mode::Quick);
-    while let Some(line) = rx.recv().await {
-        if may_name
-            && let Some(host) = quick_name(&line)
-        {
-            may_name = false;
-            let a = link_url(&host);
-            let new = {
-                let mut st = None;
+    let quick = matches!(s.mode, Mode::Quick);
+    let mode = s.mode.name();
+    let run = Mutex::new(RunNow {
+        started_once: false,
+        may_name: quick,
+        last_err: None,
+    });
+    let spec = spec.watch(move |_, e| match e {
+        Event::Started => {
+            let again = {
+                let mut r = run.lock_ok();
+                r.may_name = quick;
+                std::mem::replace(&mut r.started_once, true)
+            };
+            if again {
+                set(&mut |st| st.restarts += 1);
+            }
+            idn_open_protocol::log::log(&format!("tunnel: cloudflared started ({mode} tunnel)"));
+        }
+        Event::Line { text: line, .. } => {
+            let name = {
+                let mut r = run.lock_ok();
+                let n = if r.may_name { quick_name(line) } else { None };
+                if n.is_some() || connected_line(line) {
+                    r.may_name = false;
+                }
+                n
+            };
+            if let Some(host) = name {
+                let a = link_url(&host);
+                let mut new = true;
                 set(&mut |x| {
-                    st = Some(x.address.as_deref() != Some(a.as_str()));
+                    new = x.address.as_deref() != Some(a.as_str());
                     x.address = Some(a.clone());
                     x.connected = true;
                     x.error = None;
                 });
-                st.unwrap_or(true)
-            };
-            if new {
-                idn_open_protocol::log::log(&format!("tunnel: machines reach it at {a}"));
-                on_address(a);
+                if new {
+                    idn_open_protocol::log::log(&format!("tunnel: machines reach it at {a}"));
+                    on_address(a);
+                }
+            }
+            if connected_line(line) {
+                set(&mut |x| {
+                    x.connected = true;
+                    x.error = None;
+                });
+            }
+            if error_line(line) {
+                let l = line.chars().take(200).collect::<String>();
+                set(&mut |x| x.error = Some(l.clone()));
+                let mut r = run.lock_ok();
+                if r.last_err.is_none_or(|t| t.elapsed() >= ERR_EVERY) {
+                    idn_open_protocol::log::log(&format!("tunnel: cloudflared: {l}"));
+                    r.last_err = Some(Instant::now());
+                }
             }
         }
-        if connected_line(&line) {
-            may_name = false;
-            set(&mut |x| {
-                x.connected = true;
-                x.error = None;
+        Event::Ended { why } => {
+            let why = format!("cloudflared {why}");
+            set(&mut |st| {
+                st.connected = false;
+                st.error = Some(why.clone());
             });
+            idn_open_protocol::log::log(&format!("tunnel: {why}"));
         }
-        if error_line(&line) {
-            let l = line.chars().take(200).collect::<String>();
-            set(&mut |x| x.error = Some(l.clone()));
-            if last_err.is_none_or(|t| t.elapsed() >= ERR_EVERY) {
-                idn_open_protocol::log::log(&format!("tunnel: cloudflared: {l}"));
-                last_err = Some(Instant::now());
-            }
-        }
-    }
-    match child.wait().await {
-        Ok(st) => format!("cloudflared ended ({st})"),
-        Err(e) => format!("cloudflared: {e}"),
-    }
+    });
+    let _keeper = Keeper::start(spec);
+    std::future::pending::<()>().await;
 }
 
 #[cfg(test)]
@@ -469,9 +404,15 @@ mod tests {
 
     #[test]
     fn settings_are_read_and_checked() {
-        assert!(Settings::parse(None, None, None, None, "0.0.0.0:8080").unwrap().is_none());
+        assert!(
+            Settings::parse(None, None, None, None, "0.0.0.0:8080")
+                .unwrap()
+                .is_none()
+        );
         assert!(parse("off", None, None).unwrap().is_none());
-        let s = parse("token", Some("eyJ-secret"), Some("IDN.Example.org")).unwrap().unwrap();
+        let s = parse("token", Some("eyJ-secret"), Some("IDN.Example.org"))
+            .unwrap()
+            .unwrap();
         assert!(matches!(&s.mode, Mode::Token { host: Some(h), .. } if h == "idn.example.org"));
         assert!(!format!("{s:?}").contains("eyJ"), "the token isn't shown");
         assert!(parse("token", None, None).is_err());
@@ -479,9 +420,13 @@ mod tests {
         assert!(parse("sometimes", None, None).is_err());
         let q = parse("quick", None, None).unwrap().unwrap();
         assert_eq!(q.target, "http://127.0.0.1:8080");
-        let q = Settings::parse(Some("quick"), None, None, None, "[::]:9000").unwrap().unwrap();
+        let q = Settings::parse(Some("quick"), None, None, None, "[::]:9000")
+            .unwrap()
+            .unwrap();
         assert_eq!(q.target, "http://[::1]:9000");
-        let q = Settings::parse(Some("quick"), None, None, None, "10.1.2.3:80").unwrap().unwrap();
+        let q = Settings::parse(Some("quick"), None, None, None, "10.1.2.3:80")
+            .unwrap()
+            .unwrap();
         assert_eq!(q.target, "http://10.1.2.3:80");
     }
 
@@ -493,27 +438,64 @@ mod tests {
         assert!(!args.iter().any(|a| a.contains("eyJ")));
         assert_eq!(env, [("TUNNEL_TOKEN".to_owned(), "eyJ-secret".to_owned())]);
         let (args, env) = command(&parse("quick", None, None).unwrap().unwrap());
-        assert_eq!(args, ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8080"]);
+        assert_eq!(
+            args,
+            [
+                "tunnel",
+                "--no-autoupdate",
+                "--url",
+                "http://127.0.0.1:8080"
+            ]
+        );
         assert!(env.is_empty());
     }
 
     #[test]
     fn a_quick_tunnels_name_is_read_from_its_output() {
         let l = "2026-12-05T10:00:00Z INF |  https://brave-lion-sea-moon.trycloudflare.com                    |";
-        assert_eq!(quick_name(l).as_deref(), Some("brave-lion-sea-moon.trycloudflare.com"));
-        assert_eq!(quick_name("INF Requesting new quick Tunnel on trycloudflare.com..."), None);
-        assert_eq!(quick_name("INF see https://developers.cloudflare.com/x"), None);
-        assert_eq!(quick_name("ERR https://api.trycloudflare.com/tunnel failed"), None);
+        assert_eq!(
+            quick_name(l).as_deref(),
+            Some("brave-lion-sea-moon.trycloudflare.com")
+        );
+        assert_eq!(
+            quick_name("INF Requesting new quick Tunnel on trycloudflare.com..."),
+            None
+        );
+        assert_eq!(
+            quick_name("INF see https://developers.cloudflare.com/x"),
+            None
+        );
+        assert_eq!(
+            quick_name("ERR https://api.trycloudflare.com/tunnel failed"),
+            None
+        );
         // Only the banner form: an address elsewhere in a line (an error, a request's
         // path) is never the tunnel's name.
-        assert_eq!(quick_name("ERR request to https://evil-x.trycloudflare.com failed"), None);
-        assert_eq!(quick_name("INF |  https://a.trycloudflare.com/https://b.trycloudflare.com  |"), None);
+        assert_eq!(
+            quick_name("ERR request to https://evil-x.trycloudflare.com failed"),
+            None
+        );
+        assert_eq!(
+            quick_name("INF |  https://a.trycloudflare.com/https://b.trycloudflare.com  |"),
+            None
+        );
         assert_eq!(quick_name("INF |  https://evil.example.org  |"), None);
-        assert_eq!(quick_name("INF |  https://x.trycloudflare.com.evil.org  |"), None);
-        assert_eq!(quick_name("INF |  https://bad_name.trycloudflare.com  |"), None);
+        assert_eq!(
+            quick_name("INF |  https://x.trycloudflare.com.evil.org  |"),
+            None
+        );
+        assert_eq!(
+            quick_name("INF |  https://bad_name.trycloudflare.com  |"),
+            None
+        );
         assert_eq!(quick_name("INF |  http://plain.trycloudflare.com  |"), None);
-        assert_eq!(quick_name("|  https://Upper-Case.trycloudflare.com/  |\r").as_deref(), Some("upper-case.trycloudflare.com"));
-        assert!(connected_line("2026-12-05T10:00:01Z INF Registered tunnel connection connIndex=0"));
+        assert_eq!(
+            quick_name("|  https://Upper-Case.trycloudflare.com/  |\r").as_deref(),
+            Some("upper-case.trycloudflare.com")
+        );
+        assert!(connected_line(
+            "2026-12-05T10:00:01Z INF Registered tunnel connection connIndex=0"
+        ));
         assert!(error_line("2026-12-05T10:00:02Z ERR failed to connect"));
         assert!(!error_line("2026-12-05T10:00:02Z INF fine"));
     }
@@ -550,14 +532,27 @@ mod tests {
         let g = got.clone();
         let task = tokio::spawn(run(s, status.clone(), move |a| g.lock_ok().push(a)));
         let until = Instant::now() + Duration::from_secs(10);
-        while status.lock_ok().as_ref().is_none_or(|st: &Status| !st.connected) {
+        while status
+            .lock_ok()
+            .as_ref()
+            .is_none_or(|st: &Status| !st.connected)
+        {
             assert!(Instant::now() < until, "not connected");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert_eq!(*got.lock_ok(), ["wss://brave-lion.trycloudflare.com/idn/link"]);
+        assert_eq!(
+            *got.lock_ok(),
+            ["wss://brave-lion.trycloudflare.com/idn/link"]
+        );
         let args = std::fs::read_to_string(d.join("args")).unwrap();
-        assert_eq!(args.trim(), "tunnel --no-autoupdate --url http://127.0.0.1:8080");
-        assert_eq!(std::fs::read_to_string(d.join("idn_vars")).unwrap().trim(), "0");
+        assert_eq!(
+            args.trim(),
+            "tunnel --no-autoupdate --url http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.join("idn_vars")).unwrap().trim(),
+            "0"
+        );
         task.abort();
     }
 
@@ -589,13 +584,20 @@ mod tests {
         let g = got.clone();
         let task = tokio::spawn(run(s, status.clone(), move |a| g.lock_ok().push(a)));
         let until = Instant::now() + Duration::from_secs(10);
-        while status.lock_ok().as_ref().is_none_or(|st: &Status| !st.connected) {
+        while status
+            .lock_ok()
+            .as_ref()
+            .is_none_or(|st: &Status| !st.connected)
+        {
             assert!(Instant::now() < until, "not connected");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         // (The lines after it read too.)
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(*got.lock_ok(), ["wss://first-one.trycloudflare.com/idn/link"]);
+        assert_eq!(
+            *got.lock_ok(),
+            ["wss://first-one.trycloudflare.com/idn/link"]
+        );
         task.abort();
     }
 
@@ -611,22 +613,44 @@ mod tests {
     #[tokio::test]
     async fn a_token_tunnel_gets_its_token_and_is_started_again() {
         let d = idn_common::testing::TempDir::new("tunnel-token");
-        let mut s = parse("token", Some("eyJ-secret"), Some("idn.example.org")).unwrap().unwrap();
+        let mut s = parse("token", Some("eyJ-secret"), Some("idn.example.org"))
+            .unwrap()
+            .unwrap();
         s.program = Some(stand_in(&d, true));
         let status = Arc::new(Mutex::new(None));
         let got = Arc::new(Mutex::new(Vec::<String>::new()));
         let g = got.clone();
         let task = tokio::spawn(run(s, status.clone(), move |a| g.lock_ok().push(a)));
         let until = Instant::now() + Duration::from_secs(10);
-        while status.lock_ok().as_ref().is_none_or(|st: &Status| st.restarts < 1) {
+        // Why it ended, as said while it waited to start again (the new run's connected
+        // line clears it).
+        let mut said_ended = false;
+        loop {
+            let st = status.lock_ok().clone();
+            said_ended |= st
+                .as_ref()
+                .and_then(|st| st.error.as_ref())
+                .is_some_and(|e| e.contains("ended"));
+            if st.is_some_and(|st| st.restarts >= 1) {
+                break;
+            }
             assert!(Instant::now() < until, "not started again");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(*got.lock_ok(), ["wss://idn.example.org/idn/link"], "the host's, not the quick name");
-        assert_eq!(std::fs::read_to_string(d.join("token")).unwrap(), "eyJ-secret");
-        assert_eq!(std::fs::read_to_string(d.join("args")).unwrap().trim(), "tunnel --no-autoupdate run");
-        let st = status.lock_ok().clone().unwrap();
-        assert!(st.error.is_some_and(|e| e.contains("ended")), "said why");
+        assert_eq!(
+            *got.lock_ok(),
+            ["wss://idn.example.org/idn/link"],
+            "the host's, not the quick name"
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.join("token")).unwrap(),
+            "eyJ-secret"
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.join("args")).unwrap().trim(),
+            "tunnel --no-autoupdate run"
+        );
+        assert!(said_ended, "said why");
         task.abort();
     }
 
@@ -637,12 +661,19 @@ mod tests {
         let status = Arc::new(Mutex::new(None));
         let task = tokio::spawn(run(s, status.clone(), |_| {}));
         let until = Instant::now() + Duration::from_secs(5);
-        while status.lock_ok().as_ref().is_none_or(|st: &Status| st.error.is_none()) {
+        while status
+            .lock_ok()
+            .as_ref()
+            .is_none_or(|st: &Status| st.error.is_none())
+        {
             assert!(Instant::now() < until);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let e = status.lock_ok().clone().unwrap().error.unwrap();
-        assert!(e.contains("not found") && e.contains("IDN_CLOUDFLARED"), "{e}");
+        assert!(
+            e.contains("not found") && e.contains("IDN_CLOUDFLARED"),
+            "{e}"
+        );
         task.abort();
     }
 }

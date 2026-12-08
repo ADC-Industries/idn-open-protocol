@@ -40,6 +40,10 @@ pub struct Entry {
     pub sha256: Option<String>,
     /// When it came into the library, Unix seconds.
     pub added: u64,
+    /// What people call it ("": its file's name without the ending; [`Index::set_info`]).
+    pub title: String,
+    /// Words to find it by ("intro", "Christmas").
+    pub tags: Vec<String>,
 }
 
 /// A deleted item waiting in the trash.
@@ -66,6 +70,12 @@ pub struct Change {
     pub id: String,
 }
 
+/// A title's most characters ([`Index::set_info`]).
+pub const MAX_TITLE: usize = 200;
+/// An item's most tags.
+pub const MAX_TAGS: usize = 20;
+/// A tag's most characters.
+pub const MAX_TAG: usize = 40;
 /// At most this many items marked in use by one holder.
 pub const MAX_MARKS: usize = 10_000;
 /// At most this many holders of marks.
@@ -109,7 +119,7 @@ fn new_id() -> String {
 impl Entry {
     fn to_json(&self) -> Value {
         json!({"id": self.id, "path": self.path, "size": self.size, "mtime": self.mtime,
-            "sha256": self.sha256, "added": self.added})
+            "sha256": self.sha256, "added": self.added, "title": self.title, "tags": self.tags})
     }
 
     fn from_json(v: &Value) -> Option<Entry> {
@@ -120,6 +130,13 @@ impl Entry {
             mtime: v["mtime"].as_u64().unwrap_or(0),
             sha256: v["sha256"].as_str().map(str::to_owned),
             added: v["added"].as_u64().unwrap_or(0),
+            title: v["title"].as_str().unwrap_or("").to_owned(),
+            tags: v["tags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t.as_str().map(str::to_owned))
+                .collect(),
         })
     }
 }
@@ -383,6 +400,8 @@ impl Index {
                         mtime,
                         sha256: None,
                         added: idn_common::epoch::secs(),
+                        title: String::new(),
+                        tags: Vec::new(),
                     },
                 );
                 self.note("added", &id);
@@ -443,9 +462,68 @@ impl Index {
             mtime: mtime_of(&m),
             sha256: Some(sha),
             added: idn_common::epoch::secs(),
+            title: String::new(),
+            tags: Vec::new(),
         };
         self.items.insert(e.id.clone(), e.clone());
         self.note("added", &e.id);
+        Ok(e)
+    }
+
+    /// Gives item `id` a title (empty: its file's name) and tags (empty ones dropped; at
+    /// most [`MAX_TAGS`] of [`MAX_TAG`] characters, a title [`MAX_TITLE`]). Its entry now.
+    pub fn set_info(&mut self, id: &str, title: &str, tags: &[String]) -> Result<Entry, String> {
+        let e = self.items.get_mut(id).ok_or("no such item")?;
+        e.title = title.trim().chars().take(MAX_TITLE).collect();
+        e.tags = tags
+            .iter()
+            .map(|t| t.trim().chars().take(MAX_TAG).collect::<String>())
+            .filter(|t| !t.is_empty())
+            .take(MAX_TAGS)
+            .collect();
+        let e = e.clone();
+        self.note("changed", id);
+        Ok(e)
+    }
+
+    /// Moves item `id` into the library's folder `folder` ("" the top; made if missing),
+    /// its id kept: "NAME (2)" beside one of the same name. Refused while anyone holds it
+    /// in use (a link playing it reads its old place) unless `confirm` types back its
+    /// file's name or id, and for an indexed folder's item (read-only). Its entry now.
+    pub fn move_to(
+        &mut self,
+        id: &str,
+        folder: &str,
+        confirm: Option<&str>,
+    ) -> Result<Entry, String> {
+        let folder = super::server::safe_folder(folder).ok_or(super::server::FOLDER_RULE)?;
+        let e = self.items.get(id).cloned().ok_or("no such item")?;
+        if e.path.starts_with('@') {
+            return Err("in an indexed folder (read-only to the library): move it there".into());
+        }
+        let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
+        let holders = self.holders(id);
+        let typed = confirm.unwrap_or("").trim();
+        if !holders.is_empty() && (typed.is_empty() || (typed != name && typed != id)) {
+            return Err(format!(
+                "in use by {} (moving it anyway needs its name ({name}) or id typed back)",
+                holders.join(", ")
+            ));
+        }
+        if e.path.rsplit_once('/').map_or("", |(f, _)| f) == folder {
+            return Ok(e);
+        }
+        let into = self.dir.join(&folder);
+        std::fs::create_dir_all(&into).map_err(|x| x.to_string())?;
+        let to = free_place(&into, &name);
+        std::fs::rename(self.dir.join(&e.path), &to).map_err(|x| x.to_string())?;
+        let path = rel(&self.dir, &to).ok_or("moved outside the library")?;
+        let Some(entry) = self.items.get_mut(id) else {
+            return Err("no such item".into());
+        };
+        entry.path = path;
+        let e = entry.clone();
+        self.note("changed", id);
         Ok(e)
     }
 
@@ -720,6 +798,13 @@ pub struct Look {
     unreachable: Vec<String>,
 }
 
+impl Look {
+    /// The library's folders it found ("Sunday", "Backgrounds/Easter").
+    pub fn folders(&self) -> &[String] {
+        &self.folders
+    }
+}
+
 /// Looks at the library's folder `dir` and its indexed folders `roots` (no index held:
 /// a big folder or a slow share takes a while). None when the library's own folder is out
 /// of reach (a drive not mounted yet): nothing changed then, not every item gone (their
@@ -966,5 +1051,48 @@ mod tests {
         std::fs::rename(&away, &d).unwrap();
         let sha = sha256_of(&d.join("b.mp3"), 0).unwrap();
         assert_eq!(sha.len(), 64);
+    }
+
+    /// A title and tags kept in the index (and in its file); a move keeps the id, is
+    /// refused while held unless the name is typed back, and stays inside the library.
+    #[test]
+    fn titles_tags_and_moves_keep_the_id() {
+        let d = dir("move");
+        std::fs::create_dir_all(d.join("Sunday")).unwrap();
+        std::fs::write(d.join("Sunday/Welcome.mp4"), b"video").unwrap();
+        std::fs::write(d.join("Welcome.mp4"), b"other").unwrap();
+        let mut ix = Index::open(&d);
+        ix.rescan();
+        let id = ix.by_path("Sunday/Welcome.mp4").unwrap().id.clone();
+        let e = ix
+            .set_info(&id, " Welcome! ", &["intro".into(), " ".into()])
+            .unwrap();
+        assert_eq!(
+            (e.title.as_str(), e.tags.clone()),
+            ("Welcome!", vec!["intro".to_owned()])
+        );
+        assert!(ix.set_info("nope", "x", &[]).is_err());
+        ix.save().unwrap();
+        assert_eq!(Index::open(&d).get(&id).unwrap().tags, ["intro"]);
+        ix.mark("show", "set", std::slice::from_ref(&id)).unwrap();
+        assert!(ix.move_to(&id, "", None).unwrap_err().contains("show"));
+        assert!(ix.move_to(&id, "", Some("wrong")).is_err());
+        for bad in ["../x", "@NAS", "a/../../b"] {
+            assert!(ix.move_to(&id, bad, Some("Welcome.mp4")).is_err(), "{bad}");
+        }
+        // Beside one of the same name: numbered; the id, title and tags kept.
+        let e = ix.move_to(&id, "", Some("Welcome.mp4")).unwrap();
+        assert_eq!(
+            (e.id.as_str(), e.path.as_str()),
+            (id.as_str(), "Welcome (2).mp4")
+        );
+        assert_eq!(e.title, "Welcome!");
+        assert!(d.join("Welcome (2).mp4").is_file() && !d.join("Sunday/Welcome.mp4").exists());
+        ix.mark("show", "set", &[]).unwrap();
+        let e = ix.move_to(&id, "Archive/2026", None).unwrap();
+        assert_eq!(e.path, "Archive/2026/Welcome (2).mp4");
+        // The folder looked at again: the same item, not a new one.
+        assert!(!ix.rescan());
+        assert_eq!(ix.by_path("Archive/2026/Welcome (2).mp4").unwrap().id, id);
     }
 }

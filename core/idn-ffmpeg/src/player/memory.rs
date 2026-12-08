@@ -59,9 +59,9 @@ pub(super) fn remembered(key: &str) -> Option<bool> {
 
 /// The per-machine memory of the decoder measured best for a codec, size, rate and bit
 /// rate: one `v4 codec WxH Nfps ≤NM software|hardware` per line in the library's state
-/// directory.
+/// directory (Windows included: `%LOCALAPPDATA%`).
 pub(super) fn memory_path() -> Option<std::path::PathBuf> {
-    idn_open_protocol::link::LinkConfig::default_dir().map(|d| d.join("decoders.txt"))
+    Some(idn_common::paths::state_dir_or_temp().join("decoders.txt"))
 }
 
 /// The bit rate in Mbit/s rounded up to a power of two (`≤64M`; `?M` unstated): how hard

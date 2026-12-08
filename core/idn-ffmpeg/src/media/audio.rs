@@ -43,7 +43,7 @@ pub struct AudioReader {
     rate: u32,
     channels: usize,
     span: Span,
-    swr: Option<Swr>,
+    swr: Option<ffi::Resampler>,
     /// The next sample's position on the timeline.
     pos: u64,
     /// What is decoded from there on, in order, and its frames.
@@ -286,7 +286,7 @@ impl AudioReader {
                 let out0 = ((s0 + skip) * u64::from(self.rate) / src) as i64;
                 self.at = Some(out0 - self.samples_in(self.span.start) as i64);
             }
-            let s = Swr::run(
+            let s = ffi::Resampler::interleaved(
                 &mut self.swr,
                 Some((f, skip as usize)),
                 self.rate,
@@ -299,7 +299,7 @@ impl AudioReader {
         }
         if self.eof && !any {
             // The resampler's last samples (its filter holds a few back).
-            let s = Swr::run(&mut self.swr, None, self.rate, self.channels)?;
+            let s = ffi::Resampler::interleaved(&mut self.swr, None, self.rate, self.channels)?;
             self.place(s);
             return self.play_ended();
         }
@@ -329,134 +329,6 @@ impl AudioReader {
             self.ended = true;
         }
         Ok(())
-    }
-}
-
-/// Any decoded sound to interleaved float at a rate and channel count (swresample).
-struct Swr {
-    ctx: *mut ff::SwrContext,
-    key: (c_int, c_int, c_int),
-}
-
-// SAFETY: the context is its own, used through &mut access only.
-unsafe impl Send for Swr {}
-
-impl Drop for Swr {
-    fn drop(&mut self) {
-        // SAFETY: the context made in `run`, freed once.
-        unsafe { ff::swr_free(&mut self.ctx) };
-    }
-}
-
-impl Swr {
-    /// `f` resampled, less its first `skip` samples; `None`: the samples the resampler
-    /// still holds (at the end).
-    fn run(
-        this: &mut Option<Swr>,
-        f: Option<(FrameRef, usize)>,
-        rate: u32,
-        channels: usize,
-    ) -> io::Result<Vec<f32>> {
-        let Some((f, skip)) = f else {
-            return Ok(this.as_ref().map(|r| r.flush(channels)).unwrap_or_default());
-        };
-        // SAFETY: `f` is a live audio frame; the context is ours; swr writes at most `max`
-        // frames of `channels` interleaved floats into `out`.
-        unsafe {
-            let fr = &*f.0;
-            let key = (fr.format, fr.sample_rate, fr.ch_layout.nb_channels);
-            if this.as_ref().is_none_or(|r| r.key != key) {
-                let mut ctx = std::ptr::null_mut();
-                let mut out_layout: ff::AVChannelLayout = std::mem::zeroed();
-                ff::av_channel_layout_default(&mut out_layout, channels as c_int);
-                check(
-                    ff::swr_alloc_set_opts2(
-                        &mut ctx,
-                        &out_layout,
-                        ff::AVSampleFormat::AV_SAMPLE_FMT_FLT,
-                        rate as c_int,
-                        &fr.ch_layout,
-                        ffi::sample_fmt(fr.format),
-                        fr.sample_rate,
-                        0,
-                        std::ptr::null_mut(),
-                    ),
-                    "resampler",
-                )?;
-                // Mono to more channels: the one channel copied whole into each (FFmpeg's
-                // own rule puts it 3 dB down into left and right).
-                if fr.ch_layout.nb_channels == 1 && channels > 1 {
-                    let whole = vec![1.0f64; channels];
-                    check(
-                        ff::swr_set_matrix(ctx, whole.as_ptr(), 1),
-                        "resampler matrix",
-                    )?;
-                }
-                if let Err(e) = check(ff::swr_init(ctx), "resampler") {
-                    ff::swr_free(&mut ctx);
-                    return Err(e);
-                }
-                *this = Some(Swr { ctx, key });
-            }
-            let r = this.as_ref().expect("made above");
-            let max = (fr.nb_samples as i64 * i64::from(rate) / i64::from(fr.sample_rate.max(1))
-                + 256) as usize;
-            let mut out = vec![0f32; max * channels];
-            let mut outp = [out.as_mut_ptr() as *mut u8];
-            // The input from sample `skip` on: each plane's start moved on (one plane holds
-            // every channel in a packed format).
-            let skip = skip.min(fr.nb_samples.max(0) as usize);
-            let fmt = ffi::sample_fmt(fr.format);
-            let planar = ff::av_sample_fmt_is_planar(fmt) != 0;
-            let planes = if planar {
-                fr.ch_layout.nb_channels.max(1) as usize
-            } else {
-                1
-            };
-            let step = ff::av_get_bytes_per_sample(fmt).max(0) as usize
-                * if planar {
-                    1
-                } else {
-                    fr.ch_layout.nb_channels.max(1) as usize
-                };
-            let input: Vec<*const u8> = (0..planes)
-                .map(|p| (*fr.extended_data.add(p) as *const u8).add(skip * step))
-                .collect();
-            let n = check(
-                ff::swr_convert(
-                    r.ctx,
-                    outp.as_mut_ptr(),
-                    max as c_int,
-                    input.as_ptr() as *mut *const u8,
-                    fr.nb_samples - skip as c_int,
-                ),
-                "resampling",
-            )? as usize;
-            out.truncate(n * channels);
-            Ok(out)
-        }
-    }
-}
-
-impl Swr {
-    /// What the resampler holds back (its filter's last samples), drained.
-    fn flush(&self, channels: usize) -> Vec<f32> {
-        // SAFETY: our context; swr writes at most `max` frames of `channels` interleaved
-        // floats into `out`; a null input drains it.
-        unsafe {
-            let max = (ff::swr_get_out_samples(self.ctx, 0).max(0) + 64) as usize;
-            let mut out = vec![0f32; max * channels];
-            let mut outp = [out.as_mut_ptr() as *mut u8];
-            let n = ff::swr_convert(
-                self.ctx,
-                outp.as_mut_ptr(),
-                max as c_int,
-                std::ptr::null_mut(),
-                0,
-            );
-            out.truncate(n.max(0) as usize * channels);
-            out
-        }
     }
 }
 

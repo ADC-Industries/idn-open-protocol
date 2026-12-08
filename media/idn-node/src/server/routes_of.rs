@@ -166,14 +166,21 @@ impl NodeCore {
                 None
             }
         });
-        // The server set, else a site found on the network being asked (not kept yet).
-        let server = s
-            .server
-            .clone()
-            .or_else(|| self.trial_site().map(|t| t.server));
         // Its slot (§N.43): the active site's, else the found site's being asked; a server
         // set without one (none could be made) runs in a new one.
         let slot = self.member_slot(&s);
+        // The server set, else a site found on the network being asked; else, for a slot
+        // joined over the link (§N.44: certificate, no LAN server), none: the membership
+        // runs from the slot's files, so its programs present site trust too.
+        let server = s
+            .server
+            .clone()
+            .or_else(|| self.trial_site().map(|t| t.server))
+            .or_else(|| {
+                slot.as_deref()
+                    .filter(|sl| self.slot_joined(sl))
+                    .map(|_| String::new())
+            });
         if let (Some(server), Some(slot)) = (server.clone(), slot.clone()) {
             let dir = self.slot_dir(&slot);
             if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| self.slot_key(&dir)) {

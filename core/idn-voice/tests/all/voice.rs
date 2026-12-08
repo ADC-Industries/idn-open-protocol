@@ -88,8 +88,7 @@ async fn server() -> (SocketAddr, Voice) {
 
 async fn server_with(host: Arc<dyn Host>) -> (SocketAddr, Voice) {
     let dir = idn_common::testing::TempDir::new("voice-test");
-    let mut cfg = VoiceConfig::new(dir.to_path_buf());
-    cfg.udp = None;
+    let cfg = VoiceConfig::new(dir.to_path_buf());
     let v = Voice::start(cfg, host).unwrap();
     let app = axum::Router::new().nest("/voice", v.router());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -293,6 +292,35 @@ async fn channels_talk_calls_messages_and_recordings() {
         json!({"name": "Band", "kind": "iem", "source": "PC (Aux 1)", "access": "guest"}),
     )
     .await;
+    // An IEM source may name its channels (`|ch=N`: N and N+1, N from 1 to 63).
+    let matrix = make_channel(
+        addr,
+        &ann,
+        json!({"name": "Matrix", "kind": "iem", "source": "DESK (Matrix)|ch=37",
+               "access": "guest"}),
+    )
+    .await;
+    for bad in ["DESK (Matrix)|ch=64", "DESK (Matrix)|ch=0", "|ch=3"] {
+        let (st, _, _) = http(
+            addr,
+            "POST",
+            "/voice/api/channels",
+            &ann,
+            &json!({"id": matrix, "name": "Matrix", "kind": "iem", "source": bad,
+                    "access": "guest"}),
+        )
+        .await;
+        assert_eq!(st, 400, "{bad}");
+    }
+    let (st, _, _) = http(
+        addr,
+        "DELETE",
+        &format!("/voice/api/channels/{matrix}"),
+        &ann,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(st, 200);
 
     let mut a = Client::connect(addr, &ann, "").await;
     let mut b = Client::connect(addr, &bob, "").await;
@@ -621,7 +649,10 @@ async fn guests_are_limited() {
         hello: Value::Null,
     };
     let bye = within(&mut g3, "bye", 5).await;
-    assert!(bye["why"].as_str().unwrap().contains("too many guests"), "{bye}");
+    assert!(
+        bye["why"].as_str().unwrap().contains("too many guests"),
+        "{bye}"
+    );
     let (st, _, _) = http(
         addr,
         "POST",
@@ -647,7 +678,10 @@ async fn calls_are_limited() {
     }
     b.send(json!({"t": "call", "user": "dan"})).await;
     let e = b.wait("error").await;
-    assert!(e["error"].as_str().unwrap().contains("too many calls"), "{e}");
+    assert!(
+        e["error"].as_str().unwrap().contains("too many calls"),
+        "{e}"
+    );
 }
 
 /// A dispatcher's all-call holds a half-duplex channel's floor; when an administrator
@@ -682,13 +716,15 @@ async fn an_all_call_lets_a_floor_go_with_the_talk_right() {
     }
     b.send(json!({"t": "talk", "on": true, "all": true})).await;
     while b.wait("talking").await["on"] != true {}
-    d.send(json!({"t": "talk", "on": true, "channel": id})).await;
+    d.send(json!({"t": "talk", "on": true, "channel": id}))
+        .await;
     assert_eq!(d.wait("busy").await["by"], "bob");
     let mut changed = gate(false);
     changed["id"] = json!(id);
     let (st, _, _) = http(addr, "POST", "/voice/api/channels", &ann, &changed).await;
     assert_eq!(st, 200);
-    d.send(json!({"t": "talk", "on": true, "channel": id})).await;
+    d.send(json!({"t": "talk", "on": true, "channel": id}))
+        .await;
     while d.wait("talking").await["on"] != true {}
 }
 
@@ -703,4 +739,289 @@ async fn channel_names_fit_a_topic() {
         assert_eq!(st, 400, "{name}: {v}");
         assert!(v["error"].as_str().unwrap().contains("/, + or #"), "{v}");
     }
+}
+
+/// A talkback channel: members talk but don't hear each other; an administrator who
+/// joined does. Made through the API it is an IDN source and not recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn talkback_channels_reach_only_listeners() {
+    let (addr, _v) = server().await;
+    let ann = login(addr, "ann").await;
+    let bob = login(addr, "bob").await;
+    let dan = login(addr, "dan").await;
+    let (st, _, c) = http(
+        addr,
+        "POST",
+        "/voice/api/channels",
+        &ann,
+        &json!({"name": "Phones", "kind": "walkie", "access": "open", "talkback": true}),
+    )
+    .await;
+    assert_eq!(st, 200, "{c}");
+    assert_eq!(
+        (&c["talkback"], &c["as_source"], &c["record"]),
+        (&json!(true), &json!(true), &json!(false))
+    );
+    let phones = c["id"].as_u64().unwrap();
+    // Not on a half-duplex channel.
+    let (st, _, _) = http(
+        addr,
+        "POST",
+        "/voice/api/channels",
+        &ann,
+        &json!({"name": "Radio", "kind": "walkie", "half_duplex": true, "access": "open", "talkback": true}),
+    )
+    .await;
+    assert_eq!(st, 400);
+    let mut a = Client::connect(addr, &ann, "").await;
+    let mut b = Client::connect(addr, &bob, "").await;
+    let mut d = Client::connect(addr, &dan, "").await;
+    for c in [&mut a, &mut b, &mut d] {
+        c.send(json!({"t": "join", "channel": phones})).await;
+        c.wait("joined").await;
+    }
+    // Two talk at once (full duplex).
+    for c in [&mut b, &mut d] {
+        c.send(json!({"t": "talk", "on": true, "channel": phones}))
+            .await;
+        while c.wait("talking").await["on"] != true {}
+    }
+    b.talk_frame(&[0xF8, 1]).await;
+    d.talk_frame(&[0xF8, 2]).await;
+    a.frames(2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = b.next(1).await;
+    let _ = d.next(1).await;
+    assert!(b.frames.is_empty() && d.frames.is_empty());
+}
+
+/// A talkback channel's program listener (its `voice-out`, §V.10) hears every member
+/// talking; recorded, members get neither `missed` entries nor replays of each other's
+/// talk, while administrators and the talker do (§V.4).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn talkback_reaches_its_program_and_keeps_recordings_from_members() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // A stand-in for idn-codec: writes the program's kind and token, then waits.
+    let dir = idn_common::testing::TempDir::new("voice-talkback");
+    let said = dir.join("said");
+    let exe = dir.join("idn-codec");
+    std::fs::write(
+        &exe,
+        format!(
+            "#!/bin/sh\necho \"$1 $IDN_VOICE_FEED_TOKEN\" >> '{}'\nexec sleep 30\n",
+            said.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = VoiceConfig::new(dir.join("voice"));
+    cfg.codec = Some(exe);
+    cfg.feed_url = Some("ws://127.0.0.1:9/voice/ws".into());
+    let v = Voice::start(cfg, Arc::new(TestHost)).unwrap();
+    let app = axum::Router::new().nest("/voice", v.router());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>())
+            .await
+            .unwrap();
+    });
+    let ann = login(addr, "ann").await;
+    let bob = login(addr, "bob").await;
+    let dan = login(addr, "dan").await;
+    let phones = make_channel(
+        addr,
+        &ann,
+        json!({"name": "Phones", "kind": "walkie", "access": "open", "talkback": true, "record": true}),
+    )
+    .await;
+    // The channel's voice-out, with the token it was started with.
+    let mut token = None;
+    for _ in 0..100 {
+        token = std::fs::read_to_string(&said).ok().and_then(|t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("voice-out ").map(str::to_owned))
+        });
+        if token.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let token = token.expect("voice-out started");
+    let mut out = Client::connect(addr, "", &format!("?feed={token}")).await;
+    let mut a = Client::connect(addr, &ann, "").await;
+    let mut b = Client::connect(addr, &bob, "").await;
+    let mut d = Client::connect(addr, &dan, "").await;
+    for c in [&mut a, &mut b, &mut d] {
+        c.send(json!({"t": "join", "channel": phones})).await;
+        c.wait("joined").await;
+    }
+    for c in [&mut b, &mut d] {
+        c.send(json!({"t": "talk", "on": true, "channel": phones}))
+            .await;
+        while c.wait("talking").await["on"] != true {}
+    }
+    b.talk_frame(&[0xF8, 1]).await;
+    d.talk_frame(&[0xF8, 2]).await;
+    out.frames(2).await;
+    let talkers: std::collections::BTreeSet<u64> = out
+        .frames
+        .iter()
+        .map(|f| u32::from_le_bytes(f[1..5].try_into().unwrap()) as u64)
+        .collect();
+    assert_eq!(talkers, [b.sid, d.sid].into());
+    a.frames(2).await;
+    for c in [&mut b, &mut d] {
+        c.send(json!({"t": "talk", "on": false})).await;
+        while c.wait("talking").await["on"] != false {}
+    }
+
+    // Both recorded: the administrator's `missed` lists them (once indexed).
+    let mut list = Vec::new();
+    for _ in 0..50 {
+        a.send(json!({"t": "missed", "since_ms": 0})).await;
+        list = a.wait("missed").await["transmissions"]
+            .as_array()
+            .unwrap()
+            .clone();
+        if list.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let bobs = list
+        .iter()
+        .find(|t| t["from"] == "bob")
+        .expect("bob's talk recorded")["id"]
+        .clone();
+    assert!(list.iter().any(|t| t["from"] == "dan"));
+    // Dan, a member: not in his `missed`, and refused its replay.
+    d.send(json!({"t": "missed", "since_ms": 0})).await;
+    let m = d.wait("missed").await;
+    assert!(
+        m["transmissions"].as_array().unwrap().is_empty(),
+        "a member's missed: {m}"
+    );
+    d.send(json!({"t": "replay", "id": bobs})).await;
+    assert_eq!(d.wait("error").await["what"], "replay");
+    // Bob may hear his own; the administrator any.
+    b.send(json!({"t": "replay", "id": bobs})).await;
+    b.wait("replay_end").await;
+    a.send(json!({"t": "replay", "id": bobs})).await;
+    a.wait("replay_end").await;
+}
+
+/// A host that knows one site token for Voice, until it is withdrawn.
+#[derive(Default)]
+struct TokenHost {
+    withdrawn: std::sync::atomic::AtomicBool,
+}
+
+impl Host for TokenHost {
+    fn session_user(&self, h: &axum::http::HeaderMap) -> Option<User> {
+        TestHost.session_user(h)
+    }
+    fn login(
+        &self,
+        name: &str,
+        password: &str,
+        from: std::net::IpAddr,
+    ) -> Result<User, idn_voice::LoginRefused> {
+        TestHost.login(name, password, from)
+    }
+    fn users(&self) -> Vec<User> {
+        users()
+    }
+    fn audit(&self, _: &str, _: &str, _: Value) {}
+    fn site_token(&self, token: &str) -> Option<User> {
+        (token == "idn1.bob" && !self.withdrawn.load(std::sync::atomic::Ordering::Relaxed))
+            .then(|| users().into_iter().find(|u| u.name == "bob"))
+            .flatten()
+    }
+}
+
+/// A Site Manager site token signs a WebSocket in as its user; withdrawn, the session
+/// ends at the next check. Another token is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_token_signs_in_until_withdrawn() {
+    let host = Arc::new(TokenHost::default());
+    let (addr, v) = server_with(host.clone()).await;
+    let token_request = || {
+        let mut req = format!("ws://{addr}/voice/ws")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("Authorization", "Bearer idn1.bob".parse().unwrap());
+        req
+    };
+    // As a handset's credential: not over plain HTTP (the token in the clear) unless the
+    // site allows it.
+    assert!(
+        tokio_tungstenite::connect_async(token_request())
+            .await
+            .is_err()
+    );
+    let mut s = v.hub.settings();
+    s.plain_handsets = true;
+    v.hub.put_settings(s).unwrap();
+    let mut b = Client::open(token_request()).await;
+    assert_eq!(b.hello["me"]["name"], "bob");
+    assert_eq!(b.hello["me"]["user"], true);
+    let mut bad = format!("ws://{addr}/voice/ws")
+        .into_client_request()
+        .unwrap();
+    bad.headers_mut()
+        .insert("Authorization", "Bearer idn1.other".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(bad).await.is_err());
+    host.withdrawn
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    // (Sessions are followed every 5 s.)
+    let bye = within(&mut b, "bye", 12).await;
+    assert_eq!(bye["why"], "your sign-in token expired or was withdrawn");
+}
+
+/// The latency mode: told in `hello` (frame size, the jitter start) and, changed, to
+/// the sessions on at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_latency_mode_is_told_to_clients() {
+    let (addr, _v) = server().await;
+    let ann = login(addr, "ann").await;
+    make_channel(
+        addr,
+        &ann,
+        json!({"name": "Crew", "kind": "walkie", "access": "open"}),
+    )
+    .await;
+    let mut a = Client::connect(addr, &ann, "").await;
+    assert_eq!(
+        (&a.hello["latency"], &a.hello["frame_ms"]),
+        (&json!("standard"), &json!(20))
+    );
+    assert_eq!(a.hello["channels"][0]["jitter_start_ms"], 200);
+    let (st, _, s) = http(
+        addr,
+        "POST",
+        "/voice/api/settings",
+        &ann,
+        &json!({"latency": "low", "low_jitter_start_ms": 30}),
+    )
+    .await;
+    assert_eq!(st, 200, "{s}");
+    let m = a.wait("settings").await;
+    assert_eq!((&m["latency"], &m["frame_ms"]), (&json!("low"), &json!(10)));
+    assert_eq!(m["link"]["jitter_start_ms"], 30);
+    let ch = a.wait("channels").await;
+    assert_eq!(ch["channels"][0]["jitter_start_ms"], 30);
+    let b = Client::connect(addr, &ann, "").await;
+    assert_eq!(b.hello["frame_ms"], 10);
+    let (st, _, _) = http(
+        addr,
+        "POST",
+        "/voice/api/settings",
+        &ann,
+        &json!({"latency": "fastest"}),
+    )
+    .await;
+    assert_eq!(st, 400);
 }

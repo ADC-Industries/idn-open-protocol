@@ -27,14 +27,14 @@ clean-room, from public documentation and black-box testing, without vendor code
 
   See [docs/INTEGRATION.md](docs/INTEGRATION.md) for the guide, and
   [CHANGELOG.md](CHANGELOG.md) for versioning and what to depend on — pin the tagged
-  release **`v0.4.9-Beta48`** (a pre-release; 0.4 is the baseline of the one IDN Node
+  release **`v0.4.9-Beta50`** (a pre-release; 0.4 is the baseline of the one IDN Node
   and Site Manager), not `main`. For the API reference, run
   `scripts/build-docs.sh` and open `docs/api/index.html` (static HTML, works offline);
   if you depend on the crate, `cargo doc -p idn-open-protocol` from your own workspace
   builds the same reference, so you don't need this repo's script.
 - **Tools**, as one command, `idn` (`media/idn-cli`; `idn help` lists them, `idn COMMAND --help`
-  each one's options). The old names (`idn-send`, …) are the same commands: run under such
-  a name (a link or a copy), `idn` runs that command.
+  each one's options). The command is always the first argument (`idn send`); the old
+  program names (`idn-send`, …) are gone.
 
   | Command | Purpose |
   |---|---|
@@ -64,7 +64,7 @@ One Cargo workspace:
 
 | Folder | What |
 |---|---|
-| `core/` | What every program shares: the protocol library `idn-open-protocol` (with the basic tools, `idn-send`, `idn-recv`, …), `idn-ffmpeg` (hardware codecs, stream gateways), `idn-shq-gpu`, `idn-omt` (Open Media Transport), and three small shared crates by what they need: `idn-common` (below the library, the standard library only: saving files safely, the state folder, real-time threads, HTML escaping, the helper-program supervisor), `idn-dsp` (sound processing: noise suppression) and `idn-feeds` (data feeds read as rows, for IDN Data and the switcher's titles); `idn-nat` (STUN, hole punching, port mapping on the router); `idn-link` (a machine's link to its Site Manager over QUIC or a WebSocket, the token join, the outbox) |
+| `core/` | What every program shares: the protocol library `idn-open-protocol` (with the basic tools, `idn send`, `idn recv`, …), `idn-ffmpeg` (hardware codecs, stream gateways), `idn-shq-gpu`, `idn-omt` (Open Media Transport), and three small shared crates by what they need: `idn-common` (below the library, the standard library only: saving files safely, the state folder, real-time threads, HTML escaping, the helper-program supervisor), `idn-dsp` (sound processing: noise suppression) and `idn-feeds` (data feeds read as rows, for IDN Data and the switcher's titles); `idn-nat` (STUN, hole punching, port mapping on the router); `idn-link` (a machine's link to its Site Manager over QUIC or a WebSocket, the token join, the outbox) |
 | `media/` | The programs and libraries, with no UI (the UI is the carrying application's, on their APIs: [docs/MEDIA-API.md](docs/MEDIA-API.md)): `idn-node` (the Node service, embeddable, its per-user helper `idn-session`, its link to the Site Manager, its modules, and the test tool `idn-fake-machine`), `idn-site-manager` (the Site Manager: on its own, embedded, as a sidecar, with tenants; and `idn-discovery-server`), `idn-site-manager-napi` (the Site Manager inside Node.js, `@adc-industries/idn-site-manager`), `idn-data` (IDN Data), `idn-captions` (live captions), `idn-switcher` (engine and service), `idn-mixer`, `idn-plugin-host`, `idn-audio`, `idn-asio`, `idn-display`, `idn-vcam`, `idn-camera-source`, `idn-obs` and `idn-obs-loader` (the OBS plugin), `idn-audio-plugins` (IDN Send / Return, CLAP and VST3), `idn-cli` (the `idn` command), `idn-aoip` (an endpoint on networks of Dante-compatible equipment, on IDN's own engine `core/idn-aoip-device`) |
 | `third-party/` | Others' libraries IDN keeps its own copies of, each under its own licence with a README-IDN.md of what IDN changed: `statime` (PTP, with v1; Apache-2.0 OR MIT) |
 | `tools/` | ADC Industries' own: `idn-release` (signs a carrying application's releases for the Site Manager's updates) |

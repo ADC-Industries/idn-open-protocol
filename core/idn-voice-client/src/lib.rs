@@ -2,29 +2,84 @@
 //! docs/VOICE-CLIENT.md): what a handset app links to be a Voice client without writing
 //! the protocol again. Built for a fleet app on Android, on the Inrico B01 (trucks that
 //! change networks all day), through its C ABI ([`ffi`], `include/idn_voice_client.h`)
-//! and JNI; the Rust API is [`Client`].
+//! and JNI; the Rust API is [`Client`]. The phone IEM library (media/idn-iem) builds its
+//! talkback on it.
 //!
 //! - **Transports**: QUIC on IDN's link (ALPN `idn-voice/1`, connection migration, the
 //!   server's link certificate pinned) first; the WebSocket over TLS when QUIC doesn't
 //!   connect in `link_connect_ms`; QUIC tried again every `link_retry_s` while on the
 //!   WebSocket, moving over when it connects. A connection that ends is resumed (the
 //!   newest token and `have`); every timing comes from `hello`'s `link` block.
+//! - **Who it is**: the credential is a handset's (`idnv1.…`), a program's API key, or a
+//!   Site Manager site token for Voice (`idn1.…`, audience engine `app:voice`, from the
+//!   Site Manager's `POST /api/v1/token`): the session is then that site user's.
 //! - **Sound**: the app pushes its microphone's PCM ([`Client::push_mic_i16`]) and pulls
-//!   the speaker's ([`Client::pull_speaker_i16`]); the library frames 20 ms, codes Opus
-//!   (mono, 24 kbit/s, in-band FEC) and sends only while talking; it keeps a jitter buffer
-//!   per talker (from `hello`'s and each channel's jitter settings), decodes, conceals
-//!   losses and mixes, at 48 kHz mono.
+//!   the speaker's ([`Client::pull_speaker_i16`]); the library cuts frames of the talk's
+//!   length (its channel's `frame_ms` in the channel list, else `hello`'s: 20 ms, or 10 ms
+//!   where the mode is `low` or `datagram`; `talking` confirms it), codes Opus (mono, 24 kbit/s, in-band FEC) and sends only while talking;
+//!   it keeps a jitter buffer per talker (from each channel's jitter settings), decodes
+//!   packets of any length (each by its own duration), conceals losses and mixes, at 48
+//!   kHz mono. The microphone may come at any rate: one Opus doesn't code (44.1 kHz) is
+//!   converted to 48 kHz first. The sound itself (Opus, the jitter buffer, a talker's
+//!   playing) is idn-voice-audio's, shared with the Voice programs and idn-iem.
+//! - **Latency** ([`Latency`]: each channel's `latency` in the channel list, else the
+//!   site's, `hello`'s): `standard` and `low` send sound on
+//!   the reliable stream (QUIC) or the WebSocket, held through a dead zone and sent again
+//!   after a silent drop. `datagram` sends it as QUIC datagrams on the link, numbered by
+//!   talk start and packet (a talk's first packets, until the server confirms its start,
+//!   and one too big for the path go on the stream), with no hold and no resend: a packet
+//!   that can't go now, or made while the QUIC link is down, is dropped, counted; while
+//!   on the WebSocket the reliable way is used (held through a dead zone).
 //! - **Threads**: a small tokio runtime of its own (two worker threads); events come on
 //!   them. See the README.
+//!
+//! # A talk-only app (talkback)
+//!
+//! An app that only talks into a channel (a phone's talkback to the desk) needs four
+//! steps, all here:
+//!
+//! 1. **Configure** from the Site Manager's `GET /api/v1/voice` answer and a site token
+//!    for Voice: [`Config::from_voice_info`] (or the same fields in [`Config::from_json`]).
+//!    Set [`Config::listen`] to false: nothing is decoded or kept of what others say.
+//! 2. **Connect**: [`Client::connect`]; [`Event::Hello`] says the session is up, and
+//!    [`Client::channel_id`] finds a channel's id by its name once it has come.
+//! 3. **Join**: [`Client::join`] (the server answers [`Event::Joined`], with `may_talk`).
+//! 4. **Talk**: [`Client::talk_start`] with the channel, then feed the microphone as it
+//!    comes ([`Client::push_mic_f32`] or `_i16`, mono at its own rate), then
+//!    [`Client::talk_stop`]. [`Event::Talk`] says when the server started or ended it
+//!    (refused: `on` false with the reason); [`Client::stats`] says whether it is
+//!    connected and talking.
+//!
+//! ```no_run
+//! use idn_voice_client::{Client, Config, Event};
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let info = r#"{"https": "https://192.168.1.5:29203", "cert_sha256": "3F1A…",
+//!                "link": {"port": 29203, "addrs": ["192.168.1.5:29203"],
+//!                         "cert_sha256": "3F1A…"}}"#;
+//! let mut cfg = Config::from_voice_info(info, "idn1.…")?;
+//! cfg.listen = false;
+//! let client = Client::connect(cfg, |e| {
+//!     if let Event::Talk { on: false, why: Some(why) } = e {
+//!         eprintln!("talk ended: {why}");
+//!     }
+//! })?;
+//! // Once `Event::Hello` came:
+//! if let Some(ch) = client.channel_id("Desk talkback") {
+//!     client.join(ch, None);
+//!     client.talk_start(ch);
+//!     client.push_mic_f32(&[0.0; 480], 48_000)?;
+//!     client.talk_stop();
+//! }
+//! client.close();
+//! # Ok(()) }
+//! ```
 
 mod client;
-mod codec;
 mod config;
 mod conn;
 mod event;
 pub mod ffi;
 mod framing;
-mod jitter;
 mod mic;
 mod outbox;
 mod session;
@@ -32,29 +87,19 @@ mod speaker;
 mod tls;
 
 pub use client::{Client, Stats, Target};
-pub use config::{Config, ResumeState, TransportChoice};
+pub use config::{Config, Latency, ResumeState, TransportChoice, parse_fingerprint};
 pub use event::{Event, Talker, Transport};
 pub use framing::{AudioFrame, MAX_FRAME, MAX_FROM_SERVER, MAX_PACKET};
 
-use std::sync::{Mutex, MutexGuard};
 
 /// The speaker's sample rate (Opus's): 48 kHz.
 pub const SPEAKER_RATE: u32 = 48_000;
-/// Samples in one 20 ms frame at 48 kHz.
-pub const FRAME_SAMPLES: usize = 960;
-/// A frame's length.
-pub const FRAME_MS: u32 = 20;
-/// The microphone rates taken as they are (the Opus encoder's own); any other is refused.
-pub const MIC_RATES: [u32; 5] = [8_000, 12_000, 16_000, 24_000, 48_000];
+/// The frame lengths a site or a channel may ask the microphone for (`frame_ms`), ms; the
+/// first is the standard one.
+pub const FRAME_MS_CHOICES: [u32; 2] = [20, 10];
+/// The microphone rates coded as they are (the Opus encoder's own); any other (a 44.1 kHz
+/// phone) is converted to 48 kHz first.
+pub const MIC_RATES: [u32; 5] = idn_voice_audio::opus::ENCODER_RATES;
 
-/// A lock a panicked holder left is still taken. (`idn_common::sync::LockOk`'s shape: this
-/// crate depends on nothing of IDN's own but idn-pin, for the phone builds, as idn-iem.)
-pub(crate) trait LockOk<T> {
-    fn lock_ok(&self) -> MutexGuard<'_, T>;
-}
-
-impl<T> LockOk<T> for Mutex<T> {
-    fn lock_ok(&self) -> MutexGuard<'_, T> {
-        self.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
+/// A lock a panicked holder left is still taken.
+pub(crate) use idn_common::sync::LockOk;

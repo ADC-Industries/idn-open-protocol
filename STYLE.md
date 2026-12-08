@@ -76,6 +76,18 @@ Use these; don't write another. Below the library, in `idn_common`:
   too new, unknown; `v0.3.8-Beta18` read), `compat::parse`.
 - **Retries**: `backoff::Backoff::new(initial, max)` (`.factor`, `.jitter`; `next()`
   each failure, `reset()` on success) for every wait that grows.
+- **Helper programs**: `supervisor::spawn_owned(&mut cmd)` for every child (IDN's secrets
+  kept out of its environment unless set on it, no console window, ending with this
+  process); `supervisor::Keeper::start(ChildSpec::new(p).args(…)…)` for one kept running
+  (the shared exit-status rules, back-off and quick-failure time, output lines logged
+  with a prefix, `stdin_goodbye` for one that says goodbye); `Supervisor` for the Node's
+  bridges. Never a restart loop of one's own.
+- **IDN's programs and state**: `paths::find_program(name, also_path)` /
+  `program_or_name(name)` (IDN's programs folder, which an embedder sets with
+  `paths::set_programs_dir`), `paths::exe_name`; `paths::state_dir_or_temp()` for any
+  state (Windows included), never a copy of the `LOCALAPPDATA` fallback.
+- **Tokio runtimes**: `runtime::build(name, workers)` (feature `tokio`) returning an
+  `OwnedRuntime` (shut down safely wherever it is dropped).
 - **Logging**: `log::set_logger` / `log::log` is the one logger (the library's
   `idn_open_protocol::log` is it); `log::log_or_stderr` only for lines that must not
   vanish in a program that installs none. Library code never prints. A program that
@@ -110,6 +122,14 @@ In `idn_open_protocol`:
   `check_password_rules` (a new password; checked when set, never when verifying), `PinLock` (a PIN's wrong tries: `check(|| …)`), `PasswordChecks` (the cap on
   Argon2 checks at once: `run(..).await`, `run_blocking`, `shared()`). These take any
   `web::Headers` (the library's `Request`, an axum `HeaderMap`).
+- **Voice and phone sound** (crate `idn-voice-audio`, libopus only, builds for phones):
+  Opus (`Encoder` with `EncoderConfig::handset`/`feed` or its own settings,
+  `StreamEncoder` for planar pieces, `Decoder`, `packet_samples`), the sequence jitter
+  buffer (`Jitter` with a `Policy`: `HANDSET` jumps a gap, `DESK` conceals it), a
+  talker played (`Talker`, `TalkerPolicy`), `Limiter` / `soft_clip`, the sound frame
+  (`AudioFrame`, `frame::uplink`), `Resampler`. In idn-ffmpeg an IDN source's sound to
+  Opus goes through `opus_feed::OpusFeed` (AAC decoded, `|ch=N`), and any 48 kHz step
+  through `opus_feed::To48k`.
 - **NATs** (crate `idn-nat`): STUN (`stun`), hole punching and the socket QUIC shares
   with them (`punch::SharedUdp`), port mapping on the router (`portmap`: PCP, NAT-PMP,
   UPnP IGD), each with its options (`StunOptions`, `PunchOptions`, `portmap::Want`).

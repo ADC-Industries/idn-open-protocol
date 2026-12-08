@@ -28,6 +28,7 @@
 
 #[cfg(feature = "capture")]
 pub mod capture;
+mod coded;
 pub mod doctor;
 #[cfg(all(feature = "gpu", windows))]
 mod d3d12_gpu;
@@ -36,12 +37,15 @@ mod dmabuf;
 mod failures;
 mod ffi;
 pub mod gateway;
+mod h264;
 #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
 mod gpu_convert;
 pub mod ingest;
+mod live;
 pub mod media;
 mod mux;
 mod opus;
+mod opus_feed;
 pub mod player;
 #[cfg(feature = "capture")]
 pub mod remote;
@@ -118,13 +122,12 @@ pub struct Ffmpeg {
 /// Where compressed video is decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DecoderChoice {
-    /// Software on every core (each picture's slices in parallel), moving to the GPU at
-    /// the next keyframe if software falls behind the stream (a single-slice 4K camera,
-    /// say). The default: on an AMD APU (Radeon 680M) software decoded a 4-slice 4K
-    /// H.264 stream at 184 pictures/s with 5 ms from access unit to picture, the GPU at
-    /// 90 with about 40 ms, the download from its memory being the cost. Pictures larger
-    /// than 1080p go to the GPU at the next keyframe all the same
-    /// (chosen by CPU; a 2160p30 H.264 receiver 1.1 cores in software, ~0.3 on VA-API).
+    /// The GPU's decoder first where it decodes the codec, measured against software on
+    /// every core on the stream's own pictures (`idn_open_protocol::choose`; the rule:
+    /// GPU first, keep what measures best): software is kept only when the GPU falls
+    /// behind or costs clearly more CPU (a tenth). Chosen again when the picture size
+    /// changes, after the GPU falls behind, and every 10 minutes; a move waits for a
+    /// keyframe. Without a GPU decoder, software.
     #[default]
     Auto,
     /// The GPU (VA-API, NVDEC or D3D11VA, whichever the machine has) where it decodes

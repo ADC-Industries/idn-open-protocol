@@ -5,7 +5,6 @@
 
 use crate::idct::{PlaneJob, Precision, Recon, pack_into};
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::gpu::block_on;
 use idn_open_protocol::shq::{CoefPicture, Format, Picture, Plane};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,50 +32,36 @@ pub struct Gpu {
 
 impl Gpu {
     /// The process's GPU, opened on first use; `None` without a usable one (none, or only
-    /// a software one). `env` names the variable that asks for f32 (`IDN_OBS_IDCT=f32`).
-    pub fn shared(env: &str) -> Option<Arc<Gpu>> {
+    /// a software one). `IDN_GPU_IDCT=f32` asks for f32 arithmetic.
+    pub fn shared() -> Option<Arc<Gpu>> {
         static GPU: OnceLock<io::Result<Arc<Gpu>>> = OnceLock::new();
-        GPU.get_or_init(|| Gpu::open(env).map(Arc::new))
+        GPU.get_or_init(|| Gpu::open().map(Arc::new))
             .as_ref()
             .ok()
             .cloned()
     }
 
     /// Why there is no shared GPU, if there isn't.
-    pub fn open(env: &str) -> io::Result<Gpu> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| io::Error::other(format!("no GPU: {e}")))?;
-        let info = adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu {
-            return Err(io::Error::other(format!(
-                "only a software GPU ({})",
-                info.name
-            )));
-        }
-        let name = format!("{} ({:?})", info.name, info.backend);
+    pub fn open() -> io::Result<Gpu> {
+        let adapter =
+            idn_open_protocol::gpu::adapter(&Default::default()).map_err(io::Error::other)?;
+        let name = idn_open_protocol::gpu::adapter_name(&adapter);
         let features = adapter.features() & wgpu::Features::SHADER_F64;
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("idn-shq-gpu"),
-            required_features: features,
-            // The adapter's own limits (the defaults' 128 MiB a binding is less than an 8K
-            // picture needs).
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .map_err(|e| io::Error::other(format!("{name}: {e}")))?;
-        let errors = Arc::new(Mutex::new(None::<String>));
-        {
-            let errors = errors.clone();
-            device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
-                *errors.lock_ok() = Some(e.to_string());
-            }));
-        }
-        let precision = Precision::for_features(device.features(), env);
+        let hand = idn_open_protocol::gpu::open_on(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                label: Some("idn-shq-gpu"),
+                required_features: features,
+                // The adapter's own limits (the defaults' 128 MiB a binding is less than an
+                // 8K picture needs).
+                required_limits: adapter.limits(),
+                ..Default::default()
+            },
+        )
+        .map_err(io::Error::other)?;
+        let errors = idn_open_protocol::gpu::catch_errors(&hand.device);
+        let (device, queue) = (hand.device, hand.queue);
+        let precision = Precision::for_features(device.features());
         let has_f64 = device.features().contains(wgpu::Features::SHADER_F64);
         Ok(Gpu {
             device,
@@ -91,16 +76,16 @@ impl Gpu {
     /// Reconstruct on a wgpu device the host already owns, instead of opening one with
     /// [`shared`](Gpu::shared). Use this to keep a single wgpu device in the process — some
     /// Vulkan loaders race when a process stands up more than one. The host passes a clone
-    /// of its `Device` and `Queue` (both are cheap, reference-counted handles). `env` names
-    /// the variable that forces f32 arithmetic, as for [`open`](Gpu::open); it still falls
-    /// back to f32 on a device without f64 shaders.
+    /// of its `Device` and `Queue` (both are cheap, reference-counted handles). The
+    /// arithmetic is chosen as for [`open`](Gpu::open) (f32 on a device without f64
+    /// shaders).
     ///
     /// An adopted device keeps the host's own uncaptured-error handler (an opened one gets
     /// ours): a wgpu error reaches whatever the host installed, while
     /// [`Reconstructor::reconstruct`] still returns `Err` when a submission or read-back
     /// fails.
-    pub fn adopt(device: wgpu::Device, queue: wgpu::Queue, env: &str) -> Gpu {
-        let precision = Precision::for_features(device.features(), env);
+    pub fn adopt(device: wgpu::Device, queue: wgpu::Queue) -> Gpu {
+        let precision = Precision::for_features(device.features());
         let has_f64 = device.features().contains(wgpu::Features::SHADER_F64);
         Gpu {
             device,
@@ -485,14 +470,10 @@ mod tests {
     /// — so a host can give the crate its own single device. Skipped without a GPU.
     #[test]
     fn an_adopted_device_matches_an_opened_one() {
-        let Some(owned) = Gpu::shared("IDN_TEST_IDCT") else {
+        let Some(owned) = Gpu::shared() else {
             return;
         };
-        let adopted = Arc::new(Gpu::adopt(
-            owned.device.clone(),
-            owned.queue.clone(),
-            "IDN_TEST_IDCT",
-        ));
+        let adopted = Arc::new(Gpu::adopt(owned.device.clone(), owned.queue.clone()));
         assert_eq!(adopted.has_f64, owned.has_f64);
         assert_eq!(adopted.precision, owned.precision);
         let c = coefficients(96, 64, Fourcc::Shq2);
@@ -508,7 +489,7 @@ mod tests {
     /// back, picture after picture through the kept buffers.
     #[test]
     fn kept_on_the_gpu_as_read_back() {
-        let Some(gpu) = Gpu::shared("IDN_TEST_IDCT") else {
+        let Some(gpu) = Gpu::shared() else {
             eprintln!("no GPU: test skipped");
             return;
         };
@@ -538,7 +519,7 @@ mod tests {
 
     #[test]
     fn read_back_samples_are_the_cpus() {
-        let Some(gpu) = Gpu::shared("IDN_TEST_IDCT") else {
+        let Some(gpu) = Gpu::shared() else {
             eprintln!("no GPU: test skipped");
             return;
         };
@@ -579,7 +560,7 @@ mod tests {
     #[test]
     #[ignore = "timing"]
     fn per_2160p_picture() {
-        let Some(gpu) = Gpu::shared("IDN_TEST_IDCT") else {
+        let Some(gpu) = Gpu::shared() else {
             return;
         };
         let c = coefficients(3840, 2160, Fourcc::Shq2);

@@ -28,7 +28,7 @@ struct Opts {
     tokens: bool,
     /// The API over HTTPS with the desk's own certificate.
     tls: bool,
-    /// Channels 3 and 4 a linked pair (else channel 4 takes the talkback input).
+    /// Channels 3 and 4 a linked pair.
     pair: bool,
     /// The desk's session timeout.
     timeout: Option<Duration>,
@@ -176,14 +176,6 @@ impl Desk {
             c.channel(3, &json!({"name": "Keys", "iem": true})).unwrap();
         }
         assert_eq!(c.iem_mix_add("Drums", None).unwrap(), "drums");
-        if !o.pair {
-            // The mix's talkback input on channel 4.
-            let tb = c.state()["iem"]["mixes"][0]["talkback_input"]
-                .as_u64()
-                .unwrap();
-            c.channel(4, &json!({"source": tb, "name": "Drummer TB"}))
-                .unwrap();
-        }
         c.iem_mix(&json!({"id": "drums", "master_db": 0.0, "channels": {
             "1": {"level_db": -6.0, "pan": -1.0}, "2": {"pan": 1.0}, "3": {}}}))
             .unwrap();
@@ -594,7 +586,7 @@ fn the_site_ca_pinned() {
 
 /// The network's way: HTTPS with the desk's certificate pinned (or its fingerprint), a
 /// musician's `iem:` token that names its mix, refusals as typed errors, a read token
-/// that may listen but not talk.
+/// that may listen but not change the mix.
 #[test]
 fn tokens_and_a_pinned_certificate() {
     let d = Desk::new(
@@ -611,12 +603,10 @@ fn tokens_and_a_pinned_certificate() {
         token: alice.clone(),
         trust: Some(Trust::Certificate(der.clone())),
         mix: None,
-        talk: true,
         ..d.config()
     };
     let rx = Receiver::connect(base.clone()).unwrap();
     assert_eq!(rx.mix().unwrap().id, "drums", "the token's own mix");
-    assert!(rx.status().talk_allowed);
     let p = play(&rx);
     expect(
         &p,
@@ -677,7 +667,7 @@ fn tokens_and_a_pinned_certificate() {
     .err()
     .unwrap();
     assert!(matches!(e, Error::TokenRefused(_)), "{e:?}");
-    // A read token: listens (its mix named), may not talk.
+    // A read token: listens (its mix named).
     let rx = Receiver::connect(Config {
         token: d.token("bob", "read"),
         mix: Some("drums".into()),
@@ -685,13 +675,7 @@ fn tokens_and_a_pinned_certificate() {
     })
     .unwrap();
     let st = rx.status();
-    assert!(st.session && !st.talk_allowed, "{st:?}");
-    assert!(matches!(rx.talk_start(), Err(Error::NotAllowed(_))));
-    assert!(
-        events(&rx)
-            .iter()
-            .any(|e| matches!(e, Event::TalkRefused { .. })),
-    );
+    assert!(st.session, "{st:?}");
     assert_eq!(rx.mix().unwrap().id, "drums");
     // Its changes are refused by the desk: the desk's value comes back.
     let before = rx.mix().unwrap().master_db;
@@ -837,55 +821,6 @@ fn loss_reordering_and_a_dark_path() {
             .any(|e| matches!(e, Event::Disconnected { .. })),
     );
     stop.store(true, Ordering::Relaxed);
-}
-
-/// Push-to-talk: a 44.1 kHz stereo microphone, made mono 48 kHz Opus, arrives on the
-/// mix's talkback input (desk channel 4); silent once released.
-#[test]
-fn talkback_reaches_the_desk() {
-    let d = Desk::new("talk", Opts::default());
-    let rx = Receiver::connect(Config {
-        talk: true,
-        ..d.config()
-    })
-    .unwrap();
-    assert!(rx.status().talk_allowed);
-    let level = || d.c.meters()["ch"][3][0].as_f64().unwrap_or(-144.0);
-    // (Channel 4 played input 4's tone until it took the talkback input: its meter falls.)
-    wait_for(
-        "silence on channel 4 before talking",
-        Duration::from_secs(5),
-        || level() < -60.0,
-    );
-    rx.talk_start().unwrap();
-    let talker = {
-        let rx = rx.clone();
-        std::thread::spawn(move || {
-            let start = Instant::now();
-            for k in 0..150u64 {
-                let chunk: Vec<f32> = (0..441)
-                    .flat_map(|i| {
-                        let t = (k as usize * 441 + i) as f32 / 44_100.0;
-                        let v = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
-                        [v, v]
-                    })
-                    .collect();
-                rx.talk_feed(&chunk, 44_100, 2).unwrap();
-                let next = start + Duration::from_millis(10 * (k + 1));
-                std::thread::sleep(next.saturating_duration_since(Instant::now()));
-            }
-        })
-    };
-    wait_for("the talkback on channel 4", Duration::from_secs(5), || {
-        level() > -20.0
-    });
-    assert_eq!(d.mix()["talking"], true);
-    talker.join().unwrap();
-    rx.talk_stop().unwrap();
-    wait_for("silence after the button", Duration::from_secs(5), || {
-        level() < -60.0
-    });
-    assert!(!rx.status().talking);
 }
 
 /// Multicast on this host, when its network carries it to itself (else said and
@@ -1094,7 +1029,6 @@ fn the_c_abi() {
         );
         let ev = take(idn_iem_next_event(h, 1000));
         assert!(ev["type"].is_string(), "{ev}");
-        assert_eq!(idn_iem_talk_start(h), IDN_IEM_NOT_ALLOWED);
         assert_eq!(idn_iem_set_transport(h, 7), IDN_IEM_BAD_ARGUMENT);
         assert_eq!(idn_iem_set_output_latency_ms(h, 12.0), IDN_IEM_OK);
         assert_eq!(take(idn_iem_status_json(h))["output_ms"], 12.0);
@@ -1160,6 +1094,81 @@ fn the_c_abi() {
             idn_iem_render(std::ptr::null(), buf.as_mut_ptr(), 1),
             IDN_IEM_BAD_ARGUMENT
         );
+    }
+}
+
+/// The talkback C ABI without a Voice server: a configuration that can't work is
+/// refused with its reason; one that can returns at once, holds the talk until the
+/// channel is joined, says so in its status, and is freed.
+#[cfg(feature = "talkback")]
+#[test]
+fn the_talkback_c_abi() {
+    use idn_iem::ffi::*;
+    use std::ffi::{CStr, CString};
+    let none = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let voice = json!({"https": format!("http://127.0.0.1:{none}"), "talkback": ["Band talkback"]});
+    let mut code = 1;
+    let mut err = [0 as std::ffi::c_char; 256];
+    // SAFETY: valid arguments throughout.
+    unsafe {
+        let bad = CString::new(json!({"voice": voice}).to_string()).unwrap();
+        let h = idn_iem_talkback_connect(
+            bad.as_ptr(),
+            None,
+            std::ptr::null_mut(),
+            &mut code,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert!(h.is_null());
+        assert_eq!(code, IDN_IEM_CONFIG);
+        assert!(CStr::from_ptr(err.as_ptr()).to_str().unwrap().contains("token"));
+        let off = CString::new(json!({"voice": {"enabled": false}, "token": "idn1.a.b"}).to_string())
+            .unwrap();
+        let h = idn_iem_talkback_connect(
+            off.as_ptr(),
+            None,
+            std::ptr::null_mut(),
+            &mut code,
+            std::ptr::null_mut(),
+            0,
+        );
+        assert!(h.is_null() && code == IDN_IEM_CONFIG);
+
+        let cfg = CString::new(json!({"voice": voice, "token": "idn1.a.b"}).to_string()).unwrap();
+        let h = idn_iem_talkback_connect(
+            cfg.as_ptr(),
+            None,
+            std::ptr::null_mut(),
+            &mut code,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        assert!(!h.is_null() && code == IDN_IEM_OK);
+        assert_eq!(idn_iem_talkback_start(h), IDN_IEM_OK);
+        let mic = [0.1f32; 882];
+        assert_eq!(idn_iem_talkback_feed(h, mic.as_ptr(), 441, 44_100, 2), IDN_IEM_OK);
+        assert_eq!(
+            idn_iem_talkback_feed(h, mic.as_ptr(), 441, 44_100, 0),
+            IDN_IEM_BAD_ARGUMENT
+        );
+        let p = idn_iem_talkback_status_json(h);
+        assert!(!p.is_null());
+        let st: Value = serde_json::from_str(CStr::from_ptr(p).to_str().unwrap()).unwrap();
+        idn_iem_string_free(p);
+        assert_eq!(
+            (st["channel"].as_str(), st["held"].as_bool(), st["joined"].as_bool()),
+            (Some("Band talkback"), Some(true), Some(false)),
+            "{st}"
+        );
+        assert_eq!(idn_iem_talkback_stop(h), IDN_IEM_OK);
+        idn_iem_talkback_free(h);
+        assert_eq!(idn_iem_talkback_start(std::ptr::null()), IDN_IEM_BAD_ARGUMENT);
+        assert!(idn_iem_talkback_status_json(std::ptr::null()).is_null());
     }
 }
 

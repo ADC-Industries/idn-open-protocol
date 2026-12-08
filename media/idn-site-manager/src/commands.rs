@@ -21,7 +21,8 @@ impl State {
                 Ok(m) => {
                     self.log(&format!("panel: release {} {} kept", m.product, m.version));
                     Response::json(
-                        serde_json::json!({"ok": true, "product": m.product, "version": m.version}).to_string(),
+                        serde_json::json!({"ok": true, "product": m.product, "version": m.version})
+                            .to_string(),
                     )
                 }
                 Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
@@ -143,6 +144,8 @@ impl State {
                     Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
                 }
             }
+            // The broker's logins (§SM.6.1): the one way to change them, with the link or
+            // without (`--no-link`); listed in the status's `mqtt.users` (admins).
             "mqtt_user" => {
                 let Some(m) = &self.mqtt else {
                     return Response::json_err(
@@ -151,15 +154,27 @@ impl State {
                     );
                 };
                 let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+                // As the broker matches logins: without spaces around it, never empty.
                 let name = v["username"].as_str().unwrap_or("").trim();
-                let r = if v["remove"] == true {
-                    m.remove_user(name).map(drop)
-                } else {
-                    m.set_user(name, v["password"].as_str().unwrap_or(""))
+                if name.is_empty() {
+                    return Response::json_err("400 Bad Request", "username: a name");
+                }
+                if v["remove"].as_bool() == Some(true) {
+                    return match m.remove_user(name) {
+                        Ok(true) => ok(),
+                        Ok(false) => Response::json_err("404 Not Found", "no such MQTT user"),
+                        Err(e) => Response::json_err("500 Internal Server Error", &e.to_string()),
+                    };
+                }
+                let Some(password) = v["password"].as_str() else {
+                    return Response::json_err("400 Bad Request", "password, or remove: true");
                 };
-                match r {
+                match m.set_user(name, password) {
                     Ok(()) => ok(),
-                    Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                        Response::json_err("400 Bad Request", &e.to_string())
+                    }
+                    Err(e) => Response::json_err("500 Internal Server Error", &e.to_string()),
                 }
             }
             // The metrics token (N5): a new one (shown once, kept as its hash) or none.
@@ -285,8 +300,9 @@ impl State {
             "user" => {
                 let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
                 let name = v["name"].as_str().unwrap_or("").trim().to_owned();
-                // (A new user has no tokens to withdraw.)
-                let existed = self.users.role(&name).is_some();
+                // One lifecycle (users::set_user, users::remove_user): their engine tokens
+                // withdrawn first, on every machine (§SM.3.5); not written: nothing
+                // changed.
                 let res = match v["action"].as_str().unwrap_or("") {
                     // No role: the user's own kept (a password reset doesn't demote), a
                     // new user a viewer (bug run O).
@@ -294,29 +310,29 @@ impl State {
                         Some(r) if users::Role::parse(r).is_none() => {
                             Err("role: viewer, operator or admin".into())
                         }
-                        r => self
-                            .users
-                            .set(
-                                &name,
-                                v["password"].as_str(),
-                                r.and_then(users::Role::parse),
-                            )
-                            .map_err(|e| e.to_string()),
+                        r => users::set_user(
+                            &self.authority,
+                            &self.dir,
+                            &self.users,
+                            &name,
+                            v["password"].as_str(),
+                            r.and_then(users::Role::parse),
+                        )
+                        .map(|_| ())
+                        .map_err(|e| e.to_string()),
                     },
-                    "remove" => match self.users.remove(&name) {
-                        Ok(true) => Ok(()),
-                        Ok(false) => Err(format!("no user {name:?}")),
-                        Err(e) => Err(e.to_string()),
-                    },
+                    "remove" => {
+                        match users::remove_user(&self.authority, &self.dir, &self.users, &name) {
+                            Ok(true) => Ok(()),
+                            Ok(false) => Err(format!("no user {name:?}")),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
                     _ => Err("action: set or remove".into()),
                 };
                 match res {
                     Ok(()) => {
                         self.sessions.end_user(&name);
-                        // Their engine tokens too, on every machine (idn-site-manager.md §SM.3.5).
-                        if existed {
-                            self.withdraw_tokens(&name);
-                        }
                         self.log(&format!("panel: user {name} changed by {user}"));
                         ok()
                     }
@@ -412,7 +428,21 @@ impl State {
                 .parse()
                 .map_err(|_| io::Error::other("no request"))
                 .and_then(|id| a.deny(id)),
-            "revoke" => a.revoke(&s("fingerprint")),
+            // The one rule (§SM.4.5): the link's revoke when it runs (listed for good too),
+            // else the site authority's.
+            "revoke" => {
+                let fp = s("fingerprint");
+                let revoker = self.revoker.lock_ok().clone();
+                match revoker {
+                    Some(r) => r(&fp, "lan api"),
+                    None => crate::machines::revoke_on_authority(a, &self.dir, &fp),
+                }
+                .and_then(|known| {
+                    known
+                        .then_some(())
+                        .ok_or_else(|| io::Error::other("no such machine"))
+                })
+            }
             // A pairing relay, or not.
             "relay" => a.set_relay(&s("fingerprint"), field_bool(b, "on").unwrap_or(false)),
             // A service on a machine restarted, or the machine identified on its screens
@@ -660,7 +690,9 @@ impl State {
                 }
             }
             "password" => {
-                let r = set_password(&self.dir, &s("password"));
+                // (One way: users::set_site_password, the administrator's tokens
+                // withdrawn too.)
+                let r = users::set_site_password(&self.authority, &self.dir, &s("password"));
                 if r.is_ok() {
                     self.sessions.end_all();
                     self.log("panel: site password changed; everyone logs in again");

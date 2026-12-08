@@ -21,16 +21,12 @@ pub const NODE_LAN_PANEL: u16 = 29201;
 /// The IDN Site Manager's panel (HTTPS).
 pub const SITE_MANAGER: u16 = 29202;
 /// The Site Manager's Voice (HTTPS, `IDN_VOICE_HTTPS`): the API's port plus one. Voice
-/// over IDN's link takes the same number on UDP.
+/// over IDN's link is on the site's door ([`SITE_MANAGER_QUIC`], UDP).
 pub const SITE_VOICE: u16 = 29203;
 /// Linking two computers without a site (TCP).
 pub const PAIR_LINK: u16 = 29204;
-/// The remote site link (UDP; a gateway's is forwarded on its router).
-pub const SITE_LINK: u16 = 29205;
-/// The Site Manager's QUIC link (UDP).
+/// The site's door (UDP): the machine link, Voice's link and site media (idn-nat.md §NAT.6).
 pub const SITE_MANAGER_QUIC: u16 = 29206;
-/// Voice's calls (WebRTC, UDP).
-pub const VOICE_RTC: u16 = 29207;
 /// The Node's local API for programs (loopback).
 pub const NODE_API: u16 = 29208;
 /// The switcher's panel and API (loopback).
@@ -88,9 +84,7 @@ pub const SERVICES: &[u16] = &[
     SITE_MANAGER,
     SITE_VOICE,
     PAIR_LINK,
-    SITE_LINK,
     SITE_MANAGER_QUIC,
-    VOICE_RTC,
     NODE_API,
     SWITCHER,
     SWITCHER_LAN,

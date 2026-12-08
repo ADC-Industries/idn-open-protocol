@@ -11,10 +11,13 @@
 //! Enter (signs off cleanly), `--for SECONDS`, or by killing it (the output WAV is
 //! written every second, so it stays valid up to the last second).
 
-use idn_voice_client::{Client, Config, Event, FRAME_SAMPLES, MIC_RATES, SPEAKER_RATE, Stats};
+use idn_common::pcm::Pcm;
+use idn_common::wav::WavWriter;
+use idn_voice_client::{Client, Config, Event, SPEAKER_RATE, Stats};
 use serde_json::Value;
 use std::fs::File;
-use std::io::{self, BufRead as _, Seek as _, SeekFrom, Write as _};
+use std::io::{self, BufRead as _, BufWriter};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,15 +36,18 @@ usage: handset CONFIG.json [options]
   --every SECONDS  start a talk this often (default 10; more than --talk)
   --tone HZ        talk a sine tone at -12 dBFS (default 440 Hz)
   --wav FILE       talk a WAV file instead, looped (16-bit PCM, mono or stereo, at
-                   8000, 12000, 16000, 24000 or 48000 Hz)
+                   any rate)
   --out FILE.wav   write what is heard (16-bit mono 48 kHz)
   --for SECONDS    sign off and end after this long (default: run until `q` or killed)
   --help           this text
 
 Type q and Enter to sign off and end.";
 
-/// 20 ms, the library's frame.
+/// 20 ms: how much the example's microphone and speaker move a tick (the library cuts the
+/// site's own frames from it).
 const TICK: Duration = Duration::from_millis(20);
+/// A tick's samples at 48 kHz.
+const FRAME_SAMPLES: usize = 960;
 
 struct Args {
     config: String,
@@ -252,10 +258,13 @@ fn short(v: &Value) -> String {
 
 fn stats_line(s: &Stats) -> String {
     format!(
-        "stats: transport {}, talking {}, streams {}, packets {}, jitter {}/{} ms, \
-         mic_held {}, mic_dropped {}, lost {}, stalls {}, late {}, duplicates {}, dropped {}",
+        "stats: transport {}, talking {}, latency {} ({} ms frames), streams {}, packets {}, \
+         jitter {}/{} ms, mic_held {}, mic_dropped {}, lost {}, stalls {}, late {}, \
+         duplicates {}, dropped {}, datagrams out {} in {}",
         s.transport.map_or("none", |t| t.name()),
         s.talking,
+        s.latency.name(),
+        s.frame_ms,
         s.streams,
         s.packets,
         s.buffered_ms,
@@ -266,7 +275,9 @@ fn stats_line(s: &Stats) -> String {
         s.stalls,
         s.late,
         s.duplicates,
-        s.dropped
+        s.dropped,
+        s.datagrams_out,
+        s.datagrams_in
     )
 }
 
@@ -357,10 +368,8 @@ fn read_wav(path: &str) -> Result<(Vec<i16>, u32), String> {
             if !(channels == 1 || channels == 2) {
                 return Err(bad("mono or stereo only"));
             }
-            if !MIC_RATES.contains(&rate) {
-                return Err(bad(&format!(
-                    "{rate} Hz: give 8000, 12000, 16000, 24000 or 48000"
-                )));
+            if rate == 0 {
+                return Err(bad("a rate of 0 Hz"));
             }
             let samples: Vec<i16> = b[body..end]
                 .as_chunks::<2>()
@@ -389,65 +398,38 @@ fn read_wav(path: &str) -> Result<(Vec<i16>, u32), String> {
     Err(bad("no data chunk"))
 }
 
-/// What is heard, to a 16-bit mono 48 kHz WAV file: written and its header made right
-/// every second, so a killed run leaves a valid file.
+/// What is heard, to a 16-bit mono 48 kHz WAV file (idn_common::wav): written and its
+/// header made right every second, so a killed run leaves a valid file.
 struct WavOut {
-    file: File,
-    buf: Vec<u8>,
-    data: u32,
-    full: bool,
+    w: WavWriter<BufWriter<File>>,
+    /// Heard since the last write.
+    pcm: Vec<f32>,
+    told_full: bool,
 }
 
 impl WavOut {
     fn create(path: &str) -> io::Result<WavOut> {
-        let mut file = File::create(path)?;
-        let mut h = Vec::with_capacity(44);
-        h.extend_from_slice(b"RIFF");
-        h.extend_from_slice(&36u32.to_le_bytes());
-        h.extend_from_slice(b"WAVEfmt ");
-        h.extend_from_slice(&16u32.to_le_bytes());
-        h.extend_from_slice(&1u16.to_le_bytes()); // PCM
-        h.extend_from_slice(&1u16.to_le_bytes()); // mono
-        h.extend_from_slice(&SPEAKER_RATE.to_le_bytes());
-        h.extend_from_slice(&(SPEAKER_RATE * 2).to_le_bytes());
-        h.extend_from_slice(&2u16.to_le_bytes()); // block align
-        h.extend_from_slice(&16u16.to_le_bytes()); // bits
-        h.extend_from_slice(b"data");
-        h.extend_from_slice(&0u32.to_le_bytes());
-        file.write_all(&h)?;
         Ok(WavOut {
-            file,
-            buf: Vec::new(),
-            data: 0,
-            full: false,
+            w: WavWriter::create(Path::new(path), Pcm::I16, 1, SPEAKER_RATE)?,
+            pcm: Vec::new(),
+            told_full: false,
         })
     }
 
     fn push(&mut self, pcm: &[i16]) {
-        for s in pcm {
-            self.buf.extend_from_slice(&s.to_le_bytes());
-        }
+        self.pcm
+            .extend(pcm.iter().map(|&s| f32::from(s) / 32_768.0));
     }
 
     fn flush(&mut self) -> io::Result<()> {
         // A WAV holds under 4 GiB (about 12 hours here): the rest is left out.
-        let room = (u32::MAX - 36 - self.data) as usize & !1;
-        if self.buf.len() > room {
-            self.buf.truncate(room);
-            if !self.full {
-                self.full = true;
-                log("--out: the WAV file is full (4 GiB); no more is written");
-            }
+        self.w.write(&self.pcm)?;
+        self.pcm.clear();
+        if self.w.full() && !self.told_full {
+            self.told_full = true;
+            log("--out: the WAV file is full (4 GiB); no more is written");
         }
-        self.file.write_all(&self.buf)?;
-        self.data += self.buf.len() as u32;
-        self.buf.clear();
-        self.file.seek(SeekFrom::Start(4))?;
-        self.file.write_all(&(36 + self.data).to_le_bytes())?;
-        self.file.seek(SeekFrom::Start(40))?;
-        self.file.write_all(&self.data.to_le_bytes())?;
-        self.file.seek(SeekFrom::End(0))?;
-        self.file.flush()
+        self.w.update_header()
     }
 }
 

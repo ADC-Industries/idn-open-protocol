@@ -14,37 +14,37 @@ stop_all() { for p in "${PIDS[@]}"; do kill $p 2>/dev/null; done; for p in "${PI
 
 # Sending SpeedHQ (the encoder), one receiver.
 s_send() { local size=$1
-  bg $B/idn-send --no-node --no-mdns --port 7781 --size $size --fps 60/1 --fourcc SHQ2 --seconds 36; local S=$LAST
-  sleep 1; bg $B/idn-recv 127.0.0.1:7781 --no-node --seconds 34
+  bg $B/idn send --no-node --no-mdns --port 7781 --size $size --fps 60/1 --fourcc SHQ2 --seconds 36; local S=$LAST
+  sleep 1; bg $B/idn recv 127.0.0.1:7781 --no-node --seconds 34
   measure send-shq2-$size $S; stop_all; }
 # Receiving SpeedHQ (the decoder).
 s_recv() { local size=$1 fcc=$2 extra=${3:-}
-  bg $B/idn-send --no-node --no-mdns --port 7781 --size $size --fps 60/1 --fourcc $fcc --seconds 36
-  sleep 1; bg $B/idn-recv 127.0.0.1:7781 --no-node --seconds 34 $extra; local R=$LAST
+  bg $B/idn send --no-node --no-mdns --port 7781 --size $size --fps 60/1 --fourcc $fcc --seconds 36
+  sleep 1; bg $B/idn recv 127.0.0.1:7781 --no-node --seconds 34 $extra; local R=$LAST
   measure recv-$(echo $fcc | tr A-Z a-z)-$size${extra:+-low} $R; stop_all; }
-# Receiving H.264 (an NDI|HX-style stream of the 4K test file): idn-recv saves the
+# Receiving H.264 (an NDI|HX-style stream of the 4K test file): idn recv saves the
 # compressed stream without decoding it, so this is the network side only (decoding is
 # FFmpeg's, in the programs that show it: OBS, the switcher).
 s_recv_hx() {
-  bg $B/idn-send --no-node --no-mdns --port 7781 --hx $ROOT/../handoff/lab4h/uhd.h264 --seconds 36
-  sleep 1; bg $B/idn-recv 127.0.0.1:7781 --no-node --seconds 34; local R=$LAST
+  bg $B/idn send --no-node --no-mdns --port 7781 --hx $ROOT/../handoff/lab4h/uhd.h264 --seconds 36
+  sleep 1; bg $B/idn recv 127.0.0.1:7781 --no-node --seconds 34; local R=$LAST
   measure recv-h264-uhd-passthrough $R; stop_all; }
 # The media player sending a 1080p30 file with sound.
 s_player() {
   bg $B/idn-codec play $AV/fb20.mp4 --name ProfPlay --loop --port 7782; local P=$LAST
-  sleep 1; bg $B/idn-recv 127.0.0.1:7782 --no-node --seconds 34
+  sleep 1; bg $B/idn recv 127.0.0.1:7782 --no-node --seconds 34
   measure player-1080p30 $P; stop_all; }
 # The switcher: four 1080p30 SpeedHQ inputs, a cut to one, its program received and
 # recorded. $1: "" (GPU) or --cpu.
 s_switcher() { local mode=${1:-}
-  for i in 1 2 3 4; do bg $B/idn-send --no-node --no-mdns --port 779$i --size 1920x1080 --fps 30/1 --fourcc SHQ2 --name In$i --seconds ${SWSECS:-40}; done
+  for i in 1 2 3 4; do bg $B/idn send --no-node --no-mdns --port 779$i --size 1920x1080 --fps 30/1 --fourcc SHQ2 --name In$i --seconds ${SWSECS:-40}; done
   bg $B/idn-switcher --format 1080p30 --port 27971 --no-node $mode; local W=$LAST
   sleep 4
   api() { curl -s -H "X-IDN-Switcher: 1" -H "Content-Type: application/json" -X POST "http://127.0.0.1:27971/api/v1/$1" -d "$2"; }
   for i in 1 2 3 4; do api add_input "{\"network\": \"127.0.0.1:779$i\"}" >/dev/null; done
   sleep 2; on_bus http://127.0.0.1:27971/api/v1 program 1; on_bus http://127.0.0.1:27971/api/v1 preview 2; api audio '{"source": "program"}' >/dev/null
   rm -f $OUT/sw.mkv; api stream_add "{\"file\": \"$OUT/sw.mkv\"}" >/dev/null
-  bg $B/idn-recv "$H (Switcher)" --no-node --seconds 36
+  bg $B/idn recv "$H (Switcher)" --no-node --seconds 36
   measure switcher-4x1080p30${mode:+-cpu} $W 6 ${SWWIN:-10}; stop_all; }
 # Sound: a card's input sent, and received to a card (the ALSA loopback).
 s_audio() {

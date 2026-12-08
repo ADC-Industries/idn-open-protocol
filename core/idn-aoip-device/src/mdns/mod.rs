@@ -1,6 +1,14 @@
 //! The device's mDNS (§2): its services' records, answers to queries (unicast when asked
 //! with the QU bit), an announcement at start and goodbyes (TTL 0) at exit and when a
 //! service goes (§2.1's advice: as a normal responder does).
+//!
+//! Built on IDN's own mDNS pieces where they fit: the DNS messages
+//! (`idn_open_protocol::discovery::dns`) and the group and port. Not on its generic
+//! announcer (`discovery::service::ServiceAnnouncer`, consolidation F3e, 2026-12-07): a
+//! device answers on one interface with its own host name and address, with TXT records
+//! and per-service lifetimes, unicast to QU and legacy askers, with known-answer
+//! suppression, and holds multicast groups and lets the browser hear what it hears;
+//! the announcer offers instances of one service on every interface and no more.
 
 use crate::device::Device;
 use idn_open_protocol::discovery::dns::{self, Name, RData, Record};
@@ -18,8 +26,7 @@ pub use lookup::*;
 pub use records::*;
 pub use responder::*;
 
-const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
-const PORT: u16 = 5353;
+use idn_open_protocol::discovery::{MDNS_GROUP as GROUP, MDNS_PORT as PORT};
 
 #[cfg(test)]
 mod tests {

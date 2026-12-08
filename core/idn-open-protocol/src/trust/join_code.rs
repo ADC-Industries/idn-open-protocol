@@ -1,13 +1,14 @@
 //! Joining a site with a code typed on the device (§E.10.10): the site's join mode, the
-//! authority's codes (issued, single use, 10 minutes, 5 tries, kept across restarts),
+//! authority's codes (issued, single use, kept across restarts; the codes and the wrong
+//! tries by address are [`super::codes`]'s: 6 digits, 10 minutes, 5 tries),
 //! and the password-authenticated exchange (SPAKE2) that checks a typed code without
 //! letting anyone who sees, or plays, one side learn the code offline.
 
+use super::codes::{AddressFails, CODE_LIFE, OneTimeCode, normalize};
 use super::proto;
 use idn_common::hex::{hex, unhex};
 use sha2::{Digest, Sha256};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
-use std::collections::BTreeMap;
 use std::io;
 use std::net::IpAddr;
 use std::path::Path;
@@ -54,18 +55,9 @@ impl JoinMode {
 
 /// The site option that holds the join mode (§E.20.3).
 pub const JOIN_MODE_KEY: &str = "join.mode";
-/// How long a code is good for, seconds.
-pub const CODE_LIFE_S: u64 = 600;
-/// Wrong tries a code takes before it is burned.
-pub const CODE_TRIES: u32 = 5;
 /// Unused codes a site holds at once; issuing another burns the oldest. Each is one run
 /// of the exchange, and so one guess a rogue authority gets per typed code (§E.10.10).
 pub const MAX_CODES: usize = 4;
-/// Failed code tries from one address within [`ADDRESS_WINDOW_S`] before that address is
-/// refused code joins for the rest of the window.
-pub const ADDRESS_FAILS: usize = 10;
-/// See [`ADDRESS_FAILS`].
-pub const ADDRESS_WINDOW_S: u64 = 600;
 
 /// The file the authority keeps its codes in, beside its keys (mode 0600).
 pub(crate) const CODES_FILE: &str = "join_codes.tsv";
@@ -107,12 +99,21 @@ pub(crate) enum Burned {
 #[derive(Debug, Clone)]
 struct Code {
     id: u64,
-    code: String,
-    expires: u64,
-    /// Tries left, a try taken as each exchange starts (given back if another code
-    /// matched).
-    tries: u32,
+    /// The code, its end and its tries left, a try taken as each exchange starts (given
+    /// back if another code matched).
+    one: OneTimeCode,
     issuer: String,
+}
+
+impl Code {
+    /// When it ends, Unix seconds.
+    fn expires(&self) -> u64 {
+        self.one.expires_ms / 1000
+    }
+
+    fn live(&self, now: u64) -> bool {
+        self.one.live(now.saturating_mul(1000))
+    }
 }
 
 /// The authority's codes and the failed tries by address.
@@ -120,8 +121,8 @@ struct Code {
 pub(crate) struct Codes {
     list: Vec<Code>,
     next_id: u64,
-    /// Failed tries by address: their times (Unix seconds), the last window's.
-    fails: BTreeMap<IpAddr, Vec<u64>>,
+    /// Failed tries by address.
+    fails: AddressFails,
 }
 
 impl Codes {
@@ -138,9 +139,11 @@ impl Codes {
                 let code = String::from_utf8(unhex(code)?).ok()?;
                 Some(Code {
                     id: id.parse().ok()?,
-                    code: normalize(&code)?,
-                    expires: expires.parse().ok()?,
-                    tries: tries.parse().ok()?,
+                    one: OneTimeCode {
+                        code: normalize(&code)?,
+                        expires_ms: expires.parse::<u64>().ok()?.saturating_mul(1000),
+                        tries: tries.parse().ok()?,
+                    },
                     issuer: (*issuer).to_owned(),
                 })
             })
@@ -149,7 +152,7 @@ impl Codes {
         Codes {
             list,
             next_id,
-            fails: BTreeMap::new(),
+            fails: AddressFails::default(),
         }
     }
 
@@ -163,9 +166,9 @@ impl Codes {
                     "{}\t{}\t{}\t{}\t{}\n",
                     c.id,
                     // Hex: the file never shows the digits at a glance.
-                    hex(c.code.as_bytes()),
-                    c.expires,
-                    c.tries,
+                    hex(c.one.code.as_bytes()),
+                    c.expires(),
+                    c.one.tries,
                     c.issuer.replace(['\t', '\n', '\r'], " ")
                 )
             })
@@ -176,11 +179,11 @@ impl Codes {
     /// Drops the codes expired at `now`; whether any was.
     pub(crate) fn prune(&mut self, now: u64) -> bool {
         let n = self.list.len();
-        self.list.retain(|c| c.expires > now && c.tries > 0);
+        self.list.retain(|c| c.live(now));
         n != self.list.len()
     }
 
-    /// A new code from `issuer`, good until `now` + 10 minutes. Past [`MAX_CODES`] the
+    /// A new code from `issuer`, good until `now` + [`CODE_LIFE`]. Past [`MAX_CODES`] the
     /// oldest is burned.
     pub(crate) fn issue(&mut self, issuer: &str, now: u64) -> (IssuedCode, Option<Burned>) {
         self.prune(now);
@@ -188,23 +191,26 @@ impl Codes {
             let old = self.list.remove(0);
             Burned::Replaced(old.id)
         });
-        let code = loop {
-            let c = crate::random::code_digits(6);
-            if !self.list.iter().any(|x| x.code == c) {
+        // (A code's end in whole seconds, as the file keeps it.)
+        let one = loop {
+            let c = OneTimeCode::new(now.saturating_mul(1000), CODE_LIFE);
+            if !self.list.iter().any(|x| x.one.code == c.code) {
                 break c;
             }
         };
         let id = self.next_id;
         self.next_id += 1;
-        let expires = now + CODE_LIFE_S;
+        let issued = IssuedCode {
+            id,
+            code: one.code.clone(),
+            expires: one.expires_ms / 1000,
+        };
         self.list.push(Code {
             id,
-            code: code.clone(),
-            expires,
-            tries: CODE_TRIES,
+            one,
             issuer: issuer.chars().take(64).collect(),
         });
-        (IssuedCode { id, code, expires }, replaced)
+        (issued, replaced)
     }
 
     /// Removes the code `id`; whether it was there.
@@ -218,11 +224,11 @@ impl Codes {
     pub(crate) fn info(&self, now: u64) -> Vec<JoinCodeInfo> {
         self.list
             .iter()
-            .filter(|c| c.expires > now && c.tries > 0)
+            .filter(|c| c.live(now))
             .map(|c| JoinCodeInfo {
                 id: c.id,
-                expires: c.expires,
-                tries_left: c.tries,
+                expires: c.expires(),
+                tries_left: c.one.tries,
                 issuer: c.issuer.clone(),
             })
             .collect()
@@ -233,10 +239,10 @@ impl Codes {
     pub(crate) fn take_tries(&mut self, now: u64) -> Vec<(u64, String)> {
         self.list
             .iter_mut()
-            .filter(|c| c.expires > now && c.tries > 0)
+            .filter(|c| c.live(now))
             .map(|c| {
-                c.tries -= 1;
-                (c.id, c.code.clone())
+                c.one.take_try();
+                (c.id, c.one.code.clone())
             })
             .collect()
     }
@@ -249,7 +255,7 @@ impl Codes {
         let n = self.list.len();
         self.list.retain(|c| c.id != used);
         for c in self.list.iter_mut().filter(|c| others.contains(&c.id)) {
-            c.tries = (c.tries + 1).min(CODE_TRIES);
+            c.one.give_back();
         }
         n != self.list.len()
     }
@@ -261,68 +267,28 @@ impl Codes {
             .list
             .iter()
             .filter(|c| ids.contains(&c.id))
-            .map(|c| c.tries)
+            .map(|c| c.one.tries)
             .max()
             .unwrap_or(0);
         let burned: Vec<Burned> = self
             .list
             .iter()
-            .filter(|c| ids.contains(&c.id) && c.tries == 0)
+            .filter(|c| ids.contains(&c.id) && c.one.tries == 0)
             .map(|c| Burned::Tries(c.id))
             .collect();
-        self.list.retain(|c| c.tries > 0);
+        self.list.retain(|c| c.one.tries > 0);
         (left, burned)
     }
 
     /// Seconds until `addr` may try a code again, if it is refused now.
     pub(crate) fn limited(&mut self, addr: Option<IpAddr>, now: u64) -> Option<u64> {
-        // An IPv6 address by its /64: one host may take a new one in it for each try.
-        let addr = crate::web::limits::address_key(addr?);
-        let f = self.fails.get_mut(&addr)?;
-        f.retain(|t| now < t + ADDRESS_WINDOW_S);
-        if f.is_empty() {
-            self.fails.remove(&addr);
-            return None;
-        }
-        (f.len() >= ADDRESS_FAILS).then(|| f[0] + ADDRESS_WINDOW_S - now)
+        self.fails.limited(addr, now)
     }
 
     /// A failed try from `addr`.
     pub(crate) fn note_fail(&mut self, addr: Option<IpAddr>, now: u64) {
-        let Some(addr) = addr.map(crate::web::limits::address_key) else {
-            return;
-        };
-        // Bounded: the addresses of the last window, at most 4096 of them; full, the one
-        // that failed longest ago is let go (skipping new ones turned the address limit
-        // off for everyone once full; bug run S).
-        if self.fails.len() >= 4096 && !self.fails.contains_key(&addr) {
-            self.fails
-                .retain(|_, f| f.last().is_some_and(|t| now < t + ADDRESS_WINDOW_S));
-            while self.fails.len() >= 4096 {
-                let Some(oldest) = self
-                    .fails
-                    .iter()
-                    .min_by_key(|(_, f)| f.last().copied().unwrap_or(0))
-                    .map(|(a, _)| *a)
-                else {
-                    break;
-                };
-                self.fails.remove(&oldest);
-            }
-        }
-        let f = self.fails.entry(addr).or_default();
-        f.push(now);
-        if f.len() > ADDRESS_FAILS {
-            f.remove(0);
-        }
+        self.fails.note(addr, now);
     }
-}
-
-/// A typed code as kept: six digits, spaces dropped (`"482 913"` → `"482913"`); `None` if
-/// it isn't six digits.
-pub fn normalize(typed: &str) -> Option<String> {
-    let bare: String = typed.chars().filter(|c| !c.is_whitespace()).collect();
-    (bare.len() == 6 && bare.bytes().all(|b| b.is_ascii_digit())).then_some(bare)
 }
 
 // ---- the exchange (§E.10.10)
@@ -526,6 +492,7 @@ pub(crate) fn authority_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trust::codes::{ADDRESS_FAILS, ADDRESS_WINDOW, CODE_TRIES};
 
     const DEV: &[u8] = b"device spki";
     const CA: &[u8] = b"ca spki";
@@ -588,7 +555,7 @@ mod tests {
         let mut c = Codes::default();
         let (a, _) = c.issue("op", 1000);
         assert_eq!(a.code.len(), 6);
-        assert_eq!(a.expires, 1000 + CODE_LIFE_S);
+        assert_eq!(a.expires, 1000 + CODE_LIFE.as_secs());
         // Five failed exchanges burn it.
         for i in 0..CODE_TRIES {
             let ids: Vec<u64> = c.take_tries(1001).iter().map(|x| x.0).collect();
@@ -600,8 +567,8 @@ mod tests {
         assert!(c.take_tries(1002).is_empty());
         // Expired.
         let (b, _) = c.issue("op", 2000);
-        assert!(c.take_tries(2000 + CODE_LIFE_S).is_empty());
-        assert!(c.info(2000 + CODE_LIFE_S).is_empty());
+        assert!(c.take_tries(2000 + CODE_LIFE.as_secs()).is_empty());
+        assert!(c.info(2000 + CODE_LIFE.as_secs()).is_empty());
         let _ = b;
         // Used once; the other code's try given back.
         let (x, _) = c.issue("op", 3000);
@@ -630,9 +597,9 @@ mod tests {
             assert_eq!(c.limited(a, 100 + t), None);
             c.note_fail(a, 100 + t);
         }
-        assert_eq!(c.limited(a, 110), Some(ADDRESS_WINDOW_S - 10));
+        assert_eq!(c.limited(a, 110), Some(ADDRESS_WINDOW.as_secs() - 10));
         assert_eq!(c.limited(Some("10.0.0.8".parse().unwrap()), 110), None);
-        assert_eq!(c.limited(a, 100 + ADDRESS_WINDOW_S), None);
+        assert_eq!(c.limited(a, 100 + ADDRESS_WINDOW.as_secs()), None);
         // An IPv6 host taking a new address in its /64 for each try is one address.
         let six = |n: u16| Some(IpAddr::from([0x2001, 0xdb8, 0, 1, 0, 0, 0, n]));
         for n in 0..ADDRESS_FAILS as u16 {
@@ -642,14 +609,17 @@ mod tests {
         // Full, the address that failed longest ago is let go, and new ones still count.
         let mut d = Codes::default();
         for n in 0..4096u32 {
-            d.note_fail(Some(IpAddr::from(n.to_be_bytes())), 1000 + u64::from(n % 50));
+            d.note_fail(
+                Some(IpAddr::from(n.to_be_bytes())),
+                1000 + u64::from(n % 50),
+            );
         }
         let new: Option<IpAddr> = Some("192.0.2.1".parse().unwrap());
         for _ in 0..ADDRESS_FAILS {
             d.note_fail(new, 1100);
         }
         assert!(d.limited(new, 1101).is_some());
-        assert_eq!(d.fails.len(), 4096);
+        assert_eq!(d.fails.addresses(), 4096);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! What needs attention on the site (idn-site-manager.md §SM.7.4): one roll-up of every machine's
 //! problems, whichever way it reports — from its Node's report on the trust connection, or
 //! from the link (its version and its `node/update` value) — offline, a failed service, an
-//! update failed or rolled back, a version other than the Site Manager's, the site clock
+//! update failed or rolled back, a version this Site Manager doesn't work with (its
+//! compatibility rule, `link::server::compat`: the same as the machine record's), the site clock
 //! not locked, and what the Node itself says is wrong — with the staged rollout's counts.
 //! In `GET /api/v1/status` (`attention`, `versions`, `rollout`) and each machine's
 //! `attention` in the machine list (status.rs); a problem starting or ending is a typed
@@ -20,9 +21,35 @@ pub(crate) fn own_version() -> (String, String) {
     )
 }
 
-/// "Build X" of a build line ("Build X (date)"): what tells two builds apart.
-fn build_of(line: &str) -> &str {
-    line.split(" (").next().unwrap_or(line).trim()
+/// A machine's version as a problem (`version_mismatch`) when this Site Manager doesn't
+/// work with it: too old, too new or no version of the form major.minor.patch, as the
+/// machine record's `compat` says (`link::server::compat`). Another patch of a series it
+/// works with, or another build, is none: the record says `ok` and so does this.
+fn version_problem(
+    machine: &str,
+    version: &str,
+    build: &str,
+    own: &(String, String),
+) -> Option<Value> {
+    if version.is_empty() {
+        return None;
+    }
+    let compat = crate::link::server::compat_json(version);
+    if compat["status"] == "ok" {
+        return None;
+    }
+    Some(problem(
+        "version_mismatch",
+        "warning",
+        &format!(
+            "{machine}: {}",
+            compat["reason"]
+                .as_str()
+                .unwrap_or("a version this Site Manager doesn't work with")
+        ),
+        json!({"version": version, "build": build, "compat": compat["status"],
+               "site_manager": {"version": own.0, "build": own.1}}),
+    ))
 }
 
 /// An update that failed (`failed`) or was put back (`rolled_back`) as a problem; none
@@ -49,22 +76,20 @@ fn update_problem(machine: &str, state: &str, version: &str, why: &str) -> Optio
 }
 
 /// One machine's problems from the link alone (connected there, no report on the trust
-/// connection): another version than the Site Manager's (its hello's: no build to
-/// compare), and its update as its `node/update` value says.
+/// connection): a version this Site Manager doesn't work with (its hello's), and its
+/// update as its `node/update` value says.
 pub(crate) fn link_problems(machine: &str, l: &LinkSide, own: &(String, String)) -> Vec<Value> {
     let mut out = Vec::new();
-    if !l.version.is_empty() && l.version != own.0 {
-        out.push(problem(
-            "version_mismatch",
-            "warning",
-            &format!("{machine} runs {}; the Site Manager {}", l.version, own.0),
-            json!({"version": l.version, "build": "", "site_manager": {"version": own.0, "build": own.1}}),
-        ));
-    }
+    out.extend(version_problem(machine, &l.version, "", own));
     if let Some(u) = l.values.get("node/update") {
         let u = &u["value"];
         let s = |k: &str| u[k].as_str().unwrap_or("");
-        out.extend(update_problem(machine, s("state"), s("version"), s("error")));
+        out.extend(update_problem(
+            machine,
+            s("state"),
+            s("version"),
+            s("error"),
+        ));
     }
     out
 }
@@ -74,26 +99,13 @@ pub(crate) fn machine_problems(r: &NodeReport, own: &(String, String)) -> Vec<Va
     let e = &r.report;
     let machine = e.attr("name").unwrap_or("");
     let mut out = Vec::new();
-    // Another version (or another build of it) than the Site Manager's.
-    let (v, b) = (
+    // A version this Site Manager doesn't work with.
+    out.extend(version_problem(
+        machine,
         e.attr("version").unwrap_or(""),
         e.attr("build").unwrap_or(""),
-    );
-    let build_differs = !b.is_empty() && build_of(b) != build_of(&own.1);
-    if (!v.is_empty() && v != own.0) || build_differs {
-        out.push(problem(
-            "version_mismatch",
-            "warning",
-            &format!(
-                "{machine} runs {} ({}); the Site Manager {} ({})",
-                if v.is_empty() { "?" } else { v },
-                build_of(b),
-                own.0,
-                build_of(&own.1)
-            ),
-            json!({"version": v, "build": b, "site_manager": {"version": own.0, "build": own.1}}),
-        ));
-    }
+        own,
+    ));
     // Services that failed (§N.14.4: it said it can't run here and isn't started again).
     for s in e
         .children_named("service")
@@ -235,6 +247,18 @@ pub(crate) fn rollup(
 mod tests {
     use super::*;
 
+    /// A version this Site Manager works with (the oldest it takes), another patch of
+    /// that series, and one too old.
+    fn ok_version() -> String {
+        let (a, b, c) = crate::link::server::compat::MIN_MACHINE;
+        format!("{a}.{b}.{c}")
+    }
+    fn ok_patch() -> String {
+        let (a, b, c) = crate::link::server::compat::MIN_MACHINE;
+        format!("{a}.{b}.{}", c + 7)
+    }
+    const TOO_OLD: &str = "0.0.1";
+
     fn report(fp: &str, xml: &str) -> NodeReport {
         NodeReport {
             fingerprint: fp.into(),
@@ -260,25 +284,33 @@ mod tests {
     /// back update and an unlocked clock, one offline, one well; the rollout's counts.
     #[test]
     fn machines_needing_attention_and_version_mismatch() {
-        let own = ("0.2.0".to_owned(), "Build abc123 (2026-11-18)".to_owned());
+        let own = (ok_version(), "Build abc123 (2026-11-18)".to_owned());
         let reports = vec![
             report(
                 "aa",
-                r#"<idn_node_report name="BOOTH" version="0.1.9" build="Build abc123 (2026-11-18)"/>"#,
+                &format!(
+                    r#"<idn_node_report name="BOOTH" version="{TOO_OLD}" build="Build abc123 (2026-11-18)"/>"#
+                ),
             ),
             report(
                 "bb",
-                r#"<idn_node_report name="STAGE" version="0.2.0" build="Build abc123 (2026-11-17)">
+                &format!(
+                    r#"<idn_node_report name="STAGE" version="{}" build="Build def456 (2026-11-17)">
                      <service id="aes67" title="AES67" state="failed" line="no PTP"/>
                      <service id="listen" state="running"/>
                      <update state="rolled_back" version="0.2.1" error="didn't check in"/>
                      <clock state="slave" locked="false"/>
                      <problems><problem name="site_manager_unreachable" level="warning" text="x"/></problems>
                    </idn_node_report>"#,
+                    ok_patch()
+                ),
             ),
             report(
                 "dd",
-                r#"<idn_node_report name="FOH" version="0.2.0" build="Build abc123"><clock state="master"/></idn_node_report>"#,
+                &format!(
+                    r#"<idn_node_report name="FOH" version="{}" build="Build abc123"><clock state="master"/></idn_node_report>"#,
+                    ok_version()
+                ),
             ),
         ];
         let devices = vec![
@@ -317,10 +349,7 @@ mod tests {
             ]
         );
         assert_eq!(names("cc"), ["offline"]);
-        assert!(
-            names("dd").is_empty(),
-            "the same build, a date apart: no mismatch"
-        );
+        assert!(names("dd").is_empty(), "a version it works with");
         assert_eq!(v["versions"]["mismatched"][0]["fingerprint"], "aa");
         assert_eq!(v["versions"]["mismatched"].as_array().unwrap().len(), 1);
         assert_eq!(v["rollout"]["sent"], 2);
@@ -354,7 +383,7 @@ mod tests {
     fn a_machine_on_the_link_is_not_offline() {
         use crate::machines::Linked;
         use std::sync::Arc;
-        let own = ("0.2.0".to_owned(), "Build abc123".to_owned());
+        let own = (ok_version(), "Build abc123".to_owned());
         let devices = vec![device("ee", "JOINED", false), device("ff", "GONE", false)];
         let linked = Linked::default();
         let offline = |linked: &Linked| -> Vec<String> {
@@ -367,7 +396,7 @@ mod tests {
         };
         assert_eq!(offline(&linked), ["ee", "ff"]);
         linked.set(Arc::new(|| {
-            LinkSides::from([("ee".to_owned(), on_link("0.2.0", None))])
+            LinkSides::from([("ee".to_owned(), on_link(&ok_version(), None))])
         }));
         assert_eq!(offline(&linked), ["ff"]);
     }
@@ -377,7 +406,7 @@ mod tests {
     /// the link; a machine on both is judged once, by its report.
     #[test]
     fn the_same_rollup_for_the_trust_connection_and_the_link() {
-        let own = ("0.2.0".to_owned(), "Build abc123".to_owned());
+        let own = (ok_version(), "Build abc123".to_owned());
         let devices = vec![
             device("tt", "TRUST", true),
             device("ll", "LINK", false),
@@ -386,17 +415,23 @@ mod tests {
         let reports = vec![
             report(
                 "tt",
-                r#"<idn_node_report name="TRUST" version="0.1.9">
+                &format!(
+                    r#"<idn_node_report name="TRUST" version="{TOO_OLD}">
                      <update state="rolled_back" version="0.2.0" error="didn't check in"/>
-                   </idn_node_report>"#,
+                   </idn_node_report>"#
+                ),
             ),
-            report("bb", r#"<idn_node_report name="BOTH" version="0.2.0"/>"#),
+            report(
+                "bb",
+                &format!(r#"<idn_node_report name="BOTH" version="{}"/>"#, ok_patch()),
+            ),
         ];
-        let rolled = json!({"state": "rolled_back", "version": "0.2.0", "error": "didn't check in"});
+        let rolled =
+            json!({"state": "rolled_back", "version": "0.2.0", "error": "didn't check in"});
         let linked = LinkSides::from([
-            ("ll".to_owned(), on_link("0.1.9", Some(rolled))),
+            ("ll".to_owned(), on_link(TOO_OLD, Some(rolled))),
             // On both: its link says an older version, its report (newer) is what counts.
-            ("bb".to_owned(), on_link("0.1.9", None)),
+            ("bb".to_owned(), on_link(TOO_OLD, None)),
         ]);
         let v = rollup(&devices, &reports, &linked, &own, &Value::Null);
         let of = |fp: &str| -> Vec<(String, String)> {

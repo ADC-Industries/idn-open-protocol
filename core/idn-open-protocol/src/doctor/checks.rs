@@ -1,5 +1,7 @@
 //! The checks themselves (the order `idn doctor` prints them in).
 
+mod off_site;
+
 use super::*;
 use crate::discovery::{self, BrowseOptions, Source};
 use crate::frame::{Limits, read_frame};
@@ -104,6 +106,7 @@ pub fn run_with(opts: &Options, progress: impl FnMut(Progress<'_>)) -> Report {
             Group::Firewall => r.firewall(),
             Group::SharedNetwork => r.shared_network(),
             Group::Discovery => r.discovery(),
+            Group::OffSite => r.off_site(),
             Group::Media => r.media(),
             Group::Gpu => {}
         }

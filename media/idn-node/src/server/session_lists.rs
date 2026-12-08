@@ -179,6 +179,7 @@ impl NodeCore {
                     for_s: x.attr("for_s").and_then(|v| v.parse().ok()).unwrap_or(0),
                     line: x.attr("line").unwrap_or("").chars().take(300).collect(),
                     gave_up: x.attr("gave_up") == Some("true"),
+                    again_in_s: x.attr("again_in_s").and_then(|v| v.parse().ok()),
                 };
                 Some((x.attr("id")?.to_owned(), st))
             })

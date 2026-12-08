@@ -54,6 +54,11 @@ pub struct NodeStatus {
     pub capture: Capture,
     /// The link to another location (R.18).
     pub sitelink: SiteLink,
+    /// The link to the Site Manager (idn-link.md): `connected`, `transport`, `quic_via`,
+    /// `address`, the outbox (`queued`, `dropped`, `queued_bytes`, `limit_bytes`),
+    /// `last_error`, …; null while the link isn't running.
+    #[serde(default)]
+    pub link: Value,
     /// Listening on phones (§N.19).
     pub listen: Listen,
     /// IDN Data (§N.24).

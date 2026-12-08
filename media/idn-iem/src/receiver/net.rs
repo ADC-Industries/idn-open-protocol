@@ -110,32 +110,6 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn send_talk(
-        &self,
-        data: &[u8],
-        samples: u16,
-        last: bool,
-        seq: u32,
-    ) -> Result<(), Error> {
-        let (flow, to) = {
-            let n = self.net.lock_ok();
-            (n.flow, n.desk_udp)
-        };
-        let to = to.ok_or(Error::NoFlow)?;
-        let p = Packet::Talk(wire::Talk {
-            flow,
-            client: self.client,
-            seq,
-            frame_samples: samples,
-            flags: if last { wire::TALK_LAST } else { 0 },
-            data: data.to_vec(),
-        });
-        self.socket
-            .send_to(&p.to_bytes(), to)
-            .map(|_| ())
-            .map_err(|e| Error::Io(e.to_string()))
-    }
-
     /// An AUDIO packet in (from the desk's address, or the group).
     pub(super) fn audio(&self, a: wire::Audio, mcast: bool) {
         {
@@ -207,15 +181,6 @@ impl Core {
                     if n.session != Session::Ok {
                         n.session = Session::Refused(Error::Busy(r.message.clone()));
                     }
-                }
-                Reply::NotAllowed if n.talk_allowed => {
-                    // Listening, without talking.
-                    n.talk_allowed = false;
-                    n.session = Session::Connecting;
-                    n.next_subscribe = now;
-                    events.push(Event::TalkRefused {
-                        reason: r.message.clone(),
-                    });
                 }
                 s => {
                     let e = Error::of_reply(s, &r.message);
@@ -295,13 +260,10 @@ impl Core {
         if subscribe {
             n.next_subscribe = now + Duration::from_millis(500);
             n.subscribes += 1;
-            let mut flags = match n.transport {
+            let flags = match n.transport {
                 Transport::Multicast => wire::WANT_MULTICAST,
                 _ => wire::WANT_UNICAST,
             };
-            if n.talk_allowed {
-                flags |= wire::WANT_TALK;
-            }
             if n.transport == Transport::Multicast {
                 n.subscribed_at = None;
             }
@@ -309,7 +271,6 @@ impl Core {
                 flow: n.flow,
                 client: self.client,
                 flags,
-                mix: self.cfg.mix.clone().unwrap_or_default(),
                 token: self.token.lock_ok().clone(),
             });
             let _ = self.socket.send_to(&p.to_bytes(), to);
@@ -712,7 +673,11 @@ pub(super) fn push_loop(core: Arc<Core>) {
         // taken: the desk's reply says, `subscribe_reply`.)
         let want_meters = core.meters_on.load(Ordering::Relaxed);
         if down.is_none() && want_meters != meters_asked {
-            let k = if want_meters { "subscribe" } else { "unsubscribe" };
+            let k = if want_meters {
+                "subscribe"
+            } else {
+                "unsubscribe"
+            };
             match w.send(tungstenite::Message::text(
                 json!({ k: ["iem_meters"] }).to_string(),
             )) {

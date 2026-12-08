@@ -52,9 +52,9 @@ fn reached_as(v: &Voice, headers: &HeaderMap, https: bool) -> Option<String> {
 /// The addresses a handset is told: the one it came by first, then the configured ones.
 fn urls(v: &Voice, first: Option<String>) -> Vec<String> {
     let mut out: Vec<String> = first.into_iter().collect();
-    for u in &v.cfg.urls {
-        if !out.contains(u) {
-            out.push(u.clone());
+    for u in v.urls() {
+        if !out.contains(&u) {
+            out.push(u);
         }
     }
     out
@@ -92,8 +92,9 @@ fn code_answer(
     h: &crate::model::Handset,
     code: &str,
 ) -> Response {
+    let known = v.urls();
     let base = wanted_url(want)
-        .or_else(|| v.cfg.urls.first().cloned())
+        .or_else(|| known.first().cloned())
         .or_else(|| reached_as(v, headers, https));
     let Some(base) = base else {
         return bad("no address for the QR code: give `url`");
@@ -105,7 +106,7 @@ fn code_answer(
     }
     // Voice over IDN's link (§V.14): its addresses and its certificate's SHA-256.
     if let Some(o) = v.hub.link_offer() {
-        let first = std::iter::once(base.as_str()).chain(v.cfg.urls.iter().map(String::as_str));
+        let first = std::iter::once(base.as_str()).chain(known.iter().map(String::as_str));
         let addrs = crate::link::addrs(o.port, first).join(",");
         link += &format!("&link={addrs}&link_fp={}", o.cert_sha256.replace(':', ""));
     }
@@ -129,7 +130,10 @@ fn credential_answer(
     h: &crate::model::Handset,
     credential: &str,
 ) -> Response {
-    let urls = urls(v, wanted_url(want).or_else(|| reached_as(v, headers, https)));
+    let urls = urls(
+        v,
+        wanted_url(want).or_else(|| reached_as(v, headers, https)),
+    );
     // Voice over IDN's link (§V.14): each address's host at its UDP port, the one it came
     // by first; none where it isn't offered.
     let offer = v.hub.link_offer();
@@ -187,7 +191,7 @@ async fn enrol(
     };
     match v.hub.handset_enrol(&b.code, &b.device) {
         Ok((h, cred)) => {
-            v.hub.enrols.lock_ok().succeeded(from, tried);
+            v.hub.enrols.lock_ok().succeeded(tried);
             v.hub.host.audit(
                 &format!("handset {}", h.name),
                 "voice.handset.enrol",

@@ -16,8 +16,7 @@ pub(super) fn voice_feed(mut args: idn_open_protocol::cli::Args) {
     let url = url.unwrap_or_else(|| args.fail("--url ws://127.0.0.1:PORT/voice/ws"));
     let token = token(&args);
     parent_pipe();
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    if let Err(e) = idn_ffmpeg::voice_feed::run(&source, &url, &token, vox, &stop) {
+    if let Err(e) = idn_ffmpeg::voice_feed::run(&source, &url, &token, vox, &STOP) {
         eprintln!("idn-codec: {e}");
         std::process::exit(1);
     }
@@ -38,8 +37,7 @@ pub(super) fn voice_out(mut args: idn_open_protocol::cli::Args) {
     let name = name.unwrap_or_else(|| args.fail("--name: the source's name"));
     let token = token(&args);
     parent_pipe();
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    if let Err(e) = idn_ffmpeg::voice_out::run(&url, &token, &name, &stop) {
+    if let Err(e) = idn_ffmpeg::voice_out::run(&url, &token, &name, &STOP) {
         eprintln!("idn-codec: {e}");
         std::process::exit(1);
     }
@@ -50,12 +48,19 @@ fn token(args: &idn_open_protocol::cli::Args) -> String {
         .unwrap_or_else(|| args.fail("IDN_VOICE_FEED_TOKEN (the Site Manager sets it)"))
 }
 
-/// The Site Manager holds our standard input: closed, we end.
+/// Set when the Site Manager lets go of our standard input.
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The Site Manager holds our standard input: closed, the program is asked to end (so
+/// voice-out says that nobody talks any more before its source goes), and ends anyway a
+/// moment later.
 fn parent_pipe() {
     std::thread::spawn(|| {
         let mut buf = [0u8; 64];
         let mut stdin = std::io::stdin();
         while std::io::Read::read(&mut stdin, &mut buf).is_ok_and(|n| n > 0) {}
+        STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_secs(2));
         std::process::exit(0);
     });
 }

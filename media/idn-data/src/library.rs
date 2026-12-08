@@ -1,15 +1,20 @@
-//! The site's media library, kept by IDN Data on its machine (idn-data.md §D.8, roadmap
-//! R.23). The library is the Node's media folder with the library on (idn-node.md
-//! §N.26); the Node serves it to the site's programs. Here: what is known about each
-//! item (length, size in pixels, codec through `ffprobe`; a thumbnail through `ffmpeg`;
-//! titles and tags people give) in `.library/library.json`; the downloads programs ask
-//! for (`.library/requests/`), done into the library and their state written back; and
-//! the panel's changes (titles, tags, folders, uploads, deletes).
+//! The media folder as a library, on IDN Data's side (idn-data.md §D.8, roadmap R.23).
+//! The folder is the Node's media folder; the Node keeps its index (media library v2,
+//! `idn_open_protocol::library::index`: lasting ids, titles and tags, items held in use,
+//! the trash) and serves it to the site when its library is on (idn-node.md §N.26).
+//! Here: what is found of each item (length, size in pixels, codec through `ffprobe`; a
+//! thumbnail through `ffmpeg`) in `.library/library.json` by its lasting id; the
+//! downloads programs ask for (`.library/requests/`), done into the library and their
+//! state written back; and the API's changes (titles, tags, moves, deletes, uploads),
+//! made through the Node ([`Keeper`]) so ids last and an item in use isn't moved or
+//! deleted by mistake. Folders are made and removed here (they aren't items).
 
 use crate::downloads::{Downloads, JobState, folder_in};
 use idn_common::backoff::Backoff;
 use idn_common::cmd::RunWithin as _;
 use idn_common::sync::LockOk as _;
+use idn_open_protocol::library::index::Index;
+use idn_open_protocol::library::server::UPLOADS_DIR;
 use idn_open_protocol::library::{self as lib, META_DIR, META_FILE};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -19,25 +24,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// A program next to this one (the Windows installer puts FFmpeg's there), else the
-/// system's.
+/// A program in IDN's programs folder (the Windows installer puts FFmpeg's there), else
+/// the system's.
 fn program(name: &str) -> Option<PathBuf> {
-    let file = if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_owned()
-    };
-    std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join(&file)))
-        .filter(|p| p.exists())
-        .or_else(|| {
-            std::env::var_os("PATH").and_then(|paths| {
-                std::env::split_paths(&paths)
-                    .map(|d| d.join(&file))
-                    .find(|p| p.exists())
-            })
-        })
+    idn_common::paths::find_program(name, true)
 }
 
 thread_local! {
@@ -142,10 +132,20 @@ fn finished(state: &Value) -> bool {
     )
 }
 
-/// The library at `dir`, kept by IDN Data.
+/// Where the library's index is changed: `{"op", …}` in, the answer out
+/// (`LibraryServer::local`). The machine's IDN Node, which keeps the index (its `library`
+/// request); a library server in this program in the tests.
+pub type Keeper = Arc<dyn Fn(&Value) -> Result<Value, String> + Send + Sync>;
+
+/// Said when there is no Node to change the library through.
+const NO_KEEPER: &str = "no IDN Node on this machine: the library's items are changed through it";
+
+/// The library at `dir`, on IDN Data's side.
 pub struct Library {
     dir: PathBuf,
     downloads: Arc<Downloads>,
+    /// The index's keeper (none without a Node: the library is read only).
+    keeper: Option<Keeper>,
     /// One writer of `library.json` at a time.
     writing: Mutex<()>,
     /// Requests being downloaded: request id → download job.
@@ -174,10 +174,11 @@ fn probe_backoff() -> Backoff {
 }
 
 impl Library {
-    pub fn new(dir: PathBuf, downloads: Arc<Downloads>) -> Arc<Library> {
+    pub fn new(dir: PathBuf, downloads: Arc<Downloads>, keeper: Option<Keeper>) -> Arc<Library> {
         Arc::new(Library {
             dir,
             downloads,
+            keeper,
             writing: Mutex::new(()),
             jobs: Mutex::new(BTreeMap::new()),
             finished: Mutex::new(HashSet::new()),
@@ -205,6 +206,14 @@ impl Library {
                 std::thread::sleep(Duration::from_secs(1));
             }
         });
+    }
+
+    /// Asks the index's keeper (`{"op", …}`).
+    fn keep(&self, v: Value) -> Result<Value, String> {
+        match &self.keeper {
+            Some(k) => k(&v),
+            None => Err(NO_KEEPER.into()),
+        }
     }
 
     fn meta_path(&self) -> PathBuf {
@@ -239,90 +248,93 @@ impl Library {
         .map_err(|e| e.to_string())
     }
 
-    /// What is known of each item made new where its file changed: `ffprobe`, a
-    /// thumbnail; titles and tags kept. Items gone are forgotten.
+    /// What is found of each item made new where its file changed: `ffprobe`, a
+    /// thumbnail. Items gone (and out of the trash) are forgotten, their thumbnails too.
     pub fn refresh(&self) {
-        let cat = lib::scan(&self.dir, "");
+        // (The keeper looks at the folder first: new files get their ids.)
+        let _ = self.keep(json!({"op": "rescan"}));
+        let Ok(ix) = Index::load(&self.dir) else {
+            return;
+        };
         let known = lib::read_meta(&self.dir);
         let null = Value::Null;
         let mut fresh: Vec<(String, Value)> = Vec::new();
-        for it in &cat.items {
-            let k = known.get(&it.id).unwrap_or(&null);
-            if k["size"].as_u64() == Some(it.size) && k["modified"].as_u64() == Some(it.modified) {
+        for e in ix.items() {
+            let k = known.get(&e.id).unwrap_or(&null);
+            if k["size"].as_u64() == Some(e.size) && k["modified"].as_u64() == Some(e.mtime) {
                 continue;
             }
-            let path = self.dir.join(&it.id);
-            let p = if it.kind == "sound" || it.kind == "video" || it.kind == "picture" {
-                let file = (it.size, it.modified);
-                // Its probe ran out of time lately, the file as it was: not yet again.
-                if self
-                    .probe_waits
-                    .lock_ok()
-                    .get(&it.id)
-                    .is_some_and(|w| w.file == file && Instant::now() < w.next)
-                {
-                    continue;
-                }
-                let p = probe(&path);
-                if p.is_none() && PROBE_TIMED_OUT.with(|t| t.get()) {
-                    let mut waits = self.probe_waits.lock_ok();
-                    let w = waits.entry(it.id.clone()).or_insert_with(|| ProbeWait {
-                        file,
-                        next: Instant::now(),
-                        waits: probe_backoff(),
-                    });
-                    if w.file != file {
-                        w.file = file;
-                        w.waits.reset();
-                    }
-                    w.next = Instant::now() + w.waits.next();
-                    continue;
-                }
-                self.probe_waits.lock_ok().remove(&it.id);
-                p.unwrap_or_default()
-            } else {
-                Value::Null
+            let name = e.path.rsplit('/').next().unwrap_or(&e.path);
+            let (Some(kind), Some(path)) = (lib::kind_of(name), ix.full(&e.path)) else {
+                continue;
             };
+            let file = (e.size, e.mtime);
+            // Its probe ran out of time lately, the file as it was: not yet again.
+            if self
+                .probe_waits
+                .lock_ok()
+                .get(&e.id)
+                .is_some_and(|w| w.file == file && Instant::now() < w.next)
+            {
+                continue;
+            }
+            let p = probe(&path);
+            if p.is_none() && PROBE_TIMED_OUT.with(|t| t.get()) {
+                let mut waits = self.probe_waits.lock_ok();
+                let w = waits.entry(e.id.clone()).or_insert_with(|| ProbeWait {
+                    file,
+                    next: Instant::now(),
+                    waits: probe_backoff(),
+                });
+                if w.file != file {
+                    w.file = file;
+                    w.waits.reset();
+                }
+                w.next = Instant::now() + w.waits.next();
+                continue;
+            }
+            self.probe_waits.lock_ok().remove(&e.id);
+            let p = p.unwrap_or_default();
             // A sound file's thumbnail is its cover, when it has one.
-            let thumb = (it.kind != "sound" || p["picture"] == true)
+            let thumb = (kind != "sound" || p["picture"] == true)
                 && thumbnail(
                     &path,
-                    &it.kind,
+                    kind,
                     p["duration"].as_f64(),
-                    &lib::thumb_file(&self.dir, &it.id),
+                    &lib::thumb_file(&self.dir, &e.id),
                 );
             fresh.push((
-                it.id.clone(),
+                e.id.clone(),
                 json!({
-                    "size": it.size, "modified": it.modified,
+                    "size": e.size, "modified": e.mtime,
                     "duration": p["duration"], "width": p["width"], "height": p["height"],
                     "codec": p["codec"], "thumb": thumb, "alpha": p["alpha"],
                     "audio_tracks": p["audio_tracks"],
                 }),
             ));
         }
-        let ids: HashSet<String> = cat.items.iter().map(|i| i.id.clone()).collect();
+        let ids = kept_ids(&ix);
         self.probe_waits.lock_ok().retain(|id, _| ids.contains(id));
         let gone = known.keys().any(|k| !ids.contains(k));
         if fresh.is_empty() && !gone {
             return;
         }
-        // What is gone judged now, not by the scan before the slow work: titles and tags
-        // set meanwhile on a new or moved item were deleted, and a moved item's old id
-        // came back (bug round E, E4-4).
+        // What is gone judged by the index now, not as read before the slow work.
+        let now = Index::load(&self.dir).map_or(ids, |ix| kept_ids(&ix));
         let dir = self.dir.clone();
         let _ = self.edit(|items| {
-            items.retain(|k, _| ids.contains(k) || dir.join(k.as_str()).exists());
+            let gone: Vec<String> = items
+                .keys()
+                .filter(|k| !now.contains(*k))
+                .cloned()
+                .collect();
+            for id in gone {
+                items.remove(&id);
+                let _ = std::fs::remove_file(lib::thumb_file(&dir, &id));
+            }
             for (id, v) in fresh {
-                if !dir.join(id.as_str()).exists() {
-                    continue;
-                }
-                let e = items.entry(id).or_insert_with(|| json!({}));
-                // A title and tags given by people stay.
-                if let (Some(o), Some(n)) = (e.as_object_mut(), v.as_object()) {
-                    for (k, x) in n {
-                        o.insert(k.clone(), x.clone());
-                    }
+                if now.contains(&id) {
+                    items.insert(id, v);
                 }
             }
         });
@@ -416,42 +428,50 @@ impl Library {
         self.finished.lock_ok().retain(|id| present.contains(id));
     }
 
-    /// The catalog as the panel shows it.
-    pub fn catalog(&self) -> Value {
-        lib::scan(&self.dir, "").to_json()
+    /// The catalog (the folder looked at first by the keeper): `library::Catalog` as
+    /// JSON.
+    pub fn catalog(&self) -> Result<Value, String> {
+        let _ = self.keep(json!({"op": "rescan"}));
+        lib::server::read_catalog(&self.dir, "")
+            .map(|c| c.to_json())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Goes up when the catalog changes: the index or what IDN Data found written (their
+    /// files' times, milliseconds).
+    pub fn version(&self) -> u64 {
+        let ms = |p: PathBuf| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as u64)
+        };
+        let meta = self.dir.join(META_DIR);
+        ms(meta.join(lib::index::INDEX_FILE)).max(ms(meta.join(META_FILE)))
     }
 
     /// Item `id`'s thumbnail.
     pub fn thumb(&self, id: &str) -> Option<Vec<u8>> {
-        lib::item_path(&self.dir, id)?;
         std::fs::read(lib::thumb_file(&self.dir, id)).ok()
     }
 
-    /// Gives item `id` a title (empty: its file's name) and tags.
-    pub fn set_item(&self, id: &str, title: &str, tags: &[String]) -> Result<(), String> {
-        lib::item_path(&self.dir, id).ok_or("no such item")?;
-        let tags: Vec<String> = tags
-            .iter()
-            .map(|t| t.trim().chars().take(40).collect::<String>())
-            .filter(|t| !t.is_empty())
-            .take(20)
-            .collect();
-        let title: String = title.trim().chars().take(200).collect();
-        self.edit(|items| {
-            let e = items.entry(id.to_owned()).or_insert_with(|| json!({}));
-            e["title"] = json!(title);
-            e["tags"] = json!(tags);
-        })
+    /// Gives item `id` a title (empty: its file's name) and tags: the item now.
+    pub fn set_item(&self, id: &str, title: &str, tags: &[String]) -> Result<Value, String> {
+        self.keep(json!({"op": "set", "id": id, "title": title, "tags": tags}))
     }
 
-    /// Deletes item `id` (its file and what is known of it).
-    pub fn delete(&self, id: &str) -> Result<(), String> {
-        let p = lib::item_path(&self.dir, id).ok_or("no such item")?;
-        std::fs::remove_file(&p).map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(lib::thumb_file(&self.dir, id));
-        self.edit(|items| {
-            items.remove(id);
-        })
+    /// Deletes item `id` into the library's trash (`by`: who). Refused while a program
+    /// holds it in use unless `confirm` types back its file's name or id (`reason` for the
+    /// log). The holders overridden.
+    pub fn delete(
+        &self,
+        id: &str,
+        by: &str,
+        confirm: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<Value, String> {
+        self.keep(json!({"op": "delete", "id": id, "by": by, "confirm": confirm, "reason": reason}))
     }
 
     /// Makes folder `path` ("Backgrounds/Easter").
@@ -471,42 +491,22 @@ impl Library {
         std::fs::remove_dir(&p).map_err(|_| "only an empty folder can be removed".into())
     }
 
-    /// Moves item `id` to `folder` (renaming it beside one of the same name).
-    pub fn move_item(&self, id: &str, folder: &str) -> Result<String, String> {
-        let from = lib::item_path(&self.dir, id).ok_or("no such item")?;
-        let to_dir = folder_in(&self.dir, folder)?;
-        std::fs::create_dir_all(&to_dir).map_err(|e| e.to_string())?;
-        let name = from
-            .file_name()
-            .ok_or("no name")?
-            .to_string_lossy()
-            .into_owned();
-        let mut to = to_dir.join(&name);
-        let mut k = 2;
-        while to.exists() {
-            to = to_dir.join(numbered(&name, k));
-            k += 1;
-        }
-        std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
-        let new_id = to
-            .strip_prefix(&self.dir)
-            .map_err(|e| e.to_string())?
-            .to_string_lossy()
-            .replace('\\', "/");
-        let _ = std::fs::rename(
-            lib::thumb_file(&self.dir, id),
-            lib::thumb_file(&self.dir, &new_id),
-        );
-        self.edit(|items| {
-            if let Some(v) = items.remove(id) {
-                items.insert(new_id.clone(), v);
-            }
-        })?;
-        Ok(new_id)
+    /// Moves item `id` to `folder` (made if new; "NAME (2)" beside one of the same name),
+    /// its id kept; refused while held in use unless `confirm` types back its file's name
+    /// or id. `{"id", "path"}`.
+    pub fn move_item(
+        &self,
+        id: &str,
+        folder: &str,
+        confirm: Option<&str>,
+    ) -> Result<Value, String> {
+        self.keep(json!({"op": "move", "id": id, "folder": folder, "confirm": confirm}))
     }
 
-    /// A piece of an upload (`offset` into the file `name` in `folder`): appended to
-    /// its `.part`; the last piece (`last`) makes the file. The new item's id then.
+    /// A piece of an upload (`offset` into the file `name` for `folder`): appended to its
+    /// `.part` in the uploads folder; the last piece (`last`) hands the file to the
+    /// keeper, which moves it into the folder ("NAME (2)" beside one of the name; the item
+    /// already there when the same file is). The item's id then.
     pub fn upload(
         &self,
         folder: &str,
@@ -515,6 +515,9 @@ impl Library {
         data: &[u8],
         last: bool,
     ) -> Result<Option<String>, String> {
+        if self.keeper.is_none() {
+            return Err(NO_KEEPER.into());
+        }
         let name = name.rsplit(['/', '\\']).next().unwrap_or("");
         if name.is_empty() || name.starts_with('.') || lib::kind_of(name).is_none() {
             return Err("a video, picture or sound file".into());
@@ -524,9 +527,15 @@ impl Library {
         if !lib::safe_name(name) || name.contains(':') {
             return Err("a file name without : or other special characters".into());
         }
-        let dir = folder_in(&self.dir, folder)?;
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let part = dir.join(format!("{name}.part"));
+        // (The folder checked before any piece is kept: the keeper checks it again.)
+        folder_in(&self.dir, folder)?;
+        // One upload of a name into a folder at a time: its pieces in a folder of its own.
+        let key = idn_common::hex::hex(
+            &idn_open_protocol::hash::sha256(format!("{folder}\n{name}").as_bytes())[..8],
+        );
+        let up = self.dir.join(META_DIR).join(UPLOADS_DIR).join(key);
+        std::fs::create_dir_all(&up).map_err(|e| e.to_string())?;
+        let part = up.join(format!("{name}.part"));
         let have = std::fs::metadata(&part).map_or(0, |m| m.len());
         if offset == 0 && have > 0 {
             let _ = std::fs::remove_file(&part);
@@ -545,35 +554,32 @@ impl Library {
         if !last {
             return Ok(None);
         }
-        let mut to = dir.join(name);
-        let mut k = 2;
-        while to.exists() {
-            to = dir.join(numbered(name, k));
-            k += 1;
-        }
-        std::fs::rename(&part, &to).map_err(|e| e.to_string())?;
-        Ok(Some(
-            to.strip_prefix(&self.dir)
-                .map_err(|e| e.to_string())?
-                .to_string_lossy()
-                .replace('\\', "/"),
-        ))
+        let whole = up.join(name);
+        let r = std::fs::rename(&part, &whole)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                self.keep(
+                    json!({"op": "import", "path": whole.to_string_lossy(), "folder": folder}),
+                )
+            });
+        // (Taken in, or refused: its pieces go either way.)
+        let _ = std::fs::remove_dir_all(&up);
+        let v = r?;
+        Ok(Some(v["id"].as_str().unwrap_or("").to_owned()))
     }
+}
+
+/// The ids whose facts are kept: the items' and the trash's (put back with them).
+fn kept_ids(ix: &Index) -> HashSet<String> {
+    ix.items()
+        .map(|e| e.id.clone())
+        .chain(ix.trash().into_iter().map(|t| t.entry.id))
+        .collect()
 }
 
 impl Drop for Library {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
-/// `name` numbered `k` for a free place: `clip (2).mp4`, `clip (2)` (no `.` left at the
-/// end of a name without an extension: Windows drops it, and the item's id no longer
-/// named its file; bug round F, F8-9).
-fn numbered(name: &str, k: u32) -> String {
-    match name.rsplit_once('.') {
-        Some((s, x)) if !s.is_empty() => format!("{s} ({k}).{x}"),
-        _ => format!("{name} ({k})"),
     }
 }
 
@@ -598,6 +604,10 @@ mod tests {
         assert!(!finished(&Value::Null));
     }
 
+    /// Through the index's keeper (a library server here, as the Node runs one): an
+    /// upload in pieces becomes an item with a lasting id; a title and tags; a move keeps
+    /// the id; a delete of an item in use refused unless its name is typed back, then into
+    /// the trash. Without a keeper: refused.
     #[test]
     fn titles_tags_folders_moves_uploads_and_deletes() {
         let dir = idn_common::testing::TempDir::new("data-lib");
@@ -605,49 +615,82 @@ mod tests {
             Arc::new(YtDlp::new(dir.join(".tools"), None)),
             dir.to_path_buf(),
         ));
-        let l = Library::new(dir.to_path_buf(), dl);
+        let s = lib::server::LibraryServer::open(&dir, "Library").unwrap();
+        let keeper: Keeper = {
+            let s = s.clone();
+            Arc::new(move |v: &Value| s.local(v))
+        };
+        let l = Library::new(dir.to_path_buf(), dl.clone(), Some(keeper));
         // An upload in two pieces.
         assert_eq!(
             l.upload("Sunday", "Welcome.mp4", 0, b"abc", false).unwrap(),
             None
         );
         assert!(l.upload("Sunday", "Welcome.mp4", 7, b"x", false).is_err());
-        assert_eq!(
-            l.upload("Sunday", "Welcome.mp4", 3, b"def", true)
-                .unwrap()
-                .as_deref(),
-            Some("Sunday/Welcome.mp4")
-        );
+        let id = l
+            .upload("Sunday", "Welcome.mp4", 3, b"def", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(id.len(), 16);
         assert_eq!(
             std::fs::read(dir.join("Sunday/Welcome.mp4")).unwrap(),
             b"abcdef"
         );
+        assert!(
+            !dir.join(META_DIR)
+                .join(UPLOADS_DIR)
+                .read_dir()
+                .unwrap()
+                .any(|_| true)
+        );
         assert!(l.upload("", "notes.txt", 0, b"x", true).is_err());
         assert!(l.upload("../x", "a.mp4", 0, b"x", true).is_err());
-        // A title and tags; kept across a refresh.
-        l.set_item(
-            "Sunday/Welcome.mp4",
-            "Welcome!",
-            &["intro".into(), " ".into()],
-        )
-        .unwrap();
-        l.refresh();
-        let c = lib::scan(&dir, "");
-        let w = c.item("Sunday/Welcome.mp4").unwrap();
+        // A title and tags, in the catalog.
+        l.set_item(&id, "Welcome!", &["intro".into(), " ".into()])
+            .unwrap();
+        let item = |c: &Value| {
+            c["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == id.as_str())
+                .cloned()
+                .unwrap_or_default()
+        };
+        let w = item(&l.catalog().unwrap());
         assert_eq!(
-            (w.title.as_str(), w.tags.clone()),
-            ("Welcome!", vec!["intro".to_string()])
+            (w["title"].as_str(), w["tags"].clone()),
+            (Some("Welcome!"), json!(["intro"]))
         );
-        // Moved: the title and tags go with it.
+        // Moved: the id, title and tags stay.
         l.new_folder("Archive").unwrap();
-        let id = l.move_item("Sunday/Welcome.mp4", "Archive").unwrap();
-        assert_eq!(id, "Archive/Welcome.mp4");
-        let c = lib::scan(&dir, "");
-        assert_eq!(c.item("Archive/Welcome.mp4").unwrap().title, "Welcome!");
+        let v = l.move_item(&id, "Archive", None).unwrap();
+        assert_eq!(
+            (v["id"].as_str(), v["path"].as_str()),
+            (Some(id.as_str()), Some("Archive/Welcome.mp4"))
+        );
+        assert_eq!(item(&l.catalog().unwrap())["title"], "Welcome!");
         assert!(l.remove_folder("Archive").is_err(), "not empty");
-        l.delete("Archive/Welcome.mp4").unwrap();
+        // Held in use: not deleted (nor moved) without its name typed back.
+        s.marks("show", "set", std::slice::from_ref(&id)).unwrap();
+        assert!(
+            l.delete(&id, "bob", None, None)
+                .unwrap_err()
+                .contains("show")
+        );
+        assert!(l.move_item(&id, "", None).is_err());
+        let v = l
+            .delete(&id, "bob", Some("Welcome.mp4"), Some("replaced"))
+            .unwrap();
+        assert_eq!(v["overridden"], json!(["show"]));
+        assert!(!dir.join("Archive/Welcome.mp4").exists());
+        assert_eq!(s.trash()["items"][0]["id"], id.as_str());
         l.remove_folder("Archive").unwrap();
-        assert!(lib::scan(&dir, "").items.is_empty());
+        assert!(item(&l.catalog().unwrap()).is_null());
+        // Without a Node: nothing changed.
+        let none = Library::new(dir.to_path_buf(), dl, None);
+        assert!(none.set_item(&id, "x", &[]).is_err());
+        assert!(none.upload("", "a.mp4", 0, b"x", true).is_err());
     }
 
     /// A program's download request (§D.8), with a stand-in for yt-dlp: picked up,
@@ -672,7 +715,7 @@ mod tests {
             Arc::new(YtDlp::new(dir.join(".tools"), Some(fake))),
             dir.to_path_buf(),
         ));
-        let l = Library::new(dir.to_path_buf(), dl);
+        let l = Library::new(dir.to_path_buf(), dl, None);
         std::fs::write(
             dir.join(".library/requests/7.json"),
             json!({"url": "https://example.com/v", "choice": "1080p", "title": "Song", "folder": "Sunday"})
@@ -697,6 +740,11 @@ mod tests {
         );
         // Done once: not started again.
         l.requests();
-        assert_eq!(lib::scan(&dir, "").items.len(), 1);
+        let media = std::fs::read_dir(dir.join("Sunday"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| lib::kind_of(&e.file_name().to_string_lossy()).is_some())
+            .count();
+        assert_eq!(media, 1);
     }
 }

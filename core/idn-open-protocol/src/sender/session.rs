@@ -107,30 +107,8 @@ pub(super) fn serve_inner(
     sock.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))?;
     // Both sides send ndi_version immediately (§1.4).
     let version = announcement(&cfg, cache, link.is_some());
-    let (sock, secure, session_creds, peer_version, pre) = match (&link, &cfg.secure) {
-        // A link session is inside TLS already: no plain-text start (§E.11.5).
-        (Some(ls), _) => {
-            let mut sock = sock;
-            sock.write_all(&Frame::text(kind::CONTROL, 0, &version).encode())?;
-            if let Some(crate::secure::Creds::Device(_, e)) = ls.mode.creds() {
-                e.track_session(&ls.peer_cert, &sock, true)?; // a revocation ends it (§E.10.6)
-            }
-            crate::log::log(&format!(
-                "receiver {peer}: session over the IDN link (mode {})",
-                ls.mode.name()
-            ));
-            (sock, true, ls.mode.creds().cloned(), None, Vec::new())
-        }
-        (None, Some(sc)) => {
-            let n = crate::secure::negotiate_sender(sock, sc, &version)?;
-            (n.stream, n.secure, n.creds, n.peer_version, n.pre)
-        }
-        (None, None) => {
-            let mut sock = sock;
-            sock.write_all(&Frame::text(kind::CONTROL, 0, &version).encode())?;
-            (sock, false, None, None, Vec::new())
-        }
-    };
+    let (sock, secure, session_creds, peer_version, pre) =
+        start_control(sock, &link, &cfg, &version, peer)?;
     let link_conn = link.as_ref().map(|l| l.conn.clone());
     // The receiving device, for slowing file transfers with it (§E.12.5): known on a
     // link (an enrolled device's link key is its site-trust identity).
@@ -151,7 +129,7 @@ pub(super) fn serve_inner(
                 .is_some_and(|l| l.split_whitespace().any(|t| t == "secure/2"))
         })
         .and_then(|v| v.attr("x_idn_ca").map(str::to_owned));
-    let mut upgrade_check = Instant::now();
+    let upgrade_check = Instant::now();
     // (For encrypted sessions `sock` is now the plaintext pipe to the TLS threads.)
     sock.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))?;
     let w = Arc::new(Mutex::new(sock.try_clone()?));
@@ -162,111 +140,11 @@ pub(super) fn serve_inner(
         let here = link_conn.as_ref().and_then(|l| l.local_ip()).or(reached);
         return serve_routing(&w, sock, route, here, &stop);
     }
-    let wants: Arc<Mutex<Option<Wants>>> = Default::default();
-    let keyframe_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let low = Arc::new(AtomicBool::new(false));
-    // A size the receiver asked for later (`adapt/1`, §E.16.2): Some(None) = full again.
-    let size_req: Arc<Mutex<Option<SizeRequest>>> = Arc::default();
-    let mut regions = cfg.regions.then(Regions::default);
+    let heard = Heard::default();
+    let regions = cfg.regions.then(Regions::default);
     let refresh = regions.as_ref().map(|r| r.refresh.clone());
-    let closed = Arc::new(AtomicBool::new(false));
-    // Reader: receiver's control and metadata messages.
-    {
-        let (w, wants, low, closed, cfg, metadata) = (
-            w.clone(),
-            wants.clone(),
-            low.clone(),
-            closed.clone(),
-            cfg.clone(),
-            metadata.clone(),
-        );
-        let keyframe_requests = keyframe_requests.clone();
-        let reader_size = size_req.clone();
-        let reader_refresh = refresh.clone();
-        let client = client.clone();
-        let sc = cfg.secure.clone();
-        let reader_creds = session_creds.clone();
-        let reader_sync = sync_member.clone();
-        let reader_trouble_fp = trouble_fp.clone();
-        // Re-sending lost encrypted multicast messages over this link (§E.17.6).
-        let mc_repair = multicast_announcement
-            .as_ref()
-            .and_then(|a| a.group.clone())
-            .zip(link_conn.clone())
-            .map(|(g, lc)| {
-                (
-                    g,
-                    std::cell::OnceCell::<crate::link::LinkRepairs>::new(),
-                    lc,
-                )
-            });
-        let pre = pre.into_iter();
-        // A peer that connects and says nothing is dropped after FIRST_MESSAGE.
-        let waiting_first = pre.len() == 0 && sock.set_read_timeout(Some(FIRST_MESSAGE)).is_ok();
-        // The address this receiver reached, for `%IP%` in ndi_capabilities (§1.5).
-        let local_ip = link_conn
-            .as_ref()
-            .and_then(|l| l.local_ip())
-            .or_else(|| sock.local_addr().ok().map(|a| a.ip()))
-            .map(|ip| ip.to_string())
-            .unwrap_or_default();
-        let r = io::BufReader::new(sock);
-        Reader {
-            w,
-            wants,
-            low,
-            closed,
-            cfg,
-            metadata,
-            keyframe_requests,
-            reader_size,
-            reader_refresh,
-            client,
-            sc,
-            reader_creds,
-            reader_sync,
-            reader_trouble_fp,
-            mc_repair,
-            pre,
-            waiting_first,
-            local_ip,
-            r,
-            link_open,
-            peer,
-        }
-        .spawn();
-    }
-    // Wait for ndi_enabled_streams, then set up the media path.
-    let mut path: Option<Path> = None;
-    let mut current: Option<Wants> = None;
-    let mut hx_started = false;
-    // Pictures this session was offered, for `every` (a preview's one in N).
-    let mut offered: u64 = 0;
-    // A receiver on this machine (§E.26): its pictures may go through the ring; the ring
-    // last offered to it.
+    // A receiver on this machine (§E.26): its pictures may go through the ring.
     let this_machine = crate::machine::is_this_machine(peer.ip());
-    let mut rings = Rings {
-        take: None,
-        ring_use: None,
-        offered: None,
-        switched: (0, false, false),
-    };
-    let mut adapt = cfg.adapt_floor.map(|floor| Adapt::new(cfg.quality, floor));
-    let mut counters = PathCounters::default();
-    let mut rc = RateControl {
-        q: cfg.quality as f64,
-        max: cfg.quality as f64,
-    };
-    let mut health = Health::new();
-    // On encrypted multicast: this receiver's membership, and the key version it has.
-    let mut mc_member: Option<crate::mcast::Member> = None;
-    let mut mc_keys_sent = 0u64;
-    let mut coding = Coding {
-        coded: None,
-        since: Instant::now(),
-        keyframes_seen: 0,
-        told_hx: cfg.hx,
-    };
     let cx = Ctx {
         cfg: &cfg,
         client,
@@ -277,116 +155,401 @@ pub(super) fn serve_inner(
         link_conn: &link_conn,
         multicast_announcement: &multicast_announcement,
         session_creds: &session_creds,
-        keyframe_requests: &keyframe_requests,
+        keyframe_requests: &heard.keyframe_requests,
         secure,
         this_machine,
         sync_member: &sync_member,
         trouble_fp: &trouble_fp,
     };
+    // Reader: receiver's control and metadata messages.
+    spawn_reader(
+        sock,
+        pre,
+        &cx,
+        &heard,
+        &metadata,
+        refresh,
+        &sync_member,
+        link_open,
+    );
+    // Wait for ndi_enabled_streams, then set up the media path.
+    let mut fl = FrameLoop::new(&cfg, regions);
+    frame_loop(
+        &cx,
+        &mut fl,
+        &heard,
+        &stop,
+        &receiver_ca,
+        upgrade_check,
+        set_mc,
+    )
+}
+
+/// The control connection's start: on a link, `ndi_version` inside the link's TLS; with a
+/// site key, the plain-text start that decides on encryption (§E.8.3); else `ndi_version`
+/// in the clear (§1.4). Gives the stream to go on with, whether the session is encrypted,
+/// its credentials, the receiver's `ndi_version` when it came during the start, and the
+/// frames already read.
+#[allow(clippy::type_complexity)]
+fn start_control(
+    sock: TcpStream,
+    link: &Option<LinkSession>,
+    cfg: &SenderConfig,
+    version: &str,
+    peer: SocketAddr,
+) -> io::Result<(
+    TcpStream,
+    bool,
+    Option<crate::secure::Creds>,
+    Option<crate::control::Element>,
+    Vec<crate::frame::Frame>,
+)> {
+    Ok(match (link, &cfg.secure) {
+        // A link session is inside TLS already: no plain-text start (§E.11.5).
+        (Some(ls), _) => {
+            let mut sock = sock;
+            sock.write_all(&Frame::text(kind::CONTROL, 0, version).encode())?;
+            if let Some(crate::secure::Creds::Device(_, e)) = ls.mode.creds() {
+                e.track_session(&ls.peer_cert, &sock, true)?; // a revocation ends it (§E.10.6)
+            }
+            crate::log::log(&format!(
+                "receiver {peer}: session over the IDN link (mode {})",
+                ls.mode.name()
+            ));
+            (sock, true, ls.mode.creds().cloned(), None, Vec::new())
+        }
+        (None, Some(sc)) => {
+            let n = crate::secure::negotiate_sender(sock, sc, version)?;
+            (n.stream, n.secure, n.creds, n.peer_version, n.pre)
+        }
+        (None, None) => {
+            let mut sock = sock;
+            sock.write_all(&Frame::text(kind::CONTROL, 0, version).encode())?;
+            (sock, false, None, None, Vec::new())
+        }
+    })
+}
+
+/// What the reader thread hears from the receiver, for the frame loop.
+#[derive(Default)]
+struct Heard {
+    wants: Arc<Mutex<Option<Wants>>>,
+    keyframe_requests: Arc<std::sync::atomic::AtomicUsize>,
+    low: Arc<AtomicBool>,
+    /// A size the receiver asked for later (`adapt/1`, §E.16.2): Some(None) = full again.
+    size_req: Arc<Mutex<Option<SizeRequest>>>,
+    closed: Arc<AtomicBool>,
+}
+
+/// The reader thread for the receiver's control and metadata messages.
+/// The receivers' metadata as the reader keeps it: (kind, XML, how far it is trusted).
+type HeardMetadata = Arc<Mutex<Vec<(String, String, Trust)>>>;
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_reader(
+    sock: TcpStream,
+    pre: Vec<crate::frame::Frame>,
+    cx: &Ctx,
+    heard: &Heard,
+    metadata: &HeardMetadata,
+    reader_refresh: Option<Arc<AtomicBool>>,
+    sync_member: &Arc<SyncMember>,
+    link_open: Option<(Arc<crate::link::KeyMemory>, String)>,
+) {
+    let cfg = cx.cfg.clone();
+    let sc = cfg.secure.clone();
+    // Re-sending lost encrypted multicast messages over this link (§E.17.6).
+    let mc_repair = cx
+        .multicast_announcement
+        .as_ref()
+        .and_then(|a| a.group.clone())
+        .zip(cx.link_conn.clone())
+        .map(|(g, lc)| {
+            (
+                g,
+                std::cell::OnceCell::<crate::link::LinkRepairs>::new(),
+                lc,
+            )
+        });
+    let pre = pre.into_iter();
+    // A peer that connects and says nothing is dropped after FIRST_MESSAGE.
+    let waiting_first = pre.len() == 0 && sock.set_read_timeout(Some(FIRST_MESSAGE)).is_ok();
+    // The address this receiver reached, for `%IP%` in ndi_capabilities (§1.5).
+    let local_ip = cx
+        .link_conn
+        .as_ref()
+        .and_then(|l| l.local_ip())
+        .or_else(|| sock.local_addr().ok().map(|a| a.ip()))
+        .map(|ip| ip.to_string())
+        .unwrap_or_default();
+    let r = io::BufReader::new(sock);
+    Reader {
+        w: cx.w.clone(),
+        wants: heard.wants.clone(),
+        low: heard.low.clone(),
+        closed: heard.closed.clone(),
+        cfg,
+        metadata: metadata.clone(),
+        keyframe_requests: heard.keyframe_requests.clone(),
+        reader_size: heard.size_req.clone(),
+        reader_refresh,
+        client: cx.client.clone(),
+        sc,
+        reader_creds: cx.session_creds.clone(),
+        reader_sync: sync_member.clone(),
+        reader_trouble_fp: cx.trouble_fp.clone(),
+        mc_repair,
+        pre,
+        waiting_first,
+        local_ip,
+        r,
+        link_open,
+        peer: cx.peer,
+    }
+    .spawn();
+}
+
+/// The frame loop: each frame of the output to this receiver, on the path and in the form
+/// it asked for, until the output stops, the receiver leaves or trust moves on.
+fn frame_loop<'a>(
+    cx: &Ctx<'a>,
+    fl: &mut FrameLoop<'a>,
+    heard: &Heard,
+    stop: &AtomicBool,
+    receiver_ca: &Option<String>,
+    mut upgrade_check: Instant,
+    set_mc: &mut dyn FnMut(Option<bool>),
+) -> io::Result<()> {
     // Sound bundled to 5 ms for a receiver this machine reaches over Wi-Fi or a tunnel (or
     // that asks, `x_idn_audio_ms`); each block as it comes otherwise.
-    let slow_path = !this_machine
+    let slow_path = !cx.this_machine
         && matches!(
-            idn_common::net::path_to(peer.ip()),
+            idn_common::net::path_to(cx.peer.ip()),
             idn_common::net::Path::Wireless | idn_common::net::Path::Tunnel
         );
-    let mut bundle = super::bundle::Bundle::default();
-    let mut ready: std::collections::VecDeque<Arc<MediaFrame>> = Default::default();
-    while !stop.load(Ordering::Relaxed) && !closed.load(Ordering::Relaxed) {
-        // New group keys go to the receiver before they are used (§E.17.5).
-        if let Some(g) = multicast_announcement
-            .as_ref()
-            .and_then(|a| a.group.as_ref())
-            && mc_member.is_some()
-            && g.version() != mc_keys_sent
-        {
-            mc_keys_sent = g.version();
-            for m in g.key_messages() {
-                send_text(&w, kind::CONTROL, &m)?;
-            }
-        }
+    let mut incoming = Incoming {
+        bundle: super::bundle::Bundle::default(),
+        ready: Default::default(),
+        slow_path,
+    };
+    while !stop.load(Ordering::Relaxed) && !heard.closed.load(Ordering::Relaxed) {
+        fl.send_group_keys(cx)?;
         if upgrade_check.elapsed() >= Duration::from_secs(1) {
             upgrade_check = Instant::now();
-            if trust_moved_on(&cx, &receiver_ca) {
+            if trust_moved_on(cx, receiver_ca) {
                 return Ok(());
             }
         }
-        let f = match ready.pop_front() {
-            Some(f) => f,
-            None => {
-                let Some(f) = frames.0.recv_timeout(Duration::from_millis(200)) else {
-                    // Nothing for a while: sound held for joining goes now.
-                    if let Some(f) = bundle.flush() {
-                        ready.push_back(f);
-                        continue;
-                    }
-                    // Its encoder stopped (closed from that side): ended, so the receiver
-                    // connects again to a new one.
-                    if frames.0.is_closed() {
-                        crate::log::log(&format!(
-                            "receiver {peer}: its compressed video stopped; ending the session"
-                        ));
-                        return Ok(());
-                    }
-                    continue;
-                };
-                let asked = wants
-                    .lock_ok()
-                    .as_ref()
-                    .and_then(|w| w.audio_ms)
-                    .unwrap_or(0);
-                let min_ms = if slow_path {
-                    asked.max(super::bundle::SLOW_PATH_MS)
-                } else {
-                    asked
-                };
-                ready.extend(bundle.take(f, min_ms));
-                match ready.pop_front() {
-                    Some(f) => f,
-                    None => continue,
-                }
+        let f = match incoming.next(cx, heard) {
+            Next::Frame(f) => f,
+            Next::Again => continue,
+            Next::Ended => return Ok(()),
+        };
+        let Some(wn) = wants_now(cx, heard) else {
+            continue;
+        };
+        fl.serve_frame(cx, f, wn, set_mc)?;
+    }
+    if let Some(Path::Quic { stop, .. }) = &fl.path {
+        stop.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// The frames coming from the output for this receiver: sound joined into bigger packets
+/// for a slow path, and the frames ready to go.
+struct Incoming {
+    bundle: super::bundle::Bundle,
+    ready: std::collections::VecDeque<Arc<MediaFrame>>,
+    slow_path: bool,
+}
+
+/// The next step of the frame loop.
+enum Next {
+    Frame(Arc<MediaFrame>),
+    /// Nothing to send yet: round the loop again.
+    Again,
+    /// The session ends.
+    Ended,
+}
+
+impl Incoming {
+    fn next(&mut self, cx: &Ctx, heard: &Heard) -> Next {
+        if let Some(f) = self.ready.pop_front() {
+            return Next::Frame(f);
+        }
+        let Some(f) = cx.frames.0.recv_timeout(Duration::from_millis(200)) else {
+            // Nothing for a while: sound held for joining goes now.
+            if let Some(f) = self.bundle.flush() {
+                self.ready.push_back(f);
+                return Next::Again;
             }
+            // Its encoder stopped (closed from that side): ended, so the receiver
+            // connects again to a new one.
+            if cx.frames.0.is_closed() {
+                crate::log::log(&format!(
+                    "receiver {}: its compressed video stopped; ending the session",
+                    cx.peer
+                ));
+                return Next::Ended;
+            }
+            return Next::Again;
         };
-        let mut wn = match wants.lock_ok().clone() {
-            Some(w) => w,
-            None => continue,
+        let asked = heard
+            .wants
+            .lock_ok()
+            .as_ref()
+            .and_then(|w| w.audio_ms)
+            .unwrap_or(0);
+        let min_ms = if self.slow_path {
+            asked.max(super::bundle::SLOW_PATH_MS)
+        } else {
+            asked
         };
-        wn.low = low.load(Ordering::Relaxed);
-        if let Some(s) = *size_req.lock_ok() {
-            wn.size = s;
+        self.ready.extend(self.bundle.take(f, min_ms));
+        match self.ready.pop_front() {
+            Some(f) => Next::Frame(f),
+            None => Next::Again,
         }
-        if secure {
-            // On a link, multicast stays the receiver's choice (§E.11.5).
-            let mc = wn.multicast && link_conn.is_some();
-            (wn.quic, wn.udp, wn.tcp, wn.multicast) = (None, None, None, mc);
+    }
+}
+
+/// What the receiver wants for this frame (none before its ndi_enabled_streams): its
+/// choice, with the low stream and a size it asked for later, and only the transports and
+/// sound formats this session can give.
+fn wants_now(cx: &Ctx, heard: &Heard) -> Option<Wants> {
+    let mut wn = heard.wants.lock_ok().clone()?;
+    wn.low = heard.low.load(Ordering::Relaxed);
+    if let Some(s) = *heard.size_req.lock_ok() {
+        wn.size = s;
+    }
+    if cx.secure {
+        // On a link, multicast stays the receiver's choice (§E.11.5).
+        let mc = wn.multicast && cx.link_conn.is_some();
+        (wn.quic, wn.udp, wn.tcp, wn.multicast) = (None, None, None, mc);
+    }
+    wn.audio_f32 &= cx.client.ext.lock_ok().has("audio-f32");
+    Some(wn)
+}
+
+/// The frame loop's state for one receiver.
+/// (Fields drop in this order, as they did as locals: the rings before the path.)
+struct FrameLoop<'a> {
+    coding: Coding,
+    mc_keys_sent: u64,
+    /// On encrypted multicast: this receiver's membership, and the key version it has.
+    mc_member: Option<crate::mcast::Member>,
+    health: Health,
+    rc: RateControl,
+    counters: PathCounters,
+    adapt: Option<Adapt>,
+    /// A receiver on this machine (§E.26): the ring last offered to it.
+    rings: Rings<'a>,
+    /// Pictures this session was offered, for `every` (a preview's one in N).
+    offered: u64,
+    hx_started: bool,
+    current: Option<Wants>,
+    path: Option<Path>,
+    regions: Option<Regions>,
+}
+
+impl<'a> FrameLoop<'a> {
+    fn new(cfg: &SenderConfig, regions: Option<Regions>) -> Self {
+        let path: Option<Path> = None;
+        let current: Option<Wants> = None;
+        let hx_started = false;
+        let offered: u64 = 0;
+        let rings = Rings {
+            take: None,
+            ring_use: None,
+            offered: None,
+            switched: (0, false, false),
+        };
+        let adapt = cfg.adapt_floor.map(|floor| Adapt::new(cfg.quality, floor));
+        let counters = PathCounters::default();
+        let rc = RateControl {
+            q: cfg.quality as f64,
+            max: cfg.quality as f64,
+        };
+        let health = Health::new();
+        let mc_member: Option<crate::mcast::Member> = None;
+        let mc_keys_sent = 0u64;
+        let coding = Coding {
+            coded: None,
+            since: Instant::now(),
+            keyframes_seen: 0,
+            told_hx: cfg.hx,
+        };
+        FrameLoop {
+            coding,
+            mc_keys_sent,
+            mc_member,
+            health,
+            rc,
+            counters,
+            adapt,
+            rings,
+            offered,
+            hx_started,
+            current,
+            path,
+            regions,
         }
-        wn.audio_f32 &= client.ext.lock_ok().has("audio-f32");
-        let changed = current.as_ref().is_none_or(|c| {
+    }
+
+    /// New group keys go to the receiver before they are used (§E.17.5).
+    fn send_group_keys(&mut self, cx: &Ctx) -> io::Result<()> {
+        if let Some(g) = cx
+            .multicast_announcement
+            .as_ref()
+            .and_then(|a| a.group.as_ref())
+            && self.mc_member.is_some()
+            && g.version() != self.mc_keys_sent
+        {
+            self.mc_keys_sent = g.version();
+            for m in g.key_messages() {
+                send_text(cx.w, kind::CONTROL, &m)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One frame for the receiver: its media path opened again when the transports it asked
+    /// for changed, its codec chosen, and the frame sent unless it is held back.
+    fn serve_frame(
+        &mut self,
+        cx: &Ctx<'a>,
+        f: Arc<MediaFrame>,
+        mut wn: Wants,
+        set_mc: &mut dyn FnMut(Option<bool>),
+    ) -> io::Result<()> {
+        let client = cx.client;
+        let changed = self.current.as_ref().is_none_or(|c| {
             c.quic != wn.quic
                 || c.udp != wn.udp
                 || c.tcp != wn.tcp
                 || c.multicast != wn.multicast
                 || c.squic != wn.squic
         });
-        if matches!(path, Some(Path::Multicast))
-            && current.as_ref().is_some_and(|c| c.low != wn.low)
+        if matches!(self.path, Some(Path::Multicast))
+            && self.current.as_ref().is_some_and(|c| c.low != wn.low)
         {
             set_mc(Some(wn.low));
         }
         let f = if changed {
             open_media(
-                &cx,
+                cx,
                 &wn,
                 f,
-                &mut path,
-                &mut mc_member,
-                &mut mc_keys_sent,
+                &mut self.path,
+                &mut self.mc_member,
+                &mut self.mc_keys_sent,
                 &mut *set_mc,
             )?
         } else {
             f
         };
-        current = Some(wn.clone());
+        self.current = Some(wn.clone());
         client.video.store(wn.video, Ordering::Relaxed);
         // Compressed video for this receiver (§E.18.2), except on multicast and with
         // per-frame streams (§E.18.3). Chosen on frames with a picture: the sound an
@@ -398,63 +561,79 @@ pub(super) fn serve_inner(
         // never from an encoder: nothing is encoded for receivers on this machine alone
         // (§E.26). One that refused the ring is served as from afar.
         // (Only one the ring can serve: the full picture, not a smaller size or the proxy.)
-        let ring_candidate = this_machine
+        let ring_candidate = cx.this_machine
             && !wn.low
             && wn.size.is_none()
             && client.ext.lock_ok().has("machine")
             && !client.machine_refused.load(Ordering::Relaxed);
         choose_codec(
-            &cx,
+            cx,
             &wn,
             &f,
-            &path,
+            &self.path,
             ring_candidate,
-            &mut coding,
-            &mut hx_started,
+            &mut self.coding,
+            &mut self.hx_started,
         );
         // A picture queued before the receiver moved to the shared encoder: its video comes
         // from there now, not as SpeedHQ in between. Only just after the move: later, a
         // picture comes from the encoder itself, as SpeedHQ while it can't encode (it
         // won't open, or fails), and must go out (they were all dropped: no picture).
-        if coding.coded.is_some()
+        if self.coding.coded.is_some()
             && f.hx_video.is_none()
             && !f.planes.is_empty()
-            && coding.since.elapsed() < Duration::from_millis(100)
+            && self.coding.since.elapsed() < Duration::from_millis(100)
         {
-            continue;
+            return Ok(());
         }
         // AAC only to a receiver getting compressed video (§E.19.2).
-        wn.aac &= coding.coded.is_some();
+        wn.aac &= self.coding.coded.is_some();
         // An HX receiver starts on a keyframe (§7.1.3).
         if let Some((_, key, _)) = &f.hx_video {
-            if !hx_started && !key {
-                continue;
+            if !self.hx_started && !key {
+                return Ok(());
             }
-            hx_started = true;
+            self.hx_started = true;
         }
-        let t_enc = Instant::now();
+        self.send_frame(cx, &f, wn)
+    }
+
+    /// This frame's quality: the rate control's, and lower if `adapt/1` says so.
+    fn quality(&mut self, cx: &Ctx) -> u8 {
         // Quality follows this receiver (`adapt/1`, §E.16.1), with IDN receivers only.
-        if let Some(a) = &mut adapt
-            && client.ext.lock_ok().has("stats")
+        if let Some(a) = &mut self.adapt
+            && cx.client.ext.lock_ok().has("stats")
         {
-            a.update(client);
+            a.update(cx.client);
         }
-        let quality = adapt
+        let rc = &self.rc;
+        let quality = self
+            .adapt
             .as_ref()
             .map_or(rc.quality(), |a| rc.quality().min(a.quality()));
-        client.quality.store(quality, Ordering::Relaxed);
+        cx.client.quality.store(quality, Ordering::Relaxed);
+        quality
+    }
+
+    /// The frame made into messages for this receiver (or through this machine's rings),
+    /// counted, and sent on its path.
+    fn send_frame(&mut self, cx: &Ctx<'a>, f: &Arc<MediaFrame>, wn: Wants) -> io::Result<()> {
+        let (cfg, client, cache) = (cx.cfg, cx.client, cx.cache);
+        let t_enc = Instant::now();
+        let quality = self.quality(cx);
         // Changed regions only on paths that deliver every frame sent, in order, or skip
         // it whole (§E.15.1); elsewhere the receiver starts again from a whole frame.
         let regions_ok = wn.regions
-            && match &path {
+            && match &self.path {
                 Some(Path::Inline | Path::Squic(_) | Path::Quic { .. } | Path::Tcp { .. }) => true,
                 Some(Path::Link(_)) => !(cfg.frame_streams && wn.frames),
                 _ => false,
             };
-        if let Some(r) = regions.as_mut().filter(|_| !regions_ok) {
+        if let Some(r) = self.regions.as_mut().filter(|_| !regions_ok) {
             r.sent = None;
         }
-        let via_machine = through_rings(&cx, &wn, &f, &path, &mut rings, &mut regions)?;
+        let via_machine =
+            through_rings(cx, &wn, f, &self.path, &mut self.rings, &mut self.regions)?;
         // (Pictures only: sound comes in frames of its own.)
         if via_machine.is_none() && !f.planes.is_empty() {
             client.ring_pictures.store(false, Ordering::Relaxed);
@@ -462,28 +641,7 @@ pub(super) fn serve_inner(
         // A picture on the GPU only goes through the rings or not at all: nothing to
         // encode here.
         let mut wants = via_machine.clone().unwrap_or_else(|| wn.clone());
-        // This receiver's SpeedHQ from the GPU (the whole picture, new format, no regions):
-        // then a picture only there is encoded there.
-        // (Not one taking its pictures through the picture ring: it reads samples there.
-        // Counted so, a switcher recording on the GPU stopped reading its program back
-        // and such a receiver got pictures without samples.)
-        // (A proxy or a smaller size too, where the GPU shrinks the picture first.)
-        #[cfg(feature = "gpu")]
-        let size_ok = frames::gpu_size_ok(&f, &wn);
-        #[cfg(not(feature = "gpu"))]
-        let size_ok = !wn.low && wn.size.is_none();
-        let gpu_shq = wn.video
-            && crate::node::video::shq_on_gpu_allowed()
-            && size_ok
-            && wn.new_format
-            && !regions_ok
-            && coding.coded.is_none()
-            && via_machine.as_ref().is_none_or(|w| w.video);
-        client.gpu_shq.store(gpu_shq, Ordering::Relaxed);
-        #[cfg(feature = "gpu")]
-        let gpu_only_ok = gpu_shq && f.gpu.is_some() && !f.interlaced;
-        #[cfg(not(feature = "gpu"))]
-        let gpu_only_ok = false;
+        let gpu_only_ok = gpu_choice(cx, f, &wn, regions_ok, &self.coding, &via_machine);
         if f.samples_missing() && !gpu_only_ok {
             wants.video = false;
         }
@@ -491,32 +649,23 @@ pub(super) fn serve_inner(
         // for it (one IDN Remote preview of a 1080p30 screen was 13%
         // of a core in the capture, for a picture every 2 s).
         if wants.video && !f.planes.is_empty() {
-            offered += 1;
+            self.offered += 1;
             if let Some(n) = wn.every
-                && !(offered - 1).is_multiple_of(u64::from(n))
+                && !(self.offered - 1).is_multiple_of(u64::from(n))
             {
                 wants.video = false;
             }
         }
         let msgs = media_frames_or_skip(
-            &f,
+            f,
             &wants,
             quality,
             cache,
-            regions.as_mut().filter(|_| regions_ok),
+            self.regions.as_mut().filter(|_| regions_ok),
         );
         let pic_via_machine = via_machine.as_ref().is_some_and(|v| wn.video && !v.video);
         let mut video_sent = pic_via_machine || msgs.iter().any(|(v, _)| *v);
-        for (is_video, m) in &msgs {
-            let t = &client.totals;
-            let (n, b) = if *is_video {
-                (&t.video_frames, &t.video_bytes)
-            } else {
-                (&t.audio_frames, &t.audio_bytes)
-            };
-            n.fetch_add(1, Ordering::Relaxed);
-            b.fetch_add(m.len() as u64, Ordering::Relaxed);
-        }
+        count_sent(client, &msgs);
         // Health reporting (§E.5): per-frame accounting, a report about once a second.
         // Audio sent on its own isn't a video frame and doesn't count.
         let video_bytes: usize = msgs.iter().filter(|(v, _)| *v).map(|(_, m)| m.len()).sum();
@@ -525,32 +674,80 @@ pub(super) fn serve_inner(
         if has_video {
             // The encode time of pictures encoded for it: one through the ring was only
             // copied there, and isn't counted (the lab read its copy as an encode).
-            health.picture((!pic_via_machine).then_some(t_enc), video_bytes);
+            self.health
+                .picture((!pic_via_machine).then_some(t_enc), video_bytes);
         }
-        health.report(&cx, quality);
+        self.health.report(cx, quality);
         if let (Some(mbps), true) = (cfg.target_mbps, has_video && !pic_via_machine) {
             let fps = f.frame_rate.0 as f64 / f.frame_rate.1.max(1) as f64;
             if f.hx_video.is_none() && fps > 0.0 {
-                rc.update(video_bytes, mbps * 1e6 / 8.0 / fps);
+                self.rc.update(video_bytes, mbps * 1e6 / 8.0 / fps);
             }
         }
         video_sent &= send_on_path(
-            &cx,
-            path.as_mut().unwrap(),
-            &f,
+            cx,
+            self.path.as_mut().unwrap(),
+            f,
             msgs,
             has_video,
-            &mut counters,
-            &mut hx_started,
+            &mut self.counters,
+            &mut self.hx_started,
         )?;
-        if let Some(r) = &mut regions {
+        if let Some(r) = &mut self.regions {
             r.commit(video_sent);
         }
+        Ok(())
     }
-    if let Some(Path::Quic { stop, .. }) = path {
-        stop.store(true, Ordering::Relaxed);
+}
+
+/// Whether this receiver's SpeedHQ comes from the GPU (told to the output through
+/// `gpu_shq`), and so whether a picture only on the GPU can be encoded for it.
+#[cfg_attr(not(feature = "gpu"), allow(unused_variables))]
+fn gpu_choice(
+    cx: &Ctx,
+    f: &Arc<MediaFrame>,
+    wn: &Wants,
+    regions_ok: bool,
+    coding: &Coding,
+    via_machine: &Option<Wants>,
+) -> bool {
+    // This receiver's SpeedHQ from the GPU (the whole picture, new format, no regions):
+    // then a picture only there is encoded there.
+    // (Not one taking its pictures through the picture ring: it reads samples there.
+    // Counted so, a switcher recording on the GPU stopped reading its program back
+    // and such a receiver got pictures without samples.)
+    // (A proxy or a smaller size too, where the GPU shrinks the picture first.)
+    #[cfg(feature = "gpu")]
+    let size_ok = frames::gpu_size_ok(f, wn);
+    #[cfg(not(feature = "gpu"))]
+    let size_ok = !wn.low && wn.size.is_none();
+    let gpu_shq = wn.video
+        && crate::node::video::shq_on_gpu_allowed()
+        && size_ok
+        && wn.new_format
+        && !regions_ok
+        && coding.coded.is_none()
+        && via_machine.as_ref().is_none_or(|w| w.video);
+    cx.client.gpu_shq.store(gpu_shq, Ordering::Relaxed);
+    #[cfg(feature = "gpu")]
+    let gpu_only_ok = gpu_shq && f.gpu.is_some() && !f.interlaced;
+    #[cfg(not(feature = "gpu"))]
+    let gpu_only_ok = false;
+    gpu_only_ok
+}
+
+/// The receiver's totals: frames and bytes of video and of sound sent.
+fn count_sent(client: &ClientShared, msgs: &[(bool, Vec<u8>)]) {
+    for (is_video, m) in msgs {
+        let t = &client.totals;
+        let (n, b) = if *is_video {
+            (&t.video_frames, &t.video_bytes)
+        } else {
+            (&t.audio_frames, &t.audio_bytes)
+        };
+        n.fetch_add(1, Ordering::Relaxed);
+        b.fetch_add(m.len() as u64, Ordering::Relaxed);
     }
-    Ok(())
 }
 
 /// The `ndi_version` both sides send at once (§1.4), with the IDN announcement (§E.2): with

@@ -123,6 +123,14 @@ impl Panel {
             status_cache: Mutex::new(None),
             devices: Mutex::new(None),
         });
+        // The one status: the local API's `GET /status` answers what the panel gives
+        // (§N.46).
+        {
+            let w = Arc::downgrade(&st);
+            core.set_status_json(Arc::new(move || {
+                w.upgrade().map_or(Value::Null, |s| s.status())
+            }));
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = st.clone();
         let served = web::serve_until(
@@ -468,7 +476,7 @@ impl State {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
+                cmd.creation_flags(idn_common::supervisor::CREATE_NO_WINDOW);
             }
             // (It listens 31 s for announcements: the limit is past that.)
             let out = cmd

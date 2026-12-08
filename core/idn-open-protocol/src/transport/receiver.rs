@@ -365,8 +365,7 @@ impl MultiTcp {
             let serving = Arc::new(AtomicUsize::new(0));
             endpoint.threads.push(std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    let Ok((a, peer)) = l.accept() else {
-                        std::thread::sleep(Duration::from_millis(20));
+                    let Some((a, peer)) = idn_common::net::accept_or_wait(&l) else {
                         continue;
                     };
                     let from_sender = is_allowed(&allowed, peer.ip());

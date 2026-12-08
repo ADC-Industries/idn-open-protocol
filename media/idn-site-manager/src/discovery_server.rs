@@ -5,6 +5,7 @@
 //!
 //! Options: `idn-discovery-server --help`.
 
+use crate::typed::SiteCommand;
 use idn_open_protocol::trust::OptionScope;
 use std::io::BufRead;
 use std::sync::mpsc;
@@ -25,9 +26,12 @@ const USAGE: &str = "usage: idn-discovery-server [--port P] [--trust-dir DIR [--
     \x20 --restore BACKUP  restore a backup of the site into DIR first (its passphrase from\n\
     \x20                   IDN_BACKUP_PASSPHRASE, else asked)\n\
     \x20 --no-link         no link component (machines from outside, the /api/ API on IDN_HTTP,\n\
-    \x20                   0.0.0.0:8080, QUIC on IDN_QUIC, 0.0.0.0:29206): the audit then a file\n\
+    \x20                   0.0.0.0:8080, QUIC on IDN_QUIC, [::]:29206: IPv6 and IPv4): the audit then a file\n\
     \x20 --http-port N     the link component's HTTP port (over IDN_HTTP's)\n\
     \x20 --quic-port N|off its QUIC port (over IDN_QUIC's)\n\
+    settings: the command line, else the environment, else DIR/settings.env (idn-site-manager),\n\
+    \x20 else the defaults (below them the API's own files: mqtt.json, settings.json); the start\n\
+    \x20 line says where each came from\n\
     console commands (with --trust-dir):\n\
     \x20 pairing [SECONDS]  open the pairing window (default 120)   close     close it\n\
     \x20 pending            list join requests with their codes      devices   list enrolled devices\n\
@@ -152,7 +156,8 @@ fn run(standalone: bool) -> std::io::Result<()> {
     let mut restored = false;
     // The link component (§SM.2.5), wherever there is a site.
     let mut link = true;
-    let (mut http_port, mut quic_port) = (None::<u16>, None::<Option<u16>>);
+    // The command line's layer of the settings (crate::config).
+    let mut cli = crate::config::CommandLine::default();
     let (mut panel_port, mut panel, mut announce, mut password_file) =
         (crate::PANEL_PORT, true, true, None::<String>);
     while let Some(a) = args.next() {
@@ -161,13 +166,7 @@ fn run(standalone: bool) -> std::io::Result<()> {
             "--trust-dir" => trust_dir = Some(args.value("--trust-dir")),
             "--site-manager" => {
                 node_run = true;
-                trust_dir = Some(
-                    idn_common::switches::value("IDN_SITE_MANAGER_DIR")
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_else(|| idn_common::paths::program_dir("site-manager"))
-                        .to_string_lossy()
-                        .into_owned(),
-                )
+                trust_dir = Some(crate::config::node_folder().to_string_lossy().into_owned())
             }
             "--setup" => setup = true,
             "--passphrase" => passphrase = Some(args.value("--passphrase")),
@@ -177,10 +176,10 @@ fn run(standalone: bool) -> std::io::Result<()> {
             "--panel-password-file" => password_file = Some(args.value("--panel-password-file")),
             "--restore" => restore = Some(args.value::<String>("--restore")),
             "--no-link" => link = false,
-            "--http-port" => http_port = Some(args.value("--http-port")),
+            "--http-port" => cli.http_port = Some(args.value("--http-port")),
             "--quic-port" => {
                 let v: String = args.value("--quic-port");
-                quic_port = Some(if idn_common::switches::says_off(v.trim()) {
+                cli.quic_port = Some(if idn_common::switches::says_off(v.trim()) {
                     None
                 } else {
                     match v.trim().parse::<u16>() {
@@ -200,8 +199,8 @@ fn run(standalone: bool) -> std::io::Result<()> {
         trust_dir = Some(d.to_string_lossy().into_owned());
     }
     let passphrase = passphrase
-        .or_else(|| idn_common::switches::value("IDN_PASSPHRASE"))
-        .filter(|p| !p.is_empty());
+        .filter(|p| !p.is_empty())
+        .or_else(crate::config::passphrase);
     if passphrase.is_some() && trust_dir.is_none() {
         args.fail("--passphrase needs --trust-dir");
     }
@@ -284,36 +283,20 @@ fn run(standalone: bool) -> std::io::Result<()> {
         crate::set_password(&dir, p.lines().next().unwrap_or("").trim())?;
         println!("site password set from {f}");
     }
-    let password = if node_run { None } else { crate::env_site_password() };
+    let password = if node_run {
+        None
+    } else {
+        crate::env_site_password()
+    };
+    let config = crate::config::SmConfig::load(&dir, &cli, false)?;
     let link = if link {
-        let mut lc = crate::link::component_from_env(&dir)?;
-        if let Some(p) = http_port {
-            lc.http.set_port(p);
-        }
-        // A quick tunnel reaches the HTTP port as it finally is (§SM.17).
-        let http = lc.http;
-        if let Some(t) = lc.server.tunnel.as_mut() {
-            t.set_http(http);
-        }
-        match quic_port {
-            None => {}
-            Some(None) => lc.server.quic = None,
-            Some(Some(p)) => {
-                let mut a = lc
-                    .server
-                    .quic
-                    .unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], p)));
-                a.set_port(p);
-                lc.server.quic = Some(a);
-            }
-        }
-        Some(lc)
+        println!("{}", config.describe());
+        Some(config.link_component()?)
     } else {
         None
     };
     let site = crate::host::start(
         crate::host::Config {
-            dir: dir.clone(),
             passphrase,
             discovery_port: port,
             api_port: panel.then_some(panel_port),
@@ -322,10 +305,7 @@ fn run(standalone: bool) -> std::io::Result<()> {
             open_new_site: node_run.then_some(Duration::from_secs(1800)),
             password,
             restored,
-            host: None,
-            // (`IDN_VOICE=off`: none; on unless set, §SM.12.)
-            voice: crate::link::on_off("IDN_VOICE", true),
-            link,
+            ..config.host_config(link)
         },
         |line| println!("{line}"),
     )?;
@@ -385,16 +365,30 @@ fn run(standalone: bool) -> std::io::Result<()> {
                 }
                 Ok(())
             }
+            // The changes the API makes, made through it as the built-in administrator:
+            // checked, audited and sent to the store's copy of the folder as theirs, the
+            // same rules (a revoke lists the machine for good; one that left the site
+            // included).
             ["approve", id] => id
                 .parse()
                 .map_err(|_| std::io::Error::other("approve ID"))
-                .and_then(|id| a.approve(id)),
+                .and_then(|id| as_admin(&site, &SiteCommand::Approve { id, name: None })),
             ["deny", id] => id
                 .parse()
                 .map_err(|_| std::io::Error::other("deny ID"))
-                .and_then(|id| a.deny(id)),
-            ["revoke", fp] => a.revoke(fp),
-            ["clear", fp] => a.clear_denied(fp),
+                .and_then(|id| as_admin(&site, &SiteCommand::Deny { id })),
+            ["revoke", fp] => as_admin(
+                &site,
+                &SiteCommand::Revoke {
+                    fingerprint: (*fp).to_owned(),
+                },
+            ),
+            ["clear", fp] => as_admin(
+                &site,
+                &SiteCommand::Clear {
+                    fingerprint: (*fp).to_owned(),
+                },
+            ),
             // Site-wide options (§E.20): set KEY VALUE [device FP | output NAME | input NAME]
             ["options"] => {
                 let o = a.options();
@@ -428,9 +422,13 @@ fn run(standalone: bool) -> std::io::Result<()> {
             }
             ["unset", key, rest @ ..] => option_scope(rest)
                 .and_then(|sc| a.unset_option(&sc, key).map(|v| println!("version {v}"))),
-            ["panel-password", rest @ ..] if !rest.is_empty() => site
-                .set_password(&rest.join(" "))
-                .map(|_| println!("site password set; log in with it")),
+            ["panel-password", rest @ ..] if !rest.is_empty() => as_admin(
+                &site,
+                &SiteCommand::Password {
+                    password: rest.join(" "),
+                },
+            )
+            .map(|()| println!("site password set; log in with it")),
             // A backup of the site (idn-site-manager.md §SM.8): its passphrase from
             // IDN_BACKUP_PASSPHRASE as a restore takes it (rather than asking for it
             // anyway), else on the next line.
@@ -477,4 +475,17 @@ fn run(standalone: bool) -> std::io::Result<()> {
     site.stop();
     println!("stopped");
     Ok(())
+}
+
+/// A console command run as the built-in administrator through the API's one path
+/// ([`crate::host::Handle::run`]: audited, the store's copy of the folder told, the same
+/// rules as over HTTP). Without the API (`--no-panel`): refused, said so.
+fn as_admin(site: &crate::host::Handle, c: &SiteCommand) -> std::io::Result<()> {
+    site.run(crate::users::ADMIN, c).map(|_| ()).map_err(|e| {
+        std::io::Error::other(if site.api().is_none() {
+            format!("{e} (the console's changes go through the Site Manager's API: start it without --no-panel)")
+        } else {
+            e
+        })
+    })
 }

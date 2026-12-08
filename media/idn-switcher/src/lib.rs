@@ -33,7 +33,6 @@ pub mod show;
 /// plugin).
 #[cfg(feature = "gpu")]
 pub use idn_shq_gpu::idct;
-pub mod jpeg;
 pub mod multiview;
 pub mod par;
 pub mod ptz;

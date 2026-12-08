@@ -197,11 +197,6 @@ pub const ALL: &[Switch] = &[
         "idn-display: SpeedHQ's inverse DCT on its GPU (§D.1)",
     ),
     s(
-        "IDN_DISPLAY_IDCT",
-        Value,
-        "idn-display: the GPU's inverse DCT in f32 (else f64 where the GPU has it)",
-    ),
-    s(
         "IDN_DOWNLINK_HOLD_DAYS",
         Value,
         "Node: days a `to/` message no device has subscribed for is held at the local MQTT endpoint (default 7; 0 until taken)",
@@ -246,6 +241,11 @@ pub const ALL: &[Switch] = &[
         "IDN_GPU_ENCODER",
         Value,
         "the GPU encoder tried first: vaapi, nvenc, nvenc-cuda, vulkan, amf, qsv",
+    ),
+    s(
+        "IDN_GPU_IDCT",
+        Value,
+        "SpeedHQ reconstructed on the GPU (switcher, display, OBS plugin): f32 or f64 inverse DCT (else f64 where the GPU has it)",
     ),
     s(
         "IDN_GPU_SHQ",
@@ -358,11 +358,6 @@ pub const ALL: &[Switch] = &[
         Build,
         "OBS plugin: extra arguments for its bindings",
     ),
-    s(
-        "IDN_OBS_IDCT",
-        Value,
-        "OBS plugin: the GPU's inverse DCT in f32",
-    ),
     s("IDN_OBS_INCLUDE", Build, "OBS plugin: OBS's headers"),
     s("IDN_OBS_LIB", Build, "OBS plugin: OBS's libraries"),
     s(
@@ -474,6 +469,16 @@ pub const ALL: &[Switch] = &[
         "the key of the machine a Site Manager runs on, hex (its Node sets it; a restore)",
     ),
     s(
+        "IDN_SITE_LINK_RELAY",
+        Value,
+        "idn link connect: the IDN Node's loopback relay to the site's door (set by the Node)",
+    ),
+    s(
+        "IDN_SITE_LINK_TOKEN",
+        Secret,
+        "idn link: the loopback hand-off's token (set by the Node or the Site Manager)",
+    ),
+    s(
         "IDN_SITE_MANAGER_DIR",
         Value,
         "the Site Manager's state folder",
@@ -570,11 +575,6 @@ pub const ALL: &[Switch] = &[
         "switcher: mixes sent from the GPU while taken there",
     ),
     s(
-        "IDN_SWITCHER_IDCT",
-        Value,
-        "switcher: the GPU's inverse DCT in f32",
-    ),
-    s(
         "IDN_SWITCHER_LOCAL",
         Default,
         "switcher: its own file players in-process",
@@ -603,11 +603,6 @@ pub const ALL: &[Switch] = &[
         "IDN_TENANTS",
         Value,
         "Site Manager: a tenants file (JSON): one sidecar Site Manager per application tenant in this process, each request routed by its Host (idn-site-manager-tenants.md)",
-    ),
-    s(
-        "IDN_TEST_IDCT",
-        Test,
-        "GPU tests: the inverse DCT's precision",
     ),
     s("IDN_TEST_LOG", Test, "tests: the library's log printed"),
     s(
@@ -681,16 +676,6 @@ pub const ALL: &[Switch] = &[
         "IDN_VOICE_HTTPS",
         Value,
         "IDN Voice at the Site Manager: its HTTPS listener, and IDN's link on the same UDP address (ADDR:PORT, PORT, or off; default 0.0.0.0:29203)",
-    ),
-    s(
-        "IDN_VOICE_PUBLIC",
-        Value,
-        "Voice: the address WebRTC clients are told to send to (this server's public address)",
-    ),
-    s(
-        "IDN_VOICE_UDP",
-        Value,
-        "Voice: the WebRTC UDP port (default 0.0.0.0:29207; off: WebSocket only)",
     ),
     s(
         "IDN_VOICE_URLS",

@@ -6,11 +6,11 @@
 
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::trust::pki::{Anchor, CertInfo, DeviceCreds, KeyFile, fingerprint};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, verify_tls13_signature};
+use rustls::client::danger::{ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
+use rustls::DistinguishedName;
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -33,23 +33,34 @@ fn provider() -> Arc<CryptoProvider> {
 /// machine checks the CA against its token), a client certificate asked for but not
 /// required (a joining machine has none; [`peer`] says what was presented).
 pub fn server_config(creds: &Arc<DeviceCreds>, ca_der: &[u8]) -> io::Result<rustls::ServerConfig> {
+    let t = door_tls(creds, ca_der)?;
+    let mut c = rustls::ServerConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(err)?
+        .with_client_cert_verifier(t.clients.expect("the link asks for a certificate"))
+        .with_cert_resolver(t.certs);
+    c.alpn_protocols = t.alpns;
+    // QUIC (quinn) wants either no early data or all of it allowed; none here.
+    c.max_early_data_size = 0;
+    Ok(c)
+}
+
+/// The same as the machine link's service on the site's door (idn-nat.md §NAT.6): its
+/// ALPNs, certificate and client check.
+pub fn door_tls(creds: &Arc<DeviceCreds>, ca_der: &[u8]) -> io::Result<idn_nat::door::ServiceTls> {
     let p = provider();
     let chain = vec![
         CertificateDer::from(creds.cert_der.clone()),
         CertificateDer::from(ca_der.to_vec()),
     ];
-    let mut c = rustls::ServerConfig::builder_with_provider(p.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(err)?
-        .with_client_cert_verifier(Arc::new(OptionalDevice {
+    Ok(idn_nat::door::ServiceTls {
+        alpns: vec![ALPN_LINK.to_vec(), ALPN_JOIN.to_vec()],
+        certs: creds.key.certified(chain, &p)?,
+        clients: Some(Arc::new(OptionalDevice {
             anchor: creds.anchor.clone(),
             algs: p.signature_verification_algorithms,
-        }))
-        .with_cert_resolver(creds.key.certified(chain, &p)?);
-    c.alpn_protocols = vec![ALPN_LINK.to_vec(), ALPN_JOIN.to_vec()];
-    // QUIC (quinn) wants either no early data or all of it allowed; none here.
-    c.max_early_data_size = 0;
-    Ok(c)
+        })),
+    })
 }
 
 /// An enrolled machine's TLS: its certificate, and the server must be the site's
@@ -133,25 +144,7 @@ impl ClientCertVerifier for OptionalDevice {
             .map(|_| ClientCertVerified::assertion())
             .map_err(|e| rustls::Error::General(e.to_string()))
     }
-    fn verify_tls12_signature(
-        &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("TLS 1.2 is not used".into()))
-    }
-    fn verify_tls13_signature(
-        &self,
-        m: &[u8],
-        c: &CertificateDer<'_>,
-        d: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(m, c, d, &self.algs)
-    }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ED25519]
-    }
+    idn_pin::ed25519_tls13_signatures!(algs);
 }
 
 #[derive(Debug)]
@@ -189,23 +182,5 @@ impl ServerCertVerifier for PinnedCa {
         *self.seen.lock_ok() = Some(ca.as_ref().to_vec());
         Ok(ServerCertVerified::assertion())
     }
-    fn verify_tls12_signature(
-        &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("TLS 1.2 is not used".into()))
-    }
-    fn verify_tls13_signature(
-        &self,
-        m: &[u8],
-        c: &CertificateDer<'_>,
-        d: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(m, c, d, &self.algs)
-    }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ED25519]
-    }
+    idn_pin::ed25519_tls13_signatures!(algs);
 }

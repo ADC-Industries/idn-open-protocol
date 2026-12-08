@@ -5,6 +5,9 @@
 //!
 //! Threads: every function may be called from any thread; `idn_iem_render` is for the
 //! audio thread (it decodes there, and waits for no network).
+//!
+//! Talkback through IDN Voice (feature `talkback`, idn-iem.md §I.8.5) has its own handle:
+//! `idn_iem_talkback_connect` … `idn_iem_talkback_free`.
 
 use crate::receiver::{Config, Error, Event, Receiver, Transport, Trust};
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -103,7 +106,7 @@ unsafe fn text<'a>(s: *const c_char) -> Option<&'a str> {
 
 /// Connects (blocking up to the configuration's `connect_timeout_ms`, 5 s by default).
 /// `config_json`: see `Config::from_json` (`{"desk": "HOST[:PORT]", "token": "…", "mix":
-/// "…", "transport": "auto"|"unicast"|"multicast", "talk": true, "buffer_ms": 15, …}`);
+/// "…", "transport": "auto"|"unicast"|"multicast", "buffer_ms": 15, …}`);
 /// `ca_der`/`ca_len`: a certificate to pin (the desk's or the site CA's, DER), or null
 /// for plain HTTP (the desk's own machine) or `ca_sha256` in the JSON. On failure: null,
 /// and the error's code in `*err_code` and its words in `err` (when given).
@@ -267,8 +270,7 @@ fn json_of(
 }
 
 /// The mix as JSON (`{"id", "name", "master_db", "channels": {"<id>": {"level_db",
-/// "pan", "mute", "solo"}}, "talkback_input", "talking"}`), or `null` before the desk's
-/// state came.
+/// "pan", "mute", "solo"}}}`), or `null` before the desk's state came.
 ///
 /// # Safety
 /// `h` valid.
@@ -394,56 +396,6 @@ pub unsafe extern "C" fn idn_iem_set_event_callback(
     })
 }
 
-/// Push-to-talk pressed.
-///
-/// # Safety
-/// `h` valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn idn_iem_talk_start(h: *const IdnIemReceiver) -> i32 {
-    guard(|| {
-        // SAFETY: as the caller promises.
-        unsafe { handle(h) }.map_or(IDN_IEM_BAD_ARGUMENT, |h| result(h.rx.talk_start()))
-    })
-}
-
-/// The microphone's samples (`frames` frames of `channels` interleaved f32 at `rate`).
-///
-/// # Safety
-/// `h` valid; `pcm` readable for `frames * channels` floats.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn idn_iem_talk_feed(
-    h: *const IdnIemReceiver,
-    pcm: *const f32,
-    frames: usize,
-    rate: u32,
-    channels: u16,
-) -> i32 {
-    guard(|| {
-        // SAFETY: as the caller promises.
-        let Some(h) = (unsafe { handle(h) }) else {
-            return IDN_IEM_BAD_ARGUMENT;
-        };
-        if pcm.is_null() || channels == 0 {
-            return IDN_IEM_BAD_ARGUMENT;
-        }
-        // SAFETY: as the caller promises.
-        let s = unsafe { std::slice::from_raw_parts(pcm, frames * usize::from(channels)) };
-        result(h.rx.talk_feed(s, rate, channels))
-    })
-}
-
-/// Push-to-talk released.
-///
-/// # Safety
-/// `h` valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn idn_iem_talk_stop(h: *const IdnIemReceiver) -> i32 {
-    guard(|| {
-        // SAFETY: as the caller promises.
-        unsafe { handle(h) }.map_or(IDN_IEM_BAD_ARGUMENT, |h| result(h.rx.talk_stop()))
-    })
-}
-
 /// The sound output's latency (ms), for the status's `latency_ms`.
 ///
 /// # Safety
@@ -554,6 +506,200 @@ pub unsafe extern "C" fn idn_iem_play_stop(h: *const IdnIemReceiver) -> i32 {
         let _ = h;
         IDN_IEM_OK
     })
+}
+
+/// The talkback handle C holds (feature `talkback`).
+#[cfg(feature = "talkback")]
+pub struct IdnIemTalkback {
+    tb: crate::talkback::Talkback,
+}
+
+/// The talkback callback and its pointer.
+#[cfg(feature = "talkback")]
+struct TalkbackCallback {
+    f: extern "C" fn(*mut c_void, *const c_char),
+    user: *mut c_void,
+}
+
+// SAFETY: the caller of `idn_iem_talkback_connect` promises the callback may be called
+// from any thread with its pointer.
+#[cfg(feature = "talkback")]
+unsafe impl Send for TalkbackCallback {}
+// SAFETY: as above.
+#[cfg(feature = "talkback")]
+unsafe impl Sync for TalkbackCallback {}
+
+/// `h` as a reference (null: none).
+///
+/// # Safety
+/// `h` is null or from `idn_iem_talkback_connect`, not yet freed.
+#[cfg(feature = "talkback")]
+unsafe fn talkback<'a>(h: *const IdnIemTalkback) -> Option<&'a crate::talkback::Talkback> {
+    // SAFETY: as the caller promises.
+    unsafe { h.as_ref() }.map(|h| &h.tb)
+}
+
+/// Talkback through IDN Voice: signs in to the site's Voice server with a site token and
+/// talks in its talkback channel. Returns at once (the session starts in the
+/// background). `config_json`: `{"voice": {the Site Manager's GET /api/v1/voice answer},
+/// "token": "idn1.…" (audience app:voice), "channel": "Band talkback" (or left out: the
+/// site's only one), "password": "…" (a password channel's; else left out), "app": "…",
+/// "version": "…"}`. Events go to `cb(user, json)`
+/// (`{"type": "connected"|"ready"|"talking"|"refused"|"lost"|"closed"|"error", …}`) on
+/// the library's thread, the string valid during the call only; `cb` may be null. On
+/// failure: null, and the error's code in `*err_code` and its words in `err` (when given).
+///
+/// # Safety
+/// `config_json` NUL-terminated; `cb` callable from any thread with `user` until
+/// `idn_iem_talkback_free` returns; `err` null or `err_len` writable bytes; `err_code`
+/// null or writable.
+#[cfg(feature = "talkback")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idn_iem_talkback_connect(
+    config_json: *const c_char,
+    cb: Option<extern "C" fn(*mut c_void, *const c_char)>,
+    user: *mut c_void,
+    err_code: *mut i32,
+    err: *mut c_char,
+    err_len: usize,
+) -> *mut IdnIemTalkback {
+    use crate::talkback::{Talkback, TalkbackConfig, TalkbackEvent};
+    let say = |code: i32, msg: &str| {
+        // SAFETY: as the caller promises.
+        unsafe {
+            if !err_code.is_null() {
+                *err_code = code;
+            }
+            if !err.is_null() && err_len > 0 {
+                let b = msg.as_bytes();
+                let n = b.len().min(err_len - 1);
+                std::ptr::copy_nonoverlapping(b.as_ptr(), err.cast::<u8>(), n);
+                *err.add(n) = 0;
+            }
+        }
+    };
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: as the caller promises.
+        let json = unsafe { text(config_json) }
+            .ok_or_else(|| Error::Config("config_json: UTF-8 text".into()))?;
+        let v: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| Error::Config(format!("config_json: {e}")))?;
+        let cfg = TalkbackConfig::from_json(&v)?;
+        let c = cb.map(|f| TalkbackCallback { f, user });
+        Talkback::connect(cfg, move |e: TalkbackEvent| {
+            if let Some(c) = &c
+                && let Ok(s) = CString::new(e.to_json().to_string())
+            {
+                (c.f)(c.user, s.as_ptr());
+            }
+        })
+    }));
+    match r {
+        Ok(Ok(tb)) => {
+            say(IDN_IEM_OK, "");
+            Box::into_raw(Box::new(IdnIemTalkback { tb }))
+        }
+        Ok(Err(e)) => {
+            say(code(&e), &e.to_string());
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            say(IDN_IEM_PANIC, "panic");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Push-to-talk pressed (`IDN_IEM_NOT_ALLOWED`: this user may not talk in the channel;
+/// `IDN_IEM_CLOSED`: the session ended).
+///
+/// # Safety
+/// `h` valid.
+#[cfg(feature = "talkback")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idn_iem_talkback_start(h: *const IdnIemTalkback) -> i32 {
+    guard(|| {
+        // SAFETY: as the caller promises.
+        unsafe { talkback(h) }.map_or(IDN_IEM_BAD_ARGUMENT, |t| result(t.talk_start()))
+    })
+}
+
+/// The microphone's samples (`frames` frames of `channels` interleaved f32 at `rate`,
+/// any rate): sent while talking, ignored otherwise.
+///
+/// # Safety
+/// `h` valid; `pcm` readable for `frames * channels` floats.
+#[cfg(feature = "talkback")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idn_iem_talkback_feed(
+    h: *const IdnIemTalkback,
+    pcm: *const f32,
+    frames: usize,
+    rate: u32,
+    channels: u16,
+) -> i32 {
+    guard(|| {
+        // SAFETY: as the caller promises.
+        let Some(t) = (unsafe { talkback(h) }) else {
+            return IDN_IEM_BAD_ARGUMENT;
+        };
+        if pcm.is_null() || channels == 0 || rate == 0 {
+            return IDN_IEM_BAD_ARGUMENT;
+        }
+        // SAFETY: as the caller promises.
+        let s = unsafe { std::slice::from_raw_parts(pcm, frames * usize::from(channels)) };
+        result(t.talk_feed(s, rate, channels))
+    })
+}
+
+/// Push-to-talk released.
+///
+/// # Safety
+/// `h` valid.
+#[cfg(feature = "talkback")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idn_iem_talkback_stop(h: *const IdnIemTalkback) -> i32 {
+    guard(|| {
+        // SAFETY: as the caller promises.
+        unsafe { talkback(h) }.map_or(IDN_IEM_BAD_ARGUMENT, |t| result(t.talk_stop()))
+    })
+}
+
+/// The talkback status as JSON (`{"connected", "transport", "channel", "channel_id",
+/// "joined", "may_talk", "held", "talking", "latency", "frame_ms", "mic_held",
+/// "mic_dropped", "closed", "error"}`); null for a null handle.
+///
+/// # Safety
+/// `h` valid.
+#[cfg(feature = "talkback")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idn_iem_talkback_status_json(h: *const IdnIemTalkback) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: as the caller promises.
+        unsafe { talkback(h) }.map_or(std::ptr::null_mut(), |t| {
+            give(t.status().to_json().to_string())
+        })
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Signs off and frees the handle; no event comes after it returns.
+///
+/// # Safety
+/// `h` is null or from `idn_iem_talkback_connect`, freed once; no other call on it under
+/// way or to come.
+#[cfg(feature = "talkback")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idn_iem_talkback_free(h: *mut IdnIemTalkback) {
+    if h.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: as the caller promises.
+        let b = unsafe { Box::from_raw(h) };
+        b.tb.close();
+        drop(b);
+    }));
 }
 
 /// Frees a string the library gave.

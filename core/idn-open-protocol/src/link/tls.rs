@@ -77,7 +77,7 @@ pub(super) fn transport(site: bool) -> Arc<quinn::TransportConfig> {
     // made CUBIC take it for congestion (X.12.9: 2% loss at 40 ms, 5 pictures a second
     // against BBR's 30); quinn's default (CUBIC) on the LAN. IDN_LINK_CC=cubic|bbr|newreno
     // overrides.
-    let cc = std::env::var("IDN_LINK_CC").ok().filter(|v| !v.is_empty());
+    let cc = idn_common::switches::value("IDN_LINK_CC");
     match cc.as_deref().unwrap_or(if site { "bbr" } else { "cubic" }) {
         "bbr" => {
             t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
@@ -85,7 +85,15 @@ pub(super) fn transport(site: bool) -> Arc<quinn::TransportConfig> {
         "newreno" => {
             t.congestion_controller_factory(Arc::new(quinn::congestion::NewRenoConfig::default()));
         }
-        _ => {}
+        "cubic" => {}
+        other => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                crate::log::log(&format!(
+                    "IDN_LINK_CC={other:?}: not cubic, bbr or newreno; CUBIC used"
+                ))
+            });
+        }
     }
     Arc::new(t)
 }

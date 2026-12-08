@@ -45,7 +45,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -397,11 +397,9 @@ pub(crate) fn unchecked_remote(mode: Mode, plan: Plan, c: &postgres::Config) -> 
     names.chain(addrs).find(|h| !local(h))
 }
 
-/// rustls with ring, as the rest of IDN's TLS.
+/// rustls with ring, as the rest of IDN's TLS (the one provider).
 fn provider() -> Arc<CryptoProvider> {
-    static P: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
-    P.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider()))
-        .clone()
+    idn_pin::crypto_provider()
 }
 
 /// The certificates in `ca` when one is named — those alone, as libpq's `sslrootcert`;
@@ -414,8 +412,8 @@ fn roots(ca: Option<&Path>) -> io::Result<RootCertStore> {
     };
     let text = std::fs::read_to_string(path)
         .map_err(|e| idn_common::err::other(format_args!("{}: {e}", path.display())))?;
-    let certs = pem_certificates(&text)
-        .map_err(|e| invalid_data(format!("{}: {e}", path.display())))?;
+    let certs =
+        pem_certificates(&text).map_err(|e| invalid_data(format!("{}: {e}", path.display())))?;
     if certs.is_empty() {
         return Err(invalid_data(format!(
             "{}: no certificate in it (PEM expected)",
@@ -486,7 +484,7 @@ impl Tls {
             // `prefer` and `require` encrypt without checking, as libpq's do.
             _ => builder
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(NoCheck(provider)))
+                .with_custom_certificate_verifier(Arc::new(idn_pin::AnyCert(provider)))
                 .with_no_client_auth(),
         };
         Ok(Tls {
@@ -721,58 +719,6 @@ impl ServerCertVerifier for ChainOnly {
     }
 }
 
-/// `prefer` and `require`: the connection is encrypted, the server not checked (libpq's
-/// own behaviour for those two).
-#[derive(Debug)]
-struct NoCheck(Arc<CryptoProvider>);
-
-impl ServerCertVerifier for NoCheck {
-    fn verify_server_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,8 +730,14 @@ mod tests {
             let c: postgres::Config = s.url.parse().unwrap();
             unchecked_remote(s.mode, plan(s.mode, &c), &c)
         };
-        assert_eq!(at("postgres://u@db.example/x").as_deref(), Some("db.example"));
-        assert_eq!(at("postgres://u@db.example/x?sslmode=require").as_deref(), Some("db.example"));
+        assert_eq!(
+            at("postgres://u@db.example/x").as_deref(),
+            Some("db.example")
+        );
+        assert_eq!(
+            at("postgres://u@db.example/x?sslmode=require").as_deref(),
+            Some("db.example")
+        );
         assert_eq!(at("postgres://u@db.example/x?sslmode=verify-full"), None);
         assert_eq!(at("postgres://u@localhost/x"), None);
         assert_eq!(at("postgres://u@127.0.0.1/x"), None);
@@ -909,7 +861,9 @@ mod tests {
         };
         for mode in ["require", "verify-ca", "verify-full", "prefer"] {
             for url in [
-                format!("postgres://idn:pw@/idn?host=/var/run/postgresql&sslmode={mode}&sslrootcert=/tmp/ca.pem"),
+                format!(
+                    "postgres://idn:pw@/idn?host=/var/run/postgresql&sslmode={mode}&sslrootcert=/tmp/ca.pem"
+                ),
                 format!("postgres://idn:pw@%2Fvar%2Frun%2Fpostgresql/idn?sslmode={mode}"),
                 format!("host=/var/run/postgresql dbname=idn sslmode={mode}"),
                 format!("host=@pgsock dbname=idn sslmode={mode}"),

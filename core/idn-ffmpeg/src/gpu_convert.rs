@@ -3,6 +3,7 @@
 //! Direct3D 12's (`d3d12_gpu`) decoded surfaces share, once each surface's planes are
 //! textures on the application's device.
 
+use idn_open_protocol::color::ColorConfig;
 use idn_open_protocol::gpu::{GpuHandIn, GpuPicture, slot_layout};
 use std::io;
 use std::sync::Arc;
@@ -11,8 +12,14 @@ pub(crate) fn err(m: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("pictures on the GPU: {m}"))
 }
 
+/// The parameters' bytes: twelve words, then four `vec4<i32>` of RGB terms.
+const PARAM_BYTES: u64 = 12 * 4 + 16 * 4;
+
 const CONVERT_WGSL: &str = r#"
-struct P { w: u32, h: u32, cw: u32, ch: u32, yrow: u32, crow: u32, cb: u32, cr: u32, mode: u32, p1: u32, p2: u32, p3: u32 };
+struct P {
+    w: u32, h: u32, cw: u32, ch: u32, yrow: u32, crow: u32, cb: u32, cr: u32, mode: u32, p1: u32, p2: u32, p3: u32,
+    ky: vec4<i32>, kb: vec4<i32>, kr: vec4<i32>, lim: vec4<i32>,
+};
 @group(0) @binding(0) var t0: texture_2d<f32>;
 @group(0) @binding(1) var t1: texture_2d<f32>;
 @group(0) @binding(2) var t2: texture_2d<f32>;
@@ -21,16 +28,18 @@ struct P { w: u32, h: u32, cw: u32, ch: u32, yrow: u32, crow: u32, cb: u32, cr: 
 
 fn byte(v: f32) -> u32 { return u32(round(clamp(v, 0.0, 1.0) * 255.0)); }
 
-// RGB (mode 3: a screen's picture, BGRx or RGBx as a texture): BT.709, limited range.
-fn rgb(x: u32, y: u32) -> vec3<f32> {
-    return textureLoad(t0, vec2<i32>(i32(min(x, p.w - 1u)), i32(y)), 0).rgb;
+// RGB (mode 3: a screen's picture, BGRx or RGBx as a texture; R, G, B 0-255 whichever
+// order its bytes are in), by the CPU's fixed-point arithmetic (`ycc_luma`,
+// `ycc_chroma`: rgb_gpu::YCC_WGSL) with `p`'s terms: the CPU's samples.
+fn rgb(x: u32, y: u32) -> vec3<i32> {
+    let c = textureLoad(t0, vec2<i32>(i32(min(x, p.w - 1u)), i32(y)), 0).rgb;
+    return vec3<i32>(round(c * 255.0));
 }
-fn y709(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
 
 // Luma at (x, y). Packed (YUYV, an RGBA texel per two pixels): Y0 in red, Y1 in blue.
 fn luma(x: u32, y: u32) -> f32 {
     if (p.mode == 3u) {
-        return (16.0 + 219.0 * y709(rgb(x, y))) / 255.0;
+        return f32(ycc_luma(p.ky, rgb(x, y), p.lim)) / 255.0;
     }
     if (p.mode == 2u) {
         let t = textureLoad(t0, vec2<i32>(i32(x / 2u), i32(y)), 0);
@@ -42,10 +51,9 @@ fn luma(x: u32, y: u32) -> f32 {
 // Cb (`k` 1) or Cr (`k` 2) at chroma (x, y).
 fn chroma(k: u32, x: u32, y: u32) -> f32 {
     if (p.mode == 3u) {
-        // 4:2:2: the two pixels' average.
-        let c = (rgb(2u * x, y) + rgb(2u * x + 1u, y)) * 0.5;
-        let l = y709(c);
-        return select((128.0 + 224.0 * (c.r - l) / 1.5748) / 255.0, (128.0 + 224.0 * (c.b - l) / 1.8556) / 255.0, k == 1u);
+        // 4:2:2: the two pixels' sum (a lone last pixel twice: `rgb` stops at the edge).
+        let s = rgb(2u * x, y) + rgb(2u * x + 1u, y);
+        return f32(ycc_chroma(select(p.kr, p.kb, k == 1u), s, p.lim)) / 255.0;
     }
     let at = vec2<i32>(i32(x), i32(y));
     if (p.mode == 0u) {
@@ -98,7 +106,11 @@ impl Converter {
         let d = &hand.device;
         let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("decoded to planes"),
-            source: wgpu::ShaderSource::Wgsl(CONVERT_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                [idn_open_protocol::rgb_gpu::YCC_WGSL, CONVERT_WGSL]
+                    .concat()
+                    .into(),
+            ),
         });
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
@@ -150,7 +162,7 @@ impl Converter {
         });
         let params = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("decoded to planes"),
-            size: 48,
+            size: PARAM_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -173,7 +185,8 @@ impl Converter {
 
     /// The planes in `tex` (Y; then chroma by `mode`: 0 interleaved Cb Cr in the second,
     /// 1 Cb and Cr in the second and third, 2 packed YUYV in the first; 3: RGB in the
-    /// first, made 4:2:2 BT.709 limited range) into a picture of
+    /// first, made 4:2:2 BT.709 limited range with the samples
+    /// `color::rgba_to_planes` gives) into a picture of
     /// `size` with chroma `chroma`, the GPU done with it on return.
     pub(crate) fn convert(
         &mut self,
@@ -198,7 +211,10 @@ impl Converter {
             0,
             0,
         ];
-        let bytes_p: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut bytes_p: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // (Read in mode 3 only.)
+        let terms = idn_open_protocol::rgb_gpu::ycc_terms(&ColorConfig::default(), false);
+        bytes_p.extend(terms.iter().flat_map(|v| v.to_le_bytes()));
         let q = &self.hand.queue;
         q.write_buffer(&self.params, 0, &bytes_p);
         let view = |k: usize| wgpu::BindGroupEntry {

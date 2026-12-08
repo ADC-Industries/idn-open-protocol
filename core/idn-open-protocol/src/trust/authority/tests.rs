@@ -342,7 +342,7 @@ fn a_gateways_relayed_address_is_believed_and_no_one_elses() {
     {
         let now = idn_common::epoch::secs();
         let mut st = a.0.state.lock_ok();
-        for _ in 0..crate::trust::join_code::ADDRESS_FAILS {
+        for _ in 0..crate::trust::codes::ADDRESS_FAILS {
             st.codes.note_fail(Some(far), now);
         }
     }

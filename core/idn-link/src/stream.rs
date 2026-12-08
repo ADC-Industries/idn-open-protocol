@@ -3,8 +3,10 @@
 //! until either side ends it. Nothing is stored. Shared by the Node and the Site Manager:
 //! opening and answering a stream, the per-link cap, and the idle end.
 //!
-//! Priority: the transport's halves are boxed ([`crate::transport::Send`]), so a stream
-//! keeps QUIC's default priority; files (idn-link.md §L.9.2) are the ones sent below it.
+//! Priority: each stream has a [`Class`] (realtime, normal, bulk), set by whoever opens
+//! or serves it: QUIC's stream priority, or on the WebSocket the yamux session's priority
+//! writer. The opener's class goes along in the item's JSON (`"class"`), so a relay and
+//! the far end send their side in it too. Files (idn-link.md §L.9.2) are bulk.
 
 use crate::transport::{Link, Recv, Send};
 use crate::wire::{self, Item};
@@ -26,6 +28,28 @@ pub const IDLE_DEFAULT: Duration = Duration::from_secs(1800);
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 /// The reason a stream over the cap is refused with.
 pub const TOO_MANY: &str = "too many streams";
+
+pub use idn_open_protocol::mux::Class;
+
+/// The class an opener asked for in its item's JSON (`"class"`: `realtime`, `normal`,
+/// `bulk`), if any.
+pub fn class_in(payload: &serde_json::Value) -> Option<Class> {
+    match payload.get("class")?.as_str()? {
+        "realtime" => Some(Class::Realtime),
+        "normal" => Some(Class::Normal),
+        "bulk" => Some(Class::Bulk),
+        _ => None,
+    }
+}
+
+/// `class` as [`class_in`] reads it.
+pub fn class_name(class: Class) -> &'static str {
+    match class {
+        Class::Realtime => "realtime",
+        Class::Normal => "normal",
+        Class::Bulk => "bulk",
+    }
+}
 
 /// Open streams on one link, both ways, against a cap. Cheap to clone.
 #[derive(Debug, Clone, Default)]
@@ -115,6 +139,11 @@ impl LinkStream {
         }
     }
 
+    /// Sends this side's bytes in `class` from now on.
+    pub fn set_class(&self, class: Class) {
+        self.send.set_priority(class.priority());
+    }
+
     fn touch(&mut self) {
         self.activity.touch();
         if let Some((d, t)) = &mut self.idle {
@@ -194,15 +223,17 @@ pub fn refusal(service: &str, status: u8, why: &[u8]) -> io::Error {
 }
 
 /// Opens `service` on the other side of `link` (idn-link.md §L.9.3) with `payload` as the
-/// item's JSON: the stream once answered `ST_OK`, else the refusal ([`refusal`]).
+/// item's JSON (`class` added when not normal) and this side sent in `class`: the stream
+/// once answered `ST_OK`, else the refusal ([`refusal`]).
 pub async fn open(
     link: &Link,
     service: &str,
     payload: &serde_json::Value,
     idle: Option<Duration>,
     slot: Option<Slot>,
+    class: Class,
 ) -> io::Result<LinkStream> {
-    open_within(link, service, payload, idle, slot, OPEN_TIMEOUT).await
+    open_within(link, service, payload, idle, slot, OPEN_TIMEOUT, class).await
 }
 
 /// [`open`], waiting at most `wait` for the answer (a relay waits less than its opener).
@@ -213,20 +244,29 @@ pub async fn open_within(
     idle: Option<Duration>,
     slot: Option<Slot>,
     wait: Duration,
+    class: Class,
 ) -> io::Result<LinkStream> {
     if !wire::valid_kind(service) {
         return Err(idn_common::err::invalid_input(
             "service: lower-case letters, digits, '.', '-', '_'; at most 128",
         ));
     }
+    let mut payload = payload.clone();
+    if let Some(o) = payload.as_object_mut() {
+        o.remove("class");
+        if class != Class::Normal {
+            o.insert("class".into(), class_name(class).into());
+        }
+    }
     let it = Item::new(
         wire::OP_STREAM,
         service,
-        serde_json::to_vec(payload).map_err(idn_common::err::other)?,
+        serde_json::to_vec(&payload).map_err(idn_common::err::other)?,
     );
     // The whole exchange bounded: opening a stream on a stalled link waits too.
     let (s, r, st, why) = tokio::time::timeout(wait, async {
         let (mut s, mut r) = link.open().await?;
+        s.set_priority(class.priority());
         wire::write_item(&mut s, &it).await?;
         let (st, why) = wire::read_answer(&mut r).await?;
         Ok::<_, io::Error>((s, r, st, why))
@@ -239,13 +279,16 @@ pub async fn open_within(
     Ok(LinkStream::new(s, r, idle, slot))
 }
 
-/// Answers an `OP_STREAM` with `ST_OK` and keeps the stream open: the bytes follow.
+/// Answers an `OP_STREAM` with `ST_OK` and keeps the stream open, this side sent in
+/// `class`: the bytes follow.
 pub async fn accept(
     mut send: Send,
     recv: Recv,
     idle: Option<Duration>,
     slot: Option<Slot>,
+    class: Class,
 ) -> io::Result<LinkStream> {
+    send.set_priority(class.priority());
     send.write_all(&[wire::ST_OK, 0, 0, 0, 0]).await?;
     send.flush().await?;
     Ok(LinkStream::new(send, recv, idle, slot))

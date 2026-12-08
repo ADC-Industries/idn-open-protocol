@@ -1,7 +1,7 @@
 //! An OMT source and receiver over TCP here (§O.3, §O.4): pictures through VMX, sound,
 //! metadata both ways, tally back to the source.
 
-use idn_omt::vmx::planes_to_uyvy;
+use idn_omt::vmx::to_uyvy;
 use idn_omt::{Event, Receiver, Sender, SenderConfig};
 use std::time::{Duration, Instant};
 
@@ -16,11 +16,17 @@ fn a_source_and_a_receiver() {
     let (w, h) = (640usize, 360usize);
     let y: Vec<u8> = (0..w * h).map(|i| 16 + ((i % w) * 200 / w) as u8).collect();
     let (cb, cr) = (vec![90u8; w * h / 2], vec![160u8; w * h / 2]);
+    let plane = |data: &[u8], pw: usize| idn_open_protocol::shq::Plane {
+        width: pw,
+        height: h,
+        data: data.to_vec(),
+    };
+    let planes = [plane(&y, w), plane(&cb, w / 2), plane(&cr, w / 2)];
     let end = Instant::now() + Duration::from_secs(10);
     let (mut pictures, mut sound, mut connected, mut info) = (0, 0, false, false);
     let mut k = 0i64;
     while Instant::now() < end && (pictures < 10 || sound < 5 || !info) {
-        let mut uyvy = planes_to_uyvy(&y, &cb, &cr, None, w, h);
+        let mut uyvy = to_uyvy(idn_open_protocol::shq::Fourcc::Shq2, &planes, None, w, h);
         tx.send_video(&mut uyvy, w, h, (30, 1), false, false, k * 333_333)
             .unwrap();
         tx.send_audio(&[vec![0.25; 1600], vec![0.0; 1600]], 48000, k * 333_333);
@@ -99,12 +105,25 @@ fn previews_alpha_and_colour() {
     let y = vec![120u8; w * h];
     let (cb, cr) = (vec![128u8; w * h / 2], vec![128u8; w * h / 2]);
     let a = vec![200u8; w * h];
+    let plane = |data: &[u8], pw: usize| idn_open_protocol::shq::Plane {
+        width: pw,
+        height: h,
+        data: data.to_vec(),
+    };
+    let planes = [plane(&y, w), plane(&cb, w / 2), plane(&cr, w / 2)];
+    let alpha = plane(&a, w);
     let (mut previews, mut wholes) = (0, 0);
     let mut k = 0i64;
     let mut off_at: Option<Instant> = None;
     let end = Instant::now() + Duration::from_secs(15);
     while Instant::now() < end && (previews < 3 || wholes < 3) {
-        let mut uyvy = planes_to_uyvy(&y, &cb, &cr, Some(a.as_slice()), w, h);
+        let mut uyvy = to_uyvy(
+            idn_open_protocol::shq::Fourcc::Shq2,
+            &planes,
+            Some(&alpha),
+            w,
+            h,
+        );
         tx.send_video(&mut uyvy, w, h, (30, 1), true, false, k * 333_333)
             .unwrap();
         k += 1;

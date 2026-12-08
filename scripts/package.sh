@@ -209,8 +209,6 @@ done
 IMG="idn-linux-builder:bookworm-$(sha256sum installer/linux/build/Dockerfile | cut -c1-12)"
 "$(command -v docker || command -v podman)" run --rm "$IMG" cat /usr/lib/x86_64-linux-gnu/libodbc.so.2 > "$H/lib/libodbc.so.2"
 cp "$LB/DEPENDS.txt" "$H/"
-# The tools' old names: `idn` under that name, which runs that command (R.17).
-for b in idn-channel idn-discovery-server idn-doctor idn-dsctl idn-find idn-publish idn-recv idn-send idn-audio idn-mixer; do ln -sfn idn "$H/$b"; done
 cp target/release/libidn_obs.so "$H/"
 # The audio editors' plugins: one library, as IDN.clap and inside IDN.vst3.
 cp "$LB/libidn_audio_plugins.so" "$H/IDN.clap"

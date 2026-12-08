@@ -9,6 +9,7 @@ pub use crate::host_api::{
     ApiKeyInfo, Caller, DeviceHealth, DeviceMachine, DeviceProblem, DeviceService, SiteEvent,
     SiteEventEntry, SiteEvents,
 };
+use idn_common::sync::LockOk as _;
 use idn_open_protocol::discovery::DiscoveryServer;
 use idn_open_protocol::discovery::site::SiteAnnouncer;
 use idn_open_protocol::trust::{Authority, AuthorityConfig, AuthorityEvent};
@@ -99,7 +100,7 @@ pub struct LinkComponent {
 /// server's stop.
 struct LinkRunning {
     /// (Dropped first: its tasks go, then the last handle below.)
-    rt: crate::OwnedRuntime,
+    rt: idn_common::runtime::OwnedRuntime,
     sm: crate::link::server::SiteManager,
     http: Option<std::net::SocketAddr>,
     http_stop: Option<tokio::sync::watch::Sender<bool>>,
@@ -161,7 +162,9 @@ pub struct Handle {
     /// Each machine's last report, for its health after it goes offline.
     last_seen: Arc<crate::host_api::LastSeen>,
     /// When each API key checked here was last noted as used (at most once a minute).
-    keys_noted: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    keys_noted: crate::tokens::KeyUse,
+    /// The site's users (the role a token's subject has).
+    users: Arc<crate::users::Users>,
     /// The link component, when it runs ([`Config::link`]).
     link: Option<LinkRunning>,
     /// Why the link component asked for doesn't run, or its HTTP port isn't served.
@@ -211,18 +214,42 @@ impl Handle {
         self.link_error.as_deref()
     }
 
+    /// Everything that makes the site reachable from off site (idn-site-manager.md
+    /// §SM.17.2), for the host's own settings page; `None` without the link component.
+    pub fn remote_access(&self) -> Option<crate::link::server::RemoteAccess> {
+        self.link().map(|l| l.remote_access())
+    }
+
+    /// Changes the remote access setting as a whole ([`remote_access`](Self::remote_access);
+    /// checked first, each part at once). `NotConnected` without the link component.
+    pub fn set_remote_access(&self, ra: crate::link::server::RemoteAccess) -> io::Result<()> {
+        let l = self.link().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the link component doesn't run",
+            )
+        })?;
+        l.set_remote_access(ra)
+    }
+
+    /// How the site is reached from off site now (§SM.17.2); `None` without the link
+    /// component.
+    pub fn reach(&self) -> Option<crate::link::server::Reach> {
+        self.link().map(|l| l.reach())
+    }
+
     /// IDN Voice's HTTPS port (its API, for handsets), when it runs and serves one.
     pub fn voice_port(&self) -> Option<u16> {
         self.voice.as_ref().and_then(|v| v.port)
     }
 
-    /// Sets the site password; every session of the API ends, and the built-in
-    /// administrator's engine tokens (idn-site-manager.md §SM.3.5).
+    /// Sets the site password ([`crate::users::set_site_password`]: the built-in
+    /// administrator's engine tokens withdrawn, idn-site-manager.md §SM.3.5); every
+    /// session of the API ends.
     pub fn set_password(&self, password: &str) -> io::Result<()> {
-        crate::set_password(&self.dir, password)?;
+        crate::users::set_site_password(&self.authority, &self.dir, password)?;
         if let Some(p) = &self.api {
             p.logout_all();
-            p.withdraw_tokens(crate::users::ADMIN);
         }
         Ok(())
     }
@@ -312,10 +339,9 @@ impl Handle {
         scope: &str,
         ttl: Option<Duration>,
     ) -> Result<serde_json::Value, String> {
-        // (`key:` is the API keys' subject: a host's user so named would share one's
-        // revocation; bug run Q.)
-        if user.starts_with("key:") {
-            return Err("a user name not starting with \"key:\"".into());
+        // (Not a name of the API keys' nor of Voice's own principals: §SM.3.5.)
+        if let Some(why) = crate::tokens::host_name_error(user) {
+            return Err(why);
         }
         let mut ask = serde_json::json!({"aud": aud, "scope": scope});
         if let Some(t) = ttl {
@@ -325,25 +351,7 @@ impl Handle {
             Some(p) => p.issue_token_for(user, caller, &ask),
             None => {
                 let a = crate::tokens::Ask::parse(&ask)?;
-                // (As the API's: a machine of the site, or every one.)
-                if a.machine != "*"
-                    && !self
-                        .authority
-                        .devices()
-                        .iter()
-                        .any(|d| d.fingerprint == a.machine && !d.revoked)
-                {
-                    return Err("aud.machine: a machine of the site (its fingerprint), or *".into());
-                }
-                let (tok, c) = self
-                    .authority
-                    .issue_token(user, user, &a.engine, &a.machine, a.scope, a.ttl)
-                    .map_err(|e| e.to_string())?;
-                Ok(
-                    serde_json::json!({"ok": true, "token": tok, "scope": c.scope.as_string(),
-                    "aud": {"engine": c.engine, "machine": c.machine},
-                    "iat": c.iat, "exp": c.exp, "jti": c.jti}),
-                )
+                crate::tokens::issue_on(&self.authority, user, &a)
             }
         }
     }
@@ -351,57 +359,33 @@ impl Handle {
     /// Checks a token the Site Manager signed for this program's own API (audience
     /// `app:<app>`, e.g. `app:example`, for any machine: `TokenAud { engine: "app:example",
     /// machine: None }`): the site's signature, the audience, its life and the time, and
-    /// the user's tokens not withdrawn since. Its claims (`sub`, `name`, `scope`, `exp`…),
-    /// or why not.
-    pub fn verify_token(
-        &self,
-        token: &str,
-        app: &str,
-    ) -> Result<idn_open_protocol::trust::token::Claims, String> {
+    /// the user's tokens not withdrawn since. Its claims (`sub`, `name`, `scope`, `exp`…,
+    /// reached through it) and its holder's role by the site's one rule
+    /// ([`crate::tokens::verify_site_token`]: a site user their role now, at most the
+    /// token's; a name this program issued it for an operator for `control`, never an
+    /// administrator; a named key its scope's), or why not.
+    pub fn verify_token(&self, token: &str, app: &str) -> Result<crate::tokens::SiteToken, String> {
         use idn_open_protocol::trust::token;
-        let a = &self.authority;
-        let (public, site) = (a.ca_public(), a.site_id());
         let engine = format!("{}{app}", token::APP_PREFIX);
         if !token::engine_ok(&engine) {
             return Err(format!("{engine:?}: not an app audience (a-z, 0-9, - _ .)"));
         }
-        let opts = a.options();
-        token::verify(
-            token,
-            &token::Expect {
-                ca_public: &public,
-                site: &site,
-                engine: &engine,
-                machine: "*",
-                now: idn_common::epoch::secs(),
-            },
-            |user| token::not_before(&opts, "", user),
-        )
-        .inspect(|c| self.key_used(c))
-        .map_err(|e| e.to_string())
+        crate::tokens::verify_site_token(&self.authority, &self.users, token, &engine)
+            .inspect(|t| self.key_used(t))
+            .map_err(|e| e.to_string())
     }
 
     /// A named API key checked here: its `last_used` (and this machine as its
     /// `last_machine`) in the Site Manager's list, as the other machines' Nodes report a
     /// key's use (`Enrollment::report_key_use`); at most once a minute a key.
     fn key_used(&self, c: &idn_open_protocol::trust::token::Claims) {
-        use idn_common::sync::LockOk as _;
         let (Some(p), Some(id)) = (&self.api, c.sub.strip_prefix("key:").filter(|_| c.key)) else {
             return;
         };
-        {
-            let mut noted = self.keys_noted.lock_ok();
-            let now = std::time::Instant::now();
-            if noted
-                .get(id)
-                .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(60))
-            {
-                return;
-            }
-            noted.insert(id.to_owned(), now);
+        if self.keys_noted.due(id) {
+            p.state
+                .key_used(id, &idn_open_protocol::discovery::hostname());
         }
-        p.state
-            .key_used(id, &idn_open_protocol::discovery::hostname());
     }
 
     /// A program or service on this machine joining this site as a member (a media
@@ -582,13 +566,21 @@ impl Handle {
     }
 
     /// Withdraws `user`'s engine tokens issued until now (a host's user removed, or their
-    /// role changed): their "not before", sent to every machine. Needs the API.
+    /// role changed): their "not before", sent to every machine. With the LAN API or
+    /// without. `Err`: not written, the tokens still good.
     pub fn withdraw_tokens(&self, user: &str) -> Result<(), String> {
-        self.api
-            .as_ref()
-            .ok_or("the Site Manager's API isn't running")?
-            .withdraw_tokens(user);
-        Ok(())
+        match &self.api {
+            Some(p) => p.withdraw_tokens(user),
+            None => crate::tokens::withdraw_on(&self.authority, &self.dir, user),
+        }
+    }
+
+    /// Where phones find IDN Voice (idn-site-manager.md §SM.12): the answer of
+    /// `GET /api/v1/voice` for this machine's name (no request, so no origin it came by),
+    /// with or without the LAN API. `None` when Voice doesn't run here.
+    pub fn voice_info(&self) -> Option<serde_json::Value> {
+        let found = self.voice.as_ref()?.found()?;
+        Some(crate::voice::info(Some(&found), None, None))
     }
 
     /// A line for the Site Manager's log (as the program's console lines).
@@ -647,8 +639,8 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
     // the site authority opens them, so a new container on the same database is the same
     // site, not a new CA. What the Site Manager writes there is sent at once
     // (`crate::files::changed`), what libraries write within 30 s.
-    let backend = idn_store::Backend::from_env(&cfg.dir.join("site.redb"))?
-        .program("idn-site-manager");
+    let backend =
+        idn_store::Backend::from_env(&cfg.dir.join("site.redb"))?.program("idn-site-manager");
     let store = idn_store::Store::open(&backend)?;
     store.files_start(&cfg.dir)?;
     store.files_sync_every(cfg.dir.clone(), Duration::from_secs(30));
@@ -745,6 +737,7 @@ fn start_with(
             cfg.api_port.is_some(),
             (&store, &backend),
             &users,
+            std::net::SocketAddr::from(([127, 0, 0, 1], server.port())),
         ) {
             Ok(r) => Some(r),
             Err(e) => {
@@ -753,7 +746,14 @@ fn start_with(
                 None
             }
         },
-        None => None,
+        // Without the link the audit still goes into the store's table (F2): one audit,
+        // read the same way either way.
+        None => {
+            users
+                .audit_store()
+                .set_sink(Arc::new(crate::link::server::TableAudit(store.clone())));
+            None
+        }
     };
     let mut api_error = None;
     let api = match cfg.api_port {
@@ -817,6 +817,16 @@ fn start_with(
                 s.sessions.end_user(name);
             }
         }));
+        // One revoke (§SM.4.5): the LAN API's and the console's take the link's rule
+        // (listed for good, a machine that left the site included).
+        let (w, rt) = (l.sm.downgrade(), l.rt.handle().clone());
+        *p.state.revoker.lock_ok() = Some(Arc::new(move |fp: &str, by: &str| {
+            let sm = w
+                .upgrade()
+                .ok_or_else(|| io::Error::other("the link isn't running"))?;
+            let _in = rt.enter();
+            sm.revoke_machine(fp, by)
+        }));
         // The link's side of the machines (§SM.7): one list of them with the trust
         // connection's, and a machine connected on the link is reporting (the roll-up's
         // `offline`), its first report still to come right after a token join.
@@ -834,7 +844,9 @@ fn start_with(
                 let _in = rt.enter();
                 match sm.offer_update(product, version, &format!("machine:{fp}"), when, by) {
                     Ok(m) if !m.is_empty() => Ok(()),
-                    Ok(_) => Err("it isn't reporting on the LAN and isn't a machine of the link".into()),
+                    Ok(_) => {
+                        Err("it isn't reporting on the LAN and isn't a machine of the link".into())
+                    }
                     Err(e) => Err(e.to_string()),
                 }
             },
@@ -919,6 +931,7 @@ fn start_with(
         let v = crate::voice::start(crate::voice::Parts {
             dir: cfg.dir.clone(),
             users: users.clone(),
+            authority: a.clone(),
             logins: api
                 .as_ref()
                 .map_or_else(Default::default, |p| p.state.logins.clone()),
@@ -932,12 +945,26 @@ fn start_with(
             audit,
             trust: Arc::new(idn_open_protocol::web::TrustedProxies::from_env()),
             api_port: api.as_ref().map(|p| p.port),
+            door: link.as_ref().and_then(|l| l.sm.door()),
+            public_urls: link.as_ref().map(|l| {
+                let w = l.sm.downgrade();
+                Arc::new(move || w.upgrade().map(|sm| sm.public_urls()).unwrap_or_default())
+                    as crate::voice::PublicUrls
+            }),
         });
         if let Some(port) = v.as_ref().and_then(|v| v.port) {
             say(format!(
                 "IDN Voice on https://{}:{port}/voice/",
                 idn_open_protocol::discovery::hostname().to_lowercase()
             ));
+        }
+        // Where it is, for phones asking either API (`/api/v1/voice`, `/api/voice`).
+        let found = v.as_ref().and_then(crate::voice::Running::found);
+        if let Some(p) = &api {
+            *p.state.voice.lock_ok() = found.clone();
+        }
+        if let Some(l) = &link {
+            l.sm.set_voice_found(found);
         }
         v
     } else {
@@ -957,9 +984,7 @@ fn start_with(
         match serve_link(l, lc, voice.as_ref().and_then(|v| v.router())) {
             Ok(at) => say(format!(
                 "IDN Site Manager link: HTTP {at}, QUIC {}, site CA {}",
-                lc.server
-                    .quic
-                    .map_or("off".into(), |q| q.to_string()),
+                lc.server.quic.map_or("off".into(), |q| q.to_string()),
                 l.sm.ca_fingerprint()
             )),
             Err(e) => {
@@ -1109,6 +1134,7 @@ fn start_with(
         site_events,
         last_seen,
         keys_noted: Default::default(),
+        users,
         link,
         link_error,
         voice,
@@ -1126,18 +1152,16 @@ fn start_link(
     api: bool,
     (store, backend): (&idn_store::Store, &idn_store::Backend),
     users: &Arc<crate::users::Users>,
+    discovery: std::net::SocketAddr,
 ) -> io::Result<LinkRunning> {
-    let rt = crate::OwnedRuntime::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .thread_name("idn-site-link")
-            .enable_all()
-            .build()?,
-    );
+    // (At most `DEFAULT_WORKERS_MOST` workers: it waits on the network, never computes.)
+    let rt = idn_common::runtime::build("idn-site-link", None)?;
     let mut c = l.server.clone();
     c.data_dir = dir.to_owned();
     c.authority = Some(a.clone());
     c.store = Some((store.clone(), backend.clone()));
     c.users = Some(users.clone());
+    c.discovery = Some(discovery);
     if api {
         c.mqtt = None;
     }
@@ -1159,10 +1183,8 @@ fn serve_link(
     lc: &LinkComponent,
     voice: Option<axum::Router>,
 ) -> io::Result<std::net::SocketAddr> {
-    use axum::serve::ListenerExt as _;
-    use std::future::IntoFuture as _;
     let (sm, key) = (l.sm.clone(), lc.api_key.clone());
-    let listener = l.rt.block_on(async {
+    let (at, go) = l.rt.block_on(async {
         // (The router is built on the runtime.)
         let router = crate::link::http::router_opts(
             sm,
@@ -1174,28 +1196,15 @@ fn serve_link(
             },
         );
         let listener = tokio::net::TcpListener::bind(lc.http).await?;
-        Ok::<_, io::Error>((router, listener))
+        let at = listener.local_addr()?;
+        let (go, served) = crate::link::http::serve(listener, router);
+        tokio::spawn(async move {
+            if let Ok(Err(e)) = served.await {
+                idn_open_protocol::log::log(&format!("site manager: link HTTP: {e}"));
+            }
+        });
+        Ok::<_, io::Error>((at, go))
     })?;
-    let (router, listener) = listener;
-    let at = listener.local_addr()?;
-    // TCP_NODELAY: Voice's packets and the API's live updates go at once.
-    let listener = listener.tap_io(|tcp| {
-        let _ = tcp.set_nodelay(true);
-    });
-    let (go, mut gone) = tokio::sync::watch::channel(false);
-    let serve = axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        let _ = gone.wait_for(|g| *g).await;
-    })
-    .into_future();
-    l.rt.spawn(async move {
-        if let Err(e) = serve.await {
-            idn_open_protocol::log::log(&format!("site manager: link HTTP: {e}"));
-        }
-    });
     l.http = Some(at);
     l.http_stop = Some(go);
     Ok(at)

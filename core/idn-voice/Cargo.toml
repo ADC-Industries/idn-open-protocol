@@ -9,10 +9,12 @@ publish = false
 
 [dependencies]
 idn-common = { path = "../idn-common" }
-idn-open-protocol = { path = "../idn-open-protocol" }
+idn-open-protocol = { path = "../idn-open-protocol", features = ["axum"] }
+# The sound frame's bytes, as the clients read them (one definition); no Opus (no C
+# build for the Site Manager).
+idn-voice-audio = { path = "../idn-voice-audio", default-features = false, features = ["link"] }
 axum = { version = "0.8", default-features = false, features = ["ws", "tokio", "http1", "json", "query"] }
 bytes = "1"
-data-encoding = "2"
 idn-store = { path = "../idn-store" }
 # How a channel's name is written as a topic level (`topic` alone, not the broker).
 idn-mqtt = { path = "../idn-mqtt", default-features = false }
@@ -20,7 +22,6 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 qrcodegen = "1.8.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-str0m = { version = "0.24.1", default-features = false, features = ["rust-crypto"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
 # HTTPS of its own (IDN Site Manager, Media: Voice::serve_tls).
 hyper = { version = "1", features = ["server", "http1"] }
@@ -28,7 +29,9 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
-# Voice over IDN's link (§V.14): the QUIC connections its listener hands over.
+# Voice over IDN's link (§V.14): its service on the site's door (idn-nat.md §NAT.6).
+idn-nat = { path = "../idn-nat", features = ["door"] }
+# The QUIC connections the door hands over.
 quinn = { version = "0.11", default-features = false, features = ["rustls", "ring", "runtime-tokio"] }
 
 [dev-dependencies]

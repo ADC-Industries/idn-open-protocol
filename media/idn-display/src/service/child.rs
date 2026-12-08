@@ -142,12 +142,9 @@ impl Driver for Programs {
             }
             None => None,
         };
-        let mut child = cmd
-            .spawn()
+        // Ends with this program however it ends.
+        let mut child = idn_common::supervisor::spawn_owned(&mut cmd)
             .map_err(|e| format!("{}: {e}", self.exe.display()))?;
-        // Ends with this program however it ends (Windows: in its job).
-        #[cfg(windows)]
-        idn_common::supervisor::in_job(&child);
         let stdin = child.stdin.take();
         let (tx, rx) = channel();
         if let Some(out) = child.stdout.take() {

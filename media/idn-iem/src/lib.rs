@@ -5,22 +5,31 @@
 //!
 //! This crate is what the desk and the phones share: the flow's wire format ([`wire`],
 //! §I.4) and its coding ([`codec`]: one Opus stream per channel, mono, 48 kHz, 5 ms
-//! frames). It depends on nothing of IDN's own but idn-pin (rustls and ring only), so the phone mixing library builds on it
+//! frames). It depends on nothing of IDN's own but idn-voice-audio (Opus and a small
+//! resampler: libopus only), idn-pin (rustls and ring only) and, for talkback,
+//! idn-voice-client (itself built for Android), so the phone mixing library builds on it
 //! for Android and iOS.
 //!
 //! The phone mixing library ([`receiver`], feature `receiver`, on by default) is the
 //! receiving side: it takes the flow, mixes it by the musician's mix (followed live over
-//! the desk's push channel) and sends push-to-talk back; [`ffi`] is its C ABI for Kotlin
-//! (JNI) and Swift (`include/idn_iem.h`), [`play`] (feature `play`) plays it through the
-//! system's sound card.
+//! the desk's push channel); [`ffi`] is its C ABI for Kotlin (JNI) and Swift
+//! (`include/idn_iem.h`), [`play`] (feature `play`) plays it through the system's sound
+//! card.
+//!
+//! Talkback goes through IDN Voice, not the desk ([`talkback`], feature `talkback`, on by
+//! default): the phone signs in to the site's Voice server with a site token and talks in
+//! a talkback channel, which only the desk (the channel's program input) hears.
 
 pub mod codec;
 #[cfg(feature = "receiver")]
 pub mod ffi;
+pub mod levels;
 #[cfg(feature = "play")]
 pub mod play;
 #[cfg(feature = "receiver")]
 pub mod receiver;
+#[cfg(feature = "talkback")]
+pub mod talkback;
 pub mod wire;
 
 /// The flow's sample rate (Opus's own): the desk converts to it.
@@ -32,8 +41,9 @@ pub const FRAME_SAMPLES: usize = 240;
 /// The bit rate of each channel's stream, bit/s (mono; ~1.5 Mbit/s for 24 channels).
 pub const BITRATE: u32 = 64_000;
 
-/// The longest talkback frame a phone may send: 20 ms.
-pub const MAX_TALK_SAMPLES: usize = 960;
+/// The longest frame the flow's coding takes, samples at 48 kHz: 20 ms (an AUDIO
+/// packet's `frame_samples` is read up to it).
+pub const MAX_FRAME_SAMPLES: usize = 960;
 
 /// How often a phone's session says it is still there (§I.5), and how long the desk
 /// waits before it forgets one that went quiet.

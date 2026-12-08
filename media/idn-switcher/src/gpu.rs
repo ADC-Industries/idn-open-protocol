@@ -9,7 +9,6 @@
 use crate::compose::{Direction, Kind};
 use crate::frame::Frame;
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::gpu::block_on;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

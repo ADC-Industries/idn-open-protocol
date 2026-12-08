@@ -144,7 +144,7 @@ impl Uplink {
 
 /// The site option turning unattended remote support on (idn-site-manager.md §SM.10.2),
 /// as machines on the LAN read it from the site's options.
-pub const REMOTE_UNATTENDED_OPTION: &str = "remote.unattended";
+pub const REMOTE_UNATTENDED_OPTION: &str = idn_open_protocol::remote::UNATTENDED_OPTION;
 
 /// A screen session's stream up to the Site Manager, either way ([`Uplink`]): picture
 /// records written to it, the same both ways.
@@ -192,7 +192,7 @@ pub fn picture_record(keyframe: bool, pts_ms: i64, data: &[u8]) -> Vec<u8> {
 
 /// How long the person at the machine has to allow a screen session (§N.48.3); no answer
 /// in that time refuses it.
-pub const ASK_WAIT: Duration = Duration::from_secs(60);
+pub const ASK_WAIT: Duration = idn_input::ask::ASK_WAIT;
 
 /// Where the Node reports a session's notice and the chat when no desktop worker shows
 /// them: [`LogStation`] logs the notice (the notice itself is the worker's, or the
@@ -544,6 +544,11 @@ impl Remote {
         payload: &[u8],
         via: Uplink,
     ) -> Option<(u8, Vec<u8>)> {
+        // A direct link to a source here (idn-link.md §L.4.6), offered either way the
+        // Site Manager reaches this machine; not remote support.
+        if kind == idn_link::punch::DIRECT_OFFER {
+            return Some(crate::link::direct::offered(payload).await);
+        }
         if !kind.starts_with("remote.") {
             return None;
         }
@@ -1071,8 +1076,8 @@ pub fn trust_answer(id: &str, status: u8, payload: &[u8]) -> idn_open_protocol::
 /// `Ok(())` once allowed within [`ASK_WAIT`], else why not.
 async fn ask_here(user: &str, control: bool) -> Result<(), String> {
     let (tx, rx) = tokio::sync::oneshot::channel::<(bool, String)>();
-    let q = crate::link::prompt::Question::ask(
-        &crate::link::prompt::remote_text(user, control),
+    let q = idn_input::ask::Question::ask(
+        idn_input::ask::remote_text(user, control),
         ASK_WAIT,
         move |allow, why| {
             let _ = tx.send((allow, why));
@@ -1101,6 +1106,7 @@ fn monitors_json() -> Vec<serde_json::Value> {
         .map(|m| {
             serde_json::json!({
                 "index": m.index,
+                "id": m.id,
                 "name": m.name,
                 "width": m.width,
                 "height": m.height,

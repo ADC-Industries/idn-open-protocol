@@ -114,8 +114,9 @@ pub(super) fn sends_420(f: &FrameRef) -> bool {
     w * h > 1920 * 1080 && f.is_420()
 }
 
-/// Full-range Y'CbCr planes (Y, Cb, Cr) to limited range, in place.
-pub(super) fn to_limited(planes: &mut [idn_open_protocol::shq::Plane]) {
+/// Full-range Y'CbCr planes (Y, Cb, Cr) to limited range, in place (the player's and
+/// media conversion's).
+pub(crate) fn to_limited(planes: &mut [idn_open_protocol::shq::Plane]) {
     let lut = |f: &dyn Fn(f32) -> f32| -> [u8; 256] {
         std::array::from_fn(|v| f(v as f32).round().clamp(0.0, 255.0) as u8)
     };
@@ -272,7 +273,7 @@ pub(super) fn rotated(pf: PlanarFrame, ccw: u16) -> PlanarFrame {
 /// A plane turned counter-clockwise by `quarters` quarter turns (1–3), in 64 × 64 tiles
 /// read a source row at a time (a plain transpose read the source a column at a time, a
 /// cache miss a sample).
-pub(super) fn turn(
+pub(crate) fn turn(
     p: &idn_open_protocol::shq::Plane,
     quarters: u16,
 ) -> idn_open_protocol::shq::Plane {

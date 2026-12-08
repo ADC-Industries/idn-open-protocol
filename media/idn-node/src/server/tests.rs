@@ -156,11 +156,10 @@ fn settings_round_trip_and_stay_private() {
         },
         sitelink: SiteLinkSetting {
             mode: idn_open_protocol::node::bridges::SiteLinkMode::Remote,
-            address: Some("church.example.org".into()),
-            port: None,
             limit: Some(25),
             groups: None,
             sound: Some("opus".into()),
+            direct: Some("off".into()),
         },
         aes67: {
             let mut a = Aes67Bridges::default();
@@ -433,7 +432,10 @@ fn a_token_joined_site_found_on_the_lan_uses_its_certificate() {
     let x = site(&core);
     assert!(x.active && x.joined, "{x:?}");
     assert_eq!((x.via, x.link), (SiteVia::Link, None));
-    assert!(core.enrollment().is_none());
+    // Its membership runs from the slot's files (§N.44): site trust with no Discovery
+    // Server, never asking to join.
+    let e = core.enrollment().expect("a membership from the slot");
+    assert!(e.creds().is_some());
     // The link's state, as the link client gives it.
     let state = Arc::new(Mutex::new(false));
     let (st, sl) = (state.clone(), slot.clone());

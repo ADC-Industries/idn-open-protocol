@@ -1,5 +1,5 @@
 #!/bin/bash
-# A 4K30 file played as SpeedHQ to one idn-recv (decoding, nothing written): the
+# A 4K30 file played as SpeedHQ to one idn recv (decoding, nothing written): the
 # receiver's CPU over SECS seconds, and optionally a perf profile of it. Stopped by PID.
 S=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); source "$S/../../common.sh"
 F=${F:-$K/media/t4k30.mp4}
@@ -7,7 +7,7 @@ SECS=${SECS:-10}; PORT=${PORT:-7300}; OUT=$K/prof
 $B/idn-codec play $F --port $PORT --loop --speedhq --seconds $((SECS+8)) --no-mdns --no-node > $OUT/play.log 2>&1 &
 pp=$!
 sleep 2
-$B/idn-recv 127.0.0.1:$PORT --seconds $((SECS+4)) --no-node $RECV_ARGS > $OUT/recv.log 2>&1 &
+$B/idn recv 127.0.0.1:$PORT --seconds $((SECS+4)) --no-node $RECV_ARGS > $OUT/recv.log 2>&1 &
 rp=$!
 sleep 3
 t0=$(awk '{print $14+$15}' /proc/$rp/stat); s0=$(date +%s%N)

@@ -72,6 +72,13 @@ impl Backoff {
         self.last
     }
 
+    /// A new longest wait (at least `initial`), the next one held to it too: a cap that
+    /// depends on what is seen (a device that stopped answering is asked sooner).
+    pub fn set_max(&mut self, max: Duration) {
+        self.max = max.max(self.initial);
+        self.plain = self.plain.map(|p| p.min(self.max));
+    }
+
     /// After a success: the next wait is `initial` again.
     pub fn reset(&mut self) {
         self.plain = None;

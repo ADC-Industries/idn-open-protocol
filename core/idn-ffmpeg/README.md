@@ -6,11 +6,13 @@ Hardware video encoders and decoders for the IDN Open Protocol's compressed vide
 - **Encoding (hardware only):** VA-API on AMD and Intel GPUs (Linux), NVENC on
   NVIDIA, AMF on AMD and Quick Sync on Intel (Windows): H.264, HEVC and AV1 as the GPU
   allows. Without one, outputs stay on SpeedHQ.
-- **Decoding:** software on every core by default, moving to the GPU (VA-API on AMD
-  and Intel under Linux, NVDEC on NVIDIA, D3D11VA on any GPU under Windows) at the
-  next keyframe if software falls behind the stream. On an AMD APU software decoding was
-  faster (4K H.264 in 4 slices: 184 pictures/s and 5 ms, against 90 and ~40 ms through
-  the GPU, whose memory is slow to read back). `Ffmpeg::set_decoder` or
+- **Decoding:** the GPU first by default (VA-API on AMD and Intel under Linux, NVDEC
+  on NVIDIA, D3D11VA on any GPU under Windows), measured against software on every core
+  on the stream's own pictures and kept unless it falls behind or costs clearly more CPU
+  (`idn_open_protocol::choose`, shared with the OBS plugin's SpeedHQ choice). On an AMD
+  APU software decoding can be faster (4K H.264 in 4 slices: 184 pictures/s and 5 ms,
+  against 90 and ~40 ms through the GPU, whose memory is slow to read back); the
+  measuring finds that. `Ffmpeg::set_decoder` or
   `IDN_DECODER=auto|gpu|software` chooses, else the machine's setting in the IDN Node
   when each decoder opens; `idn-codec recv --decoder …` likewise. `idn-codec send` without
   `--policy` takes the machine's encoding.

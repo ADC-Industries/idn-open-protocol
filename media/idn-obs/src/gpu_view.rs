@@ -14,13 +14,12 @@
 //! map crashed OBS; or the sharing refused), the planes go into OBS's own textures from
 //! this memory instead (a picture on the GPU read back first): slower, never wrong.
 
-use idn_common::sync::LockOk as _;
 use crate::ffi;
+use idn_common::sync::LockOk as _;
 use idn_open_protocol::gpu::GpuHandIn;
 use idn_open_protocol::gpu::GpuPicture;
-use idn_open_protocol::gpu::block_on;
 use idn_open_protocol::shq::Picture;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// One plane's texture: OBS's, and when shared ours with what keeps the sharing.
 struct Shared {
@@ -74,6 +73,72 @@ pub(crate) struct GpuView {
 // the lock; wgpu's types are Send and Sync.
 unsafe impl Send for GpuView {}
 unsafe impl Sync for GpuView {}
+
+/// The plugin's one GPU device, opened at first use and shared by every source: its GPU
+/// views and the SpeedHQ reconstruction ([`shq_gpu`]). Vulkan on Linux, Direct3D 12 on
+/// Windows (OBS's Direct3D 11 opens only its shared textures), the high-performance GPU.
+struct Device {
+    hand: GpuHandIn,
+    /// For the log: `Radeon 680M (Vulkan)`.
+    name: String,
+    /// A real GPU (not a software one).
+    real: bool,
+}
+
+fn device() -> Result<&'static Device, String> {
+    static DEVICE: OnceLock<Result<Device, String>> = OnceLock::new();
+    DEVICE
+        .get_or_init(open_device)
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn open_device() -> Result<Device, String> {
+    use idn_open_protocol::gpu::{AdapterOpts, Software};
+    let adapter = idn_open_protocol::gpu::adapter(&AdapterOpts {
+        backends: Some(if cfg!(windows) {
+            wgpu::Backends::DX12
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        software: Software::Allowed,
+        ..Default::default()
+    })?;
+    let real = adapter.get_info().device_type != wgpu::DeviceType::Cpu;
+    // NV12 textures where offered: H.264/HEVC pictures decoded with Direct3D 12 on this
+    // device stay on it (§E.27). f64 shaders where there are, and the adapter's own limits:
+    // SpeedHQ reconstructed as the CPU would, up to 8K.
+    let hand = idn_open_protocol::gpu::open_on(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("IDN Source (GPU)"),
+            required_features: adapter.features()
+                & (wgpu::Features::TEXTURE_FORMAT_NV12 | wgpu::Features::SHADER_F64),
+            required_limits: adapter.limits(),
+            ..Default::default()
+        },
+    )?;
+    // (A wgpu error kept rather than OBS stopped by wgpu's default handler's panic.)
+    let _ = idn_open_protocol::gpu::catch_errors(&hand.device);
+    Ok(Device {
+        name: idn_open_protocol::gpu::adapter_name(&adapter),
+        hand,
+        real,
+    })
+}
+
+/// SpeedHQ's reconstruction on the plugin's device ([`device`]): one device in OBS's
+/// process, not one more. `None` without a real GPU.
+pub(crate) fn shq_gpu() -> Option<Arc<idn_shq_gpu::Gpu>> {
+    static GPU: OnceLock<Option<Arc<idn_shq_gpu::Gpu>>> = OnceLock::new();
+    GPU.get_or_init(|| {
+        let d = device().ok().filter(|d| d.real)?;
+        let mut g = idn_shq_gpu::Gpu::adopt(d.hand.device.clone(), d.hand.queue.clone());
+        g.name = d.name.clone();
+        Some(Arc::new(g))
+    })
+    .clone()
+}
 
 /// The effect OBS draws the planes with (its effect language: HLSL-like, compiled for
 /// Direct3D and OpenGL).
@@ -135,31 +200,11 @@ unsafe impl Send for Effect {}
 static THE_EFFECT: Mutex<Option<Effect>> = Mutex::new(None);
 
 impl GpuView {
-    /// This plugin's device: Vulkan on Linux, Direct3D 12 on Windows (OBS's Direct3D 11
-    /// opens only its shared textures), the high-performance GPU.
+    /// A view on this plugin's device ([`device`]).
     pub fn new() -> Result<GpuView, String> {
-        let mut d = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-        d.backends = if cfg!(windows) {
-            wgpu::Backends::DX12
-        } else {
-            wgpu::Backends::VULKAN
-        };
-        let instance = wgpu::Instance::new(d);
-        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU: {e}"))?;
-        // NV12 textures where offered: H.264/HEVC pictures decoded with Direct3D 12 on this
-        // device stay on it (§E.27).
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("IDN Source (GPU)"),
-            required_features: adapter.features() & wgpu::Features::TEXTURE_FORMAT_NV12,
-            ..Default::default()
-        }))
-        .map_err(|e| e.to_string())?;
+        let hand = device()?.hand.clone();
         Ok(GpuView {
-            hand: GpuHandIn { device, queue },
+            hand,
             state: Mutex::new(State {
                 sharing: None,
                 sets: [None, None],

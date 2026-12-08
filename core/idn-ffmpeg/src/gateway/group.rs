@@ -146,41 +146,13 @@ impl Group {
         let mut audio_shift: i64 = 0;
         if self.streams.load(Ordering::Relaxed) && f.sample_rate != 48_000 && f.sample_rate > 0 {
             if !f.audio.is_empty() {
-                let ch = f.audio.len();
-                if st
-                    .to_48k
-                    .as_ref()
-                    .is_none_or(|(r, c, _)| *r != f.sample_rate || *c != ch)
-                {
-                    st.to_48k = idn_open_protocol::audio::resample::Rate::new(
-                        f.sample_rate,
-                        48_000,
-                        ch,
-                        480,
-                        0.0,
-                    )
-                    .ok()
-                    .map(|r| (f.sample_rate, ch, r));
-                }
-                if let Some((_, _, conv)) = st.to_48k.as_mut() {
-                    let len = f.audio.first().map_or(0, Vec::len) as i64;
-                    conv.push(&f.audio);
-                    let mut out = vec![Vec::new(); ch];
-                    let _ = conv.pull(|o, n| {
-                        for (d, s) in out.iter_mut().zip(o) {
-                            d.extend_from_slice(&s[..n]);
-                        }
-                    });
-                    // The block out starts where its sound was taken: before the
-                    // input's end by what the converter holds and its filter's delay
-                    // (bug run K7-3: stamped as the input, 0–480 frames read as drift,
-                    // eased, and the sound settled ~5 ms late).
-                    let n = out.first().map_or(0, Vec::len) as i64;
-                    let r_in = i64::from(f.sample_rate);
-                    audio_shift = (len - conv.pending() as i64) * 10_000_000 / r_in
-                        - (conv.output_delay() as i64 + n) * 10_000_000 / 48_000;
-                    f.audio = out;
-                }
+                // The block out starts where its sound was taken: before the input's end by
+                // what the converter holds and its filter's delay (bug run K7-3: stamped as
+                // the input, 0–480 frames read as drift, eased, and the sound settled ~5 ms
+                // late).
+                let (out, shift) = st.to_48k.convert(&f.audio, f.sample_rate);
+                audio_shift = shift;
+                f.audio = out;
             }
             f.sample_rate = 48_000;
         }
@@ -276,7 +248,7 @@ impl Group {
             silence = vec![0f32; silence_len(rate, fps, a.drift(pts))];
             // The 48 kHz conversion started again with the sound (bug run M7-5: what
             // it held came out ahead of the sound's new start).
-            st.to_48k = None;
+            st.to_48k.reset();
             st.realign = true;
             vec![&silence, &silence]
         } else {
@@ -755,7 +727,7 @@ struct EncodeState {
     /// Streams go out at 48 kHz whatever the program's rate (§N.40): sound at another
     /// rate converted for them (a sinc filter: not the nearest-sample conversion a
     /// preview uses). A gateway only recording keeps its rate.
-    to_48k: Option<(u32, usize, idn_open_protocol::audio::resample::Rate)>,
+    to_48k: crate::opus_feed::To48k,
     /// The sound against its timestamps over the last second: since when, the sum of
     /// the offsets (samples) and their count.
     adrift: (Instant, i64, i64),
@@ -802,7 +774,7 @@ impl EncodeState {
             version: 0,
             easing: 0,
             sound_rate: None,
-            to_48k: None,
+            to_48k: crate::opus_feed::To48k::default(),
             adrift: (Instant::now(), 0, 0),
             realign: true,
             last_audio: None,

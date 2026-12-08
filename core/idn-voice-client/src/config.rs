@@ -2,7 +2,8 @@
 //! trust it (each one's certificate SHA-256), who it is (the credential), and a session to
 //! resume. From JSON for the C ABI; the enrolment answer's fields keep their names
 //! (`urls`, `cert_sha256`, `link`, `link_cert_sha256`), so an app may pass it as it came,
-//! with the credential.
+//! with the credential; so do the Site Manager's `GET /api/v1/voice` answer's (`https`,
+//! `cert_sha256`, `link` as an object), with a site token as the credential.
 
 use serde_json::Value;
 
@@ -18,6 +19,38 @@ pub enum TransportChoice {
     WebSocket,
 }
 
+/// The site's Voice latency mode (`hello`'s `latency`; idn-voice.md §V.13.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Latency {
+    /// 20 ms frames, sound on the reliable stream or the WebSocket.
+    #[default]
+    Standard,
+    /// 10 ms frames and a shorter jitter buffer, still reliable.
+    Low,
+    /// As `Low`, sound as QUIC datagrams on the link (no hold, no resend).
+    Datagram,
+}
+
+impl Latency {
+    pub fn name(self) -> &'static str {
+        match self {
+            Latency::Standard => "standard",
+            Latency::Low => "low",
+            Latency::Datagram => "datagram",
+        }
+    }
+
+    /// As `hello` writes it; `None` for a name not known.
+    pub fn from_name(s: &str) -> Option<Latency> {
+        match s {
+            "standard" => Some(Latency::Standard),
+            "low" => Some(Latency::Low),
+            "datagram" => Some(Latency::Datagram),
+            _ => None,
+        }
+    }
+}
+
 /// A session to come back to: the newest `resume` token of a `hello`, and `have` (the
 /// last `seq` received from each talker, `TALKER:SEQ,…`). An app that restarts within the
 /// site's `resume_s` keeps its channels and gets what it missed.
@@ -30,7 +63,10 @@ pub struct ResumeState {
 /// A client's configuration (see [`Config::from_json`] for the JSON).
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// The handset's credential (`idnv1.<id>.<secret>`), or a program's API key.
+    /// Who the client is: a handset's credential (`idnv1.<id>.<secret>`), a program's API
+    /// key, or a Site Manager site token for Voice (`idn1.…`, audience engine
+    /// `app:voice`): sent as the WebSocket's `Authorization: Bearer` and as the QUIC
+    /// sign-in's `credential`.
     pub credential: String,
     /// The link's addresses for QUIC (`host:port`, UDP), tried in order.
     pub link: Vec<String>,
@@ -64,6 +100,16 @@ pub struct Config {
     /// dropped is rebuilt from the next. Opus adds it only from about 10 % on, out of
     /// the same 24 kbit/s.
     pub fec_loss_pct: u8,
+    /// Whether what others say is decoded for [`Client::pull_speaker_f32`](crate::Client::pull_speaker_f32)
+    /// (true by default). False for an app that only talks (talkback): sound that comes
+    /// is let go at once, and the speaker stays silent.
+    pub listen: bool,
+    /// Whether the credential may go over plain `ws://` (`http://`) to another machine
+    /// (false by default). Off, such `urls` are left out by [`Config::check`] and never
+    /// dialled, so the credential crosses the network only inside TLS (QUIC, `wss://`);
+    /// a loopback address (`localhost`, `127.0.0.0/8`, `::1`) is taken either way. On
+    /// only for a site that allows plain handsets on a network the app trusts.
+    pub allow_plain: bool,
 }
 
 impl Config {
@@ -86,7 +132,25 @@ impl Config {
             retry_overlap_ms: 3_000,
             hold_mic_s: 30,
             fec_loss_pct: 10,
+            listen: true,
+            allow_plain: false,
         }
+    }
+
+    /// From the Site Manager's `GET /api/v1/voice` answer (where Voice is: `https`,
+    /// `cert_sha256`, `link` with its `port`, `addrs` and `cert_sha256`) and a credential
+    /// (a site token for Voice, `idn1.…`). The rest as [`Config::from_json`]'s defaults;
+    /// an answer saying Voice is off (`"enabled": false`) is refused.
+    pub fn from_voice_info(info: &str, credential: &str) -> Result<Config, String> {
+        let mut v: Value = serde_json::from_str(info).map_err(|e| format!("voice: {e}"))?;
+        if !v.is_object() {
+            return Err("voice: not a JSON object".into());
+        }
+        if v["enabled"].as_bool() == Some(false) {
+            return Err("voice: Voice is off on this site".into());
+        }
+        v["credential"] = Value::String(credential.to_owned());
+        Config::from_value(v)
     }
 
     /// From JSON (fields not named here are ignored, so an enrolment answer may be
@@ -94,28 +158,75 @@ impl Config {
     ///
     /// ```json
     /// {"credential": "idnv1.h4kq2x7ma.n3…",
-    ///  "link": ["192.168.1.5:29203"], "link_cert_sha256": "3F:1A:…",
+    ///  "link": ["192.168.1.5:29206"], "link_cert_sha256": "3F:1A:…",
     ///  "urls": ["https://192.168.1.5:29203/voice"], "cert_sha256": "3F:1A:…",
     ///  "resume": "q3…", "have": "17:204,22:9",
     ///  "app": "Fleet Driver", "version": "2.4.0",
     ///  "transport": "auto", "link_connect_ms": 3000, "link_retry_s": 60,
     ///  "link_keepalive_ms": 5000, "ws_connect_ms": 10000, "retry_overlap_ms": 3000,
-    ///  "hold_mic_s": 30, "fec_loss_pct": 10}
+    ///  "hold_mic_s": 30, "fec_loss_pct": 10, "listen": true, "allow_plain": false}
     /// ```
     ///
     /// `urls` may be the enrolment's base addresses (`https://…/voice`) or WebSocket ones
-    /// (`wss://…/voice/ws`); `http://`/`ws://` only where the site allows plain handsets.
+    /// (`wss://…/voice/ws`); `http://`/`ws://` to another machine only with
+    /// `"allow_plain": true` (where the site allows plain handsets), else left out.
     /// Fingerprints: 64 hex digits, colons optional, any case.
+    ///
+    /// The Site Manager's `GET /api/v1/voice` answer is read too: `https` (Voice's HTTPS
+    /// origin, `https://HOST:PORT`; its `/voice` added) joins `urls`, and `link` may be
+    /// its object, `{"port", "addrs", "cert_sha256"}`: the addresses (and the port on each
+    /// `urls` host) for QUIC, its certificate's SHA-256 as `link_cert_sha256` unless that
+    /// is given.
     pub fn from_json(text: &str) -> Result<Config, String> {
         let v: Value = serde_json::from_str(text).map_err(|e| format!("config: {e}"))?;
         if !v.is_object() {
             return Err("config: not a JSON object".into());
         }
+        Config::from_value(v)
+    }
+
+    fn from_value(v: Value) -> Result<Config, String> {
         let credential = v["credential"].as_str().unwrap_or_default();
         let mut c = Config::new(credential);
-        c.link = strings(&v["link"], "link")?;
         c.urls = strings(&v["urls"], "urls")?;
+        for origin in strings(&v["https"], "https")? {
+            let origin = origin.trim().trim_end_matches('/');
+            // An origin alone is Voice's HTTPS port: Voice is under /voice there.
+            let bare = origin
+                .split_once("://")
+                .is_some_and(|(_, rest)| !rest.contains('/'));
+            let url = if bare {
+                format!("{origin}/voice")
+            } else {
+                origin.to_owned()
+            };
+            if !c.urls.contains(&url) {
+                c.urls.push(url);
+            }
+        }
         c.link_cert_sha256 = fingerprint(&v["link_cert_sha256"], "link_cert_sha256")?;
+        match &v["link"] {
+            l @ Value::Object(_) => {
+                c.link = strings(&l["addrs"], "link.addrs")?;
+                if let Some(port) = l["port"].as_u64().filter(|p| (1..=65_535).contains(p)) {
+                    for u in c.urls.iter().filter_map(|u| websocket_url(u)) {
+                        let Some(u) = parse_url(&u) else { continue };
+                        let a = if u.host.contains(':') {
+                            format!("[{}]:{port}", u.host)
+                        } else {
+                            format!("{}:{port}", u.host)
+                        };
+                        if !c.link.contains(&a) {
+                            c.link.push(a);
+                        }
+                    }
+                }
+                if c.link_cert_sha256.is_none() {
+                    c.link_cert_sha256 = fingerprint(&l["cert_sha256"], "link.cert_sha256")?;
+                }
+            }
+            l => c.link = strings(l, "link")?,
+        }
         c.cert_sha256 = fingerprint(&v["cert_sha256"], "cert_sha256")?;
         if let Some(token) = v["resume"].as_str().filter(|t| !t.is_empty()) {
             c.resume = Some(ResumeState {
@@ -144,15 +255,27 @@ impl Config {
         c.retry_overlap_ms = num("retry_overlap_ms", c.retry_overlap_ms)?;
         c.hold_mic_s = num("hold_mic_s", c.hold_mic_s)?;
         c.fec_loss_pct = num("fec_loss_pct", c.fec_loss_pct as u64)?.min(255) as u8;
+        c.listen = match &v["listen"] {
+            Value::Null => true,
+            Value::Bool(b) => *b,
+            _ => return Err("listen: true or false".into()),
+        };
+        c.allow_plain = match &v["allow_plain"] {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            _ => return Err("allow_plain: true or false".into()),
+        };
         c.check()?;
         Ok(c)
     }
 
     /// Checked as [`Client::connect`](crate::Client::connect) takes it: a credential, an
-    /// address for each transport chosen, timings in range. `urls` become WebSocket ones.
+    /// address for each transport chosen, timings in range. `urls` become WebSocket ones;
+    /// plain ones to another machine are left out unless [`Config::allow_plain`].
     pub fn check(&mut self) -> Result<(), String> {
         let cred = self.credential.trim();
-        if cred.is_empty() || cred.len() > 1024 || cred.chars().any(|c| c.is_control()) {
+        // (A site token may be up to 4,096 characters.)
+        if cred.is_empty() || cred.len() > 4096 || cred.chars().any(|c| c.is_control()) {
             return Err("credential: missing or not one".into());
         }
         self.credential = cred.to_owned();
@@ -166,16 +289,29 @@ impl Config {
             .iter()
             .map(|u| websocket_url(u).ok_or_else(|| format!("urls: {u:?} is not an address")))
             .collect::<Result<_, _>>()?;
+        // The credential never in the clear on the network.
+        let given = self.urls.len();
+        if !self.allow_plain {
+            self.urls.retain(|u| may_carry_credential(u));
+        }
+        let plain_left_out = if self.urls.len() < given {
+            " (plain ws:// to another machine would carry the credential in the clear: \
+             give https/wss addresses, or allow_plain)"
+        } else {
+            ""
+        };
         let quic = !self.link.is_empty() && self.link_cert_sha256.is_some();
         match self.transport {
             TransportChoice::Quic if !quic => {
                 return Err("transport quic: give link and link_cert_sha256".into());
             }
             TransportChoice::WebSocket if self.urls.is_empty() => {
-                return Err("transport websocket: give urls".into());
+                return Err(format!("transport websocket: give urls{plain_left_out}"));
             }
             TransportChoice::Auto if !quic && self.urls.is_empty() => {
-                return Err("give urls, or link with link_cert_sha256".into());
+                return Err(format!(
+                    "give urls, or link with link_cert_sha256{plain_left_out}"
+                ));
             }
             _ => {}
         }
@@ -231,21 +367,16 @@ fn fingerprint(v: &Value, key: &str) -> Result<Option<[u8; 32]>, String> {
 /// optional, any case (idn-pin's parse, shared with idn-iem).
 pub use idn_pin::parse_fingerprint;
 
-/// `host:port` (IPv6 in brackets) split; the port given. (`idn_common::net::split_host`'s
-/// reading, port required and not 0; not a dependency here.) A bare IPv6 address
-/// (`fd00::5`) is refused rather than read as `fd00:` port 5 (consistency round
-/// 2026-12-02).
+/// `host:port` (IPv6 in brackets) split by `idn_common::net::split_host`, the port
+/// required and not 0. A bare IPv6 address (`fd00::5`) is refused rather than read as
+/// `fd00:` port 5.
 pub(crate) fn split_host_port(s: &str) -> Option<(String, u16)> {
-    let (host, port) = s.trim().rsplit_once(':')?;
-    let host = match host.strip_prefix('[') {
-        Some(h) => h.strip_suffix(']')?,
-        None if host.contains(':') => return None,
-        None => host,
-    };
+    let (host, port) = idn_common::net::split_host(s);
+    let port = port.filter(|&p| p != 0)?;
     if host.is_empty() || host.contains(['/', ' ', '[', ']']) {
         return None;
     }
-    Some((host.to_owned(), port.parse().ok().filter(|&p| p != 0)?))
+    Some((host.to_owned(), port))
 }
 
 /// A server address as a WebSocket one: `https://H/voice` → `wss://H/voice/ws`,
@@ -270,6 +401,20 @@ pub(crate) fn websocket_url(u: &str) -> Option<String> {
     };
     let url = format!("{scheme}://{path}");
     parse_url(&url).map(|_| url)
+}
+
+/// Whether a WebSocket address may be sent the credential without
+/// [`Config::allow_plain`]: `wss://` anywhere, `ws://` to a loopback address only.
+pub(crate) fn may_carry_credential(url: &str) -> bool {
+    parse_url(url).is_some_and(|u| u.tls || loopback_host(&u.host))
+}
+
+/// Whether a URL's host is this machine: `localhost` or a loopback address.
+pub(crate) fn loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// A WebSocket address's parts.
@@ -336,7 +481,7 @@ mod tests {
                "credential": " idnv1.h4kq2x7ma.secret ",
                "urls": ["https://192.168.1.5:29203/voice", "https://voice.example.com/voice/"],
                "cert_sha256": "{FP}",
-               "link": ["192.168.1.5:29203", "[fe80::1]:29203"],
+               "link": ["192.168.1.5:29206", "[fe80::1]:29206"],
                "link_cert_sha256": "{}",
                "resume": "tok", "have": "17:204",
                "app": "Fleet Driver", "version": "2.4.0"}}"#,
@@ -404,11 +549,92 @@ mod tests {
         );
         // QUIC without its pin waits for hello's; the WebSocket alone is enough.
         let c = Config::from_json(
-            r#"{"credential": "c", "link": ["h:1"], "urls": ["ws://h:8/voice/ws"]}"#,
+            r#"{"credential": "c", "link": ["h:1"], "urls": ["ws://h:8/voice/ws"],
+                "allow_plain": true}"#,
         )
         .unwrap();
         assert_eq!(c.link_cert_sha256, None);
         assert_eq!(c.urls, ["ws://h:8/voice/ws"]);
+        assert!(
+            bad(r#"{"credential": "c", "urls": ["https://h"], "allow_plain": 1}"#)
+                .contains("allow_plain")
+        );
+    }
+
+    /// The credential never goes over plain ws:// to another machine unless allowed:
+    /// such addresses are left out (only them: a refusal saying why); loopback and TLS
+    /// ones stay.
+    #[test]
+    fn plain_addresses_to_other_machines_are_left_out() {
+        let c = Config::from_json(
+            r#"{"credential": "idn1.t", "urls": ["http://10.0.0.5:29202/voice",
+                "https://10.0.0.5:29203/voice", "http://127.0.0.1:9/voice",
+                "ws://localhost:9/voice/ws", "ws://[::1]:9/voice/ws"]}"#,
+        )
+        .unwrap();
+        assert!(!c.allow_plain);
+        assert_eq!(
+            c.urls,
+            [
+                "wss://10.0.0.5:29203/voice/ws",
+                "ws://127.0.0.1:9/voice/ws",
+                "ws://localhost:9/voice/ws",
+                "ws://[::1]:9/voice/ws"
+            ]
+        );
+        let e = Config::from_json(
+            r#"{"credential": "idn1.t", "urls": ["http://voice.example.com/voice"]}"#,
+        )
+        .unwrap_err();
+        assert!(e.contains("in the clear"), "{e}");
+        let e = Config::from_json(
+            r#"{"credential": "idn1.t", "transport": "websocket",
+                "urls": ["ws://10.0.0.5:8/voice/ws"]}"#,
+        )
+        .unwrap_err();
+        assert!(e.contains("allow_plain"), "{e}");
+        // Built in code: the same at check().
+        let mut c = Config::new("idn1.t");
+        c.urls = vec!["http://10.0.0.5:29202/voice".into()];
+        assert!(c.check().is_err());
+        c.urls = vec!["http://10.0.0.5:29202/voice".into()];
+        c.allow_plain = true;
+        c.check().unwrap();
+        assert_eq!(c.urls, ["ws://10.0.0.5:29202/voice/ws"]);
+        assert!(!may_carry_credential("ws://localhost.example.com/voice/ws"));
+        assert!(!may_carry_credential("ws://127.0.0.1.example.com/voice/ws"));
+        assert!(may_carry_credential("wss://voice.example.com/voice/ws"));
+    }
+
+    #[test]
+    fn the_site_manager_s_voice_answer_with_a_site_token_is_a_configuration() {
+        let info = format!(
+            r#"{{"https": "https://192.168.1.5:29203", "cert_sha256": "{FP}",
+               "link": {{"port": 29206, "addrs": ["voice.example.com:29206"],
+                         "cert_sha256": "{}"}},
+               "latency": "datagram", "talkback": ["Desk"]}}"#,
+            "ab".repeat(32)
+        );
+        let c = Config::from_voice_info(&info, "idn1.token").unwrap();
+        assert_eq!(c.credential, "idn1.token");
+        assert_eq!(c.urls, ["wss://192.168.1.5:29203/voice/ws"]);
+        assert_eq!(c.cert_sha256.unwrap()[0], 0x3f);
+        assert_eq!(c.link, ["voice.example.com:29206", "192.168.1.5:29206"]);
+        assert_eq!(c.link_cert_sha256, Some([0xab; 32]));
+        assert!(c.listen);
+        let c = Config::from_json(&format!(
+            r#"{{"credential": "idn1.t", "https": "https://h:29203", "listen": false,
+                "link": {{"port": 29206, "cert_sha256": "{}"}}}}"#,
+            "cd".repeat(32)
+        ))
+        .unwrap();
+        assert!(!c.listen);
+        assert_eq!(c.link, ["h:29206"]);
+        assert!(
+            Config::from_voice_info(r#"{"enabled": false}"#, "idn1.t")
+                .unwrap_err()
+                .contains("off")
+        );
     }
 
     #[test]

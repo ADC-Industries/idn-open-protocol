@@ -145,6 +145,9 @@ impl Default for ConsoleConfig {
     }
 }
 
+/// Who talks on each routed input (its source's name): the names and when last told.
+pub(crate) type Talkers = BTreeMap<String, (Vec<String>, Instant)>;
+
 struct Shared {
     cfg: ConsoleConfig,
     desk: Mutex<Desk>,
@@ -167,6 +170,11 @@ struct Shared {
     /// When each transmitter's sound last arrived: a backup input's failover goes by it
     /// (a stopped transmitter keeps its route and lane).
     heard: Arc<Mutex<BTreeMap<String, Instant>>>,
+    /// Who is talking on each routed transmitter that says so (`<idn_talkers>` in its
+    /// metadata, an IDN Voice channel's program output), by name, and when it last said
+    /// so; forgotten when its route goes, or when not said again within
+    /// `TALKERS_FORGET` (§M.28.3).
+    talkers: Arc<Mutex<Talkers>>,
     /// Blocks skipped because the clock fell behind; the last block's processing time.
     late: AtomicU64,
     block_us: AtomicU64,
@@ -210,6 +218,9 @@ struct Shared {
     input_names: Mutex<Vec<String>>,
     /// Each desk input's source, typed (§M.28.3).
     input_sources: Mutex<Vec<state::InputSource>>,
+    /// The tests' routes, in place of a receiver's on a Node.
+    #[cfg(test)]
+    test_routes: Mutex<Option<Vec<idn_open_protocol::node::routing::Route>>>,
     /// The site's transmitters' origins (`HOST (name)` → machine, origin), and when last
     /// asked of the Node (every 5 s).
     site_origins: Mutex<(Option<std::time::Instant>, SiteOrigins)>,
@@ -231,7 +242,7 @@ struct Shared {
     live: Mutex<Vec<bool>>,
     /// The X32 the desk controls over Ethernet (§M.23.1), while its setting names one.
     x32: Mutex<x32_link::Slot>,
-    /// The IEM flow on the network, its phones and their talkback (§M.26).
+    /// The IEM flow on the network and its phones (§M.26).
     iem: iem_link::Hub,
     /// The desk's `iem_meter_hz`, as each edit swaps the settings in: the push channel
     /// looks at it every tick for each phone without taking the desk.
@@ -650,8 +661,7 @@ impl Console {
         // The suppression's delay at this rate measured now, not on the clock thread the
         // first time a channel turns it on (bug run J2-4).
         let _ = idn_dsp::denoise::latency(rate);
-        // The routed inputs, then each IEM mix's talkback input (§M.26).
-        let mut desk = Desk::with_block(n, inputs + crate::iem::TALKBACK_INPUTS, outputs, block);
+        let mut desk = Desk::with_block(n, inputs, outputs, block);
         if let Some(mut saved) = saved {
             // The block it runs, also when the start asked for another.
             saved.block = block;
@@ -719,14 +729,8 @@ impl Console {
                 attr("server").as_deref(),
             )
         };
-        let (iem, iem_ends) = iem_link::Hub::new(
-            cfg.iem.clone(),
-            iem_if,
-            rate_hz(),
-            inputs,
-            tokens.clone(),
-            publisher.clone(),
-        );
+        let (iem, iem_ends) =
+            iem_link::Hub::new(cfg.iem.clone(), iem_if, tokens.clone(), publisher.clone());
         // Typed failure events (§M.27): to the Site Manager's log through the Node.
         let events = idn_open_protocol::web::problems::Events::new();
         if let Some(n) = &cfg.node {
@@ -754,6 +758,7 @@ impl Console {
             input: input.clone(),
             feeds: Mutex::new(BTreeMap::new()),
             heard: Arc::default(),
+            talkers: Arc::default(),
             plugins: Plugins::new(
                 cfg.plugin_host
                     .clone()
@@ -786,6 +791,8 @@ impl Console {
             })),
             input_names: Mutex::new(Vec::new()),
             input_sources: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_routes: Mutex::new(None),
             site_origins: Mutex::new((None, std::collections::HashMap::new())),
             ring_subs: Mutex::new((None, Vec::new())),
             afv: Mutex::default(),
@@ -842,6 +849,7 @@ impl Console {
                     rx.attach_mixer(&input);
                 }
                 let (lanes, heard) = (shared.lanes.clone(), shared.heard.clone());
+                let talkers = shared.talkers.clone();
                 let arrivals = shared.arrivals.clone();
                 let (input, latency) = (input.clone(), shared.cfg.latency_ms);
                 let adaptive = shared.cfg.adaptive;
@@ -932,8 +940,15 @@ impl Console {
                             lanes.lock_ok().remove(tx);
                             targets.lock_ok().remove(tx);
                             heard.lock_ok().remove(tx);
+                            talkers.lock_ok().remove(tx);
                             arrivals.forget(tx);
                         }
+                        // Who is talking on a Voice channel (§M.28.3): kept for the
+                        // input's name, which the saver's next pass shows. Parsed here
+                        // (the router bounds it: 4 KiB, a few a second), never waiting on
+                        // the desk.
+                        // Each one, changed or not, keeps them from being forgotten.
+                        RouterEvent::Metadata { tx, xml } => note_talkers(&talkers, tx, xml),
                         // (The router logs it; the desk has no lamp or screen of its own.)
                         RouterEvent::Identify { .. } => {}
                         // (Kinds the router may add later: nothing for the desk to do.)

@@ -7,7 +7,7 @@ impl Play {
         let tb = self.astream.as_ref().unwrap().time_base;
         if let (Some(config), Some(pts)) = (&self.aac_config, p.pts) {
             let s = self.astream.as_ref().unwrap();
-            self.coded_audio.push_back((
+            self.coded_audio.push(
                 Self::us(tb, pts) + self.loop_offset,
                 CodedAudio {
                     data: p.data.clone(),
@@ -16,10 +16,7 @@ impl Play {
                     channels: s.channels,
                     sample_rate: s.sample_rate,
                 },
-            ));
-            while self.coded_audio.len() > 64 {
-                self.coded_audio.pop_front();
-            }
+            );
         }
         let Some(d) = self.adec.as_mut() else { return };
         if d.send(p).is_err() {
@@ -61,17 +58,11 @@ impl Play {
                 r.truncate(keep);
             }
             // Its AAC frame (same time); older ones never got their sound.
-            while self.coded_audio.front().is_some_and(|c| c.0 < t) {
-                self.coded_audio.pop_front();
-            }
             // Passed on as AAC only when it is the frame's whole sound: a receiver decodes
             // every AAC frame to 1024 samples, so a pass's priming and padding (32 ms of an
             // AAC file's 20 s) were heard again at every loop, and OBS's sound drifted
             // 10.7 ms a loop. The cut ones go as samples.
-            let coded = match self.coded_audio.front() {
-                Some(c) if c.0 == t => self.coded_audio.pop_front().map(|c| c.1).filter(|_| whole),
-                _ => None,
-            };
+            let coded = self.coded_audio.take_in_order(t).filter(|_| whole);
             // A mono file's sound stays mono (its AAC frames decode to one channel: the
             // two forms would switch at every loop's cut frames).
             let mono = self.astream.as_ref().is_some_and(|s| s.channels == 1);

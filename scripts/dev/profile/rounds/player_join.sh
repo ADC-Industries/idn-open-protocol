@@ -12,7 +12,7 @@ sleep 6
 t() { awk '{print $14+$15}' /proc/$P/stat; }
 a=$(t); sleep 4; b=$(t)
 s0=$(date +%s.%N)
-IDN_NODE=off timeout 30 $B/idn-recv 127.0.0.1:$PORT --no-node --seconds 15 > shq.log 2>&1 & Q=$!
+IDN_NODE=off timeout 30 $B/idn recv 127.0.0.1:$PORT --no-node --seconds 15 > shq.log 2>&1 & Q=$!
 # Until its first picture line, then the CPU while it watches.
 until grep -q "video:" shq.log 2>/dev/null; do sleep 0.05; done
 s1=$(date +%s.%N)

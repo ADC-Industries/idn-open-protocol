@@ -1,22 +1,47 @@
-//! The question to the person at the machine before a screen session (idn-node.md
-//! §N.48.3), shown by the desktop worker: allow or refuse; no answer in the time given
-//! refuses. Windows: a message box on the desktop the worker runs on (the user's, or the
-//! login screen); Linux: `zenity --question --no-markup` in the user's session; elsewhere, or with no
-//! way to show it, the session is refused with the reason.
+//! The question to the person at a machine before someone else sees or controls its
+//! screen: remote support (idn-node.md §N.48.3) and remote control over IDN (R.25,
+//! idn-extensions.md §E.25) ask the same way, unless the site's unattended setting
+//! ([`idn_open_protocol::remote::UNATTENDED_OPTION`]) is on. Allow or refuse; no answer in
+//! the time given refuses. Windows: a message box on the desktop the asking process runs
+//! on (the user's, or the login screen); Linux: `zenity --question --no-markup` in the
+//! user's session; elsewhere, or with no way to show it, refused with the reason.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+/// How long the person has to answer.
+pub const ASK_WAIT: Duration = Duration::from_secs(60);
+
 /// The answer's callback: allowed, and why not when refused (empty: the person refused).
 type Answer = Box<dyn FnOnce(bool, String) + Send>;
 
-/// The question's text for a screen session.
-pub fn remote_text(user: &str, control: bool) -> String {
-    let user: String = user.chars().filter(|c| !c.is_control()).take(64).collect();
-    format!(
-        "{user} (remote support) asks to {} this computer's screen.\n\nAllow it?",
-        if control { "see and control" } else { "see" }
+/// A name to show: no control characters, at most 64 characters.
+fn shown(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).take(64).collect()
+}
+
+/// The question's title and text for a remote-support screen session.
+pub fn remote_text(user: &str, control: bool) -> (&'static str, String) {
+    (
+        "IDN remote support",
+        format!(
+            "{} (remote support) asks to {} this computer's screen.\n\nAllow it?",
+            shown(user),
+            if control { "see and control" } else { "see" }
+        ),
+    )
+}
+
+/// The question's title and text for remote control over IDN (R.25): `viewer` the
+/// receiver that sent keyboard and mouse.
+pub fn control_text(viewer: &str) -> (&'static str, String) {
+    (
+        "IDN remote control",
+        format!(
+            "{} asks to control this computer's screen with its keyboard and mouse.\n\nAllow it?",
+            shown(viewer)
+        ),
     )
 }
 
@@ -24,7 +49,7 @@ pub fn remote_text(user: &str, control: bool) -> String {
 pub struct Question {
     /// Answered (or taken off).
     done: Arc<AtomicBool>,
-    /// Taken off by the Node (its wait ended): answered "no answer".
+    /// Taken off by the asker (its wait ended): answered "no answer".
     closing: Arc<AtomicBool>,
     #[cfg(windows)]
     title: Vec<u16>,
@@ -49,17 +74,18 @@ fn no_answer(wait: Duration) -> String {
 }
 
 impl Question {
-    /// Shows `text` and calls `answer` with the person's choice, or with a refusal when
-    /// nobody answers within `wait` or it can't be shown.
+    /// Shows `text` under `title` ([`remote_text`], [`control_text`]) and calls
+    /// `answer` with the person's choice, or with a refusal when nobody answers within
+    /// `wait` or it can't be shown.
     pub fn ask(
-        text: &str,
+        (title, text): (&str, String),
         wait: Duration,
         answer: impl FnOnce(bool, String) + Send + 'static,
     ) -> Question {
         let done = Arc::new(AtomicBool::new(false));
         let closing = Arc::new(AtomicBool::new(false));
         let answer = once(Box::new(answer), done.clone());
-        imp::ask(text, wait, answer, done, closing)
+        imp::ask(title, &text, wait, answer, done, closing)
     }
 
     /// Still on the screen, unanswered.
@@ -84,6 +110,7 @@ mod imp {
     };
 
     pub(super) fn ask(
+        title: &str,
         text: &str,
         wait: Duration,
         answer: impl FnOnce(bool, String) + Send + 'static,
@@ -92,10 +119,7 @@ mod imp {
     ) -> Question {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         // A title of its own: how the box is found to take it off.
-        let title = wide(&format!(
-            "IDN remote support ({})",
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
+        let title = wide(&format!("{title} ({})", N.fetch_add(1, Ordering::Relaxed)));
         let body = wide(text);
         let q = Question {
             done: done.clone(),
@@ -184,6 +208,7 @@ mod imp {
     use idn_common::sync::LockOk as _;
 
     pub(super) fn ask(
+        title: &str,
         text: &str,
         wait: Duration,
         answer: impl FnOnce(bool, String) + Send + 'static,
@@ -202,7 +227,7 @@ mod imp {
                 // The text as typed: the operator's name is the Site Manager's user's,
                 // not markup for the dialog.
                 "--no-markup",
-                "--title=IDN remote support",
+                &format!("--title={title}"),
                 "--ok-label=Allow",
                 "--cancel-label=Refuse",
                 &format!("--timeout={}", wait.as_secs().max(1)),
@@ -265,6 +290,7 @@ mod imp {
     use super::*;
 
     pub(super) fn ask(
+        _title: &str,
         _text: &str,
         _wait: Duration,
         answer: impl FnOnce(bool, String) + Send + 'static,

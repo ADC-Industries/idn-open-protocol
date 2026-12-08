@@ -44,6 +44,7 @@ impl Hub {
                 self.talk_taken_locked(&mut st, id, c.id, "access changed");
             }
         }
+        self.datagrams_used_now(&st);
         Self::broadcast_channels(&st);
         drop(st);
         // A channel renamed (or made stricter) is in a driver's assignment, or no longer.
@@ -65,6 +66,7 @@ impl Hub {
         }
         st.channels.remove(&id);
         st.floor.remove(&id);
+        self.datagrams_used_now(&st);
         Self::broadcast_channels(&st);
         drop(st);
         self.regrant();
@@ -78,7 +80,21 @@ impl Hub {
         let link = s.link;
         // (Under the lock with the settings, so two saves at once leave both agreeing.)
         let mut st = self.st.lock_ok();
+        // (`low_jitter_start_ms` too: a channel's own jitter start is capped by it.)
+        let sound = |s: &Settings| (s.latency, s.link(), s.low_jitter_start_ms);
+        let sound_changed = sound(&st.settings) != sound(&s);
         st.settings = s;
+        self.datagrams_used_now(&st);
+        // The latency mode or the jitter advice changed: every session is told (a
+        // `settings` message, then its channels with their modes, frame lengths and
+        // jitter), for its next talks (a talk on keeps its mode).
+        if sound_changed {
+            let m = Self::site_settings_message(&st);
+            for x in st.sessions.values() {
+                send(x, m.clone());
+            }
+            Self::broadcast_channels(&st);
+        }
         // `link` turned off: the sessions on the link end; turned on or off, the ones
         // on the WebSocket are told (§V.14). Only a change counts.
         if self
@@ -91,6 +107,14 @@ impl Hub {
         Ok(())
     }
 
+    /// Whether any sound may come as datagrams now (the settings or a channel changed).
+    fn datagrams_used_now(&self, st: &State) {
+        self.datagrams_used.store(
+            uses_datagrams(&st.settings, st.channels.values()),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     pub(super) fn channel_list(st: &State, who: &Who) -> Value {
         let list: Vec<Value> = st
             .channels
@@ -100,8 +124,13 @@ impl Hub {
                 let talk = may(who, c, true)?;
                 let mut v = c.public();
                 v["may_talk"] = json!(talk);
-                v["jitter_start_ms"] =
-                    json!(c.jitter_start_ms.unwrap_or(st.settings.jitter_start_ms));
+                // Its mode (its own, else the site's) and the frame length its talks
+                // are coded in (§V.8).
+                let latency = st.settings.latency_of(c);
+                v["latency"] = json!(latency.as_str());
+                v["frame_ms"] = json!(latency.frame_ms());
+                // (In the low-latency modes, no more than `low_jitter_start_ms`.)
+                v["jitter_start_ms"] = json!(st.settings.jitter_start(c.jitter_start_ms, latency));
                 v["jitter_max_ms"] = json!(c.jitter_max_ms.unwrap_or(st.settings.jitter_max_ms));
                 v["needs_password"] = json!(
                     matches!(c.access, Access::Password { .. })
@@ -207,9 +236,11 @@ impl Hub {
 
     /// Every few seconds, the signed-in sessions as the site has their users now: one
     /// removed, or whose password changed since it started, is closed; one whose roles
-    /// changed has the new ones (and leaves channels it may no longer be in). A socket
-    /// kept its admin and roles from its start for good, whatever the site did (bug round
-    /// E, E5-5), and outlasted a password change (wide run 2026-12-03).
+    /// changed has the new ones (and leaves channels it may no longer be in). A session
+    /// signed in with a site token has its token asked about again instead: one that no
+    /// longer holds (expired, withdrawn, its user gone) closes it. A socket kept its admin
+    /// and roles from its start for good, whatever the site did (bug round E, E5-5), and
+    /// outlasted a password change (wide run 2026-12-03).
     pub(super) fn follow_users(&self) {
         {
             let mut t = self.users_checked.lock_ok();
@@ -221,20 +252,59 @@ impl Hub {
         // (Handsets aren't site accounts: their identity follows their record, §V.13. The
         // site's program isn't one either: its credential is checked at sign-in.)
         let followed = |s: &Session| {
-            s.who.user && s.who.feed.is_none() && s.who.handset.is_none() && !s.who.api
+            s.who.user
+                && s.who.feed.is_none()
+                && s.who.handset.is_none()
+                && !s.who.api
+                && s.who.site_token.is_none()
         };
-        let names: BTreeSet<String> = self
-            .st
-            .lock_ok()
-            .sessions
-            .values()
-            .filter(|s| followed(s))
-            .map(|s| s.who.name.clone())
+        let (names, tokens) = {
+            let st = self.st.lock_ok();
+            let names: BTreeSet<String> = st
+                .sessions
+                .values()
+                .filter(|s| followed(s))
+                .map(|s| s.who.name.clone())
+                .collect();
+            let tokens: Vec<(Sid, SiteToken)> = st
+                .sessions
+                .iter()
+                .filter_map(|(id, s)| Some((*id, s.who.site_token.clone()?)))
+                .collect();
+            (names, tokens)
+        };
+        // (Asked of the host with the hub let go: it may read its files.)
+        let tokens: Vec<(Sid, SiteToken, Option<crate::User>)> = tokens
+            .into_iter()
+            .map(|(id, t)| {
+                let u = self.host.site_token(&t.0);
+                (id, t, u)
+            })
             .collect();
+        if !tokens.is_empty() {
+            let mut st = self.st.lock_ok();
+            for (id, t, u) in tokens {
+                // (A session gone, or another since, is left alone.)
+                if !st
+                    .sessions
+                    .get(&id)
+                    .is_some_and(|s| s.who.site_token.as_ref() == Some(&t))
+                {
+                    continue;
+                }
+                match u {
+                    None => {
+                        let _ = st.sessions[&id].tx.send(Out::Close(
+                            "your sign-in token expired or was withdrawn".into(),
+                        ));
+                    }
+                    Some(u) => self.user_now_locked(&mut st, id, &u),
+                }
+            }
+        }
         if names.is_empty() {
             return;
         }
-        // (Asked of the host with the hub let go: it may read its files.)
         let users = self.host.users();
         let stamps: HashMap<String, Option<u64>> = names
             .into_iter()
@@ -267,34 +337,39 @@ impl Hub {
                         .tx
                         .send(Out::Close("your password was changed".into()));
                 }
-                Some(u) => {
-                    let s = st.sessions.get_mut(&id).expect("listed");
-                    if s.who.admin == u.admin && s.who.roles == u.roles {
-                        continue;
-                    }
-                    s.who.admin = u.admin;
-                    s.who.roles = u.roles.clone();
-                    let who = s.who.clone();
-                    let mine: Vec<u32> = s.channels.keys().copied().collect();
-                    // Each channel it is in, as put_channel does: in a password channel
-                    // it came in with the password (kept while that stays), and talking
-                    // there is what its roles allow now (bug run 2026-11-24: a role
-                    // change kicked password members, and a talk right taken away
-                    // stayed).
-                    for c in mine {
-                        let now = st.channels.get(&c).and_then(|ch| may(&who, ch, true));
-                        let Some(talk) = now else {
-                            self.leave_locked(&mut st, id, c, "your role changed");
-                            continue;
-                        };
-                        if let Some(s) = st.sessions.get_mut(&id) {
-                            s.channels.insert(c, talk);
-                        }
-                        if !talk {
-                            self.talk_taken_locked(&mut st, id, c, "your role changed");
-                        }
-                    }
-                }
+                Some(u) => self.user_now_locked(&mut st, id, u),
+            }
+        }
+    }
+
+    /// Session `id`'s user as the site has them now (`u`): roles or administrator
+    /// changed, it has the new ones and leaves the channels it may no longer be in.
+    fn user_now_locked(&self, st: &mut State, id: Sid, u: &crate::User) {
+        let Some(s) = st.sessions.get_mut(&id) else {
+            return;
+        };
+        if s.who.admin == u.admin && s.who.roles == u.roles {
+            return;
+        }
+        s.who.admin = u.admin;
+        s.who.roles = u.roles.clone();
+        let who = s.who.clone();
+        let mine: Vec<u32> = s.channels.keys().copied().collect();
+        // Each channel it is in, as put_channel does: in a password channel it came in
+        // with the password (kept while that stays), and talking there is what its roles
+        // allow now (bug run 2026-11-24: a role change kicked password members, and a
+        // talk right taken away stayed).
+        for c in mine {
+            let now = st.channels.get(&c).and_then(|ch| may(&who, ch, true));
+            let Some(talk) = now else {
+                self.leave_locked(st, id, c, "your role changed");
+                continue;
+            };
+            if let Some(s) = st.sessions.get_mut(&id) {
+                s.channels.insert(c, talk);
+            }
+            if !talk {
+                self.talk_taken_locked(st, id, c, "your role changed");
             }
         }
     }

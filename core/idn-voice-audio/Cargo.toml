@@ -1,0 +1,32 @@
+[package]
+name = "idn-voice-audio"
+description = "IDN Voice's sound, shared by the handset library (idn-voice-client), the phone IEM library (idn-iem) and the Voice programs (idn-ffmpeg's voice-feed and voice-out): Opus coding, the sequence jitter buffer, a talker's playing and catching up, the limiter, the sound frame's header and a small resampler"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version = "0.4.9"
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+[features]
+default = ["opus"]
+# Opus coding and the talker that plays it (`opus`, `talker`): libopus, a C build. Off,
+# the rest (the frame's header, the jitter buffer, the limiter, the resampler) is pure
+# Rust: the Site Manager's Voice takes the frame's header so, without the C build.
+opus = ["dep:opusic-c"]
+# The link's frames (`link`): one definition for the Voice server and the handset library;
+# tokio's I/O traits only (no runtime).
+link = ["dep:tokio"]
+
+# Nothing of IDN's own and nothing but libopus: it builds for aarch64-linux-android with
+# the NDK (and iOS), as the phone libraries that use it.
+[dependencies]
+tokio = { version = "1", default-features = false, features = ["io-util"], optional = true }
+# libopus 1.6 from its bundled source with CMake (BSD-3-Clause): the NDK's CMake toolchain
+# builds it for Android. Pinned: the coding is part of idn-iem's wire format.
+opusic-c = { version = "=1.6.1", default-features = false, features = ["bundled"], optional = true }
+
+# The static musl builds compile C with the system GCC and glibc's headers (.cargo/
+# config.toml): without _FORTIFY_SOURCE, whose checked calls musl lacks.
+[target.'cfg(target_env = "musl")'.dependencies]
+opusic-c = { version = "=1.6.1", default-features = false, features = ["bundled", "no-fortify-source"], optional = true }

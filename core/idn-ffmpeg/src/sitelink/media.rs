@@ -88,7 +88,8 @@ impl Session {
             }
             Ok(())
         };
-        let mut enc: Option<(Box<dyn VideoEncoder>, (usize, usize))> = None;
+        let mut enc =
+            crate::live::LiveEncoder::new(self.settings.codec, &format!("site link: {name}"));
         let (mut enc_scale, mut period) = (100u32, Duration::from_millis(33));
         let mut aac: Option<(Vec<u8>, Box<dyn idn_open_protocol::codec::AudioDecoder>)> = None;
         // Sound as Opus once the link is tight (X.12.8); kept from then on, so it doesn't
@@ -120,10 +121,8 @@ impl Session {
                 }
                 audio.as_mut().unwrap().send(&audio_message(rate, ch))
             };
-        // An odd-sized picture's planes scaled to the even size the encoders take.
-        let (mut scaler, mut scaled_frame) = (None, None);
-        // Codec errors in a row: each costs a picture or a packet; too many end the link.
-        let mut video_failures = crate::failures::FailureRun::default();
+        // Codec errors in a row: each costs a packet; too many end the link (the video's
+        // are the live encoder's).
         let mut audio_failures = crate::failures::FailureRun::default();
         let started = Instant::now();
         while !stop.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed) {
@@ -144,106 +143,39 @@ impl Session {
                         continue;
                     }
                     let p = &v.picture;
-                    // 4:2:0 encoders take even sizes only: an odd one scaled a pixel down.
-                    let size = crate::gateway::fit(p.width, p.height, None);
-                    if size.0 == 0 || size.1 == 0 {
-                        v.picture.recycle();
-                        continue;
-                    }
+                    let size = crate::live::LiveEncoder::size_for(p.width, p.height);
+                    let fps = (v.header.frame_rate_n.max(1), v.header.frame_rate_d.max(1));
+                    // Opened again at a rate 10 points off the link's.
                     let scale = self.scale.load(Ordering::Relaxed);
-                    // Opened again for a new size, or a rate 10 points off the link's.
-                    if enc
-                        .as_ref()
-                        .is_none_or(|e| e.1 != size || scale.abs_diff(enc_scale) >= 10)
-                    {
-                        let fps = (v.header.frame_rate_n.max(1), v.header.frame_rate_d.max(1));
-                        let full = self.fit(size.0, size.1, reserved);
-                        let floor = (1e6 * (size.0 * size.1) as f64 / (1920.0 * 1080.0))
-                            .max(300_000.0) as u64;
-                        let cfg = EncoderConfig {
-                            codec: self.settings.codec,
-                            width: size.0,
-                            height: size.1,
-                            frame_rate: fps,
-                            bitrate: (full * scale as u64 / 100).max(floor),
-                            keyframe_interval: (fps.0.saturating_mul(2) / fps.1.max(1)).max(1),
-                        };
-                        // H.264: the GPU's, else the CPU's (X.12.6); others: the GPU's.
-                        let e = if self.settings.codec == Codec::H264 {
-                            let (e, b) = match self.ff.h264(&cfg) {
-                                Ok(x) => x,
-                                Err(e) => {
-                                    if video_failures.failed(&e)? {
-                                        log(&format!("{name}: opening the H.264 encoder: {e}"));
-                                    }
-                                    enc = None;
-                                    v.picture.recycle();
-                                    continue;
-                                }
-                            };
-                            if enc.is_none() {
-                                log(&format!(
-                                    "{name}: H.264 on {b:?} at {:.1} Mbit/s",
-                                    cfg.bitrate as f64 / 1e6
-                                ));
-                            }
-                            e
-                        } else {
-                            EncoderFactory::open(&*self.ff, &cfg).map_err(|e| {
-                                io::Error::other(format!(
-                                    "no GPU {} encoder here: {e}",
-                                    self.settings.codec.name()
-                                ))
-                            })?
-                        };
-                        enc = Some((e, size));
-                        enc_scale = scale;
-                        period = Duration::from_secs_f64(fps.1 as f64 / fps.0 as f64);
+                    if scale.abs_diff(enc_scale) >= 10 {
+                        enc.reopen();
                     }
                     let pts = started.elapsed().as_nanos() as i64 / 100;
                     let force = keyframe.swap(false, Ordering::Relaxed);
-                    let scaled = if size == (p.width, p.height) {
-                        None
-                    } else {
-                        match crate::gateway::scale_planes(
-                            &p.planes,
-                            p.fourcc,
-                            size.0,
-                            size.1,
-                            &mut scaler,
-                            &mut scaled_frame,
-                        ) {
-                            Ok(planes) => Some(planes),
-                            Err(e) => {
-                                if video_failures.failed(&e)? {
-                                    log(&format!("{name}: scaling: {e}"));
-                                }
-                                keyframe.fetch_or(force, Ordering::Relaxed);
-                                v.picture.recycle();
-                                continue;
-                            }
-                        }
+                    let pic = crate::live::LivePicture {
+                        planes: &p.planes,
+                        layout: p.fourcc,
+                        width: p.width,
+                        height: p.height,
+                        fps,
                     };
-                    let planes = scaled.as_deref().unwrap_or(p.planes.as_slice());
-                    let out = enc.as_mut().unwrap().0.encode(planes, p.fourcc, pts, force);
+                    // The link's share for this source, scaled by how the link is doing,
+                    // at least a floor by the picture's size.
+                    let out = enc.encode(
+                        &self.ff,
+                        &pic,
+                        |(w, h)| {
+                            enc_scale = scale;
+                            period = Duration::from_secs_f64(fps.1 as f64 / fps.0 as f64);
+                            let full = self.fit(w, h, reserved);
+                            (full * scale as u64 / 100).max(bitrate_for(1.0, w, h, MIN_BITRATE))
+                        },
+                        pts,
+                        force,
+                    )?;
                     // Its memory back to the decoder for the next picture.
                     v.picture.recycle();
-                    let out = match out {
-                        Ok(out) => {
-                            video_failures.ok();
-                            out
-                        }
-                        // This picture dropped and the encoder opened again for the next
-                        // (with a keyframe): one codec error doesn't end the source's link.
-                        Err(e) => {
-                            if video_failures.failed(&e)? {
-                                log(&format!("{name}: video encode: {e}"));
-                            }
-                            enc = None;
-                            keyframe.store(true, Ordering::Relaxed);
-                            continue;
-                        }
-                    };
+                    let Some(out) = out else { continue };
                     for e in out {
                         open(&mut video, "video")?;
                         let fps = (v.header.frame_rate_n, v.header.frame_rate_d);
@@ -347,9 +279,9 @@ impl Session {
         receiving.store(true, Ordering::Relaxed);
         let mut dec: Option<(Codec, Box<dyn VideoDecoder>)> = None;
         let mut waiting_key = true;
-        let mut coded: VecDeque<(i64, CodedPicture)> = VecDeque::new();
+        let mut coded = crate::coded::CodedByPts::<CodedPicture>::new(8);
         let mut rate = (0u32, 0u32);
-        let mut opus: Option<crate::ffi::AudioDec> = None;
+        let mut opus: Option<crate::opus::OpusDecoder> = None;
         while let Ok(Some(m)) = r.recv() {
             self.received
                 .fetch_add(m.len() as u64 + 4, Ordering::Relaxed);
@@ -374,7 +306,7 @@ impl Session {
                         continue;
                     }
                     waiting_key = false;
-                    coded.push_back((
+                    coded.push(
                         v.pts,
                         CodedPicture {
                             codec: v.codec,
@@ -382,10 +314,7 @@ impl Session {
                             data: v.data.to_vec(),
                             extra: v.extra.to_vec(),
                         },
-                    ));
-                    while coded.len() > 8 {
-                        coded.pop_front();
-                    }
+                    );
                     let d = dec.as_mut().unwrap();
                     let mut out = match d.1.decode(v.data, v.keyframe, v.pts) {
                         Ok(p) => p,
@@ -398,10 +327,7 @@ impl Session {
                     };
                     while let Some(p) = out {
                         let pts = p.pts.unwrap_or(v.pts);
-                        let c = coded
-                            .iter()
-                            .position(|c| c.0 == pts)
-                            .map(|i| coded[i].1.clone());
+                        let c = coded.take(pts);
                         let _ = output.send_planes(PlanarFrame {
                             layout: idn_open_protocol::shq::Fourcc::Shq0,
                             width: p.width,

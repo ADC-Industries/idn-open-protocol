@@ -12,7 +12,11 @@ pub(super) struct MintBody {
     hours: Option<f64>,
 }
 
-pub(super) async fn mint(State(app): State<App>, h: HeaderMap, Json(b): Json<MintBody>) -> Response {
+pub(super) async fn mint(
+    State(app): State<App>,
+    h: HeaderMap,
+    Json(b): Json<MintBody>,
+) -> Response {
     // Changes the site: the role for it (the API key has every role).
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
@@ -31,18 +35,107 @@ pub(super) async fn mint(State(app): State<App>, h: HeaderMap, Json(b): Json<Min
                     "expires_ms": rec.expires_ms }),
             );
             Json(serde_json::json!({
-            "token": text,
-            "id": rec.id,
-            "name": rec.name,
-            "tags": rec.tags,
-            "expires_ms": rec.expires_ms,
-        }))
+                "token": text,
+                "id": rec.id,
+                "name": rec.name,
+                "tags": rec.tags,
+                "expires_ms": rec.expires_ms,
+            }))
             .into_response()
         }
         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
             err(StatusCode::BAD_REQUEST, e.to_string())
         }
         Err(e) => fail(e),
+    }
+}
+
+/// `POST /api/token {aud: {engine, machine?}, scope, ttl_s?}` (§SM.11, §SM.3.5): an
+/// engine token (`app:voice` for a phone's Voice sign-in, a desk's, …) for the site user
+/// whose access token for this API ([`crate::tokens::SITE_API`]) is the Bearer, as the LAN
+/// API's `POST /api/v1/token` gives one: the scopes their role (at most their token's)
+/// allows ([`crate::tokens::allowed`]). Not for the API key, a named key, or a name that is
+/// no site user (a host program's own: its host issues its tokens): 403. Never a token for
+/// this API itself (`app:site-manager`: a token can't renew itself; 403), and never one
+/// living past the token presented (its `exp` capped at that one's). Audited (`token`),
+/// refusals of a site user too.
+pub(super) async fn engine_token(
+    State(app): State<App>,
+    h: HeaderMap,
+    parts: axum::http::request::Parts,
+    body: axum::body::Bytes,
+) -> Response {
+    // (The token's and the users' checks read the users file: off the runtime's workers.)
+    let peer = remote(&h, &parts);
+    let r = tokio::task::spawn_blocking(move || engine_token_for(&app, &h, &peer, &body)).await;
+    r.unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "the token wasn't made"))
+}
+
+fn engine_token_for(app: &App, h: &HeaderMap, peer: &str, body: &[u8]) -> Response {
+    let not_a_person = || {
+        err(
+            StatusCode::FORBIDDEN,
+            "an access token of a site user needed (not the API key or a named key)",
+        )
+    };
+    if api_key_given(app, h) {
+        return not_a_person();
+    }
+    let Some((role, sub)) = caller(&app.sm, &app.key, h) else {
+        return refused(h);
+    };
+    if sub.starts_with("key:") {
+        return not_a_person();
+    }
+    match app.sm.site_users().try_role(&sub) {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_a_person(),
+        Err(e) => return err(StatusCode::SERVICE_UNAVAILABLE, format!("the users: {e}")),
+    }
+    let ask: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let client = super::client_of(h);
+    // The token presented: the new one ends no later (seconds left, one kept back for
+    // the second the new one may be issued in).
+    let left = web::bearer(h)
+        .and_then(|t| app.sm.site_api_token(t))
+        .map(|c| c.exp.saturating_sub(idn_common::epoch::secs() + 1))
+        .unwrap_or(0);
+    let (status, answer) = match crate::tokens::Ask::parse(&ask) {
+        Err(e) => (StatusCode::BAD_REQUEST, Err(e)),
+        Ok(_) if left == 0 => (
+            StatusCode::FORBIDDEN,
+            Err("the token presented is at its end: sign in again".to_owned()),
+        ),
+        Ok(a) if a.engine == crate::tokens::SITE_API => (
+            StatusCode::FORBIDDEN,
+            Err(format!(
+                "no token for {} from a token (it would outlive this one): sign in \
+                 (POST /api/v1/token on the Site Manager's API) for a new one",
+                crate::tokens::SITE_API
+            )),
+        ),
+        Ok(mut a) => match crate::tokens::refusal(role, &a) {
+            Some(why) => (StatusCode::FORBIDDEN, Err(why)),
+            None => {
+                a.ttl = a.ttl.min(left);
+                (
+                    StatusCode::BAD_REQUEST,
+                    crate::tokens::issue_on(app.sm.authority(), &sub, &a),
+                )
+            }
+        },
+    };
+    app.sm.site_users().audit_store().write(
+        &sub,
+        peer,
+        &client,
+        "token",
+        &ask,
+        answer.as_ref().err().map(String::as_str),
+    );
+    match answer {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(status, e),
     }
 }
 
@@ -68,14 +161,23 @@ pub(super) async fn tokens(State(app): State<App>, h: HeaderMap) -> Response {
     }
 }
 
-pub(super) async fn withdraw(State(app): State<App>, h: HeaderMap, Path(id): Path<String>) -> Response {
+pub(super) async fn withdraw(
+    State(app): State<App>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
     // Changes the site: the role for it (the API key has every role).
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
     }
     match app.sm.revoke_token(&id) {
         Ok(true) => {
-            app.sm.audit(&who(&app, &h), "", "token.withdraw", serde_json::json!({ "id": id }));
+            app.sm.audit(
+                &who(&app, &h),
+                "",
+                "token.withdraw",
+                serde_json::json!({ "id": id }),
+            );
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => err(StatusCode::NOT_FOUND, "no such token"),
@@ -112,7 +214,11 @@ pub(super) async fn machines(State(app): State<App>, h: HeaderMap) -> Response {
     }
 }
 
-pub(super) async fn revoke(State(app): State<App>, h: HeaderMap, Path(fp): Path<String>) -> Response {
+pub(super) async fn revoke(
+    State(app): State<App>,
+    h: HeaderMap,
+    Path(fp): Path<String>,
+) -> Response {
     // Changes the site: the role for it (the API key has every role).
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
@@ -120,7 +226,24 @@ pub(super) async fn revoke(State(app): State<App>, h: HeaderMap, Path(fp): Path<
     // Listed for good too (so a restore and the revocations the application applies
     // keep it revoked), and a machine recovered after a restore, which the site CA's own
     // list doesn't hold, is revoked as well (sidecar §SC.5). Audited there.
-    match app.sm.revoke_machine(&fp, &who(&app, &h)) {
+    let by = who(&app, &h);
+    let r = app.sm.revoke_machine(&fp, &by);
+    // (A revoke done is audited where it is done; one refused here.)
+    let refused = match &r {
+        Ok(true) => None,
+        Ok(false) => Some("no such machine".to_owned()),
+        Err(e) => Some(e.to_string()),
+    };
+    if let Some(e) = &refused {
+        app.sm.audit_result(
+            &by,
+            &fp,
+            "revoke",
+            serde_json::json!({ "fingerprint": fp }),
+            Some(e),
+        );
+    }
+    match r {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => err(StatusCode::NOT_FOUND, "no such machine"),
         Err(e) => fail(e),
@@ -275,7 +398,11 @@ pub(super) struct InboxQuery {
     limit: Option<usize>,
 }
 
-pub(super) async fn inbox(State(app): State<App>, h: HeaderMap, Query(q): Query<InboxQuery>) -> Response {
+pub(super) async fn inbox(
+    State(app): State<App>,
+    h: HeaderMap,
+    Query(q): Query<InboxQuery>,
+) -> Response {
     // The plant's data: operators (Was any signed-in user, a viewer too: deep bug run 2026-11-09.)
     if let Err(e) = require(&app, &h, Role::Operator) {
         return e;
@@ -303,14 +430,23 @@ pub(super) async fn inbox(State(app): State<App>, h: HeaderMap, Query(q): Query<
     }
 }
 
-pub(super) async fn inbox_done(State(app): State<App>, h: HeaderMap, Path(seq): Path<u64>) -> Response {
+pub(super) async fn inbox_done(
+    State(app): State<App>,
+    h: HeaderMap,
+    Path(seq): Path<u64>,
+) -> Response {
     // Changes the site: the role for it (the API key has every role).
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
     }
     match app.sm.inbox_done(seq) {
         Ok(()) => {
-            app.sm.audit(&who(&app, &h), "", "inbox.done", serde_json::json!({ "seq": seq }));
+            app.sm.audit(
+                &who(&app, &h),
+                "",
+                "inbox.done",
+                serde_json::json!({ "seq": seq }),
+            );
             StatusCode::NO_CONTENT.into_response()
         }
         Err(e) => fail(e),
@@ -379,67 +515,4 @@ pub(super) async fn mqtt_ws(
                 .serve(idn_link::transport::axum_bytes(socket), from)
                 .await;
         })
-}
-
-#[derive(Deserialize)]
-pub(super) struct UserBody {
-    username: String,
-    password: String,
-}
-
-pub(super) async fn mqtt_user(State(app): State<App>, h: HeaderMap, Json(b): Json<UserBody>) -> Response {
-    // Changes the site: the role for it (the API key has every role).
-    if let Err(e) = require(&app, &h, Role::Admin) {
-        return e;
-    }
-    match app.sm.broker().set_user(&b.username, &b.password) {
-        Ok(()) => {
-            app.sm.audit(
-                &who(&app, &h),
-                "",
-                "mqtt.user.set",
-                serde_json::json!({ "username": b.username }),
-            );
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-            err(StatusCode::BAD_REQUEST, e.to_string())
-        }
-        Err(e) => fail(e),
-    }
-}
-
-pub(super) async fn mqtt_users(State(app): State<App>, h: HeaderMap) -> Response {
-    // MQTT's users are admin's (Was any signed-in user, a viewer too: deep bug run 2026-11-09.)
-    if let Err(e) = require(&app, &h, Role::Admin) {
-        return e;
-    }
-    match app.sm.broker().users() {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => fail(e),
-    }
-}
-
-pub(super) async fn mqtt_user_remove(
-    State(app): State<App>,
-    h: HeaderMap,
-    Path(name): Path<String>,
-) -> Response {
-    // Changes the site: the role for it (the API key has every role).
-    if let Err(e) = require(&app, &h, Role::Admin) {
-        return e;
-    }
-    match app.sm.broker().remove_user(&name) {
-        Ok(true) => {
-            app.sm.audit(
-                &who(&app, &h),
-                "",
-                "mqtt.user.remove",
-                serde_json::json!({ "username": name }),
-            );
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Ok(false) => err(StatusCode::NOT_FOUND, "no such MQTT user"),
-        Err(e) => fail(e),
-    }
 }

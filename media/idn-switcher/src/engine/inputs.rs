@@ -142,13 +142,10 @@ fn receive(
     };
     // The level the last sound block ended at.
     let mut gain_now = 1f32;
-    // Coefficients reconstructed on the GPU here (until that fails).
+    // Coefficients reconstructed on the GPU here (a too-large picture by the compositor
+    // alone; all of them once the GPU fails).
     #[cfg(feature = "gpu")]
-    let mut recon: Option<idn_shq_gpu::Reconstructor> = None;
-    #[cfg(feature = "gpu")]
-    let mut gpu_recon_failed = false;
-    #[cfg(feature = "gpu")]
-    let mut too_large_said = false;
+    let mut recon: Option<idn_shq_gpu::OrCpu> = None;
     let maker = match maker {
         Ok(t) => Some(t),
         Err(e) => {
@@ -197,47 +194,36 @@ fn receive(
                     .coefficients
                     .as_ref()
                     .filter(|c| c.planes.len() == 3)
-                    && !gpu_recon_failed
+                    && !recon.as_ref().is_some_and(idn_shq_gpu::OrCpu::failed)
                     && let Some(hand) = shared
                         .upgrade()
                         .and_then(|sh| sh.gpu_hand.lock_ok().clone())
                 {
-                    let r = recon.get_or_insert_with(|| {
-                        idn_shq_gpu::Reconstructor::new(Arc::new(idn_shq_gpu::Gpu::adopt(
-                            hand.device.clone(),
-                            hand.queue.clone(),
-                            "IDN_SWITCHER_IDCT",
-                        )))
-                    });
-                    match r.reconstruct_gpu(c) {
-                        Ok(g) => {
-                            slot.decode_path.store(3, Ordering::Relaxed);
-                            let f = Arc::new(Frame::on_gpu(g, hand));
-                            if let Some(m) = hdr_marker(&v, shared) {
-                                crate::frame::attach_hdr16(&f, m);
-                            }
-                            store(slot, f, Some(v.header.timestamp));
-                            continue;
+                    let r = recon.get_or_insert_with(|| idn_shq_gpu::OrCpu::adopt(&hand));
+                    let done = r.reconstruct_gpu(c);
+                    match r.take_note() {
+                        Some(idn_shq_gpu::Note::TooLarge(e)) => {
+                            idn_open_protocol::log::log(&format!(
+                                "switcher: input {}: pictures too large for the GPU's buffers reconstructed by the compositor ({e})",
+                                slot.id
+                            ));
                         }
-                        // One picture too large: that one by the compositor, the next
-                        // tried on the GPU again (bug run I5-6: one 8K picture kept the
-                        // input off the GPU for good). Said once.
-                        Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
-                            if !too_large_said {
-                                too_large_said = true;
-                                idn_open_protocol::log::log(&format!(
-                                    "switcher: input {}: pictures too large for the GPU's buffers reconstructed by the compositor ({e})",
-                                    slot.id
-                                ));
-                            }
-                        }
-                        Err(e) => {
+                        Some(idn_shq_gpu::Note::Failed(e)) => {
                             idn_open_protocol::log::log(&format!(
                                 "switcher: input {}: its pictures reconstructed by the compositor from now on, the other inputs' on the GPU as before ({e})",
                                 slot.id
                             ));
-                            gpu_recon_failed = true;
                         }
+                        None => {}
+                    }
+                    if let Some(g) = done {
+                        slot.decode_path.store(3, Ordering::Relaxed);
+                        let f = Arc::new(Frame::on_gpu(g, hand));
+                        if let Some(m) = hdr_marker(&v, shared) {
+                            crate::frame::attach_hdr16(&f, m);
+                        }
+                        store(slot, f, Some(v.header.timestamp));
+                        continue;
                     }
                 }
                 slot.decode_path.store(1, Ordering::Relaxed);

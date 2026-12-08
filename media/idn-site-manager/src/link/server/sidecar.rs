@@ -8,9 +8,12 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod events;
+mod pump;
 mod recover;
 mod revocations;
 mod snapshot;
+
+pub use pump::{DEFAULT_WINDOW, EventPump, MAX_WINDOW, PumpHandle, blocking};
 
 pub use snapshot::{
     backup_copy, move_redb_into, renew_after_restore, renew_after_restore_store, restore_snapshot,

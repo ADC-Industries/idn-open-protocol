@@ -108,7 +108,7 @@ impl Settings {
         }))
     }
 
-    fn parse(
+    pub(crate) fn parse(
         kind: Option<&str>,
         hosts: Option<&str>,
         server: Option<&str>,
@@ -226,7 +226,9 @@ fn dyndns2_url(server: &str) -> io::Result<String> {
     };
     let host = rest.split('/').next().unwrap_or("");
     if host.is_empty() || rest.contains(['?', '#', ' ']) {
-        return Err(bad(format!("IDN_DDNS_SERVER: {s}: a host or an https address")));
+        return Err(bad(format!(
+            "IDN_DDNS_SERVER: {s}: a host or an https address"
+        )));
     }
     Ok(if rest.contains('/') {
         format!("https://{rest}")
@@ -312,7 +314,12 @@ fn snippet(b: &[u8]) -> String {
 
 /// A dyndns2 update's address.
 /// (`v6` only beside `ip`: without an IPv4 address the provider's own view is used.)
-fn dyndns2_query(url: &str, hosts: &[String], ip: Option<Ipv4Addr>, v6: Option<Ipv6Addr>) -> String {
+fn dyndns2_query(
+    url: &str,
+    hosts: &[String],
+    ip: Option<Ipv4Addr>,
+    v6: Option<Ipv6Addr>,
+) -> String {
     let mut q = format!("{url}?hostname={}", enc(&hosts.join(",")));
     if let Some(ip) = ip {
         q.push_str(&format!("&myip={ip}"));
@@ -338,8 +345,13 @@ fn dyndns2_answer(status: u16, body: &[u8]) -> Outcome {
             | "!active" | "badsys" | "numhost" => {
                 Outcome::Stop(format!("the provider answered {code}"))
             }
-            "911" | "dnserr" => Outcome::Wait(PROVIDER_WAIT, format!("the provider answered {code}")),
-            _ => Outcome::Fail(format!("the provider answered \"{}\"", snippet(line.as_bytes()))),
+            "911" | "dnserr" => {
+                Outcome::Wait(PROVIDER_WAIT, format!("the provider answered {code}"))
+            }
+            _ => Outcome::Fail(format!(
+                "the provider answered \"{}\"",
+                snippet(line.as_bytes())
+            )),
         };
         out = Some(match out {
             Some(p) => p.worse(o),
@@ -641,7 +653,7 @@ pub(crate) fn update(s: &Settings, ip: Option<Ipv4Addr>, v6: Option<Ipv6Addr>) -
     }
 }
 
-/// The updater's state for the API (`GET /api/site`, `ddns`).
+/// The updater's state for the API (`GET /api/reach`, `ddns`).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Status {
     pub provider: String,
@@ -685,7 +697,14 @@ fn settings_print(s: &Settings, salt: &str) -> String {
         Provider::DuckDns { url } => (url.as_str(), ""),
     };
     let mut b = Vec::new();
-    for part in ["idn-ddns-settings/1", salt, s.provider.name(), at, user, s.token.as_str()] {
+    for part in [
+        "idn-ddns-settings/1",
+        salt,
+        s.provider.name(),
+        at,
+        user,
+        s.token.as_str(),
+    ] {
         b.extend_from_slice(part.as_bytes());
         b.push(0);
     }
@@ -718,7 +737,9 @@ impl Rules {
     ) -> bool {
         match ip {
             Some(ip) => {
-                if self.last != Some(ip) || self.last_ms == 0 || (v6.is_some() && self.last_v6 != v6)
+                if self.last != Some(ip)
+                    || self.last_ms == 0
+                    || (v6.is_some() && self.last_v6 != v6)
                 {
                     return true;
                 }
@@ -756,7 +777,9 @@ async fn stun_v4(servers: &[String]) -> Option<Ipv4Addr> {
     if servers.is_empty() {
         return None;
     }
-    let sock = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
+    let sock = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .await
+        .ok()?;
     for at in idn_nat::stun::resolve(servers, false, 2).await {
         if let Ok(a) = idn_nat::stun::query(&sock, at, Duration::from_secs(3)).await
             && let IpAddr::V4(v4) = a.ip().to_canonical()
@@ -774,7 +797,9 @@ async fn stun_v6(servers: &[String]) -> Option<Ipv6Addr> {
     if servers.is_empty() {
         return None;
     }
-    let sock = tokio::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await.ok()?;
+    let sock = tokio::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
+        .await
+        .ok()?;
     for at in idn_nat::stun::resolve(servers, true, 2).await {
         if let Ok(a) = idn_nat::stun::query(&sock, at, Duration::from_secs(3)).await
             && let IpAddr::V6(v6) = a.ip()
@@ -865,10 +890,6 @@ fn save(dir: &Path, s: &Settings, r: &Rules) {
     }
 }
 
-fn now_ms() -> i64 {
-    idn_link::wire::now_ms()
-}
-
 /// Keeps the names current until the task is ended (or settings are refused: then it
 /// says why in `status` and stops). `stun`: the site's STUN servers now.
 pub(crate) async fn run(
@@ -905,7 +926,7 @@ pub(crate) async fn run(
             None => (None, None),
         };
         let dns6 = dns6.filter(|_| s.ipv6);
-        let now = now_ms();
+        let now = idn_link::wire::now_ms();
         let due = rules.due(now, ip, v6, dns.as_deref(), dns6.as_deref());
         let outcome = if due {
             let s2 = s.clone();
@@ -973,34 +994,65 @@ pub(crate) async fn run(
 mod tests {
     use super::*;
 
-    fn parse(k: &str, h: &str, srv: Option<&str>, tok: Option<&str>) -> io::Result<Option<Settings>> {
+    fn parse(
+        k: &str,
+        h: &str,
+        srv: Option<&str>,
+        tok: Option<&str>,
+    ) -> io::Result<Option<Settings>> {
         Settings::parse(Some(k), Some(h), srv, Some("me"), tok, None)
     }
 
     #[test]
     fn settings_are_read_and_checked() {
-        assert!(Settings::parse(None, None, None, None, None, None).unwrap().is_none());
+        assert!(
+            Settings::parse(None, None, None, None, None, None)
+                .unwrap()
+                .is_none()
+        );
         assert!(parse("off", "", None, None).unwrap().is_none());
-        let s = parse("dyndns2", "Idn.Example.org.", Some("members.dyndns.org"), Some("pw"))
-            .unwrap()
-            .unwrap();
+        let s = parse(
+            "dyndns2",
+            "Idn.Example.org.",
+            Some("members.dyndns.org"),
+            Some("pw"),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(s.hosts, ["idn.example.org"]);
         assert!(matches!(&s.provider, Provider::Dyndns2 { url, user }
             if url == "https://members.dyndns.org/nic/update" && user == "me"));
         assert_eq!(s.check, CHECK_DEFAULT);
         assert!(!format!("{s:?}").contains("pw"), "the token isn't shown");
-        let s = parse("dyndns2", "a.example.org", Some("https://dyn.example.net/update"), Some("pw"))
-            .unwrap()
-            .unwrap();
-        assert!(matches!(&s.provider, Provider::Dyndns2 { url, .. } if url == "https://dyn.example.net/update"));
-        assert!(parse("dyndns2", "a.example.org", Some("http://dyn.example.net"), Some("pw")).is_err());
+        let s = parse(
+            "dyndns2",
+            "a.example.org",
+            Some("https://dyn.example.net/update"),
+            Some("pw"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            matches!(&s.provider, Provider::Dyndns2 { url, .. } if url == "https://dyn.example.net/update")
+        );
+        assert!(
+            parse(
+                "dyndns2",
+                "a.example.org",
+                Some("http://dyn.example.net"),
+                Some("pw")
+            )
+            .is_err()
+        );
         assert!(parse("dyndns2", "a.example.org", None, Some("pw")).is_err());
         assert!(parse("dyndns2", "a.example.org", Some("x"), None).is_err());
         assert!(parse("cloudflare", "", None, Some("t")).is_err());
         assert!(parse("cloudflare", "bad_name.example.org", None, Some("t")).is_err());
         assert!(parse("cloudflare", "localhost", None, Some("t")).is_err());
         assert!(parse("noip", "a.example.org", None, Some("t")).is_err());
-        let s = parse("duckdns", "mychurch", None, Some("t")).unwrap().unwrap();
+        let s = parse("duckdns", "mychurch", None, Some("t"))
+            .unwrap()
+            .unwrap();
         assert_eq!(s.hosts, ["mychurch.duckdns.org"]);
         assert!(parse("duckdns", "a.example.org", None, Some("t")).is_err());
         let c = |v| Settings::parse(Some("duckdns"), Some("x"), None, None, Some("t"), Some(v));
@@ -1014,7 +1066,19 @@ mod tests {
         for a in ["8.8.8.8", "203.0.114.1", "100.128.0.1"] {
             assert!(public_v4(a.parse().unwrap()), "{a}");
         }
-        for a in ["10.0.0.1", "192.168.1.1", "172.16.0.1", "100.64.0.1", "127.0.0.1", "169.254.1.1", "0.0.0.0", "203.0.113.5", "224.0.0.1", "255.255.255.255", "240.0.0.1"] {
+        for a in [
+            "10.0.0.1",
+            "192.168.1.1",
+            "172.16.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "203.0.113.5",
+            "224.0.0.1",
+            "255.255.255.255",
+            "240.0.0.1",
+        ] {
             assert!(!public_v4(a.parse().unwrap()), "{a}");
         }
     }
@@ -1023,12 +1087,26 @@ mod tests {
     fn dyndns2_requests_and_answers() {
         let hosts = vec!["a.example.org".to_owned(), "b.example.org".to_owned()];
         assert_eq!(
-            dyndns2_query("https://d/nic/update", &hosts, Some(Ipv4Addr::new(198, 51, 100, 7)), None),
+            dyndns2_query(
+                "https://d/nic/update",
+                &hosts,
+                Some(Ipv4Addr::new(198, 51, 100, 7)),
+                None
+            ),
             "https://d/nic/update?hostname=a.example.org%2Cb.example.org&myip=198.51.100.7"
         );
-        assert_eq!(dyndns2_query("https://d/u", &hosts[..1], None, None), "https://d/u?hostname=a.example.org");
-        assert_eq!(dyndns2_answer(200, b"good 1.2.3.4\nnochg 1.2.3.4\n"), Outcome::Done);
-        assert!(matches!(dyndns2_answer(200, b"good 1.2.3.4\nnohost"), Outcome::Stop(_)));
+        assert_eq!(
+            dyndns2_query("https://d/u", &hosts[..1], None, None),
+            "https://d/u?hostname=a.example.org"
+        );
+        assert_eq!(
+            dyndns2_answer(200, b"good 1.2.3.4\nnochg 1.2.3.4\n"),
+            Outcome::Done
+        );
+        assert!(matches!(
+            dyndns2_answer(200, b"good 1.2.3.4\nnohost"),
+            Outcome::Stop(_)
+        ));
         assert!(matches!(dyndns2_answer(200, b"badauth"), Outcome::Stop(_)));
         assert!(matches!(dyndns2_answer(401, b""), Outcome::Stop(_)));
         assert!(matches!(dyndns2_answer(200, b"911"), Outcome::Wait(d, _) if d == PROVIDER_WAIT));
@@ -1052,7 +1130,10 @@ mod tests {
 
     #[test]
     fn zones_are_tried_longest_first() {
-        assert_eq!(zone_candidates("idn.site.example.org"), ["idn.site.example.org", "site.example.org", "example.org"]);
+        assert_eq!(
+            zone_candidates("idn.site.example.org"),
+            ["idn.site.example.org", "site.example.org", "example.org"]
+        );
         assert_eq!(zone_candidates("example.org"), ["example.org"]);
     }
 
@@ -1064,9 +1145,18 @@ mod tests {
         let mut r = Rules::default();
         assert!(r.due(1000, Some(ip1), None, None, None), "the first time");
         r.sent(1000, Some(ip1), None);
-        assert!(!r.due(2000, Some(ip1), None, Some(&[ip1]), None), "unchanged");
-        assert!(!r.due(3000, None, None, None, None), "no address known: not again so soon");
-        assert!(r.due(4000, Some(ip2), None, Some(&[ip1]), None), "a new address");
+        assert!(
+            !r.due(2000, Some(ip1), None, Some(&[ip1]), None),
+            "unchanged"
+        );
+        assert!(
+            !r.due(3000, None, None, None, None),
+            "no address known: not again so soon"
+        );
+        assert!(
+            r.due(4000, Some(ip2), None, Some(&[ip1]), None),
+            "a new address"
+        );
         r.sent(4000, Some(ip2), None);
         // A stale DNS answer twice, but within a day of the last update: not yet.
         assert!(!r.due(5000, Some(ip2), None, Some(&[ip1]), None));
@@ -1109,9 +1199,16 @@ mod tests {
         assert_eq!(load(&d, &other).last_ms, 0, "another token starts afresh");
         // dyndns2: another server or user starts afresh; the same settings don't.
         let dy = |srv: &str, user: &str| {
-            Settings::parse(Some("dyndns2"), Some("a.example.org"), Some(srv), Some(user), Some("pw"), None)
-                .unwrap()
-                .unwrap()
+            Settings::parse(
+                Some("dyndns2"),
+                Some("a.example.org"),
+                Some(srv),
+                Some(user),
+                Some("pw"),
+                None,
+            )
+            .unwrap()
+            .unwrap()
         };
         save(&d, &dy("dyn.example.net", "me"), &r);
         let text = std::fs::read_to_string(d.join(STATE_FILE)).unwrap();
@@ -1155,7 +1252,11 @@ mod tests {
                 }
                 let mut b = vec![0; len];
                 r.read_exact(&mut b).unwrap();
-                got.push(format!("{} [{auth}] {}", first.trim_end(), String::from_utf8_lossy(&b)));
+                got.push(format!(
+                    "{} [{auth}] {}",
+                    first.trim_end(),
+                    String::from_utf8_lossy(&b)
+                ));
                 let mut s = s;
                 write!(
                     s,
@@ -1182,14 +1283,25 @@ mod tests {
         );
         assert_eq!(o, Outcome::Done);
         let got = h.join().unwrap();
-        assert!(got[0].starts_with("GET /nic/update?hostname=a.example.org&myip=198.51.100.4 "), "{got:?}");
-        assert!(got[0].contains(&format!("[Basic {}]", idn_common::text::base64(b"me:pw"))), "{got:?}");
+        assert!(
+            got[0].starts_with("GET /nic/update?hostname=a.example.org&myip=198.51.100.4 "),
+            "{got:?}"
+        );
+        assert!(
+            got[0].contains(&format!("[Basic {}]", idn_common::text::base64(b"me:pw"))),
+            "{got:?}"
+        );
     }
 
     #[test]
     fn cloudflare_updates_an_existing_record_and_makes_a_missing_one() {
         let ip = Ipv4Addr::new(198, 51, 100, 5);
-        let ok = |r: serde_json::Value| (200, serde_json::json!({"success": true, "result": r}).to_string());
+        let ok = |r: serde_json::Value| {
+            (
+                200,
+                serde_json::json!({"success": true, "result": r}).to_string(),
+            )
+        };
         // idn.example.org: no zone of its own, example.org is; its A record is old.
         let (base, h) = stand_in(vec![
             ok(serde_json::json!([])),
@@ -1197,12 +1309,27 @@ mod tests {
             ok(serde_json::json!([{"id": "r1", "type": "A", "content": "198.51.100.1"}])),
             ok(serde_json::json!({})),
         ]);
-        assert_eq!(cloudflare_update(&base, "tk", &["idn.example.org".to_owned()], ip, None), Outcome::Done);
+        assert_eq!(
+            cloudflare_update(&base, "tk", &["idn.example.org".to_owned()], ip, None),
+            Outcome::Done
+        );
         let got = h.join().unwrap();
-        assert!(got[0].starts_with("GET /zones?name=idn.example.org "), "{got:?}");
-        assert!(got[1].starts_with("GET /zones?name=example.org "), "{got:?}");
-        assert!(got[2].starts_with("GET /zones/z1/dns_records?name=idn.example.org "), "{got:?}");
-        assert!(got[3].starts_with("PATCH /zones/z1/dns_records/r1 "), "{got:?}");
+        assert!(
+            got[0].starts_with("GET /zones?name=idn.example.org "),
+            "{got:?}"
+        );
+        assert!(
+            got[1].starts_with("GET /zones?name=example.org "),
+            "{got:?}"
+        );
+        assert!(
+            got[2].starts_with("GET /zones/z1/dns_records?name=idn.example.org "),
+            "{got:?}"
+        );
+        assert!(
+            got[3].starts_with("PATCH /zones/z1/dns_records/r1 "),
+            "{got:?}"
+        );
         assert!(got.iter().all(|g| g.contains("[Bearer tk]")), "{got:?}");
         assert!(got[3].contains("198.51.100.5"), "{got:?}");
         // No record: one made, not proxied.
@@ -1211,7 +1338,10 @@ mod tests {
             ok(serde_json::json!([])),
             ok(serde_json::json!({})),
         ]);
-        assert_eq!(cloudflare_update(&base, "tk", &["example.org".to_owned()], ip, None), Outcome::Done);
+        assert_eq!(
+            cloudflare_update(&base, "tk", &["example.org".to_owned()], ip, None),
+            Outcome::Done
+        );
         let got = h.join().unwrap();
         assert!(got[2].starts_with("POST /zones/z1/dns_records "), "{got:?}");
         assert!(got[2].contains("\"proxied\":false"), "{got:?}");
@@ -1220,28 +1350,43 @@ mod tests {
             ok(serde_json::json!([{"id": "z1"}])),
             ok(serde_json::json!([{"id": "r1", "type": "A", "content": "198.51.100.5"}])),
         ]);
-        assert_eq!(cloudflare_update(&base, "tk", &["example.org".to_owned()], ip, None), Outcome::Done);
+        assert_eq!(
+            cloudflare_update(&base, "tk", &["example.org".to_owned()], ip, None),
+            Outcome::Done
+        );
         assert_eq!(h.join().unwrap().len(), 2);
     }
 
     #[test]
     fn cloudflare_stops_on_a_cname_or_a_refused_token() {
         let ip = Ipv4Addr::new(198, 51, 100, 5);
-        let ok = |r: serde_json::Value| (200, serde_json::json!({"success": true, "result": r}).to_string());
+        let ok = |r: serde_json::Value| {
+            (
+                200,
+                serde_json::json!({"success": true, "result": r}).to_string(),
+            )
+        };
         let (base, h) = stand_in(vec![
             ok(serde_json::json!([{"id": "z1"}])),
             ok(serde_json::json!([{"id": "r1", "type": "CNAME", "content": "x.cfargotunnel.com"}])),
         ]);
-        assert!(matches!(cloudflare_update(&base, "tk", &["example.org".to_owned()], ip, None), Outcome::Stop(m) if m.contains("CNAME")));
+        assert!(
+            matches!(cloudflare_update(&base, "tk", &["example.org".to_owned()], ip, None), Outcome::Stop(m) if m.contains("CNAME"))
+        );
         h.join().unwrap();
         let (base, h) = stand_in(vec![(
             403,
-            serde_json::json!({"success": false, "errors": [{"message": "Invalid API Token"}]}).to_string(),
+            serde_json::json!({"success": false, "errors": [{"message": "Invalid API Token"}]})
+                .to_string(),
         )]);
-        assert!(matches!(cloudflare_update(&base, "tk", &["example.org".to_owned()], ip, None), Outcome::Stop(m) if m.contains("Invalid API Token")));
+        assert!(
+            matches!(cloudflare_update(&base, "tk", &["example.org".to_owned()], ip, None), Outcome::Stop(m) if m.contains("Invalid API Token"))
+        );
         h.join().unwrap();
         let (base, h) = stand_in(vec![ok(serde_json::json!([])), ok(serde_json::json!([]))]);
-        assert!(matches!(cloudflare_update(&base, "tk", &["idn.example.org".to_owned()], ip, None), Outcome::Stop(m) if m.contains("no Cloudflare zone")));
+        assert!(
+            matches!(cloudflare_update(&base, "tk", &["idn.example.org".to_owned()], ip, None), Outcome::Stop(m) if m.contains("no Cloudflare zone"))
+        );
         h.join().unwrap();
     }
 
@@ -1254,17 +1399,29 @@ mod tests {
             dyndns2_query("https://d/u", &hosts, Some(ip), Some(v6)),
             "https://d/u?hostname=a.example.org&myip=198.51.100.7%2C2a01:4f8::1"
         );
-        assert_eq!(dyndns2_query("https://d/u", &hosts, None, Some(v6)), "https://d/u?hostname=a.example.org");
+        assert_eq!(
+            dyndns2_query("https://d/u", &hosts, None, Some(v6)),
+            "https://d/u?hostname=a.example.org"
+        );
         let duck = vec!["a.duckdns.org".to_owned()];
         assert_eq!(
             duckdns_query("https://x/update", &duck, "t", Some(ip), Some(v6)),
             "https://x/update?domains=a&token=t&ip=198.51.100.7&ipv6=2a01%3A4f8%3A%3A1"
         );
         assert!(public_v6(v6));
-        for a in ["::1", "fe80::1", "fd00::1", "2001:db8::1", "ff02::1", "::ffff:8.8.8.8"] {
+        for a in [
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "2001:db8::1",
+            "ff02::1",
+            "::ffff:8.8.8.8",
+        ] {
             assert!(!public_v6(a.parse().unwrap()), "{a}");
         }
-        let s = Settings::parse(Some("duckdns"), Some("a"), None, None, Some("t"), None).unwrap().unwrap();
+        let s = Settings::parse(Some("duckdns"), Some("a"), None, None, Some("t"), None)
+            .unwrap()
+            .unwrap();
         assert!(!s.ipv6, "off unless set");
     }
 
@@ -1282,7 +1439,10 @@ mod tests {
         assert!(!r.due(3, Some(ip), None, Some(&[ip]), None));
         r.sent(4, Some(ip), None);
         assert_eq!(r.last_v6, Some(a));
-        assert!(r.due(5, Some(ip), Some(b), Some(&[ip]), Some(&[a])), "a new IPv6 address");
+        assert!(
+            r.due(5, Some(ip), Some(b), Some(&[ip]), Some(&[a])),
+            "a new IPv6 address"
+        );
         r.sent(5, Some(ip), Some(b));
         // The AAAA answer wrong twice: due once a day has passed.
         assert!(!r.due(6, Some(ip), Some(b), Some(&[ip]), Some(&[a])));
@@ -1292,7 +1452,12 @@ mod tests {
     #[test]
     fn cloudflare_leaves_one_record_of_several() {
         let ip = Ipv4Addr::new(198, 51, 100, 5);
-        let ok = |r: serde_json::Value| (200, serde_json::json!({"success": true, "result": r}).to_string());
+        let ok = |r: serde_json::Value| {
+            (
+                200,
+                serde_json::json!({"success": true, "result": r}).to_string(),
+            )
+        };
         // Two stale A records (round robin): the first changed, the second deleted.
         let (base, h) = stand_in(vec![
             ok(serde_json::json!([{"id": "z1"}])),
@@ -1303,10 +1468,19 @@ mod tests {
             ok(serde_json::json!({"id": "r2"})),
             ok(serde_json::json!({})),
         ]);
-        assert_eq!(cloudflare_update(&base, "tk", &["example.org".to_owned()], ip, None), Outcome::Done);
+        assert_eq!(
+            cloudflare_update(&base, "tk", &["example.org".to_owned()], ip, None),
+            Outcome::Done
+        );
         let got = h.join().unwrap();
-        assert!(got[2].starts_with("DELETE /zones/z1/dns_records/r2 "), "{got:?}");
-        assert!(got[3].starts_with("PATCH /zones/z1/dns_records/r1 "), "{got:?}");
+        assert!(
+            got[2].starts_with("DELETE /zones/z1/dns_records/r2 "),
+            "{got:?}"
+        );
+        assert!(
+            got[3].starts_with("PATCH /zones/z1/dns_records/r1 "),
+            "{got:?}"
+        );
         // One right, one stale: the stale one deleted, nothing changed.
         let (base, h) = stand_in(vec![
             ok(serde_json::json!([{"id": "z1"}])),
@@ -1316,10 +1490,16 @@ mod tests {
             ])),
             ok(serde_json::json!({"id": "r1"})),
         ]);
-        assert_eq!(cloudflare_update(&base, "tk", &["example.org".to_owned()], ip, None), Outcome::Done);
+        assert_eq!(
+            cloudflare_update(&base, "tk", &["example.org".to_owned()], ip, None),
+            Outcome::Done
+        );
         let got = h.join().unwrap();
         assert_eq!(got.len(), 3, "{got:?}");
-        assert!(got[2].starts_with("DELETE /zones/z1/dns_records/r1 "), "{got:?}");
+        assert!(
+            got[2].starts_with("DELETE /zones/z1/dns_records/r1 "),
+            "{got:?}"
+        );
     }
 
     /// The `User-Agent` sent is IDN's alone (one header: two made providers answer
@@ -1336,27 +1516,48 @@ mod tests {
             let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ngood");
             String::from_utf8_lossy(&b[..n]).to_ascii_lowercase()
         });
-        let o = dyndns2_update(&format!("{base}/nic/update"), "me", "pw", &["a.example.org".to_owned()], None, None);
+        let o = dyndns2_update(
+            &format!("{base}/nic/update"),
+            "me",
+            "pw",
+            &["a.example.org".to_owned()],
+            None,
+            None,
+        );
         assert_eq!(o, Outcome::Done);
         let req = h.join().unwrap();
         assert_eq!(req.matches("user-agent:").count(), 1, "{req}");
-        assert!(req.contains(&format!("user-agent: {}", AGENT.to_ascii_lowercase())), "{req}");
+        assert!(
+            req.contains(&format!("user-agent: {}", AGENT.to_ascii_lowercase())),
+            "{req}"
+        );
     }
 
     #[test]
     fn cloudflare_keeps_the_aaaa_record_too() {
         let ip = Ipv4Addr::new(198, 51, 100, 5);
         let v6: Ipv6Addr = "2a01:4f8::5".parse().unwrap();
-        let ok = |r: serde_json::Value| (200, serde_json::json!({"success": true, "result": r}).to_string());
+        let ok = |r: serde_json::Value| {
+            (
+                200,
+                serde_json::json!({"success": true, "result": r}).to_string(),
+            )
+        };
         let (base, h) = stand_in(vec![
             ok(serde_json::json!([{"id": "z1"}])),
             ok(serde_json::json!([{"id": "r1", "type": "A", "content": "198.51.100.5"}])),
             ok(serde_json::json!({})),
         ]);
-        assert_eq!(cloudflare_update(&base, "tk", &["example.org".to_owned()], ip, Some(v6)), Outcome::Done);
+        assert_eq!(
+            cloudflare_update(&base, "tk", &["example.org".to_owned()], ip, Some(v6)),
+            Outcome::Done
+        );
         let got = h.join().unwrap();
         assert_eq!(got.len(), 3, "{got:?}");
         assert!(got[2].starts_with("POST /zones/z1/dns_records "), "{got:?}");
-        assert!(got[2].contains("\"type\":\"AAAA\"") && got[2].contains("2a01:4f8::5"), "{got:?}");
+        assert!(
+            got[2].contains("\"type\":\"AAAA\"") && got[2].contains("2a01:4f8::5"),
+            "{got:?}"
+        );
     }
 }

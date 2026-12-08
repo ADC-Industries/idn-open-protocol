@@ -589,7 +589,7 @@ fn services_switch_off_and_keep_their_settings() {
     let mut capture = CaptureBridges::default();
     capture.set("screens", "1=Slides").unwrap();
     let mut link = SiteLinkSetting::default();
-    link.set("mode", "gateway").unwrap();
+    link.set("mode", "remote").unwrap();
     let off = ServicesOff::parse("screen:1\nsitelink");
     let st = Element::new("status")
         .with_child(audio.to_element())
@@ -660,27 +660,11 @@ fn the_site_link_setting_round_trips_and_makes_its_command() {
     let mut l = SiteLinkSetting::default();
     assert_eq!(l.command(), None);
     l.set("mode", "remote").unwrap();
-    assert_eq!(l.command(), None, "no address yet");
-    l.set("address", "church.example.org:29210").unwrap();
     l.set("limit", "25").unwrap();
     assert_eq!(SiteLinkSetting::from_element(&l.to_element()), l);
-    assert_eq!(
-        l.command().unwrap(),
-        [
-            "link",
-            "connect",
-            "church.example.org:29210",
-            "--limit",
-            "25"
-        ]
-    );
-    l.set("mode", "gateway").unwrap();
-    assert_eq!(
-        l.command().unwrap()[..4],
-        ["link", "serve", "--port", "29205"]
-    );
+    assert_eq!(l.command().unwrap(), ["link", "connect", "--limit", "25"]);
+    assert!(l.set("mode", "gateway").is_err());
     assert!(l.set("mode", "both").is_err());
-    assert!(l.set("address", "a b").is_err());
     assert!(l.set("limit", "0").is_err());
     // Run by the Node service, not as a bridge.
     let status = Element::new("status").with_child(l.to_element());

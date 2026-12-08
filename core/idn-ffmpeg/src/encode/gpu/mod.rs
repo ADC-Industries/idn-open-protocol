@@ -48,7 +48,8 @@ impl GpuWriter {
             let kind = unsafe {
                 let frames = (*hw.0).hw_frames_ctx;
                 (!frames.is_null()).then(|| {
-                    (*(*((*frames).data as *const ffmpeg_sys_next::AVHWFramesContext)).device_ctx).type_
+                    (*(*((*frames).data as *const ffmpeg_sys_next::AVHWFramesContext)).device_ctx)
+                        .type_
                 })
             };
             if kind == Some(T::AV_HWDEVICE_TYPE_CUDA) {
@@ -81,4 +82,3 @@ impl GpuWriter {
         }
     }
 }
-

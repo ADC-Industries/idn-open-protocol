@@ -20,20 +20,18 @@ pub(super) struct Downloads {
     pub(super) decode_s: f64,
     pub(super) n: u32,
     pub(super) since: std::time::Instant,
+    /// The last picture's, for the decoder's measured choice.
+    pub(super) last: Timing,
 }
 
-/// Whether software decoding keeps up with the stream ([`DecoderChoice::Auto`]):
-/// running averages of the time between access units and of the time each takes.
+/// The time between access units, a running average (the frame period a decoder's
+/// measured choice compares its work with).
 #[derive(Default)]
 pub(super) struct Pace {
     pub(super) last: Option<std::time::Instant>,
+    /// Seconds; 0 before the second access unit.
     pub(super) interval: f64,
-    pub(super) work: f64,
     pub(super) n: u32,
-    /// Pictures in a row with the average behind.
-    pub(super) behind: u32,
-    /// Behind: the GPU from the next keyframe.
-    pub(super) to_gpu: bool,
 }
 
 impl Pace {
@@ -46,29 +44,9 @@ impl Pace {
             } else {
                 0.9 * self.interval + 0.1 * d
             };
+            self.n += 1;
         }
         self.last = Some(now);
-    }
-
-    /// One access unit decoded and converted in `secs`; true when it is time to move.
-    pub(super) fn decoded(&mut self, secs: f64) -> bool {
-        self.work = if self.n == 0 {
-            secs
-        } else {
-            0.9 * self.work + 0.1 * secs
-        };
-        self.n += 1;
-        // Behind for 30 pictures in a row (half a second or so), not after one slow
-        // keyframe.
-        self.behind = if self.work > 0.85 * self.interval {
-            self.behind + 1
-        } else {
-            0
-        };
-        let behind = self.n >= 30 && self.behind >= 30;
-        let first = behind && !self.to_gpu;
-        self.to_gpu |= behind;
-        first
     }
 }
 
@@ -146,6 +124,7 @@ impl Downloads {
             decode_s: 0.0,
             n: 0,
             since: std::time::Instant::now(),
+            last: Timing::default(),
         })
     }
 
@@ -160,6 +139,7 @@ impl Downloads {
     }
 
     pub(super) fn take(&mut self, (seq, r, t): (u64, io::Result<Decoded>, Timing)) {
+        self.last = t;
         self.sum.download += t.download;
         self.sum.convert += t.convert;
         self.n += 1;

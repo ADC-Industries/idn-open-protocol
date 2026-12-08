@@ -33,6 +33,68 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [v0.4.9-Beta50] — 2026-12-08 (pre-release)
+
+Crates 0.4.9. Built on v0.4.9-Beta48: one internet port per site, direct links between
+machines on different networks, and a consolidation pass across the workspace. Not
+lab-run: lab 651–657, the Windows zip.
+
+### Changed (breaking)
+
+- **One internet port per site:** the door, UDP 29206 (IPv6, IPv4 too; `IDN_QUIC`
+  defaults to `[::]:29206`), carries the machine link, Voice's link and site media.
+  Ports 29205 (site link) and 29207 (Voice WebRTC) are gone: drop them from firewall
+  and compose files.
+- **Site link:** `sitelink.mode` is `off` or `remote`; `sitelink.address`,
+  `sitelink.port`, `idn link serve --port` and `idn link connect HOST` are gone (the
+  remote end reaches the site through its Node's relay). Removed from the library:
+  `link::{SiteListener, site_connect, relay_trust_to, site_ca_via}`; added:
+  `SiteConn::over` / `over_tcp` and `Handoff` (with `read_async`).
+- **Site Manager API:** remote access is one setting, `GET/PUT /api/remote-access`
+  (`quic_public`, `stun`, `portmap`, `ddns`, `tunnel`, `site_media`); tokens are never
+  given out (`token_set`), a token left out of a PUT is kept, and settings saved through
+  the API win over the environment. `GET /api/site` no longer carries `public_urls`,
+  `ddns`, `tunnel` or `reach`: read them from `/api/reach` (which gains `services` and
+  `site_media`) or `/api/remote-access`.
+- **MQTT logins:** one command, `POST /api/v1/mqtt_user {username, password}` or
+  `{username, remove: true}`; the `/api/mqtt-users` paths are gone; the status's
+  `mqtt.users` is shown to administrators only.
+- **Audit:** `/api/…` lines carry `at`, `peer` and `client`; user changes are action
+  `user` with `detail.action`; failures are recorded with `ok: false` and `error`.
+- **Tokens:** the API key's caller is `key:link` (was `api`); a host-issued control
+  token for a name that isn't a site user is an operator everywhere, never an
+  administrator; `host::Handle::verify_token` returns `SiteToken { claims, role }`.
+- **Programs:** the old program names (`idn-send`, `idn-recv` …) are gone, only
+  `idn send` etc.; helper programs no longer inherit `IDN_*` secrets.
+- **Switcher:** its screens go through the display service (which must be running),
+  named by the service's screen number or name.
+- **Voice:** WebRTC is gone (the hello has no `media`); a channel's `latency`,
+  `store_forward_s` and `jitter_*` set to `null` take its own value off;
+  `IDN_VOICE_HTTPS` defaults to `[::]:29203` and a bad value stops the start; public URLs
+  come live from the Site Manager (`IDN_PUBLIC_URLS` is no longer read by Voice).
+- **Files over the link:** a fetch of a changed version is answered status 4 with the
+  new version's bytes from 0 (§E.12.5), not an error.
+
+### Added
+
+- **Direct links:** sources on a far site come straight from their machine at full
+  quality when the path is fast enough (`sitelink.direct`, Mbit/s, default 100, or
+  `off`), falling back to the link's copy. New Node request `<direct_path/>`, link
+  messages `idn.direct.ask` / `offer` / `stun`.
+- **napi:** the event stream's hello carries `compat`.
+- **Doctor:** an `off_site` group; `Options.site` takes a `SiteSource`;
+  `idn-doctor --site-manager URL`.
+- **Shared code:** `idn_open_protocol::web::axum` (feature `axum`), `idn_common::paths`,
+  `idn_common::runtime`, `net::accept_or_wait`, `Backoff::set_max`, `mux::priority`.
+
+### Fixed
+
+- The Site Manager's store closes when the Site Manager stops (it stayed open).
+- DDNS and tunnel tokens survive a restart (kept in a private file).
+- Voice's QUIC on the door honours `idle_timeout_s`.
+- Windows mDNS announces on every network card.
+- Remote-control consent reads the unattended setting once, not on every input.
+
 ## [v0.4.9-Beta48] — 2026-12-07 (pre-release)
 
 Crates 0.4.9. Built on 0.4.8: looser dependency pins for embedders, the desk saved when

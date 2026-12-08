@@ -4,16 +4,19 @@
 //! console).
 
 use crate::hub::Who;
-use crate::model::{Access, Allowed, Channel, Kind, Settings, channel_name_error, valid_name};
-use crate::{User, Voice, web};
+use crate::model::{
+    Access, Allowed, Channel, Kind, Latency, Settings, channel_name_error, iem_source_error,
+    valid_name,
+};
+use crate::{User, Voice};
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::web::{PasswordChecks, SameSite, cookie, set_cookie};
+use idn_open_protocol::web::{PasswordChecks, SameSite, Sessions, cookie, set_cookie};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -29,19 +32,26 @@ const LOGIN_FOR: Duration = Duration::from_secs(12 * 3600);
 const LINK_FOR: Duration = Duration::from_secs(300);
 const COOKIE: &str = "idn_voice";
 
-/// A login: its user, the user's password stamp then ([`crate::Host::password_stamp`]) and
-/// when it signed in.
-type Login = (User, Option<u64>, Instant);
-
 /// Voice's own logins (its page's sign-in) and console links.
-#[derive(Default)]
 pub struct Logins {
-    /// Each login, by its token.
-    by_token: Mutex<HashMap<String, Login>>,
+    /// Each login: its user's name, the user and their password stamp when it signed in
+    /// ([`crate::Host::password_stamp`]); 12 hours from signing in, not kept going by use
+    /// (a login taken stayed one for ever while used, deep bug run 2026-11-09).
+    sessions: Sessions<(User, Option<u64>)>,
     links: Mutex<HashMap<String, (String, Instant)>>,
     /// Wrong passwords by address in the last minute (the Site Managers' own count: the
     /// check and the count in one step, deep bug run 2026-11-09).
     pub(crate) fails: idn_open_protocol::web::Logins,
+}
+
+impl Default for Logins {
+    fn default() -> Self {
+        Logins {
+            sessions: Sessions::with_payload(LOGIN_FOR),
+            links: Mutex::default(),
+            fails: Default::default(),
+        }
+    }
 }
 
 /// Passwords checked at once (Argon2: each a few tens of MB and a core for a while): the
@@ -58,28 +68,17 @@ fn token() -> String {
 impl Logins {
     /// A login of `u`, whose password stamp is `stamp` now.
     fn create(&self, u: User, stamp: Option<u64>) -> String {
-        let t = token();
-        let mut m = self.by_token.lock_ok();
-        m.retain(|_, (_, _, at)| at.elapsed() < LOGIN_FOR);
-        m.insert(t.clone(), (u, stamp, Instant::now()));
-        t
+        let name = u.name.clone();
+        self.sessions.create_with(&name, (u, stamp))
     }
 
-    /// The login's user, while it lasts: 12 hours from signing in, not kept going by use
-    /// (a login taken stayed one for ever while used, deep bug run 2026-11-09).
-    /// ... and its password stamp from signing in.
+    /// The login's user, while it lasts, and its password stamp from signing in.
     fn user(&self, t: &str) -> Option<(User, Option<u64>)> {
-        let mut m = self.by_token.lock_ok();
-        let e = m.get(t)?;
-        if e.2.elapsed() >= LOGIN_FOR {
-            m.remove(t);
-            return None;
-        }
-        Some((e.0.clone(), e.1))
+        self.sessions.get(Some(t)).map(|(_, p)| p)
     }
 
     fn remove(&self, t: &str) {
-        self.by_token.lock_ok().remove(t);
+        self.sessions.end(Some(t));
     }
 }
 
@@ -101,9 +100,7 @@ pub(crate) fn safe_for_handsets(v: &Voice, headers: &HeaderMap, peer: IpAddr, tl
 /// 2026-12-02: some answers believed `X-Forwarded-Proto` from anyone).
 pub(crate) fn came_by_https(v: &Voice, headers: &HeaderMap, peer: IpAddr, tls: bool) -> bool {
     let host = &v.hub.host;
-    idn_open_protocol::web::Headers::came_by_https(headers, peer, tls, |p| {
-        host.trusted_proxy(p)
-    })
+    idn_open_protocol::web::Headers::came_by_https(headers, peer, tls, |p| host.trusted_proxy(p))
 }
 
 /// Whether the request says it came by HTTPS, from anyone: only for what a "yes" can
@@ -154,6 +151,15 @@ fn user_of(v: &Voice, headers: &HeaderMap) -> Option<User> {
     own.or_else(|| v.hub.host.session_user(headers))
 }
 
+/// The site user a request's `Authorization: Bearer` site token for Voice signs in
+/// ([`crate::Host::site_token`]), with the token. Another bearer (a handset's
+/// credential, the Site Manager's own API key, also an `idn1.` token) is not one.
+pub(crate) fn site_token_user(v: &Voice, headers: &HeaderMap) -> Option<(String, User)> {
+    let t = idn_open_protocol::web::bearer(headers).filter(|t| crate::is_site_token(t))?;
+    let u = v.hub.host.site_token(t)?;
+    Some((t.to_owned(), u))
+}
+
 /// A change asked for by the page itself or a program: the page's own header (another
 /// site's page can't send it without asking first, and isn't allowed to), or a bearer
 /// token. Voice's cookie is enough for nothing that changes something.
@@ -176,52 +182,10 @@ pub(crate) fn who_of(u: &User) -> Who {
     }
 }
 
-/// An error answer: `{"ok": false, "error": why}` as JSON with `status`, the one error
-/// format of every IDN program's HTTP API (`web::Response::json_err`; since 2026-12-02).
-pub(crate) fn err(status: StatusCode, why: impl ToString) -> Response {
-    (status, Json(json!({"ok": false, "error": why.to_string()}))).into_response()
-}
-
-/// The framework's own refusals (a body that isn't the JSON asked for, a bad path or
-/// query, a method not allowed, a body too large) in the one error format: an axum
-/// `map_response` layer for every router of both Site Managers' axum servers (lab 609(e):
-/// they were `text/plain`). Answers that already have a body type other than plain text
-/// are left alone; other headers (`Allow`) are kept.
-pub async fn json_errors(r: Response) -> Response {
-    let status = r.status();
-    if !(status.is_client_error() || status.is_server_error()) {
-        return r;
-    }
-    let plain = r
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .is_none_or(|v| v.as_bytes().starts_with(b"text/plain"));
-    // A compressed body can't be read as text: left as it is.
-    if !plain || r.headers().contains_key(header::CONTENT_ENCODING) {
-        return r;
-    }
-    let (parts, body) = r.into_parts();
-    let text = axum::body::to_bytes(body, 64 * 1024).await.unwrap_or_default();
-    let mut why = String::from_utf8_lossy(&text).trim().to_owned();
-    if why.is_empty() {
-        why = status.canonical_reason().unwrap_or("refused").to_owned();
-    }
-    let mut out = err(status, why);
-    for (k, v) in &parts.headers {
-        // The headers that describe the old body don't describe the new one.
-        let about_body = [
-            header::CONTENT_TYPE,
-            header::CONTENT_LENGTH,
-            header::CONTENT_RANGE,
-            header::TRANSFER_ENCODING,
-            header::ETAG,
-        ];
-        if !about_body.contains(k) {
-            out.headers_mut().append(k.clone(), v.clone());
-        }
-    }
-    out
-}
+// The one error format and the refusals layer: idn-open-protocol's, shared by every
+// axum server.
+pub(crate) use idn_open_protocol::web::axum::err;
+pub use idn_open_protocol::web::axum::json_errors;
 
 fn denied(why: &str) -> Response {
     err(StatusCode::FORBIDDEN, why)
@@ -241,23 +205,7 @@ fn admin(v: &Voice, h: &HeaderMap) -> Result<User, Response> {
 }
 
 pub fn router(v: Voice) -> Router {
-    let pages = v.cfg.pages;
     let r = Router::new();
-    // The web client (VoiceConfig::pages).
-    let r = if pages {
-        r.route("/", get(page))
-            .route(
-                "/app.js",
-                get(|| async { asset("text/javascript; charset=utf-8", web::APP_JS) }),
-            )
-            .route(
-                "/app.css",
-                get(|| async { asset("text/css; charset=utf-8", web::APP_CSS) }),
-            )
-            .route("/qr", get(qr))
-    } else {
-        r
-    };
     let r = handsets::routes(r);
     r.route("/ws", get(ws))
         .route("/api/login", post(login))
@@ -275,58 +223,6 @@ pub fn router(v: Voice) -> Router {
         .route("/api/status", get(status))
         .layer(axum::middleware::map_response(json_errors))
         .with_state(v)
-}
-
-fn asset(kind: &'static str, body: &'static str) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, kind),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        body,
-    )
-        .into_response()
-}
-
-async fn page(State(v): State<Voice>) -> Response {
-    let html = web::INDEX_HTML.replace("{{BASE}}", &v.cfg.base);
-    (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        html,
-    )
-        .into_response()
-}
-
-#[derive(Deserialize)]
-struct QrQuery {
-    channel: u32,
-}
-
-/// A QR code (SVG) to the page with a channel picked: printed or shown for guests.
-async fn qr(
-    State(v): State<Voice>,
-    headers: HeaderMap,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    tls: Option<axum::Extension<OverTls>>,
-    Query(q): Query<QrQuery>,
-) -> Response {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .map(str::trim)
-        .filter(|h| !h.is_empty() && !h.chars().any(|c| c.is_whitespace() || c == '/'))
-        .unwrap_or("localhost");
-    // The scheme is ours to say, never a header's text (consistency round 2026-12-02).
-    let scheme = if says_https(&headers, peer.ip(), tls.is_some()) {
-        "https"
-    } else {
-        "http"
-    };
-    let url = format!("{scheme}://{host}{}/?channel={}", v.cfg.base, q.channel);
-    ([(header::CONTENT_TYPE, "image/svg+xml")], web::qr_svg(&url)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -375,6 +271,18 @@ async fn ws(
                     "not an enrolled handset (revoked, or enrolled again)",
                 );
             }
+        }
+    } else if let Some((t, u)) = site_token_user(&v, &headers) {
+        // A Site Manager site token for Voice (an app's, `app:voice`): that site user,
+        // checked again while the session lasts. An app, not a page: a browser can't set
+        // this header on a WebSocket, so no Origin to check. As a handset's credential:
+        // never over plain HTTP on the network (a token in the clear, replayable).
+        if !safe_for_handsets(&v, &headers, peer_ip, tls.is_some()) {
+            return needs_https(&v);
+        }
+        Who {
+            site_token: Some(crate::hub::SiteToken(t)),
+            ..who_of(&u)
         }
     } else if let Some(u) = user_of(&v, &headers) {
         // A signed-in browser's socket only from this server's own page (another site's
@@ -460,7 +368,9 @@ async fn login(
         // (Counted as it was tried.)
         Err(crate::LoginRefused::Wrong) => return denied("wrong name or password"),
     };
-    let t = v.logins.create(u.clone(), v.hub.host.password_stamp(&u.name));
+    let t = v
+        .logins
+        .create(u.clone(), v.hub.host.password_stamp(&u.name));
     v.hub
         .host
         .audit(&u.name, "voice.login", json!({"address": ip.to_string()}));
@@ -576,9 +486,25 @@ struct ChannelBody {
     /// Its own store-and-forward window (s) and jitter advice (ms): a number sets it,
     /// `null` takes it off (the site's then), left out keeps it (the web client's
     /// channel form doesn't send them).
+    #[serde(default, deserialize_with = "given")]
     store_forward_s: Option<Value>,
+    #[serde(default, deserialize_with = "given")]
     jitter_start_ms: Option<Value>,
+    #[serde(default, deserialize_with = "given")]
     jitter_max_ms: Option<Value>,
+    /// Its own latency mode (§V.8): `standard`, `low` or `datagram` sets it, `null` takes
+    /// it off (the site's then), left out keeps it.
+    #[serde(default, deserialize_with = "given")]
+    latency: Option<Value>,
+    /// A talkback channel (full-duplex Walkie only): members talk, don't hear each
+    /// other. Left out: kept as it was (off for a new channel).
+    talkback: Option<bool>,
+}
+
+/// A field that was given, `null` included (`Some(Value::Null)`); left out: `None` (by
+/// `default`). Plain `Option<Value>` reads a `null` as left out.
+fn given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 /// A channel override as given (see `ChannelBody`): `Ok(new value)`.
@@ -630,8 +556,9 @@ async fn channel_put(
     }
     let kind = match b.kind.as_str() {
         "iem" => {
-            if b.source.trim().is_empty() {
-                return bad("an IEM channel needs its source");
+            // (`SOURCE|ch=N`: its channels N and N+1.)
+            if let Some(why) = iem_source_error(&b.source) {
+                return bad(why);
             }
             Kind::Iem {
                 source: b.source.trim().to_owned(),
@@ -668,18 +595,36 @@ async fn channel_put(
         _ => return bad("access: guest, open, password or auth"),
     };
     let iem = matches!(kind, Kind::Iem { .. });
+    let talkback = b
+        .talkback
+        .unwrap_or_else(|| old.is_some_and(|c| c.talkback));
+    let latency = match &b.latency {
+        None => old.and_then(|c| c.latency),
+        Some(Value::Null) => None,
+        Some(v) => match v
+            .as_str()
+            .and_then(|n| serde_json::from_value::<Latency>(json!(n)).ok())
+        {
+            Some(l) => Some(l),
+            None => return bad("latency: standard, low, datagram or null"),
+        },
+    };
     let mut c = Channel {
         id: b.id,
         name,
         description: b.description.chars().take(500).collect(),
         kind,
         access,
-        record: b.record.unwrap_or(!iem),
+        // (A talkback channel is not recorded unless asked: it is the desk's to hear.)
+        record: b.record.unwrap_or(!iem && !talkback),
         talk_source: Some(b.talk_source.trim().to_owned()).filter(|s| !s.is_empty() && !iem),
-        as_source: b.as_source,
+        // A talkback channel is heard through its IDN source: always one.
+        as_source: b.as_source || talkback,
         store_forward_s: None,
         jitter_start_ms: None,
         jitter_max_ms: None,
+        latency,
+        talkback,
     };
     let o = |g: &Option<Value>, f: fn(&Channel) -> Option<u32>, n: &str| {
         override_of(g, old.and_then(f), n)
@@ -756,7 +701,7 @@ async fn settings_get(State(v): State<Voice>, headers: HeaderMap) -> Response {
     // (`quic`: where Voice over IDN's link is offered, §V.14; `null` where it isn't.)
     Json(json!({
         "settings": v.hub.settings(), "users": users,
-        "webrtc": v.rtc.as_ref().map(|r| r.port), "quic": v.hub.link_offer(),
+        "quic": v.hub.link_offer(),
     }))
     .into_response()
 }
@@ -967,14 +912,7 @@ async fn link_open(
             .same_site(same_site)
             .to_string(),
     )];
-    // To the web client when it is served here; without pages (the
-    // client is the host program's) `{base}/` has no route: signed in, said
-    // as JSON (bug run O).
-    if v.cfg.pages {
-        (cookie, Redirect::to(&format!("{}/", v.cfg.base))).into_response()
-    } else {
-        (cookie, Json(json!({"ok": true, "user": name}))).into_response()
-    }
+    (cookie, Json(json!({"ok": true, "user": name}))).into_response()
 }
 
 #[cfg(test)]
@@ -998,7 +936,9 @@ mod error_format_tests {
             assert_eq!(v, json!({"ok": false, "error": "Failed to deserialize"}));
             // An empty 405 keeps its Allow and gets the status's reason.
             let mut empty = StatusCode::METHOD_NOT_ALLOWED.into_response();
-            empty.headers_mut().insert(header::ALLOW, "GET".parse().unwrap());
+            empty
+                .headers_mut()
+                .insert(header::ALLOW, "GET".parse().unwrap());
             let r = json_errors(empty).await;
             assert_eq!(r.headers()[header::ALLOW], "GET");
             let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
@@ -1009,7 +949,10 @@ mod error_format_tests {
             // Our own JSON error and a success: untouched.
             let r = json_errors(err(StatusCode::UNAUTHORIZED, "sign in")).await;
             let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
-            assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["error"], "sign in");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&b).unwrap()["error"],
+                "sign in"
+            );
             let ok = json_errors("hello".into_response()).await;
             assert_eq!(ok.status(), StatusCode::OK);
         });

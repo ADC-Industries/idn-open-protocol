@@ -8,6 +8,7 @@
 //! plugin; the cost is one block (2 ms) of latency, which the desk compensates for every
 //! channel alike.
 
+use idn_common::supervisor::spawn_owned;
 use idn_common::sync::LockOk as _;
 pub mod protocol;
 
@@ -102,14 +103,15 @@ pub fn scan(program: &Path, extra: &[String]) -> Result<Value, String> {
     // Listed already, or broken: left out when the scan starts again.
     let mut skip: Vec<String> = Vec::new();
     loop {
-        let mut child = Command::new(program)
-            .arg("--scan")
-            .args(extra)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| format!("{}: {e}", program.display()))?;
+        let mut child = spawn_owned(
+            Command::new(program)
+                .arg("--scan")
+                .args(extra)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit()),
+        )
+        .map_err(|e| format!("{}: {e}", program.display()))?;
         {
             let mut w = child.stdin.take().expect("piped");
             let list: String = skip.iter().map(|s| format!("{s}\n")).collect();
@@ -179,21 +181,13 @@ pub fn scan(program: &Path, extra: &[String]) -> Result<Value, String> {
     }
 }
 
-/// The helper program next to this one (`idn-plugin-host`, `.exe` on Windows), or
+/// The helper program (`idn-plugin-host`, `.exe` on Windows) in IDN's programs folder, or
 /// `IDN_PLUGIN_HOST`.
 pub fn default_host_program() -> PathBuf {
     if let Some(p) = idn_common::switches::value("IDN_PLUGIN_HOST") {
         return p.into();
     }
-    let name = if cfg!(windows) {
-        "idn-plugin-host.exe"
-    } else {
-        "idn-plugin-host"
-    };
-    std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join(name)))
-        .unwrap_or_else(|| name.into())
+    idn_common::paths::program_or_name("idn-plugin-host")
 }
 
 /// A running plugin host.
@@ -231,12 +225,14 @@ fn keep(results: &Results, seq: u64, chains: Vec<ChainAudio>) {
 impl Host {
     /// Starts the helper program `program`.
     pub fn spawn(program: &Path) -> io::Result<Host> {
-        let mut child = Command::new(program)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", program.display())))?;
+        // (Ends with this process, a crash included: its input closing ends it too.)
+        let mut child = spawn_owned(
+            Command::new(program)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit()),
+        )
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", program.display())))?;
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let alive = Arc::new(AtomicBool::new(true));

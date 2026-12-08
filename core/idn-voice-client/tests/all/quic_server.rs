@@ -1,4 +1,4 @@
-//! Against Voice's own QUIC listener (`idn-voice/1` on the link, `Voice::serve_link`):
+//! Against Voice's QUIC (`idn-voice/1` on a door, `Voice::serve_link`):
 //! built beside this crate by another session (2026-11-26), so behind the feature
 //! `quic-server-tests` until both have compiled together:
 //! `cargo nextest run -p idn-voice-client --features quic-server-tests`.
@@ -9,6 +9,7 @@ use idn_common::sync::LockOk as _;
 use idn_open_protocol::link::LinkConfig;
 use idn_voice_client::{Event, Transport};
 use serde_json::json;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -18,12 +19,20 @@ const S5: Duration = Duration::from_secs(5);
 /// stops).
 fn link_listener(srv: &Server) -> idn_voice::VoiceLink {
     let _in = srv.rt.enter();
-    srv.voice
-        .serve_link(
+    let id = LinkConfig::ephemeral().identity;
+    let certs = id
+        .certified(&idn_open_protocol::secure::crypto_provider())
+        .unwrap();
+    let pin = idn_open_protocol::hash::sha256_hex(id.cert_der());
+    let door = Arc::new(
+        idn_nat::door::Door::bind(
             "127.0.0.1:0".parse().unwrap(),
-            &LinkConfig::ephemeral(),
-            srv.rt.handle(),
+            idn_nat::door::DoorLimits::default(),
         )
+        .unwrap(),
+    );
+    srv.voice
+        .serve_link(&door, certs, &pin, srv.rt.handle())
         .unwrap()
 }
 
@@ -240,4 +249,68 @@ fn quic_turned_off_moves_the_session_to_the_websocket_and_on_again_back() {
     assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
     assert_eq!(c.transport(), Some(Transport::Quic));
     c.close();
+}
+
+/// A `datagram` site: a handset on QUIC sends its talk as datagrams (once the server
+/// confirmed the start: `talking` on with its `n`) and gets the other's as datagrams;
+/// both hear all of it.
+#[test]
+fn a_datagram_site_carries_talk_as_datagrams_both_ways() {
+    let srv = Server::start();
+    let (st, _, v) = srv.http(
+        "POST",
+        "/voice/api/settings",
+        &json!({"latency": "datagram"}),
+    );
+    assert_eq!(st, 200, "{v}");
+    let crew = srv.channel("Crew");
+    let _link = link_listener(&srv);
+    let qa = srv.provision("Truck 1");
+    let mut extra = quic_of(&qa);
+    extra["transport"] = json!("quic");
+    let (q, qe) = client(&qa, extra);
+    let qb = srv.provision("Truck 2");
+    let mut extra = quic_of(&qb);
+    extra["transport"] = json!("quic");
+    let (r, re) = client(&qb, extra);
+    for ev in [&qe, &re] {
+        ev.wait("on QUIC", 0, S5, |e| {
+            matches!(e, Event::Connected(Transport::Quic))
+        });
+        let (_, _, hello) = ev.hello(0);
+        assert_eq!(hello["latency"], "datagram", "{hello}");
+    }
+    q.join(crew, None);
+    r.join(crew, None);
+    for ev in [&qe, &re] {
+        ev.wait(
+            "joined",
+            0,
+            S5,
+            |e| matches!(e, Event::Joined { channel, .. } if *channel == crew),
+        );
+    }
+    for (talker, tev, listener) in [(&q, &qe, &r), (&r, &re, &q)] {
+        let ear = Ear::start(listener.clone());
+        let n = tev.all().len();
+        let before = listener.stats();
+        talker.talk_start(crew);
+        tev.wait("talk on", n, S5, |e| {
+            matches!(e, Event::Talk { on: true, .. })
+        });
+        speak(talker, 600);
+        talker.talk_stop();
+        std::thread::sleep(Duration::from_millis(600));
+        let loud = block_rms(&ear.samples())
+            .iter()
+            .filter(|&&r| r > 0.1)
+            .count();
+        assert!(loud >= 25, "{loud} loud blocks for 30 sent");
+        let (t, l) = (talker.stats(), listener.stats());
+        // 60 packets of 10 ms; the first few may go on the stream before `talking` on.
+        assert!(t.datagrams_out >= 50, "{t:?}");
+        assert!(l.datagrams_in - before.datagrams_in >= 50, "{l:?}");
+        // (Loopback: in order; the switch from the stream may put one or two late.)
+        assert!(l.lost + l.late + l.duplicates <= 3, "{l:?}");
+    }
 }

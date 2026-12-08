@@ -388,10 +388,14 @@ impl Frame {
     }
 }
 
-/// Audio of any format, rate and layout to planar float stereo at 48 kHz.
+/// Audio of any format, rate and layout to float at a chosen rate and channel count
+/// (swresample): interleaved ([`Resampler::interleaved`], a media file's sound), or planar
+/// stereo at 48 kHz ([`Resampler::run`], the player and ingest). A mono source goes whole
+/// into each channel (FFmpeg's own rule puts it 3 dB down into left and right).
 pub struct Resampler {
     ctx: *mut ff::SwrContext,
-    key: (c_int, c_int, c_int),
+    /// The input's format, rate and channel count; the output's rate and channel count.
+    key: (c_int, c_int, c_int, u32, usize),
 }
 
 // SAFETY: the context is its own, used through &mut access only.
@@ -399,7 +403,7 @@ unsafe impl Send for Resampler {}
 
 impl Drop for Resampler {
     fn drop(&mut self) {
-        // SAFETY: the context made in `run`, freed once.
+        // SAFETY: the context made in `interleaved`, freed once.
         unsafe { ff::swr_free(&mut self.ctx) };
     }
 }
@@ -407,22 +411,45 @@ impl Drop for Resampler {
 impl Resampler {
     /// Converts a decoded audio frame: two channels of samples at 48 kHz.
     pub fn run(this: &mut Option<Resampler>, f: FrameRef) -> io::Result<[Vec<f32>; 2]> {
-        // SAFETY: a FrameRef points at a live audio frame; the resampler is ours (freed in Drop);
-        // the sample format is checked (`sample_fmt`); swr reads the frame's nb_samples and
-        // writes at most `max` into ours.
+        let all = Resampler::interleaved(this, Some((f, 0)), 48_000, 2)?;
+        let (l, r) = all.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).unzip();
+        Ok([l, r])
+    }
+
+    /// `f` resampled to interleaved float at `rate` and `channels`, less its first `skip`
+    /// samples; `None`: the samples the resampler still holds (at the end).
+    pub fn interleaved(
+        this: &mut Option<Resampler>,
+        f: Option<(FrameRef, usize)>,
+        rate: u32,
+        channels: usize,
+    ) -> io::Result<Vec<f32>> {
+        let Some((f, skip)) = f else {
+            return Ok(this.as_ref().map(|r| r.flush(channels)).unwrap_or_default());
+        };
+        // SAFETY: `f` is a live audio frame; the context is ours; swr writes at most `max`
+        // frames of `channels` interleaved floats into `out`.
         unsafe {
             let fr = &*f.0;
-            let key = (fr.format, fr.sample_rate, fr.ch_layout.nb_channels);
+            let key = (
+                fr.format,
+                fr.sample_rate,
+                fr.ch_layout.nb_channels,
+                rate,
+                channels,
+            );
             if this.as_ref().is_none_or(|r| r.key != key) {
+                // (The old context freed first, as a new one replaces it.)
+                *this = None;
                 let mut ctx = ptr::null_mut();
                 let mut out_layout: ff::AVChannelLayout = std::mem::zeroed();
-                ff::av_channel_layout_default(&mut out_layout, 2);
+                ff::av_channel_layout_default(&mut out_layout, channels as c_int);
                 check(
                     ff::swr_alloc_set_opts2(
                         &mut ctx,
                         &out_layout,
-                        ff::AVSampleFormat::AV_SAMPLE_FMT_FLTP,
-                        48_000,
+                        ff::AVSampleFormat::AV_SAMPLE_FMT_FLT,
+                        rate as c_int,
                         &fr.ch_layout,
                         super::sample_fmt(fr.format),
                         fr.sample_rate,
@@ -431,32 +458,79 @@ impl Resampler {
                     ),
                     "resampler",
                 )?;
+                // Mono to more channels: the one channel copied whole into each.
+                if fr.ch_layout.nb_channels == 1 && channels > 1 {
+                    let whole = vec![1.0f64; channels];
+                    if let Err(e) = check(
+                        ff::swr_set_matrix(ctx, whole.as_ptr(), 1),
+                        "resampler matrix",
+                    ) {
+                        ff::swr_free(&mut ctx);
+                        return Err(e);
+                    }
+                }
                 if let Err(e) = check(ff::swr_init(ctx), "resampler") {
                     ff::swr_free(&mut ctx);
                     return Err(e);
                 }
                 *this = Some(Resampler { ctx, key });
             }
-            let r = this.as_ref().unwrap();
-            let max = (fr.nb_samples as i64 * 48_000 / fr.sample_rate.max(1) as i64 + 256) as usize;
-            let mut out = [vec![0f32; max], vec![0f32; max]];
-            let mut outp = [
-                out[0].as_mut_ptr() as *mut u8,
-                out[1].as_mut_ptr() as *mut u8,
-            ];
+            let r = this.as_ref().expect("made above");
+            let max = (fr.nb_samples as i64 * i64::from(rate) / i64::from(fr.sample_rate.max(1))
+                + 256) as usize;
+            let mut out = vec![0f32; max * channels];
+            let mut outp = [out.as_mut_ptr() as *mut u8];
+            // The input from sample `skip` on: each plane's start moved on (one plane holds
+            // every channel in a packed format).
+            let skip = skip.min(fr.nb_samples.max(0) as usize);
+            let fmt = super::sample_fmt(fr.format);
+            let planar = ff::av_sample_fmt_is_planar(fmt) != 0;
+            let planes = if planar {
+                fr.ch_layout.nb_channels.max(1) as usize
+            } else {
+                1
+            };
+            let step = ff::av_get_bytes_per_sample(fmt).max(0) as usize
+                * if planar {
+                    1
+                } else {
+                    fr.ch_layout.nb_channels.max(1) as usize
+                };
+            let input: Vec<*const u8> = (0..planes)
+                .map(|p| (*fr.extended_data.add(p) as *const u8).add(skip * step))
+                .collect();
             let n = check(
                 ff::swr_convert(
                     r.ctx,
                     outp.as_mut_ptr(),
                     max as c_int,
-                    fr.extended_data as *mut *const u8,
-                    fr.nb_samples,
+                    input.as_ptr() as *mut *const u8,
+                    fr.nb_samples - skip as c_int,
                 ),
                 "resampling",
             )? as usize;
-            out[0].truncate(n);
-            out[1].truncate(n);
+            out.truncate(n * channels);
             Ok(out)
+        }
+    }
+
+    /// What the resampler holds back (its filter's last samples), drained.
+    fn flush(&self, channels: usize) -> Vec<f32> {
+        // SAFETY: our context; swr writes at most `max` frames of `channels` interleaved
+        // floats into `out`; a null input drains it.
+        unsafe {
+            let max = (ff::swr_get_out_samples(self.ctx, 0).max(0) + 64) as usize;
+            let mut out = vec![0f32; max * channels];
+            let mut outp = [out.as_mut_ptr() as *mut u8];
+            let n = ff::swr_convert(
+                self.ctx,
+                outp.as_mut_ptr(),
+                max as c_int,
+                ptr::null_mut(),
+                0,
+            );
+            out.truncate(n.max(0) as usize * channels);
+            out
         }
     }
 }

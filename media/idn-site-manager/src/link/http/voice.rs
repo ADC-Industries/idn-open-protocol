@@ -13,9 +13,8 @@ pub(crate) fn hooks(
     key: Arc<String>,
 ) -> (crate::voice::Caller, crate::voice::Audit) {
     let weak = sm.downgrade();
-    let caller: crate::voice::Caller = Arc::new(move |h: &axum::http::HeaderMap| {
-        super::caller(&weak.upgrade()?, &key, h)
-    });
+    let caller: crate::voice::Caller =
+        Arc::new(move |h: &axum::http::HeaderMap| super::caller(&weak.upgrade()?, &key, h));
     let weak = sm.downgrade();
     let audit: crate::voice::Audit =
         Arc::new(move |who: &str, action: &str, detail: serde_json::Value| {
@@ -33,6 +32,7 @@ pub(super) fn start(app: &App) -> Option<axum::Router> {
     let running = crate::voice::start(crate::voice::Parts {
         dir: sm.data_dir().to_owned(),
         users: sm.site_users().clone(),
+        authority: sm.authority().clone(),
         logins: Arc::new(idn_open_protocol::web::Logins::default()),
         broker: Some(sm.broker().clone()),
         backend: Some(sm.backend().clone()),
@@ -41,6 +41,11 @@ pub(super) fn start(app: &App) -> Option<axum::Router> {
         audit,
         trust: app.trust.clone(),
         api_port: None,
+        door: sm.door(),
+        public_urls: Some({
+            let w = sm.downgrade();
+            Arc::new(move || w.upgrade().map(|sm| sm.public_urls()).unwrap_or_default())
+        }),
     })?;
     let routes = running.router();
     sm.hold_voice(running);

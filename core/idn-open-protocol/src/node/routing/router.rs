@@ -28,6 +28,94 @@ pub enum RouterEvent<'a> {
         /// How long, and whether to beep.
         identify: crate::ext::Identify,
     },
+    /// A metadata message from a routed transmitter (an XML element: IDN Voice's
+    /// `<idn_talkers>`, idn-extensions.md §E.30, or any other the transmitter sends).
+    /// Called on the transmitter's lane thread under the callback lock that every event
+    /// shares: the handler must not block. At most [`METADATA_PER_SECOND`] a second per
+    /// transmitter, and none longer than [`METADATA_MOST`] bytes (longer ones dropped).
+    /// One over the rate isn't lost for good: the latest of each element name held back
+    /// is passed on as soon as the second has room (an older one of that name superseded),
+    /// so the last word on each (who talks now) always arrives.
+    Metadata {
+        /// The transmitter (`HOST (name)`).
+        tx: &'a str,
+        /// The message as sent.
+        xml: &'a str,
+    },
+}
+
+/// The most metadata messages a [`Router`] passes on from one transmitter in a second.
+pub const METADATA_PER_SECOND: usize = 4;
+
+/// The longest metadata message a [`Router`] passes on, in bytes.
+pub const METADATA_MOST: usize = 4096;
+
+/// Element names whose latest message a [`MetadataLimit`] holds back at most; past it
+/// the oldest held goes.
+const METADATA_HELD: usize = 8;
+
+/// What a transmitter's metadata may still pass: [`METADATA_PER_SECOND`] in any second,
+/// none longer than [`METADATA_MOST`]; one over the rate held back (the latest of its
+/// element name) and passed on once there is room ([`MetadataLimit::due`]).
+#[derive(Default)]
+pub(super) struct MetadataLimit {
+    /// When the ones passed in the last second were.
+    passed: std::collections::VecDeque<std::time::Instant>,
+    /// Held back over the rate, oldest first: (element name, message).
+    held: Vec<(String, String)>,
+}
+
+/// A message's element name (`<idn_talkers …>` → `idn_talkers`).
+fn element_name(xml: &str) -> &str {
+    let s = xml.trim_start().strip_prefix('<').unwrap_or("");
+    let end = s
+        .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
+        .unwrap_or(s.len());
+    &s[..end]
+}
+
+impl MetadataLimit {
+    /// Room in the second up to `now`.
+    fn room(&mut self, now: std::time::Instant) -> bool {
+        while self
+            .passed
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= Duration::from_secs(1))
+        {
+            self.passed.pop_front();
+        }
+        self.passed.len() < METADATA_PER_SECOND
+    }
+
+    /// Whether `xml`, arriving at `now`, is passed on now (counted if so). Over the rate
+    /// it is held back instead, in place of an older one of its element name.
+    pub(super) fn pass(&mut self, now: std::time::Instant, xml: &str) -> bool {
+        if xml.len() > METADATA_MOST {
+            return false;
+        }
+        let name = element_name(xml);
+        // (One held of an element name this one supersedes, passed now or held.)
+        self.held.retain(|(n, _)| n != name);
+        if !self.room(now) {
+            if self.held.len() >= METADATA_HELD {
+                self.held.remove(0);
+            }
+            self.held.push((name.to_owned(), xml.to_owned()));
+            return false;
+        }
+        self.passed.push_back(now);
+        true
+    }
+
+    /// A message held back that may pass at `now` (counted), oldest first; ask again until
+    /// `None`.
+    pub(super) fn due(&mut self, now: std::time::Instant) -> Option<String> {
+        if self.held.is_empty() || !self.room(now) {
+            return None;
+        }
+        self.passed.push_back(now);
+        Some(self.held.remove(0).1)
+    }
 }
 
 /// A block of sound from one transmitter, with where its channels go.
@@ -367,6 +455,8 @@ fn open_lane(
                 let mut path = idn_common::net::Path::Unknown;
                 // When an identify request was last passed on: at most one a second.
                 let mut identify_at: Option<std::time::Instant> = None;
+                // The transmitter's metadata passed on, within its limits.
+                let mut metadata = MetadataLimit::default();
                 while !stop.load(Ordering::Relaxed) {
                     // (And on this machine or a wire, where adapting lanes run small buffers
                     // too: R.30 step 4.)
@@ -393,6 +483,10 @@ fn open_lane(
                             if identify.tone { ", tone" } else { "" }
                         ));
                         (cb.lock_ok())(RouterEvent::Identify { tx: &tx, identify });
+                    }
+                    // Metadata held back over the rate, once the second has room.
+                    while let Some(xml) = metadata.due(std::time::Instant::now()) {
+                        (cb.lock_ok())(RouterEvent::Metadata { tx: &tx, xml: &xml });
                     }
                     match input.recv(Duration::from_millis(100)) {
                         Some(InputEvent::Audio(a)) => {
@@ -473,6 +567,11 @@ fn open_lane(
                                         .filter(|&ms| ms > 0),
                                     path,
                                 }));
+                            }
+                        }
+                        Some(InputEvent::Metadata { xml, .. }) => {
+                            if metadata.pass(std::time::Instant::now(), &xml) {
+                                (cb.lock_ok())(RouterEvent::Metadata { tx: &tx, xml: &xml });
                             }
                         }
                         Some(InputEvent::State(ConnectionState::Lost(_))) => {

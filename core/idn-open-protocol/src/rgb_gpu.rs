@@ -8,6 +8,46 @@ use crate::color::ColorConfig;
 use crate::gpu::{Buffers, GpuHandIn, GpuPicture, PlaneAt, Staging, slot_layout};
 use std::io;
 
+/// The fixed-point RGB to Y'CbCr arithmetic of [`crate::color::bgra_to_planes`] in WGSL,
+/// for every conversion on the GPU (this one, and pictures a desktop or a decoder left on
+/// the GPU), so the same screen gives the same samples whichever way it went:
+///
+/// - `ycc_luma(k, c, lim)`: `k` the luma row of [`ycc_terms`] (three terms ×65536 and the
+///   offset), `c` a pixel's R, G, B (0–255, in the terms' order), `lim` the range;
+/// - `ycc_chroma(k, s, lim)`: `k` the Cb or Cr row, `s` the sum of the two pixels a
+///   4:2:2 sample stands for (a lone last pixel added to itself).
+pub const YCC_WGSL: &str = r#"
+fn ycc_luma(k: vec4<i32>, c: vec3<i32>, lim: vec4<i32>) -> u32 {
+    let v = ((k.x * c.x + k.y * c.y + k.z * c.z + 32768) >> 16u) + k.w;
+    return u32(clamp(v, lim.x, lim.y));
+}
+fn ycc_chroma(k: vec4<i32>, s: vec3<i32>, lim: vec4<i32>) -> u32 {
+    let v = ((k.x * s.x + k.y * s.y + k.z * s.z + 65536) >> 17u) + 128;
+    return u32(clamp(v, lim.z, lim.w));
+}
+"#;
+
+/// The terms [`YCC_WGSL`] takes for `cfg`, as four `vec4<i32>` in order: luma (three
+/// terms and the offset), Cb, Cr (three terms each, then 0) and the range (Y's lowest
+/// and highest, then the chroma's). `bgr`: the pixel's values come B, G, R.
+pub fn ycc_terms(cfg: &ColorConfig, bgr: bool) -> [i32; 16] {
+    let mut k = crate::color::coeffs(cfg);
+    if bgr {
+        for row in [&mut k.y, &mut k.cb, &mut k.cr] {
+            row.swap(0, 2);
+        }
+    }
+    let lim = if cfg.limited {
+        [16, 235, 16, 240]
+    } else {
+        [0, 255, 0, 255]
+    };
+    [
+        k.y[0], k.y[1], k.y[2], k.y_off, k.cb[0], k.cb[1], k.cb[2], 0, k.cr[0], k.cr[1], k.cr[2],
+        0, lim[0], lim[1], lim[2], lim[3],
+    ]
+}
+
 const WGSL: &str = r#"
 struct P {
     w: u32, h: u32, stride: u32, y_off: u32,
@@ -25,19 +65,7 @@ fn px(x: u32, y: u32) -> vec3<i32> {
 }
 
 fn luma(c: vec3<i32>) -> u32 {
-    let v = ((p.ky.x * c.x + p.ky.y * c.y + p.ky.z * c.z + 32768) >> 16u) + p.ky.w;
-    return u32(clamp(v, p.lim.x, p.lim.y));
-}
-
-// Twice the pair's average (`s`), or one pixel alone (`one`).
-fn chroma(k: vec4<i32>, s: vec3<i32>, one: bool) -> u32 {
-    var v: i32;
-    if one {
-        v = ((k.x * s.x + k.y * s.y + k.z * s.z + 32768) >> 16u) + 128;
-    } else {
-        v = ((k.x * s.x + k.y * s.y + k.z * s.z + 65536) >> 17u) + 128;
-    }
-    return u32(clamp(v, p.lim.z, p.lim.w));
+    return ycc_luma(p.ky, c, p.lim);
 }
 
 // Eight pixels of a row each: two words of luma, one of each chroma.
@@ -58,13 +86,13 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         let word = i / 2u;
         let sh = (i % 2u) * 16u;
         yw[word] |= (luma(a) | (luma(b) << 8u)) << sh;
-        let one = xa + 1u >= p.w;
+        // (A last pixel alone counts twice: its own value.)
         var s = a + b;
-        if one {
-            s = a;
+        if xa + 1u >= p.w {
+            s = a + a;
         }
-        cb |= chroma(p.kb, s, one) << (8u * i);
-        cr |= chroma(p.kr, s, one) << (8u * i);
+        cb |= ycc_chroma(p.kb, s, p.lim) << (8u * i);
+        cr |= ycc_chroma(p.kr, s, p.lim) << (8u * i);
     }
     let yi = p.y_off / 4u + y * p.y_row / 4u + g.x * 2u;
     dst[yi] = yw[0];
@@ -94,7 +122,7 @@ impl RgbToPlanes {
         let d = &hand.device;
         let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("RGB to planes"),
-            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl([YCC_WGSL, WGSL].concat().into()),
         });
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
@@ -189,17 +217,6 @@ impl RgbToPlanes {
             }));
         }
         let out = self.out.get(d, bytes);
-        let mut k = crate::color::coeffs(cfg);
-        if bgr {
-            for row in [&mut k.y, &mut k.cb, &mut k.cr] {
-                row.swap(0, 2);
-            }
-        }
-        let lim = if cfg.limited {
-            [16, 235, 16, 240]
-        } else {
-            [0, 255, 0, 255]
-        };
         let mut words: Vec<u8> = Vec::with_capacity(96);
         for v in [
             w as u32,
@@ -213,13 +230,7 @@ impl RgbToPlanes {
         ] {
             words.extend_from_slice(&v.to_le_bytes());
         }
-        for v in [
-            k.y[0], k.y[1], k.y[2], k.y_off, k.cb[0], k.cb[1], k.cb[2], 0, k.cr[0], k.cr[1],
-            k.cr[2], 0,
-        ]
-        .into_iter()
-        .chain(lim)
-        {
+        for v in ycc_terms(cfg, bgr) {
             words.extend_from_slice(&v.to_le_bytes());
         }
         self.hand.queue.write_buffer(&self.params, 0, &words);

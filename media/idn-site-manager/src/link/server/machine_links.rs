@@ -579,7 +579,15 @@ impl SiteManager {
 impl SiteManager {
     /// How machines on the WebSocket can reach QUIC now.
     pub fn reach(&self) -> Reach {
-        self.0.reach.lock_ok().clone()
+        let mut r = self.0.reach.lock_ok().clone();
+        r.services = self.services_reach(&r);
+        let g = self.0.gateway.lock_ok().clone();
+        r.site_media = SiteMediaReach {
+            on: self.site_media().on,
+            running: g.running(),
+            error: g.error,
+        };
+        r
     }
 
     /// The link's timings sent to machines.
@@ -629,7 +637,7 @@ impl SiteManager {
         Ok(())
     }
 
-    fn save_settings(&self, s: &SiteSettings) -> io::Result<()> {
+    pub(super) fn save_settings(&self, s: &SiteSettings) -> io::Result<()> {
         idn_common::fsutil::write_atomic(
             &self.0.cfg.data_dir.join("settings.json"),
             &serde_json::to_vec_pretty(s).unwrap_or_default(),
@@ -640,7 +648,7 @@ impl SiteManager {
 
     /// What a machine on the WebSocket is offered now.
     pub fn quic_offer(&self) -> idn_link::punch::Offer {
-        let r = self.reach();
+        let r = self.0.reach.lock_ok().clone();
         if !r.quic {
             return idn_link::punch::Offer {
                 timings: self.link_timings(),
@@ -980,6 +988,16 @@ impl SiteManager {
                 }
                 (wire::ST_OK, Vec::new())
             }
+            // A direct link to a source on another machine (idn-link.md §L.4.6).
+            idn_link::punch::DIRECT_ASK => self.direct_ask(fp, &body).await,
+            // Its STUN servers, for a direct link's address (on QUIC no offer brings them).
+            idn_link::punch::DIRECT_STUN => {
+                let stun = self.0.reach.lock_ok().stun.clone();
+                (
+                    wire::ST_OK,
+                    serde_json::to_vec(&serde_json::json!({ "stun": stun })).unwrap_or_default(),
+                )
+            }
             // The machine leaves the site (idn-link.md §L.4.4): as its `idn_leave` on the
             // trust connection, its certificates revoked and the machine free to join
             // again; the authority's `Left` marks its record and closes this link.
@@ -992,6 +1010,125 @@ impl SiteManager {
                 Err(e) => (wire::ST_ERROR, e.to_string().into_bytes()),
             },
             _ => (wire::ST_UNKNOWN, Vec::new()),
+        }
+    }
+}
+
+impl SiteManager {
+    /// Machine `fp` asks for a direct path to the source at `to` (`IP:port`) on another
+    /// machine of the site, from its public address `addr`: the machine with that address
+    /// (by its trust connection's or its link's) is offered the path and answers with its
+    /// own public address, which goes back (idn-link.md §L.4.6).
+    async fn direct_ask(&self, fp: &str, body: &serde_json::Value) -> (u8, Vec<u8>) {
+        use idn_link::punch::{DIRECT_ASKS_PER_MINUTE, DIRECT_OFFER, DIRECT_WAIT};
+        let refuse = |why: &str| (wire::ST_REFUSED, why.as_bytes().to_vec());
+        let Some(to) = body["to"]
+            .as_str()
+            .and_then(|t| t.parse::<SocketAddr>().ok())
+            .filter(|t| t.port() >= 1024)
+        else {
+            return refuse("to: a source's IP:port");
+        };
+        let Some(addr) = body["addr"].as_str().and_then(|a| a.parse::<SocketAddr>().ok())
+        else {
+            return refuse("addr: this machine's public address");
+        };
+        // Only towards where this machine's link comes from (as for punching): the other
+        // machine sends there, and nowhere a machine chooses.
+        let seen = self
+            .0
+            .online
+            .lock_ok()
+            .get(fp)
+            .and_then(|(l, _, _)| {
+                l.remote
+                    .parse::<SocketAddr>()
+                    .map(|a| a.ip())
+                    .or_else(|_| l.remote.parse::<std::net::IpAddr>())
+                    .ok()
+            })
+            .map(|ip| ip.to_canonical());
+        if seen != Some(addr.ip().to_canonical()) {
+            return refuse("not the address this machine's link comes from");
+        }
+        {
+            let now = std::time::Instant::now();
+            let mut asks = self.0.direct_asks.lock_ok();
+            asks.retain(|_, v| {
+                v.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+                !v.is_empty()
+            });
+            let mine = asks.entry(fp.to_owned()).or_default();
+            if mine.len() >= DIRECT_ASKS_PER_MINUTE as usize {
+                return refuse("too many direct links asked for this minute");
+            }
+            mine.push(now);
+        }
+        // Only towards a source the site's Discovery Server has at that address: nothing
+        // else of another machine (a loopback-only service, a firewalled port) is reached.
+        let Some(ds) = self.0.cfg.discovery else {
+            return refuse("this Site Manager has no Discovery Server to check sources against");
+        };
+        let listed = tokio::task::spawn_blocking(move || {
+            idn_open_protocol::discovery::ds::query_sources(ds, Duration::from_secs(1))
+                .map(|v| {
+                    v.iter().any(|s| {
+                        s.socket_addr().is_some_and(|a| {
+                            a.ip().to_canonical() == to.ip().to_canonical() && a.port() == to.port()
+                        })
+                    })
+                })
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
+        if !listed {
+            return refuse("no source of the site at that address");
+        }
+        // The machine with that address: on the LAN (its trust connection's), else linked.
+        let ip = to.ip().to_canonical();
+        let lan = self
+            .0
+            .authority
+            .node_reports()
+            .into_iter()
+            .find(|r| r.fingerprint != fp && r.address.map(|a| a.to_canonical()) == Some(ip))
+            .map(|r| r.fingerprint);
+        let other = lan.or_else(|| {
+            self.0
+                .online
+                .lock_ok()
+                .iter()
+                .find(|(f, (l, _, _))| {
+                    f.as_str() != fp
+                        && l.remote
+                            .parse::<SocketAddr>()
+                            .map(|a| a.ip())
+                            .or_else(|_| l.remote.parse::<std::net::IpAddr>())
+                            .is_ok_and(|a| a.to_canonical() == ip)
+                })
+                .map(|(f, _)| f.clone())
+        });
+        let Some(other) = other else {
+            return (wire::ST_ERROR, b"no machine of the site has that address".to_vec());
+        };
+        let offer = serde_json::json!({
+            "from": fp,
+            "addr": addr.to_string(),
+            "port": to.port(),
+            "stun": self.0.reach.lock_ok().stun.clone(),
+        });
+        match self
+            .remote_command(
+                &other,
+                DIRECT_OFFER,
+                serde_json::to_vec(&offer).unwrap_or_default(),
+                DIRECT_WAIT,
+            )
+            .await
+        {
+            Ok(answer) => answer,
+            Err(e) => (wire::ST_ERROR, e.to_string().into_bytes()),
         }
     }
 }

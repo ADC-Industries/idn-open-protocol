@@ -175,7 +175,8 @@ pub enum SiteCommand {
         #[serde(skip_serializing_if = "Option::is_none")]
         listen: Option<String>,
     },
-    /// A broker login added (with `password`) or removed (`remove`).
+    /// A broker login added or changed (with `password`) or removed (`remove`): the one
+    /// way to change them (§SM.6.1); the status's `mqtt.users` lists them (admins).
     MqttUser {
         username: String,
         #[serde(skip_serializing_if = "Option::is_none")]

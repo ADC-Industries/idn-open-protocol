@@ -3,9 +3,12 @@
  * spec/extensions/idn-iem.md §I.8). Written by hand to match src/ffi.rs.
  *
  * A musician's phone takes a desk's IEM flow, mixes it by the musician's mix (followed
- * live from the desk) and plays it; push-to-talk goes back to the desk.
+ * live from the desk) and plays it. Talkback goes through the site's IDN Voice server
+ * (built with feature "talkback", on by default): the phone talks in a talkback channel
+ * that only the desk hears.
  *
- *   - One opaque handle per desk connection (IdnIemReceiver).
+ *   - One opaque handle per desk connection (IdnIemReceiver), and one per talkback
+ *     session (IdnIemTalkback).
  *   - Structured data as JSON (UTF-8, NUL-terminated); strings the library returns are
  *     freed with idn_iem_string_free.
  *   - Results: IDN_IEM_OK (0) or a negative IDN_IEM_* code.
@@ -58,7 +61,7 @@ typedef void (*IdnIemEventCallback)(void *user, const char *json);
 /*
  * Connects (blocks up to connect_timeout_ms, 5 s by default).
  * config_json: {"desk": "HOST[:PORT]", "token": "idn1...", "mix": "drums",
- *               "transport": "auto"|"unicast"|"multicast", "talk": true,
+ *               "transport": "auto"|"unicast"|"multicast",
  *               "buffer_ms": 15, "min_buffer_ms": 10, "max_buffer_ms": 100,
  *               "multicast_wait_ms": 1500, "multicast_interface": "192.168.1.30",
  *               "udp_port": 29224, "connect_timeout_ms": 5000,
@@ -113,12 +116,6 @@ char *idn_iem_next_event(const IdnIemReceiver *h, uint32_t timeout_ms);
 int32_t idn_iem_set_event_callback(const IdnIemReceiver *h, IdnIemEventCallback cb,
                                    void *user);
 
-/* Push-to-talk: start, the microphone (any rate, interleaved channels), stop. */
-int32_t idn_iem_talk_start(const IdnIemReceiver *h);
-int32_t idn_iem_talk_feed(const IdnIemReceiver *h, const float *pcm, size_t frames,
-                          uint32_t rate, uint16_t channels);
-int32_t idn_iem_talk_stop(const IdnIemReceiver *h);
-
 /* The app's sound output latency (ms), counted in the status's latency_ms. */
 int32_t idn_iem_set_output_latency_ms(const IdnIemReceiver *h, float ms);
 /* A new token (before the old one expires). */
@@ -129,6 +126,41 @@ int32_t idn_iem_set_transport(const IdnIemReceiver *h, int32_t transport);
 /* The library's own sound output (built with feature "play"; else IDN_IEM_UNSUPPORTED). */
 int32_t idn_iem_play_start(const IdnIemReceiver *h, const char *device);
 int32_t idn_iem_play_stop(const IdnIemReceiver *h);
+
+/*
+ * Talkback through IDN Voice (feature "talkback"). Returns at once; the session starts
+ * in the background.
+ * config_json: {"voice": {the Site Manager's GET /api/v1/voice answer: "urls", "https",
+ *               "cert_sha256", "link": {"port", "addrs", "cert_sha256"}, "latency",
+ *               "talkback": [names]},
+ *               "token": "idn1..." (POST /api/v1/token, {"aud": {"engine": "app:voice"}, "scope": "read"} or "control"),
+ *               "channel": "Band talkback" (left out: the site's only talkback channel),
+ *               "password": "..." (a password channel's; else left out),
+ *               "app": "...", "version": "..."}
+ * Events to cb (may be NULL) on the library's thread: {"type": "connected", "transport"},
+ * {"type": "ready", "channel", "may_talk"}, {"type": "talking", "on", "why"},
+ * {"type": "refused", "reason"}, {"type": "lost", "reason"} (connecting again),
+ * {"type": "closed", "reason"} (for good: a fresh token and handle needed),
+ * {"type": "error", "message"}.
+ * On failure: NULL; *err_code and err (when not NULL) say why.
+ */
+typedef struct IdnIemTalkback IdnIemTalkback;
+IdnIemTalkback *idn_iem_talkback_connect(const char *config_json, IdnIemEventCallback cb,
+                                         void *user, int32_t *err_code, char *err,
+                                         size_t err_len);
+/* Push-to-talk pressed (IDN_IEM_NOT_ALLOWED: this user may not talk there;
+   IDN_IEM_CLOSED: the session ended), the microphone (any rate, interleaved channels;
+   ignored while not talking), released. */
+int32_t idn_iem_talkback_start(const IdnIemTalkback *h);
+int32_t idn_iem_talkback_feed(const IdnIemTalkback *h, const float *pcm, size_t frames,
+                              uint32_t rate, uint16_t channels);
+int32_t idn_iem_talkback_stop(const IdnIemTalkback *h);
+/* {"connected","transport","channel","channel_id","joined","may_talk","held","talking",
+   "latency","frame_ms","mic_held","mic_dropped","closed","error"}
+   (free with idn_iem_string_free). */
+char *idn_iem_talkback_status_json(const IdnIemTalkback *h);
+/* Signs off and frees the handle; no event comes after it returns. */
+void idn_iem_talkback_free(IdnIemTalkback *h);
 
 void idn_iem_string_free(char *s);
 /* Static; not freed. */

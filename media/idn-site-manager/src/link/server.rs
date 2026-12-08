@@ -125,6 +125,12 @@ pub struct Config {
     /// The router to ask by PCP and NAT-PMP; `None`: the default route's gateway (found on
     /// Linux only; elsewhere only UPnP IGD, which needs no address, is asked).
     pub portmap_gateway: Option<std::net::Ipv4Addr>,
+    /// The HTTP API's address as it finally is (a quick tunnel set through the API reaches
+    /// it); `None`: `127.0.0.1:8080`.
+    pub http: Option<SocketAddr>,
+    /// The site's Discovery Server (loopback): a direct link is offered only towards a
+    /// source registered there (idn-link.md §L.4.6); `None`: none offered.
+    pub discovery: Option<SocketAddr>,
     /// Run as an application's own endpoint (idn-site-manager-sidecar.md): the inbox to the
     /// API's event stream instead of the MQTT broker; `None`: the usual Site Manager.
     pub sidecar: Option<SidecarOptions>,
@@ -175,6 +181,8 @@ impl Default for Config {
             link: LinkTimings::default(),
             ddns: None,
             tunnel: None,
+            http: None,
+            discovery: None,
             downlink_retry: DOWNLINK_RETRY,
             portmap: false,
             portmap_gateway: None,
@@ -292,13 +300,18 @@ fn stun_list(v: &str) -> Vec<String> {
 
 pub use idn_link::punch::LinkTimings;
 pub use sidecar::SidecarOptions;
+pub use remote_access::{
+    DdnsAccess, Reached, RemoteAccess, Services, SiteMediaReach, TunnelAccess,
+};
+pub use site_media::SiteMedia;
+pub(crate) use users_audit::TableAudit;
 pub use files::FileRefused;
 pub use streams::{
     Handler as StreamHandler, Incoming as StreamIncoming, Service, Target, parse_services,
     tags_allow,
 };
 
-/// How machines on the WebSocket can reach the QUIC port (idn-link.md §L.4.4), as `GET /api/site` gives it.
+/// How machines on the WebSocket can reach the QUIC port (idn-link.md §L.4.4), as `GET /api/reach` gives it.
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct Reach {
     /// QUIC is on here at all.
@@ -327,6 +340,10 @@ pub struct Reach {
     /// Why the last mapping or renewal failed (the router refused, none answered, its
     /// outside address isn't public).
     pub portmap_error: Option<String>,
+    /// Each service's reach from off site (§SM.17.2).
+    pub services: Services,
+    /// Site media's state (§SM.17.1).
+    pub site_media: SiteMediaReach,
 }
 
 /// A token as stored.
@@ -454,7 +471,7 @@ struct Shared {
     /// rollout, lab F10) goes there.
     rt: tokio::runtime::Handle,
     /// When each named key was last told used.
-    keys_noted: Mutex<HashMap<String, std::time::Instant>>,
+    keys_noted: crate::tokens::KeyUse,
     /// Held while a machine's record is first made (or taken back): its topic is picked
     /// against the records there, so two joins at once never get the same one.
     new_records: Mutex<()>,
@@ -498,10 +515,14 @@ struct Shared {
     /// IDN Voice (§SM.12), when this Site Manager runs it (a sidecar's): held while it
     /// runs.
     voice: Mutex<Option<crate::voice::Running>>,
+    /// Where the Site Manager's Voice is (its own, or the host's), for `GET /api/voice`.
+    voice_found: Mutex<Option<crate::voice::Found>>,
     /// The tasks that run for its life (the QUIC accept loop, the hourly prune, the
     /// broker's hooks…), ended by `shutdown`.
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
-    /// The QUIC side, for STUN and hole punching (idn-link.md §L.4.4).
+    /// The site's door (idn-nat.md §NAT.6): one UDP port for every internet-facing service.
+    door: Mutex<Option<Arc<idn_nat::door::Door>>>,
+    /// The machine link's service on it, for STUN and hole punching (idn-link.md §L.4.4).
     quic: Mutex<Option<Arc<transport::QuicServer>>>,
     /// How machines can reach QUIC, and a count bumped when that changes (each WebSocket
     /// link's offer is sent again).
@@ -511,9 +532,18 @@ struct Shared {
     stun_now: tokio::sync::Notify,
     /// When each machine last had the Site Manager punch towards it.
     punched: Mutex<HashMap<String, std::time::Instant>>,
+    /// Each machine's direct-link asks in the last minute (idn-link.md §L.4.6).
+    direct_asks: Mutex<HashMap<String, Vec<std::time::Instant>>>,
     /// Port mapping on the router: maps or renews now (turned on or off); the mapping
     /// held, deleted on a clean stop.
     portmap_now: tokio::sync::Notify,
+    /// The site media setting changed: the gateway started again or stopped.
+    site_media_now: tokio::sync::Notify,
+    /// The DDNS updater's and the tunnel's tasks, ended when they change.
+    ddns_task: Mutex<Option<tokio::task::AbortHandle>>,
+    tunnel_task: Mutex<Option<tokio::task::AbortHandle>>,
+    /// The site media gateway as it runs now.
+    gateway: Mutex<site_media::GatewayNow>,
     mapping: Mutex<Option<idn_nat::portmap::Mapping>>,
     /// Held while the router is asked (a mapping made or renewed, or deleted), so a
     /// delete on a stop comes after a mapping in flight and deletes what it made.
@@ -542,6 +572,12 @@ struct SiteSettings {
     /// Port mapping on the router; `None`: as the start settings say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     portmap: Option<bool>,
+    /// Site media through the door (idn-node.md §N.14.2); `None`: off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    site_media: Option<SiteMedia>,
+    /// DDNS and tunnel as set through the API (§SM.17.2); `None`: as the start settings say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote: Option<remote_access::SavedRemote>,
 }
 
 fn default_hold() -> u32 {
@@ -556,6 +592,8 @@ fn load_settings(dir: &std::path::Path) -> SiteSettings {
         quic_public: None,
         stun: None,
         portmap: None,
+        site_media: None,
+        remote: None,
     };
     match idn_common::fsutil::load_json(&dir.join("settings.json")) {
         Ok(s) => s.unwrap_or_else(defaults),
@@ -571,7 +609,7 @@ fn load_settings(dir: &std::path::Path) -> SiteSettings {
 pub use idn_open_protocol::web::Role;
 
 mod broker_side;
-mod compat;
+pub(crate) mod compat;
 pub(crate) use compat::compat_json;
 pub(crate) use updates::release_part_path;
 mod dead_letters;
@@ -583,6 +621,8 @@ mod machine_modules;
 mod screens;
 mod streams;
 pub mod sidecar;
+mod remote_access;
+mod site_media;
 mod updates;
 mod users_audit;
 
@@ -757,7 +797,7 @@ impl SiteManager {
             tunnel_url: Mutex::new(None),
             rt: tokio::runtime::Handle::current(),
             new_records: Mutex::new(()),
-            keys_noted: Mutex::new(HashMap::new()),
+            keys_noted: Default::default(),
             enrolling: Mutex::new(std::collections::HashSet::new()),
             online: Mutex::new(HashMap::new()),
             sides: Mutex::new(None),
@@ -771,13 +811,20 @@ impl SiteManager {
             screens: Mutex::new(HashMap::new()),
             hold_days: std::sync::atomic::AtomicU32::new(saved.hold_days),
             voice: Mutex::new(None),
+            voice_found: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
+            door: Mutex::new(None),
             quic: Mutex::new(None),
             reach: Mutex::new(reach),
             offers: tokio::sync::watch::channel(0).0,
             stun_now: tokio::sync::Notify::new(),
             punched: Mutex::new(HashMap::new()),
+            direct_asks: Mutex::new(HashMap::new()),
             portmap_now: tokio::sync::Notify::new(),
+            site_media_now: tokio::sync::Notify::new(),
+            ddns_task: Mutex::new(None),
+            tunnel_task: Mutex::new(None),
+            gateway: Mutex::default(),
             mapping: Mutex::new(None),
             portmap_busy: tokio::sync::Mutex::new(()),
             files: files::State::new(&cfg),
@@ -806,43 +853,22 @@ impl SiteManager {
         // one from running twice).
         sm.resume_commands();
         sm.keep_task(tokio::spawn(sm.clone().announce()));
-        // Its names kept on its public address (idn-site-manager.md §SM.17).
-        if let Some(d) = cfg.ddns.clone() {
-            let me = std::sync::Arc::downgrade(&sm.0);
-            sm.keep_task(tokio::spawn(crate::link::ddns::run(
-                d,
-                cfg.data_dir.clone(),
-                sm.0.ddns.clone(),
-                move || {
-                    me.upgrade()
-                        .map(|s| s.reach.lock_ok().stun.clone())
-                        .unwrap_or_default()
-                },
-            )));
-        }
-        // Its tunnel, and the address through it given to machines (§SM.17).
-        if let Some(t) = cfg.tunnel.clone() {
-            // A quick tunnel's name changes at each start, and its machines' links end
-            // with the old one: without an address of their own they can't learn the new.
-            if t.mode == crate::link::tunnel::Mode::Quick && cfg.public_urls.is_empty() {
-                idn_open_protocol::log::log(
-                    "tunnel: warning: machines joined through a quick tunnel lose it at its next start: set IDN_PUBLIC_URLS or use a token tunnel",
-                );
-            }
-            let me = std::sync::Arc::downgrade(&sm.0);
-            sm.keep_task(tokio::spawn(crate::link::tunnel::run(
-                t,
-                sm.0.tunnel.clone(),
-                move |a| {
-                    if let Some(s) = me.upgrade() {
-                        SiteManager(s).set_tunnel_url(a);
-                    }
-                },
-            )));
-        }
+        // Its names kept on its public address, and its tunnel with the address through it
+        // given to machines (§SM.17): as set through the API, else the start settings.
+        let (ddns, tunnel) = sm.remote_at_start();
+        sm.run_ddns(ddns);
+        sm.run_tunnel(tunnel);
         if let Some(addr) = cfg.quic {
-            let q = Arc::new(transport::QuicServer::bind(addr, (*sm.0.tls).clone())?);
-            idn_open_protocol::log::log(&format!("site manager: QUIC on UDP {}", q.local_addr()?));
+            let door = Arc::new(idn_nat::door::Door::bind(addr, transport::door_limits())?);
+            let (creds, ca) = (sm.0.authority.server_creds(), sm.0.authority.ca_der());
+            let q = Arc::new(transport::QuicServer::on_door(door.clone(), move || {
+                idn_link::tls::door_tls(&creds, &ca)
+            }));
+            idn_open_protocol::log::log(&format!(
+                "site manager: the door (QUIC) on UDP {}",
+                q.local_addr()?
+            ));
+            *sm.0.door.lock_ok() = Some(door);
             *sm.0.quic.lock_ok() = Some(q.clone());
             // Its public address learned by STUN, for hole punching (idn-link.md §L.4.4).
             sm.keep_task(tokio::spawn(sm.clone().learn_public()));
@@ -856,6 +882,8 @@ impl SiteManager {
                 }
             }));
         }
+        // Remote sites' and off-site machines' media and trust over their links.
+        sm.start_site_media()?;
         // Old item ids forgotten every hour.
         let me = sm.clone();
         sm.keep_task(tokio::spawn(async move {
@@ -878,8 +906,9 @@ impl SiteManager {
         for t in std::mem::take(&mut *self.0.tasks.lock_ok()) {
             t.abort();
         }
-        if let Some(q) = self.0.quic.lock_ok().take() {
-            q.close();
+        self.0.quic.lock_ok().take();
+        if let Some(d) = self.0.door.lock_ok().take() {
+            d.close();
         }
     }
 
@@ -888,27 +917,12 @@ impl SiteManager {
     pub(crate) async fn serve_mqtt_tcp(&self, addr: SocketAddr) -> io::Result<()> {
         let l = tokio::net::TcpListener::bind(addr).await?;
         idn_open_protocol::log::log(&format!("site manager: MQTT on TCP {}", l.local_addr()?));
-        let b = self.0.broker.clone();
-        self.keep_task(tokio::spawn(async move {
-            // One failed accept (a client reset before it was taken, too many open
-            // files) isn't the end of the broker: it stopped for good, the panel still
-            // saying it listened (deep bug run 2026-11-09).
-            loop {
-                let (s, from) = match l.accept().await {
-                    Ok(x) => x,
-                    Err(e) => {
-                        idn_open_protocol::log::log(&format!(
-                            "mqtt: a connection not taken: {e}"
-                        ));
-                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                        continue;
-                    }
-                };
-                let _ = s.set_nodelay(true);
-                let b = b.clone();
-                tokio::spawn(async move { b.serve(s, from.to_string()).await });
-            }
-        }));
+        // A container's: every client with a login (its loopback may be the host's).
+        self.keep_task(tokio::spawn(crate::mqtt_site::accept(
+            l,
+            self.0.broker.clone(),
+            false,
+        )));
         Ok(())
     }
 
@@ -1039,10 +1053,27 @@ impl SiteManager {
         crate::link::http::router(self.clone(), api_key)
     }
 
+    /// The site's door (idn-nat.md §NAT.6), when QUIC is on.
+    pub(crate) fn door(&self) -> Option<Arc<idn_nat::door::Door>> {
+        self.0.door.lock_ok().clone()
+    }
+
     /// Voice, run by this Site Manager (a sidecar's), kept for its life (dropped, it
     /// stops).
     pub(crate) fn hold_voice(&self, v: crate::voice::Running) {
+        self.set_voice_found(v.found());
         *self.0.voice.lock_ok() = Some(v);
+    }
+
+    /// Where the Site Manager's Voice is ([`crate::voice::info`]); `None`: it isn't
+    /// running.
+    pub(crate) fn set_voice_found(&self, f: Option<crate::voice::Found>) {
+        *self.0.voice_found.lock_ok() = f;
+    }
+
+    /// [`set_voice_found`](Self::set_voice_found)'s.
+    pub(crate) fn voice_found(&self) -> Option<crate::voice::Found> {
+        self.0.voice_found.lock_ok().clone()
     }
 
     /// A view of it that doesn't keep it running.

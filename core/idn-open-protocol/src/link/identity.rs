@@ -70,8 +70,8 @@ impl Identity {
     }
 
     /// The certificate with its key, for a TLS configuration's resolver (linked
-    /// computers, §E.28).
-    pub(crate) fn certified(
+    /// computers, §E.28; a service on a door).
+    pub fn certified(
         &self,
         provider: &rustls::crypto::CryptoProvider,
     ) -> io::Result<Arc<rustls::sign::SingleCertAndKey>> {

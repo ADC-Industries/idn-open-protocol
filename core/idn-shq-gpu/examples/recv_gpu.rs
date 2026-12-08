@@ -15,7 +15,7 @@ fn main() {
     let source = a.next().expect("HOST:PORT");
     let gpu = a.next().as_deref() != Some("cpu");
     let secs: u64 = a.next().and_then(|s| s.parse().ok()).unwrap_or(10);
-    let mut recon = gpu.then(|| Gpu::shared("IDN_OBS_IDCT")).flatten().map(|g| {
+    let mut recon = gpu.then(Gpu::shared).flatten().map(|g| {
         println!("GPU: {} ({:?})", g.name, g.precision);
         Reconstructor::new(g)
     });

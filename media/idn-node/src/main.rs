@@ -37,8 +37,8 @@ usage: idn-node run [--user] [--state DIR] [--endpoint PATH] [--panel-port N] [-
                    [audio-speaker=on|off] [audio-speaker-name=NAME]
                    [approve-programs=on|off] [link-requests=on|off] [program-allow=PATH] [program-block=PATH] [program-forget=PATH]
                    [audio-apps=\"program=Name, …\"] [capture-screens=\"1=Name, …\"]
-                   [capture-webcams=\"device=Name, …\"] [sitelink-mode=off|gateway|remote]
-                   [sitelink-address=HOST[:PORT]] [sitelink-port=N] [sitelink-limit=MBIT/S] [sitelink-groups=G,G] [sitelink-sound=auto|pcm|opus]
+                   [capture-webcams=\"device=Name, …\"] [sitelink-mode=off|remote]
+                   [sitelink-limit=MBIT/S] [sitelink-groups=G,G] [sitelink-sound=auto|pcm|opus]
                    [aes67-sends=\"SOURCE=Stream|ch=N; …\"] [aes67-recvs=\"Stream=Name|low; …\"]
                    [listen-channels=\"Name=SOURCE; …\"] [listen-port=N] [listen-title=TEXT] [listen-kbps=K]
                    [routers=\"Name=SOURCE; …\"] [route=\"Name=SOURCE\"]
@@ -113,10 +113,9 @@ usage: idn-node run [--user] [--state DIR] [--endpoint PATH] [--panel-port N] [-
              and programs' sound as IDN sources (audio-apps=\"spotify=Spotify, chrome\").
              capture-…: screens and webcams as IDN sources, run the same way
              (capture-webcams=\"HD Pro Webcam C920=Pulpit\"; idn capture devices lists them).
-             sitelink-…: the link to another location over the internet (idn link): this
-             machine as the main site's gateway (sitelink-mode=gateway, UDP port 29205
-             forwarded to it) or as a remote site's link to it (sitelink-mode=remote
-             sitelink-address=church.example.org); limit 40 Mbit/s each way by default.
+             sitelink-…: a remote site's link to the main site (idn link), on this
+             machine's link to the Site Manager (sitelink-mode=remote; the main site's
+             gateway is the Site Manager's site media); limit 40 Mbit/s each way by default.
              aes67-…: AES67 streams, run by the Node service itself from boot:
              aes67-sends=\"BOOTH (Program)=Program|ch=2\" sends an IDN source as the AES67
              stream Program (|group=239.69.1.2 picks its multicast group);
@@ -1074,8 +1073,6 @@ fn set(args: idn_open_protocol::cli::Args) -> std::io::Result<()> {
             "capture-screens" => "capture.screens",
             "capture-webcams" => "capture.webcams",
             "sitelink-mode" => "sitelink.mode",
-            "sitelink-address" => "sitelink.address",
-            "sitelink-port" => "sitelink.port",
             "sitelink-limit" => "sitelink.limit",
             "sitelink-groups" => "sitelink.groups",
             "sitelink-sound" => "sitelink.sound",

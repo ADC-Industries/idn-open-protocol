@@ -92,15 +92,15 @@ const OTHER_NODE: &str = "a Node started with `run --state DIR` needs `--state D
      one started with `run --user` needs `--user` (and has a local API only with \
      `--api-listen`), and one with `--api-listen ADDRESS:PORT` needs `--api ADDRESS:PORT`";
 
-/// `idn-node join --token IDNJ1-…`: the token to the running service (`POST /enrol`):
+/// `idn-node join --token IDNJ1-…`: the token to the running service (`POST /join`):
 /// the site joined is kept as a remembered site and made the active one (§N.43).
 pub fn join_token(t: &Target, token: &str) -> io::Result<()> {
     let body = serde_json::json!({ "token": token }).to_string();
-    let answer = call_waiting(t, "POST", "/enrol", "application/json", &body)?;
+    let answer = call_waiting(t, "POST", "/join", "application/json", &body)?;
     let v: serde_json::Value = serde_json::from_str(&answer).unwrap_or_default();
     println!(
         "joined the site as {}",
-        v["name"].as_str().unwrap_or("this machine")
+        v["link"]["name"].as_str().unwrap_or("this machine")
     );
     Ok(())
 }
@@ -190,7 +190,9 @@ pub fn update_carrier(t: &Target, rest: &[String]) -> io::Result<()> {
             "--run" => run = Some(value("--run")?),
             "--installed-version" => version = value("--installed-version")?,
             "--clear" => clear = true,
-            s if s.starts_with("--") => return Err(idn_common::err::invalid_input(format!("unexpected {s}"))),
+            s if s.starts_with("--") => {
+                return Err(idn_common::err::invalid_input(format!("unexpected {s}")));
+            }
             s if product.is_none() => product = Some(s.to_owned()),
             s => return Err(idn_common::err::invalid_input(format!("unexpected {s:?}"))),
         }
@@ -232,7 +234,10 @@ pub fn update_carrier(t: &Target, rest: &[String]) -> io::Result<()> {
     c.check()?;
     as_carrier_writer(&t.state)?;
     idn_node::update::set_carrier(&t.state, Some(&c))?;
-    println!("carried by {}: its releases are installed with its command", c.product);
+    println!(
+        "carried by {}: its releases are installed with its command",
+        c.product
+    );
     Ok(())
 }
 
@@ -388,14 +393,10 @@ pub fn polkit_check(args: &[String]) -> ! {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
             .filter(|s| !s.is_empty())
     };
-    let ok = idn_node::link::actions::load_root_file(&file).is_ok_and(|actions| {
-        match args {
-            [w] => idn_node::link::actions::allowed(&actions, w, None),
-            [w, unit] => {
-                idn_node::link::actions::allowed_with(&actions, w, Some(unit), canonical)
-            }
-            _ => false,
-        }
+    let ok = idn_node::link::actions::load_root_file(&file).is_ok_and(|actions| match args {
+        [w] => idn_node::link::actions::allowed(&actions, w, None),
+        [w, unit] => idn_node::link::actions::allowed_with(&actions, w, Some(unit), canonical),
+        _ => false,
     });
     std::process::exit(if ok { 0 } else { 1 })
 }
@@ -450,6 +451,9 @@ enum Called {
     NoListener,
 }
 
+/// The longest one call to the local API may take.
+const CALL_WAIT: Duration = Duration::from_secs(60);
+
 /// One call to the local API.
 fn call(
     t: &Target,
@@ -458,7 +462,6 @@ fn call(
     content_type: &str,
     body: &str,
 ) -> io::Result<Called> {
-    use std::io::{Read, Write};
     let token_path = t.state.join("api.token");
     let token = match std::fs::read_to_string(&token_path) {
         Ok(tk) if !tk.trim().is_empty() => tk.trim().to_owned(),
@@ -467,14 +470,11 @@ fn call(
         Err(e) => {
             return Err(io::Error::new(
                 e.kind(),
-                format!(
-                    "{}: {e} (as root / administrator)",
-                    token_path.display()
-                ),
+                format!("{}: {e} (as root / administrator)", token_path.display()),
             ));
         }
     };
-    let Ok(mut s) = std::net::TcpStream::connect_timeout(&t.listen, Duration::from_secs(1)) else {
+    let Ok(s) = std::net::TcpStream::connect_timeout(&t.listen, Duration::from_secs(1)) else {
         return Ok(Called::NoListener);
     };
     // The port is the Node's, not another program's that took it while the service was
@@ -499,17 +499,24 @@ fn call(
             )));
         }
     }
-    s.set_read_timeout(Some(Duration::from_secs(60)))?;
-    write!(
-        s,
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+    // (The probe above found the Node there; the call is the shared HTTP client's.)
+    drop(s);
+    let url = format!("http://{}{path}", t.listen);
+    let headers = [
+        ("Authorization".to_owned(), format!("Bearer {token}")),
+        ("Content-Type".to_owned(), content_type.to_owned()),
+    ];
+    let (status, answer) = idn_open_protocol::web::httpc::request(
+        method,
+        &url,
+        &headers,
+        Some(body.as_bytes()),
+        false,
+        CALL_WAIT,
     )?;
-    let mut out = String::new();
-    s.read_to_string(&mut out)?;
-    let (head, body) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
+    let body = String::from_utf8_lossy(&answer);
     // The token refused: another Node (another state folder's) listens there.
-    if head.starts_with("HTTP/1.1 401") {
+    if status == 401 {
         return Err(io::Error::other(format!(
             "the program on {} refused the API token from {}: it isn't {}; nothing done. {OTHER_NODE}",
             t.listen,
@@ -517,10 +524,10 @@ fn call(
             t.which(),
         )));
     }
-    if !head.starts_with("HTTP/1.1 2") {
+    if !(200..300).contains(&status) {
         // The API's errors are `{"ok": false, "error": …}`: the sentence, else the body
         // as it came.
-        let why = serde_json::from_str::<serde_json::Value>(body)
+        let why = serde_json::from_str::<serde_json::Value>(&body)
             .ok()
             .and_then(|v| v["error"].as_str().map(str::to_owned))
             .unwrap_or_else(|| body.trim().to_owned());

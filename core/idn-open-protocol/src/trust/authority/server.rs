@@ -12,6 +12,13 @@ impl Authority {
         self.serve_hello(s, r#"<idn_trust version="2"/>"#)
     }
 
+    /// A trust connection relayed over a machine link (idn-node.md §N.14.2): `s` carries
+    /// it on, its hello `first` (its text) already read. The address a remote site's link
+    /// end vouches for in the hello stands in for the loopback one (§E.10.10).
+    pub fn serve_relayed(&self, s: TcpStream, first: &str) {
+        self.serve_hello(s, first)
+    }
+
     /// [`serve`](Self::serve) for the hello `first` (its text): the device is told the
     /// site's join mode, and may join with a typed code (§E.10.10). A hello without
     /// version 2 or later is not served (§E.10.2).
@@ -105,13 +112,13 @@ impl Authority {
                 .devices
                 .iter()
                 .any(|r| r.info.fingerprint == info.fingerprint && !r.revoked);
-            // Only a gateway the site's options name, or a machine marked as a pairing
-            // relay, may vouch: any other member could otherwise make a pending join show
-            // a LAN address, or use up a stranger's tries (bug run S). Without either,
-            // relayed joins count against the gateway's own address.
-            let gateways = st.options.gateways();
-            let may_vouch = gateways.contains(&info.fingerprint.as_str())
-                || st.relays.contains(&info.fingerprint);
+            // Only a remote site's link end the site's options name, or a machine marked
+            // as a pairing relay, may vouch: any other member could otherwise make a
+            // pending join show a LAN address, or use up a stranger's tries (bug run S).
+            // Without either, relayed joins count against the relayer's own address.
+            let ends = st.options.remote_ends();
+            let may_vouch =
+                ends.contains(&info.fingerprint.as_str()) || st.relays.contains(&info.fingerprint);
             if !enrolled || !may_vouch {
                 return None;
             }
@@ -153,9 +160,8 @@ impl Authority {
         m: &Element,
         peer: Option<IpAddr>,
     ) -> io::Result<()> {
-        let status = |s: &mut TcpStream, state: &str| {
-            proto::send(s, &format!(r#"<idn_join_status state="{state}"/>"#))
-        };
+        let status_xml = |state: &str| format!(r#"<idn_join_status state="{state}"/>"#);
+        let status = |s: &mut TcpStream, state: &str| proto::send(s, &status_xml(state));
         let spki = m
             .attr("key")
             .and_then(unb64)
@@ -176,53 +182,22 @@ impl Authority {
         }
         let ca_spki = self.0.ca.key().spki();
         let mode = self.join_mode();
+        let who = Joiner {
+            spki: &spki,
+            ca_spki: &ca_spki,
+            name_sent: m.attr("name").unwrap_or(""),
+            kind_sent: m.attr("kind").unwrap_or(""),
+            name: &name,
+            kind: &kind,
+            fp: &fp,
+            peer,
+        };
         // Hybrid: a valid passphrase proof approves at once (§E.10.4): `psk_mac2`, which
         // covers the name, kind and time, taken once within its window; without one the
         // device waits for approval. Not in `code_and_approval`, where
         // every machine types a code and is approved (§E.10.10).
-        let now_s = idn_common::epoch::secs();
-        let proof = m
-            .attr("psk_mac2")
-            .and_then(unb64)
-            .zip(m.attr("psk_at").and_then(|a| a.parse::<u64>().ok()))
-            .filter(|(_, at)| at.abs_diff(now_s) <= PROOF_WINDOW);
-        let site = self
-            .0
-            .site
-            .as_ref()
-            .filter(|_| mode != crate::trust::JoinMode::CodeAndApproval);
-        if let (Some(site), Some((mac, at))) = (site, proof) {
-            let good = proto::same(
-                &mac,
-                &site.join_mac2(
-                    &spki,
-                    &ca_spki,
-                    m.attr("name").unwrap_or(""),
-                    m.attr("kind").unwrap_or(""),
-                    at,
-                ),
-            );
-            let fresh = good && {
-                let mut st = self.0.state.lock_ok();
-                st.proofs_seen
-                    .retain(|_, t| t.abs_diff(now_s) <= 2 * PROOF_WINDOW);
-                let key: [u8; 32] = mac.as_slice().try_into().unwrap_or([0; 32]);
-                st.proofs_seen.insert(key, now_s).is_none()
-            };
-            if fresh {
-                let theirs = b64(&site.join_mac("authority", &spki, &ca_spki));
-                let (cert, rec) = self.enrol(&spki, &name, &kind)?;
-                proto::send(
-                    s,
-                    &format!(r#"<idn_join_status state="approved" psk_mac="{theirs}"/>"#),
-                )?;
-                proto::send(s, &format!(r#"<idn_cert cert="{}"/>"#, b64(&cert)))?;
-                self.event(AuthorityEvent::Approved(self.enrolled(&rec)));
-                return Ok(());
-            }
-            crate::log::log(&format!(
-                "trust: {name}: passphrase proof did not match; approval needed"
-            ));
+        if self.passphrase_join(s, m, &who, mode)? {
+            return Ok(());
         }
         // A typed code (§E.10.10), where the site takes codes.
         let typed = m
@@ -230,16 +205,6 @@ impl Authority {
             .and_then(unb64)
             .zip(m.attr("nd").and_then(unb64).filter(|n| n.len() == 32));
         if let Some((x, nd)) = typed.filter(|_| mode.takes_codes()) {
-            let who = CodeJoiner {
-                spki: &spki,
-                ca_spki: &ca_spki,
-                name_sent: m.attr("name").unwrap_or(""),
-                kind_sent: m.attr("kind").unwrap_or(""),
-                name: &name,
-                kind: &kind,
-                fp: &fp,
-                peer,
-            };
             return self.code_join(s, &who, &x, &nd, mode);
         }
         if mode == crate::trust::JoinMode::CodeAndApproval {
@@ -266,18 +231,143 @@ impl Authority {
             .ok_or_else(|| err("bad nonce"))?;
         proto::send(s, &format!(r#"<idn_reveal n="{}"/>"#, b64(&na)))?;
         let code = proto::code(&spki, &ca_spki, &na, &nd);
+        let id = self.ask_operator(&who, code, false);
+        status(s, "pending")?;
+        // Wait for the decision, the window closing, or the device leaving.
+        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+        let decision = self.await_operator(s, id, || self.pairing_open());
+        let approved = status_xml("approved");
+        if let Some(rec) = self.operator_decided(s, &who, id, decision, &approved, status_xml)? {
+            // Joined by code: a device with a person at it confirms the code there too,
+            // for up to 10 minutes, and withdraws if it doesn't match (§E.10.4): its
+            // certificate is taken back. A device that confirms, or one that doesn't
+            // ask its person, just closes.
+            self.await_withdrawal(s, &name, &fp, &rec)?;
+        }
+        Ok(())
+    }
+
+    /// Hybrid: a join approved at once by a valid passphrase proof (§E.10.4), `psk_mac2`
+    /// taken once within its window. True when it was (and the device is enrolled);
+    /// false when the device goes on to a code or approval.
+    fn passphrase_join(
+        &self,
+        s: &mut TcpStream,
+        m: &Element,
+        who: &Joiner,
+        mode: crate::trust::JoinMode,
+    ) -> io::Result<bool> {
+        let now_s = idn_common::epoch::secs();
+        let proof = m
+            .attr("psk_mac2")
+            .and_then(unb64)
+            .zip(m.attr("psk_at").and_then(|a| a.parse::<u64>().ok()))
+            .filter(|(_, at)| at.abs_diff(now_s) <= PROOF_WINDOW);
+        let site = self
+            .0
+            .site
+            .as_ref()
+            .filter(|_| mode != crate::trust::JoinMode::CodeAndApproval);
+        if let (Some(site), Some((mac, at))) = (site, proof) {
+            let good = proto::same(
+                &mac,
+                &site.join_mac2(
+                    who.spki,
+                    who.ca_spki,
+                    m.attr("name").unwrap_or(""),
+                    m.attr("kind").unwrap_or(""),
+                    at,
+                ),
+            );
+            let fresh = good && {
+                let mut st = self.0.state.lock_ok();
+                st.proofs_seen
+                    .retain(|_, t| t.abs_diff(now_s) <= 2 * PROOF_WINDOW);
+                let key: [u8; 32] = mac.as_slice().try_into().unwrap_or([0; 32]);
+                st.proofs_seen.insert(key, now_s).is_none()
+            };
+            if fresh {
+                let theirs = b64(&site.join_mac("authority", who.spki, who.ca_spki));
+                self.finish_join(
+                    s,
+                    who.spki,
+                    who.name,
+                    who.kind,
+                    &format!(r#"<idn_join_status state="approved" psk_mac="{theirs}"/>"#),
+                )?;
+                return Ok(true);
+            }
+            crate::log::log(&format!(
+                "trust: {}: passphrase proof did not match; approval needed",
+                who.name
+            ));
+        }
+        Ok(false)
+    }
+
+    /// After a join approved by an operator: the device's person confirms the code there
+    /// for up to 10 minutes; a withdrawal (it didn't match) takes the certificate back.
+    fn await_withdrawal(
+        &self,
+        s: &mut TcpStream,
+        name: &str,
+        fp: &str,
+        rec: &Record,
+    ) -> io::Result<()> {
+        let by = std::time::Instant::now() + Duration::from_secs(11 * 60);
+        let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+        loop {
+            match proto::recv_by(s, proto::MAX_PLAIN, by) {
+                Ok(Some(m)) if m.name == "idn_join_withdraw" => {
+                    crate::log::log(&format!(
+                        "trust: {name:?} withdrew its join (its code wasn't confirmed there): certificate taken back"
+                    ));
+                    self.withdraw(fp, &rec.info.serial)?;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                // (Until the 11 minutes are up: past them every read times out at
+                // once, and on Windows a timeout is a poll timeout, so this went
+                // round for good; bug run 2026-11-25.)
+                Err(e)
+                    if crate::transport::is_poll_timeout(&e) && std::time::Instant::now() < by => {}
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// The end of every approved join: the device enrolled (its certificate issued and
+    /// recorded), told so with `approved`, and sent its certificate.
+    fn finish_join(
+        &self,
+        s: &mut TcpStream,
+        spki: &[u8],
+        name: &str,
+        kind: &str,
+        approved: &str,
+    ) -> io::Result<Record> {
+        let (cert, rec) = self.enrol(spki, name, kind)?;
+        proto::send(s, approved)?;
+        proto::send(s, &format!(r#"<idn_cert cert="{}"/>"#, b64(&cert)))?;
+        self.event(AuthorityEvent::Approved(self.enrolled(&rec)));
+        Ok(rec)
+    }
+
+    /// A join that waits for an operator: listed as pending and announced. Gives its id.
+    fn ask_operator(&self, w: &Joiner, code: String, by_code: bool) -> u64 {
         let (id, req) = {
             let mut st = self.0.state.lock_ok();
             let id = st.next_id;
             st.next_id += 1;
             let req = JoinRequest {
                 id,
-                name: name.clone(),
-                kind: kind.clone(),
-                fingerprint: fp.clone(),
+                name: w.name.to_owned(),
+                kind: w.kind.to_owned(),
+                fingerprint: w.fp.to_owned(),
                 code,
-                address: peer,
-                by_code: false,
+                address: w.peer,
+                by_code,
                 asked_at: idn_common::epoch::secs(),
             };
             st.pending.insert(
@@ -293,9 +383,18 @@ impl Authority {
         // The event after `state` is let go, as everywhere else: `node_set` holds the
         // events lock while it looks at `state` (a deadlock otherwise).
         self.event(AuthorityEvent::JoinRequested(req));
-        status(s, "pending")?;
-        // Wait for the decision, the window closing, or the device leaving.
-        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+        id
+    }
+
+    /// The operator's decision on join `id` (`None`: the device left, or `open` said the
+    /// wait is over), and the name the operator gave the device, if any. The join is no
+    /// longer pending after.
+    fn await_operator(
+        &self,
+        s: &mut TcpStream,
+        id: u64,
+        open: impl Fn() -> bool,
+    ) -> (Option<bool>, Option<String>) {
         let outcome = loop {
             let d = self
                 .0
@@ -307,7 +406,7 @@ impl Authority {
             if let Some(d) = d {
                 break Some(d);
             }
-            if !self.pairing_open() {
+            if !open() {
                 break None;
             }
             let mut b = [0u8; 1];
@@ -324,53 +423,49 @@ impl Authority {
             .pending
             .remove(&id)
             .and_then(|p| p.name);
+        (outcome, given)
+    }
+
+    /// The end of a join an operator was asked about: approved (enrolled by the name the
+    /// operator gave, told with `approved`), denied (its key kept on the deny list), or
+    /// not decided (closed). `status` gives the other answers' XML. Gives the record of an
+    /// approved device.
+    fn operator_decided(
+        &self,
+        s: &mut TcpStream,
+        w: &Joiner,
+        id: u64,
+        (outcome, given): (Option<bool>, Option<String>),
+        approved: &str,
+        status: impl Fn(&str) -> String,
+    ) -> io::Result<Option<Record>> {
         match outcome {
             Some(true) => {
-                let (cert, rec) = self.enrol(&spki, given.as_deref().unwrap_or(&name), &kind)?;
-                status(s, "approved")?;
-                proto::send(s, &format!(r#"<idn_cert cert="{}"/>"#, b64(&cert)))?;
-                self.event(AuthorityEvent::Approved(self.enrolled(&rec)));
-                // Joined by code: a device with a person at it confirms the code there too,
-                // for up to 10 minutes, and withdraws if it doesn't match (§E.10.4): its
-                // certificate is taken back. A device that confirms, or one that doesn't
-                // ask its person, just closes.
-                let by = std::time::Instant::now() + Duration::from_secs(11 * 60);
-                let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-                loop {
-                    match proto::recv_by(s, proto::MAX_PLAIN, by) {
-                        Ok(Some(m)) if m.name == "idn_join_withdraw" => {
-                            crate::log::log(&format!(
-                                "trust: {name:?} withdrew its join (its code wasn't confirmed there): certificate taken back"
-                            ));
-                            self.withdraw(&fp, &rec.info.serial)?;
-                            break;
-                        }
-                        Ok(Some(_)) => {}
-                        // (Until the 11 minutes are up: past them every read times out at
-                        // once, and on Windows a timeout is a poll timeout, so this went
-                        // round for good; bug run 2026-11-25.)
-                        Err(e)
-                            if crate::transport::is_poll_timeout(&e)
-                                && std::time::Instant::now() < by => {}
-                        _ => break,
-                    }
-                }
+                let rec = self.finish_join(
+                    s,
+                    w.spki,
+                    given.as_deref().unwrap_or(w.name),
+                    w.kind,
+                    approved,
+                )?;
+                Ok(Some(rec))
             }
             Some(false) => {
-                self.0.state.lock_ok().denied.insert(fp.clone());
+                self.0.state.lock_ok().denied.insert(w.fp.to_owned());
                 self.save()?;
-                status(s, "denied")?;
+                proto::send(s, &status("denied"))?;
                 self.event(AuthorityEvent::Denied {
-                    name,
-                    fingerprint: fp,
+                    name: w.name.to_owned(),
+                    fingerprint: w.fp.to_owned(),
                 });
+                Ok(None)
             }
             None => {
-                let _ = status(s, "closed");
+                let _ = proto::send(s, &status("closed"));
                 self.event(AuthorityEvent::JoinCancelled(id));
+                Ok(None)
             }
         }
-        Ok(())
     }
 
     /// A join with a typed code (§E.10.10): one SPAKE2 run per waiting code, the
@@ -379,7 +474,7 @@ impl Authority {
     pub(super) fn code_join(
         &self,
         s: &mut TcpStream,
-        w: &CodeJoiner,
+        w: &Joiner,
         x: &[u8],
         nd: &[u8],
         mode: crate::trust::JoinMode,
@@ -488,92 +583,19 @@ impl Authority {
             name: w.name.to_owned(),
             fingerprint: w.fp.to_owned(),
         });
+        let approved = state("approved").with_attr("by", "code").to_xml();
         if mode != crate::trust::JoinMode::CodeAndApproval {
-            let (cert, rec) = self.enrol(w.spki, w.name, w.kind)?;
-            proto::send(s, &state("approved").with_attr("by", "code").to_xml())?;
-            proto::send(s, &format!(r#"<idn_cert cert="{}"/>"#, b64(&cert)))?;
-            self.event(AuthorityEvent::Approved(self.enrolled(&rec)));
+            self.finish_join(s, w.spki, w.name, w.kind, &approved)?;
             return Ok(());
         }
         // Code and approval: waits for an operator, for as long as a code lasts, the
         // pairing window not needed (issuing the code opened the way).
-        let (id, req) = {
-            let mut st = self.0.state.lock_ok();
-            let id = st.next_id;
-            st.next_id += 1;
-            let req = JoinRequest {
-                id,
-                name: w.name.to_owned(),
-                kind: w.kind.to_owned(),
-                fingerprint: w.fp.to_owned(),
-                code: String::new(),
-                address: w.peer,
-                by_code: true,
-                asked_at: idn_common::epoch::secs(),
-            };
-            st.pending.insert(
-                id,
-                PendingJoin {
-                    req: req.clone(),
-                    decision: None,
-                    name: None,
-                },
-            );
-            (id, req)
-        };
-        self.event(AuthorityEvent::JoinRequested(req));
+        let id = self.ask_operator(w, String::new(), true);
         proto::send(s, &state("pending").with_attr("by", "code").to_xml())?;
         let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
-        let end = Instant::now() + Duration::from_secs(crate::trust::join_code::CODE_LIFE_S);
-        let outcome = loop {
-            let d = self
-                .0
-                .state
-                .lock_ok()
-                .pending
-                .get(&id)
-                .and_then(|p| p.decision);
-            if let Some(d) = d {
-                break Some(d);
-            }
-            if Instant::now() >= end {
-                break None;
-            }
-            let mut b = [0u8; 1];
-            match s.read(&mut b) {
-                Ok(0) => break None,
-                Err(e) if crate::transport::is_poll_timeout(&e) => {}
-                _ => break None,
-            }
-        };
-        let given = self
-            .0
-            .state
-            .lock_ok()
-            .pending
-            .remove(&id)
-            .and_then(|p| p.name);
-        match outcome {
-            Some(true) => {
-                let (cert, rec) = self.enrol(w.spki, given.as_deref().unwrap_or(w.name), w.kind)?;
-                proto::send(s, &state("approved").with_attr("by", "code").to_xml())?;
-                proto::send(s, &format!(r#"<idn_cert cert="{}"/>"#, b64(&cert)))?;
-                self.event(AuthorityEvent::Approved(self.enrolled(&rec)));
-            }
-            Some(false) => {
-                self.0.state.lock_ok().denied.insert(w.fp.to_owned());
-                self.save()?;
-                proto::send(s, &state("denied").to_xml())?;
-                self.event(AuthorityEvent::Denied {
-                    name: w.name.to_owned(),
-                    fingerprint: w.fp.to_owned(),
-                });
-            }
-            None => {
-                let _ = proto::send(s, &state("closed").to_xml());
-                self.event(AuthorityEvent::JoinCancelled(id));
-            }
-        }
+        let end = Instant::now() + crate::trust::codes::CODE_LIFE;
+        let decision = self.await_operator(s, id, || Instant::now() < end);
+        self.operator_decided(s, w, id, decision, &approved, |st| state(st).to_xml())?;
         Ok(())
     }
 
@@ -683,60 +705,12 @@ impl Authority {
         let (mut tls, peer_cert) =
             crate::secure::wrap_with_peer(s, rustls::Connection::Server(conn))?;
         let cert = peer_cert.ok_or_else(|| err("no client certificate"))?;
-        let mut info = self.0.anchor.verify_with(&cert, false)?;
-        // Revoked: marked so, on the deny list, or in the CRL. A certificate our CA signed
-        // that is none of these but missing from devices.tsv (lost, damaged or restored
-        // from an older backup) is a device we enrolled: learn it again rather than
-        // telling it to wipe its enrolment.
-        let in_crl = self.0.anchor.verify_with(&cert, true).is_err();
-        let revoked = {
-            let mut st = self.0.state.lock_ok();
-            let known = st.devices.iter().find(|r| r.info.serial == info.serial);
-            let revoked =
-                in_crl || st.denied.contains(&info.fingerprint) || known.is_some_and(|r| r.revoked);
-            if known.is_none() && !revoked {
-                crate::log::log(&format!(
-                    "trust: {:?} ({}) was missing from devices.tsv; added again from its certificate",
-                    info.name, info.fingerprint
-                ));
-                st.devices.push(Record {
-                    info: CertInfo {
-                        name: display_name(&info.name),
-                        ..info.clone()
-                    },
-                    revoked: false,
-                    withdrawn: false,
-                });
-                drop(st);
-                self.save()?;
-            }
-            revoked
-        };
-        // Registered first, then sent the current CRL outside the state lock. A newer
-        // CRL pushed in between may arrive first; devices ignore the older number.
-        // Checked again under the lock that lists it online, the one a revocation takes:
-        // one between the check above and here would find no session to close, and this
-        // one would stay open (as `node_stream` does).
+        let info = self.0.anchor.verify_with(&cert, false)?;
+        let revoked = self.revoked_or_learned(&cert, &info)?;
         let registered = if revoked {
             None
         } else {
-            tls.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))?;
-            let w = Arc::new(Mutex::new(tls.try_clone()?));
-            let mut st = self.0.state.lock_ok();
-            let revoked_now = st.denied.contains(&info.fingerprint)
-                || st
-                    .devices
-                    .iter()
-                    .any(|r| r.info.serial == info.serial && r.revoked);
-            if revoked_now {
-                None
-            } else {
-                let id = st.next_conn;
-                st.next_conn += 1;
-                st.online.push((info.fingerprint.clone(), id, w.clone()));
-                let crl = format!(r#"<idn_crl crl="{}"/>"#, b64(&st.crl_der));
-                Some((w, id, crl))
-            }
+            self.go_online(&tls, &info)?
         };
         let Some((w, conn_id, crl)) = registered else {
             // Inside TLS, so the notice is authentic; flushed before closing (lab X-t4).
@@ -748,265 +722,373 @@ impl Authority {
             return Ok(());
         };
         let address = raw.peer_addr().map(|a| a.ip()).ok();
-        let r = (|| -> io::Result<()> {
-            proto::send(&mut *w.lock_ok(), &crl)?;
-            // The site's options, if any (§E.20.4).
-            let options = {
-                let st = self.0.state.lock_ok();
-                (st.options.version > 0).then(|| st.options.to_xml())
-            };
-            if let Some(o) = options {
-                proto::send(&mut *w.lock_ok(), &o)?;
+        let r = self.enrolled_messages(
+            &tls,
+            &crl,
+            Enrolled {
+                w: &w,
+                conn_id,
+                cert: &cert,
+                info,
+                address,
+                last_lan: None,
+                gate: super::node_traffic::MessageGate::new(),
+            },
+        );
+        self.enrolled_gone(conn_id);
+        let _ = raw.shutdown(std::net::Shutdown::Both);
+        r
+    }
+
+    /// Whether an enrolled device's certificate is revoked: marked so, on the deny list,
+    /// or in the CRL. A certificate our CA signed that is none of these but missing from
+    /// devices.tsv (lost, damaged or restored from an older backup) is a device we
+    /// enrolled: learn it again rather than telling it to wipe its enrolment.
+    fn revoked_or_learned(&self, cert: &[u8], info: &CertInfo) -> io::Result<bool> {
+        let in_crl = self.0.anchor.verify_with(cert, true).is_err();
+        let mut st = self.0.state.lock_ok();
+        let known = st.devices.iter().find(|r| r.info.serial == info.serial);
+        let revoked =
+            in_crl || st.denied.contains(&info.fingerprint) || known.is_some_and(|r| r.revoked);
+        if known.is_none() && !revoked {
+            crate::log::log(&format!(
+                "trust: {:?} ({}) was missing from devices.tsv; added again from its certificate",
+                info.name, info.fingerprint
+            ));
+            st.devices.push(Record {
+                info: CertInfo {
+                    name: display_name(&info.name),
+                    ..info.clone()
+                },
+                revoked: false,
+                withdrawn: false,
+            });
+            drop(st);
+            self.save()?;
+        }
+        Ok(revoked)
+    }
+
+    /// An enrolled device listed online, with the current CRL to send it: its writer and
+    /// connection id. `None` when it was revoked meanwhile.
+    /// Registered first, then sent the current CRL outside the state lock. A newer
+    /// CRL pushed in between may arrive first; devices ignore the older number.
+    /// Checked again under the lock that lists it online, the one a revocation takes:
+    /// one between the check before and here would find no session to close, and this
+    /// one would stay open (as `node_stream` does).
+    #[allow(clippy::type_complexity)]
+    fn go_online(
+        &self,
+        tls: &TcpStream,
+        info: &CertInfo,
+    ) -> io::Result<Option<(Arc<Mutex<TcpStream>>, u64, String)>> {
+        tls.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))?;
+        let w = Arc::new(Mutex::new(tls.try_clone()?));
+        let mut st = self.0.state.lock_ok();
+        let revoked_now = st.denied.contains(&info.fingerprint)
+            || st
+                .devices
+                .iter()
+                .any(|r| r.info.serial == info.serial && r.revoked);
+        if revoked_now {
+            return Ok(None);
+        }
+        let id = st.next_conn;
+        st.next_conn += 1;
+        st.online.push((info.fingerprint.clone(), id, w.clone()));
+        let crl = format!(r#"<idn_crl crl="{}"/>"#, b64(&st.crl_der));
+        Ok(Some((w, id, crl)))
+    }
+
+    /// An enrolled device's session once online: the CRL and the site's options sent, then
+    /// its messages served until it leaves, closes, or is revoked.
+    fn enrolled_messages(&self, tls: &TcpStream, crl: &str, mut e: Enrolled) -> io::Result<()> {
+        proto::send(&mut *e.w.lock_ok(), crl)?;
+        // The site's options, if any (§E.20.4).
+        let options = {
+            let st = self.0.state.lock_ok();
+            (st.options.version > 0).then(|| st.options.to_xml())
+        };
+        if let Some(o) = options {
+            proto::send(&mut *e.w.lock_ok(), &o)?;
+        }
+        // Inside TLS nothing follows a message that must stay unread: buffered reads.
+        let mut rd = io::BufReader::new(tls.try_clone()?);
+        while let Some(m) = proto::recv(&mut rd)? {
+            // Revoked meanwhile (taken off `online`, told): nothing more it says is
+            // served, an administrator's request least of all; the session ends.
+            if !self
+                .0
+                .state
+                .lock_ok()
+                .online
+                .iter()
+                .any(|(_, id, _)| *id == e.conn_id)
+            {
+                break;
             }
-            // Inside TLS nothing follows a message that must stay unread: buffered reads.
-            let mut rd = io::BufReader::new(tls.try_clone()?);
-            let mut last_lan: Option<Instant> = None;
-            // Its `idn_node_message`s: a Node's only, at a limited rate.
-            let mut gate = super::node_traffic::MessageGate::new();
-            while let Some(m) = proto::recv(&mut rd)? {
-                // Revoked meanwhile (taken off `online`, told): nothing more it says is
-                // served, an administrator's request least of all; the session ends.
-                if !self
-                    .0
-                    .state
-                    .lock_ok()
-                    .online
-                    .iter()
-                    .any(|(_, id, _)| *id == conn_id)
+            if !self.enrolled_message(&mut e, &m)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// One message of an enrolled device's session. False when the session ends.
+    fn enrolled_message(&self, e: &mut Enrolled, m: &Element) -> io::Result<bool> {
+        match m.name.as_str() {
+            "idn_admin_claim" if !e.info.admin => self.on_admin_claim(e, m)?,
+            "idn_admin" if e.info.admin => {
+                let mut reply = self.admin(m);
+                // (Its request's number echoed: two at once were answered in
+                // order and each caller took the first answer; bug run 2026-11-25.)
+                if let Some(r) = m.attr("req").filter(|r| r.len() <= 20) {
+                    reply = reply.with_attr("req", r);
+                }
+                e.send(&reply.to_xml())?;
+            }
+            // Not an administrator: told so, rather than left waiting.
+            "idn_admin" => {
+                let mut reply = Element::new("idn_admin_result")
+                    .with_attr("op", m.attr("op").unwrap_or(""))
+                    .with_attr("ok", "false")
+                    .with_attr("error", "not an administrator");
+                if let Some(r) = m.attr("req").filter(|r| r.len() <= 20) {
+                    reply = reply.with_attr("req", r);
+                }
+                e.send(&reply.to_xml())?;
+            }
+            // The site's audio transmitters and their channel counts, from the
+            // machines' reports (§E.12.12): what a desk's routing view shows of
+            // the network's sources.
+            // A machine asks for its newest release (idn-node.md §N.42).
+            "idn_update_check" => {
+                let short = |k: &str| {
+                    m.attr(k)
+                        .unwrap_or("")
+                        .chars()
+                        .take(120)
+                        .collect::<String>()
+                };
+                self.event(AuthorityEvent::UpdateCheck {
+                    fingerprint: e.info.fingerprint.clone(),
+                    product: short("product"),
+                    version: short("version"),
+                });
+            }
+            // A client's pairing relayed by this machine (idn-node.md §N.42.3):
+            // held for the host; refused at once when it can't be.
+            "idn_key_request" => {
+                if let Some(reply) = self.key_requested(m, e.conn_id, &e.info) {
+                    e.send(&reply.to_xml())?;
+                }
+            }
+            // A relayed request taken back by its relay (§N.42.3).
+            "idn_key_withdraw" => {
+                self.key_withdrawn(m.attr("req"), e.conn_id);
+            }
+            // The pairing code this relay shows (idn-node.md §N.42.3):
+            // made by the site, sent back.
+            "idn_pairing_code" => self.on_pairing_code(e, m)?,
+            // This machine leaves the site (idn-node.md §N.42).
+            "idn_leave" => {
+                if let Err(err) = self.left(&e.info) {
+                    crate::log::log(&format!("site authority: a machine leaving: {err}"));
+                }
+                // (Its certificate revoked: the session ends here, its endpoint
+                // and reports with it.)
+                return Ok(false);
+            }
+            // A named API key used on this device (idn-node.md §N.42).
+            "idn_key_used" => {
+                let key = m.attr("key").unwrap_or("");
+                if !key.is_empty()
+                    && key.len() <= 64
+                    && key.bytes().all(|b| b.is_ascii_alphanumeric())
                 {
-                    break;
-                }
-                match m.name.as_str() {
-                    "idn_admin_claim" if !info.admin => {
-                        let reply =
-                            match self.claim_admin(&cert, &info, m.attr("code").unwrap_or("")) {
-                                Ok((der, admin)) => {
-                                    // (This session is the new certificate's from now on:
-                                    // its leaving names that one.)
-                                    info = admin;
-                                    format!(r#"<idn_cert cert="{}"/>"#, b64(&der))
-                                }
-                                Err(e) => {
-                                    let mut r = Element::new("idn_admin_claim_result")
-                                        .with_attr("ok", "false")
-                                        .with_attr("error", &e.to_string());
-                                    // (Not the code's fault: the device may try again.)
-                                    if !e.get_ref().is_some_and(|i| i.is::<WrongAdminCode>()) {
-                                        r = r.with_attr("retry", "true");
-                                    }
-                                    r.to_xml()
-                                }
-                            };
-                        proto::send(&mut *w.lock_ok(), &reply)?;
-                    }
-                    "idn_admin" if info.admin => {
-                        let mut reply = self.admin(&m);
-                        // (Its request's number echoed: two at once were answered in
-                        // order and each caller took the first answer; bug run 2026-11-25.)
-                        if let Some(r) = m.attr("req").filter(|r| r.len() <= 20) {
-                            reply = reply.with_attr("req", r);
-                        }
-                        proto::send(&mut *w.lock_ok(), &reply.to_xml())?;
-                    }
-                    // Not an administrator: told so, rather than left waiting.
-                    "idn_admin" => {
-                        let mut reply = Element::new("idn_admin_result")
-                            .with_attr("op", m.attr("op").unwrap_or(""))
-                            .with_attr("ok", "false")
-                            .with_attr("error", "not an administrator");
-                        if let Some(r) = m.attr("req").filter(|r| r.len() <= 20) {
-                            reply = reply.with_attr("req", r);
-                        }
-                        proto::send(&mut *w.lock_ok(), &reply.to_xml())?;
-                    }
-                    // The site's audio transmitters and their channel counts, from the
-                    // machines' reports (§E.12.12): what a desk's routing view shows of
-                    // the network's sources.
-                    // A machine asks for its newest release (idn-node.md §N.42).
-                    "idn_update_check" => {
-                        let short = |k: &str| {
-                            m.attr(k)
-                                .unwrap_or("")
-                                .chars()
-                                .take(120)
-                                .collect::<String>()
-                        };
-                        self.event(AuthorityEvent::UpdateCheck {
-                            fingerprint: info.fingerprint.clone(),
-                            product: short("product"),
-                            version: short("version"),
-                        });
-                    }
-                    // A client's pairing relayed by this machine (idn-node.md §N.42.3):
-                    // held for the host; refused at once when it can't be.
-                    "idn_key_request" => {
-                        if let Some(reply) = self.key_requested(&m, conn_id, &info) {
-                            proto::send(&mut *w.lock_ok(), &reply.to_xml())?;
-                        }
-                    }
-                    // A relayed request taken back by its relay (§N.42.3).
-                    "idn_key_withdraw" => {
-                        self.key_withdrawn(m.attr("req"), conn_id);
-                    }
-                    // The pairing code this relay shows (idn-node.md §N.42.3):
-                    // made by the site, sent back.
-                    "idn_pairing_code" => {
-                        // Only to a machine marked as a pairing relay.
-                        let reply = if self.is_relay(&info.fingerprint) {
-                            let (code, until, left) = self.pairing_code_left(&info.fingerprint);
-                            Element::new("idn_pairing_code_result")
-                                .with_attr("req", m.attr("req").unwrap_or(""))
-                                .with_attr("code", &code)
-                                .with_attr("until", &until.to_string())
-                                .with_attr("left", &left.to_string())
-                        } else {
-                            Element::new("idn_pairing_code_result")
-                                .with_attr("req", m.attr("req").unwrap_or(""))
-                                .with_attr(
-                                    "error",
-                                    "this machine isn't a pairing relay: mark it as one in the Site Manager",
-                                )
-                        };
-                        proto::send(&mut *w.lock_ok(), &reply.to_xml())?;
-                    }
-                    // This machine leaves the site (idn-node.md §N.42).
-                    "idn_leave" => {
-                        if let Err(e) = self.left(&info) {
-                            crate::log::log(&format!("site authority: a machine leaving: {e}"));
-                        }
-                        // (Its certificate revoked: the session ends here, its endpoint
-                        // and reports with it.)
-                        break;
-                    }
-                    // A named API key used on this device (idn-node.md §N.42).
-                    "idn_key_used" => {
-                        let key = m.attr("key").unwrap_or("");
-                        if !key.is_empty()
-                            && key.len() <= 64
-                            && key.bytes().all(|b| b.is_ascii_alphanumeric())
-                        {
-                            self.event(AuthorityEvent::KeyUsed {
-                                key: key.to_owned(),
-                                machine: info.name.clone(),
-                            });
-                        }
-                    }
-                    "idn_site_transmitters" => {
-                        let reply = site_transmitters(&self.node_reports());
-                        proto::send(&mut *w.lock_ok(), &reply.to_xml())?;
-                    }
-                    // The directory of channel endpoints (§E.12.2).
-                    "idn_endpoint" => {
-                        let port = m.attr("port").and_then(|p| p.parse::<u16>().ok());
-                        if let (Some(port @ 1..), Some(address)) = (port, address) {
-                            let e = Endpoint {
-                                info: info.clone(),
-                                address,
-                                port,
-                                tcp: matches!(m.attr("tcp"), Some("1" | "true")),
-                            };
-                            self.0.state.lock_ok().endpoints.insert(conn_id, e.clone());
-                            self.directory_changed(vec![e.element()], conn_id);
-                        } else if port == Some(0) {
-                            // Withdrawn (its channel ended): gone from the directory unless
-                            // another connection of the device still announces one.
-                            let gone = {
-                                let mut st = self.0.state.lock_ok();
-                                st.endpoints.remove(&conn_id).filter(|e| {
-                                    !st.endpoints
-                                        .values()
-                                        .any(|o| o.info.fingerprint == e.info.fingerprint)
-                                })
-                            };
-                            if let Some(e) = gone {
-                                self.directory_changed(
-                                    vec![Element::new("gone").with_attr("fp", &e.info.fingerprint)],
-                                    conn_id,
-                                );
-                            }
-                        }
-                    }
-                    // An IDN Node's report (idn-node.md §N.11.2).
-                    "idn_node_report" => {
-                        gate.node = true;
-                        self.0.state.lock_ok().node_reports.insert(
-                            conn_id,
-                            (info.fingerprint.clone(), m.clone(), Instant::now(), address),
-                        );
-                    }
-                    // A Node's crash report (idn-node.md §N.16): kept once, by device.
-                    "idn_node_crash" => {
-                        if let Err(e) = keep_report(&self.0.dir, &info.fingerprint, &m) {
-                            crate::log::log(&format!(
-                                "site: a crash report from {}: {e}",
-                                info.fingerprint
-                            ));
-                        }
-                    }
-                    // A program's alert, through its Node (idn-site-manager.md §SM.7.1).
-                    "idn_node_alert" => {
-                        if let Err(e) = keep_alert(&self.0.dir, &info.fingerprint, &m) {
-                            crate::log::log(&format!(
-                                "site: an alert from {}: {e}",
-                                info.fingerprint
-                            ));
-                        }
-                    }
-                    // A Node's message for the application (remote support's audit,
-                    // idn-site-manager.md §SM.10.7): a Node's session only, rate-limited.
-                    "idn_node_message" => self.node_message(&info.fingerprint, &m, &mut gate),
-                    "idn_node_set_result" => {
-                        if let Some(id) = m.attr("id").and_then(|i| i.parse::<u64>().ok()) {
-                            let mut st = self.0.state.lock_ok();
-                            // Only the machine it was sent to, for a setting still waited for:
-                            // any enrolled device could otherwise answer for another, or
-                            // fill this with answers nobody waits for.
-                            if st.node_pending.get(&id) == Some(&info.fingerprint) {
-                                st.node_results.insert(id, m.clone());
-                            }
-                            drop(st);
-                            let (_, cv) = &self.0.events;
-                            cv.notify_all();
-                        }
-                    }
-                    // A certificate for the machine's HTTPS ports (§E.10.11): one every
-                    // 10 s at most a connection (signing isn't free).
-                    "idn_lan_cert" => {
-                        if last_lan.is_some_and(|t: Instant| t.elapsed() < LAN_EVERY) {
-                            let reply = Element::new("idn_lan_cert")
-                                .with_attr("error", "asked again too soon");
-                            proto::send(&mut *w.lock_ok(), &reply.to_xml())?;
-                            continue;
-                        }
-                        last_lan = Some(Instant::now());
-                        let reply = match self.issue_lan(&cert, &info, &m, address) {
-                            Ok(der) => Element::new("idn_lan_cert").with_attr("cert", &b64(&der)),
-                            Err(e) => {
-                                crate::log::log(&format!(
-                                    "trust: no HTTPS certificate for {:?}: {e}",
-                                    info.name
-                                ));
-                                Element::new("idn_lan_cert").with_attr("error", &e.to_string())
-                            }
-                        };
-                        proto::send(&mut *w.lock_ok(), &reply.to_xml())?;
-                    }
-                    "idn_directory" => {
-                        let list = {
-                            let mut st = self.0.state.lock_ok();
-                            st.directory_subs.insert(conn_id);
-                            let mut list = Element::new("idn_directory_result")
-                                .with_attr("devices", &super::device_count(&st).to_string());
-                            list.children = st.endpoints.values().map(Endpoint::element).collect();
-                            list
-                        };
-                        proto::send(&mut *w.lock_ok(), &list.to_xml())?;
-                    }
-                    _ => {}
+                    self.event(AuthorityEvent::KeyUsed {
+                        key: key.to_owned(),
+                        machine: e.info.name.clone(),
+                    });
                 }
             }
-            Ok(())
-        })();
+            "idn_site_transmitters" => {
+                let reply = site_transmitters(&self.node_reports());
+                e.send(&reply.to_xml())?;
+            }
+            // The directory of channel endpoints (§E.12.2).
+            "idn_endpoint" => self.on_endpoint(e, m),
+            // An IDN Node's report (idn-node.md §N.11.2).
+            "idn_node_report" => {
+                e.gate.node = true;
+                self.0.state.lock_ok().node_reports.insert(
+                    e.conn_id,
+                    (
+                        e.info.fingerprint.clone(),
+                        m.clone(),
+                        Instant::now(),
+                        e.address,
+                    ),
+                );
+            }
+            // A Node's crash report (idn-node.md §N.16): kept once, by device.
+            "idn_node_crash" => {
+                if let Err(err) = keep_report(&self.0.dir, &e.info.fingerprint, m) {
+                    crate::log::log(&format!(
+                        "site: a crash report from {}: {err}",
+                        e.info.fingerprint
+                    ));
+                }
+            }
+            // A program's alert, through its Node (idn-site-manager.md §SM.7.1).
+            "idn_node_alert" => {
+                if let Err(err) = keep_alert(&self.0.dir, &e.info.fingerprint, m) {
+                    crate::log::log(&format!(
+                        "site: an alert from {}: {err}",
+                        e.info.fingerprint
+                    ));
+                }
+            }
+            // A Node's message for the application (remote support's audit,
+            // idn-site-manager.md §SM.10.7): a Node's session only, rate-limited.
+            "idn_node_message" => self.node_message(&e.info.fingerprint, m, &mut e.gate),
+            "idn_node_set_result" => {
+                if let Some(id) = m.attr("id").and_then(|i| i.parse::<u64>().ok()) {
+                    let mut st = self.0.state.lock_ok();
+                    // Only the machine it was sent to, for a setting still waited for:
+                    // any enrolled device could otherwise answer for another, or
+                    // fill this with answers nobody waits for.
+                    if st.node_pending.get(&id) == Some(&e.info.fingerprint) {
+                        st.node_results.insert(id, m.clone());
+                    }
+                    drop(st);
+                    let (_, cv) = &self.0.events;
+                    cv.notify_all();
+                }
+            }
+            // A certificate for the machine's HTTPS ports (§E.10.11): one every
+            // 10 s at most a connection (signing isn't free).
+            "idn_lan_cert" => self.on_lan_cert(e, m)?,
+            "idn_directory" => {
+                let list = {
+                    let mut st = self.0.state.lock_ok();
+                    st.directory_subs.insert(e.conn_id);
+                    let mut list = Element::new("idn_directory_result")
+                        .with_attr("devices", &super::device_count(&st).to_string());
+                    list.children = st.endpoints.values().map(Endpoint::element).collect();
+                    list
+                };
+                e.send(&list.to_xml())?;
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    /// `idn_admin_claim`: the first administrator's code (§E.10.8), answered with the
+    /// admin certificate or why not.
+    fn on_admin_claim(&self, e: &mut Enrolled, m: &Element) -> io::Result<()> {
+        let reply = match self.claim_admin(e.cert, &e.info, m.attr("code").unwrap_or("")) {
+            Ok((der, admin)) => {
+                // (This session is the new certificate's from now on:
+                // its leaving names that one.)
+                e.info = admin;
+                format!(r#"<idn_cert cert="{}"/>"#, b64(&der))
+            }
+            Err(err) => {
+                let mut r = Element::new("idn_admin_claim_result")
+                    .with_attr("ok", "false")
+                    .with_attr("error", &err.to_string());
+                // (Not the code's fault: the device may try again.)
+                if !err.get_ref().is_some_and(|i| i.is::<WrongAdminCode>()) {
+                    r = r.with_attr("retry", "true");
+                }
+                r.to_xml()
+            }
+        };
+        e.send(&reply)
+    }
+
+    /// `idn_pairing_code`: the pairing code this relay shows (idn-node.md §N.42.3).
+    fn on_pairing_code(&self, e: &Enrolled, m: &Element) -> io::Result<()> {
+        // Only to a machine marked as a pairing relay.
+        let reply = if self.is_relay(&e.info.fingerprint) {
+            let (code, until, left) = self.pairing_code_left(&e.info.fingerprint);
+            Element::new("idn_pairing_code_result")
+                .with_attr("req", m.attr("req").unwrap_or(""))
+                .with_attr("code", &code)
+                .with_attr("until", &until.to_string())
+                .with_attr("left", &left.to_string())
+        } else {
+            Element::new("idn_pairing_code_result")
+                .with_attr("req", m.attr("req").unwrap_or(""))
+                .with_attr(
+                    "error",
+                    "this machine isn't a pairing relay: mark it as one in the Site Manager",
+                )
+        };
+        e.send(&reply.to_xml())
+    }
+
+    /// `idn_endpoint`: the device's channel endpoint in the directory (§E.12.2), or
+    /// withdrawn (port 0).
+    fn on_endpoint(&self, e: &Enrolled, m: &Element) {
+        let conn_id = e.conn_id;
+        let port = m.attr("port").and_then(|p| p.parse::<u16>().ok());
+        if let (Some(port @ 1..), Some(address)) = (port, e.address) {
+            let ep = Endpoint {
+                info: e.info.clone(),
+                address,
+                port,
+                tcp: matches!(m.attr("tcp"), Some("1" | "true")),
+            };
+            self.0.state.lock_ok().endpoints.insert(conn_id, ep.clone());
+            self.directory_changed(vec![ep.element()], conn_id);
+        } else if port == Some(0) {
+            // Withdrawn (its channel ended): gone from the directory unless
+            // another connection of the device still announces one.
+            let gone = {
+                let mut st = self.0.state.lock_ok();
+                st.endpoints.remove(&conn_id).filter(|e| {
+                    !st.endpoints
+                        .values()
+                        .any(|o| o.info.fingerprint == e.info.fingerprint)
+                })
+            };
+            if let Some(e) = gone {
+                self.directory_changed(
+                    vec![Element::new("gone").with_attr("fp", &e.info.fingerprint)],
+                    conn_id,
+                );
+            }
+        }
+    }
+
+    /// `idn_lan_cert`: a certificate for the machine's HTTPS ports (§E.10.11), one every
+    /// 10 s at most a connection.
+    fn on_lan_cert(&self, e: &mut Enrolled, m: &Element) -> io::Result<()> {
+        if e.last_lan.is_some_and(|t: Instant| t.elapsed() < LAN_EVERY) {
+            let reply = Element::new("idn_lan_cert").with_attr("error", "asked again too soon");
+            return e.send(&reply.to_xml());
+        }
+        e.last_lan = Some(Instant::now());
+        let reply = match self.issue_lan(e.cert, &e.info, m, e.address) {
+            Ok(der) => Element::new("idn_lan_cert").with_attr("cert", &b64(&der)),
+            Err(err) => {
+                crate::log::log(&format!(
+                    "trust: no HTTPS certificate for {:?}: {err}",
+                    e.info.name
+                ));
+                Element::new("idn_lan_cert").with_attr("error", &err.to_string())
+            }
+        };
+        e.send(&reply.to_xml())
+    }
+
+    /// An enrolled device's session ended: its relayed key requests dropped, and it is
+    /// taken off the online list, the Node reports, the directory's subscribers and the
+    /// directory.
+    fn enrolled_gone(&self, conn_id: u64) {
         self.drop_key_requests(Some(conn_id));
         let gone = {
             let mut st = self.0.state.lock_ok();
@@ -1026,8 +1108,6 @@ impl Authority {
                 conn_id,
             );
         }
-        let _ = raw.shutdown(std::net::Shutdown::Both);
-        r
     }
 
     /// One remote administration request (§E.10.8).
@@ -1140,9 +1220,9 @@ impl Authority {
     }
 }
 
-/// The fields of a join by code (§E.10.10): the keys, the name and kind as sent (bound in
-/// the exchange) and as kept, and where it came from.
-pub(super) struct CodeJoiner<'a> {
+/// The fields of a join (§E.10.4; by code, §E.10.10): the keys, the name and kind as sent
+/// (bound in the exchange) and as kept, and where it came from.
+pub(super) struct Joiner<'a> {
     pub(super) spki: &'a [u8],
     pub(super) ca_spki: &'a [u8],
     pub(super) name_sent: &'a str,
@@ -1151,6 +1231,27 @@ pub(super) struct CodeJoiner<'a> {
     pub(super) kind: &'a str,
     pub(super) fp: &'a str,
     pub(super) peer: Option<IpAddr>,
+}
+
+/// An enrolled device's trust session (§E.10.2), as its messages are served.
+struct Enrolled<'a> {
+    w: &'a Arc<Mutex<TcpStream>>,
+    conn_id: u64,
+    cert: &'a [u8],
+    /// The device's certificate (the admin one once it claimed the role).
+    info: CertInfo,
+    address: Option<IpAddr>,
+    /// When it was last given an HTTPS certificate (one every `LAN_EVERY` at most).
+    last_lan: Option<Instant>,
+    /// Its `idn_node_message`s: a Node's only, at a limited rate.
+    gate: super::node_traffic::MessageGate,
+}
+
+impl Enrolled<'_> {
+    /// A message to the device.
+    fn send(&self, xml: &str) -> io::Result<()> {
+        proto::send(&mut *self.w.lock_ok(), xml)
+    }
 }
 
 /// `<idn_site_transmitters>` (§E.12.12): each machine's reported audio transmitters, with

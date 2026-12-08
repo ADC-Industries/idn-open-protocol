@@ -189,6 +189,21 @@ impl State {
                     }
                 }
             }
+            // Where phones find Voice (§SM.12): its addresses as this request reached the
+            // Site Manager, its latency mode and talkback channels. Any signed-in user, or
+            // a valid token for Voice itself (`app:voice`: a phone refreshing it).
+            ("GET", "/api/v1/voice")
+                if logged_in
+                    || web::bearer(&r).is_some_and(|t| {
+                        crate::voice::voice_token_ok(&self.authority, &self.users, t)
+                    }) =>
+            {
+                let found = self.voice.lock_ok().clone();
+                Response::json(
+                    crate::voice::info(found.as_ref(), r.header("host"), None).to_string(),
+                )
+                .with("Cache-Control", "no-store")
+            }
             (_, p) if p.starts_with("/api/") && !logged_in => {
                 Response::json_err("401 Unauthorized", "not logged in")
             }
@@ -202,8 +217,9 @@ impl State {
                 .with("Cache-Control", "no-store"),
             // Every machine, however it is connected (idn-site-manager.md §SM.7): the
             // status's `machines`, the same list as `GET /api/machines`.
-            ("GET", "/api/v1/machines") => Response::json(self.machines_json().to_string())
-                .with("Cache-Control", "no-store"),
+            ("GET", "/api/v1/machines") => {
+                Response::json(self.machines_json().to_string()).with("Cache-Control", "no-store")
+            }
             // The matrix's meters (idn-routing.md §A.15): the levels of every machine
             // with transmitters, asked of each at once (0.4 s at most), `{"tx": {name:
             // [dB, …]}}` (a transmitter's name holds its machine's).
@@ -428,8 +444,14 @@ impl State {
             ("GET", "/api/v1/api_keys") if role < Some(users::Role::Admin) => {
                 Response::json_err("403 Forbidden", "administrators only")
             }
+            // (The link's own key first, when there is one: every key, in one list.)
             ("GET", "/api/v1/api_keys") => {
-                Response::json(serde_json::Value::Array(self.api_keys()).to_string())
+                let list: Vec<serde_json::Value> = self
+                    .link_key_entry()
+                    .into_iter()
+                    .chain(self.api_keys())
+                    .collect();
+                Response::json(serde_json::Value::Array(list).to_string())
             }
             ("POST", "/api/v1/logout") => {
                 self.sessions.end(r.cookie("idn_site"));

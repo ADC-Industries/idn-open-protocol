@@ -26,7 +26,6 @@ use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, Publisher};
 use idn_open_protocol::codec::{
     Codec, CodecOutput, CodedAudio, CodedPicture, EncoderConfig, EncoderFactory, VideoEncoder,
 };
-use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -313,8 +312,8 @@ fn run(
     status.lock_ok().state = "receiving".into();
     let (mut scaler, mut scaled): (Option<Scaler>, Option<Frame>) = (None, None);
     let mut resampler: Option<Resampler> = None;
-    let mut coded: VecDeque<(i64, CodedPicture)> = VecDeque::new();
-    let mut coded_audio: VecDeque<(i64, CodedAudio)> = VecDeque::new();
+    let mut coded = crate::coded::CodedByPts::<CodedPicture>::new(16);
+    let mut coded_audio = crate::coded::CodedByPts::<CodedAudio>::new(32);
     let mut last = Instant::now();
     let mut clock = StreamClock::default();
     let tb = |i: Option<usize>| i.map_or((1, 1), |i| demux.streams[i].time_base);
@@ -339,7 +338,7 @@ fn run(
                     } else {
                         Vec::new()
                     };
-                    coded.push_back((
+                    coded.push(
                         pts,
                         CodedPicture {
                             codec: ps.codec,
@@ -347,10 +346,7 @@ fn run(
                             data,
                             extra,
                         },
-                    ));
-                    while coded.len() > 16 {
-                        coded.pop_front();
-                    }
+                    );
                 }
             }
             let Some(dec) = vdec.as_mut() else { continue };
@@ -359,9 +355,7 @@ fn run(
             }
             while let Some((frame, ts)) = dec.receive()? {
                 let mut planar = crate::player::to_planar(frame, &mut scaler, &mut scaled, None)?;
-                planar.coded = ts
-                    .and_then(|t| coded.iter().position(|c| c.0 == t))
-                    .map(|i| coded[i].1.clone());
+                planar.coded = ts.and_then(|t| coded.take(t));
                 planar.timestamp = Some(clock.stamp(ts, vtb));
                 let _ = out.send_planes(planar);
                 status.lock_ok().pictures += 1;
@@ -369,7 +363,7 @@ fn run(
             }
         } else if Some(p.stream) == a_idx {
             if let (Some((config, ch, rate)), Some(pts)) = (&aac, p.pts) {
-                coded_audio.push_back((
+                coded_audio.push(
                     pts,
                     CodedAudio {
                         data: p.data.clone(),
@@ -378,10 +372,7 @@ fn run(
                         channels: *ch,
                         sample_rate: *rate,
                     },
-                ));
-                while coded_audio.len() > 32 {
-                    coded_audio.pop_front();
-                }
+                );
             }
             let Some(d) = adec.as_mut() else { continue };
             if d.send(&p).is_err() {
@@ -398,10 +389,7 @@ fn run(
                     sample_rate: 48_000,
                     channels: vec![l, r],
                 };
-                let c = ts
-                    .and_then(|t| coded_audio.iter().position(|c| c.0 == t))
-                    .and_then(|i| coded_audio.remove(i))
-                    .map(|c| c.1);
+                let c = ts.and_then(|t| coded_audio.take(t));
                 let at = clock.stamp(ts, atb);
                 let _ = match c {
                     Some(c) => out.send_audio_coded_at(block, None, c, at),

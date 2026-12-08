@@ -2,23 +2,37 @@
 //! as far as the dequantised coefficients (`shq::decode_coefficients`), and the inverse
 //! DCT and the writing of samples run here (`idct.wgsl`), straight into the compositor's
 //! picture buffer. In f64, the CPU's precision, where the GPU has it; else, or when asked
-//! (`IDN_SWITCHER_IDCT=f32`), in f32.
+//! (`IDN_GPU_IDCT=f32`), in f32.
 
 use super::{CoefPicture, idct_basis};
 
 /// The arithmetic of the reconstruction (the CPU's too, [`super::idct_precision`]).
 pub use super::idct::Precision;
 
+/// The switch that fixes the GPU's inverse DCT at `f32` or `f64`, for every program that
+/// reconstructs SpeedHQ there (switcher, display, OBS plugin).
+pub const IDCT_SWITCH: &str = "IDN_GPU_IDCT";
+
 impl Precision {
-    /// The one to use on a device with `features`: f64 where it has it, unless the
-    /// environment variable `env` (`IDN_SWITCHER_IDCT`, `IDN_OBS_IDCT`) says `f32`, or,
-    /// with `env` unset, the machine's video settings say `fast` (§N.13).
-    pub fn for_features(features: wgpu::Features, env: &str) -> Precision {
-        let want = match std::env::var(env).ok().as_deref().map(str::trim) {
-            Some("f32") => Precision::F32,
-            Some("f64") => Precision::F64,
-            _ => super::idct::machine_precision().unwrap_or(Precision::F64),
-        };
+    /// What [`IDCT_SWITCH`] asks for (`f32` or `f64`), if it is set.
+    pub fn from_switch() -> Option<Precision> {
+        match crate::switches::value(IDCT_SWITCH)
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("f32") => Some(Precision::F32),
+            Some("f64") => Some(Precision::F64),
+            _ => None,
+        }
+    }
+
+    /// The one to use on a device with `features`: f64 where it has it, unless
+    /// [`IDCT_SWITCH`] says `f32`, or, with it unset, the machine's video settings say
+    /// `fast` (§N.13).
+    pub fn for_features(features: wgpu::Features) -> Precision {
+        let want = Precision::from_switch()
+            .or_else(super::idct::machine_precision)
+            .unwrap_or(Precision::F64);
         if want == Precision::F64 && features.contains(wgpu::Features::SHADER_F64) {
             Precision::F64
         } else {

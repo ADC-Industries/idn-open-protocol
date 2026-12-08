@@ -1,4 +1,4 @@
-//! `idn` runs its commands: by subcommand, under an old name, and says which there are.
+//! `idn` runs its commands: by subcommand (never by the name it runs under), and says which there are.
 
 use std::process::Command;
 
@@ -15,7 +15,7 @@ fn text(c: &mut Command) -> (i32, String) {
 }
 
 #[test]
-fn commands_and_old_names() {
+fn commands_by_subcommand_only() {
     let (code, out) = text(idn().arg("help"));
     assert_eq!(code, 0);
     for c in [
@@ -32,15 +32,16 @@ fn commands_and_old_names() {
     let (code, out) = text(idn().args(["nosuch"]));
     assert_eq!(code, 2);
     assert!(out.contains("no command \"nosuch\""), "{out}");
-    // Under an old name: that command.
+    // Under another name (the old `idn-doctor`): no command of its own any more, the
+    // first argument is the command.
     #[cfg(unix)]
     {
         let dir = idn_common::testing::TempDir::new("idn-cli");
         let link = dir.join("idn-doctor");
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_idn"), &link).unwrap();
-        let (code, out) = text(Command::new(&link).arg("--version"));
-        assert_eq!(code, 0);
-        assert!(out.starts_with("idn doctor "), "{out}");
+        let (code, out) = text(Command::new(&link).arg("summary"));
+        assert_eq!(code, 2);
+        assert!(out.contains("no command \"summary\""), "{out}");
     }
 }

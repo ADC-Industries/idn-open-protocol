@@ -134,10 +134,16 @@ pub fn main() {
     let media = media
         .or_else(|| node_media_dir(node.as_deref()))
         .unwrap_or_else(|| dir.join("media"));
-    let downloads = Arc::new(Downloads::with_version(tool.clone(), media.clone(), changes));
-    // The media folder kept as a library (§D.8): what is known of each item, programs'
-    // download requests (the Node serves it to the site when its library is on).
-    let library = crate::library::Library::new(media, downloads.clone());
+    let downloads = Arc::new(Downloads::with_version(
+        tool.clone(),
+        media.clone(),
+        changes,
+    ));
+    // The media folder kept as a library (§D.8): what is found of each item, programs'
+    // download requests; its items changed through the Node, which keeps its index (and
+    // serves it to the site when its library is on).
+    let keeper = node.clone().map(node_keeper);
+    let library = crate::library::Library::new(media, downloads.clone(), keeper);
     library.start();
     // yt-dlp's release checked weekly (sites change, and it follows within days). A
     // failed update (a release not signed by yt-dlp's key, a bad file) keeps the one here
@@ -212,8 +218,7 @@ pub fn main() {
     };
     // Uploads to the library come in pieces of up to 4 MB.
     let stop = Arc::new(AtomicBool::new(false));
-    web::serve_with(listener, None, handler, stop.clone(), UPLOAD_BODIES)
-    .unwrap_or_else(|e| {
+    web::serve_with(listener, None, handler, stop.clone(), UPLOAD_BODIES).unwrap_or_else(|e| {
         eprintln!("idn-data: {e}");
         std::process::exit(1)
     });
@@ -321,6 +326,19 @@ fn with_from(v: &Value, from: String) -> Value {
         o.insert("from".into(), Value::String(from));
     }
     f
+}
+
+/// The Node as the library index's keeper: its `library` request (idn-node.md §N.26).
+fn node_keeper(node: Arc<idn_open_protocol::node::Node>) -> crate::library::Keeper {
+    Arc::new(move |v: &Value| {
+        let r = node
+            .request(Element::new("library").with_attr("json", &v.to_string()))
+            .map_err(|e| e.to_string())?;
+        if r.name == "error" {
+            return Err(r.attr("text").unwrap_or("refused").to_owned());
+        }
+        serde_json::from_str(r.attr("json").unwrap_or("null")).map_err(|e| e.to_string())
+    })
 }
 
 /// The Node's media folder, if this program can write in it.
@@ -439,16 +457,16 @@ fn serve(app: &App, r: Request, who: Option<web::Who>) -> Response {
             }
             s["site"] = node_media(app.node.as_deref());
             // The library's catalog is its own request (it can be large): its version.
-            s["library_version"] =
-                json!(idn_open_protocol::library::scan(app.library.dir(), "").version);
+            s["library_version"] = json!(app.library.version());
             s["version"] = json!(app.version());
             s["build"] = json!(idn_open_protocol::build_line());
             Response::json(s.to_string()).with("Cache-Control", "no-store")
         }
         // The library (§D.8): its catalog and thumbnails.
-        ("GET", "/api/v1/library") => {
-            Response::json(app.library.catalog().to_string()).with("Cache-Control", "no-store")
-        }
+        ("GET", "/api/v1/library") => match app.library.catalog() {
+            Ok(c) => Response::json(c.to_string()).with("Cache-Control", "no-store"),
+            Err(e) => Response::json_err("503 Service Unavailable", &e),
+        },
         // The audit (§D.9): newest first.
         ("GET", "/api/v1/audit") => web::audit::answer(&app.audit, &r),
         ("GET", "/api/v1/thumb") => match app.library.thumb(&param(&r, "id")) {
@@ -498,7 +516,8 @@ fn serve(app: &App, r: Request, who: Option<web::Who>) -> Response {
                     Err(e) => return Response::json_err("400 Bad Request", &format!("JSON: {e}")),
                 }
             };
-            let done = command(app, cmd, &v);
+            let by = who.as_ref().map_or("local", |w| w.name.as_str());
+            let done = command(app, cmd, &v, by);
             if let Some(w) = &who {
                 app.audit
                     .record(w, cmd, &v, done.as_ref().err().map(String::as_str));
@@ -512,8 +531,8 @@ fn serve(app: &App, r: Request, who: Option<web::Who>) -> Response {
     }
 }
 
-/// An API command (`POST /api/v1/<cmd>`, idn-data.md §D.3, §D.6).
-fn command(app: &App, cmd: &str, v: &Value) -> Result<Value, String> {
+/// An API command (`POST /api/v1/<cmd>`, idn-data.md §D.3, §D.6, §D.8) from `by`.
+fn command(app: &App, cmd: &str, v: &Value, by: &str) -> Result<Value, String> {
     let (feeds, dl) = (&app.feeds, &app.downloads);
     let name = || {
         v["name"]
@@ -527,7 +546,9 @@ fn command(app: &App, cmd: &str, v: &Value) -> Result<Value, String> {
     match cmd {
         "feed_add" => {
             let f = with_from(v, source_allowed(app, v["from"].as_str().unwrap_or(""))?);
-            feeds.add(Feed::from_json(&f)?).map(|()| json!({"ok": true}))
+            feeds
+                .add(Feed::from_json(&f)?)
+                .map(|()| json!({"ok": true}))
         }
         // {"name": its name now, "feed": {name, from, format, every}}.
         "feed_set" => {
@@ -574,13 +595,23 @@ fn command(app: &App, cmd: &str, v: &Value) -> Result<Value, String> {
                 .unwrap_or_default();
             app.library
                 .set_item(&s("id"), &s("title"), &tags)
-                .map(|()| json!({"ok": true}))
+                .map(|item| json!({"ok": true, "item": item}))
         }
-        "lib_delete" => app.library.delete(&s("id")).map(|()| json!({"ok": true})),
+        // Into the library's trash; an item in use only with `confirm` (its file's name
+        // or id typed back).
+        "lib_delete" => app
+            .library
+            .delete(
+                &s("id"),
+                &format!("{by} (IDN Data)"),
+                v["confirm"].as_str(),
+                v["reason"].as_str(),
+            )
+            .map(|r| json!({"ok": true, "overridden": r["overridden"]})),
         "lib_move" => app
             .library
-            .move_item(&s("id"), &s("folder"))
-            .map(|id| json!({"ok": true, "id": id})),
+            .move_item(&s("id"), &s("folder"), v["confirm"].as_str())
+            .map(|r| json!({"ok": true, "id": r["id"], "path": r["path"]})),
         "lib_folder" => app
             .library
             .new_folder(&s("path"))
@@ -687,7 +718,7 @@ mod tests {
         let tool = Arc::new(YtDlp::new(dir.join("tools"), None));
         let downloads = Arc::new(Downloads::with_version(tool, dir.join("media"), changes));
         std::fs::create_dir_all(dir.join("media")).unwrap();
-        let library = crate::library::Library::new(dir.join("media"), downloads.clone());
+        let library = crate::library::Library::new(dir.join("media"), downloads.clone(), None);
         let key = KeyFile::generate().unwrap();
         let site = key.fingerprint()[..16].to_owned();
         let (public, s2) = (key.public, site.clone());

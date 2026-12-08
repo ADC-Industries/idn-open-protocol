@@ -6,9 +6,9 @@
 //! out). Nothing comes to the CPU's memory: a 2160p recording read 17 MB back and wrote
 //! 12 MB into the surface each frame before, and converted it to NV12 on the CPU.
 
+use crate::dmabuf::{Shape, import};
 use crate::ffi;
 use crate::gpu_convert::err;
-use crate::dmabuf::{Shape, import};
 use ffmpeg_sys_next as ff;
 use idn_open_protocol::gpu::{GpuHandIn, GpuPicture};
 use std::collections::HashMap;

@@ -234,7 +234,9 @@ idle() {
 link() {
   ism_start
   ism_machines 20
-  ism_api POST /api/mqtt-users '{"username":"app","password":"prof7-app-password"}' > /dev/null
+  # (The broker's users are the LAN API's command, on the panel port.)
+  curl -sk -X POST -H "Authorization: Bearer $KEY" -H 'X-IDN-Node: 1' -H 'Content-Type: application/json' \
+    https://127.0.0.1:29212/api/v1/mqtt_user -d '{"username":"app","password":"prof7-app-password"}' > /dev/null
   "$B/examples/mqtt_watch" 127.0.0.1 11883 app prof7-app-password 'idn/+/m/#' 100 > "$W/watch.txt" 2>&1 & PIDS+=($!)
   sleep 2
   local dirs="" i

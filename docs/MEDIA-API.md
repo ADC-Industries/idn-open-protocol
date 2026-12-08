@@ -193,7 +193,7 @@ log (through the Node; the same event about the same thing once a minute at most
 | Node | `two_sites` | sites |
 | Node | `clock_unlocked` | state (a lock lost; `over` when locked again) |
 | Node | any program's event | its fields, `app` |
-| Site Manager | `offline`, `service_failed`, `update_failed`, `update_rolled_back`, `version_mismatch` | fingerprint, machine, service/line, version/error, version/build/site_manager (`over`) |
+| Site Manager | `offline`, `service_failed`, `update_failed`, `update_rolled_back`, `version_mismatch` | fingerprint, machine, service/line, version/error, version/build/compat/site_manager (`over`; `version_mismatch` only for a version the Site Manager does not work with, its `compat` not `ok`) |
 | Site Manager | `clock_unlocked`, `clock_offset`, `link_down`, `link_slow`, `stream_loss` | fingerprint, link / stream (`over`) |
 | Site Manager | `join_denied`, `join_refused`, `device_revoked` | machine, fingerprint |
 | Site Manager | `join_code_wrong` | machine, address, tries_left |
@@ -242,7 +242,10 @@ certificate their IDN Node holds. A machine not in a site keeps its LAN password
   iat, exp, jti}`. `engine`: `desk`, `switcher`, `display`, `data`, `node`, or
   `app:<name>` for a hosting program's own API (`app:myapp`; it checks them with
   `host::Handle::verify_token(token, "myapp")`: the site's signature, the audience, the
-  life, the user's tokens not withdrawn; issue them for any machine. A program of the
+  life, the user's tokens not withdrawn; the answer is a `SiteToken` (`claims`, reached
+  through it too: `t.sub`, `t.scope`, and `role`: a site user's role now at most the
+  token's, a name of the host's own a viewer (`read`) or an operator (`control`), never
+  an administrator; a named key its scope's); issue them for any machine. A program of the
   site's on one machine (a display box's own API) issues them for that machine's
   fingerprint and checks them there with
   `web::TokenCheck::from_enrollment("app:NAME", membership).pinned()`: another machine's
@@ -258,13 +261,22 @@ certificate their IDN Node holds. A machine not in a site keeps its LAN password
   43200 (12 hours, the default).
   - By role: a viewer gets `read`; an operator anything but `control` of the Node or of
     a program's engine (`app:*`, e.g. `app:myapp`: that amounts to the host's site
-    administrator); an administrator anything.
+    administrator), `app:voice` excepted (its `control` keeps the operator an operator
+    in Voice, never more); an administrator anything.
+  - On the link API, `POST /api/token` (a site user's `app:site-manager` access token as
+    Bearer) never issues `app:site-manager` itself (403: a token can't renew itself),
+    and the new token's `exp` is capped at the presenting token's.
   - A host in-process: `host::Handle::issue_token(user, &TokenAud, scope, ttl)` (or
     `issue_token_from(user, &Caller, …)`, audited with the caller's address and client)
     for its own users (no role checked: the host asks for the scope its user may have), and
-    `Handle::withdraw_tokens(user)`. Issue them under a name per user or client, not
-    `admin`: one person's tokens can then be withdrawn alone, and setting the site
-    password withdraws every `admin` token.
+    `Handle::withdraw_tokens(user)` (with or without the LAN API). Issue them under a
+    name per user or client, not `admin`: one person's tokens can then be withdrawn
+    alone, and setting the site password withdraws every `admin` token. The name: 1 to
+    64 characters, no control characters, no space at either end, not
+    starting with `key:` (the API key's caller is `key:link`), `handset:` or `driver:`, not ending with ` (guest)`, ` (feed)`
+    or ` (source)` (refused otherwise: those are IDN Voice's own principals'; `phone:alice`
+    and `app:pc1` are fine). Making a site user withdraws tokens issued earlier under
+    the same name.
 - **Scopes:**
   - `read`: GETs, the state, meters, the push channel's topics, the audit; every change
     refused, 403 `read-only`.
@@ -279,7 +291,7 @@ certificate their IDN Node holds. A machine not in a site keeps its LAN password
     while the desk is locked); every other change 403 `outside this token's IEM mix
     (…)`. It reads the IEM channels and its mix (`state`, the push channel), the IEM
     channels' meters, `controls`, `schema` and `GET /api/v1/iem`; other pages 403; no
-    audit. It may take the IEM flow and talk into its mix (idn-iem.md). Details in §4.
+    audit. It may take the IEM flow (idn-iem.md). Details in §4.
     Another engine treats it as `read`.
 - **Showing one:** `Authorization: Bearer idn1.…` on any request. On the push channel the
   same header, or `?token=` on the upgrade, or a first message `{"token": "idn1.…"}`
@@ -501,13 +513,13 @@ In-ear monitoring (spec §M.26; the wire format for phones: idn-iem.md):
   (ch N)`), and an Opus copy for phones, multicast (UDP 29253) and unicast (UDP 29224).
   `GET /api/v1/iem` → `{flow, layout, channels [{id, name, color, pair, side}],
   idn_source, multicast {group, port}, unicast {port, max_phones}, session, codec,
-  talkback, latency}`; channel `id` = the desk channel's number.
+  latency}`; channel `id` = the desk channel's number.
 - **The multicast copy's interface:** `IemConfig::interface` / `--iem-interface IPV4`;
   else the Node's chosen interface, else the one towards the Site Manager, else the
   default route's (a machine on a LAN and an overlay such as wt0 sends on the LAN). The
   state's `iem.multicast.interface` says which.
 - **Mixes** (`settings.iem_mixes`, at most 16): `{id, name, master_db, channels {"<id>":
-  {level_db, pan, mute, solo}}, talkback}`.
+  {level_db, pan, mute, solo}}}`.
   - `iem_mix_add {"name", "id"?}` → `{"ok": true, "id"}` (id from the name:
     `lead-vocal`);
   - `iem_mix {"id", "name"?, "master_db"?, "channels"?: {"3": {"level_db": -6}, "4":
@@ -524,9 +536,8 @@ In-ear monitoring (spec §M.26; the wire format for phones: idn-iem.md):
   stay), exactly that rate whatever else the phone sends; kept with the desk, not taken
   from snapshots; in the state's `settings`. A bus token's channel gets none. A
   subscribe list carries on past a topic that is refused (the others are subscribed).
-- **State** `iem {channels, layout, mixes (with talkback_input, talking),
-  talkback_inputs, phones, unicast, max_phones, port, multicast, source, frames,
-  packets, …}`; `snapshots_iem`.
+- **State** `iem {channels, layout, mixes (with who), phones, unicast, max_phones, port,
+  multicast, source, frames, packets, …}`; `snapshots_iem`.
 - **An `iem:<mix>` token's state:** `{version, name, locked, scope, channels, layout, mix,
   error}`; its meters `{ch}` (the IEM channels' rows in flow order). Its push channel
   gets a state only when this changes (not for every desk change).
@@ -534,26 +545,33 @@ In-ear monitoring (spec §M.26; the wire format for phones: idn-iem.md):
   `iem_phone_dropped` event `{mix, peer, client, user, reason}`.
 - **Snapshots:** `snapshot_save {"name", "include_iem": true}` holds the mixes and marks;
   its recall restores them; otherwise a recall leaves the desk's.
-- **Talkback:** each mix owns one of 16 desk inputs after the routed ones (its
-  `talkback_input`, named `Talkback <mix>` in `input_names`); patch a channel to it
-  (`channel {"n", "source": 65}`). A phone's push-to-talk plays there; silent otherwise.
+- **Talkback from phones** goes through IDN Voice (a talkback channel), not the IEM flow:
+  route the channel's program output (`voice-out`) to a desk input like any IDN source.
 - **Where each input's sound comes from** (idn-mixer.md §M.28.3): the state's
-  `input_sources`, one per desk input, `{input, kind (idn|net|card|talkback|null), label,
-  via, via_channel, machine, origin: {kind, device, channel} | null}`: e.g. an IDN route
-  from `FOH (Stage box)` channel 5 whose origin is `{network_device, "Stage Box Left",
-  "Mic 5"}`, or a network-audio ring input `via` the local device with the device and
-  channel its receive channel subscribes to. Typed: `idn_mixer::engine::InputSource`.
+  `input_sources`, one per desk input, `{input, kind (idn|net|card|null), label, via,
+  via_channel, machine, origin: {kind, device, channel} | null, talkers?}`: e.g. an IDN
+  route from `FOH (Stage box)` channel 5 whose origin is `{network_device, "Stage Box
+  Left", "Mic 5"}`, or a network-audio ring input `via` the local device with the device
+  and channel its receive channel subscribes to. `talkers` (only for a transmitter that
+  sends `<idn_talkers>` metadata, such as a Voice channel's `voice-out`): who is talking
+  on it now, `["Alice", "Bob"]`, `[]` while nobody; while not empty the input's name in
+  `input_names` and `label` is `"<usual name>: Alice, Bob"`. Forgotten when the route
+  goes. Typed: `idn_mixer::engine::InputSource` (`talkers: Option<Vec<String>>`).
 - **The phone's side** is IDN's mixing library, `idn_iem::receiver` (Rust) with a C ABI
   for Kotlin and Swift (`media/idn-iem/include/idn_iem.h`): connect with the desk's
   address, a token and the site CA (`Trust::Certificate`, from `GET /api/v1/site_ca`;
   the desk presents the site's certificate for its machine), `render` stereo 48 kHz from
   the app's audio callback,
-  `set_level`/`set_pan`/`set_mute`/`set_solo`/`set_master`, push-to-talk, status and
-  events; `set_meters(true)` subscribes to `iem_meters` and `meters()` holds the latest
+  `set_level`/`set_pan`/`set_mute`/`set_solo`/`set_master`, status and events; `set_meters(true)` subscribes to `iem_meters` and `meters()` holds the latest
   (each channel's peak/RMS, the desk's `seq`, and the phone's own output, which falls
   away when `render` stops being called; a refused subscription shows there as refused;
-  C `idn_iem_set_meters`, `idn_iem_meters_json`; `idn_iem_free`'s rules in the header). Spec idn-iem.md §I.8; embedding guide `media/idn-iem/README.md`; a test
-  listener `idn iem listen`.
+  C `idn_iem_set_meters`, `idn_iem_meters_json`; `idn_iem_free`'s rules in the header).
+  Push-to-talk is the same crate's `idn_iem::talkback` (feature `talkback`, on by
+  default; C `idn_iem_talkback_connect`/`_start`/`_feed`/`_stop`/`_status_json`/`_free`):
+  given the Site Manager's `GET /api/v1/voice` answer, a site token for `app:voice` and
+  the talkback channel's name, it signs in to IDN Voice and talks in that channel (the
+  microphone at any rate, made mono 48 kHz). Spec idn-iem.md §I.8 (talkback §I.8.5);
+  embedding guide `media/idn-iem/README.md`; a test listener `idn iem listen`.
 
 **Stream bus, endpoints, clock (2026-11-18).** `bus {bus: "stream", …}` and each channel's
 `stream` send (`send {n, bus: "stream"}`); `meters.stream_lufs`; the `bus:stream` token.
@@ -626,7 +644,7 @@ talkback is on). DCAs and mute groups: `color` (`#rrggbb`). Commands: `channel_r
 kept); `snapshot_recall {name, scope: {…, parts: ["levels"|"sends"|"processing"|
 "inputs"|"names"]}, fade_s (0–10)}`; `snapshot_order {names}` (the state's `snapshots`
 in that order, the rest after by name). Each IEM mix in the state has `who`: the phones
-on it now (`{name, user, talking}`).
+on it now (`{name, user}`).
 Also: `denoise_amount` (%), `insert_point` (`post` | `pre`), EQ band shape `veq` (a
 bell whose width follows its gain); `channel_count {n}` (from the next start; the
 state's `channels_next`) and `restart {}` (under the IDN Node: saved and started again;
@@ -687,8 +705,8 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
   - The relay keeps nothing, and its keys outlive it. Approval levels are the host's to
     apply.
   - The pairing code a relay shows comes from the site: `Enrollment::pairing_code(timeout)`
-    returns `(code, until)`, six digits valid for 5 minutes (until used, or burnt by 5
-    wrong tries). The client types it on the relay, which passes it as `request_key`'s
+    returns `(code, until)`, six digits valid for 10 minutes (until used, or burnt by 5
+    wrong tries): the same codes as join codes (`trust::codes`). The client types it on the relay, which passes it as `request_key`'s
     PIN. The site checks it, and the host sees `code_ok` (`SiteEvent::KeyRequested {
     code_ok }`, `KeyRequest::code_ok`), so a host's PIN-only level can pair it with no click.
     A wrong code is told to the relay at once: `Enrollment::key_status(ticket)` returns
@@ -715,7 +733,12 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
   3gp, ogv, flv, tga, heif, jfif and others), and `library::take_endings(&["r3d"],
   "video")` adds a host's own.
   The host itself can also call `lib.import`, `lib.catalog`, `lib.delete`, `lib.marks`,
-  `lib.changes` and the rest directly.
+  `lib.changes`, `lib.set_info` and the rest directly.
+  - Titles and tags live in the index (`Library::set_info(id, title, tags)`, request
+    `idn.library.set`); `Library::move_item(id, folder, confirm)` (`idn.library.move`)
+    moves an item with its id kept, refused while held in use unless `confirm` types back
+    its file's name or id, like a delete. Every catalog item has its lasting id and its
+    `path`; a catalog's `version` is the index's place, not a time.
   - Show boxes use `Library::find(member)` and `library::cache::Cache` (pin what the box
     must keep; item states; a size cap). In a site with more than one library (the host's
     box and an IDN Node's media folder), `Library::find_on(member, fingerprint, timeout)`
@@ -834,6 +857,22 @@ What a UI needs worked out, served (the page's logic once):
     receives it.
 - `GET audio_receivers`: `{transmitters: [{id, name, machine, kind, channels, labels,
   origin, received_by}]}`, the matrix's "who receives me" by itself.
+- `GET voice` (idn-site-manager.md §SM.12; the link API's `GET /api/voice` for Bearer
+  callers; both also for a valid `app:voice` token): where phones find Voice, `{enabled:
+  true, urls: [base addresses], https: "https://HOST:29203", cert_sha256, link: {port,
+  addrs, cert_sha256}, latency: "standard"|"low"|"datagram", talkback: [channel names]}`
+  (`urls` the address the request came by first when it is HTTPS or loopback, then the
+  configured public ones;
+  `HOST` as the request reached the Site Manager, a DNS name or a dialable IP address,
+  else the machine's name; `https` and `link` only where served), `{enabled: false}`
+  while Voice isn't running. In-process, without the LAN API too:
+  `host::Handle::voice_info()` (the same answer for the machine's name; `None` while
+  Voice isn't running). A phone signs in to Voice with a token from `POST token
+  {"aud": {"engine": "app:voice"}, "scope": "read"}` (any role; `"control"` for
+  operators and administrators, keeping their own role; on the link API `POST
+  /api/token` with a site user's `app:site-manager` access token; the session is that
+  site user with their role now, at most the token's scope's: `read` a viewer, `control`
+  their own role; a name that is no site user a viewer or operator).
 - `GET machines` (= `status.machines`, and the link API's `GET /api/machines`): every
   machine of the site once, however it is connected: `{fingerprint, name, enrolled_as,
   kind, admin, revoked, online, connections, version, compat, node, link, health,
@@ -876,7 +915,9 @@ What a UI needs worked out, served (the page's logic once):
 
 **Added 2026-11-18.** `POST api_key {name, aud: {engine, machine?}, scope}` (admin) →
 `{id, key}` (the key shown once; lives up to 10 years), `POST api_key_revoke {id}`, `GET
-api_keys`. `POST restart {fingerprint, service}` (admin), `POST identify {fingerprint,
+api_keys` (the link's own key, `IDN_API_KEY` or `api.key`, listed first when there is
+one: `{id: "link", name: "IDN_API_KEY", kind: "link", scope: "admin", revocable: false}`;
+its callers are audited as `key:link`). `POST restart {fingerprint, service}` (admin), `POST identify {fingerprint,
 seconds}` (operator), `approve {id, name}` (`name`: the machine's name in the site, its
 certificate's: see `SiteCommand::Approve` below). Releases list `product` and `track`; a machine's
 track is the device option `update.track` (`stable`/`beta`). Machines: `node.uptime_s`,
@@ -965,13 +1006,19 @@ WebSocket or protocol, unchanged. Nothing is stored; a link that drops ends its 
   `{"from": {"fp", "name"}}`) or `handler` (the hosting program's); `@tags`: only machines
   with one of these tags (`role=stage`, or `role` for any value). In-process:
   `server::Config::services` (`Service { name, target: Target::Tcp | Machine | Handler,
-  tags }`) and `link().serve_streams(name, |StreamIncoming { machine, name, service,
+  tags }`) and `link().serve_streams(name, class, |StreamIncoming { machine, name, service,
   payload, stream }| …)` (a service of that name in the list sets its tags; without one,
-  every machine may).
+  every machine may; `class` its side's place on the link unless the opener asked
+  another).
 - **A machine's services** (what the application opens): `link().open_stream(fp,
-  service).await` → a `LinkStream` (`AsyncRead + AsyncWrite`), or over HTTP the WebSocket
-  `GET /api/machines/{fp}/streams/{service}` (port 8080, the API key or an Operator's
-  token; binary messages carry the bytes). Refusals before the upgrade: 404 no such
+  service, class).await` → a `LinkStream` (`AsyncRead + AsyncWrite`), or over HTTP the
+  WebSocket `GET /api/machines/{fp}/streams/{service}?class=realtime|normal|bulk` (port
+  8080, the API key or an Operator's token; `class` normal when left out, 400 for another
+  word; binary messages carry the bytes).
+- **Classes** (`idn_link::stream::Class`: `Realtime`, `Normal`, `Bulk`): a stream's place
+  on a busy link, realtime before normal before bulk (files are bulk), so a live preview
+  isn't held behind a file. Both sides send in the opener's class (it goes along in the
+  stream's opening item); idn-link.md §L.9.3. Refusals before the upgrade: 404 no such
   service, 403 refused (too many streams), 503 not linked, 502 its target unreachable.
 - **Limits:** `IDN_LINK_STREAMS` (64 open streams per machine's link, both ways; more are
   refused, "too many streams"), `IDN_STREAM_IDLE_S` (1800: a stream with no bytes either
@@ -1020,8 +1067,16 @@ IDN Node has no pages (since 2026-12-03): the application that carries it shows 
 output says where its sound comes from with `Output::set_audio_origin`.
 
 Joining with a code from the Site Manager (idn-node.md §N.11.8):
-- The three ways in: `POST /api/v1/site/join {"code": "482 913"}` (the Node's API),
-  `<site_join code/>` (IPC), or `idn-node join CODE`.
+- The ways in: `POST /api/v1/site/join {"code": "482 913"}` (the Node's API),
+  `POST /join {"code": "482 913"}` (the local API on 29208), `<site_join code/>` (IPC),
+  or `idn-node join CODE`. Both HTTP joins also take a token instead,
+  `{"token": "IDNJ1-…"}` (one join for either; 2026-12-07, consolidation E2).
+- The local API (29208): `GET /status` answers the same status as `GET /api/v1/status`
+  (`NodeStatus`), with `tags` and `sql` added; `NodeStatus` now has `link`, the link to
+  the Site Manager (`connected`, `transport`, `quic_via`, `address`, the outbox's
+  `queued`/`dropped`/`queued_bytes`/`limit_bytes`, `last_error`; null while the link
+  isn't running). `POST /enrol` is gone (use `POST /join {"token"}`, which answers
+  `{"ok", "link"}`); `POST /leave` leaves the active site, as `POST /api/v1/site/leave`.
 - The status's `state` then says the answer:
   - `code_accepted`: waiting for approval;
   - `wrong_code`, with `code_left`;
@@ -1118,11 +1173,11 @@ if let Some(endpoint) = host::running_node() {
   `next_command(wait).await` for the Site Manager's commands (answer each with
   `answer(ok, payload)`). Set `local_api: Some(service::listen_default())` to also serve
   the machine's other programs.
-- **Live streams over the link** (idn-link.md §L.9.3): `node.link().open_stream(service)
-  .await` opens a site service (a `LinkStream`, `AsyncRead + AsyncWrite`; `NotFound` no
+- **Live streams over the link** (idn-link.md §L.9.3): `node.link().open_stream(service,
+  class).await` opens a site service (a `LinkStream`, `AsyncRead + AsyncWrite`; `NotFound` no
   such service, `PermissionDenied` refused, `ConnectionRefused` its target unreachable);
-  `serve_streams(name, |Incoming { service, payload, stream }| …)` serves one the site
-  opens (`Incoming::from_machine()`: the machine a relayed stream comes from). Programs on the
+  `serve_streams(name, class, |Incoming { service, payload, stream }| …)` serves one the
+  site opens (`class` as above) (`Incoming::from_machine()`: the machine a relayed stream comes from). Programs on the
   machine use the local API's WebSocket `GET /streams/{service}` (the API token; binary
   messages carry the bytes). In `node.toml` (the machine's own files only, not pushed):
   `[[service]] name, target` (a loopback `host:port` the site may open),
@@ -1226,7 +1281,13 @@ if let Some(endpoint) = host::running_node() {
   token (engine `data`); on the network, port 29221 (HTTPS) takes site tokens only. Then
   `GET /api/v1/state`, `library`, `thumb`, `audit`, `POST upload` and `POST
   /api/v1/<command>` (feeds, downloads, the library, sending to machines). It has no push
-  channel.
+  channel. Its library is the Node's media folder with the Node's index (the same
+  lasting ids as `idn.library.*`): `thumb?id=` and `lib_item`/`lib_move`/`lib_delete`
+  take those ids; `lib_delete {id, confirm?, reason?}` puts the item in the trash and is
+  refused while a program holds it in use unless `confirm` types back its file's name
+  or id (`overridden` names the holders); `lib_move {id, folder, confirm?}` keeps the id
+  and answers `{id, path}`; `lib_item` answers the item. Changes need the Node (without
+  one they're refused).
 - **Listening on phones:** `GET /api/v1/state` (`title`, `channels` with `listening`
   and `dropped` counts — listeners whose connection was lost, each a `listener_dropped`
   event —, `locked`, and `url`: this server's own address as the asker reached it —
@@ -1240,7 +1301,8 @@ if let Some(endpoint) = host::running_node() {
   preflight, `Access-Control-Allow-Origin` (the request's `Origin`), `-Methods` (GET,
   POST, DELETE, OPTIONS), `-Headers` (Content-Type), `-Expose-Headers` (Location). With
   a password (its login a cookie of that server's): same-origin only, no CORS.
-- **Voice:** its API under `/voice/api/…` and `/voice/ws` (see `core/idn-voice`). A
+- **Voice:** its API under `/voice/api/…` and `/voice/ws` (spec
+  `spec/extensions/idn-voice.md`). A
   sign-in link (`/voice/api/link/TOKEN`) sets the session cookie and answers `{ok, user}`
   (a Site Manager that serves Voice's web client redirects to it instead).
   Handsets (radios, phone apps: enrolment with a code or a credential at once, Bearer
@@ -1258,6 +1320,13 @@ no MQTT commands: outside software (Node-RED, an application, …) reads the bro
 API. Each machine has a topic of its own: a name with nothing a level can keep, or one
 two machines share, takes part of the machine's fingerprint (`booth-2-ff99ee`,
 idn-site-manager.md §SM.6); `idn/site/machines` gives each machine's `name` beside its `topic`.
+
+The broker's logins for clients on other computers are changed with one command
+(admins; audited, the password left out), with the link component or without it
+(`--no-link`): `POST /api/v1/mqtt_user {username, password}` adds or changes one,
+`{username, remove: true}` removes one (404 when there is none); the status's
+`mqtt.users` lists them (administrators only). `POST /api/v1/mqtt {on?, listen?}` turns
+the broker on and off. (The `/api/mqtt-users` paths are gone.)
 
 ## 9. The display service
 

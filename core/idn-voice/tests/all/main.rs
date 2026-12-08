@@ -5,5 +5,4 @@
 
 mod handsets;
 mod link;
-mod rtc;
 mod voice;

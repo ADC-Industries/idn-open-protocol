@@ -575,17 +575,13 @@ impl Canvas {
                 if a == 0 {
                     continue;
                 }
-                let (l, pb, pr) = (
-                    (f.y[row * w + col] as f32 - 16.0) / 219.0,
-                    (f.cb[row * cw + col / 2] as f32 - 128.0) / 224.0,
-                    (f.cr[row * cw + col / 2] as f32 - 128.0) / 224.0,
-                );
                 let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
-                let rgb = [
-                    q(l + 1.5748 * pr),
-                    q(l - 0.1873 * pb - 0.4681 * pr),
-                    q(l + 1.8556 * pb),
-                ];
+                let rgb = crate::frame::ycc_to_rgb(
+                    f.y[row * w + col] as f32,
+                    f.cb[row * cw + col / 2] as f32,
+                    f.cr[row * cw + col / 2] as f32,
+                )
+                .map(q);
                 let d = &mut self.px[y as usize * self.w + x as usize];
                 let inv = 255 - a;
                 let over = |s: u32, d: u8| ((s * a + d as u32 * inv + 127) / 255) as u8;

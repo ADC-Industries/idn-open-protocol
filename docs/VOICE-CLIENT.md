@@ -39,10 +39,10 @@ One IDN Site Manager serves Voice (spec/extensions/idn-site-manager.md §SM.12):
 | Through the site's tunnel | `https://NAME/voice` (the tunnel's certificate, from a public authority) | `wss://NAME/voice/ws` |
 | Plain HTTP on the link's port | `http://HOST:8080/voice`, for browsers only | — |
 
-IDN's link (QUIC, §12) is on UDP **29203** (the Voice HTTPS port's number,
-`IDN_VOICE_HTTPS`'s address). Through a tunnel there is no UDP: there the WebSocket is
-the way. WebRTC
-(optional, §8) is on UDP 29207. A handset is told its addresses at enrolment (§3: `urls`,
+IDN's link (QUIC, §12) is on the site's door, UDP **29206** (the Site Manager's one
+internet port, `IDN_QUIC`; idn-nat.md §NAT.6), beside the machines' link. Through a
+tunnel there is no UDP: there the WebSocket is the way. A Site Manager without its link
+(`--no-link`) has no door: no QUIC for Voice, handsets on the WebSocket. A handset is told its addresses at enrolment (§3: `urls`,
 the one it enrolled through first; `link`, the QUIC ones) and in `hello` (`link.quic`).
 
 Errors over HTTP are `{"ok": false, "error": "why"}` (`Content-Type: application/json`,
@@ -68,6 +68,27 @@ neither).
   passwords a minute per address).
 - **A program**: the Site Manager's API key (`IDN_API_KEY`, or a named key, §SM.13.1)
   as `Authorization: Bearer KEY`: an administrator, named `api`.
+- **An app as a site user**: a Site Manager site token for Voice, from
+  `POST /api/v1/token {"aud": {"engine": "app:voice"}, "scope": "read"}` on the Site
+  Manager (signed in as the user; on the link's HTTP port `POST /api/token` with the
+  user's `app:site-manager` access token), as `Authorization: Bearer idn1.…` on the
+  WebSocket upgrade or as the link's `auth` `credential` (§12). The session is that
+  user with their role now, capped by the token's scope: `read` signs in a viewer;
+  `control` (operators and administrators may have it for `app:voice`) the user's own
+  role. A name that is no site user (one a host program issued the token for, such as
+  `phone:alice`) signs in as a viewer (`read`) or an operator (`control`), never an
+  administrator. So an operator in a channel for operators, or an administrator who
+  must hear a talkback channel's members, asks for `"scope": "control"`. Like a
+  handset's credential, a site token is taken only over HTTPS (Voice's own port, or the
+  site's tunnel) or on IDN's link (QUIC, §12): over plain HTTP it is refused with 403
+  (unless the site turned `plain_handsets` on), and it
+  is never taken on Voice's REST routes (`BASE/api/…`), only on the WebSocket upgrade
+  and the link's `auth`. Don't send it to a plain `http://`/`ws://` address on the
+  network at all: idn-voice-client leaves such addresses out unless its configuration
+  says `"allow_plain": true`. The token is checked again every 5 s: once it expires or
+  is withdrawn (or the user is removed) the session ends with `bye` "your sign-in token
+  expired or was withdrawn"; get a new token (they live 12 hours at most) and connect
+  again before then.
 - **A guest**: `GET BASE/ws?guest=NAME` (Guest and password channels only).
 
 `GET BASE/api/me` → a handset: `{"name", "admin": false, "dispatch", "handset": {"id",
@@ -82,7 +103,7 @@ link and the link's QR code:
 ```
 POST BASE/api/handsets            {"name": "Truck 12", "url": "https://192.168.1.5:29203/voice"}
 → {"handset": {…}, "code": "K7MPQ-2XHWD", "expires_ms": 1764230400000,
-   "link": "https://192.168.1.5:29203/voice/api/enrol?code=K7MPQ2XHWD&fp=3F1A…(64 hex)&link=192.168.1.5:29203&link_fp=9C04…(64 hex)",
+   "link": "https://192.168.1.5:29203/voice/api/enrol?code=K7MPQ2XHWD&fp=3F1A…(64 hex)&link=192.168.1.5:29206&link_fp=9C04…(64 hex)",
    "qr": "<svg …>"}
 ```
 
@@ -105,7 +126,7 @@ POST BASE/api/enrol   {"code": "k7mpq-2xhwd", "device": "Inrico B01 / Android 9"
        "credential": "idnv1.h4kq2x7ma.n3…",
        "urls": ["https://192.168.1.5:29203/voice", "https://voice.example.com/voice"],
        "cert_sha256": "3F:1A:…",
-       "link": ["192.168.1.5:29203", "voice.example.com:29203"],
+       "link": ["192.168.1.5:29206", "voice.example.com:29206"],
        "link_cert_sha256": "9C:04:…" }
 → 403 {"ok": false, "error": "wrong or expired code"}
 → 429 {"ok": false, "error": "too many tries; wait a minute"}   (5 wrong a minute per address, IPv6 by /64; 60 for the whole site)
@@ -137,11 +158,12 @@ handset a new one (the old one stops working at once).
   network, and check the tunnel's own (public authority) certificate the ordinary way.
 - `cert_sha256: null` (a server with no certificate of its own, e.g. HTTPS turned off
   behind a tunnel): check certificates the ordinary way.
-- **IDN's link** has its own certificate: pin `link_cert_sha256` (the QR code's
-  `link_fp`) the same way on every QUIC connection. It is Ed25519 (Voice's link key,
-  made once and carried by the site's backup): allow that signature scheme in your TLS
-  stack. `hello`'s `link.quic.cert_sha256` repeats it (over the pinned connection), so
-  an app enrolled before QUIC was offered learns it there.
+- **IDN's link** presents the same certificate as the Voice HTTPS port: one pin for
+  both. `link_cert_sha256` (the QR code's `link_fp`) is that certificate's SHA-256, the
+  same as `cert_sha256`; check it the same way on every QUIC connection. `hello`'s
+  `link.quic.cert_sha256` repeats it (over the pinned connection), so an app enrolled
+  before QUIC was offered learns it there. Voice's HTTPS turned off
+  (`IDN_VOICE_HTTPS=off`) turns its QUIC off too.
 - **When it changes**: today the certificate is made once (valid to 2046) and never
   renewed; it changes only if the Site Manager's files are lost (a site backup carries
   them). A changed certificate means enrolling again (a new code, or a new credential
@@ -179,20 +201,21 @@ Send `{"t": "ping"}` every `link.ping_s` (10 s) from `hello`; the server answers
  "joined": [{"channel": 3, "may_talk": true}],
  "users": ["ann", "Dan Smith", "Handset Truck 7"],
  "settings": {"instant_from": "anyone"},
- "slots": 6,
+ "latency": "standard", "frame_ms": 20,
  "link": {"ping_s": 10, "idle_timeout_s": 30, "resume_s": 120,
           "jitter_start_ms": 200, "jitter_max_ms": 2000,
           "link_connect_ms": 3000, "link_retry_s": 60, "link_keepalive_ms": 5000,
-          "quic": {"port": 29203, "addrs": ["voice.example.com:29203"],
+          "quic": {"port": 29206, "addrs": ["voice.example.com:29206"],
                    "cert_sha256": "9C:04:…"}},
- "media": "websocket",
  "resume": "q3…", "resumed": false, "backlog": 0}
 ```
 
-`me.key`: who you are for calls and direct messages (a site user's name; a handset's
-`driver:…` or `handset:…`). `media`: `websocket` for a handset (sound in the
-connection's own messages, §7: on the WebSocket or IDN's link, never WebRTC), `any`
-otherwise. `link.quic`: where IDN's link is (§12), `null` where it isn't offered; try
+`latency` (`standard`, `low` or `datagram`) and `frame_ms` (20 or 10): how the site's
+sound travels and the Opus frame length to encode (§7), the default: each channel's own
+is in its entry (below), and an all-call, a call and a talk to a person use these. A
+later `settings` message (§4.2's table) brings new values, taken for your next talk. `me.key`: who you are for calls and direct messages (a site user's name; a handset's
+`driver:…` or `handset:…`). Sound always travels in the connection's own messages
+(§7: on the WebSocket or IDN's link). `link.quic`: where IDN's link is (§12), `null` where it isn't offered; try
 the host you reached the server by at `port` first, then `addrs`. `resume`, `resumed` (and `backlog` when resumed): handsets
 only; keep the newest `resume` of every `hello`. A second `hello`
 replaces what the client knew of itself (identity, rights, channel list, `joined`).
@@ -205,15 +228,24 @@ role `handset`.
 {"id": 3, "name": "Dispatch", "description": "",
  "kind": "walkie", "half_duplex": true, "limit_s": 60,
  "access": "auth", "allow": [{"role": "dispatcher", "talk": true}],
- "record": true, "as_source": false,
+ "record": true, "as_source": false, "talkback": false,
+ "latency": "standard", "frame_ms": 20,
  "jitter_start_ms": 200, "jitter_max_ms": 2000,
  "may_talk": true, "needs_password": false}
 ```
 
+`latency` and `frame_ms`: the channel's mode in effect (its own, else the site's) and
+the Opus frame length to encode a talk into it in; a talk there goes as datagrams on
+the link (§12) only when `latency` is `datagram`.
+
 `kind`: `walkie` (`half_duplex`, `limit_s`: a talk's limit in half duplex, 0 none) or
-`iem` (`source`; listen-only, stereo). `access`: `guest`, `open`, `password`, `auth`
+`iem` (`source`: `SOURCE`, or `SOURCE|ch=N` for its channels N and N+1; listen-only,
+stereo). `access`: `guest`, `open`, `password`, `auth`
 (`allow`: `user` or `role`, `talk`). Optional: `talk_source`, `store_forward_s`.
-`jitter_*_ms`: what to use in this channel (its own, else the site's).
+`jitter_*_ms`: what to use in this channel (its own, else the site's; the start
+already lowered in the low-latency modes). `talkback`: members talk but hear nobody in
+it (their talk goes to the desk through the channel's IDN source, and to administrators
+who joined); talk into it, expect no sound back.
 `needs_password`: send `password` with `join`.
 
 | Message | Fields | When |
@@ -225,10 +257,9 @@ role `handset`.
 | `rejoined` | `channels` [id] | a fresh handset connection took over its earlier session's channels |
 | `members` | `channel`, `members` [name] | a channel's members changed (each tick, 250 ms) |
 | `talkers` | `channel`, `talkers` [{`sid`, `name`}] | who talks there |
-| `talking` | `on`, `why` (off): `released`, `replaced`, `time limit`, `too long`, `no sound`, `taken`, `left`, `access changed`, `your role changed`, `driver changed`, `link lost`, `a new recording` | your own talk started or ended |
+| `talking` | `on`, `n` (the talk start's number, as your `talk` gave it), `latency` and `frame_ms` (on: the talk's mode and frame length, its channel's, else the site's; encode in this length if you guessed otherwise), `why` (off): `released`, `replaced`, `time limit`, `too long`, `no sound`, `taken`, `left`, `access changed`, `your role changed`, `driver changed`, `link lost`, `a new recording` | your own talk started or ended |
 | `busy` | `channel`, `by` | half duplex: someone has the floor (you weren't sent) |
 | `taken` | `channel`, `by` | dispatch took your floor (your talk ended) |
-| `slot` | `slot`, `talker` {`sid`, `name`, `channel`, `iem`} or null | WebRTC: what a slot carries |
 | `instant` | `from` (their key: answer with `talk {user: from}`), `name`, `on` | someone talks to you directly |
 | `ring` | `call`, `from` (key), `name` | a call for you |
 | `call` | `call`, `state` (`ringing`, `answered`, `answered elsewhere`, `ended`), `with` (the other's key), (ended) `why` (`hung up`, `declined`, `no answer`, `link lost`, `driver changed`), `missed` | a call's state |
@@ -237,8 +268,13 @@ role `handset`.
 | `missed` | `transmissions` [TRANSMISSION] | answer to `missed` (200 at most) |
 | `replay_end` | `id` | a replay's last frame was sent |
 | `settings` | `settings` {`instant_from`} | answer to `settings` |
+| `settings` | `latency`, `frame_ms`, `link` {as `hello`'s} (no `settings` field) | the site's sound settings changed (then `channels` with each channel's mode and jitter in effect): the frame length from your next talk (a talk on keeps its own), whether it goes as datagrams and the `link` block's jitter settings at once |
+
+A `settings` message so comes in two shapes: the answer to yours, with the `settings`
+object; and the site-wide one, sent to every session when the latency mode or the
+link's timing changes, without it. Tell them apart by the field: a client must not
+assume `m.settings` is there (read `latency`/`frame_ms`/`link` when it isn't).
 | `users` | `all` [name] | the site's users (signed-in sessions) |
-| `rtc_answer` | `sdp` | WebRTC answer (§8) |
 | `sos` | `sos` {SOS}, `realert` (true when sent again) | dispatch: an SOS (§9) |
 | `sos_sent` | `id` | the handset's SOS reached the server |
 | `sos_ack` | `id`, `by`, `time_ms` | an SOS was acknowledged |
@@ -260,7 +296,7 @@ when a handset sent it: `from` is then its driver's name, `from_id` its key).
 | `ping` | | `pong` |
 | `join` | `channel`, `password` (password channels; five wrong a minute per address) | `members`, `joined`, `talkers`; or `error` (`wrong password`, `not allowed in this channel`, `the channel is full`, `no such channel`) |
 | `leave` | `channel` | `left` |
-| `talk` | `on`: true with one target: `channel` (id), `user` (a key: instant talk), `all`: true (dispatch: every channel you may talk in), `call` (id) | `talking`, or `busy`, or `error` |
+| `talk` | `on`: true with one target: `channel` (id), `user` (a key: instant talk), `all`: true (dispatch: every channel you may talk in), `call` (id); `n`: your number for this start (u32, nonzero, a new one each time you send a start, again after a reconnect too; wrapping past 0 to 1) | `talking`, or `busy`, or `error` |
 | `talk` | `on`: false | `talking` (`released`) |
 | `call` | `user` (a key) | `call` (`ringing`); the callee gets `ring` |
 | `answer` | `call`, `accept` (default true) | `call` (`answered` / `ended`) |
@@ -271,8 +307,6 @@ when a handset sent it: `from` is then its driver's name, `from_id` its key).
 | `replay` | `id` | binary frames kind 2 in real time, then `replay_end`; one at a time |
 | `settings` | `settings` {`instant_from`: `anyone`, `dispatch`, `never`} | `settings` |
 | `users` | | `users` |
-| `rtc_offer` | `sdp` | `rtc_answer` or `error` (`what`: `rtc`) |
-| `rtc_off` | | sound comes over the WebSocket again |
 | `sos` | `position` {`lat`, `lon`} (optional, degrees), `text` (optional, 500 characters) | `sos_sent`; handsets only |
 | `sos_ack` | `id` | `sos_ack` to dispatch and the handset; dispatch only |
 | `bye` | | the session ends now (a handset's doesn't wait for a resume) |
@@ -347,6 +381,10 @@ the handset in `handset`.
 - **A fresh connection** (no token: the app restarted) takes over the handset's earlier
   session: that one gets `bye` (`this handset connected again`), and its channels are
   joined again for the new one (`rejoined`). One session per handset.
+- **Sessions signed in with a site token** (a phone's talkback, a program) are not
+  resumed: after a reconnect the session is new, with no channels. Join your channels
+  again before you restart a held talk (idn-voice-client does this for you). A talk-only
+  app may also ignore incoming sound altogether (idn-voice-client's `listen: false`).
 - **Reconnect** at once after a drop, then back off (1, 2, 4… up to 10 s), always with
   the latest token while within `resume_s`: QUIC first, then the WebSocket (§12). The
   token and `have` work across transports. A try begun while the network is gone (a
@@ -359,16 +397,20 @@ the handset in `handset`.
 
 Handsets send and receive sound in the connection's own messages: binary messages on
 the WebSocket, kind 1 frames on IDN's link (§12), the same bytes. Both are reliable:
-nothing is lost; a slow link gets it late.
+nothing is lost; a slow link gets it late. (In a `datagram` talk, a channel's or the
+site's mode, a client on the link sends and gets sound as QUIC datagrams instead, which
+may be lost: §12.)
 
-- **Codec**: Opus, 48 kHz, 20 ms frames (960 samples), mono, 24 kbit/s; in-band FEC on
+- **Codec**: Opus, 48 kHz, frames of the talk's `frame_ms` (its channel's entry, else
+  `hello`'s; `talking` on confirms it: 20 ms, 960 samples; 10 ms, 480 samples, when the
+  mode is `low` or `datagram`), mono, 24 kbit/s; in-band FEC on
   if the encoder has it (Opus codes it only when told to expect about 10 % loss or more;
   the client library's `fec_loss_pct`, default 10). IEM channels (kind 3) are stereo (96 kbit/s): decode with two
   channels. The server never decodes: it forwards each packet unchanged.
 - **Sending** (while `talking` is on): each Opus packet as one binary message (on the
   link, one kind 1 frame): one byte
   `1`, then the packet (at most 4,000 bytes). Send packets as they are encoded, one every
-  20 ms. A talk that brings no packet for `talk_silence_s` (3 s; before its first,
+  `frame_ms`. A talk that brings no packet for `talk_silence_s` (3 s; before its first,
   `talk_first_s`, 10 s) is ended by the server (`talking` off, `no sound`).
 - **Receiving**: each binary message (on the link, each kind 1 frame's payload) is one
   frame:
@@ -382,28 +424,22 @@ nothing is lost; a slow link gets it late.
 | 13– | the Opus packet |
 
   Decode one stream per (talker, channel) (and one for replay), mix them yourself, each
-  channel at its own volume. A gap in `seq` is a packet the server didn't get (or
+  channel at its own volume. Packets may be 10 or 20 ms in any mode (the web client
+  stays at 20 ms; a talk may start before a mode change reached its talker): decode
+  each by its own duration. A gap in `seq` is a packet the server didn't get (or
   dropped for a link too slow for `ws_queue_s`): use the decoder's loss concealment.
-- **Jitter buffer**: adaptive. Start at the channel's `jitter_start_ms` (200 ms by
-  default), grow after a stall (an underrun) up to `jitter_max_ms` (2000 ms), and shrink
+- **Jitter buffer**: adaptive, in ms (not in frames). Start at the channel's
+  `jitter_start_ms` (200 ms by default; in the `low` and `datagram` modes the server
+  gives the smaller start in effect, 20 ms by default, possibly below 20), grow after a stall (an underrun) up to `jitter_max_ms` (2000 ms), and shrink
   back slowly (a few ms a second, by dropping silence) while the link is steady.
 - **A slow link**: the server keeps each frame for the site's `ws_queue_s` (10 s) and
   drops the oldest beyond; replies and events are never held up by sound.
 
-## 8. WebRTC (optional; the LAN and the web client)
+## 8. WebRTC: none
 
-- One `RTCPeerConnection`, no ICE servers. Add one `sendrecv` audio transceiver first
-  (your microphone; silent unless talking) and then 6 `recvonly` audio transceivers (the
-  **talker slots**, `hello.slots`). Wait for ICE gathering to finish (no trickle), then
-  send `{"t": "rtc_offer", "sdp"}`; set the `rtc_answer`'s `sdp` as the remote
-  description.
-- The server is ICE-lite with one host candidate: UDP 29207 (`IDN_VOICE_UDP`) on the
-  address you reached it by (or `IDN_VOICE_PUBLIC`); DTLS-SRTP; Opus only. 500 WebRTC
-  clients at most; one not connected in 20 s is dropped.
-- When connected, sound comes on the slots; `slot` messages say which talker and
-  channel each carries (null: free). More talkers than slots aren't heard until a slot
-  frees. If it doesn't connect in about 5 s, send `{"t": "rtc_off"}` and use the
-  WebSocket (§7). Your talk goes on the microphone track while `talking` is on.
+Voice has no WebRTC: sound travels in the connection's own messages, on the WebSocket
+(§7) or IDN's link (§12), the browser's too. (The section's number is kept so the ones
+after it keep theirs.)
 
 ## 9. SOS
 
@@ -441,11 +477,11 @@ Administrators (a site user's session) or the API key:
 | `POST /api/driver` | `handset`, `driver` or null | §5 |
 | `GET /api/sos`, `POST /api/sos/{id}/ack` | | §9 |
 | `GET /api/settings`, `POST /api/settings` | the fields to change | §11 |
-| `GET /api/status` | | sessions, `users`, talking, calls, channels, `handsets`, `frames_dropped`, `frame_bytes`, `budget_dropped`, `sos` |
+| `GET /api/status` | | sessions, `users`, talking, calls, channels, `handsets`, `frames_dropped`, `frame_bytes`, `budget_dropped`, `datagrams_dropped`, `sos` |
 | `GET /api/presence` | | the same |
 | `POST /api/messages` | `channel` (name or id), `text`, `from` | the message |
 | `POST /api/links` | `user` | a one-time console sign-in link |
-| `GET/POST /api/channels`, `DELETE /api/channels/{id}` | a channel | channels (with `store_forward_s`, `jitter_start_ms`, `jitter_max_ms`: a number sets, `null` unsets, left out keeps) |
+| `GET/POST /api/channels`, `DELETE /api/channels/{id}` | a channel | channels (with `store_forward_s`, `jitter_start_ms`, `jitter_max_ms`: a number sets, `null` unsets, left out keeps; `latency`: `standard`, `low` or `datagram` sets the channel's own mode, `null` unsets (the site's), left out keeps; an IEM `source` may be `SOURCE|ch=N`, N 1–63) |
 
 `{handset}` is its id or its name (URL-encoded). Every change is audited.
 
@@ -464,8 +500,7 @@ assigns a driver or acknowledges an SOS over the HTTP API above.
 ## 11. Settings
 
 `POST BASE/api/settings` with only the fields to change (each checked; 400 outside its
-range or for a name that isn't a setting); `GET` gives `{"settings", "users", "webrtc",
-"quic"}` (`quic`: where IDN's link is offered, as in `hello`, or `null`).
+range or for a name that isn't a setting); `GET` gives `{"settings", "users", "quic"}` (`quic`: where IDN's link is offered, as in `hello`, or `null`).
 
 | Setting | Default | Range | |
 |---|---|---|---|
@@ -487,6 +522,8 @@ range or for a name that isn't a setting); `GET` gives `{"settings", "users", "w
 | `talk_first_s` | 10 | 1–120 | ... before its first packet |
 | `jitter_start_ms` | 200 | 20–5000 | clients' jitter buffer to start |
 | `jitter_max_ms` | 2000 | start–20000 | ... and at most |
+| `latency` | `standard` | `standard`, `low`, `datagram` | 20 ms frames; 10 ms frames and a small jitter start; as `low` plus sound as QUIC datagrams on the link (§12); the default of channels without their own |
+| `low_jitter_start_ms` | 20 | 10–5000 | in `low` and `datagram`, the jitter start at most |
 | `idle_timeout_s` | 30 | 20–600 | a silent session ends |
 | `ping_s` | 10 | 2 – half the idle timeout | how often clients ping |
 | `link` | true | | IDN's link (QUIC, §12) offered where the Site Manager runs its listener |
@@ -509,7 +546,8 @@ messages.
 `idn-voice/1`; any server name (the certificate is checked by its pin, not its name);
 no client certificate. Check the server's leaf certificate against `link_cert_sha256`
 (§3.2) and refuse anything else. Keep-alive every `link.link_keepalive_ms` (5000); idle
-timeout `link.idle_timeout_s`. No 0-RTT. Don't use QUIC datagrams.
+timeout `link.idle_timeout_s`. No 0-RTT. Take QUIC datagrams (advertise a datagram
+receive buffer): they carry sound in the `datagram` mode (below).
 
 **One stream.** Open one bidirectional stream. Each direction is a sequence of frames:
 
@@ -526,6 +564,30 @@ server takes one stream, and only two frames' worth ahead of its reading on it: 
 client that writes faster waits (QUIC flow control). A client that stops reading has
 its connection closed (code 0, the reason `too far behind` or `not reading`): resume.
 
+**Datagrams (the `datagram` mode).** While a talk's mode is `datagram` (its channel's
+entry says `"latency": "datagram"`; for an all-call, a call or a talk to a person,
+`hello` or the latest `settings`), send its sound as QUIC datagrams instead of kind 1
+frames:
+each datagram is a `2`, the talk start's number `n` (as your `talk` on gave it) and the
+packet's `seq` in that start (both u32 little-endian), then the Opus packet (no length,
+no frame kind). `seq` counts from 0 at each start sent and goes up by one for every
+packet of it, the ones sent as kind 1 frames included. Send a start's first packets as
+kind 1 frames until the server's `talking` on with that `n` has come (and none of
+them still waits to be written), then datagrams: one sent before the server has that
+start would be dropped (datagrams with `n` 0, or an `n` not the talk's, always are).
+The server forwards your packets in your `seq` order: a gap is passed on to listeners
+as a loss, a late or repeated packet dropped. At most 200 datagrams a second are taken
+from a connection (twice the mode's 10 ms frames); more are dropped. It sends a `datagram` talk's sound to you as datagrams too,
+each exactly the binary message of §7 (kind, talker, channel, seq, packet), if you
+advertised datagram support. Nothing is resent: treat a `seq` gap as a loss (Opus
+concealment or skip). A message larger than the path's datagram size
+(`max_datagram_size`) goes as a kind 1 frame instead (its `seq` still counted); JSON
+always goes on the stream. In other modes don't send datagrams (the server drops them,
+from the moment a channel's mode changes away from `datagram` too), and a client on the
+WebSocket keeps the reliable way (held through a drop) whatever the mode. Sound that
+came as datagrams is not kept for a resume; sound made while the link is down is
+dropped, not held.
+
 **Signing in.** Open the stream and send the first frame within 10 s of connecting
 (one deadline for both):
 
@@ -533,8 +595,9 @@ its connection closed (code 0, the reason `too far behind` or `not reading`): re
 {"t": "auth", "credential": "idnv1.h4kq2x7ma.n3…", "resume": "q3…", "have": "17:204,23:9"}
 ```
 
-`resume` and `have` as on the WebSocket (§6), only when coming back. The site's program
-may give its Bearer token (the API key) as `credential`; no cookies, no guests.
+`resume` and `have` as on the WebSocket (§6), only when coming back. An app signed in
+as a site user gives its site token (`idn1.…`, §2) as `credential`; the site's program
+may give its Bearer token (the API key); no cookies, no guests.
 The answer is `hello` (§4.2), then everything as on the WebSocket; or
 `{"t": "error", "what": "auth", "error": "…"}`: close the connection then (the server
 closes it with code 1 after 2 s). Errors: `not an enrolled handset (revoked, or enrolled

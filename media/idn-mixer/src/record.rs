@@ -11,11 +11,13 @@
 //! these, or any folder of WAVs (16/24/32-bit PCM or 32-bit float, any number of
 //! channels: a console's own multitrack), its channels taken as desk inputs in order.
 
+use idn_common::pcm::Pcm;
 use idn_common::sync::LockOk as _;
+use idn_common::wav::WavWriter;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -27,75 +29,11 @@ const PART_BYTES: u64 = 0xFFFF_0000;
 /// The manifest in a recording's folder.
 pub const SESSION: &str = "session.json";
 
-/// A 32-bit float mono WAV being written; its header kept true as it grows.
-struct WavOut {
-    file: BufWriter<File>,
-    rate: u32,
-    data: u64,
-}
+/// A 32-bit float mono WAV being written, its header kept true as it grows.
+type WavOut = WavWriter<BufWriter<File>>;
 
-impl WavOut {
-    fn create(path: &Path, rate: u32) -> io::Result<WavOut> {
-        let mut w = WavOut {
-            file: BufWriter::with_capacity(1 << 18, File::create(path)?),
-            rate,
-            data: 0,
-        };
-        w.header()?;
-        Ok(w)
-    }
-
-    fn header(&mut self) -> io::Result<()> {
-        let h = wav_header(self.rate, self.data);
-        self.file.write_all(&h)
-    }
-
-    fn write(&mut self, samples: &[f32]) -> io::Result<()> {
-        let mut b = Vec::with_capacity(samples.len() * 4);
-        for s in samples {
-            b.extend_from_slice(&s.to_le_bytes());
-        }
-        self.file.write_all(&b)?;
-        self.data += b.len() as u64;
-        Ok(())
-    }
-
-    /// The header brought up to date, everything on the disk (then back at the end).
-    fn sync(&mut self) -> io::Result<()> {
-        self.file.flush()?;
-        let f = self.file.get_mut();
-        f.seek(SeekFrom::Start(0))?;
-        let mut h = BufWriter::new(&mut *f);
-        h.write_all(&wav_header(self.rate, self.data))?;
-        h.flush()?;
-        drop(h);
-        f.seek(SeekFrom::End(0))?;
-        f.sync_data()
-    }
-}
-
-/// RIFF, `fmt ` (IEEE float, 1 channel, 32 bits; 18 bytes, as non-PCM formats have it),
-/// `fact` (the sample count), `data`: 58 bytes. (A 16-byte `fmt ` for float makes sox
-/// warn on every file.)
-fn wav_header(rate: u32, data: u64) -> Vec<u8> {
-    let mut w = Vec::with_capacity(58);
-    w.extend_from_slice(b"RIFF");
-    w.extend_from_slice(&((50 + data) as u32).to_le_bytes());
-    w.extend_from_slice(b"WAVEfmt ");
-    w.extend_from_slice(&18u32.to_le_bytes());
-    w.extend_from_slice(&3u16.to_le_bytes());
-    w.extend_from_slice(&1u16.to_le_bytes());
-    w.extend_from_slice(&rate.to_le_bytes());
-    w.extend_from_slice(&(rate * 4).to_le_bytes());
-    w.extend_from_slice(&4u16.to_le_bytes());
-    w.extend_from_slice(&32u16.to_le_bytes());
-    w.extend_from_slice(&0u16.to_le_bytes());
-    w.extend_from_slice(b"fact");
-    w.extend_from_slice(&4u32.to_le_bytes());
-    w.extend_from_slice(&((data / 4) as u32).to_le_bytes());
-    w.extend_from_slice(b"data");
-    w.extend_from_slice(&(data as u32).to_le_bytes());
-    w
+fn wav_out(path: &Path, rate: u32) -> io::Result<WavOut> {
+    WavWriter::create(path, Pcm::F32, 1, rate)
 }
 
 /// A WAV being read: its format and where its samples start.
@@ -307,7 +245,7 @@ impl Recorder {
         )?;
         let mut outs = Vec::new();
         for f in &files {
-            outs.push((dir.join(f), WavOut::create(&dir.join(f), rate)?, 1u32));
+            outs.push((dir.join(f), wav_out(&dir.join(f), rate)?, 1u32));
         }
         // 4 s of blocks waiting at most, whatever their size (the disk stalling that long
         // drops blocks, counted, rather than holding up the desk).
@@ -419,7 +357,7 @@ fn write_loop(
         if let Some(block) = block {
             let n = block.first().map_or(0, Vec::len) as u64;
             for ((path, w, part), samples) in outs.iter_mut().zip(&block) {
-                if w.data + samples.len() as u64 * 4 > PART_BYTES {
+                if w.data_bytes() + samples.len() as u64 * 4 > PART_BYTES {
                     if let Err(e) = w.sync() {
                         fail(e);
                     }
@@ -429,7 +367,7 @@ fn write_loop(
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     let next = path.with_file_name(format!("{stem} part {part}.wav"));
-                    match WavOut::create(&next, rate) {
+                    match wav_out(&next, rate) {
                         Ok(n) => *w = n,
                         Err(e) => {
                             fail(e);
@@ -995,14 +933,14 @@ mod tests {
     fn a_track_in_parts_plays_as_one() {
         let dir = idn_common::testing::TempDir::new("mixer-parts");
         for (name, from) in [("01 Vox.wav", 0), ("01 Vox part 2.wav", 100)] {
-            let mut w = WavOut::create(&dir.join(name), 48_000).unwrap();
+            let mut w = wav_out(&dir.join(name), 48_000).unwrap();
             let s: Vec<f32> = (from..from + 100).map(|i| i as f32 / 1000.0).collect();
             w.write(&s).unwrap();
             w.sync().unwrap();
         }
         // No session.json: one track (the part isn't a second one), 200 frames; a part
         // with no first part is a track of its own.
-        let mut w = WavOut::create(&dir.join("02 Bass part 2.wav"), 48_000).unwrap();
+        let mut w = wav_out(&dir.join("02 Bass part 2.wav"), 48_000).unwrap();
         w.write(&[0.5; 50]).unwrap();
         w.sync().unwrap();
         let mut ses = Session::open(&dir).unwrap();
@@ -1110,7 +1048,7 @@ mod tests {
     #[test]
     fn an_empty_recording_ends_rather_than_spinning() {
         let root = dir("empty");
-        let mut w = WavOut::create(&root.join("01 Vox.wav"), 48_000).unwrap();
+        let mut w = wav_out(&root.join("01 Vox.wav"), 48_000).unwrap();
         w.sync().unwrap();
         drop(w);
         let err = Soundcheck::open(&root, 96, 4, 48_000)
@@ -1162,7 +1100,7 @@ mod tests {
     #[test]
     fn loop_on_at_the_end_keeps_what_is_read_ahead() {
         let root = dir("loop-end");
-        let mut w = WavOut::create(&root.join("01 Vox.wav"), 48_000).unwrap();
+        let mut w = wav_out(&root.join("01 Vox.wav"), 48_000).unwrap();
         w.write(&[0.25; 400]).unwrap();
         w.sync().unwrap();
         drop(w);
@@ -1181,7 +1119,10 @@ mod tests {
         sc.transport(Transport::Loop(true));
         {
             let g = sc.st.0.lock_ok();
-            assert!(g.locate.is_none() && !g.ended, "no locate: the reader goes round");
+            assert!(
+                g.locate.is_none() && !g.ended,
+                "no locate: the reader goes round"
+            );
             assert!(g.queue.len() >= 5, "what was read ahead is kept");
         }
         let mut at = Vec::new();
@@ -1194,7 +1135,11 @@ mod tests {
             drop(g);
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(at, [0, 96, 192, 288, 384, 0], "the end, then round to the start");
+        assert_eq!(
+            at,
+            [0, 96, 192, 288, 384, 0],
+            "the end, then round to the start"
+        );
     }
 
     /// A folder of other WAVs (16 and 24-bit PCM, stereo): its channels to inputs in order.

@@ -13,7 +13,11 @@ pub(super) fn receive(
 ) {
     crate::apply_threads(cfg.threads);
     shared.step(1);
-    let full_name = format!("{} ({})", crate::hostname(), cfg.receiver_name);
+    let full_name = format!(
+        "{} ({})",
+        idn_open_protocol::discovery::hostname(),
+        cfg.receiver_name
+    );
     let net = crate::net_config(
         cfg.use_node,
         cfg.passphrase.as_deref(),
@@ -29,9 +33,9 @@ pub(super) fn receive(
     // automatic, GPU or CPU); automatic is a short trial on the source's own pictures,
     // the GPU first (shq_choice). Automatic never tries
     // the GPU when decoding is set to software (here or on the machine).
-    // IDN_OBS_SHQ_GPU=off or on overrides the setting (CPU, GPU); IDN_OBS_IDCT=f32 or f64
+    // IDN_OBS_SHQ_GPU=off or on overrides the setting (CPU, GPU); IDN_GPU_IDCT=f32 or f64
     // fixes the GPU's arithmetic.
-    use crate::shq_choice::{Choice, Mode, Prefer, candidates};
+    use crate::shq_choice::{Mode, Prefer, candidates, choice};
     use idn_shq_gpu::idct::Precision;
     let forced = idn_common::switches::value("IDN_OBS_SHQ_GPU")
         .and_then(|v| idn_common::text::parse_on_off(&v));
@@ -46,14 +50,14 @@ pub(super) fn receive(
         }
         _ => cfg.shq,
     };
+    // (On the plugin's one device, the GPU views' too.)
     let shq_gpu = (prefer != Prefer::Cpu)
-        .then(|| idn_shq_gpu::Gpu::shared("IDN_OBS_IDCT"))
+        .then(crate::gpu_view::shq_gpu)
         .flatten();
-    let idct = idn_common::switches::value("IDN_OBS_IDCT");
-    let mut choice = Choice::new(candidates(
+    let mut choice = choice(candidates(
         prefer,
         shq_gpu.as_ref().map(|g| g.has_f64),
-        idct.as_deref(),
+        Precision::from_switch(),
     ));
     if let Some(g) = &shq_gpu {
         log(
@@ -89,12 +93,11 @@ pub(super) fn receive(
             .clone()
             .map(|g| idn_shq_gpu::Reconstructor::with_precision(g, p))
     };
-    // A too-large picture said once (K7-6).
-    let mut said_too_large = false;
-    let mut recon = match choice.mode {
+    // A too-large picture on the CPU alone (K7-6); every one once the GPU fails.
+    let mut recon = idn_shq_gpu::OrCpu::new(match choice.mode {
         Mode::Gpu(p) => new_recon(p),
         Mode::Cpu => None,
-    };
+    });
     let open = |coefficients: bool| {
         Input::open(InputConfig {
             receiver_name: cfg.receiver_name.clone(),
@@ -121,7 +124,7 @@ pub(super) fn receive(
             ..InputConfig::new(&cfg.source)
         })
     };
-    let input = match open(recon.is_some()) {
+    let input = match open(recon.on_gpu()) {
         Ok(i) => i,
         Err(e) => {
             log(ffi::LOG_WARNING, &format!("source {:?}: {e}", cfg.source));
@@ -204,59 +207,44 @@ pub(super) fn receive(
                 // GPU's time and this thread's CPU for it go to the choice). Pictures still
                 // on their way after a switch to the CPU decoder, and every picture once
                 // the GPU has failed, are reconstructed on the CPU here; a GPU that fails
-                // is left for good.
-                let mut gpu_failed = None;
+                // is left for good, a picture too large for it goes to the CPU alone.
                 let (mut gpu_secs, mut recon_cpu) = (None, Duration::ZERO);
                 let rebuilt = v.picture.coefficients.as_ref().map(|c| {
                     let (t, c0) = (
                         std::time::Instant::now(),
                         idn_open_protocol::thread_cpu_time(),
                     );
-                    let p = match recon.as_mut().map(|r| r.reconstruct(c)) {
-                        Some(Ok(p)) => {
+                    let p = match recon.reconstruct(c) {
+                        Some(p) => {
                             gpu_secs = Some(t.elapsed().as_secs_f64());
                             p
                         }
-                        other => {
-                            if let Some(Err(e)) = other {
-                                gpu_failed = Some(e);
-                            }
-                            idn_open_protocol::shq::reconstruct(c)
-                        }
+                        None => idn_open_protocol::shq::reconstruct(c),
                     };
                     recon_cpu = idn_open_protocol::thread_cpu_time().saturating_sub(c0);
                     p
                 });
-                let decoded = match (gpu_secs, recon.as_ref()) {
+                let decoded = match (gpu_secs, recon.reconstructor()) {
                     (Some(_), Some(r)) => Mode::Gpu(r.precision()),
                     _ => Mode::Cpu,
                 };
-                // A picture too large for the GPU's buffers: that one on the CPU, the GPU
-                // kept (bug run K7-6, as the switcher since I5-6); said once.
-                if gpu_failed
-                    .as_ref()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::FileTooLarge)
-                {
-                    let e = gpu_failed.take().expect("checked");
-                    if !said_too_large {
-                        said_too_large = true;
+                match recon.take_note() {
+                    Some(idn_shq_gpu::Note::TooLarge(e)) => log(
+                        ffi::LOG_WARNING,
+                        &format!("source {:?}: {e}; that picture on the CPU", cfg.source),
+                    ),
+                    Some(idn_shq_gpu::Note::Failed(e)) => {
                         log(
                             ffi::LOG_WARNING,
-                            &format!("source {:?}: {e}; that picture on the CPU", cfg.source),
+                            &format!(
+                                "source {:?}: {e}; SpeedHQ on the CPU from now on",
+                                cfg.source
+                            ),
                         );
+                        choice.gpu_failed();
+                        input.set_coefficients(false);
                     }
-                }
-                if let Some(e) = gpu_failed {
-                    log(
-                        ffi::LOG_WARNING,
-                        &format!(
-                            "source {:?}: {e}; SpeedHQ on the CPU from now on",
-                            cfg.source
-                        ),
-                    );
-                    recon = None;
-                    choice.gpu_failed();
-                    input.set_coefficients(false);
+                    None => {}
                 }
                 let pic = rebuilt.as_ref().unwrap_or(&v.picture);
                 let (w, h) = (pic.width as u32, pic.height as u32);
@@ -452,8 +440,8 @@ pub(super) fn receive(
                     }
                     match step.switch {
                         Some(Mode::Gpu(p)) => {
-                            if recon.as_ref().map(|r| r.precision()) != Some(p) {
-                                recon = new_recon(p);
+                            if recon.reconstructor().map(|r| r.precision()) != Some(p) {
+                                recon.set(new_recon(p));
                             }
                             input.set_coefficients(true);
                         }
@@ -465,8 +453,8 @@ pub(super) fn receive(
                 // Its memory back to the decoder for the next picture, and a
                 // picture read back from the GPU to its reconstructor.
                 v.picture.recycle();
-                if let (Some(p), Some(r)) = (rebuilt, recon.as_mut()) {
-                    r.recycle(p);
+                if let Some(p) = rebuilt {
+                    recon.recycle(p);
                 }
             }
             InputEvent::Audio(a) => {

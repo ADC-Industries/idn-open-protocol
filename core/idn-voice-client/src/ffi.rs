@@ -159,9 +159,10 @@ pub unsafe extern "C" fn idn_voice_talk(h: *const IdnVoiceClient, channel: u32, 
     })
 }
 
-/// The microphone: `samples` mono 16-bit samples at `rate` (48000; or 8000, 12000,
-/// 16000, 24000). Sent while talking (held while the link is down, `hold_mic_s`, and sent
-/// after the resume), dropped otherwise.
+/// The microphone: `samples` mono 16-bit samples at `rate` (any above 0; one Opus doesn't
+/// code, such as 44100, converted to 48 kHz first), in frames of the talk's length (20 or 10 ms). Sent while talking (held
+/// while the link is down, `hold_mic_s`, and sent after the resume; on a `datagram` site
+/// as QUIC datagrams, dropped while the link is down), dropped otherwise.
 ///
 /// # Safety
 /// `h` from `idn_voice_connect`, not closed; `pcm` null (with 0 samples) or `samples`
@@ -237,6 +238,68 @@ pub unsafe extern "C" fn idn_voice_network_changed(h: *const IdnVoiceClient) -> 
         c.network_changed();
         IDN_VOICE_OK
     })
+}
+
+/// A channel's id by its name (from `hello`'s channel list), or -1 (no such channel, or
+/// no `hello` yet, or a bad argument).
+///
+/// # Safety
+/// `h` from `idn_voice_connect`, not closed; `name` NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idn_voice_channel_id(
+    h: *const IdnVoiceClient,
+    name: *const c_char,
+) -> i64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: as the caller promises.
+        let (Some(c), Some(n)) = (unsafe { handle(h) }, unsafe { text(name) }) else {
+            return -1;
+        };
+        c.channel_id(n).map_or(-1, i64::from)
+    }))
+    .unwrap_or(-1)
+}
+
+/// How the client is doing, as JSON (`Stats`): `{"transport": "quic"|"websocket"|null,
+/// "talking", "latency": "standard"|"low"|"datagram", "frame_ms", "streams", "packets",
+/// "buffered_ms", "target_ms", "mic_held", "mic_dropped", "lost", "stalls", "late",
+/// "duplicates", "dropped", "datagrams_out", "datagrams_in"}`. Freed with
+/// `idn_voice_free_string`; null for a null handle.
+///
+/// # Safety
+/// `h` from `idn_voice_connect`, not closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn idn_voice_stats_json(h: *const IdnVoiceClient) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: as the caller promises.
+        let Some(c) = (unsafe { handle(h) }) else {
+            return std::ptr::null_mut();
+        };
+        let s = c.stats();
+        let v = serde_json::json!({
+            "transport": s.transport.map(|t| t.name()),
+            "talking": s.talking,
+            "latency": s.latency.name(),
+            "frame_ms": s.frame_ms,
+            "streams": s.streams,
+            "packets": s.packets,
+            "buffered_ms": s.buffered_ms,
+            "target_ms": s.target_ms,
+            "mic_held": s.mic_held,
+            "mic_dropped": s.mic_dropped,
+            "lost": s.lost,
+            "stalls": s.stalls,
+            "late": s.late,
+            "duplicates": s.duplicates,
+            "dropped": s.dropped,
+            "datagrams_out": s.datagrams_out,
+            "datagrams_in": s.datagrams_in,
+        });
+        CString::new(v.to_string())
+            .map(CString::into_raw)
+            .unwrap_or(std::ptr::null_mut())
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// The session to come back to after a restart, as JSON `{"resume", "have"}` (merge it
@@ -332,6 +395,8 @@ mod tests {
                 IDN_VOICE_BAD_ARGUMENT
             );
             assert!(idn_voice_resume_state(std::ptr::null()).is_null());
+            assert!(idn_voice_stats_json(std::ptr::null()).is_null());
+            assert_eq!(idn_voice_channel_id(std::ptr::null(), cfg.as_ptr()), -1);
             idn_voice_close(std::ptr::null_mut());
             idn_voice_free_string(std::ptr::null_mut());
         }
@@ -364,6 +429,10 @@ mod tests {
             );
             assert_eq!(
                 idn_voice_push_mic_i16(h, [0i16; 441].as_ptr(), 441, 44_100),
+                IDN_VOICE_OK
+            );
+            assert_eq!(
+                idn_voice_push_mic_i16(h, [0i16; 441].as_ptr(), 441, 0),
                 IDN_VOICE_BAD_RATE
             );
             assert_eq!(
@@ -372,6 +441,13 @@ mod tests {
             );
             assert_eq!(idn_voice_talk(h, 3, 0), IDN_VOICE_OK);
             assert_eq!(idn_voice_network_changed(h), IDN_VOICE_OK);
+            let name = CString::new("Desk").unwrap();
+            assert_eq!(idn_voice_channel_id(h, name.as_ptr()), -1, "no hello yet");
+            let stats = idn_voice_stats_json(h);
+            assert!(!stats.is_null());
+            let text = CStr::from_ptr(stats).to_string_lossy().into_owned();
+            assert!(text.contains("\"latency\":\"standard\""), "{text}");
+            idn_voice_free_string(stats);
             idn_voice_close(h);
         }
         assert!(out.iter().all(|&s| s == 0), "silence");

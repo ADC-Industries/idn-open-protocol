@@ -24,8 +24,14 @@ const HANDSETS: Table<str, [u8]> = Table::new("handsets");
 
 /// Every table of Voice's store, for a program moving an old `voice.redb` into its own
 /// store (`idn_store::snapshot::move_from_redb`).
-pub const TABLES: &[&dyn idn_store::snapshot::AnyTable] =
-    &[&CHANNELS, &META, &MESSAGES, &TRANSMISSIONS, &USERS, &HANDSETS];
+pub const TABLES: &[&dyn idn_store::snapshot::AnyTable] = &[
+    &CHANNELS,
+    &META,
+    &MESSAGES,
+    &TRANSMISSIONS,
+    &USERS,
+    &HANDSETS,
+];
 
 fn db_err(e: impl std::fmt::Display) -> io::Error {
     idn_common::err::other(e)
@@ -157,11 +163,7 @@ fn write_jobs(kv: &idn_store::Store, rx: &mpsc::Receiver<Job>) {
                     Job::Transmission(id, v) => {
                         w.insert(TRANSMISSIONS, &id, v.as_slice())?;
                         if stored(w, "next_transmission") <= id {
-                            w.insert(
-                                META,
-                                "next_transmission",
-                                (id + 1).to_le_bytes().as_slice(),
-                            )?;
+                            w.insert(META, "next_transmission", (id + 1).to_le_bytes().as_slice())?;
                         }
                     }
                     Job::Flush(a) => answers.push(a),
@@ -313,7 +315,8 @@ impl Store {
 
     pub fn put_handset(&self, h: &Handset) -> io::Result<()> {
         let v = serde_json::to_vec(h).map_err(db_err)?;
-        self.kv.write(|w| w.insert(HANDSETS, h.id.as_str(), v.as_slice()))
+        self.kv
+            .write(|w| w.insert(HANDSETS, h.id.as_str(), v.as_slice()))
     }
 
     pub fn remove_handset(&self, id: &str) -> io::Result<()> {
@@ -463,8 +466,8 @@ impl Store {
             let mut gone = Vec::new();
             // A record that doesn't read as a transmission is kept (it names no file).
             w.retain(TRANSMISSIONS, |id, v| {
-                let old = serde_json::from_slice::<Transmission>(v)
-                    .is_ok_and(|x| x.end_ms < before_ms);
+                let old =
+                    serde_json::from_slice::<Transmission>(v).is_ok_and(|x| x.end_ms < before_ms);
                 if old {
                     gone.push(*id);
                 }
@@ -555,6 +558,8 @@ mod tests {
                 store_forward_s: None,
                 jitter_start_ms: None,
                 jitter_max_ms: None,
+                latency: None,
+                talkback: false,
             })
             .unwrap();
         assert_eq!(c.id, 1);

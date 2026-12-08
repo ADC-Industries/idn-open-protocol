@@ -274,7 +274,7 @@ fn spawn_same(exe: &PathBuf) -> io::Result<Proc> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd.creation_flags(idn_common::supervisor::CREATE_NO_WINDOW);
     }
     let mut child = cmd.spawn()?;
     let input = child

@@ -540,9 +540,12 @@ impl Chain {
                 }
                 Filter::Lut { file, amount } => {
                     // (A .cube file is text of a few MB at most: 65³ entries ≈ 7 MB.)
-                    let text = idn_common::fsutil::read_capped(std::path::Path::new(file), 16 << 20)
-                        .map_err(|e| format!("{file}: {e}"))
-                        .and_then(|b| String::from_utf8(b).map_err(|_| format!("{file}: not text")))?;
+                    let text =
+                        idn_common::fsutil::read_capped(std::path::Path::new(file), 16 << 20)
+                            .map_err(|e| format!("{file}: {e}"))
+                            .and_then(|b| {
+                                String::from_utf8(b).map_err(|_| format!("{file}: not text"))
+                            })?;
                     let cube = Cube::parse(&text).map_err(|e| format!("{file}: {e}"))?;
                     Step::Lut(cube.ycc_table(*amount))
                 }
@@ -1132,16 +1135,7 @@ impl Cube {
                             ((i / 64) % 64) as f32 * 4.0 + 1.5,
                             (i % 64) as f32 * 4.0 + 1.5,
                         );
-                        let (l, pb, pr) = (
-                            (y - 16.0) / 219.0,
-                            (cb - 128.0) / 224.0,
-                            (cr - 128.0) / 224.0,
-                        );
-                        let rgb = [
-                            (l + 1.5748 * pr).clamp(0.0, 1.0),
-                            (l - 0.1873 * pb - 0.4681 * pr).clamp(0.0, 1.0),
-                            (l + 1.8556 * pb).clamp(0.0, 1.0),
-                        ];
+                        let rgb = crate::frame::ycc_to_rgb(y, cb, cr).map(|v| v.clamp(0.0, 1.0));
                         let m = self.map(rgb);
                         let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
                         let c = Ycc::from_rgb(q(m[0]), q(m[1]), q(m[2]));

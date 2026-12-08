@@ -286,7 +286,7 @@ const TCP_RETRY_MAX: Duration = Duration::from_secs(24 * 3600);
 
 /// `IDN_CHANNEL_TCP_RETRY_S`, or [`TCP_RETRY`].
 fn tcp_retry_setting() -> Duration {
-    tcp_retry_from(std::env::var("IDN_CHANNEL_TCP_RETRY_S").ok().as_deref())
+    tcp_retry_from(idn_common::switches::value("IDN_CHANNEL_TCP_RETRY_S").as_deref())
 }
 
 /// [`ChannelConfig::tcp_retry`] from the setting's text (seconds), if any.

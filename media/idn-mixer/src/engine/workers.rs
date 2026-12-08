@@ -299,6 +299,56 @@ fn ring_subs_of(v: &Value) -> Vec<Option<(String, String)>> {
         .collect()
 }
 
+/// Talkers not said again for this long are forgotten (§M.28.3): a transmitter repeats
+/// them every 2 s (voice-out), so a program that ended without its last `<idn_talkers/>`
+/// (killed, crashed) leaves no names behind for longer than this.
+pub(super) const TALKERS_FORGET: Duration = Duration::from_secs(5);
+
+/// Names in one `<idn_talkers>` element at most, and characters in one name: what an
+/// input's name can show.
+const MAX_TALKERS: usize = 32;
+const MAX_TALKER_NAME: usize = 64;
+
+/// Who is talking, from a transmitter's metadata: the names in its `<idn_talkers>`
+/// element (`<idn_talkers><talker name="Alice"/>…</idn_talkers>`; empty: nobody), in
+/// order, blank ones left out. `None`: the metadata says nothing about talkers.
+pub(super) fn talkers_of(xml: &str) -> Option<Vec<String>> {
+    if !xml.contains("idn_talkers") {
+        return None;
+    }
+    let all = idn_open_protocol::xml::parse_fragment(xml)?;
+    let e = all.iter().find_map(|e| {
+        if e.name == "idn_talkers" {
+            Some(e)
+        } else {
+            e.child("idn_talkers")
+        }
+    })?;
+    Some(
+        e.children_named("talker")
+            .filter_map(|t| t.attr("name"))
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .take(MAX_TALKERS)
+            .map(|n| n.chars().take(MAX_TALKER_NAME).collect())
+            .collect(),
+    )
+}
+
+/// A transmitter's metadata: its talkers, when it names them, kept (and kept from being
+/// forgotten: each element counts, changed or not).
+pub(super) fn note_talkers(
+    talkers: &Mutex<super::Talkers>,
+    tx: &str,
+    xml: &str,
+) {
+    if let Some(names) = talkers_of(xml) {
+        talkers
+            .lock_ok()
+            .insert(tx.to_owned(), (names, Instant::now()));
+    }
+}
+
 /// Tells the desk which of its inputs something is routed to (the routing matrix's
 /// routes to the desk, and a sound card's inputs); channels on the others are parked.
 pub(super) fn update_routed(sh: &Shared) {
@@ -312,10 +362,14 @@ pub(super) fn update_routed(sh: &Shared) {
         let n = sh.net_audio.lock_ok().map_or(0, |s| s.inputs());
         (c.first, n)
     });
-    let have_routing = rx.is_some() || card.is_some() || net.is_some();
-    // The routed inputs end where the talkback inputs start (§M.26).
-    let routable = sh.iem.first_talkback - 1;
-    let routes = rx.map(|rx| rx.routes()).unwrap_or_default();
+    #[cfg(test)]
+    let given = sh.test_routes.lock_ok().clone();
+    #[cfg(not(test))]
+    let given: Option<Vec<idn_open_protocol::node::routing::Route>> = None;
+    let have_routing = rx.is_some() || given.is_some() || card.is_some() || net.is_some();
+    let routes = given
+        .or_else(|| rx.map(|rx| rx.routes()))
+        .unwrap_or_default();
     let mut names = vec![String::new(); inputs];
     // Each input's source, typed (§M.28.3): filled beside its name.
     let mut sources: Vec<state::InputSource> = (0..inputs)
@@ -328,6 +382,14 @@ pub(super) fn update_routed(sh: &Shared) {
     let subs = net.map(|_| ring_subscriptions(sh)).unwrap_or_default();
     let mut live = vec![false; inputs];
     let switchers = sh.switchers.lock_ok().outputs.clone();
+    // Who is talking on each transmitter that says (`<idn_talkers>`, §M.28.3).
+    let talkers: BTreeMap<String, Vec<String>> = {
+        let mut t = sh.talkers.lock_ok();
+        t.retain(|_, (_, at)| at.elapsed() < TALKERS_FORGET);
+        t.iter()
+            .map(|(tx, (names, _))| (tx.clone(), names.clone()))
+            .collect()
+    };
     let routed = have_routing.then(|| {
         let heard = sh.heard.lock_ok();
         let mut routed = vec![false; inputs];
@@ -350,6 +412,12 @@ pub(super) fn update_routed(sh: &Shared) {
                 }
                 n => format!("{short} {}", u32::from(n) + 1),
             };
+            // A Voice channel's sound (its program output): the input's name says who is
+            // talking on it now ("Voice 1: Alice, Bob"), its usual name while nobody is.
+            let talking = talkers.get(&r.tx);
+            if let Some(t) = talking.filter(|t| !t.is_empty()) {
+                names[k] = format!("{}: {}", names[k], t.join(", "));
+            }
             let o = origins.get(&r.tx);
             sources[k] = state::InputSource {
                 input: k + 1,
@@ -359,11 +427,12 @@ pub(super) fn update_routed(sh: &Shared) {
                 via_channel: Some(u32::from(r.tx_ch) + 1),
                 machine: o.map(|(m, _)| m.clone()).filter(|m| !m.is_empty()),
                 origin: o.and_then(|(_, o)| origin_of(o, r.tx_ch as usize)),
+                talkers: talking.cloned(),
             };
         }
         if let Some(c) = card {
             let n = c.channels.map_or(inputs, usize::from);
-            for k in (c.first..routable.min(inputs)).take(n) {
+            for k in (c.first..inputs).take(n) {
                 routed[k] = true;
                 live[k] = true;
                 names[k] = format!("Card {}", k - c.first + 1);
@@ -381,11 +450,12 @@ pub(super) fn update_routed(sh: &Shared) {
                         device,
                         channel: format!("In {n}"),
                     }),
+                    talkers: None,
                 };
             }
         }
         if let Some((first, n)) = net {
-            for k in (first..routable.min(inputs)).take(n) {
+            for k in (first..inputs).take(n) {
                 routed[k] = true;
                 live[k] = true;
                 names[k] = format!("Net {}", k - first + 1);
@@ -405,40 +475,25 @@ pub(super) fn update_routed(sh: &Shared) {
                             channel,
                         }
                     }),
+                    talkers: None,
                 };
             }
         }
         routed
     });
-    // Each IEM mix's talkback input (§M.26): there while the mix is, live while its
-    // phone talks.
-    let routed = {
-        let s = sh.desk.lock_ok().settings_arc();
-        let talking = sh.iem.talking_slots();
-        let mut routed = routed;
-        for m in &s.iem_mixes {
-            let k = routable + m.talkback.max(1) - 1;
-            if k < inputs {
-                live[k] = talking[m.talkback.max(1) - 1];
-                names[k] = format!("Talkback {}", m.name);
-                sources[k] = state::InputSource {
-                    input: k + 1,
-                    kind: Some("talkback".into()),
-                    via: Some(m.name.clone()),
-                    ..Default::default()
-                };
-                if let Some(r) = routed.as_mut() {
-                    r[k] = true;
-                }
-            }
-        }
-        routed
-    };
     for (s, n) in sources.iter_mut().zip(&names) {
         s.label = n.clone();
     }
-    *sh.input_sources.lock_ok() = sources;
-    *sh.input_names.lock_ok() = names;
+    // A name or source that changed (someone started or stopped talking on a Voice
+    // channel, a route came or went): a new state version.
+    let renamed = {
+        let mut old_sources = sh.input_sources.lock_ok();
+        let mut old_names = sh.input_names.lock_ok();
+        let renamed = *old_sources != sources || *old_names != names;
+        *old_sources = sources;
+        *old_names = names;
+        renamed
+    };
     let mut d = sh.desk.lock_ok();
     let n = d.settings().channels.len();
     let before: Vec<bool> = (0..n).map(|i| d.active(i)).collect();
@@ -470,7 +525,7 @@ pub(super) fn update_routed(sh: &Shared) {
     let after: Vec<bool> = (0..n).map(|i| d.active(i)).collect();
     let shown_after: Vec<Option<bool>> = d.settings().channels.iter().map(|c| c.shown).collect();
     drop(d);
-    if before != after || shown_before != shown_after {
+    if renamed || before != after || shown_before != shown_after {
         sh.version.bump();
     }
 }
@@ -842,11 +897,7 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
         .map(|c| crate::netaudio::NetAudio::new(c, bs, outputs));
     let mut net_scratch = vec![0f32; bs];
     let mut interleaved = vec![0f32; bs * n];
-    // The routed inputs, then the IEM mixes' talkback inputs (§M.26).
-    let talk_n = crate::iem::TALKBACK_INPUTS;
-    let mut talk_interleaved = vec![0f32; bs * talk_n];
-    let mut talk_silent = true;
-    let mut planar = vec![vec![0f32; bs]; n + talk_n];
+    let mut planar = vec![vec![0f32; bs]; n];
     let mut out = vec![vec![0f32; bs]; outputs];
     // The outputs leave the clock thread: a block handed to the output thread, which feeds
     // the sound card and sends to the network (allocating there), and hands back a block's
@@ -986,26 +1037,11 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
                 planar[c][i] = v;
             }
         }
-        // Phones talking (§M.26): their talkback inputs; else silence, once.
-        if sh.iem.talking.load(Ordering::Relaxed) > 0 {
-            sh.iem.talk.fill(&mut talk_interleaved);
-            for (i, frame) in talk_interleaved.chunks_exact(talk_n).enumerate() {
-                for (c, &v) in frame.iter().enumerate() {
-                    planar[n + c][i] = v;
-                }
-            }
-            talk_silent = false;
-        } else if !talk_silent {
-            planar[n..].iter_mut().for_each(|p| p.fill(0.0));
-            talk_silent = true;
-        }
         // The network's block from the device's rings, onto its channels (and where this
         // block's outputs go, below).
         let net_tick = net.as_mut().and_then(|na| {
             let t = na.tick(idn_open_protocol::node::clock::site_now(), rate_hz())?;
-            // (The desk's inputs only: past them are the talkback inputs, which the
-            // device's extra channels were added into, block after block.)
-            na.read(&t, &mut planar[..n], &mut net_scratch);
+            na.read(&t, &mut planar, &mut net_scratch);
             Some(t)
         });
         // Multitrack recording: the inputs as they came (§M.13).
@@ -1116,8 +1152,35 @@ mod parking_tests {
 
 #[cfg(test)]
 mod source_tests {
+    use super::super::{Console, ConsoleConfig};
     use super::*;
     use idn_open_protocol::node::routing::AudioOrigin;
+    use std::time::{Duration, Instant};
+
+    /// Who is talking, from a Voice channel's metadata (§M.28.3): the names in order,
+    /// escaped ones read back, blank ones left out; an empty element is nobody; metadata
+    /// without it says nothing.
+    #[test]
+    fn talkers_from_metadata() {
+        assert_eq!(
+            talkers_of(
+                r#"<idn_talkers><talker name="Alice"/><talker name="Bob &amp; Co"/><talker name=" "/></idn_talkers>"#
+            ),
+            Some(vec!["Alice".to_owned(), "Bob & Co".to_owned()])
+        );
+        assert_eq!(talkers_of("<idn_talkers/>"), Some(vec![]));
+        assert_eq!(
+            talkers_of(r#"<meta><idn_talkers><talker name="Carol"/></idn_talkers></meta>"#),
+            Some(vec!["Carol".to_owned()])
+        );
+        assert_eq!(talkers_of("<idn_site_time t=\"1\"/>"), None);
+        assert_eq!(talkers_of("<idn_talkers><talker"), None);
+        let many: String = (0..40)
+            .map(|k| format!("<talker name=\"P{k}\"/>"))
+            .collect();
+        let list = talkers_of(&format!("<idn_talkers>{many}</idn_talkers>")).unwrap();
+        assert_eq!(list.len(), MAX_TALKERS);
+    }
 
     /// A transmitter's channel as a desk input's origin (§M.28.3): a device's own labels,
     /// or a pool's `DEVICE/CHANNEL`; nothing where a pool's channel is unsubscribed.
@@ -1154,5 +1217,90 @@ mod source_tests {
             ring_subs_of(&v),
             vec![Some(("Stage Box Left".into(), "Mic 5".into())), None]
         );
+    }
+
+    /// A Voice channel's talkers on the desk (§M.28.3), end to end from the router's
+    /// metadata: the input's source and name say who talks, the state's version grows,
+    /// and they are forgotten with the transmitter (its route and `Gone`) and when not
+    /// said again within `TALKERS_FORGET`.
+    #[test]
+    fn talkers_name_the_input_until_forgotten() {
+        let c = Console::start(ConsoleConfig {
+            name: "Talkers test".into(),
+            channels: 4,
+            mdns: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        let sh = &c.shared;
+        let tx = "HOST (Voice 1)";
+        *sh.test_routes.lock_ok() = Some(vec![idn_open_protocol::node::routing::Route {
+            ch: 0,
+            tx: tx.into(),
+            tx_ch: 0,
+        }]);
+        update_routed(sh);
+        let first = || sh.input_sources.lock_ok()[0].clone();
+        let plain = first().label;
+        assert_eq!(plain, "Voice 1 1");
+        assert_eq!(first().talkers, None, "never said");
+
+        let v = c.version();
+        note_talkers(
+            &sh.talkers,
+            tx,
+            r#"<idn_talkers><talker name="Alice"/><talker name="Bob"/></idn_talkers>"#,
+        );
+        // Metadata of another kind says nothing about talkers.
+        note_talkers(&sh.talkers, tx, r#"<idn_site_time t="1"/>"#);
+        update_routed(sh);
+        assert_eq!(
+            first().talkers,
+            Some(vec!["Alice".to_owned(), "Bob".to_owned()])
+        );
+        assert_eq!(first().label, "Voice 1 1: Alice, Bob");
+        assert_eq!(sh.input_names.lock_ok()[0], "Voice 1 1: Alice, Bob");
+        assert!(c.version() > v, "a new state version");
+
+        // Nobody now: the usual name, an empty list.
+        let v = c.version();
+        note_talkers(&sh.talkers, tx, "<idn_talkers/>");
+        update_routed(sh);
+        assert_eq!(
+            (first().label, first().talkers),
+            (plain.clone(), Some(Vec::new()))
+        );
+        assert!(c.version() > v);
+
+        // Not said again for longer than TALKERS_FORGET (the program died without its
+        // last element): forgotten.
+        note_talkers(
+            &sh.talkers,
+            tx,
+            r#"<idn_talkers><talker name="Carol"/></idn_talkers>"#,
+        );
+        update_routed(sh);
+        assert_eq!(first().label, "Voice 1 1: Carol");
+        let stale = Instant::now()
+            .checked_sub(TALKERS_FORGET + Duration::from_secs(1))
+            .unwrap();
+        sh.talkers.lock_ok().get_mut(tx).unwrap().1 = stale;
+        update_routed(sh);
+        assert_eq!((first().label, first().talkers), (plain.clone(), None));
+        assert!(!sh.talkers.lock_ok().contains_key(tx));
+
+        // The transmitter gone (its route taken away, `Gone` forgetting its talkers).
+        note_talkers(
+            &sh.talkers,
+            tx,
+            r#"<idn_talkers><talker name="Dan"/></idn_talkers>"#,
+        );
+        update_routed(sh);
+        assert_eq!(first().talkers, Some(vec!["Dan".to_owned()]));
+        *sh.test_routes.lock_ok() = Some(Vec::new());
+        sh.talkers.lock_ok().remove(tx);
+        update_routed(sh);
+        assert_eq!(first().talkers, None);
+        assert_eq!(first().kind, None);
     }
 }

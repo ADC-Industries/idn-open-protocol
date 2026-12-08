@@ -2,8 +2,9 @@
 //! capture that yields encoded H.264 pictures at a frame rate and bit rate the session
 //! sets.
 //!
-//! The real capture (Desktop Duplication on Windows, X11 on Linux) and its H.264 encoder
-//! live in `idn-ffmpeg`, which links the system's FFmpeg; it is behind the `capture`
+//! The real capture (R.19's: Desktop Duplication on Windows, each xrandr monitor on X11,
+//! the compositor or its screen share on Wayland) and its H.264 encoder live in
+//! `idn-ffmpeg`, which links the system's FFmpeg; it is behind the `capture`
 //! feature so the Site Manager's own build (and a Node without FFmpeg) needs neither.
 //! A synthetic backend is always built: it draws a moving pattern and "encodes" it as
 //! opaque bytes, so the relay, the protocol, roles and the audit are testable with no
@@ -15,8 +16,13 @@ use std::time::Duration;
 /// One monitor a machine has.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct Monitor {
-    /// 0-based index, as the capture backend counts them.
+    /// 0-based index, in the capture's order: Desktop Duplication's on Windows (what
+    /// `idn capture screens` numbers from 1), xrandr's on Linux.
     pub index: u32,
+    /// The display's identity, which stays when Windows renumbers the monitors
+    /// (`mon:…`, `x11:DP-1`); empty where the desktop lists none.
+    #[serde(default)]
+    pub id: String,
     /// A name to show (the OS's, or `Monitor N`).
     pub name: String,
     pub width: u32,
@@ -29,7 +35,7 @@ pub struct Monitor {
 /// How a session wants a screen captured.
 #[derive(Debug, Clone)]
 pub struct ScreenParams {
-    /// The monitor index, or `None` for all side by side.
+    /// The monitor's index ([`Monitor::index`]), or `None` for the first.
     pub monitor: Option<u32>,
     pub fps: u32,
     pub bitrate: u64,
@@ -81,6 +87,7 @@ pub fn monitors() -> Vec<Monitor> {
                     .into_iter()
                     .map(|m| Monitor {
                         index: m.index,
+                        id: m.id,
                         name: m.name,
                         width: m.width,
                         height: m.height,
@@ -94,6 +101,7 @@ pub fn monitors() -> Vec<Monitor> {
     }
     vec![Monitor {
         index: 0,
+        id: String::new(),
         name: "Monitor 0".into(),
         width: 1280,
         height: 720,

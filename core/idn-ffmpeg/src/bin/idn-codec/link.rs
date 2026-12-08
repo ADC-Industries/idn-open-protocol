@@ -3,9 +3,10 @@
 use super::*;
 
 pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
-    use idn_ffmpeg::sitelink::{DEFAULT_PORT, Gateway, LinkSettings, LinkStatus, RemoteLink};
-    let (mut serve, mut to, mut port, mut secs) =
-        (None::<bool>, None::<String>, DEFAULT_PORT, u64::MAX);
+    use idn_ffmpeg::sitelink::{Gateway, LinkSettings, LinkStatus, RemoteLink};
+    // Where the hand-offs meet (idn-node.md §N.14.2): the gateway listens there, the remote end dials
+    // its IDN Node's relay (the Node gives it in IDN_SITE_LINK_RELAY).
+    let (mut serve, mut at, mut secs) = (None::<bool>, None::<String>, u64::MAX);
     let (mut limit, mut groups, mut mbps, mut codec, mut server, mut name) = (
         None::<f64>,
         None::<String>,
@@ -17,18 +18,14 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
     let mut sec = idn_open_protocol::cli::SecureArgs::default();
     let mut site_server = None::<String>;
     let mut sound = None::<idn_ffmpeg::sitelink::SoundCoding>;
-    let (mut trust_upstream, mut campus) = (
-        None::<String>,
-        Some(idn_open_protocol::discovery::ds::DEFAULT_PORT),
-    );
+    let mut campus = Some(idn_open_protocol::discovery::ds::DEFAULT_PORT);
+    // Sources straight from their machines at a remote end (idn-link.md §L.4.6).
+    let mut direct = Some(idn_ffmpeg::sitelink::DIRECT_MBPS);
     while let Some(a) = args.next() {
         match a.as_str() {
             "serve" => serve = Some(true),
-            "connect" => {
-                serve = Some(false);
-                to = Some(args.value("connect"));
-            }
-            "--port" => port = args.value("--port"),
+            "connect" => serve = Some(false),
+            "--local" | "--via" => at = Some(args.value("--local|--via")),
             "--limit" => limit = Some(args.value("--limit")),
             "--groups" => groups = Some(args.value("--groups")),
             "--mbps" => mbps = Some(args.value("--mbps")),
@@ -40,7 +37,6 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
             }
             "--discovery-server" => server = Some(args.value("--discovery-server")),
             "--site-server" => site_server = Some(args.value("--site-server")),
-            "--trust-upstream" => trust_upstream = Some(args.value("--trust-upstream")),
             "--campus-server" => {
                 let v: String = args.value("--campus-server");
                 campus = if v == "off" {
@@ -50,6 +46,14 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
                         v.parse()
                             .unwrap_or_else(|_| args.fail("--campus-server PORT|off")),
                     )
+                };
+            }
+            "--direct" => {
+                let v: String = args.value("--direct");
+                direct = if v == "off" {
+                    None
+                } else {
+                    Some(v.parse().unwrap_or_else(|_| args.fail("--direct MBPS|off")))
                 };
             }
             "--seconds" => secs = args.value("--seconds"),
@@ -86,13 +90,9 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
     if let Some(v) = sound {
         s.sound = v;
     }
-    // Gateway: remote machines' trust connections go to the authority (the machine's
-    // Discovery Server, else this machine's own).
-    s.trust_upstream = trust_upstream
-        .or_else(|| server.clone())
-        .or_else(|| Some("127.0.0.1".into()))
-        .and_then(|u| idn_open_protocol::discovery::ds::server_addr(&u).ok());
     s.campus_server = campus;
+    // The main site's end takes its own sources on its LAN.
+    s.direct_mbps = direct.filter(|_| !serve);
     s.discovery_server = server;
     if let Some(l) = limit {
         s.limit_mbps = l;
@@ -155,10 +155,30 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
             );
         }
     };
+    // The hand-off's secret and place, from whoever started this (Site Manager or Node).
+    let token = idn_common::switches::value("IDN_SITE_LINK_TOKEN").unwrap_or_default();
+    let at = at
+        .or_else(|| {
+            (!serve)
+                .then(|| idn_common::switches::value("IDN_SITE_LINK_RELAY"))
+                .flatten()
+        })
+        .unwrap_or_else(|| "127.0.0.1:0".into());
+    let at: std::net::SocketAddr = at
+        .parse()
+        .ok()
+        .filter(|a: &std::net::SocketAddr| a.ip().is_loopback())
+        .unwrap_or_else(|| args.fail("--local|--via: a loopback ADDRESS:PORT"));
+    if token.is_empty() {
+        eprintln!(
+            "idn link: started by the Site Manager or the IDN Node only (IDN_SITE_LINK_TOKEN)"
+        );
+        std::process::exit(2)
+    }
     let start = Instant::now();
     if serve {
-        let g = Arc::new(Gateway::serve(port, s, ff).unwrap_or_else(|e| {
-            eprintln!("idn link: UDP port {port}: {e}");
+        let g = Arc::new(Gateway::serve_local(at, token, s, ff).unwrap_or_else(|e| {
+            eprintln!("idn link: {at}: {e}");
             std::process::exit(4)
         }));
         // Stopped: the remote sites hear so at once (and reconnect when it is back).
@@ -169,10 +189,7 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
                 std::thread::sleep(Duration::from_millis(100));
             })
         };
-        eprintln!(
-            "site gateway on UDP port {} (forward it on the router)",
-            g.port()
-        );
+        eprintln!("site gateway: hand-offs on 127.0.0.1:{}", g.port());
         while start.elapsed() < Duration::from_secs(secs) {
             std::thread::sleep(Duration::from_secs(5));
             let st = g.status();
@@ -183,8 +200,7 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
             report("gateway", &st, "no remote links connected");
         }
     } else {
-        let to = to.unwrap_or_default();
-        let r = Arc::new(RemoteLink::connect(&to, s, ff));
+        let r = Arc::new(RemoteLink::connect_via(at, token, s, ff));
         let _closing = {
             let r = r.clone();
             idn_open_protocol::shutdown::register(move || {
@@ -192,7 +208,7 @@ pub(super) fn link(mut args: idn_open_protocol::cli::Args) {
                 std::thread::sleep(Duration::from_millis(100));
             })
         };
-        eprintln!("remote link to {to}");
+        eprintln!("remote link through the IDN Node ({at})");
         while start.elapsed() < Duration::from_secs(secs) {
             std::thread::sleep(Duration::from_secs(5));
             let st = r.status();

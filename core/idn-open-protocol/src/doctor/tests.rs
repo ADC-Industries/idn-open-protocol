@@ -103,3 +103,45 @@ fn a_report_from_another_version_reads() {
     assert_eq!(r.facts.media[0].frames_per_s, 0.0);
     assert!(r.facts.interfaces.is_empty());
 }
+
+/// The off-site group: skipped without the Site Manager's status, saying how to give it;
+/// with it, a check for each part and the facts.
+#[test]
+fn off_site_reads_the_site_manager_s_status() {
+    let mut opts = Options {
+        use_node: false,
+        groups: Some(vec![Group::OffSite]),
+        ..Options::default()
+    };
+    let r = run(&opts);
+    let c = r.check(ids::OFFSITE_STATUS, None).unwrap();
+    assert_eq!(c.status, Status::Skipped);
+    assert!(c.fix.is_some());
+    // (QUIC off: no probe.)
+    opts.site = Some(SiteSource::Status(serde_json::json!({
+        "reach": {"quic": false, "public": "site.example:29206",
+                  "services": {"voice": "yes"}},
+        "ddns": null, "tunnel": null
+    })));
+    let r = run(&opts);
+    assert!(r.check(ids::OFFSITE_STATUS, None).is_none());
+    assert_eq!(r.check(ids::OFFSITE_PORT, None).unwrap().status, Status::Ok);
+    assert_eq!(
+        r.check(ids::OFFSITE_DOOR, None).unwrap().status,
+        Status::Skipped
+    );
+    assert_eq!(
+        r.check(ids::OFFSITE_SERVICE, Some("voice")).unwrap().status,
+        Status::Ok
+    );
+    let f = r.facts.off_site.unwrap();
+    assert_eq!(f.forwarded.as_deref(), Some("site.example:29206"));
+    assert_eq!(f.door_answers, None);
+    // Not the Site Manager's status at all.
+    opts.site = Some(SiteSource::Status(serde_json::json!({"reach": 5})));
+    let r = run(&opts);
+    assert_eq!(
+        r.check(ids::OFFSITE_STATUS, None).unwrap().status,
+        Status::Failed
+    );
+}

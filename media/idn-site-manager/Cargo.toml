@@ -25,8 +25,8 @@ serde = { version = "1", features = ["derive"] }
 # The typed commands' JSON schema (GET /api/v1/schema).
 schemars = "1"
 # The DDNS updater's requests (link/ddns.rs).
-idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["http-client"] }
-idn-common = { path = "../../core/idn-common" }
+idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["http-client", "axum"] }
+idn-common = { path = "../../core/idn-common", features = ["tokio"] }
 # The site's MQTT broker (§N.33).
 idn-mqtt = { path = "../../core/idn-mqtt" }
 # IDN Voice beside the API (idn-voice.md), and at `/voice` on the link component's HTTP
@@ -44,8 +44,10 @@ serde_json = "1"
 toml = "0.8"
 # Topic checks for what the link hands the broker (rumqttc's own rules).
 rumqttc = { version = "0.25", default-features = false }
+# Voice's HTTPS on both IPv6 and IPv4 at one wildcard (Windows binds IPv6 only otherwise).
+socket2 = "0.6.5"
 
 [dev-dependencies]
 # The push channel's test: a WebSocket over TLS, logged in.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
-idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["http-client"] }
+idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["http-client", "axum"] }

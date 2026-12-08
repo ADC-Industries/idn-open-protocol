@@ -229,10 +229,6 @@ pub(crate) unsafe fn setting_opt(settings: *mut ffi::obs_data_t, name: &CStr) ->
 }
 
 /// This machine's name, for IDN names ("HOST (name)").
-pub(crate) fn hostname() -> String {
-    idn_open_protocol::discovery::hostname()
-}
-
 /// The encryption settings shared by the source and the output: a passphrase
 /// (`secure/1`) and/or site trust through a Discovery Server and a trust directory
 /// (`secure/2`). `None` when neither is set.

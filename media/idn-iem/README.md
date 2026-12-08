@@ -3,13 +3,16 @@
 The desk's IEM flow (spec/extensions/idn-iem.md) and the **phone mixing library** that
 takes it: a musician's phone receives the desk's IEM channels (one Opus stream each,
 5 ms frames), mixes them itself by the musician's mix (saved on the desk, followed live
-both ways) and plays them; push-to-talk goes back to the desk as one of its inputs.
+both ways) and plays them. Talkback goes the other way through the site's IDN Voice
+server: the phone talks in a talkback channel that only the desk hears.
 
 - `wire`, `codec`: the packets and the Opus coding (the desk and the phones share them).
 - `receiver` (feature `receiver`, on by default): the phone mixing library.
-- `ffi`: its C ABI, `include/idn_iem.h`, for Kotlin (JNI) and Swift.
-- `play` (feature `play`): the mix on the system's sound card and talkback from its
-  microphone with cpal (Linux, Windows, macOS); `idn iem listen` uses it.
+- `talkback` (feature `talkback`, on by default): talkback through IDN Voice, on
+  idn-voice-client (QUIC on IDN's link, the WebSocket as the fallback).
+- `ffi`: their C ABI, `include/idn_iem.h`, for Kotlin (JNI) and Swift.
+- `play` (feature `play`): the mix on the system's sound card with cpal (Linux,
+  Windows, macOS); `idn iem listen` uses it.
 
 MIT OR Apache-2.0, © ADC Industries. Not published to crates.io.
 
@@ -19,7 +22,8 @@ MIT OR Apache-2.0, © ADC Industries. Not published to crates.io.
 
 The library is Rust with one C library, libopus 1.6, built from its bundled source
 with CMake by `opusic-c` (BSD-3-Clause). TLS is rustls with ring (no OpenSSL), the push
-channel tungstenite. Nothing else is native.
+channel tungstenite; talkback adds idn-voice-client (quinn, tokio; built for Android as
+it is). Nothing else is native.
 
 | Target | Rust target | Crate type | Notes |
 |---|---|---|---|
@@ -46,7 +50,7 @@ plays the mix with its own low-latency output and pulls it with `idn_iem_render`
 
 ```c
 IdnIemReceiver *rx = idn_iem_connect(
-    "{\"desk\": \"192.168.1.20\", \"token\": \"idn1...\", \"transport\": \"auto\", \"talk\": true}",
+    "{\"desk\": \"192.168.1.20\", \"token\": \"idn1...\", \"transport\": \"auto\"}",
     site_ca_der, site_ca_len, &code, err, sizeof err);   // HTTPS, the site CA pinned
 
 // The audio callback (AAudio/Oboe, AVAudioEngine's source node): 48 kHz stereo float.
@@ -62,12 +66,17 @@ idn_iem_set_mute(rx, 5, 1); idn_iem_set_solo(rx, 2, 1); idn_iem_set_master(rx, -
 idn_iem_set_event_callback(rx, on_event, ctx);   // {"type":"mix_changed"}, ...
 idn_iem_set_meters(rx, 1);               // then idn_iem_meters_json(rx): see Meters
 
-// Push-to-talk: the microphone at its own rate and channels.
-idn_iem_talk_start(rx);
-idn_iem_talk_feed(rx, mic, frames, 48000, 1);
-idn_iem_talk_stop(rx);
-
 idn_iem_free(rx);
+
+// Talkback through IDN Voice: the Site Manager's GET /api/v1/voice answer, a token
+// for app:voice, the talkback channel (left out: the site's only one).
+IdnIemTalkback *tb = idn_iem_talkback_connect(
+    "{\"voice\": {...}, \"token\": \"idn1...\", \"channel\": \"Band talkback\"}",
+    on_talkback_event, ctx, &code, err, sizeof err);
+idn_iem_talkback_start(tb);                       // push-to-talk pressed
+idn_iem_talkback_feed(tb, mic, frames, 44100, 2); // the microphone, any rate and channels
+idn_iem_talkback_stop(tb);                        // released
+idn_iem_talkback_free(tb);
 ```
 
 Results are `IDN_IEM_OK` (0) or a negative code (`include/idn_iem.h`): the refusals a
@@ -103,8 +112,36 @@ Long` …) over these functions; render from an Oboe callback into a `FloatArray
   `CHANGE_WIFI_MULTICAST_STATE` permission; iOS the
   `com.apple.developer.networking.multicast` entitlement (Apple grants it on request).
   Without those, use `unicast` (or leave `auto` to fall back).
-- **Talk:** `"talk": true` asks for it; a token that may not talk still listens (an
-  event `talk_refused`, `idn_iem_talk_start` → `IDN_IEM_NOT_ALLOWED`).
+
+### Talkback
+
+Talkback doesn't go to the desk over the IEM flow: the phone signs in to the site's IDN
+Voice server and talks in a **talkback channel** (members talk, nobody but the desk,
+through the channel's program input, and joined administrators hears them; several may
+talk at once). What the app needs comes from the Site Manager, with the musician signed
+in there:
+
+1. `GET /api/v1/voice`: where Voice is (`https`, `cert_sha256`, `link` for QUIC), the
+   site's `latency` and its talkback channels by name (`talkback`). `{"enabled": false}`
+   when Voice is off.
+2. `POST /api/v1/token` with `{"aud": {"engine": "app:voice"}, "scope": "read"}` (or
+   `"control"`): a site token Voice takes as the sign-in. `read` signs a site user in as
+   a viewer, `control` with their own role (operators and administrators use
+   `control`); a name that is no site user (a phone's, a PC's, issued by the host) as a
+   viewer or operator, never an administrator. Voice takes it only over HTTPS or IDN's
+   link. Renew it before it expires (12 hours at most) by connecting again with a fresh
+   one. The talkback session is talk-only (`listen` off).
+
+`idn_iem_talkback_connect` takes both, the channel's name and, for a channel with a
+password, its `password`; it connects in the background (QUIC first, the WebSocket when
+QUIC doesn't connect; a dropped connection connected again, the channel joined again
+and a held talk started again by IDN Voice's client library). Events: `connected`, `ready` (in the
+channel, `may_talk`), `talking` (on/off and why), `refused` (the user may not talk
+there, the channel isn't there, a talk refused), `lost` (connecting again), `closed`
+(for good: the token refused or expired), `error`. `idn_iem_talkback_feed` takes the
+microphone at any rate and channel count (made mono at 48 kHz); IDN Voice frames it as
+the talkback channel's latency mode says (its own, else the site's: 20 ms, or 10 ms in
+`low` and `datagram`; the status's `latency` and `frame_ms`) and codes Opus. Nothing is heard back.
 
 ### Threads
 
@@ -191,9 +228,9 @@ idn_iem_string_free(m);
 ## Trying it on a computer
 
 ```sh
-idn iem listen --desk 192.168.1.20 --ca site-ca.der --token - --talk   # token from stdin
-idn iem listen --desk 127.0.0.1 --mix drums --unicast                  # the desk's own machine
+idn iem listen --desk 192.168.1.20 --ca site-ca.der --token -   # token from stdin
+idn iem listen --desk 127.0.0.1 --mix drums --unicast           # the desk's own machine
 ```
 
-It plays the mix on the default sound card (`--device NAME`, or `--no-sound`), prints the
-status every second, and with `--talk` Enter starts and stops talking.
+It plays the mix on the default sound card (`--device NAME`, or `--no-sound`) and prints
+the status every second.

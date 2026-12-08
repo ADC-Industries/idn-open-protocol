@@ -50,9 +50,7 @@ impl LinkSite {
     /// aside: both change without a new connection; new addresses are for the next one,
     /// idn-link.md §L.4.3).
     pub fn same_link(&self, other: &LinkSite) -> bool {
-        self.slot == other.slot
-            && self.ca == other.ca
-            && self.cert == other.cert
+        self.slot == other.slot && self.ca == other.ca && self.cert == other.cert
     }
 }
 
@@ -107,6 +105,14 @@ pub struct LinkNow {
 /// Reads the link's state: `None` while it has no site with link addresses.
 pub type LinkState = std::sync::Arc<dyn Fn() -> Option<LinkNow> + Send + Sync>;
 
+/// Reads the link client's whole status (`link::client::Status` as JSON) for the Node's
+/// status (`link`, §N.46): `None` while the link isn't running.
+pub type LinkStatus = std::sync::Arc<dyn Fn() -> Option<serde_json::Value> + Send + Sync>;
+
+/// Joins a site by an `IDNJ1-…` token through the link (`LinkClient::enrol`): `None`
+/// while the link isn't running.
+pub type TokenJoin = std::sync::Arc<dyn Fn(&str) -> Option<io::Result<()>> + Send + Sync>;
+
 /// Where the link's site comes from and goes to.
 pub trait SiteStore: Send + Sync {
     /// The machine's key (one for every site).
@@ -139,6 +145,25 @@ pub trait SiteStore: Send + Sync {
     /// How to read the link's state (its slot, connected or not), for the store's own
     /// status.
     fn set_link_state(&self, _f: LinkState) {}
+    /// How to read the link client's whole status, for the Node's status (`link`).
+    fn set_link_status(&self, _f: LinkStatus) {}
+    /// How to join a site by token through the link, for the Node's own join (one join
+    /// taking a code or a token, §N.46).
+    fn set_token_join(&self, _f: TokenJoin) {}
+    /// The Node's status as its panel and API give it (`NodeStatus` as JSON), for the
+    /// local API's `GET /status` (§N.46); `None` without one here (a link on its own, or
+    /// a Node whose panel isn't running).
+    fn node_status(&self) -> Option<serde_json::Value> {
+        None
+    }
+    /// Joins a site with a join code from its Site Manager (§N.11.8): the Node's own
+    /// join. Refused where no Node holds the site here.
+    fn join_by_code(&self, _code: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "joining by code needs the IDN Node",
+        ))
+    }
     /// Remote support (§N.48), once the modules run: the store hands it the remote-support
     /// requests that come over the trust connection (idn-site-manager.md §SM.10.7).
     fn set_remote_support(&self, _r: std::sync::Weak<crate::link::remote::Remote>) {}

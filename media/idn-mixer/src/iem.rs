@@ -3,23 +3,18 @@
 //! and before their faders, as one flow (an IDN audio output for wired listeners, and an
 //! Opus copy for phones over Wi-Fi, [`idn_iem::wire`]). The desk mixes nothing for them:
 //! each musician's phone mixes the flow by its mix, saved here ([`IemMix`]) and followed
-//! over the push channel. A phone's push-to-talk comes back as a desk input (a mix's
-//! talkback input).
+//! over the push channel. Phones talk back through IDN Voice, not the flow (idn-iem.md).
 //!
 //! This module holds the saved mixes and the flow's channel list; the network side runs in
 //! the engine (`engine::iem_link`).
 
+use idn_iem::levels::{LEVEL_MAX, LEVEL_MIN};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// The most IEM mixes a desk keeps (each has its own talkback input).
+/// The most IEM mixes a desk keeps.
 pub const MAX_MIXES: usize = 16;
-/// The talkback inputs after the routed desk inputs: one a mix ([`IemMix::talkback`]).
-pub const TALKBACK_INPUTS: usize = MAX_MIXES;
-/// Levels: dB, −144 (off) to +10.
-pub const LEVEL_MIN: f32 = -144.0;
-pub const LEVEL_MAX: f32 = 10.0;
 /// The longest mix name.
 pub const MAX_NAME: usize = 64;
 /// The phones' meters (the desk's `iem_meter_hz`, idn-iem.md §I.7.1): messages a second
@@ -80,9 +75,6 @@ pub struct IemMix {
     /// mix. A linked pair is its first channel's entry (its `pan` the balance); a
     /// channel not listed is not in the mix.
     pub channels: BTreeMap<String, IemSend>,
-    /// Its talkback input, 1 to [`TALKBACK_INPUTS`]: the desk input after the routed ones
-    /// that the phone's push-to-talk arrives on.
-    pub talkback: usize,
 }
 
 impl Default for IemMix {
@@ -92,7 +84,6 @@ impl Default for IemMix {
             name: String::new(),
             master_db: 0.0,
             channels: BTreeMap::new(),
-            talkback: 0,
         }
     }
 }
@@ -150,12 +141,11 @@ fn pan(v: f32) -> f32 {
 }
 
 /// The mixes as a desk of `n` channels keeps them: at most [`MAX_MIXES`], ids valid and
-/// unique, each talkback input its own, values in range, channel ids 1 to `n`.
+/// unique, values in range, channel ids 1 to `n`.
 pub fn normalise(mixes: &mut Vec<IemMix>, n: usize) {
     let mut seen = std::collections::BTreeSet::new();
     mixes.retain(|m| valid_id(&m.id) && seen.insert(m.id.clone()));
     mixes.truncate(MAX_MIXES);
-    let mut slots = [false; TALKBACK_INPUTS + 1];
     for m in mixes.iter_mut() {
         m.master_db = level(m.master_db);
         if m.name.trim().is_empty() {
@@ -169,18 +159,6 @@ pub fn normalise(mixes: &mut Vec<IemMix>, n: usize) {
         for e in m.channels.values_mut() {
             e.level_db = level(e.level_db);
             e.pan = pan(e.pan);
-        }
-        if (1..=TALKBACK_INPUTS).contains(&m.talkback) && !slots[m.talkback] {
-            slots[m.talkback] = true;
-        } else {
-            m.talkback = 0;
-        }
-    }
-    // A mix without one (new, or two had the same): the first free.
-    for m in mixes.iter_mut().filter(|m| m.talkback == 0) {
-        if let Some(k) = (1..=TALKBACK_INPUTS).find(|&k| !slots[k]) {
-            slots[k] = true;
-            m.talkback = k;
         }
     }
 }
@@ -343,7 +321,7 @@ pub fn describe(s: &crate::Settings, ids: &[usize]) -> Vec<FlowChannel> {
 /// How the desk serves the IEM flow on the network.
 #[derive(Debug, Clone)]
 pub struct IemConfig {
-    /// The UDP port phones subscribe and talk on, and unicast audio comes from (default
+    /// The UDP port phones subscribe on, and unicast audio comes from (default
     /// 29224, the network desk's 29225); taken, another free one (said in the log and in
     /// `GET /api/v1/iem`). 0: any free one. `None`: no Opus flow at all (the IDN output
     /// for wired listeners stays).
@@ -478,9 +456,8 @@ mod tests {
 
     #[test]
     fn mixes_are_normalised() {
-        let m = |id: &str, tb: usize| IemMix {
+        let m = |id: &str| IemMix {
             id: id.into(),
-            talkback: tb,
             master_db: 99.0,
             channels: [
                 ("3".to_owned(), IemSend::default()),
@@ -490,12 +467,10 @@ mod tests {
             .into(),
             ..Default::default()
         };
-        let mut list = vec![m("a", 2), m("a", 3), m("bad id", 1), m("b", 2), m("c", 0)];
+        let mut list = vec![m("a"), m("a"), m("bad id"), m("b"), m("c")];
         normalise(&mut list, 32);
         let ids: Vec<&str> = list.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["a", "b", "c"]);
-        let slots: Vec<usize> = list.iter().map(|m| m.talkback).collect();
-        assert_eq!(slots, [2, 1, 3]);
         assert_eq!(list[0].master_db, LEVEL_MAX);
         assert_eq!(list[0].channels.keys().collect::<Vec<_>>(), ["3"]);
         assert_eq!(list[0].name, "a");

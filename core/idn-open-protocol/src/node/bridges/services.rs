@@ -125,13 +125,7 @@ pub fn services(
         );
     }
     if sitelink.mode != SiteLinkMode::Off {
-        let title = match sitelink.mode {
-            SiteLinkMode::Gateway => "Gateway for remote sites".to_owned(),
-            _ => format!(
-                "Link to {}",
-                sitelink.address.as_deref().unwrap_or("the main site")
-            ),
-        };
+        let title = "Link to the main site".to_owned();
         add(
             "sitelink".into(),
             "sitelink",
@@ -457,15 +451,17 @@ impl ReportServices for idn_common::supervisor::Supervisor {
         let mut e = Element::new("services_state");
         for (id, args) in wanted {
             if let Some(st) = self.state(args) {
-                e = e.with_child(
-                    Element::new("service")
-                        .with_attr("id", id)
-                        .with_attr("up", if st.up { "true" } else { "false" })
-                        .with_attr("restarts", &st.restarts.to_string())
-                        .with_attr("for_s", &st.for_s.to_string())
-                        .with_attr("line", &st.line)
-                        .with_attr("gave_up", if st.gave_up { "true" } else { "false" }),
-                );
+                let mut svc = Element::new("service")
+                    .with_attr("id", id)
+                    .with_attr("up", if st.up { "true" } else { "false" })
+                    .with_attr("restarts", &st.restarts.to_string())
+                    .with_attr("for_s", &st.for_s.to_string())
+                    .with_attr("line", &st.line)
+                    .with_attr("gave_up", if st.gave_up { "true" } else { "false" });
+                if let Some(s) = st.again_in_s {
+                    svc = svc.with_attr("again_in_s", &s.to_string());
+                }
+                e = e.with_child(svc);
             }
         }
         node.request(e).map(|_| ())

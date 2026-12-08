@@ -26,5 +26,5 @@ fn main() {
             f.y[y * w + x] = 16 + (x * 219 / w) as u8;
         }
     }
-    std::fs::write(&path, idn_switcher::jpeg::encode(&f, 90)).unwrap();
+    std::fs::write(&path, f.jpeg(90)).unwrap();
 }

@@ -31,19 +31,18 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 
 mod conn;
-mod site;
 mod tls;
 pub use conn::*;
-pub use site::*;
 use tls::*;
 
 mod identity;
 mod media;
-mod service;
-mod site_listen;
+mod handoff;
+mod site_bytes;
+pub use handoff::*;
+use site_bytes::{Bytes, RecvWay, SendWay};
 mod verify;
 pub use media::{announce, offered};
-pub use service::{ServiceListener, ServicePending, ServiceTransport};
 use verify::*;
 
 /// The extension token (§E.11.2).
@@ -60,20 +59,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Handshakes in progress on one sender at once; more are refused.
 const MAX_HANDSHAKES: usize = 64;
-/// Trust relays (a site listener in open mode) live at once.
-const MAX_TRUST_RELAYS: usize = 256;
-/// Handshakes at once from one address on the site listener (it is reached from the
-/// internet).
-const SITE_HANDSHAKES_PER_ADDRESS: usize = 8;
-
-/// A handshake in progress on the site listener, counted in all and per address until
-/// it ends.
-struct SiteHandshake {
-    busy: Arc<AtomicUsize>,
-    per_addr: Arc<Mutex<BTreeMap<std::net::IpAddr, usize>>>,
-    ip: std::net::IpAddr,
-}
-
 /// Bytes quinn may hold unacknowledged (as `squic`): a receiver behind skips frames.
 const SEND_WINDOW: u64 = 2 << 20;
 /// Media stream types (§E.11.5).
@@ -293,56 +278,31 @@ pub static SIMULATE_BLOCKED: AtomicBool = AtomicBool::new(false);
 pub static SIMULATE_SLOW_MS: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------------------
-// The site link (roadmap R.18, spec/extensions/idn-remote.md): the same QUIC and the same
-// trust as the IDN link, for a connection between two sites of one site trust. Only site
-// certificates (secure/2) are offered and taken; ALPN `idn-site/1`. What it carries is
-// the caller's: messages on streams, blocking calls for code outside the runtime.
+// The site link (roadmap R.18, spec/extensions/idn-remote.md): a connection between two
+// sites of one site trust, carried on the remote machine's link to the Site Manager
+// (idn-node.md §N.14.2). What it carries is the caller's: messages on streams, blocking calls for code
+// outside the runtime.
 
-const SITE_ALPN: &str = "idn-site/1";
-
-/// A site link: an authenticated QUIC connection to a machine of the same site.
+/// A site link to a machine of the same site, on a byte stream whose carrier (the
+/// machine link) vouches for the peer ([`SiteConn::over`]).
 #[derive(Clone)]
 pub struct SiteConn {
-    conn: quinn::Connection,
-    /// The peer's name, from its site certificate.
+    way: Arc<Bytes>,
+    /// The peer's name, as its carrier knows it.
     pub peer_name: String,
     /// The peer's key fingerprint.
     pub peer_fingerprint: String,
     /// The peer's address as seen here.
     pub peer: SocketAddr,
-    cert: Arc<Vec<u8>>,
-    enrollment: Option<Arc<crate::trust::Enrollment>>,
 }
 
 /// The sending end of a stream, carrying messages (a 4-byte length, then the bytes).
-pub struct SiteSend(quinn::SendStream);
+pub struct SiteSend(SendWay);
 /// The receiving end of a stream of messages.
-pub struct SiteRecv(quinn::RecvStream);
+pub struct SiteRecv(RecvWay);
 
 /// The largest message on a site link (a 4K keyframe fits).
 const SITE_MAX_MESSAGE: usize = 64 << 20;
-
-/// The ALPN of trust connections relayed through a site gateway (X.12.2).
-const TRUST_ALPN: &str = "idn-trust/1";
-
-/// Trust connections relayed at once, from one remote address and in all. Relayed
-/// connections reach the authority's Discovery Server from this machine's address, where
-/// they share its per-address limit (128) with this machine's own programs: without these
-/// caps anyone who can reach the gateway (open mode, port-forwarded) could keep it full,
-/// shutting out the remote site's machines and this machine's programs alike.
-const RELAYS_PER_ADDRESS: usize = 48;
-const RELAYS: usize = 96;
-
-static RELAYING: Mutex<BTreeMap<std::net::IpAddr, usize>> = Mutex::new(BTreeMap::new());
-
-/// One relayed trust connection, counted while it lasts.
-struct Relaying(std::net::IpAddr);
-
-/// The main site's end: accepts site links on a UDP port.
-pub struct SiteListener {
-    endpoint: quinn::Endpoint,
-    port: u16,
-}
 
 #[cfg(test)]
 mod tests;

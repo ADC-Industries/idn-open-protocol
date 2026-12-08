@@ -41,7 +41,7 @@ impl Hub {
         }
         // An IEM feed recorded talks for good: its recording ended and started again every
         // ten minutes, so each is indexed (and kept within bounds; E5-11).
-        let roll: Vec<(Sid, Target)> = st
+        let roll: Vec<(Sid, Target, u32)> = st
             .sessions
             .iter()
             .filter_map(|(id, s)| {
@@ -49,10 +49,10 @@ impl Hub {
                 (s.who.program == Program::Feed
                     && !t.recordings.is_empty()
                     && t.started.elapsed() > MAX_TALK)
-                    .then(|| (*id, t.target.clone()))
+                    .then(|| (*id, t.target.clone(), t.n))
             })
             .collect();
-        for (id, _) in &roll {
+        for (id, ..) in &roll {
             self.stop_talk_locked(&mut st, *id, "a new recording");
         }
         let unanswered: Vec<u64> = st
@@ -79,13 +79,8 @@ impl Hub {
         self.enrols.lock_ok().prune();
         Self::send_members(&mut st);
         drop(st);
-        for (id, target) in roll {
-            let _ = self.talk_start(id, target);
-        }
-        if let Some(r) = self.rtc() {
-            for id in gone {
-                r.forget(id);
-            }
+        for (id, target, n) in roll {
+            let _ = self.talk_start(id, target, n);
         }
     }
 }

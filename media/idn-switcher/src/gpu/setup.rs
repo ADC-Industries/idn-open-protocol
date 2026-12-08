@@ -14,20 +14,18 @@ impl Gpu {
         }
         // Windows: Direct3D 12 (unless WGPU_BACKEND says): what shares pictures with the
         // monitor and OBS (§E.27; OBS's Direct3D 11 opens only Direct3D 12's textures);
-        // its shaders by DXC (see instance_descriptor).
-        let instance = wgpu::Instance::new(idn_open_protocol::gpu::instance_descriptor());
-        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
+        // its shaders by DXC (see gpu::with_idn_defaults).
+        use idn_open_protocol::gpu::{AdapterOpts, Software};
+        let adapter = idn_open_protocol::gpu::adapter(&AdapterOpts {
+            software: if idn_common::switches::on("IDN_SWITCHER_SOFTWARE_GPU") {
+                Software::Allowed
+            } else {
+                Software::No
+            },
             ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU: {e}"))?;
+        })?;
         let info = adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu
-            && !idn_common::switches::on("IDN_SWITCHER_SOFTWARE_GPU")
-        {
-            return Err(format!("only a software GPU ({})", info.name));
-        }
-        let name = format!("{} ({:?})", info.name, info.backend);
+        let name = idn_open_protocol::gpu::adapter_name(&adapter);
         // Six 2160p pictures with alpha in one buffer; twice that where the GPU has it,
         // for an HDR program's 16-bit pictures (R.24).
         let mut limits = wgpu::Limits::default();
@@ -58,7 +56,7 @@ impl Gpu {
         }
         // (Shared memory readable by the GPU where it can: cameras on this machine,
         // pass S2.)
-        let (device, queue) = idn_open_protocol::gpu::request_device(
+        let hand = idn_open_protocol::gpu::open_on(
             &adapter,
             &wgpu::DeviceDescriptor {
                 label: Some("idn-switcher"),
@@ -66,16 +64,9 @@ impl Gpu {
                 required_features: features,
                 ..Default::default()
             },
-        )
-        .map_err(|e| format!("{name}: {e}"))?;
-        let errors = Arc::new(std::sync::Mutex::new(None::<String>));
-        {
-            let errors = errors.clone();
-            device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
-                let mut slot = errors.lock_ok();
-                slot.get_or_insert_with(|| e.to_string());
-            }));
-        }
+        )?;
+        let errors = idn_open_protocol::gpu::catch_errors(&hand.device);
+        let (device, queue) = (hand.device, hand.queue);
         Ok(Gpu::build(
             device, queue, name, unified, width, height, errors,
         ))
@@ -167,7 +158,7 @@ impl Gpu {
     ) -> Gpu {
         let recon = crate::idct::Recon::new(
             &device,
-            crate::idct::Precision::for_features(device.features(), "IDN_SWITCHER_IDCT"),
+            crate::idct::Precision::for_features(device.features()),
         );
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("compose"),

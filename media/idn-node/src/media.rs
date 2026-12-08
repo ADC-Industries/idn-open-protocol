@@ -194,6 +194,14 @@ impl Media {
         if !self.library() {
             return None;
         }
+        self.index()
+    }
+
+    /// The media folder's index (its server, not served to the site unless the library is
+    /// on), opened when first asked for: what IDN Data changes the folder through (its
+    /// `library` request, §N.26), so ids, holders and the trash hold whether or not the
+    /// folder is the site's library.
+    pub fn index(&self) -> Option<Arc<lib::server::LibraryServer>> {
         let mut s = self.server.lock_ok();
         let dir = self.dir();
         if s.as_ref().is_some_and(|x| x.dir() != dir) {
@@ -603,8 +611,9 @@ impl Handler for Media {
             Some((server.rel_path(&id)?, server.path_of(&id)?))
         };
         let r: Result<Vec<u8>, String> = match kind {
+            // (Kept by the item's lasting id: it goes with the item when moved.)
             kinds::THUMB => match item() {
-                Some((rel, _)) => std::fs::read(lib::thumb_file(&dir, &rel))
+                Some(_) => std::fs::read(lib::thumb_file(&dir, &id()))
                     .map_err(|_| "no thumbnail".to_owned()),
                 None => Err("no such item".into()),
             },
@@ -759,7 +768,11 @@ fn public_host_with(
     match host.parse::<std::net::IpAddr>() {
         Ok(ip) => ok(ip),
         Err(_) => {
-            let port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
+            let port = if scheme.eq_ignore_ascii_case("https") {
+                443
+            } else {
+                80
+            };
             resolve(auth, port)
                 .is_ok_and(|list| !list.is_empty() && list.iter().all(|a| ok(a.ip())))
         }

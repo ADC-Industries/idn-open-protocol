@@ -9,16 +9,33 @@ use idn_open_protocol::doctor::{self, Group, Options, Progress, Status};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Whether `url`'s host is this machine's loopback (`localhost`, `127.x`, `::1`).
+fn loopback(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 pub fn main() {
     let mut args = idn_open_protocol::cli::Args::new(
         "usage: idn-doctor [--seconds N] [--iface IPV4] [--server HOST[:PORT]] [--no-node] [--test \"HOST (source)\"]... [--test-all]\n\
          \x20                 [--only GROUP[,GROUP…]] [--json]\n\
          \x20                 [--passphrase TEXT | env IDN_PASSPHRASE] (test encrypted media too)\n\
-         groups: network, node, clock, firewall, shared_network, discovery, media",
+         \x20                 [--site-manager URL [--insecure]] (the off-site checks; its API key in env IDN_API_KEY)\n\
+         groups: network, node, clock, firewall, shared_network, discovery, off_site, media",
     );
     let mut secure_args = idn_open_protocol::cli::SecureArgs::default();
     let mut opts = Options::default();
     let mut json = false;
+    let mut site_manager: Option<String> = None;
+    let mut insecure = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--seconds" => {
@@ -31,6 +48,8 @@ pub fn main() {
             "--test" => opts.test.push(args.value::<String>("--test")),
             "--test-all" => opts.test_all = true,
             "--json" => json = true,
+            "--site-manager" => site_manager = Some(args.value("--site-manager")),
+            "--insecure" => insecure = true,
             "--only" => {
                 let v: String = args.value("--only");
                 let mut groups = Vec::new();
@@ -53,6 +72,23 @@ pub fn main() {
             "-h" | "--help" => args.help(),
             s => args.fail(&format!("unexpected argument: {s}")),
         }
+    }
+    // The off-site checks read the Site Manager's status from its API, with its key.
+    if let Some(url) = site_manager {
+        let Some(key) = idn_common::switches::value("IDN_API_KEY").filter(|k| !k.trim().is_empty())
+        else {
+            args.fail("--site-manager needs the Site Manager's API key in IDN_API_KEY");
+        };
+        // (Its certificate is the site's own: not checked on loopback, where nothing sits
+        // between, or when asked.)
+        let insecure = insecure || loopback(&url);
+        opts.site = Some(doctor::SiteSource::Api {
+            url,
+            key: key.trim().to_owned(),
+            insecure,
+        });
+    } else if insecure {
+        args.fail("--insecure is for --site-manager");
     }
     // With --json, stdout is the report alone: log and status lines go to stderr.
     idn_open_protocol::log::set_logger(if json {

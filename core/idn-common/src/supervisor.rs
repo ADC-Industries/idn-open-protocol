@@ -1,9 +1,34 @@
-//! Runs this computer's bridges (spec/extensions/idn-node.md §N.14, roadmap R.19): the
-//! commands the Node's settings ask for (`idn_open_protocol::node::bridges`), each an `idn`
-//! process of its own, kept running in the logged-in user's session by the session agent
-//! (`idn-session`, `idn session`; started at log-in). How they are
-//! doing goes to the Node with `idn_open_protocol::node::ReportServices`.
+//! Running helper programs and keeping them running, one set of rules for every IDN
+//! program that starts others:
+//! - [`spawn_owned`]: how a child is started (IDN's secrets kept out of its environment
+//!   unless given, no console window, ending with this process);
+//! - [`Keeper`]: one program kept running, started again when it ends, with the rules
+//!   below (the Site Manager's site media gateway and tunnel, Voice's feeds, the
+//!   switcher's stream inputs);
+//! - [`Supervisor`]: the Node's bridges (spec/extensions/idn-node.md §N.14, roadmap R.19),
+//!   the commands the Node's settings ask for (`idn_open_protocol::node::bridges`), each
+//!   an `idn` process of its own, kept running in the logged-in user's session by the
+//!   session agent (`idn-session`, `idn session`). How they are doing goes to the Node with
+//!   `idn_open_protocol::node::ReportServices`.
+//!
+//! The rules (exit statuses as IDN programs use them): status 3 ("not running": a program
+//! it needs isn't up) is tried again after [`RESTART_FIRST`]; status 5 ("can't run here")
+//! gives up for [`NOT_HERE_WAIT`]; [`AGAIN_NOW`] starts it again at once; any other end
+//! waits, [`RESTART_FIRST`] doubling to [`RESTART_MOST`] while it keeps ending within
+//! [`QUICK_FAILURE`] of its start. Each program's output is read a line at a time (the
+//! last line kept, its error output logged), and a program stopped is asked first
+//! (SIGTERM on Unix; its input closed, for one that says goodbye) and killed
+//! [`STOP_WAIT`] later.
 
+mod keeper;
+mod spawn;
+
+pub use keeper::{ChildSpec, Event, Keeper, Kept};
+#[cfg(windows)]
+pub use spawn::{CREATE_NO_WINDOW, in_job};
+pub use spawn::{only_given_idn_env, spawn_owned};
+
+use crate::backoff::Backoff;
 use crate::sync::LockOk as _;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -11,30 +36,97 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-struct Bridge {
-    child: Option<Child>,
-    /// When to start it (again).
-    next: Instant,
-    /// Starts that ended quickly in a row (for the back-off).
-    fails: u32,
-    started: Instant,
-    /// Times it was started again.
-    restarts: u32,
-    /// The last line it printed (either output).
-    line: Arc<Mutex<String>>,
-    /// It ended with status 5, "can't run here" (no sound server): not started again
-    /// while it stays wanted.
-    gave_up: bool,
-    /// When it last asked to be started again at once ([`AGAIN_NOW`]).
-    again_at: Option<Instant>,
-}
-
 /// A program's exit status asking to be started again at once (a desk moved to a new
 /// sample rate, §N.40). EX_TEMPFAIL: no IDN program ends with it otherwise (bug run J1-1:
 /// 4 was idn-codec's "failed", which then restarted every 2 s).
 pub const AGAIN_NOW: i32 = 75;
+/// The exit status "can't run here" (no sound server): not started again for
+/// [`NOT_HERE_WAIT`].
+pub const NOT_HERE: i32 = 5;
+/// The exit status "not running": something it needs isn't up yet; tried again after
+/// [`RESTART_FIRST`], without the back-off growing.
+pub const NOT_RUNNING: i32 = 3;
+/// A program that ends within this of its start failed to start (the back-off grows);
+/// one that ran longer ran (the back-off starts again).
+pub const QUICK_FAILURE: Duration = Duration::from_secs(15);
+/// The first wait before a program is started again, doubling to [`RESTART_MOST`].
+pub const RESTART_FIRST: Duration = Duration::from_secs(5);
+pub const RESTART_MOST: Duration = Duration::from_secs(60);
+/// After status 5 ("can't run here"), tried again this much later (a sound server not up
+/// yet gave up a wanted bridge until it was set again; bug run B).
+pub const NOT_HERE_WAIT: Duration = Duration::from_secs(60);
+/// A program that couldn't be started at all (not there) is tried again this often.
+pub const NOT_STARTED_WAIT: Duration = Duration::from_secs(60);
+/// A program asked to stop is killed if it hasn't ended within this.
+pub const STOP_WAIT: Duration = Duration::from_secs(2);
+/// The longest line of a program's output kept (the rest of a longer one dropped).
+const LINE_MAX: usize = 4096;
+/// The last line, as kept for the state, at most this many characters.
+const LAST_LINE_CHARS: usize = 300;
 
-/// How a bridge is doing, for the panel (§N.14.4).
+/// A program's starts and ends: the waits between them, by the rules above.
+#[derive(Debug)]
+struct Runs {
+    backoff: Backoff,
+    /// When it last asked to be started again at once ([`AGAIN_NOW`]).
+    again_at: Option<Instant>,
+    /// Times it was started again.
+    restarts: u32,
+    /// It ended with status 5 and waits [`NOT_HERE_WAIT`].
+    gave_up: bool,
+}
+
+impl Runs {
+    fn new() -> Runs {
+        Runs {
+            backoff: Backoff::new(RESTART_FIRST, RESTART_MOST),
+            again_at: None,
+            restarts: 0,
+            gave_up: false,
+        }
+    }
+
+    /// It ended with `code` after running `ran` (`ran_well`: it said it worked, whatever
+    /// the time): the wait before it is started again.
+    fn ended(
+        &mut self,
+        code: Option<i32>,
+        ran: Duration,
+        ran_well: bool,
+        now: Instant,
+    ) -> Duration {
+        if code == Some(NOT_HERE) {
+            self.gave_up = true;
+            return NOT_HERE_WAIT;
+        }
+        self.restarts += 1;
+        if ran_well || ran > QUICK_FAILURE {
+            self.backoff.reset();
+        }
+        // "Start me again now" (§N.40): at once, not a failure; a second time within the
+        // quick-failure time takes the usual back-off (no loop).
+        if code == Some(AGAIN_NOW)
+            && self
+                .again_at
+                .is_none_or(|t| now.duration_since(t) > QUICK_FAILURE)
+        {
+            self.again_at = Some(now);
+            self.backoff.reset();
+            return Duration::ZERO;
+        }
+        if code == Some(NOT_RUNNING) {
+            return RESTART_FIRST;
+        }
+        self.backoff.next()
+    }
+
+    /// It is being started (again).
+    fn starting(&mut self) {
+        self.gave_up = false;
+    }
+}
+
+/// How a kept program (a bridge, a [`Keeper`]'s) is doing, for a panel (§N.14.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeState {
     /// Running now (else waiting to be started again).
@@ -45,8 +137,59 @@ pub struct BridgeState {
     pub for_s: u64,
     /// The last line it printed.
     pub line: String,
-    /// It said it can't run here (status 5) and isn't started again.
+    /// It said it can't run here (status 5) and waits [`NOT_HERE_WAIT`].
     pub gave_up: bool,
+    /// Not running: in how many seconds it is started again.
+    pub again_in_s: Option<u64>,
+}
+
+/// Reads a program's output to its end, a line at a time (bytes that aren't UTF-8
+/// replaced, a line past [`LINE_MAX`] cut), each non-empty part handed to `line`. Status
+/// lines that rewrite themselves with \r: each part a line. Never stops before the end, so
+/// the program never blocks on a full pipe. The thread ends with the output.
+fn read_lines(
+    from: impl std::io::Read + Send + 'static,
+    mut line: impl FnMut(&str) + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("idn-child-output".into())
+        .spawn(move || {
+            use std::io::BufRead;
+            let mut r = std::io::BufReader::new(from);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match r.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                buf.truncate(LINE_MAX);
+                for part in String::from_utf8_lossy(&buf)
+                    .split('\r')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                {
+                    line(part);
+                }
+            }
+        })
+        .ok()
+}
+
+/// A line as kept for the state.
+fn last_line(l: &str) -> String {
+    l.chars().take(LAST_LINE_CHARS).collect()
+}
+
+struct Bridge {
+    child: Option<Child>,
+    /// When to start it (again).
+    next: Instant,
+    /// When it was started, or (not running) when it stopped.
+    started: Instant,
+    runs: Runs,
+    /// The last line it printed (either output).
+    line: Arc<Mutex<String>>,
 }
 
 /// Takes the programs' error output, a line at a time, with the bridge's arguments.
@@ -80,29 +223,27 @@ impl Supervisor {
     }
 
     /// Sets `key` to `value` in the programs' environment (e.g. `IDN_NODE`: which Node
-    /// they use).
+    /// they use). A secret given here is handed on ([`spawn_owned`]).
     pub fn env(mut self, key: &str, value: &str) -> Supervisor {
         self.env.push((key.to_owned(), value.to_owned()));
         self
     }
 
-    /// `idn` (`idn.exe`) in IDN's programs folder ([`programs_dir`]: next to this program
-    /// unless an embedder set it).
+    /// `idn` (`idn.exe`) in IDN's programs folder ([`crate::paths::programs_dir`]: next
+    /// to this program unless an embedder set it).
     pub fn idn_next_to_me() -> PathBuf {
-        let name = if cfg!(windows) { "idn.exe" } else { "idn" };
-        programs_dir().map_or_else(|| name.into(), |d| d.join(name))
+        let name = crate::paths::exe_name("idn");
+        crate::paths::programs_dir().map_or_else(|| name.clone().into(), |d| d.join(&name))
     }
 
     /// Keeps exactly `want` running (each a list of arguments to `idn`): stops the others,
-    /// starts the missing, starts again those that stopped (a program not running, status
-    /// 3, is looked for every 5 s; other failures back off to a minute; a run of a minute
-    /// or more clears the count; one that can't run here, status 5, isn't started again
-    /// until it is wanted anew).
+    /// starts the missing, starts again those that stopped (by the module's rules; one
+    /// that can't run here, status 5, waits a minute, or until it is wanted anew).
     pub fn supervise(&mut self, want: &[Vec<String>]) {
         self.running.retain(|args, b| {
             let keep = want.contains(args);
             if !keep && let Some(c) = b.child.take() {
-                stop(c);
+                stop_many(vec![c]);
             }
             keep
         });
@@ -110,12 +251,9 @@ impl Supervisor {
             self.running.entry(args.clone()).or_insert(Bridge {
                 child: None,
                 next: Instant::now(),
-                fails: 0,
                 started: Instant::now(),
-                restarts: 0,
+                runs: Runs::new(),
                 line: Arc::default(),
-                gave_up: false,
-                again_at: None,
             });
         }
         self.tend();
@@ -129,52 +267,13 @@ impl Supervisor {
                 && let Ok(Some(status)) = c.try_wait()
             {
                 b.child = None;
-                if status.code() == Some(5) {
-                    // Not for good: tried again a minute on (a sound server not up yet
-                    // gave up a wanted bridge until it was set again; bug run B).
-                    b.gave_up = true;
-                    b.started = now;
-                    b.next = now + Duration::from_secs(60);
-                    continue;
-                }
-                b.restarts += 1;
-                // A stop within 15 s of starting counts as not starting (the back-off:
-                // 10 s, 20 s, … up to a minute); after that it ran, and is started again
-                // after 5 s (a mixer killed after 20 s waited 10 s more when this was a
-                // minute).
-                b.fails = if b.started.elapsed() > Duration::from_secs(15) {
-                    0
-                } else {
-                    b.fails + 1
-                };
-                // "Start me again now" (§N.40): at once, not a failure; a second time
-                // within 15 s takes the usual back-off (no loop).
-                if status.code() == Some(AGAIN_NOW)
-                    && b.again_at
-                        .is_none_or(|t| now.duration_since(t) > Duration::from_secs(15))
-                {
-                    // Started below in this same pass (bug run K4-5: `continue` left it to
-                    // the next one, 2–3 s on).
-                    b.again_at = Some(now);
-                    b.fails = 0;
-                    b.next = now;
-                    b.started = now;
-                } else {
-                    let wait = if status.code() == Some(3) || b.fails == 0 {
-                        5
-                    } else {
-                        (5u64 << b.fails.min(4)).min(60)
-                    };
-                    b.next = now + Duration::from_secs(wait);
-                    // From here: how long since it stopped.
-                    b.started = now;
-                }
+                let wait = b.runs.ended(status.code(), b.started.elapsed(), false, now);
+                b.next = now + wait;
+                // From here: how long since it stopped.
+                b.started = now;
             }
             if b.child.is_none() && now >= b.next {
-                b.gave_up = false;
-                // (The quick-failure count needs when it started, the panel how long it ran.)
-                let ran = b.started;
-                b.started = now;
+                b.runs.starting();
                 let mut cmd = Command::new(&self.program);
                 cmd.args(args)
                     .stdin(Stdio::null())
@@ -183,51 +282,30 @@ impl Supervisor {
                 cmd.envs(self.env.iter().map(|(k, v)| (k, v)));
                 // It knows it is looked after: ending with AGAIN_NOW starts it again.
                 cmd.env("IDN_SUPERVISED", "1");
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    // No console window for the children.
-                    cmd.creation_flags(0x0800_0000);
-                }
-                // Linux: a child ends with its supervisor (this thread, which lives as long
-                // as it does), as the Windows job does: a quiet child outlived a crashed
-                // supervisor outside systemd (a Node in another program) and kept its
-                // ports, its new copy failing to bind them (bug run 2026-11-25).
-                #[cfg(target_os = "linux")]
-                {
-                    use std::os::unix::process::CommandExt;
-                    let parent = std::process::id() as libc::pid_t;
-                    // SAFETY: between fork and exec only async-signal-safe calls (prctl,
-                    // getppid, _exit), touching nothing of the parent's.
-                    unsafe {
-                        cmd.pre_exec(move || {
-                            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                            // (The parent gone already, between fork and prctl.)
-                            if libc::getppid() != parent {
-                                libc::_exit(0);
-                            }
-                            Ok(())
-                        });
-                    }
-                }
-                match cmd.spawn() {
+                match spawn_owned(&mut cmd) {
                     Ok(mut c) => {
-                        #[cfg(windows)]
-                        in_job(&c);
+                        b.started = now;
                         // Both outputs kept as the last line; the error output also logged.
                         if let Some(out) = c.stdout.take() {
-                            read_lines(out, b.line.clone(), None, args.clone());
+                            let last = b.line.clone();
+                            read_lines(out, move |l| *last.lock_ok() = last_line(l));
                         }
                         if let Some(err) = c.stderr.take() {
-                            read_lines(err, b.line.clone(), self.log.clone(), args.clone());
+                            let (last, log, args) =
+                                (b.line.clone(), self.log.clone(), args.clone());
+                            read_lines(err, move |l| {
+                                *last.lock_ok() = last_line(l);
+                                if let Some(log) = &log {
+                                    log(&args, l);
+                                }
+                            });
                         }
                         b.child = Some(c);
                     }
                     Err(e) => {
                         *b.line.lock_ok() = format!("can't start {}: {e}", self.program.display());
-                        b.fails += 1;
-                        b.started = ran;
-                        b.next = now + Duration::from_secs(60);
+                        b.started = now;
+                        b.next = now + NOT_STARTED_WAIT;
                     }
                 }
             }
@@ -247,10 +325,14 @@ impl Supervisor {
         let b = self.running.get(args)?;
         Some(BridgeState {
             up: b.child.is_some(),
-            restarts: b.restarts,
+            restarts: b.runs.restarts,
             for_s: b.started.elapsed().as_secs(),
             line: b.line.lock_ok().clone(),
-            gave_up: b.gave_up,
+            gave_up: b.runs.gave_up,
+            again_in_s: b
+                .child
+                .is_none()
+                .then(|| b.next.saturating_duration_since(Instant::now()).as_secs()),
         })
     }
 
@@ -264,44 +346,11 @@ impl Supervisor {
     }
 }
 
-/// Reads a program's output a line at a time into `last` (and `log`). Status lines
-/// rewrite themselves with \r: each part a line.
-fn read_lines(
-    from: impl std::io::Read + Send + 'static,
-    last: Arc<Mutex<String>>,
-    log: Option<LogLine>,
-    args: Vec<String>,
-) {
-    std::thread::spawn(move || {
-        use std::io::BufRead;
-        for line in std::io::BufReader::new(from)
-            .split(b'\n')
-            .map_while(Result::ok)
-        {
-            for part in String::from_utf8_lossy(&line)
-                .split('\r')
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-            {
-                *last.lock_ok() = part.chars().take(300).collect();
-                if let Some(log) = &log {
-                    log(&args, part);
-                }
-            }
-        }
-    });
-}
-
-/// Stops a bridge: on Unix asked first (SIGTERM), so it can remove what it made (a
-/// virtual sound device), killed if still running 2 s later.
-fn stop(c: std::process::Child) {
-    stop_many(vec![c]);
-}
-
-/// Asks every child to end, then waits for them together (up to 2 s in all), then ends
-/// any still running: one after another, each could take 2 s.
+/// Asks every child to end (SIGTERM on Unix, so it can remove what it made: a virtual
+/// sound device), then waits for them together (up to [`STOP_WAIT`] in all), then ends
+/// any still running: one after another, each could take [`STOP_WAIT`].
 #[cfg_attr(windows, allow(unused_mut))]
-fn stop_many(mut children: Vec<std::process::Child>) {
+fn stop_many(mut children: Vec<Child>) {
     #[cfg(unix)]
     {
         for c in &children {
@@ -310,11 +359,11 @@ fn stop_many(mut children: Vec<std::process::Child>) {
                 libc::kill(c.id() as libc::pid_t, libc::SIGTERM);
             }
         }
-        let until = Instant::now() + std::time::Duration::from_secs(2);
+        let until = Instant::now() + STOP_WAIT;
         while Instant::now() < until && !children.is_empty() {
             children.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
             if !children.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(50));
             }
         }
     }
@@ -422,60 +471,4 @@ mod tests {
         assert!(again.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// Children end with this process, a crash included (Windows: a job that kills its
-/// processes when its last handle closes). They outlived a crashed Node and held their
-/// ports, the next Node's own failing (deep bug run 2026-11-09). Linux: they end on their
-/// own when their output pipes close.
-#[cfg(windows)]
-pub fn in_job(c: &std::process::Child) {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
-    };
-    static JOB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let job = *JOB.get_or_init(|| {
-        // SAFETY: a new unnamed job, its limit set from a zeroed struct of the documented
-        // type and size; the handle is kept for the process's life (never closed).
-        unsafe {
-            let j = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if j.is_null() {
-                return 0;
-            }
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(
-                j,
-                JobObjectExtendedLimitInformation,
-                &info as *const _ as *const core::ffi::c_void,
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            );
-            j as usize
-        }
-    });
-    if job != 0 {
-        // SAFETY: the job's handle (kept open) and the child's own process handle.
-        unsafe { AssignProcessToJobObject(job as _, c.as_raw_handle() as _) };
-    }
-}
-
-/// IDN's programs folder, set by an embedder whose own program isn't in it (the Node hosted
-/// in another program, `idn_node::host::start`).
-static PROGRAMS_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
-/// Sets IDN's programs folder for this process (once; `false` when it was set already).
-pub fn set_programs_dir(dir: PathBuf) -> bool {
-    PROGRAMS_DIR.set(dir).is_ok()
-}
-
-/// IDN's programs folder: the one set ([`set_programs_dir`]), else this program's own.
-pub fn programs_dir() -> Option<PathBuf> {
-    PROGRAMS_DIR.get().cloned().or_else(|| {
-        std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(PathBuf::from))
-    })
 }

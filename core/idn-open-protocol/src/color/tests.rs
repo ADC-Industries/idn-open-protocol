@@ -564,3 +564,26 @@ fn four_four_four_keeps_chroma_per_pixel() {
             .all(|(a, b)| (*a as i32 - *b as i32).abs() <= 2)
     );
 }
+
+/// A sample at a time: BT.709's well-known terms, and back again.
+#[test]
+fn one_sample_converts_both_ways() {
+    let c = ColorConfig::default();
+    let [r, g, b] = c.ycbcr_to_rgb(180.0, 100.0, 150.0);
+    let (l, pb, pr) = (164.0 / 219.0, -28.0 / 224.0, 22.0 / 224.0);
+    assert!((r - (l + 1.5748 * pr)).abs() < 1e-4);
+    assert!((g - (l - 0.1873 * pb - 0.4681 * pr)).abs() < 1e-3);
+    assert!((b - (l + 1.8556 * pb)).abs() < 1e-4);
+    let back = c.rgb_to_ycbcr([r, g, b]);
+    for (got, want) in back.iter().zip([180.0, 100.0, 150.0]) {
+        assert!((got - want).abs() < 1e-2, "{back:?}");
+    }
+    let full = ColorConfig {
+        limited: false,
+        ..ColorConfig::default()
+    };
+    assert_eq!(
+        full.rgb_to_ycbcr([1.0, 1.0, 1.0]).map(f32::round),
+        [255.0, 128.0, 128.0]
+    );
+}

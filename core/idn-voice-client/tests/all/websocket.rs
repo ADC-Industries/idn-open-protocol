@@ -22,7 +22,6 @@ fn a_handset_talks_and_another_hears_it_through_the_speaker() {
     let (_, resumed, hello) = ae.hello(0);
     assert!(!resumed);
     assert_eq!(hello["me"]["handset"]["name"], "Truck 1");
-    assert_eq!(hello["media"], "websocket");
     be.hello(0);
     a.join(crew, None);
     b.join(crew, None);
@@ -338,4 +337,204 @@ fn a_revoked_or_unknown_credential_ends_the_session_for_good() {
         "{:#?}",
         ev.all()
     );
+}
+
+/// A fresh session (the site keeps none: `resume_s` 0) joins the channel again before
+/// its held talk starts again, and the listener hears the held part; a join the server
+/// refused isn't sent again. A talk-only client (`listen` false) in the channel plays
+/// nothing.
+#[test]
+fn a_fresh_session_joins_again_before_its_held_talk_and_not_a_refused_channel() {
+    let srv = Server::start();
+    let (st, _, v) = srv.http("POST", "/voice/api/settings", &json!({"resume_s": 0}));
+    assert_eq!(st, 200, "{v}");
+    let crew = srv.channel("Crew");
+    let relay = Relay::start(&srv.rt, srv.addr);
+    let (a, ae) = client(&srv.provision("Truck 1"), json!({"urls": [relay.url()]}));
+    let (b, be) = client(&srv.provision("Truck 2"), json!({"urls": [srv.url()]}));
+    let (c, ce) = client(
+        &srv.provision("Truck 3"),
+        json!({"urls": [srv.url()], "listen": false}),
+    );
+    ae.hello(0);
+    be.hello(0);
+    ce.hello(0);
+    a.join(crew, None);
+    a.join(9_999, None);
+    b.join(crew, None);
+    c.join(crew, None);
+    for ev in [&ae, &be, &ce] {
+        ev.wait(
+            "joined",
+            0,
+            S5,
+            |e| matches!(e, Event::Joined { channel, .. } if *channel == crew),
+        );
+    }
+    ae.wait(
+        "the refusal",
+        0,
+        S5,
+        |e| matches!(e, Event::Error { what: Some(w), .. } if w == "join"),
+    );
+    let ear = Ear::start(b.clone());
+    a.talk_start(crew);
+    ae.wait("talk on", 0, S5, |e| {
+        matches!(e, Event::Talk { on: true, .. })
+    });
+    speak(&a, 400);
+    let (n, nb) = (ae.all().len(), be.all().len());
+    relay.cut();
+    ae.wait("reconnecting", n, S5, |e| {
+        matches!(e, Event::Reconnecting { .. })
+    });
+    speak(&a, 600);
+    assert!(a.stats().mic_held >= 25, "{:?}", a.stats());
+    relay.restore();
+    let (i, resumed, hello) = ae.hello(n);
+    assert!(!resumed, "{hello}");
+    ae.wait(
+        "joined again",
+        i,
+        S5,
+        |e| matches!(e, Event::Joined { channel, .. } if *channel == crew),
+    );
+    be.wait("a's talk again", nb, Duration::from_secs(10), |e| {
+        matches!(e, Event::Talking { channel, talkers }
+            if *channel == crew && talkers.iter().any(|t| t.name == "Handset Truck 1"))
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    a.talk_stop();
+    std::thread::sleep(Duration::from_millis(500));
+    let rms = block_rms(&ear.samples());
+    drop(ear);
+    let loud = rms.iter().filter(|&&r| r > 0.1).count();
+    // 20 live, then the 30 held.
+    assert!(loud >= 45, "{loud} loud blocks");
+    let after = &ae.all()[n..];
+    assert!(
+        !after.iter().any(|e| matches!(e, Event::Error { .. })),
+        "the refused join sent again: {after:#?}"
+    );
+    let st = c.stats();
+    assert_eq!((st.packets, st.streams), (0, 0), "{st:?}");
+}
+
+/// A session on the WebSocket at a `datagram` site keeps the reliable way: its talk is
+/// held through a dead zone and heard after the resume, as at any other site.
+#[test]
+fn a_websocket_session_at_a_datagram_site_holds_its_talk_through_a_drop() {
+    let srv = Server::start();
+    let (st, _, v) = srv.http(
+        "POST",
+        "/voice/api/settings",
+        &json!({"latency": "datagram"}),
+    );
+    assert_eq!(st, 200, "{v}");
+    let crew = srv.channel("Crew");
+    let relay = Relay::start(&srv.rt, srv.addr);
+    let (a, ae) = client(&srv.provision("Truck 1"), json!({"urls": [relay.url()]}));
+    let (b, be) = client(&srv.provision("Truck 2"), json!({"urls": [srv.url()]}));
+    let (_, _, hello) = ae.hello(0);
+    assert_eq!(hello["latency"], "datagram", "{hello}");
+    be.hello(0);
+    a.join(crew, None);
+    b.join(crew, None);
+    for ev in [&ae, &be] {
+        ev.wait(
+            "joined",
+            0,
+            S5,
+            |e| matches!(e, Event::Joined { channel, .. } if *channel == crew),
+        );
+    }
+    let ear = Ear::start(b.clone());
+    a.talk_start(crew);
+    ae.wait("talk on", 0, S5, |e| {
+        matches!(e, Event::Talk { on: true, .. })
+    });
+    speak(&a, 400);
+    let n = ae.all().len();
+    relay.cut();
+    ae.wait("reconnecting", n, S5, |e| {
+        matches!(e, Event::Reconnecting { .. })
+    });
+    speak(&a, 1000);
+    // 10 ms frames at this site: a second is 100 packets.
+    let held = a.stats();
+    assert!(held.mic_held >= 90, "{held:?}");
+    a.talk_stop();
+    relay.restore();
+    let (_, resumed, _) = ae.hello(n);
+    assert!(resumed);
+    std::thread::sleep(Duration::from_secs(3));
+    let rms = block_rms(&ear.samples());
+    drop(ear);
+    let loud = rms.iter().filter(|&&r| r > 0.1).count();
+    assert!(loud >= 55, "{loud} loud blocks");
+    let st = a.stats();
+    assert_eq!(
+        (st.mic_held, st.mic_dropped, st.datagrams_out),
+        (0, 0, 0),
+        "{st:?}"
+    );
+}
+
+/// The site's latency changed during a talk: the talk goes on at its own frame length
+/// (nothing dropped, all heard), the next talk at the new one.
+#[test]
+fn a_latency_change_during_a_talk_applies_from_the_next_talk() {
+    let srv = Server::start();
+    let crew = srv.channel("Crew");
+    let (a, ae) = client(&srv.provision("Truck 1"), json!({"urls": [srv.url()]}));
+    let (b, be) = client(&srv.provision("Truck 2"), json!({"urls": [srv.url()]}));
+    ae.hello(0);
+    be.hello(0);
+    a.join(crew, None);
+    b.join(crew, None);
+    for ev in [&ae, &be] {
+        ev.wait(
+            "joined",
+            0,
+            S5,
+            |e| matches!(e, Event::Joined { channel, .. } if *channel == crew),
+        );
+    }
+    let ear = Ear::start(b.clone());
+    a.talk_start(crew);
+    ae.wait("talk on", 0, S5, |e| {
+        matches!(e, Event::Talk { on: true, .. })
+    });
+    speak(&a, 400);
+    let n = ae.all().len();
+    let (st, _, v) = srv.http("POST", "/voice/api/settings", &json!({"latency": "low"}));
+    assert_eq!(st, 200, "{v}");
+    ae.wait(
+        "settings",
+        n,
+        S5,
+        |e| matches!(e, Event::Other(m) if m["t"] == "settings"),
+    );
+    assert_eq!(a.stats().frame_ms, 10);
+    speak(&a, 600);
+    a.talk_stop();
+    std::thread::sleep(Duration::from_millis(800));
+    let first = b.stats().packets;
+    // 50 packets of 20 ms: the talk kept its length.
+    assert!((45..=55).contains(&first), "{:?}", b.stats());
+    a.talk_start(crew);
+    ae.wait("talk on again", n, S5, |e| {
+        matches!(e, Event::Talk { on: true, .. })
+    });
+    speak(&a, 400);
+    a.talk_stop();
+    std::thread::sleep(Duration::from_millis(800));
+    let rms = block_rms(&ear.samples());
+    drop(ear);
+    // 20 packets of 10 ms each 20 ms pushed: about 40 more.
+    let second = b.stats().packets - first;
+    assert!((35..=45).contains(&second), "{second}: {:?}", b.stats());
+    assert_eq!(a.stats().mic_dropped, 0, "{:?}", a.stats());
+    let loud = rms.iter().filter(|&&r| r > 0.1).count();
+    assert!(loud >= 40, "{loud} loud blocks");
 }

@@ -12,6 +12,8 @@ publish = false
 [dependencies]
 # What every IDN program shares below this library (saving files, the state folder).
 idn-common = { path = "../idn-common" }
+# The TLS provider, signature checks and accept-any verifier, shared with the phone libraries.
+idn-pin = { path = "../idn-pin" }
 argon2 = "0.6"
 # Windowed-sinc resampling for audio drift correction (audio::Mixer); the FFT resamplers
 # aren't used.
@@ -29,6 +31,7 @@ ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+axum = { version = "0.8", default-features = false, features = ["json"], optional = true }
 # The APIs' push channel (`GET /api/v1/events`, a WebSocket on the connection's own thread).
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 sha2 = "0.11"
@@ -72,6 +75,10 @@ http-client = ["dep:webpki-roots"]
 # GPU pictures between programs on one machine (`gpu/1`, §E.27): an output or input given
 # the application's wgpu device. The switcher, idn-display and the OBS plugin use it.
 gpu = ["dep:wgpu", "dep:ash", "dep:windows", "dep:bytemuck"]
+# The axum servers' shared answers (`web::axum`): the one JSON error format and the layer
+# that puts the framework's own refusals in it (Voice, the Node's local API, the Site
+# Manager's link API).
+axum = ["dep:axum"]
 
 
 [[example]]

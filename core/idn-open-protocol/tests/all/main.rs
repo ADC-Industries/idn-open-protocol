@@ -35,7 +35,6 @@ mod shq_parallel;
 mod shq_vectors;
 mod silent_source;
 mod site_here;
-mod sitelink;
 mod size_at_start;
 mod sync;
 mod tally;

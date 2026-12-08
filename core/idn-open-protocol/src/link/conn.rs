@@ -277,7 +277,7 @@ pub(super) async fn bridge(
     let pipe = tokio::net::TcpStream::from_std(pipe)?;
     let (mut pr, mut pw) = pipe.into_split();
     // Control before audio before video (§E.11.5).
-    let _ = send.set_priority(2);
+    let _ = send.set_priority(crate::mux::priority::CONTROL);
     tokio::spawn(async move {
         let _ = tokio::io::copy(&mut recv, &mut pw).await;
         let _ = pw.shutdown().await;

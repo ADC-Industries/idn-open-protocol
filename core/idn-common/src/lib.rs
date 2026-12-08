@@ -3,8 +3,9 @@
 //! real-time threads for sound ([`rt`]), HTML escaping ([`html`]), JPEG pictures
 //! ([`jpeg`]), sizes, on/off and base64 ([`text`]), hex ([`hex`]), `io::Error`s by kind
 //! ([`err`]), retry waits ([`backoff`]), the one logger ([`log`]), whether a peer's
-//! version works with this program's ([`compat`]), and running helper programs, started
-//! again when they stop ([`supervisor`]). Only the standard library,
+//! version works with this program's ([`compat`]), running helper programs, started
+//! again when they stop ([`supervisor`]), where IDN's programs are ([`paths`]), and owned
+//! tokio runtimes (`runtime`, feature `tokio`). Only the standard library,
 //! the system's own interfaces and serde_json (saved files): nothing here is worth a
 //! heavy dependency. `STYLE.md` lists the shared helpers and when to use each.
 
@@ -31,6 +32,8 @@ pub mod paths;
 pub mod pcm;
 pub mod ports;
 pub mod rt;
+#[cfg(feature = "tokio")]
+pub mod runtime;
 pub mod screens;
 pub mod service;
 pub mod shm;
@@ -40,6 +43,7 @@ pub mod sync;
 #[doc(hidden)]
 pub mod testing;
 pub mod text;
+pub mod wav;
 #[cfg(windows)]
 pub mod win;
 pub mod worker;

@@ -42,8 +42,9 @@ impl Hub {
 
     // ---- talking
 
-    /// Starts `id` talking into `target`.
-    pub fn talk_start(&self, id: Sid, target: Target) -> Result<(), String> {
+    /// Starts `id` talking into `target`, the client's talk number `n` (`talk`'s `n`; 0:
+    /// none given), which its datagrams carry and `talking` echoes (§V.14).
+    pub fn talk_start(&self, id: Sid, target: Target, n: u32) -> Result<(), String> {
         // Who takes an instant call, read before the hub's lock is taken: on Postgres it
         // is a round trip, and that lock carries every talker's sound (bug run U, 3-7).
         // Only where the answer will be used: a `talk` frame has no rate limit, so a
@@ -221,6 +222,9 @@ impl Hub {
                 rec,
             });
         }
+        // Its latency mode (§V.8): `talking` tells the client the frame length to code
+        // it in.
+        let latency = talk_latency(&st.settings, &st.channels, &target);
         if let Some(s) = st.sessions.get_mut(&id) {
             s.talk = Some(Talk {
                 target: target.clone(),
@@ -228,11 +232,19 @@ impl Hub {
                 until,
                 heard: None,
                 recordings,
+                n,
+                up_seq: None,
+                up_datagrams: false,
+                up_streamed: 0,
             });
         }
         Self::talkers_changed(&st, &chans);
         if let Some(s) = st.sessions.get(&id) {
-            send(s, json!({"t": "talking", "on": true}));
+            send(
+                s,
+                json!({"t": "talking", "on": true, "n": n,
+                    "latency": latency.as_str(), "frame_ms": latency.frame_ms()}),
+            );
         }
         let mut ev = json!({"event": "talk_start", "from": who.name, "target": target_json(&st, &target), "time_ms": start_ms});
         if let Some(h) = &who.handset {
@@ -253,6 +265,7 @@ impl Hub {
             return;
         };
         let target = t.target.clone();
+        let n = t.n;
         let chans = st
             .sessions
             .get(&id)
@@ -283,19 +296,9 @@ impl Hub {
                 );
             }
         }
-        // Slots: the talker leaves every listener's slot.
-        for s in st.sessions.values_mut() {
-            for (k, slot) in s.slots.iter_mut().enumerate() {
-                if *slot == Some(id) {
-                    *slot = None;
-                    let _ =
-                        s.tx.send(Out::Json(json!({"t": "slot", "slot": k, "talker": null})));
-                }
-            }
-        }
         Self::talkers_changed(st, &chans);
         if let Some(s) = st.sessions.get(&id) {
-            send(s, json!({"t": "talking", "on": false, "why": why}));
+            send(s, json!({"t": "talking", "on": false, "why": why, "n": n}));
         }
         let mut ev = json!({"event": "talk_end", "from": name, "target": target_json(st, &target), "why": why, "time_ms": now_ms()});
         if let Some(h) = handset {
@@ -318,7 +321,7 @@ impl Hub {
         }
     }
 
-    /// A talker's packet (from its WebSocket or WebRTC), to everyone it talks to.
+    /// A talker's packet (from its WebSocket or IDN's link), to everyone it talks to.
     pub fn media_in(&self, id: Sid, data: &[u8]) {
         self.media_in_on(id, None, data)
     }
@@ -326,28 +329,109 @@ impl Hub {
     /// [`media_in`](Self::media_in) from the WebSocket connection numbered `conn` (a
     /// connection a resumed handset has left talks for nobody).
     pub fn media_in_on(&self, id: Sid, conn: Option<u64>, data: &[u8]) {
+        self.sound_in(id, conn, None, data)
+    }
+
+    /// A sound datagram from session `id`'s link connection numbered `conn` (§V.14): kind
+    /// 2, the talk's number `n` (u32 LE), the client's packet number `seq` (u32 LE), the
+    /// Opus packet. Taken only for the talk in progress with that number, in the
+    /// `datagram` mode (its channel's), and not late or repeated; anything else is dropped
+    /// and counted.
+    pub(crate) fn datagram_in(&self, id: Sid, conn: u64, d: &[u8]) {
+        // No `datagram` mode anywhere: dropped without the lock (the talk's mode checked
+        // under it).
+        if !self
+            .datagrams_used
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.datagram_dropped();
+            return;
+        }
+        let up = match d {
+            [2, n0, n1, n2, n3, s0, s1, s2, s3, ..] => Some((
+                u32::from_le_bytes([*n0, *n1, *n2, *n3]),
+                u32::from_le_bytes([*s0, *s1, *s2, *s3]),
+            )),
+            _ => None,
+        };
+        match up {
+            Some(up) => self.sound_in(id, Some(conn), Some(up), &d[9..]),
+            None => self.datagram_dropped(),
+        }
+    }
+
+    /// A talker's packet: from its stream (`up` none, reliable and in order), or a
+    /// datagram's (`up`: its talk number and packet number).
+    fn sound_in(&self, id: Sid, conn: Option<u64>, up: Option<(u32, u32)>, data: &[u8]) {
         // One Opus packet (1275 bytes at most; room for a feed's): a 64 KiB "packet" was
         // copied to every listener and written to the recordings (bug round E, E5-2/3).
         if data.is_empty() || data.len() > MAX_PACKET {
+            if up.is_some() {
+                self.datagram_dropped();
+            }
             return;
         }
-        let mut st = self.st.lock_ok();
+        let mut guard = self.st.lock_ok();
+        let st = &mut *guard;
         let Some(s) = st.sessions.get_mut(&id) else {
             return;
         };
         if conn.is_some_and(|c| c != s.conn) {
             return;
         }
-        let Some(t) = s.talk.as_mut() else { return };
+        let Some(t) = s.talk.as_mut() else {
+            if up.is_some() {
+                self.datagram_dropped();
+            }
+            return;
+        };
+        // Datagrams only for a talk in the `datagram` mode now (the rule against
+        // unreliable voice holds in the others, whatever a client sends; a mode changed
+        // during a talk counts at once).
+        let datagrams = talk_latency(&st.settings, &st.channels, &t.target) == Latency::Datagram;
+        if up.is_some() && !datagrams {
+            self.datagram_dropped();
+            return;
+        }
+        // The packets the client numbered but that never came (lost datagrams): skipped
+        // in the outgoing numbers too, so listeners' jitter buffers see them as a loss.
+        let mut gap = 0;
+        match up {
+            Some((n, seq)) => {
+                if n == 0 || n != t.n {
+                    // Another talk's (one before, or one this talk replaced).
+                    self.datagram_dropped();
+                    return;
+                }
+                let missing = match t.up_seq {
+                    Some(last) => {
+                        let d = seq.wrapping_sub(last);
+                        if d == 0 || d > u32::MAX / 2 {
+                            // Late (behind one taken) or repeated.
+                            self.datagram_dropped();
+                            return;
+                        }
+                        d - 1
+                    }
+                    None => seq,
+                };
+                // (Stream packets that came since the last datagram filled part of it.)
+                gap = missing.saturating_sub(t.up_streamed).min(MAX_SEQ_GAP);
+                t.up_streamed = 0;
+                t.up_datagrams = true;
+                t.up_seq = Some(seq);
+            }
+            None if t.up_datagrams => t.up_streamed = t.up_streamed.saturating_add(1),
+            None => t.up_seq = Some(t.up_seq.map_or(0, |l| l.wrapping_add(1))),
+        }
         t.heard = Some(Instant::now());
         for r in &mut t.recordings {
             let _ = r.rec.frame(data);
         }
-        s.seq = s.seq.wrapping_add(1);
+        s.seq = s.seq.wrapping_add(gap).wrapping_add(1);
         let seq = s.seq;
         let target = t.target.clone();
         let iem = s.who.feed.is_some();
-        let talker_name = s.who.name.clone();
         // Recipients: (session, channel shown).
         let mut to: Vec<(Sid, u32)> = Vec::new();
         match &target {
@@ -358,7 +442,12 @@ impl Hub {
                     if *rid == id {
                         continue;
                     }
-                    if let Some(c) = r.channels.keys().find(|c| chans.contains(c))
+                    // (In a talkback channel only its program listener and the
+                    // administrators who joined it hear.)
+                    if let Some(c) = r
+                        .channels
+                        .keys()
+                        .find(|c| chans.contains(c) && hears(&st.channels, r, **c))
                         && seen.insert(*rid)
                     {
                         to.push((*rid, *c));
@@ -381,7 +470,6 @@ impl Hub {
                 }
             }
         }
-        let rtc = self.rtc();
         let kind = if iem { 3 } else { 1 };
         let mut dropped = 0u64;
         // One copy of the packet for every listener's queue.
@@ -396,24 +484,25 @@ impl Hub {
             let Some(r) = st.sessions.get_mut(&rid) else {
                 continue;
             };
-            if r.rtc
-                && let Some(sink) = &rtc
+            // A session on the link that takes datagrams, a `datagram` talk's: sent
+            // now as one, never queued or sent again (§V.14). One the path can't carry
+            // (too large) goes on its stream; one on a connection gone is lost, counted.
+            if datagrams
+                && r.away.is_none()
+                && let Some(link) = &r.datagram
             {
-                // A slot for this talker: its own, else a free one (else not heard).
-                let slot = match r.slots.iter().position(|x| *x == Some(id)) {
-                    Some(k) => Some(k),
-                    None => r.slots.iter().position(Option::is_none).inspect(|&k| {
-                        r.slots[k] = Some(id);
-                        let _ = r.tx.send(Out::Json(json!({
-                            "t": "slot", "slot": k,
-                            "talker": {"sid": id, "name": talker_name, "channel": channel, "iem": iem},
-                        })));
-                    }),
-                };
-                if let Some(k) = slot {
-                    sink.send(rid, k, data);
+                let b = frame(kind, id, channel, seq, data);
+                match link.send_datagram(bytes::Bytes::from(b)) {
+                    Ok(()) => continue,
+                    Err(quinn::SendDatagramError::ConnectionLost(_)) => {
+                        r.frames
+                            .dropped
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        dropped += 1;
+                        continue;
+                    }
+                    Err(_) => {}
                 }
-                continue;
             }
             // Kept for its window: a live link's slow-link queue; a handset's the longer
             // of that and the channel's store-and-forward, and kept after it is sent too
@@ -446,6 +535,22 @@ impl Hub {
         st.frames_dropped += dropped;
     }
 }
+
+/// A talk's latency mode (§V.8): its channel's (its own, else the site's); the site's for
+/// an all-call, a call or a talk to a person. It sets the frame length the talker codes
+/// in (at the talk's start) and whether its sound goes as datagrams (as it is now).
+fn talk_latency(settings: &Settings, channels: &BTreeMap<u32, Channel>, t: &Target) -> Latency {
+    match t {
+        Target::Channel(c) => channels
+            .get(c)
+            .map_or(settings.latency, |c| settings.latency_of(c)),
+        _ => settings.latency,
+    }
+}
+
+/// The most packets a gap in a client's datagrams skips in the outgoing numbers: a longer
+/// one (a long dead zone) is no different to a listener's jitter buffer.
+const MAX_SEQ_GAP: u32 = 50;
 
 fn target_json(st: &State, t: &Target) -> Value {
     match t {

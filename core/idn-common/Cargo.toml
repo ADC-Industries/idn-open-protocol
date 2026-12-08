@@ -11,6 +11,11 @@ libc = "0.2.191"
 # Saved JSON files read back (`fsutil::load_json`): the versions the workspace already has.
 serde = "1"
 serde_json = "1"
+# Owned tokio runtimes (`runtime`), for the programs that run one: feature `tokio`.
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+
+[features]
+tokio = ["dep:tokio"]
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_Registry", "Win32_System_RemoteDesktop","Win32_System_SystemInformation", "Win32_Devices_DeviceAndDriverInstallation", "Win32_System_Threading", "Win32_System_Console", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_NetManagement", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }

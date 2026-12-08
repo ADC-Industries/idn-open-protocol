@@ -3,7 +3,7 @@
 //! §N.43), the local HTTP API for the machine's own programs ([`local_api`], §N.46), the
 //! modules (§N.47: [`health`], [`modbus`], [`poll`], [`actions`], [`sql`], the local MQTT
 //! endpoint [`bridge`]), their settings as files ([`modules`], [`settings`], §N.45),
-//! remote support (§N.48: [`remote`], [`screen`], [`worker`], [`chat`], [`prompt`],
+//! remote support (§N.48: [`remote`], [`screen`], [`worker`], [`chat`],
 //! [`notice`], [`session`], [`peer`]) and updates over the link ([`update`]).
 //!
 //! [`service::start`] runs it inside the Node's service: the modules and the local API on
@@ -23,12 +23,13 @@ pub mod modules;
 pub mod notice;
 pub mod peer;
 pub mod poll;
-pub mod prompt;
 pub mod remote;
 pub mod screen;
 pub mod service;
 pub mod session;
 pub mod settings;
+pub mod direct;
+pub mod site_relay;
 pub mod sites;
 pub mod sql;
 pub mod streams;

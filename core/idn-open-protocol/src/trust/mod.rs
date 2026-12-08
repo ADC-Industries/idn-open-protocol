@@ -17,10 +17,10 @@ pub use proto::{
     MAX_REMOTE_PAYLOAD, MAX_REMOTE_TEXT, check_remote_text, remote_payload_size, remote_text_size,
     same_code, show_code,
 };
+pub mod codes;
+pub use codes::normalize as normalize_join_code;
 mod join_code;
-pub use join_code::{
-    IssuedCode, JOIN_MODE_KEY, JoinCodeInfo, JoinMode, normalize as normalize_join_code,
-};
+pub use join_code::{IssuedCode, JOIN_MODE_KEY, JoinCodeInfo, JoinMode};
 mod device;
 pub mod pair;
 pub use device::{

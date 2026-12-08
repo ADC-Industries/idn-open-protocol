@@ -4,7 +4,7 @@
 use crate::common;
 use common::idn;
 
-use idn_omt::vmx::planes_to_uyvy;
+use idn_omt::vmx::to_uyvy;
 use idn_omt::{Event, Receiver, Sender, SenderConfig};
 use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, Publisher, PublisherConfig, VideoFrame,
@@ -114,11 +114,17 @@ fn an_omt_source_comes_in_as_idn() {
     let (w, h) = (640usize, 360usize);
     let y: Vec<u8> = (0..w * h).map(|i| 16 + ((i % w) * 200 / w) as u8).collect();
     let (cb, cr) = (vec![128u8; w * h / 2], vec![128u8; w * h / 2]);
+    let plane = |data: &[u8], pw: usize| idn_open_protocol::shq::Plane {
+        width: pw,
+        height: h,
+        data: data.to_vec(),
+    };
+    let planes = [plane(&y, w), plane(&cb, w / 2), plane(&cr, w / 2)];
     let end = Instant::now() + Duration::from_secs(15);
     let (mut v, mut a) = (0, 0);
     let mut k = 0;
     while Instant::now() < end && (v < 5 || a < 3) {
-        let mut uyvy = planes_to_uyvy(&y, &cb, &cr, None, w, h);
+        let mut uyvy = to_uyvy(idn_open_protocol::shq::Fourcc::Shq2, &planes, None, w, h);
         tx.send_video(&mut uyvy, w, h, (30, 1), false, false, k * 333_333)
             .unwrap();
         tx.send_audio(&[vec![0.25; 1600], vec![0.25; 1600]], 48000, k * 333_333);

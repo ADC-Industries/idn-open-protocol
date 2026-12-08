@@ -163,31 +163,30 @@ impl Ycc {
 
     /// From full-range RGB (BT.709).
     pub fn from_rgb(r: u8, g: u8, b: u8) -> Ycc {
-        let (r, g, b) = (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
-        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        let cb = (b - y) / 1.8556;
-        let cr = (r - y) / 1.5748;
+        let rgb = [r, g, b].map(|v| v as f32 / 255.0);
         let q = |v: f32| v.round().clamp(0.0, 255.0) as u8;
-        Ycc(
-            q(16.0 + 219.0 * y),
-            q(128.0 + 224.0 * cb),
-            q(128.0 + 224.0 * cr),
-        )
+        let [y, cb, cr] = BT709.rgb_to_ycbcr(rgb).map(q);
+        Ycc(y, cb, cr)
     }
 }
 
 impl Ycc {
     /// To full-range RGB (BT.709), as `#rrggbb`.
     pub fn to_hex(self) -> String {
-        let y = (self.0 as f32 - 16.0) / 219.0;
-        let cb = (self.1 as f32 - 128.0) / 224.0;
-        let cr = (self.2 as f32 - 128.0) / 224.0;
-        let r = y + 1.5748 * cr;
-        let g = y - 0.1873 * cb - 0.4681 * cr;
-        let b = y + 1.8556 * cb;
         let q = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
-        format!("#{:02x}{:02x}{:02x}", q(r), q(g), q(b))
+        let [r, g, b] = ycc_to_rgb(self.0 as f32, self.1 as f32, self.2 as f32).map(q);
+        format!("#{r:02x}{g:02x}{b:02x}")
     }
+}
+
+/// The switcher's Y'CbCr: BT.709, limited range (the library's colour terms).
+static BT709: std::sync::LazyLock<idn_open_protocol::color::ColorConfig> =
+    std::sync::LazyLock::new(idn_open_protocol::color::ColorConfig::default);
+
+/// A sample of the switcher's Y'CbCr (BT.709, limited; fractions allowed) as R'G'B', 0 to
+/// 1, not clamped.
+pub(crate) fn ycc_to_rgb(y: f32, cb: f32, cr: f32) -> [f32; 3] {
+    BT709.ycbcr_to_rgb(y, cb, cr)
 }
 
 impl Clone for Frame {
@@ -240,6 +239,22 @@ impl Frame {
     /// The chroma planes' width for a picture `width` wide.
     pub fn chroma_width(width: usize) -> usize {
         width.div_ceil(2)
+    }
+
+    /// This picture (its 4:2:2 planes in memory, limited range) as a JPEG at `quality`
+    /// (1–100), by `idn_common::jpeg`; empty for a picture whose planes aren't here.
+    pub fn jpeg(&self, quality: u8) -> Vec<u8> {
+        idn_common::jpeg::encode(
+            &idn_common::jpeg::Planes {
+                width: self.width,
+                height: self.height,
+                y: &self.y,
+                cb: &self.cb,
+                cr: &self.cr,
+                limited: true,
+            },
+            quality,
+        )
     }
 
     /// A picture of one colour, opaque.
@@ -568,6 +583,21 @@ fn crop(p: &Plane, w: usize, h: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picture as a JPEG: well formed, smaller than its samples; odd sizes too.
+    #[test]
+    fn a_frame_makes_a_jpeg() {
+        for (w, h) in [(320, 180), (321, 181)] {
+            let mut f = Frame::solid(w, h, Ycc::from_rgb(200, 30, 30));
+            for i in 0..f.y.len() / 2 {
+                f.y[i] = 16 + (i % 200) as u8;
+            }
+            let j = f.jpeg(80);
+            assert_eq!(&j[..2], &[0xff, 0xd8]);
+            assert_eq!(&j[j.len() - 2..], &[0xff, 0xd9]);
+            assert!(j.len() < w * h, "{} bytes", j.len());
+        }
+    }
 
     #[test]
     fn colours_go_both_ways() {

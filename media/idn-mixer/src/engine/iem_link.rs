@@ -2,10 +2,10 @@
 //! clock thread taps them, go out as an IDN audio output (wired listeners; multicast
 //! through `mcast/1`) and, while phones listen, as one Opus stream a channel in the
 //! flow's UDP packets (multicast on a group of the desk's own, and unicast to each phone
-//! that asked). Phones' sessions and talkback arrive on the same UDP port.
+//! that asked). Phones' sessions arrive on the same UDP port.
 
 use super::*;
-use crate::iem::{FlowChannel, IemConfig, TALKBACK_INPUTS};
+use crate::iem::{FlowChannel, IemConfig};
 use idn_iem::wire::{self, Packet, Status};
 use idn_open_protocol::trust::token::{Claims, Scope};
 use idn_open_protocol::web::{TokenCheck, Who};
@@ -26,26 +26,13 @@ pub(super) struct FlowEnds {
     spare: SyncSender<Vec<Vec<f32>>>,
 }
 
-/// Sessions at most (phones listening by multicast or talking count too).
+/// Sessions at most (phones listening by multicast count too).
 const MAX_SESSIONS: usize = 256;
 /// Requests a second at most, from one address and from all (each checks a signature).
 const SUBSCRIBES_PER_IP: u32 = 5;
 const SUBSCRIBES_ALL: u32 = 50;
-/// A talker's lane goes this long after its last frame (its buffer played out): the next
-/// press starts afresh, not on a lane widened by the silence between.
-const TALK_IDLE: Duration = Duration::from_millis(300);
 /// A token is checked again (its user removed, its life over) this often.
 const RECHECK: Duration = Duration::from_secs(30);
-
-/// A phone pressing push-to-talk: its frames decoded into its mix's talkback input.
-struct Talker {
-    dec: idn_iem::codec::Decoder,
-    lane: idn_open_protocol::audio::Lane,
-    seq: u32,
-    last: Instant,
-    /// Its talkback input, 1 to [`TALKBACK_INPUTS`].
-    slot: usize,
-}
 
 /// A phone's session.
 struct Session {
@@ -54,11 +41,8 @@ struct Session {
     /// Its holder, for the state and the audit.
     who: Who,
     claims: Option<Claims>,
-    /// The mix whose talkback it may talk into.
-    talk_mix: Option<String>,
     last: Instant,
     checked: Instant,
-    talker: Option<Talker>,
 }
 
 #[derive(Default)]
@@ -89,7 +73,7 @@ pub(super) struct Hub {
     pub cfg: IemConfig,
     /// The flow's id (random at the start, never 0).
     pub flow: u32,
-    /// The UDP socket phones reach (sessions, talkback; unicast audio leaves from it).
+    /// The UDP socket phones reach (sessions; unicast audio leaves from it).
     pub(super) socket: Option<Arc<UdpSocket>>,
     /// The multicast group the Opus copy goes to (port [`idn_common::ports::MCAST_IEM`]).
     pub group: Option<SocketAddrV4>,
@@ -104,12 +88,6 @@ pub(super) struct Hub {
     /// The flow's channels as last described, and their version (`layout`).
     layout: Mutex<(Vec<FlowChannel>, u16)>,
     sessions: Mutex<Sessions>,
-    /// The talkback inputs (one channel each), filled on the clock thread.
-    pub talk: Arc<Mixer>,
-    /// Talkers with a lane now (the clock thread fills the talkback inputs while any).
-    pub talking: std::sync::atomic::AtomicUsize,
-    /// The first talkback input's desk input number (after the routed ones).
-    pub first_talkback: usize,
     tokens: Option<Arc<TokenCheck>>,
     publisher: Publisher,
     /// The IDN output's full name, while there is one.
@@ -229,13 +207,10 @@ fn random_u64() -> u64 {
 impl Hub {
     /// Binds the UDP port (`cfg.port`; taken, another free one), picks the flow's id and
     /// multicast group, and sends the multicast copy by `interface` (the LAN's; see
-    /// [`crate::iem::multicast_interface`]). `routable`: the desk inputs before the
-    /// talkback inputs.
+    /// [`crate::iem::multicast_interface`]).
     pub fn new(
         cfg: IemConfig,
         interface: Option<Ipv4Addr>,
-        rate: u32,
-        routable: usize,
         tokens: Option<Arc<TokenCheck>>,
         publisher: Publisher,
     ) -> (Hub, FlowEnds) {
@@ -297,9 +272,6 @@ impl Hub {
             dropped: AtomicU64::new(0),
             layout: Mutex::new((Vec::new(), 0)),
             sessions: Mutex::default(),
-            talk: Mixer::new(rate, TALKBACK_INPUTS as u16, "talkback"),
-            talking: Default::default(),
-            first_talkback: routable + 1,
             tokens,
             publisher,
             source: Mutex::new(None),
@@ -337,7 +309,7 @@ impl Hub {
         l.1
     }
 
-    /// The phones' sessions (unicast, multicast) and the talkback inputs in use now.
+    /// The phones' sessions (unicast, multicast).
     pub fn status(&self) -> Value {
         let s = self.sessions.lock_ok();
         let phones: Vec<Value> = s
@@ -352,8 +324,6 @@ impl Hub {
                     "address": x.addr.to_string(),
                     "unicast": x.flags & wire::WANT_UNICAST != 0,
                     "multicast": x.flags & wire::WANT_MULTICAST != 0,
-                    "talk_mix": x.talk_mix,
-                    "talking": x.talker.as_ref().is_some_and(|t| t.last.elapsed() < Duration::from_millis(200)),
                 })
             })
             .collect();
@@ -372,39 +342,16 @@ impl Hub {
         })
     }
 
-    /// The phones on mix `id` now (§M.28, the mix's `who`): those talking into it or
-    /// holding its `iem:<mix>` token; each holder's name and whether it talks.
+    /// The phones on mix `id` now (§M.28, the mix's `who`): those holding its
+    /// `iem:<mix>` token; each holder's name.
     pub fn phones_on(&self, id: &str) -> Vec<Value> {
         self.sessions
             .lock_ok()
             .map
             .values()
-            // Its talkback's mix, else its token's own (`iem:<mix>`).
-            .filter(|x| {
-                x.talk_mix.as_deref() == Some(id)
-                    || matches!(&x.who.scope, Scope::Iem(m) if m == id)
-            })
-            .map(|x| {
-                json!({
-                    "name": x.who.name,
-                    "user": x.who.user,
-                    "talking": x.talker.as_ref().is_some_and(|t| t.last.elapsed() < Duration::from_millis(200)),
-                })
-            })
+            .filter(|x| matches!(&x.who.scope, Scope::Iem(m) if m == id))
+            .map(|x| json!({"name": x.who.name, "user": x.who.user}))
             .collect()
-    }
-
-    /// The talkback inputs a phone talks into now (by slot, from 0).
-    pub fn talking_slots(&self) -> [bool; TALKBACK_INPUTS] {
-        let mut out = [false; TALKBACK_INPUTS];
-        for s in self.sessions.lock_ok().map.values() {
-            if let Some(t) = &s.talker
-                && t.last.elapsed() < Duration::from_millis(200)
-            {
-                out[t.slot - 1] = true;
-            }
-        }
-        out
     }
 
     /// The phones' meters now (idn-iem.md §I.7.1): `{"seq", "ch": {"<id>": [peak dB,
@@ -771,7 +718,7 @@ fn flow(sh: &Arc<Shared>, ends: FlowEnds) {
     }
 }
 
-/// The sessions' thread: requests, keepalives, talkback; sessions that went quiet, and
+/// The sessions' thread: requests and keepalives; sessions that went quiet, and
 /// tokens no longer valid, end.
 fn serve(sh: &Arc<Shared>, sock: &UdpSocket) {
     let mut buf = vec![0u8; wire::MAX_PACKET + 1];
@@ -799,8 +746,7 @@ fn serve(sh: &Arc<Shared>, sock: &UdpSocket) {
 }
 
 /// Sessions not renewed within the timeout, or whose token no longer holds (a `control`
-/// one: also once the desk's `iem_control` is off), end;
-/// talkers quiet for a moment let their lane go.
+/// one: also once the desk's `iem_control` is off), end.
 fn sweep(sh: &Shared) {
     let hub = &sh.iem;
     // (Read before the sessions are held: the desk's lock is never taken inside theirs.)
@@ -823,8 +769,7 @@ fn sweep(sh: &Shared) {
                 keep = t.recheck(c);
             }
         }
-        // A control token taken while the desk allowed it: ends once it no longer does
-        // (bug run 2026-11-24: it went on talking into every mix).
+        // A control token taken while the desk allowed it: ends once it no longer does.
         if keep && !control_ok && x.claims.is_some() && matches!(x.who.scope, Scope::Control) {
             keep = false;
         }
@@ -832,23 +777,13 @@ fn sweep(sh: &Shared) {
             ended.push((x.who.clone(), *client));
             let mix = match &x.who.scope {
                 Scope::Iem(m) => Some(m.clone()),
-                _ => x.talk_mix.clone(),
+                _ => None,
             };
             let why = if quiet { "timeout" } else { "token" };
             dropped.push((why, mix, x.addr, x.who.clone(), *client));
         }
         keep
     });
-    for x in s.map.values_mut() {
-        if x.talker
-            .as_ref()
-            .is_some_and(|t| t.last.elapsed() > TALK_IDLE)
-        {
-            x.talker = None;
-        }
-    }
-    let talking = s.map.values().filter(|x| x.talker.is_some()).count();
-    hub.talking.store(talking, Ordering::Relaxed);
     drop(s);
     for (who, client) in ended {
         sh.audit_iem(&who, "iem_session_end", client, None);
@@ -890,8 +825,7 @@ impl Shared {
     }
 }
 
-/// What a request's token allows: listening (read, control, an IEM mix) and talking into
-/// one mix (control, or the token's own mix).
+/// What a request's token allows: listening (read, control, an IEM mix).
 fn handle(sh: &Arc<Shared>, sock: &UdpSocket, p: Packet, from: SocketAddr) {
     let hub = &sh.iem;
     match p {
@@ -920,7 +854,6 @@ fn handle(sh: &Arc<Shared>, sock: &UdpSocket, p: Packet, from: SocketAddr) {
                 sh.audit_iem(&x.who, "iem_session_end", client, None);
             }
         }
-        Packet::Talk(t) => talk(sh, sock, t, from),
         Packet::Audio(_) | Packet::Reply(_) => {}
     }
 }
@@ -958,8 +891,7 @@ fn subscribe(sh: &Arc<Shared>, sock: &UdpSocket, req: wire::Subscribe, from: Soc
             return refuse(Status::Busy, "too many requests: try again in a second");
         }
     }
-    if client == 0 || req.flags & (wire::WANT_UNICAST | wire::WANT_MULTICAST | wire::WANT_TALK) == 0
-    {
+    if client == 0 || req.flags & (wire::WANT_UNICAST | wire::WANT_MULTICAST) == 0 {
         return refuse(Status::Bad, "a client id and what it wants");
     }
     // Who: a token from the network (an IEM mix's, read or control); this machine needs
@@ -1033,37 +965,11 @@ fn subscribe(sh: &Arc<Shared>, sock: &UdpSocket, req: wire::Subscribe, from: Soc
         sh.audit_iem(&who, "iem_subscribe", client, Some("a bus token"));
         return refuse(Status::NotAllowed, "a bus token can't take the IEM flow");
     }
-    // Talking: into the token's own mix, or (control) the one asked for; the mix must be
-    // on the desk.
-    let talk_mix = if req.flags & wire::WANT_TALK != 0 {
-        let mix = match &who.scope {
-            Scope::Iem(m) if req.mix.is_empty() || req.mix == *m => m.clone(),
-            Scope::Control if !req.mix.is_empty() => req.mix.clone(),
-            Scope::Control => return refuse(Status::Bad, "talk: which mix"),
-            _ => {
-                sh.audit_iem(&who, "iem_subscribe", client, Some("talk outside its mix"));
-                return refuse(Status::NotAllowed, "this token can't talk into that mix");
-            }
-        };
-        let exists = sh
-            .desk
-            .lock_ok()
-            .settings()
-            .iem_mixes
-            .iter()
-            .any(|m| m.id == mix);
-        if !exists {
-            return refuse(Status::NotAllowed, "no such mix on the desk");
-        }
-        Some(mix)
-    } else {
-        None
-    };
     let mut s = hub.sessions.lock_ok();
     let fresh = !s.map.contains_key(&client);
     // A session moves to another address only for the user holding it (a phone that
     // roamed, its token renewed): the client ids are in the state, so any other token
-    // could take a phone's sound and its talkback otherwise.
+    // could take a phone's sound otherwise.
     let moved = s
         .map
         .get(&client)
@@ -1096,7 +1002,6 @@ fn subscribe(sh: &Arc<Shared>, sock: &UdpSocket, req: wire::Subscribe, from: Soc
         drop(s);
         return refuse(Status::Full, "too many sessions");
     }
-    let talker = s.map.remove(&client).and_then(|x| x.talker);
     s.map.insert(
         client,
         Session {
@@ -1104,10 +1009,8 @@ fn subscribe(sh: &Arc<Shared>, sock: &UdpSocket, req: wire::Subscribe, from: Soc
             flags: req.flags,
             who: who.clone(),
             claims,
-            talk_mix,
             last: Instant::now(),
             checked: Instant::now(),
-            talker,
         },
     );
     drop(s);
@@ -1124,115 +1027,6 @@ fn subscribe(sh: &Arc<Shared>, sock: &UdpSocket, req: wire::Subscribe, from: Soc
     hub.reply(sock, from, client, Status::Ok, "");
     // (A new listener changes the state's list of phones.)
     sh.version.bump();
-}
-
-fn talk(sh: &Arc<Shared>, sock: &UdpSocket, t: wire::Talk, from: SocketAddr) {
-    let hub = &sh.iem;
-    let fs = t.frame_samples as usize;
-    if !(120..=idn_iem::MAX_TALK_SAMPLES).contains(&fs) || !fs.is_multiple_of(120) {
-        return;
-    }
-    // Its mix (the sessions held a moment), then that mix's talkback input from the desk
-    // with the sessions let go: the desk's lock is never taken inside theirs (bug run
-    // 2026-11-25: here it was, and the flow thread waited behind the clock's block).
-    let mix = {
-        let s = hub.sessions.lock_ok();
-        s.map
-            .get(&t.client)
-            .filter(|x| x.addr == from)
-            .map(|x| x.talk_mix.clone())
-    };
-    let Some(mix) = mix else {
-        return hub.reply(sock, from, t.client, Status::Unknown, "subscribe again");
-    };
-    let Some(mix) = mix else {
-        return hub.reply(
-            sock,
-            from,
-            t.client,
-            Status::NotAllowed,
-            "not a talking session",
-        );
-    };
-    // Its mix's talkback input now (a mix deleted: nothing more).
-    let slot = sh
-        .desk
-        .lock_ok()
-        .settings()
-        .iem_mixes
-        .iter()
-        .find(|m| m.id == mix)
-        .map(|m| m.talkback)
-        .filter(|&k| (1..=TALKBACK_INPUTS).contains(&k));
-    let mut s = hub.sessions.lock_ok();
-    // (Gone or changed meanwhile: as if it had come a moment later.)
-    let Some(x) = s
-        .map
-        .get_mut(&t.client)
-        .filter(|x| x.addr == from && x.talk_mix.as_deref() == Some(mix.as_str()))
-    else {
-        return;
-    };
-    x.last = Instant::now();
-    let Some(slot) = slot else {
-        x.talker = None;
-        return;
-    };
-    if x.talker.as_ref().is_some_and(|tk| tk.slot != slot) {
-        x.talker = None;
-    }
-    if x.talker.is_none() {
-        let Ok(dec) = idn_iem::codec::Decoder::new() else {
-            return;
-        };
-        let lane = hub.talk.lane(&LaneConfig {
-            latency_ms: 40,
-            max_correction_ppm: 1000.0,
-            adaptive: true,
-            min_ms: 20,
-            keep_start_level: false,
-        });
-        x.talker = Some(Talker {
-            dec,
-            lane,
-            seq: t.seq.wrapping_sub(1),
-            last: Instant::now(),
-            slot,
-        });
-        hub.talking.fetch_add(1, Ordering::Relaxed);
-    }
-    let tk = x.talker.as_mut().expect("made above");
-    let gap = t.seq.wrapping_sub(tk.seq);
-    if gap == 0 || gap > u32::MAX / 2 {
-        // A frame again, or late: dropped.
-        return;
-    }
-    let map = [(0usize, (slot - 1) as u16)];
-    // A few frames lost: concealed (more: the lane covers the gap).
-    for _ in 1..gap.min(4) {
-        if let Ok(pcm) = tk.dec.decode(None, fs) {
-            tk.lane.push(idn_iem::RATE, &[pcm.to_vec()], &map);
-        }
-    }
-    tk.seq = t.seq;
-    tk.last = Instant::now();
-    if let Ok(pcm) = tk.dec.decode(Some(&t.data), fs) {
-        let pcm: Vec<f32> = pcm
-            .iter()
-            .map(|v| {
-                if v.is_finite() {
-                    v.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        tk.lane.push(idn_iem::RATE, &[pcm], &map);
-    }
-    if t.flags & wire::TALK_LAST != 0 {
-        // Released: the lane plays what it holds and goes at the next sweep after.
-        tk.last = Instant::now() - TALK_IDLE + Duration::from_millis(100);
-    }
 }
 
 #[cfg(test)]

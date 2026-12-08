@@ -49,7 +49,7 @@ fn a_source_says_it_takes_control_and_refuses_it_from_outside_its_site() {
     while Instant::now() < end && refused == 0 {
         std::thread::sleep(Duration::from_millis(50));
         let (e, r) = out.recv_control();
-        got.extend(e);
+        got.extend(e.into_iter().flat_map(|c| c.events));
         refused += r;
     }
     assert_eq!(refused, 1, "one message of control, refused");

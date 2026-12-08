@@ -337,7 +337,15 @@ impl NativeEndpoint {
                     .await
                     .map_err(|e| js_err(format_args!("{file}: {e}")))?;
                 let body = Body::from_stream(tokio_util::io::ReaderStream::new(f));
-                call(api, &key, &method, &path, body, Some("application/octet-stream")).await
+                call(
+                    api,
+                    &key,
+                    &method,
+                    &path,
+                    body,
+                    Some("application/octet-stream"),
+                )
+                .await
             })
             .await
     }
@@ -359,7 +367,7 @@ impl NativeEndpoint {
             StreamOptions {
                 events_after: events_after.and_then(|n| u64::try_from(n).ok()),
                 stream,
-                window: window.unwrap_or(64).clamp(1, 1000) as usize,
+                window: window.map(|w| w as usize),
             },
         ))
     }
@@ -469,7 +477,6 @@ async fn start_engine(
     config: Config,
     link: SocketAddr,
 ) -> std::io::Result<(Running, idn_site_manager::link::server::sidecar::Closed)> {
-    use axum::serve::ListenerExt as _;
     let listener = tokio::net::TcpListener::bind(link)
         .await
         .map_err(|e| idn_common::err::other(format_args!("the link's port {link}: {e}")))?;
@@ -492,21 +499,9 @@ async fn start_engine(
     let key = Arc::new(idn_open_protocol::random::token_hex(32));
     let api = idn_site_manager::link::http::router_with(sm.clone(), key.to_string(), false);
     let link_routes = api.clone().layer(axum::middleware::from_fn(only_link));
-    let (stop_http, mut stopped) = tokio::sync::watch::channel(false);
-    // TCP_NODELAY as the sidecar's: a link's small frames go at once.
-    let listener = listener.tap_io(|tcp| {
-        let _ = tcp.set_nodelay(true);
-    });
+    let (stop_http, served) = idn_site_manager::link::http::serve(listener, link_routes);
     let served = tokio::spawn(async move {
-        let r = axum::serve(
-            listener,
-            link_routes.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = stopped.wait_for(|s| *s).await;
-        })
-        .await;
-        if let Err(e) = r {
+        if let Ok(Err(e)) = served.await {
             idn_open_protocol::log::log(&format!("idn endpoint: the link's server: {e}"));
         }
     });
@@ -535,17 +530,12 @@ async fn only_link(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    use axum::response::IntoResponse as _;
     match req.uri().path() {
         idn_link::transport::WS_PATH | "/healthz" => next.run(req).await,
-        _ => (
+        _ => idn_open_protocol::web::axum::err(
             axum::http::StatusCode::NOT_FOUND,
-            axum::Json(serde_json::json!({
-                "ok": false,
-                "error": "only /idn/link and /healthz are served here",
-            })),
-        )
-            .into_response(),
+            "only /idn/link and /healthz are served here",
+        ),
     }
 }
 
@@ -562,7 +552,9 @@ async fn call(
     use axum::http::{Method, Request, header};
     use tower::ServiceExt as _;
     if !path.starts_with("/api/") {
-        return Err(js_err(format_args!("{path:?}: the API's paths start /api/")));
+        return Err(js_err(format_args!(
+            "{path:?}: the API's paths start /api/"
+        )));
     }
     if path == "/api/stream" || path.starts_with("/api/stream?") {
         return Err(js_err("the event stream is openStream(), not a request"));

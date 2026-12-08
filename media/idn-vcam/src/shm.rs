@@ -72,24 +72,21 @@ pub fn pack_nv12(planes: &[Plane], w: u32, h: u32) -> Vec<u8> {
         }
         _ => return out,
     };
-    let k = (w as f64 / y.width as f64).min(h as f64 / y.height as f64);
-    let fw = ((y.width as f64 * k) as usize).min(w) & !1;
-    let fh = ((y.height as f64 * k) as usize).min(h) & !1;
-    let (ox, oy) = (((w - fw) / 2) & !1, ((h - fh) / 2) & !1);
-    for row in 0..fh {
-        let sy = row * y.height / fh;
-        let dst = (oy + row) * w + ox;
-        for col in 0..fw {
-            out[dst + col] = y.data[sy * y.width + col * y.width / fw];
+    let lb = idn_open_protocol::scale::Letterbox::fit(y.width, y.height, w, h);
+    for row in 0..lb.h {
+        let sy = lb.src_y(row);
+        let dst = (lb.y + row) * w + lb.x;
+        for col in 0..lb.w {
+            out[dst + col] = y.data[sy * y.width + lb.src_x(col)];
         }
     }
     let uv = w * h;
-    for row in 0..fh / 2 {
-        let sy = (row * 2) * y.height / fh;
+    for row in 0..lb.h / 2 {
+        let sy = lb.src_y(row * 2);
         let cy = sy * cb.height / y.height;
-        let dst = uv + ((oy / 2 + row) * w) + ox;
-        for col in 0..fw / 2 {
-            let sx = (col * 2) * y.width / fw;
+        let dst = uv + ((lb.y / 2 + row) * w) + lb.x;
+        for col in 0..lb.w / 2 {
+            let sx = lb.src_x(col * 2);
             let cx = sx * cb.width / y.width;
             out[dst + col * 2] = cb.data[cy * cb.width + cx];
             out[dst + col * 2 + 1] = cr.data[cy * cr.width + cx];

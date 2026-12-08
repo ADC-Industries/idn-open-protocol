@@ -351,12 +351,11 @@ async fn serve_file(
         Ok(i) => i,
         Err(e) => return Err(answer(send, &e.to_string()).await),
     };
-    // Resuming a version that no longer exists: start over (status 4).
+    // Resuming a version that no longer exists, or more held than the file has: start
+    // over (status 4, from 0; the same on the machine link).
     let (status, from) = match req.attr("version") {
         Some(v) if v != info.version => (ST_CHANGED, 0),
-        _ if offset > info.size => {
-            return Err(answer(send, "offset beyond the end").await);
-        }
+        _ if offset > info.size => (ST_CHANGED, 0),
         _ => (ST_OK, offset),
     };
     // Every step bounded by the stall limit while the transfer's turn is held: a fetcher

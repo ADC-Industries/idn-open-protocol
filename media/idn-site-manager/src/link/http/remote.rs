@@ -92,17 +92,18 @@ pub(super) async fn user_set(
             None => return err(StatusCode::BAD_REQUEST, "role is viewer, operator or admin"),
         },
     };
-    match app.sm.set_user(&b.username, &b.password, role) {
-        Ok(()) => {
-            app.sm.audit(
-                &who(&app, &h),
-                "",
-                "user.set",
-                serde_json::json!({ "username": b.username, "role": b.role,
-                    "password_changed": !b.password.is_empty() }),
-            );
-            StatusCode::NO_CONTENT.into_response()
-        }
+    // Audited as the LAN API's `user` command is, a failure too.
+    let r = app.sm.set_user(&b.username, &b.password, role);
+    app.sm.audit_result(
+        &who(&app, &h),
+        "",
+        "user",
+        serde_json::json!({ "action": "set", "name": b.username, "role": b.role,
+            "password_changed": !b.password.is_empty() }),
+        r.as_ref().err().map(ToString::to_string).as_deref(),
+    );
+    match r {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
             err(StatusCode::BAD_REQUEST, e.to_string())
         }
@@ -118,16 +119,21 @@ pub(super) async fn user_remove(
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
     }
-    match app.sm.remove_user(&name) {
-        Ok(true) => {
-            app.sm.audit(
-                &who(&app, &h),
-                "",
-                "user.remove",
-                serde_json::json!({ "username": name }),
-            );
-            StatusCode::NO_CONTENT.into_response()
-        }
+    let r = app.sm.remove_user(&name);
+    let error = match &r {
+        Ok(true) => None,
+        Ok(false) => Some("no such user".to_owned()),
+        Err(e) => Some(e.to_string()),
+    };
+    app.sm.audit_result(
+        &who(&app, &h),
+        "",
+        "user",
+        serde_json::json!({ "action": "remove", "name": name }),
+        error.as_deref(),
+    );
+    match r {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => err(StatusCode::NOT_FOUND, "no such user"),
         Err(e) => fail(e),
     }

@@ -1,9 +1,8 @@
 //! The Rust API: [`Client::connect`], the commands, the microphone in and the speaker out.
 
 use crate::LockOk as _;
-use crate::config::{Config, ResumeState};
+use crate::config::{Config, Latency, ResumeState};
 use crate::event::{Event, Transport};
-use crate::framing::mic_message;
 use crate::mic::to_f32;
 use crate::outbox::Item;
 use crate::session::{self, Shared};
@@ -74,6 +73,14 @@ pub struct Stats {
     pub late: u64,
     pub duplicates: u64,
     pub dropped: u64,
+    /// The site's latency mode and frame length now, ms (`hello`, `settings`): the
+    /// default of channels without their own ([`Client::channel_latency`] has a
+    /// channel's).
+    pub latency: Latency,
+    pub frame_ms: u32,
+    /// Sound messages sent and received as QUIC datagrams (`datagram` talks on QUIC).
+    pub datagrams_out: u64,
+    pub datagrams_in: u64,
 }
 
 /// A Voice client: one session with the server, kept across dropped links.
@@ -132,23 +139,60 @@ impl Client {
         self.sh.out_ready.notify_one();
     }
 
-    /// Joins a channel (`password` for a password channel).
+    /// Joins a channel (`password` for a password channel). The channel is remembered
+    /// once the server says `joined` ([`Event::Joined`]; one refused is not): a session
+    /// that has to start afresh (its resume window over) joins it again before anything
+    /// else, a held talk included. One deleted, or no longer the session's to join, is
+    /// forgotten.
     pub fn join(&self, channel: u32, password: Option<&str>) {
         let mut v = json!({"t": "join", "channel": channel});
         if let Some(p) = password {
             v["password"] = json!(p);
         }
-        self.send(v);
+        self.sh.join(channel, &v);
     }
 
     pub fn leave(&self, channel: u32) {
+        self.sh.left(channel);
         self.send(json!({"t": "leave", "channel": channel}));
     }
 
+    /// The channels this session may see now (`hello`'s and `channels`' lists): id and
+    /// name.
+    pub fn channels(&self) -> Vec<(u32, String)> {
+        self.sh.state.lock_ok().channels.clone()
+    }
+
+    /// A channel's latency mode and frame length, ms, as its entry in the channel list
+    /// says (its own, else the site's): a talk into it is coded so. `None` for a channel
+    /// not listed.
+    pub fn channel_latency(&self, channel: u32) -> Option<(Latency, u32)> {
+        let st = self.sh.state.lock_ok();
+        st.channels
+            .iter()
+            .any(|(id, _)| *id == channel)
+            .then(|| st.sound_for(&json!({"channel": channel})))
+    }
+
+    /// A channel's id by its name (as the Site Manager's `GET /api/v1/voice` lists
+    /// talkback channels), once `hello` has come; the first of that name.
+    pub fn channel_id(&self, name: &str) -> Option<u32> {
+        self.sh
+            .state
+            .lock_ok()
+            .channels
+            .iter()
+            .find(|(_, n)| n == name)
+            .map(|(id, _)| *id)
+    }
+
     /// Starts talking to `to` (a channel id, or a [`Target`]): the microphone is sent
-    /// from now on, until [`Client::talk_stop`] or the server ends the talk
-    /// ([`Event::Talk`] off). Through a dead zone the talk goes on: its packets are held
-    /// (`hold_mic_s`) and sent after the reconnect, the talk started again first.
+    /// from now on, in frames of the talk's length (its channel's `frame_ms`, else the
+    /// site's, taken now; the server's `talking` has the last word),
+    /// until [`Client::talk_stop`] or the server ends the talk ([`Event::Talk`] off).
+    /// Through a dead zone the talk goes on: its packets are held (`hold_mic_s`; not on QUIC
+    /// in a `datagram` talk) and sent after the reconnect, the talk started again first (after
+    /// the channels joined, on a fresh session).
     pub fn talk_start(&self, to: impl Into<Target>) {
         let mut v = json!({"t": "talk", "on": true});
         to.into().put(&mut v);
@@ -156,14 +200,21 @@ impl Client {
     }
 
     /// A talk command, in order with the microphone's packets (the outbox), numbered.
-    /// (Under the microphone's lock: no packet of the talk before goes after it.)
+    /// (Under the microphone's lock: no packet of the talk before goes after it.) The
+    /// frame length of its channel (else the site's) now is the talk's: the microphone's
+    /// and the outbox's (its hold and pace), a change during the talk applying from the
+    /// next one.
     fn talk(&self, v: Value) {
         let mut mic = self.sh.mic.lock_ok();
         mic.clear();
+        let (latency, frame_ms) = self.sh.state.lock_ok().sound_for(&v);
+        mic.set_frame_ms(frame_ms);
         let json = v.to_string();
         let mut ob = self.sh.outbox.lock_ok();
+        ob.set_frame_ms(frame_ms);
         let id = ob.new_talk(&json);
         self.sh.state.lock_ok().talk = Some((id, v));
+        self.sh.path.lock_ok().datagram = latency == Latency::Datagram;
         ob.push(Item::Talk { id, json, on: true });
         drop(ob);
         drop(mic);
@@ -176,18 +227,13 @@ impl Client {
     pub fn talk_stop(&self) {
         let mut mic = self.sh.mic.lock_ok();
         let held = self.sh.state.lock_ok().talk.take().map(|(id, _)| id);
-        let outbox = &self.sh.outbox;
+        let sh = &self.sh;
         match held {
-            Some(talk) => mic.finish(|p| {
-                outbox.lock_ok().push(Item::Sound {
-                    talk,
-                    bytes: mic_message(p),
-                })
-            }),
+            Some(talk) => mic.finish(|p| sh.send_mic(talk, p)),
             None => mic.clear(),
         }
         let json = json!({"t": "talk", "on": false}).to_string();
-        outbox.lock_ok().push(Item::Talk {
+        sh.outbox.lock_ok().push(Item::Talk {
             id: held.unwrap_or(0),
             json,
             on: false,
@@ -256,21 +302,33 @@ impl Client {
             ("talk", Some(true)) => self.talk(v),
             ("talk", _) => self.talk_stop(),
             ("ping", _) => {}
+            ("join", _) => match v["channel"].as_u64().and_then(|c| u32::try_from(c).ok()) {
+                Some(c) => self.sh.join(c, &v),
+                None => self.send(v),
+            },
+            ("leave", _) => {
+                if let Some(c) = v["channel"].as_u64().and_then(|c| u32::try_from(c).ok()) {
+                    self.sh.left(c);
+                }
+                self.send(v)
+            }
             _ => self.send(v),
         }
         Ok(())
     }
 
-    /// The microphone: `pcm` mono at `rate` (48000; or 8000, 12000, 16000, 24000), any
-    /// length. Coded and sent in 20 ms frames while talking; dropped otherwise. While the
-    /// link is down the packets are held (`hold_mic_s`, the oldest dropped past it,
-    /// counted in [`Stats`]) and sent when it is back. Call it from the app's recording
-    /// thread as samples come.
+    /// The microphone: `pcm` mono at `rate` (any: 8000, 12000, 16000, 24000 and 48000 are
+    /// coded as they come, another such as 44100 converted to 48 kHz first), any length.
+    /// Coded and sent in frames of the talk's length (20 or 10 ms) while talking;
+    /// dropped otherwise. While the link is down the packets are held (`hold_mic_s`, the
+    /// oldest dropped past it, counted in [`Stats`]) and sent when it is back; on QUIC in a
+    /// `datagram` talk they go as QUIC datagrams (once the server confirmed the talk) and
+    /// are dropped, counted, while the link is down. Call it from the app's recording thread as samples come.
     pub fn push_mic_f32(&self, pcm: &[f32], rate: u32) -> io::Result<()> {
-        if !crate::MIC_RATES.contains(&rate) {
+        if rate == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("microphone at {rate} Hz: give 48000 (or 8000, 12000, 16000, 24000)"),
+                "a microphone at 0 Hz",
             ));
         }
         // (The talk read under the microphone's lock: a talk_stop can't come between.)
@@ -280,20 +338,8 @@ impl Client {
             mic.clear();
             return Ok(());
         };
-        // Holding off (`hold_mic_s` 0) and the link down: counted, not kept.
-        let hold = self.sh.cfg.hold_mic_s > 0 || self.sh.connected.load(Ordering::SeqCst);
-        let outbox = &self.sh.outbox;
-        let r = mic.push(pcm, rate, |p| {
-            let mut ob = outbox.lock_ok();
-            if hold {
-                ob.push(Item::Sound {
-                    talk,
-                    bytes: mic_message(p),
-                });
-            } else {
-                ob.drop_one();
-            }
-        });
+        let sh = &self.sh;
+        let r = mic.push(pcm, rate, |p| sh.send_mic(talk, p));
         drop(mic);
         self.sh.out_ready.notify_one();
         r
@@ -355,9 +401,9 @@ impl Client {
     }
 
     pub fn stats(&self) -> Stats {
-        let (transport, talking) = {
+        let (transport, talking, latency, frame_ms) = {
             let st = self.sh.state.lock_ok();
-            (st.transport, st.talk.is_some())
+            (st.transport, st.talk.is_some(), st.latency, st.frame_ms)
         };
         let s = self.sh.speaker.lock_ok().stats();
         let (mic_held, mic_dropped) = {
@@ -378,6 +424,10 @@ impl Client {
             late: s.late,
             duplicates: s.duplicates,
             dropped: s.dropped,
+            latency,
+            frame_ms,
+            datagrams_out: self.sh.datagrams_out.load(Ordering::Relaxed),
+            datagrams_in: self.sh.datagrams_in.load(Ordering::Relaxed),
         }
     }
 

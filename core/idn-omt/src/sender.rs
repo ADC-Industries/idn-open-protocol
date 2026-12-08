@@ -319,27 +319,21 @@ fn queue(c: &Conn, b: Arc<Vec<u8>>) {
 fn accept_loop(listener: TcpListener, sh: &Arc<Shared>) {
     let mut refused = idn_open_protocol::log::Throttle::new(Duration::from_secs(10));
     while !sh.stop.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((s, from)) => {
-                let _ = s.set_nonblocking(false);
-                let _ = s.set_nodelay(true);
-                if let Err(e) = start_conn(s, sh) {
-                    // Said here (OMT has no word for a refusal: the receiver sees only its
-                    // connection closed; lab 488-B), at most once each 10 s.
-                    refused.log(
-                        &format!(
-                            "OMT {}: a receiver at {} refused: {e}",
-                            sh.cfg.name,
-                            from.ip()
-                        ),
-                        "refused",
-                    );
-                }
+        if let Some((s, from)) = idn_common::net::accept_or_wait(&listener) {
+            let _ = s.set_nonblocking(false);
+            let _ = s.set_nodelay(true);
+            if let Err(e) = start_conn(s, sh) {
+                // Said here (OMT has no word for a refusal: the receiver sees only its
+                // connection closed; lab 488-B), at most once each 10 s.
+                refused.log(
+                    &format!(
+                        "OMT {}: a receiver at {} refused: {e}",
+                        sh.cfg.name,
+                        from.ip()
+                    ),
+                    "refused",
+                );
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(200)),
         }
     }
     refused.flush();

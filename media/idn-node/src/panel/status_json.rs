@@ -186,6 +186,7 @@ impl State {
                 screens: capture("screens"),
                 webcams: capture("webcams"),
             },
+            link: self.core.link_status(),
             sitelink: ps::SiteLink {
                 mode: sitelink("mode"),
                 address: sitelink("address"),

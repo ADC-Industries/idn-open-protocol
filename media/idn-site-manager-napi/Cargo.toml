@@ -19,8 +19,8 @@ doctest = false
 idn-site-manager = { path = "../idn-site-manager" }
 # The link's WebSocket path.
 idn-link = { path = "../../core/idn-link" }
-idn-common = { path = "../../core/idn-common" }
-idn-open-protocol = { path = "../../core/idn-open-protocol" }
+idn-common = { path = "../../core/idn-common", features = ["tokio"] }
+idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["axum"] }
 # `valid_public`, the check on a forwarded QUIC address.
 idn-nat = { path = "../../core/idn-nat" }
 # napi-rs 3 (Node-API 8: every Node.js from 16 has it). `async` runs

@@ -50,6 +50,8 @@ export interface HelloMessage {
   events_reset: boolean;
   window: number;
   version: string;
+  /** The machine versions this Site Manager works with (sidecar §SC.3.5). */
+  compat: { engine: string; min: string; max: string };
   revocations_applied: boolean;
 }
 

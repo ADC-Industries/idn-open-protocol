@@ -7,119 +7,39 @@
 //!   frame cut short, ends the connection. Kinds other than 0 and 1 are skipped.
 //! - **Sound** (the WebSocket's binary messages, and the link's kind-1 payloads): from the
 //!   client a `1` and the Opus packet; to it a 13-byte header (kind, talker, channel, seq;
-//!   little-endian) and the packet (VOICE-CLIENT.md §7).
+//!   little-endian) and the packet (VOICE-CLIENT.md §7). Both in idn_voice_audio::frame
+//!   ([`AudioFrame`], `uplink`), shared with the Voice programs.
+//! - **Uplink datagrams** (a `datagram` site on QUIC): a `2`, the talk start's number `n`
+//!   and the packet's `seq` in the talk (u32 little-endian each), then the Opus packet
+//!   (VOICE-CLIENT.md §12). From the server a datagram is a sound message as above.
 
+pub use idn_voice_audio::AudioFrame;
 use std::io;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncWrite;
 
-/// A link frame's length (its kind byte and payload) at most: 64 KiB.
-pub const MAX_FRAME: usize = 64 * 1024;
-/// A frame or WebSocket message from the server at most (its JSON answers).
-pub const MAX_FROM_SERVER: usize = 4 * 1024 * 1024;
+pub(crate) use idn_voice_audio::link::{KIND_JSON, KIND_SOUND, read_frame};
+pub use idn_voice_audio::link::{MAX_FRAME, MAX_FROM_SERVER};
 /// An Opus packet the server takes at most.
 pub const MAX_PACKET: usize = 4_000;
 
-pub(crate) const KIND_JSON: u8 = 0;
-pub(crate) const KIND_SOUND: u8 = 1;
-
-/// A link frame, ready to write.
-pub(crate) fn link_frame(kind: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
-    let len = payload.len() + 1;
-    if len > MAX_FRAME {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("a link frame of {len} bytes (at most {MAX_FRAME})"),
-        ));
-    }
-    let mut b = Vec::with_capacity(4 + len);
-    b.extend_from_slice(&(len as u32).to_le_bytes());
-    b.push(kind);
-    b.extend_from_slice(payload);
-    Ok(b)
-}
-
-/// Writes one link frame.
+/// Writes one link frame to the server.
 pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
     w: &mut W,
     kind: u8,
     payload: &[u8],
 ) -> io::Result<()> {
-    w.write_all(&link_frame(kind, payload)?).await
+    idn_voice_audio::link::write_frame(w, kind, payload, MAX_FRAME).await
 }
 
-/// Reads one link frame: (kind, payload); `None` where the stream ended between frames.
-pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
-    r: &mut R,
-    max: usize,
-) -> io::Result<Option<(u8, Vec<u8>)>> {
-    let mut len = [0u8; 4];
-    // The first byte alone: an end there is a clean end, anywhere else a cut frame.
-    match r.read(&mut len[..1]).await? {
-        0 => return Ok(None),
-        _ => r.read_exact(&mut len[1..]).await?,
-    };
-    let len = u32::from_le_bytes(len) as usize;
-    if len == 0 || len > max {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("a link frame of {len} bytes (1 to {max})"),
-        ));
-    }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body).await?;
-    let kind = body[0];
-    body.remove(0);
-    Ok(Some((kind, body)))
-}
-
-/// The microphone's packet as the server takes it: a `1`, then the packet.
-pub(crate) fn mic_message(packet: &[u8]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(1 + packet.len());
-    b.push(1);
+/// The microphone's packet as a QUIC datagram: a `2`, the talk start's number `n`, the
+/// packet's number in that talk `seq` (both u32 little-endian), then the packet.
+pub(crate) fn datagram_message(n: u32, seq: u32, packet: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(9 + packet.len());
+    b.push(2);
+    b.extend_from_slice(&n.to_le_bytes());
+    b.extend_from_slice(&seq.to_le_bytes());
     b.extend_from_slice(packet);
     b
-}
-
-/// One sound frame from the server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AudioFrame<'a> {
-    /// 1 talk, 2 replay, 3 IEM (stereo).
-    pub kind: u8,
-    /// The talking session (0 for a replay).
-    pub talker: u32,
-    /// The channel (0 for a call or instant talk).
-    pub channel: u32,
-    /// The talker's packet number.
-    pub seq: u32,
-    pub packet: &'a [u8],
-}
-
-impl<'a> AudioFrame<'a> {
-    /// A frame read; `None` for one too short or of an unknown kind.
-    pub fn parse(b: &'a [u8]) -> Option<AudioFrame<'a>> {
-        if b.len() < 13 || !(1..=3).contains(&b[0]) {
-            return None;
-        }
-        let u = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-        Some(AudioFrame {
-            kind: b[0],
-            talker: u(1),
-            channel: u(5),
-            seq: u(9),
-            packet: &b[13..],
-        })
-    }
-
-    /// As the server writes it (the tests' fake server).
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(13 + self.packet.len());
-        b.push(self.kind);
-        b.extend_from_slice(&self.talker.to_le_bytes());
-        b.extend_from_slice(&self.channel.to_le_bytes());
-        b.extend_from_slice(&self.seq.to_le_bytes());
-        b.extend_from_slice(self.packet);
-        b
-    }
 }
 
 #[cfg(test)]
@@ -148,8 +68,10 @@ mod tests {
         );
         assert_eq!(read_frame(&mut r, MAX_FRAME).await.unwrap(), None);
         // The largest frame passes; one byte more doesn't, either way.
-        assert!(link_frame(KIND_SOUND, &vec![0; MAX_FRAME - 1]).is_ok());
-        assert!(link_frame(KIND_SOUND, &vec![0; MAX_FRAME]).is_err());
+        assert!(
+            idn_voice_audio::link::frame(KIND_SOUND, &vec![0; MAX_FRAME - 1], MAX_FRAME).is_ok()
+        );
+        assert!(idn_voice_audio::link::frame(KIND_SOUND, &vec![0; MAX_FRAME], MAX_FRAME).is_err());
         let big = ((MAX_FRAME + 1) as u32).to_le_bytes();
         assert!(read_frame(&mut &big[..], MAX_FRAME).await.is_err());
         assert!(
@@ -163,21 +85,10 @@ mod tests {
     }
 
     #[test]
-    fn sound_frames_read_as_the_server_writes_them() {
-        let f = AudioFrame {
-            kind: 1,
-            talker: 17,
-            channel: 3,
-            seq: 0x0102_0304,
-            packet: &[9, 8, 7],
-        };
-        let b = f.to_bytes();
-        assert_eq!(&b[..13], &[1, 17, 0, 0, 0, 3, 0, 0, 0, 4, 3, 2, 1]);
-        assert_eq!(AudioFrame::parse(&b), Some(f));
-        assert_eq!(AudioFrame::parse(&b[..12]), None);
-        let mut other = b.clone();
-        other[0] = 4;
-        assert_eq!(AudioFrame::parse(&other), None);
-        assert_eq!(mic_message(&[5, 6]), [1, 5, 6]);
+    fn datagrams_carry_the_talk_start_and_the_packet_s_number() {
+        assert_eq!(
+            datagram_message(7, 0x0102_0304, &[5, 6]),
+            [2, 7, 0, 0, 0, 4, 3, 2, 1, 5, 6]
+        );
     }
 }

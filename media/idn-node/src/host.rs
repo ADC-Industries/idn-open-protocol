@@ -294,11 +294,22 @@ async fn serve_with(
     // The site link to another location and AES67 streams run here, with the service
     // (idn-remote.md X.12.1, idn-node.md §N.14.5): up at boot, no one logged in.
     let link_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // The site link reaches the main site on the machine link, through this relay
+    // (idn-node.md §N.14.2).
+    // Direct links to sources on other machines of the site (idn-link.md §L.4.6).
+    // (Every Node: one on the site's LAN, with no link, takes offers for its sources.)
+    crate::link::direct::start(link.as_ref().map(|l| l.handle()));
+    let relay = link.as_ref().and_then(|l| {
+        crate::link::site_relay::SiteLinkRelay::start(l.handle())
+            .inspect_err(|e| core.log(&format!("the site link's relay didn't start: {e}")))
+            .ok()
+    });
     let link_thread = {
         let (core, stop, endpoint) = (core.clone(), link_stop.clone(), place.endpoint.clone());
+        let relay_at = relay.as_ref().map(|r| (r.addr, r.token.clone()));
         std::thread::Builder::new()
             .name("idn-node-services".into())
-            .spawn(move || node_services(core, stop, endpoint))?
+            .spawn(move || node_services(core, stop, endpoint, relay_at))?
     };
     let stopped = async {
         match stop {
@@ -354,7 +365,12 @@ async fn serve_with(
 
 /// Runs the services the Node runs itself (the site link, AES67 streams, its routers)
 /// until `stop`, reporting how each is doing.
-fn node_services(core: Arc<NodeCore>, stop: Arc<std::sync::atomic::AtomicBool>, endpoint: String) {
+fn node_services(
+    core: Arc<NodeCore>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    endpoint: String,
+    relay: Option<(std::net::SocketAddr, String)>,
+) {
     use crate::supervisor::Supervisor;
     use idn_open_protocol::node::bridges::Runs;
     use std::collections::BTreeMap;
@@ -372,6 +388,15 @@ fn node_services(core: Arc<NodeCore>, stop: Arc<std::sync::atomic::AtomicBool>, 
         // This machine, for a restore of its Site Manager (F6-4).
         .env("IDN_SITE_HOST_SPKI", &core.device_spki_hex())
         .env("IDN_SITE_HOST_NAME", &core.settings().name)
+        // The site link's way to the main site: this Node's relay (idn-node.md §N.14.2).
+        .env(
+            "IDN_SITE_LINK_RELAY",
+            &relay.as_ref().map(|(a, _)| a.to_string()).unwrap_or_default(),
+        )
+        .env(
+            "IDN_SITE_LINK_TOKEN",
+            relay.as_ref().map_or("", |(_, t)| t.as_str()),
+        )
         .log_to(move |args, l| {
             let t = log_titles
                 .lock_ok()
@@ -769,8 +794,8 @@ pub fn start(cfg: Config) -> std::io::Result<Handle> {
         ));
     }
     if let Some(d) = cfg.programs_dir.clone()
-        && !idn_common::supervisor::set_programs_dir(d.clone())
-        && idn_common::supervisor::programs_dir().as_ref() != Some(&d)
+        && !idn_common::paths::set_programs_dir(d.clone())
+        && idn_common::paths::programs_dir().as_ref() != Some(&d)
     {
         return Err(std::io::Error::other(
             "IDN's programs folder is already set to another in this process",

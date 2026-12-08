@@ -67,7 +67,7 @@ pub struct Streams {
     /// `[[service]]`: name → loopback target, as the settings last said.
     configured: Mutex<HashMap<String, SocketAddr>>,
     /// A host's own services, kept across settings changes.
-    handlers: Mutex<HashMap<String, Handler>>,
+    handlers: Mutex<HashMap<String, (stream::Class, Handler)>>,
 }
 
 impl Default for Streams {
@@ -164,10 +164,12 @@ impl Streams {
     }
 
     /// A host's own service: each stream the site opens to `name` goes to `handler`
-    /// (before a `[[service]]` of the same name). Replaces one served under that name.
+    /// (before a `[[service]]` of the same name). Replaces one served under that name. Its
+    /// side of each stream is sent in `class` (or the class the opener asked for).
     pub fn serve(
         &self,
         name: &str,
+        class: stream::Class,
         handler: impl Fn(Incoming) + std::marker::Send + Sync + 'static,
     ) -> io::Result<()> {
         if !wire::valid_kind(name) || name.starts_with("idn.") {
@@ -177,7 +179,7 @@ impl Streams {
         }
         self.handlers
             .lock_ok()
-            .insert(name.to_owned(), Arc::new(handler));
+            .insert(name.to_owned(), (class, Arc::new(handler)));
         Ok(())
     }
 
@@ -215,9 +217,11 @@ impl Streams {
             stream::refuse(s, wire::ST_REFUSED, stream::TOO_MANY).await;
             return;
         };
+        let asked = stream::class_in(&payload);
         let handler = self.handlers.lock_ok().get(&service).cloned();
-        if let Some(h) = handler {
-            if let Ok(st) = stream::accept(s, r, Some(self.idle()), Some(slot)).await {
+        if let Some((theirs, h)) = handler {
+            let class = asked.unwrap_or(theirs);
+            if let Ok(st) = stream::accept(s, r, Some(self.idle()), Some(slot), class).await {
                 say(&format!("{service}{from} opened (in-process)"));
                 h(Incoming {
                     service,
@@ -249,7 +253,8 @@ impl Streams {
             }
         };
         let _ = tcp.set_nodelay(true);
-        let Ok(mut st) = stream::accept(s, r, Some(self.idle()), Some(slot)).await else {
+        let class = asked.unwrap_or_default();
+        let Ok(mut st) = stream::accept(s, r, Some(self.idle()), Some(slot), class).await else {
             return;
         };
         say(&format!("{service}{from} opened (to {target})"));
@@ -269,8 +274,9 @@ fn ended(service: &str, r: io::Result<(u64, u64)>) {
 impl LinkClient {
     /// Opens a site service over the link (idn-link.md §L.9.3): the stream once the Site
     /// Manager answered; `NotConnected` while the link is down, `PermissionDenied` when
-    /// refused (not allowed, too many streams), `NotFound` for no such service.
-    pub async fn open_stream(&self, service: &str) -> io::Result<LinkStream> {
+    /// refused (not allowed, too many streams), `NotFound` for no such service. Both sides
+    /// send in `class`.
+    pub async fn open_stream(&self, service: &str, class: stream::Class) -> io::Result<LinkStream> {
         let link = self
             .link_now()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "not connected"))?;
@@ -288,6 +294,7 @@ impl LinkClient {
             &serde_json::json!({}),
             Some(streams.idle()),
             Some(slot),
+            class,
         )
         .await;
         match &r {
@@ -348,7 +355,7 @@ async fn forward(node: LinkClient, listen: SocketAddr, service: String, stop: Ar
         let service = service.clone();
         tokio::spawn(async move {
             // (Refused or unreachable: the connection is closed, as a server that isn't there.)
-            if let Ok(mut st) = node.open_stream(&service).await {
+            if let Ok(mut st) = node.open_stream(&service, stream::Class::Normal).await {
                 let r = stream::splice(&mut st, &mut tcp).await;
                 ended(&service, r);
             }
@@ -364,7 +371,7 @@ pub async fn websocket(
     ws: axum::extract::WebSocketUpgrade,
 ) -> axum::response::Response {
     use axum::http::StatusCode;
-    let mut st = match node.open_stream(&service).await {
+    let mut st = match node.open_stream(&service, stream::Class::Normal).await {
         Ok(s) => s,
         Err(e) => {
             let code = match e.kind() {

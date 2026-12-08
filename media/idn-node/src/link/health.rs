@@ -20,8 +20,7 @@ use std::time::{Duration, Instant};
 /// newer run has started (new settings stop one and start the next). One Node per
 /// process.
 type Latest = (u64, BTreeMap<String, (serde_json::Value, i64)>);
-static LATEST: Mutex<Latest> =
-    Mutex::new((0, BTreeMap::new()));
+static LATEST: Mutex<Latest> = Mutex::new((0, BTreeMap::new()));
 
 /// The runs started so far.
 static RUNS: AtomicU64 = AtomicU64::new(0);
@@ -34,14 +33,17 @@ pub fn report_element() -> Option<Element> {
     if g.1.is_empty() {
         return None;
     }
-    Some(g.1.iter().fold(Element::new("health"), |e, (name, (v, at))| {
-        e.with_child(
-            Element::new("value")
-                .with_attr("name", name)
-                .with_attr("value", &v.to_string())
-                .with_attr("time_ms", &at.to_string()),
-        )
-    }))
+    Some(
+        g.1.iter()
+            .fold(Element::new("health"), |e, (name, (v, at))| {
+                e.with_child(
+                    Element::new("value")
+                        .with_attr("name", name)
+                        .with_attr("value", &v.to_string())
+                        .with_attr("time_ms", &at.to_string()),
+                )
+            }),
+    )
 }
 
 /// Notes the values `run` sent now (none once a newer run has started).
@@ -105,7 +107,8 @@ fn readings(node: LinkClient, cfg: HealthConfig, stop: Arc<AtomicBool>, run: u64
     let me = sysinfo::get_current_pid().ok();
     sys.refresh_cpu_usage();
     loop {
-        if crate::link::modules::wait_or_stop(&stop, every.min(Duration::from_secs(60))) || node.stopped()
+        if crate::link::modules::wait_or_stop(&stop, every.min(Duration::from_secs(60)))
+            || node.stopped()
         {
             return;
         }
@@ -333,7 +336,7 @@ fn quiet(cmd: &str, args: &[&str]) -> Option<std::process::Output> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        c.creation_flags(idn_common::supervisor::CREATE_NO_WINDOW);
     }
     c.output_within(std::time::Duration::from_secs(10)).ok()
 }
@@ -426,7 +429,10 @@ mod tests {
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].attr("name"), Some("health/cpu_percent"));
         assert_eq!(v[0].attr("value"), Some("12.5"));
-        assert!(v[0].attr("time_ms").is_some_and(|t| t.parse::<i64>().unwrap() > 0));
+        assert!(
+            v[0].attr("time_ms")
+                .is_some_and(|t| t.parse::<i64>().unwrap() > 0)
+        );
         LATEST.lock_ok().1.clear();
         assert!(report_element().is_none());
     }

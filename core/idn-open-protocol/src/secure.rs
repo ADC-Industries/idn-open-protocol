@@ -289,50 +289,11 @@ impl SiteKey {
     }
 }
 
-/// The TLS crypto provider every IDN connection and client uses: ring, with
-/// ChaCha20-Poly1305 first on CPUs without AES instructions (§E.11.4; x86-64 and 64-bit
-/// ARM have them). Made once.
-pub fn crypto_provider() -> Arc<CryptoProvider> {
-    static P: std::sync::OnceLock<Arc<CryptoProvider>> = std::sync::OnceLock::new();
-    P.get_or_init(|| {
-        let mut p = rustls::crypto::ring::default_provider();
-        if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-            p.cipher_suites
-                .sort_by_key(|s| s.suite() != rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
-        }
-        Arc::new(p)
-    })
-    .clone()
-}
-
-/// The signature checks of a certificate verifier that takes Ed25519 over TLS 1.3 only
-/// (every IDN connection's): TLS 1.2 refused, TLS 1.3 checked with the algorithms at
-/// `self.FIELD` (`ed25519_tls13_signatures!(algs)` inside the `impl`). One copy of the
-/// three methods each verifier had written out.
-macro_rules! ed25519_tls13_signatures {
-    ($($algs:ident).+) => {
-        fn verify_tls12_signature(
-            &self,
-            _: &[u8],
-            _: &::rustls::pki_types::CertificateDer<'_>,
-            _: &::rustls::DigitallySignedStruct,
-        ) -> Result<::rustls::client::danger::HandshakeSignatureValid, ::rustls::Error> {
-            Err(::rustls::Error::General("TLS 1.2 is not used".into()))
-        }
-        fn verify_tls13_signature(
-            &self,
-            m: &[u8],
-            c: &::rustls::pki_types::CertificateDer<'_>,
-            d: &::rustls::DigitallySignedStruct,
-        ) -> Result<::rustls::client::danger::HandshakeSignatureValid, ::rustls::Error> {
-            ::rustls::crypto::verify_tls13_signature(m, c, d, &self.$($algs).+)
-        }
-        fn supported_verify_schemes(&self) -> Vec<::rustls::SignatureScheme> {
-            vec![::rustls::SignatureScheme::ED25519]
-        }
-    };
-}
-pub(crate) use ed25519_tls13_signatures;
+/// The TLS crypto provider every IDN connection and client uses (idn-pin's, shared with
+/// the phone libraries).
+pub use idn_pin::crypto_provider;
+/// The Ed25519, TLS 1.3 only signature checks of IDN's certificate verifiers.
+pub(crate) use idn_pin::ed25519_tls13_signatures;
 
 #[cfg(test)]
 mod tests;

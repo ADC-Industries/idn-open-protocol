@@ -1,56 +1,6 @@
 use super::*;
 
 #[test]
-fn site_handshakes_are_capped_per_address_and_in_all() {
-    let busy = Arc::new(AtomicUsize::new(0));
-    let per: Arc<Mutex<BTreeMap<std::net::IpAddr, usize>>> = Arc::default();
-    let a: std::net::IpAddr = "203.0.113.7".parse().unwrap();
-    let held: Vec<_> = (0..SITE_HANDSHAKES_PER_ADDRESS)
-        .map(|_| SiteHandshake::start(&busy, &per, a).expect("within the cap"))
-        .collect();
-    assert!(
-        SiteHandshake::start(&busy, &per, a).is_none(),
-        "one address, one too many"
-    );
-    let others: Vec<_> = (0..MAX_HANDSHAKES - SITE_HANDSHAKES_PER_ADDRESS)
-        .map(|i| {
-            let ip = std::net::IpAddr::from([198, 51, 100, i as u8]);
-            SiteHandshake::start(&busy, &per, ip).expect("within the total")
-        })
-        .collect();
-    let late: std::net::IpAddr = "192.0.2.1".parse().unwrap();
-    assert!(
-        SiteHandshake::start(&busy, &per, late).is_none(),
-        "the total is full"
-    );
-    drop(held);
-    drop(others);
-    assert_eq!(busy.load(Ordering::Relaxed), 0);
-    assert!(per.lock_ok().is_empty());
-    assert!(SiteHandshake::start(&busy, &per, a).is_some(), "free again");
-}
-
-#[test]
-fn relayed_trust_connections_are_capped_per_address_and_in_all() {
-    let a: std::net::IpAddr = "203.0.113.7".parse().unwrap();
-    let held: Vec<Relaying> = (0..RELAYS_PER_ADDRESS)
-        .map(|_| Relaying::take(a).expect("within the cap"))
-        .collect();
-    assert!(Relaying::take(a).is_none(), "one address can't take more");
-    let others: Vec<Relaying> = (0..)
-        .map_while(|i: u32| Relaying::take(std::net::IpAddr::from([198, 51, 100, i as u8])))
-        .collect();
-    assert_eq!(
-        held.len() + others.len(),
-        RELAYS,
-        "nor all of them together"
-    );
-    drop(held);
-    drop(others);
-    assert!(Relaying::take(a).is_some(), "free again once they end");
-}
-
-#[test]
 fn the_nodes_refusal_reads_plainly() {
     let e = quinn::ConnectionError::TransportError(quinn_proto::TransportError {
         code: quinn::TransportErrorCode::crypto(80),
@@ -270,22 +220,4 @@ fn per_frame_streams_abandon_a_late_frame_and_deliver_the_rest() {
         "the late frame never arrives, the others in order"
     );
     assert_eq!(media.abandoned(), 1);
-}
-
-/// A relayed hello never carries what its sender said of where it came from: without the
-/// gateway's site credentials the `relayed_*` attributes are removed, and nothing else
-/// is (§E.10.10).
-#[test]
-fn a_relayed_hello_loses_the_senders_relayed_address() {
-    let sent = crate::xml::parse(
-        r#"<idn_trust version="2" relayed_from="198.51.100.9" relayed_sig="AAAA"/>"#,
-    )
-    .unwrap();
-    let from: std::net::IpAddr = "203.0.113.7".parse().unwrap();
-    let relayed = site::relayed_hello(&sent, None, from);
-    assert_eq!(relayed.name, "idn_trust");
-    assert_eq!(relayed.attr("version"), Some("2"));
-    for k in crate::trust::proto::RELAYED_ATTRS {
-        assert_eq!(relayed.attr(k), None, "{k}");
-    }
 }

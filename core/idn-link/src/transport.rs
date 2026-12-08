@@ -6,15 +6,13 @@
 
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
-use idn_common::sync::LockOk as _;
 use rustls::pki_types::{CertificateDer, ServerName};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
-use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use tokio::sync::mpsc;
 
 /// One half of a stream.
 pub type Send = Box<dyn SendHalf>;
@@ -22,8 +20,8 @@ pub type Send = Box<dyn SendHalf>;
 /// A stream's sending half: its bytes, and its priority on the link.
 pub trait SendHalf: AsyncWrite + std::marker::Send + Unpin {
     /// This stream's priority among the link's (QUIC: higher goes first, 0 by default;
-    /// file streams are sent below the rest, idn-link.md §L.9.2). Nothing on the
-    /// WebSocket: yamux has no priorities.
+    /// file streams are sent below the rest, idn-link.md §L.9.2). On the WebSocket its
+    /// class in the session's priority writer ([`idn_open_protocol::mux::Class`]).
     fn set_priority(&self, _priority: i32) {}
 }
 
@@ -160,6 +158,19 @@ fn quic_keep_alive(idle: Duration) -> Duration {
     (idle / 3).max(Duration::from_secs(1))
 }
 
+/// The door's settings for the machine link: its keep-alive, and an idle timeout at least
+/// the link's (each client sends its own; the shorter holds, so a service that wants a
+/// longer one raises `idle_timeout` without changing the machines').
+pub fn door_limits() -> idn_nat::door::DoorLimits {
+    let idle = quic_idle();
+    let d = idn_nat::door::DoorLimits::default();
+    idn_nat::door::DoorLimits {
+        keep_alive: quic_keep_alive(idle),
+        idle_timeout: d.idle_timeout.max(idle),
+        ..d
+    }
+}
+
 fn quic_transport() -> Arc<quinn::TransportConfig> {
     let idle = quic_idle();
     let mut t = quinn::TransportConfig::default();
@@ -245,156 +256,72 @@ fn quic_link(conn: quinn::Connection, ep: Option<quinn::Endpoint>) -> Link {
     }
 }
 
-/// The Site Manager's QUIC side.
+/// The Site Manager's QUIC side: the machine link's service on the site's door
+/// (idn-nat.md §NAT.6), whose socket STUN and hole punching share (idn-link.md §L.4.4).
 pub struct QuicServer {
-    endpoint: quinn::Endpoint,
-    /// Its socket, shared with STUN and hole punching (idn-link.md §L.4.4).
-    socket: Arc<idn_nat::punch::SharedUdp>,
-    /// Links whose handshake finished, from the accepting task (started on first use).
-    links: tokio::sync::Mutex<Option<mpsc::Receiver<Link>>>,
+    door: Arc<idn_nat::door::Door>,
+    /// Links whose handshake finished.
+    links: tokio::sync::Mutex<mpsc::Receiver<idn_nat::door::Arrival>>,
 }
 
-/// Handshakes at once, in all and from one address: each went in turn, 10 s each, so one
-/// slow or silent client held every machine's link up.
-const MAX_HANDSHAKES: usize = 64;
-const HANDSHAKES_PER_ADDRESS: usize = 8;
-
-/// A handshake counted until it ends.
-struct Handshaking {
-    busy: Arc<std::sync::Mutex<(usize, std::collections::HashMap<std::net::IpAddr, usize>)>>,
-    ip: std::net::IpAddr,
-}
-
-impl Handshaking {
-    fn start(
-        busy: &Arc<std::sync::Mutex<(usize, std::collections::HashMap<std::net::IpAddr, usize>)>>,
-        ip: std::net::IpAddr,
-    ) -> Option<Handshaking> {
-        let mut b = busy.lock_ok();
-        let mine = b.1.get(&ip).copied().unwrap_or(0);
-        if b.0 >= MAX_HANDSHAKES || mine >= HANDSHAKES_PER_ADDRESS {
-            return None;
-        }
-        b.0 += 1;
-        b.1.insert(ip, mine + 1);
-        Some(Handshaking {
-            busy: busy.clone(),
-            ip,
-        })
-    }
-}
-
-impl Drop for Handshaking {
-    fn drop(&mut self) {
-        let mut b = self.busy.lock_ok();
-        b.0 -= 1;
-        if let Some(n) = b.1.get_mut(&self.ip) {
-            *n -= 1;
-            if *n == 0 {
-                b.1.remove(&self.ip);
-            }
-        }
-    }
-}
+/// What a machine link may hold once it is known to be one: its streams (no one-way
+/// ones), and bytes ahead each way (quinn's own defaults are unbounded).
+const LINK_LIMITS: idn_nat::door::Limits = idn_nat::door::Limits {
+    idle_timeout: None,
+    bi_streams: 256,
+    uni_streams: 0,
+    receive_window: 32 << 20,
+    send_window: 32 << 20,
+};
 
 impl QuicServer {
-    /// Listens on UDP `addr`.
-    pub fn bind(addr: SocketAddr, tls: rustls::ServerConfig) -> io::Result<QuicServer> {
-        let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(err)?,
-        ));
-        cfg.transport_config(quic_transport());
-        // The socket bound here and wrapped, so STUN and punching use the very port QUIC
-        // answers on (quinn's `Endpoint::server` would bind one of its own).
-        let socket = Arc::new(idn_nat::punch::SharedUdp::new(std::net::UdpSocket::bind(addr)?)?);
-        let endpoint = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
-            Some(cfg),
-            socket.clone(),
-            Arc::new(quinn::TokioRuntime),
-        )?;
-        Ok(QuicServer {
-            endpoint,
-            socket,
-            links: tokio::sync::Mutex::new(None),
-        })
+    /// The machine link on `door`, with the TLS `tls` gives for each connection (a
+    /// renewed certificate counts from the next).
+    pub fn on_door(
+        door: Arc<idn_nat::door::Door>,
+        tls: impl Fn() -> io::Result<idn_nat::door::ServiceTls> + std::marker::Send + Sync + 'static,
+    ) -> QuicServer {
+        let links = door.add(idn_nat::door::Service {
+            name: "machine link",
+            tls: Box::new(tls),
+            limits: Box::new(|| LINK_LIMITS),
+        });
+        QuicServer {
+            door,
+            links: tokio::sync::Mutex::new(links),
+        }
     }
 
-    /// The address the QUIC socket is bound to.
+    /// The address the door's socket is bound to.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.endpoint.local_addr()
+        self.door.local_addr()
     }
 
-    /// The QUIC socket's address as `server` (a STUN server) sees it.
+    /// The door's address as `server` (a STUN server) sees it.
     pub async fn public_addr(
         &self,
         server: SocketAddr,
         timeout: Duration,
     ) -> io::Result<SocketAddr> {
-        self.socket.stun(server, timeout).await
+        self.door.public_addr(server, timeout).await
     }
 
-    /// Sends hole-punching packets to `to` from the QUIC socket for `window`.
+    /// Sends hole-punching packets to `to` from the door's socket for `window`.
     pub fn punch(&self, to: SocketAddr, window: Duration) {
-        let o = idn_nat::PunchOptions {
-            window,
-            ..Default::default()
-        };
-        self.socket.punch(to, &o);
+        self.door.punch(to, window);
     }
 
-    /// The next link; `None` once closed. Handshakes that fail are skipped (logged); they
-    /// run side by side, within [`MAX_HANDSHAKES`] and [`HANDSHAKES_PER_ADDRESS`].
+    /// The next link; `None` once the door closed. (TLS proved who the machine is, or
+    /// its token will inside: no longer counted against the door's handshakes.)
     pub async fn accept(&self) -> Option<Link> {
-        let mut links = self.links.lock().await;
-        if links.is_none() {
-            let (tx, rx) = mpsc::channel(64);
-            tokio::spawn(accepting(self.endpoint.clone(), tx));
-            *links = Some(rx);
-        }
-        links.as_mut()?.recv().await
+        let a = self.links.lock().await.recv().await?;
+        drop(a.counted);
+        Some(quic_link(a.conn, None))
     }
 
-    /// Closes the endpoint: every link on it, and no more accepted.
+    /// Closes the door: every link on it, and no more accepted.
     pub fn close(&self) {
-        self.endpoint.close(0u32.into(), b"closed");
-    }
-}
-
-/// Takes connections on `ep`, each one's handshake on a task of its own, the links made
-/// sent on `tx`; ends when the endpoint closes or nobody takes links any more.
-async fn accepting(ep: quinn::Endpoint, tx: mpsc::Sender<Link>) {
-    let busy = Arc::new(std::sync::Mutex::new((
-        0usize,
-        std::collections::HashMap::new(),
-    )));
-    while let Some(incoming) = ep.accept().await {
-        if tx.is_closed() {
-            return;
-        }
-        // From the internet: the address proven first (a Retry), so forged sources cost
-        // a packet each.
-        if !incoming.remote_address_validated() && incoming.may_retry() {
-            let _ = incoming.retry();
-            continue;
-        }
-        let Some(counted) = Handshaking::start(&busy, incoming.remote_address().ip()) else {
-            incoming.refuse();
-            continue;
-        };
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let _counted = counted;
-            match tokio::time::timeout(CONNECT_TIMEOUT, async { incoming.await }).await {
-                Ok(Ok(c)) => {
-                    let _ = tx.send(quic_link(c, None)).await;
-                }
-                Ok(Err(e)) => {
-                    idn_open_protocol::log::log(&format!("link: QUIC handshake: {e}"))
-                }
-                Err(_) => {}
-            }
-        });
+        self.door.close();
     }
 }
 
@@ -507,7 +434,10 @@ fn web_tls() -> io::Result<rustls::ClientConfig> {
 fn ws_host_port(rest: &str, secure: bool) -> (String, u16) {
     let host_port = rest.split(['/', '?', '#']).next().unwrap_or(rest);
     let (host, port) = idn_common::net::split_host(host_port);
-    (host.to_owned(), port.unwrap_or(if secure { 443 } else { 80 }))
+    (
+        host.to_owned(),
+        port.unwrap_or(if secure { 443 } else { 80 }),
+    )
 }
 
 /// Connects a WebSocket link to `url` (`wss://host[:port]/idn/link`, or `ws://` on a
@@ -524,6 +454,7 @@ pub async fn connect_ws(url: &str, tls: rustls::ClientConfig) -> io::Result<Link
     let work = async {
         let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
         let _ = tcp.set_nodelay(true);
+        idn_open_protocol::mux::limit_unsent(&tcp);
         let mut req =
             tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(url)
                 .map_err(err)?;
@@ -568,18 +499,45 @@ pub async fn connect_ws(url: &str, tls: rustls::ClientConfig) -> io::Result<Link
 trait AsyncReadWrite: AsyncRead + AsyncWrite + std::marker::Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + std::marker::Send + Unpin> AsyncReadWrite for T {}
 
-/// How long the yamux session's close may take (its last frames sent and flushed) before
-/// the link counts as ended all the same.
-const MUX_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// yamux over a byte stream, driven by a task of its own: opening streams is asked of it
-/// over a channel, and streams the peer opens come out of another.
+/// The link's yamux session (shared with channel/1 over TCP), its frames sent by class.
 #[derive(Clone)]
-struct Mux {
-    open: mpsc::Sender<oneshot::Sender<io::Result<yamux::Stream>>>,
-    inbound: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<yamux::Stream>>>,
-    done: tokio::sync::watch::Receiver<bool>,
-    stop: Arc<tokio::sync::Notify>,
+struct Mux(Arc<idn_open_protocol::mux::Mux>);
+
+/// A yamux stream's sending half: its class follows [`SendHalf::set_priority`].
+struct MuxSend {
+    w: tokio::io::WriteHalf<idn_open_protocol::mux::Stream>,
+    class: idn_open_protocol::mux::ClassHandle,
+}
+
+impl AsyncWrite for MuxSend {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.w).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.w).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.w).poll_shutdown(cx)
+    }
+}
+
+impl SendHalf for MuxSend {
+    fn set_priority(&self, priority: i32) {
+        self.class
+            .set(idn_open_protocol::mux::Class::of_priority(priority));
+    }
 }
 
 impl Mux {
@@ -587,101 +545,28 @@ impl Mux {
     where
         T: AsyncRead + AsyncWrite + std::marker::Send + Unpin + 'static,
     {
-        let mut cfg = yamux::Config::default();
-        cfg.set_max_num_streams(512);
-        let mut conn = yamux::Connection::new(io.compat(), cfg, mode);
-        let (open, mut open_rx) = mpsc::channel::<oneshot::Sender<io::Result<yamux::Stream>>>(64);
-        let (in_tx, in_rx) = mpsc::unbounded_channel();
-        let (done_tx, done) = tokio::sync::watch::channel(false);
-        let stop = Arc::new(tokio::sync::Notify::new());
-        let stop2 = stop.clone();
-        tokio::spawn(async move {
-            let mut pending: Option<oneshot::Sender<io::Result<yamux::Stream>>> = None;
-            let mut stopping = std::pin::pin!(stop2.notified());
-            let drive = futures::future::poll_fn(|cx| {
-                use std::task::Poll;
-                if stopping.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(());
-                }
-                // Streams asked for.
-                loop {
-                    if pending.is_none() {
-                        match open_rx.poll_recv(cx) {
-                            Poll::Ready(Some(tx)) => pending = Some(tx),
-                            Poll::Ready(None) | Poll::Pending => {}
-                        }
-                    }
-                    let Some(tx) = pending.take() else { break };
-                    match conn.poll_new_outbound(cx) {
-                        Poll::Ready(r) => {
-                            let _ = tx.send(r.map_err(err));
-                        }
-                        Poll::Pending => {
-                            pending = Some(tx);
-                            break;
-                        }
-                    }
-                }
-                // The peer's streams; this also moves every stream's bytes.
-                loop {
-                    match conn.poll_next_inbound(cx) {
-                        Poll::Ready(Some(Ok(s))) => {
-                            let _ = in_tx.send(s);
-                        }
-                        Poll::Ready(Some(Err(_))) | Poll::Ready(None) => return Poll::Ready(()),
-                        Poll::Pending => return Poll::Pending,
-                    }
-                }
-            });
-            use std::future::Future;
-            drive.await;
-            // A peer that stopped reading (half dead) would hold the close for ever, and
-            // the link would never be seen to end.
-            let _ = tokio::time::timeout(
-                MUX_CLOSE_TIMEOUT,
-                futures::future::poll_fn(|cx| conn.poll_close(cx)),
-            )
-            .await;
-            let _ = done_tx.send(true);
-        });
-        Mux {
-            open,
-            inbound: Arc::new(tokio::sync::Mutex::new(in_rx)),
-            done,
-            stop,
-        }
+        Mux(Arc::new(idn_open_protocol::mux::Mux::start(io, mode)))
     }
 
-    fn halves(s: yamux::Stream) -> (Send, Recv) {
-        let (r, w) = tokio::io::split(s.compat());
-        (Box::new(w), Box::new(r))
+    fn halves(s: idn_open_protocol::mux::MuxStream) -> (Send, Recv) {
+        let (r, w) = tokio::io::split(s.stream);
+        (Box::new(MuxSend { w, class: s.class }), Box::new(r))
     }
 
     async fn open(&self) -> io::Result<(Send, Recv)> {
-        let (tx, rx) = oneshot::channel();
-        self.open.send(tx).await.map_err(|_| err("link ended"))?;
-        let s = rx.await.map_err(|_| err("link ended"))??;
-        Ok(Self::halves(s))
+        Ok(Self::halves(self.0.open().await.map_err(|_| err("link ended"))?))
     }
 
     async fn accept(&self) -> io::Result<(Send, Recv)> {
-        let s = self
-            .inbound
-            .lock()
-            .await
-            .recv()
-            .await
-            .ok_or_else(|| err("link ended"))?;
-        Ok(Self::halves(s))
+        Ok(Self::halves(self.0.accept().await.map_err(|_| err("link ended"))?))
     }
 
     fn close(&self) {
-        self.stop.notify_one();
+        self.0.close();
     }
 
     async fn closed(&self) {
-        let mut d = self.done.clone();
-        let _ = d.wait_for(|v| *v).await;
+        self.0.closed().await;
     }
 }
 
@@ -700,17 +585,26 @@ mod tests {
         assert_eq!(quic_idle_from(Some("soon")), QUIC_IDLE_DEFAULT);
         // Keep-alives often enough that two lost in a row still don't end the link.
         assert!(quic_keep_alive(QUIC_IDLE_DEFAULT) * 3 <= QUIC_IDLE_DEFAULT);
-        assert_eq!(quic_keep_alive(Duration::from_secs(3)), Duration::from_secs(1));
+        assert_eq!(
+            quic_keep_alive(Duration::from_secs(3)),
+            Duration::from_secs(1)
+        );
     }
 
     #[test]
     fn websocket_hosts_and_ports() {
         let hp = |r: &str, s: bool| ws_host_port(r, s);
         assert_eq!(hp("sm.local/idn/link", true), ("sm.local".into(), 443));
-        assert_eq!(hp("sm.local:8443/idn/link", true), ("sm.local".into(), 8443));
+        assert_eq!(
+            hp("sm.local:8443/idn/link", true),
+            ("sm.local".into(), 8443)
+        );
         assert_eq!(hp("10.0.0.5:29210", false), ("10.0.0.5".into(), 29210));
         assert_eq!(hp("10.0.0.5", false), ("10.0.0.5".into(), 80));
-        assert_eq!(hp("[fd00::5]:29210/idn/link", true), ("fd00::5".into(), 29210));
+        assert_eq!(
+            hp("[fd00::5]:29210/idn/link", true),
+            ("fd00::5".into(), 29210)
+        );
         assert_eq!(hp("[fd00::5]/idn/link", true), ("fd00::5".into(), 443));
         // A bare IPv6 address: all host, not `fd00:` at port 5.
         assert_eq!(hp("fd00::5", true), ("fd00::5".into(), 443));

@@ -3,29 +3,21 @@
 //! direction is frames of a u32 little-endian length (of what follows), a kind byte (0:
 //! the WebSocket's JSON, 1: its binary sound message) and the payload. The first frame
 //! is the client's `auth`; then it is the WebSocket's session (`session.rs`), the same in
-//! every way.
+//! every way. In the site's `datagram` latency mode sound may also go as QUIC datagrams,
+//! each exactly one binary sound message (no length), both ways.
 
 use crate::Voice;
 use crate::session::{Reader, Writer};
-use idn_open_protocol::link::{LinkConfig, ServiceListener, ServicePending, ServiceTransport};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::io;
-use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-/// The ALPN Voice is offered under.
-pub const ALPN: &str = "idn-voice/1";
-/// The largest frame to the server (its kind byte and payload); a longer one ends the
-/// connection.
-pub const MAX_FRAME: usize = 64 * 1024;
-/// The largest frame from the server (its kind byte and payload): a `history`, `missed`,
-/// or a large site's `presence` or `hello`, passes 64 KiB. The server ends a session
-/// rather than write a longer one; its WebSocket messages are held to the same.
-pub const MAX_FROM_SERVER: usize = 4 * 1024 * 1024;
-pub(crate) const KIND_JSON: u8 = 0;
-pub(crate) const KIND_SOUND: u8 = 1;
+// The frames, both sides' (idn_voice_audio::link). The server ends a session rather than
+// write a frame longer than MAX_FROM_SERVER; its WebSocket messages are held to the same.
+pub use idn_voice_audio::link::{ALPN, MAX_FRAME, MAX_FROM_SERVER};
+pub(crate) use idn_voice_audio::link::{KIND_JSON, KIND_SOUND};
 /// CONNECTION_CLOSE codes: done, refused (the reason says why), a protocol error (as
 /// the link's, idn-extensions.md §E.11.6).
 pub(crate) const DONE: u32 = 0;
@@ -33,12 +25,12 @@ const REFUSED: u32 = 1;
 pub(crate) const PROTOCOL: u32 = 2;
 /// The stream and the `auth` frame come within this long, both together (§V.14).
 const AUTH_WITHIN: Duration = Duration::from_secs(10);
-/// What a client may send ahead of Voice's reading: one stream, two of the longest frames
-/// on it (each with its length), 256 KiB on the connection. quinn's defaults (four
-/// streams of 1.25 MB, the connection unbounded) let a client that never signs in make
-/// the server hold megabytes.
-const STREAM_WINDOW: u32 = 2 * (MAX_FRAME as u32 + 4);
-const RECEIVE_WINDOW: u32 = 256 << 10;
+/// What a client may send ahead of Voice's reading on the whole connection, and what
+/// Voice holds unacknowledged (a slow client's backlog stays in Voice's own queue, which
+/// drops what is too old, not in QUIC's). Its one stream holds at most the door's stream
+/// window; this bounds the total.
+pub const RECEIVE_WINDOW: u64 = 256 << 10;
+pub const SEND_WINDOW: u64 = 256 << 10;
 /// How long a closing connection waits for the client to close it, having read the last
 /// frame (an error, a `bye`).
 const LINGER: Duration = Duration::from_secs(2);
@@ -55,29 +47,34 @@ pub struct LinkOffer {
     pub cert_sha256: String,
 }
 
-/// Voice's link listener; dropped, it stops and Voice's QUIC is no longer offered (the
-/// offer cleared only if it is still this listener's).
+/// Voice's service on the site's door; dropped, it stops taking connections and Voice's
+/// QUIC is no longer offered (the offer cleared only if it is still this one's).
 pub struct VoiceLink {
-    listener: ServiceListener,
+    port: u16,
+    cert_sha256: String,
+    taking: tokio::task::AbortHandle,
     hub: Weak<crate::hub::Hub>,
     /// The offer it made (`Hub::set_link_offer`'s number).
     offer: u64,
+    /// Held: a door made for Voice alone (tests, a host of its own) lives as long.
+    _door: Arc<idn_nat::door::Door>,
 }
 
 impl VoiceLink {
-    /// The UDP port listened on.
+    /// The door's UDP port.
     pub fn port(&self) -> u16 {
-        self.listener.port()
+        self.port
     }
 
     /// The certificate's SHA-256, `AA:BB:…`.
     pub fn cert_sha256(&self) -> String {
-        crate::model::fingerprint_text(self.listener.cert_sha256()).unwrap_or_default()
+        self.cert_sha256.clone()
     }
 }
 
 impl Drop for VoiceLink {
     fn drop(&mut self) {
+        self.taking.abort();
         if let Some(h) = self.hub.upgrade() {
             h.clear_link_offer(self.offer);
         }
@@ -112,20 +109,7 @@ pub fn addrs<'a>(port: u16, urls: impl IntoIterator<Item = &'a str>) -> Vec<Stri
 /// One frame from the server: its length, its kind, the payload. Longer than
 /// [`MAX_FROM_SERVER`]: `InvalidInput`, never written.
 pub(crate) fn frame(kind: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
-    if payload.len() + 1 > MAX_FROM_SERVER {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "a frame of {} bytes (at most {MAX_FROM_SERVER})",
-                payload.len() + 1
-            ),
-        ));
-    }
-    let mut f = Vec::with_capacity(5 + payload.len());
-    f.extend_from_slice(&(payload.len() as u32 + 1).to_le_bytes());
-    f.push(kind);
-    f.extend_from_slice(payload);
-    Ok(f)
+    idn_voice_audio::link::frame(kind, payload, MAX_FROM_SERVER)
 }
 
 /// A [`Voice`] that doesn't keep it running: what the listener holds, so a Site Manager
@@ -136,7 +120,6 @@ struct WeakVoice {
     feeds: Weak<crate::feeds::Feeds>,
     cfg: Arc<crate::VoiceConfig>,
     logins: Arc<crate::http::Logins>,
-    rtc: Option<crate::rtc::RtcHandle>,
 }
 
 impl WeakVoice {
@@ -146,7 +129,6 @@ impl WeakVoice {
             feeds: Arc::downgrade(&v.feeds),
             cfg: v.cfg.clone(),
             logins: v.logins.clone(),
-            rtc: v.rtc.clone(),
         }
     }
 
@@ -157,80 +139,90 @@ impl WeakVoice {
             feeds: self.feeds.upgrade()?,
             cfg: self.cfg.clone(),
             logins: self.logins.clone(),
-            rtc: self.rtc.clone(),
         })
     }
 }
 
-/// The next frame (kind, payload); `None` at the stream's end. Too long or empty:
-/// `InvalidData`.
+/// The next frame from a client (kind, payload); `None` at the stream's end between
+/// frames. Too long or empty: `InvalidData`.
 pub(crate) async fn read_frame(r: &mut quinn::RecvStream) -> io::Result<Option<(u8, Vec<u8>)>> {
-    let mut len = [0u8; 4];
-    match r.read_exact(&mut len).await {
-        Ok(()) => {}
-        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
-        Err(e) => return Err(idn_common::err::other(e)),
-    }
-    let n = u32::from_le_bytes(len) as usize;
-    if n == 0 || n > MAX_FRAME {
-        return Err(idn_common::err::invalid_data(format!(
-            "a frame of {n} bytes (1 to {MAX_FRAME})"
-        )));
-    }
-    let mut b = vec![0u8; n];
-    r.read_exact(&mut b).await.map_err(idn_common::err::other)?;
-    let kind = b.remove(0);
-    Ok(Some((kind, b)))
+    idn_voice_audio::link::read_frame(r, MAX_FRAME).await
 }
 
 impl Voice {
-    /// Serves Voice over IDN's link on UDP `addr` (Media: the HTTPS port's number, as the
-    /// link takes its TCP port's), presenting `link`'s key; connections run on `rt`. Hold
-    /// what it returns: dropped, the listener stops. Offered to clients while the site's
-    /// `link` setting is on.
+    /// Serves Voice over IDN's link on the site's `door` (idn-nat.md §NAT.6), ALPN
+    /// `idn-voice/1`, presenting `certs` (Voice's HTTPS certificate: one pin for both),
+    /// whose SHA-256 is `cert_sha256` (hex, with or without colons); connections run on
+    /// `rt`. Hold what it returns: dropped, Voice leaves the door. Offered to clients while
+    /// the site's `link` setting is on.
     pub fn serve_link(
         &self,
-        addr: SocketAddr,
-        link: &LinkConfig,
+        door: &Arc<idn_nat::door::Door>,
+        certs: Arc<dyn rustls::server::ResolvesServerCert>,
+        cert_sha256: &str,
         rt: &tokio::runtime::Handle,
     ) -> io::Result<VoiceLink> {
-        // (Weak: the listener and its tasks must not keep Voice alive. They held it
-        // strongly, and the Site Manager holding the listener is held by
-        // Voice's host: a cycle, and Voice's last writes never made at exit.)
-        let hub = Arc::downgrade(&self.hub);
-        let transport = move || {
-            let s = hub.upgrade().map(|h| h.settings()).unwrap_or_default();
-            ServiceTransport {
-                keep_alive: Duration::from_millis(s.link_keepalive_ms as u64),
-                idle_timeout: Duration::from_secs(s.idle_timeout_s as u64),
-                streams: 1,
-                stream_window: STREAM_WINDOW,
-                receive_window: RECEIVE_WINDOW,
-            }
-        };
-        let (weak, rt) = (WeakVoice::of(self), rt.clone());
-        let listener =
-            ServiceListener::bind(addr, link, &[ALPN], transport, move |_, conn, pending| {
-                // Voice let go (its Site Manager stopping): no new sessions.
-                let Some(v) = weak.upgrade() else {
-                    conn.close(REFUSED.into(), b"Voice is stopping");
-                    return;
-                };
-                rt.spawn(async move {
-                    v.serve_link_conn(conn, Some(pending)).await;
-                    // (Voice may have been let go meanwhile: its last handle is dropped
-                    // off the runtime's workers, as its store's drop waits for its writer
-                    // thread.)
-                    drop(tokio::task::spawn_blocking(move || drop(v)));
-                });
-            })?;
+        let pin = crate::model::fingerprint_text(cert_sha256)
+            .ok_or_else(|| io::Error::other("the certificate's SHA-256 isn't one"))?;
+        let port = door.local_addr()?.port();
+        let mut arrivals = door.add(idn_nat::door::Service {
+            name: "voice",
+            tls: Box::new(move || {
+                Ok(idn_nat::door::ServiceTls {
+                    alpns: vec![ALPN.as_bytes().to_vec()],
+                    certs: certs.clone(),
+                    clients: None,
+                })
+            }),
+            // One stream both ways (no one-way streams), bytes ahead each way, and the
+            // site's idle timeout (`idle_timeout_s`: roaming handsets stay silent longer
+            // than the door's own allows; the handsets keep alive at `link_keepalive_ms`).
+            limits: {
+                let hub = Arc::downgrade(&self.hub);
+                Box::new(move || idn_nat::door::Limits {
+                    bi_streams: 1,
+                    uni_streams: 0,
+                    receive_window: RECEIVE_WINDOW,
+                    send_window: SEND_WINDOW,
+                    idle_timeout: hub.upgrade().map(|h| {
+                        std::time::Duration::from_secs(u64::from(h.settings().idle_timeout_s))
+                    }),
+                })
+            },
+        });
+        // (Weak: the door's task must not keep Voice alive. Held strongly, the Site
+        // Manager holding it is held by Voice's host: a cycle, and Voice's last writes
+        // never made at exit.)
+        let weak = WeakVoice::of(self);
+        let rt2 = rt.clone();
+        let taking = rt
+            .spawn(async move {
+                while let Some(a) = arrivals.recv().await {
+                    // Voice let go (its Site Manager stopping): no new sessions.
+                    let Some(v) = weak.upgrade() else {
+                        a.conn.close(REFUSED.into(), b"Voice is stopping");
+                        continue;
+                    };
+                    rt2.spawn(async move {
+                        v.serve_link_conn(a.conn, Some(Box::new(a.counted))).await;
+                        // (Voice may have been let go meanwhile: its last handle is
+                        // dropped off the runtime's workers, as its store's drop waits for
+                        // its writer thread.)
+                        drop(tokio::task::spawn_blocking(move || drop(v)));
+                    });
+                }
+            })
+            .abort_handle();
         let offer = self
             .hub
-            .set_link_offer(self.link_offer_at(Some((listener.port(), listener.cert_sha256()))));
+            .set_link_offer(self.link_offer_at(Some((port, &pin))));
         Ok(VoiceLink {
-            listener,
+            port,
+            cert_sha256: pin,
+            taking,
             hub: Arc::downgrade(&self.hub),
             offer,
+            _door: door.clone(),
         })
     }
 
@@ -245,24 +237,29 @@ impl Voice {
         at.and_then(|(port, fp)| {
             Some(LinkOffer {
                 port,
-                addrs: addrs(port, self.cfg.urls.iter().map(String::as_str)),
+                addrs: addrs(port, self.urls().iter().map(String::as_str)),
                 cert_sha256: crate::model::fingerprint_text(fp)?,
             })
         })
     }
 
     /// Serves one accepted QUIC connection of ALPN `idn-voice/1`: its stream, the `auth`
-    /// frame (a handset's credential, or the site program's Bearer token; with a handset's
+    /// frame (a handset's credential, a Site Manager site token for `app:voice`, or the site
+    /// program's Bearer token; with a handset's
     /// `resume` and `have`), then the session, as on the WebSocket. The host's own
-    /// listener should bound what an unauthenticated client may send and how many such
-    /// connections it holds, as [`Voice::serve_link`]'s does.
+    /// QUIC should bound what an unauthenticated client may send and how many such
+    /// connections it holds, as the door does for [`Voice::serve_link`].
     pub async fn serve_link_connection(&self, conn: quinn::Connection) {
         self.serve_link_conn(conn, None).await
     }
 
     /// As [`Voice::serve_link_connection`]; `pending` (the connection counted among
     /// those not yet signed in) is let go once the client has signed in.
-    async fn serve_link_conn(&self, conn: quinn::Connection, pending: Option<ServicePending>) {
+    async fn serve_link_conn(
+        &self,
+        conn: quinn::Connection,
+        pending: Option<Box<dyn std::any::Any + Send>>,
+    ) {
         let peer = conn.remote_address().ip().to_canonical();
         // One deadline for the stream and the auth frame (each had 10 s of its own).
         let deadline = tokio::time::Instant::now() + AUTH_WITHIN;
@@ -299,6 +296,16 @@ impl Voice {
                     let why = "not an enrolled handset (revoked, or enrolled again)";
                     return refuse(&conn, &mut send, why).await;
                 }
+            }
+        } else if let Some(u) = crate::is_site_token(credential)
+            .then(|| self.hub.host.site_token(credential))
+            .flatten()
+        {
+            // A Site Manager site token for Voice (an app's, `app:voice`): that site
+            // user, checked again while the session lasts.
+            crate::hub::Who {
+                site_token: Some(crate::hub::SiteToken(credential.to_owned())),
+                ..crate::http::who_of(&u)
             }
         } else {
             // The site's program (the Site Manager's API key), as its Bearer on the WebSocket.

@@ -433,8 +433,7 @@ impl CodecOutput {
     /// Bits per second for a `w` × `h` picture.
     #[doc(hidden)]
     pub fn bitrate(&self, w: usize, h: usize) -> u64 {
-        let area = (w * h) as f64 / (1920.0 * 1080.0);
-        (self.mbps_1080p * 1e6 * area).max(500_000.0) as u64
+        bitrate_for(self.mbps_1080p, w, h, OUTPUT_FLOOR)
     }
 }
 
@@ -481,6 +480,10 @@ pub struct CodecInput {
     pub use_: CodecUse,
     /// Codecs in order of preference; empty = the decoder's, H.264 first.
     pub prefer: Vec<Codec>,
+    /// Compressed video handed over as it comes ([`crate::input::InputEvent::Compressed`]),
+    /// not decoded: for a receiver that sends it on (browser viewing passes H.264
+    /// through). The decoder's codecs still say what is asked for.
+    pub pass_through: bool,
 }
 
 impl CodecInput {
@@ -490,6 +493,7 @@ impl CodecInput {
             decoder,
             use_,
             prefer: Vec::new(),
+            pass_through: false,
         }
     }
 
@@ -512,8 +516,20 @@ impl std::fmt::Debug for CodecInput {
             .field("codecs", &self.decoder.codecs())
             .field("use", &self.use_)
             .field("prefer", &self.prefer)
+            .field("pass_through", &self.pass_through)
             .finish()
     }
+}
+
+/// The lowest bit rate an output's compressed video gets, bits a second.
+const OUTPUT_FLOOR: u64 = 500_000;
+
+/// Bits a second for a `w` × `h` picture at `mbps_1080p` Mbit/s for 1080p, scaled by the
+/// picture's area, at least `floor`: the one rule for every encoder's rate (outputs,
+/// browser viewing, site links, remote support).
+pub fn bitrate_for(mbps_1080p: f64, w: usize, h: usize, floor: u64) -> u64 {
+    let area = (w * h) as f64 / (1920.0 * 1080.0);
+    ((mbps_1080p * 1e6 * area) as u64).max(floor)
 }
 
 /// The codec a sender uses for one receiver (§E.18.2): the receiver's first codec the

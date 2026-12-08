@@ -11,8 +11,10 @@ publish = false
 idn-common = { path = "../idn-common" }
 # Site certificates and keys (`trust::pki`), random ids and secrets, the log.
 idn-open-protocol = { path = "../idn-open-protocol" }
+# The shared Ed25519 TLS 1.3 signature checks.
+idn-pin = { path = "../idn-pin" }
 # The QUIC socket STUN and hole punching share; when a WebSocket link tries QUIC again.
-idn-nat = { path = "../idn-nat" }
+idn-nat = { path = "../idn-nat", features = ["door"] }
 # The outbox and the claims (redb through idn-store).
 idn-store = { path = "../idn-store" }
 quinn = { version = "0.11", default-features = false, features = ["rustls", "ring", "runtime-tokio"] }

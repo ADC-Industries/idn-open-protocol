@@ -41,15 +41,48 @@ fn messages_round_trip() {
         split_name("CAMPUS-B (Camera 1 (wide))"),
         Some(("CAMPUS-B", "Camera 1 (wide)"))
     );
-    assert!(resolve("127.0.0.1").unwrap().port() == DEFAULT_PORT);
 }
 
-/// Addresses with and without a port (consistency round 2026-12-02).
+/// A remote end reaches the gateway through a hand-off (idn-node.md §N.14.2), both sides see the link,
+/// and a hand-off with another token is refused.
 #[test]
-fn addresses_take_the_default_port() {
-    assert_eq!(resolve("127.0.0.1").unwrap().port(), DEFAULT_PORT);
-    assert_eq!(resolve("127.0.0.1:7").unwrap().port(), 7);
-    // A bare IPv6 address is an address, not `fd00:` port 5: it has no IPv4 address.
-    let e = resolve("::1").unwrap_err();
-    assert!(e.to_string().contains("no IPv4 address"), "{e}");
+fn a_remote_end_reaches_the_gateway_through_a_hand_off() {
+    let ff = Arc::new(Ffmpeg::probe());
+    let mut s = LinkSettings::new(SecureConfig {
+        key: None,
+        site: None,
+        require: false,
+        sticky: Default::default(),
+        input_scope: None,
+    });
+    s.campus_server = None;
+    let g = Gateway::serve_local(
+        "127.0.0.1:0".parse().unwrap(),
+        "secret".into(),
+        s.clone(),
+        ff.clone(),
+    )
+    .unwrap();
+    let at: SocketAddr = format!("127.0.0.1:{}", g.port()).parse().unwrap();
+    let wrong = RemoteLink::connect_via(at, "guess".into(), s.clone(), ff.clone());
+    let r = RemoteLink::connect_via(at, "secret".into(), s, ff);
+    let until = Instant::now() + Duration::from_secs(10);
+    while !(r.status().connected && g.status().len() == 1) {
+        assert!(
+            Instant::now() < until,
+            "{:?} / {:?}",
+            r.status(),
+            g.status()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(g.status().len(), 1, "the wrong token's link was refused");
+    assert!(!wrong.status().connected);
+    r.close();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !g.status().is_empty() {
+        assert!(Instant::now() < until, "the gateway saw the link end");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

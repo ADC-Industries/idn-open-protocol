@@ -7,7 +7,7 @@ D=$(mktemp -d $K/tmp/pauto.XXXX); cd $D
 IDN_NODE=off $B/idn-codec play $F --loop --no-node --name PA $DEC > play.log 2>&1 < /dev/null & P=$!
 sleep 3
 PORT=$(ss -ltnp | grep "pid=$P," | grep -v ":5960 " | head -1 | awk '{print $4}' | sed 's/.*://')
-IDN_NODE=off timeout 40 $B/idn-recv 127.0.0.1:$PORT --no-node --seconds 25 > recv.log 2>&1 & Q=$!
+IDN_NODE=off timeout 40 $B/idn recv 127.0.0.1:$PORT --no-node --seconds 25 > recv.log 2>&1 & Q=$!
 sleep 15
 t() { awk '{print $14+$15}' /proc/$P/stat; }
 a=$(t); sleep 8; b=$(t)

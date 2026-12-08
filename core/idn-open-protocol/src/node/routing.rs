@@ -14,7 +14,9 @@ mod sync;
 mod tests;
 
 pub use receiver::AudioReceiver;
-pub use router::{RoutedBlock, Router, RouterConfig, RouterEvent};
+pub use router::{
+    METADATA_MOST, METADATA_PER_SECOND, RoutedBlock, Router, RouterConfig, RouterEvent,
+};
 pub use sync::{SyncMember, group_floors, sync_members};
 
 use crate::xml::Element;

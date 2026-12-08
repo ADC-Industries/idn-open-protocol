@@ -63,21 +63,31 @@ struct Upload {
 /// when it can't read it. `idn_ffmpeg::media::library_facts` is one.
 pub type Prober = Arc<dyn Fn(&Path) -> Option<Value> + Send + Sync>;
 
-/// Index entry `e` as the catalog lists it: what IDN Data keeps about it (`meta`, by
-/// path) and the prober's facts where IDN Data hasn't them.
+/// Index entry `e` as the catalog lists it: its title and tags, what IDN Data found of
+/// it (`meta`, by id) and the prober's facts where IDN Data hasn't them.
 fn entry_item(
     e: &Entry,
     meta: &BTreeMap<String, Value>,
     facts: &BTreeMap<String, (u64, u64, Value)>,
 ) -> Option<super::Item> {
-    let mut it = super::item_at(
-        &e.path,
-        e.size,
-        e.mtime,
-        meta.get(&e.path).unwrap_or(&Value::Null),
-    )?;
-    it.id = e.id.clone();
-    it.sha256 = e.sha256.clone();
+    let name = e.path.rsplit('/').next()?;
+    let mut it = super::Item {
+        id: e.id.clone(),
+        path: e.path.clone(),
+        sha256: e.sha256.clone(),
+        kind: super::kind_of(name)?.to_owned(),
+        title: if e.title.is_empty() {
+            name.rsplit_once('.').map_or(name, |(s, _)| s).to_owned()
+        } else {
+            e.title.clone()
+        },
+        folder: e.path.rsplit_once('/').map_or("", |(f, _)| f).to_owned(),
+        size: e.size,
+        modified: e.mtime,
+        tags: e.tags.clone(),
+        ..Default::default()
+    };
+    super::apply_meta(&mut it, meta.get(&e.id).unwrap_or(&Value::Null));
     if let Some((_, _, f)) = facts.get(&e.id) {
         it.duration = it.duration.or(f["duration"].as_f64());
         it.width = it.width.or(f["width"].as_u64().map(|x| x as u32));
@@ -145,6 +155,84 @@ fn open_dirs_wait(
 
 /// The facts' file in the library's [`META_DIR`].
 const FACTS_FILE: &str = "facts.json";
+/// The folder in [`META_DIR`] where a program on the library's machine puts a file for
+/// [`LibraryServer::local`]'s `import` (IDN Data's uploads).
+pub const UPLOADS_DIR: &str = "uploads";
+
+/// The prober's facts kept in the library at `dir` ([`FACTS_FILE`]), by id: (size,
+/// mtime, facts). One that can't be read is set aside and said, not saved over.
+fn load_facts(dir: &Path) -> BTreeMap<String, (u64, u64, Value)> {
+    idn_common::fsutil::load_saved(&dir.join(META_DIR).join(FACTS_FILE), |b| {
+        serde_json::from_slice::<Value>(b).ok()
+    })
+    .unwrap_or_else(|why| {
+        crate::log::log(&format!("library: {why}"));
+        None
+    })
+    .and_then(|v| v.as_object().cloned())
+    .map(|m| {
+        m.into_iter()
+            .filter_map(|(id, f)| {
+                Some((
+                    id,
+                    (
+                        f["size"].as_u64()?,
+                        f["mtime"].as_u64()?,
+                        f["facts"].clone(),
+                    ),
+                ))
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// A request's `tags` (strings only).
+fn tags_of(v: &Value) -> Vec<String> {
+    v["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The catalog of index `ix` for the machine named `name`.
+fn catalog_of(
+    ix: &Index,
+    name: String,
+    meta: &BTreeMap<String, Value>,
+    facts: &BTreeMap<String, (u64, u64, Value)>,
+) -> Catalog {
+    Catalog {
+        version: ix.seq(),
+        name,
+        folders: ix.folders().to_vec(),
+        items: ix
+            .items()
+            .filter_map(|e| entry_item(e, meta, facts))
+            .collect(),
+    }
+}
+
+/// The catalog of the library at `dir` as its index file has it, read by a program on
+/// the library's machine beside the program that keeps it (IDN Data beside the IDN Node:
+/// ask it to look at the folder first, [`LibraryServer::local`]'s `rescan`). Its folders
+/// as they are now; an error when the index can't be read.
+pub fn read_catalog(dir: &Path, name: &str) -> io::Result<Catalog> {
+    let ix = Index::load(dir)?;
+    let folders = index::look(dir, ix.roots())
+        .map(|l| l.folders().to_vec())
+        .unwrap_or_default();
+    let mut c = catalog_of(
+        &ix,
+        name.to_owned(),
+        &super::read_meta(dir),
+        &load_facts(dir),
+    );
+    c.folders = folders;
+    Ok(c)
+}
 
 impl Drop for LibraryServer {
     fn drop(&mut self) {
@@ -173,12 +261,12 @@ fn safe_file_name(name: &str) -> Option<String> {
 }
 
 /// What [`safe_folder`] refuses, as said to the person.
-const FOLDER_RULE: &str = "folder: each part a name every system can make (no .., no hidden \
+pub(crate) const FOLDER_RULE: &str = "folder: each part a name every system can make (no .., no hidden \
      part, none of : ? * | \" < >, no dot or space at the end)";
 
 /// A folder path made safe ("" for the top): each part a name every system can make
 /// ([`idn_common::fsutil::safe_name`]), not partial, and inside the library.
-fn safe_folder(folder: &str) -> Option<String> {
+pub(crate) fn safe_folder(folder: &str) -> Option<String> {
     let parts: Vec<&str> = folder
         .split('/')
         .map(str::trim)
@@ -249,31 +337,7 @@ impl LibraryServer {
             worker: Mutex::new(None),
             prober: Mutex::new(None),
             // (One that can't be read is set aside and said, not saved over.)
-            facts: Mutex::new(
-                idn_common::fsutil::load_saved(&dir.join(META_DIR).join(FACTS_FILE), |b| {
-                    serde_json::from_slice::<Value>(b).ok()
-                })
-                .unwrap_or_else(|why| {
-                    crate::log::log(&format!("library: {why}"));
-                    None
-                })
-                .and_then(|v| v.as_object().cloned())
-                .map(|m| {
-                    m.into_iter()
-                        .filter_map(|(id, f)| {
-                            Some((
-                                id,
-                                (
-                                    f["size"].as_u64()?,
-                                    f["mtime"].as_u64()?,
-                                    f["facts"].clone(),
-                                ),
-                            ))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            ),
+            facts: Mutex::new(load_facts(dir)),
             index_dirty: AtomicBool::new(false),
             facts_dirty: AtomicBool::new(false),
             saved_at: Mutex::new(Instant::now()),
@@ -394,25 +458,17 @@ impl LibraryServer {
     }
 
     /// The catalog: every item with its lasting id, path and SHA-256 (none until worked
-    /// out), and what IDN Data keeps about it (title, duration, size in pixels, codec,
-    /// tags, thumbnail).
+    /// out), title and tags, and what IDN Data found of it (duration, size in pixels,
+    /// codec, thumbnail).
     pub fn catalog(&self) -> Catalog {
-        // (Files copied in by hand since the last look: listed at once, as before v2.)
+        // (Files copied in by hand since the last look: listed at once.)
         self.rescan();
         let name = self.name.lock_ok().clone();
         let meta = super::read_meta(&self.dir);
         let facts = self.facts.lock_ok();
         let ix = self.index.lock_ok();
         // (From the index and the look it just took: the folder isn't walked again.)
-        Catalog {
-            version: ix.seq(),
-            name,
-            folders: ix.folders().to_vec(),
-            items: ix
-                .items()
-                .filter_map(|e| entry_item(e, &meta, &facts))
-                .collect(),
-        }
+        catalog_of(&ix, name, &meta, &facts)
     }
 
     /// Item `id` as the catalog lists it (without a look at the folder or a whole
@@ -556,6 +612,82 @@ impl LibraryServer {
             self.saved(&ix);
         }
         r
+    }
+
+    /// Gives item `id` a title (empty: its file's name) and tags. The item now.
+    pub fn set_info(&self, id: &str, title: &str, tags: &[String]) -> Result<super::Item, String> {
+        let mut ix = self.index.lock_ok();
+        ix.set_info(id, title, tags)?;
+        self.saved(&ix);
+        drop(ix);
+        self.item(id).ok_or_else(|| "no such item".into())
+    }
+
+    /// Moves item `id` into `folder` ("" the top), its id kept: refused while held in use
+    /// unless `confirm` types back its name or id. Its entry now.
+    pub fn move_item(
+        &self,
+        id: &str,
+        folder: &str,
+        confirm: Option<&str>,
+    ) -> Result<Entry, String> {
+        let mut ix = self.index.lock_ok();
+        let e = ix.move_to(id, folder, confirm)?;
+        self.saved(&ix);
+        Ok(e)
+    }
+
+    /// A request from a program on the library's machine (IDN Data, through the IDN
+    /// Node's `library` request, idn-node.md §N.26), `{"op", …}`:
+    /// - `rescan`: the folder looked at now → `{"changed"}`;
+    /// - `set` `{id, title, tags}` → the item;
+    /// - `move` `{id, folder, confirm?}` → `{"id", "path"}`;
+    /// - `delete` `{id, by, confirm?, reason?}` → `{"overridden"}` (into the trash);
+    /// - `import` `{path, folder}`: a file the program put in [`UPLOADS_DIR`], moved into
+    ///   the library (the item already there when it has the same SHA-256) → `{"id",
+    ///   "path"}`.
+    pub fn local(&self, v: &Value) -> Result<Value, String> {
+        let s = |k: &str| v[k].as_str().unwrap_or("");
+        match s("op") {
+            "rescan" => Ok(json!({"changed": self.rescan()})),
+            "set" => self
+                .set_info(s("id"), s("title"), &tags_of(v))
+                .map(|i| i.to_json()),
+            "move" => self
+                .move_item(s("id"), s("folder"), v["confirm"].as_str())
+                .map(|e| json!({"id": e.id, "path": e.path})),
+            "delete" => {
+                let (id, by) = (s("id"), s("by"));
+                self.delete(id, by, v["confirm"].as_str()).map(|held| {
+                    if !held.is_empty() {
+                        crate::log::log(&format!(
+                            "library: {by} deleted {id}, held in use by {}: {}",
+                            held.join(", "),
+                            v["reason"].as_str().unwrap_or("(no reason given)")
+                        ));
+                    }
+                    json!({ "overridden": held })
+                })
+            }
+            "import" => {
+                // (Only a file in the uploads folder: the keeper may run as another user,
+                // and would otherwise move any file it can read into the library.)
+                let up = self.dir.join(META_DIR).join(UPLOADS_DIR);
+                let path = Path::new(s("path"));
+                let inside = path
+                    .canonicalize()
+                    .ok()
+                    .zip(up.canonicalize().ok())
+                    .is_some_and(|(p, u)| p.starts_with(&u) && p.is_file());
+                if !inside {
+                    return Err(format!("path: a file in {}", up.display()));
+                }
+                self.import(path, s("folder"), false)
+                    .map(|e| json!({"id": e.id, "path": e.path}))
+                    .map_err(|e| e.to_string())
+            }
+            other => Err(format!("op {other:?}: rescan, set, move, delete or import")),
+        }
     }
 
     /// The items `holder` holds in use, by id (read only).
@@ -778,6 +910,20 @@ impl LibraryServer {
                     json!({"ok": true, "overridden": held})
                 })
             }
+            kinds::SET => self
+                .set_info(
+                    v["id"].as_str().unwrap_or(""),
+                    v["title"].as_str().unwrap_or(""),
+                    &tags_of(&v),
+                )
+                .map(|i| i.to_json()),
+            kinds::MOVE => self
+                .move_item(
+                    v["id"].as_str().unwrap_or(""),
+                    v["folder"].as_str().unwrap_or(""),
+                    v["confirm"].as_str(),
+                )
+                .map(|e| json!({"id": e.id, "path": e.path})),
             kinds::TRASH => Ok(self.trash()),
             kinds::RESTORE => self
                 .restore(v["id"].as_str().unwrap_or(""))

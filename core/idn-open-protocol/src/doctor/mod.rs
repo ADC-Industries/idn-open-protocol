@@ -64,6 +64,10 @@ pub enum Group {
     SharedNetwork,
     /// Finding sources (mDNS or the Discovery Server) and reaching each.
     Discovery,
+    /// Reaching the site from outside (one-door §6): the Site Manager's public address,
+    /// its port on the router, its tunnel and DDNS, its door answering through the public
+    /// address, each service's way in. From the Site Manager's status ([`Options::site`]).
+    OffSite,
     /// Receiving the sources named in [`Options::test`] (or all, [`Options::test_all`]).
     Media,
     /// The GPU's encoders and decoders (added by `idn_ffmpeg::doctor::add`).
@@ -72,13 +76,14 @@ pub enum Group {
 
 impl Group {
     /// The groups [`run`] can run, in order ([`Group::Gpu`] is idn-ffmpeg's).
-    pub const ALL: [Group; 7] = [
+    pub const ALL: [Group; 8] = [
         Group::Network,
         Group::Node,
         Group::Clock,
         Group::Firewall,
         Group::SharedNetwork,
         Group::Discovery,
+        Group::OffSite,
         Group::Media,
     ];
 
@@ -91,6 +96,7 @@ impl Group {
             Group::Firewall => "Firewall",
             Group::SharedNetwork => "Shared network check",
             Group::Discovery => "Sources",
+            Group::OffSite => "Off site",
             Group::Media => "Media test",
             Group::Gpu => "GPU and FFmpeg",
         }
@@ -133,6 +139,20 @@ pub mod ids {
     pub const MEDIA_ENCRYPTION: &str = "media.encryption";
     /// The tested streams' share of the fastest link.
     pub const MEDIA_BANDWIDTH: &str = "media.bandwidth";
+    /// The Site Manager's status for the off-site checks was read (or why not).
+    pub const OFFSITE_STATUS: &str = "off_site.status";
+    /// The site's public address, as STUN saw it (or as forwarded).
+    pub const OFFSITE_PUBLIC: &str = "off_site.public";
+    /// The door's port on the router: mapped (UPnP, NAT-PMP, PCP) or forwarded by hand.
+    pub const OFFSITE_PORT: &str = "off_site.port";
+    /// The door answering through the public address (a QUIC probe from this machine).
+    pub const OFFSITE_DOOR: &str = "off_site.door";
+    /// The Cloudflare Tunnel the Site Manager runs.
+    pub const OFFSITE_TUNNEL: &str = "off_site.tunnel";
+    /// The Site Manager's DDNS updater.
+    pub const OFFSITE_DDNS: &str = "off_site.ddns";
+    /// One service reached from outside (`subject`: `machine_link`, `voice`, `site_media`).
+    pub const OFFSITE_SERVICE: &str = "off_site.service";
     /// The GPU's hardware encoders.
     pub const GPU_ENCODERS: &str = "gpu.encoders";
     /// The GPU's decoder.
@@ -278,6 +298,8 @@ pub struct Facts {
     pub media: Vec<MediaFact>,
     /// The GPU and FFmpeg (`idn_ffmpeg::doctor::add`).
     pub gpu: Option<GpuFact>,
+    /// Reaching the site from outside.
+    pub off_site: Option<OffSiteFact>,
 }
 
 /// A network interface.
@@ -398,6 +420,34 @@ pub struct MediaFact {
     pub encrypted: Option<bool>,
 }
 
+/// Reaching the site from outside, as the Site Manager says and the door probe found.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OffSiteFact {
+    /// QUIC (the door) is on at the Site Manager.
+    pub quic: bool,
+    /// The public address STUN saw (IPv6 or IPv4).
+    pub learned: Option<String>,
+    /// The IPv4 address STUN saw beside an IPv6 one.
+    pub learned_v4: Option<String>,
+    /// The `host:port` the administrator forwarded on the router.
+    pub forwarded: Option<String>,
+    /// The address the router maps to the door.
+    pub mapped: Option<String>,
+    /// How the router mapped it (`upnp`, `nat-pmp`, `pcp`).
+    pub mapped_via: Option<String>,
+    /// The tunnel is connected (`None`: no tunnel).
+    pub tunnel_connected: Option<bool>,
+    /// The address the DDNS names were last given (`None`: no DDNS, or none sent yet).
+    pub ddns_address: Option<String>,
+    /// The door answered the probe from this machine (`None`: not probed).
+    pub door_answers: Option<bool>,
+    /// The address that answered, or the last one tried.
+    pub door_probed: Option<String>,
+    /// Each service's way in from outside: `yes`, `via_websocket` or `no`.
+    pub services: std::collections::BTreeMap<String, String>,
+}
+
 /// The GPU and FFmpeg.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -451,6 +501,48 @@ pub struct Options {
     pub test_all: bool,
     /// Encryption for the media tests (a passphrase or site trust); `None`: none.
     pub secure: Option<crate::secure::SecureConfig>,
+    /// The Site Manager's status for the off-site checks ([`Group::OffSite`]); `None`:
+    /// they are skipped, saying how to give it.
+    pub site: Option<SiteSource>,
+    /// How long the door probe waits for an answer at each address. Default 3 s.
+    pub door_timeout: Duration,
+}
+
+/// Where the off-site checks get the Site Manager's status: `GET /api/reach`'s answer
+/// (its `reach`, `ddns` and `tunnel`).
+#[derive(Clone)]
+pub enum SiteSource {
+    /// The answer as the caller has it: the Site Manager itself, or a program that embeds
+    /// it or asked already.
+    Status(serde_json::Value),
+    /// Asked by the run: the Site Manager's API (`https://HOST:PORT`, its `/api/reach`)
+    /// with its API key or an access token (`Authorization: Bearer`). `insecure`: its
+    /// certificate isn't checked (the site's own CA; take it on loopback, where nothing
+    /// sits between).
+    #[cfg(feature = "http-client")]
+    Api {
+        /// The Site Manager's web address (`https://HOST:PORT`).
+        url: String,
+        /// Its API key or an access token.
+        key: String,
+        /// Don't check its certificate.
+        insecure: bool,
+    },
+}
+
+impl std::fmt::Debug for SiteSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SiteSource::Status(_) => f.write_str("SiteSource::Status(…)"),
+            // (The key left out.)
+            #[cfg(feature = "http-client")]
+            SiteSource::Api { url, insecure, .. } => f
+                .debug_struct("SiteSource::Api")
+                .field("url", url)
+                .field("insecure", insecure)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 impl Default for Options {
@@ -470,6 +562,8 @@ impl Default for Options {
             test: Vec::new(),
             test_all: false,
             secure: None,
+            site: None,
+            door_timeout: Duration::from_secs(3),
         }
     }
 }

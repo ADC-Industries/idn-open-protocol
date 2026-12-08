@@ -71,13 +71,13 @@ impl ApplicationHandler<Wake> for App {
         }
         // Windows: Direct3D 12 (unless WGPU_BACKEND says), as the switcher, for pictures
         // shared on the GPU (§E.27).
-        let instance = if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
-            wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::DX12,
-                ..wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(
+        // Its shaders by DXC there, as every IDN program's (gpu::with_idn_defaults).
+        let instance = if cfg!(windows) {
+            wgpu::Instance::new(idn_open_protocol::gpu::with_idn_defaults(
+                wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(
                     window.clone(),
-                ))
-            })
+                )),
+            ))
         } else {
             wgpu::Instance::default()
         };

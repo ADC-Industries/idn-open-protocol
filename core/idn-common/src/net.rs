@@ -11,6 +11,10 @@ pub struct Link {
     pub name: String,
     /// Its IPv4 address.
     pub addr: Ipv4Addr,
+    /// Its subnet's prefix length (24 for 255.255.255.0).
+    pub prefix: u8,
+    /// It carries multicast (mDNS is sent and heard on it).
+    pub multicast: bool,
     /// The link is up: connected and carrying.
     pub up: bool,
     /// Its speed in Mbit/s, when known (Wi-Fi and virtual links often don't say).
@@ -216,9 +220,21 @@ fn linux() -> Vec<Link> {
             let mac = std::fs::read_to_string(format!("/sys/class/net/{card}/address"))
                 .ok()
                 .and_then(|s| parse_mac(s.trim()));
+            let prefix = if ifa.ifa_netmask.is_null() {
+                32
+            } else {
+                u32::from_be(
+                    (*(ifa.ifa_netmask as *const libc::sockaddr_in))
+                        .sin_addr
+                        .s_addr,
+                )
+                .count_ones() as u8
+            };
             out.push(Link {
                 name,
                 addr,
+                prefix,
+                multicast: flags & libc::IFF_MULTICAST != 0,
                 up: flags & libc::IFF_UP != 0 && flags & libc::IFF_RUNNING != 0,
                 speed_mbps,
                 physical,
@@ -287,10 +303,15 @@ fn windows() -> Vec<Link> {
                 let sa = (*u).Address.lpSockaddr;
                 if !sa.is_null() && (*sa).sa_family == AF_INET {
                     let sin = &*(sa as *const SOCKADDR_IN);
-                    addrs.push(Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr)));
+                    addrs.push((
+                        Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr)),
+                        (*u).OnLinkPrefixLength.min(32),
+                    ));
                 }
                 u = (*u).Next;
             }
+            // IP_ADAPTER_NO_MULTICAST.
+            let multicast = a.Anonymous2.Flags & 0x10 == 0;
             if addrs.is_empty() {
                 continue;
             }
@@ -316,8 +337,10 @@ fn windows() -> Vec<Link> {
                     m
                 })
                 .filter(|m| *m != [0; 6]);
-            for (k, addr) in addrs.into_iter().enumerate() {
+            for (k, (addr, prefix)) in addrs.into_iter().enumerate() {
                 out.push(Link {
+                    prefix,
+                    multicast,
                     // The second and later addresses named apart (as Linux's aliases).
                     name: if k == 0 {
                         name.clone()
@@ -337,6 +360,33 @@ fn windows() -> Vec<Link> {
             }
         }
         out
+    }
+}
+
+/// A polling listener's wait when no connection is waiting.
+pub const ACCEPT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+/// Its wait after an error that may last (out of file descriptors): not a spin.
+pub const ACCEPT_ERROR_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// One turn of a non-blocking listener's loop, the one rule for every IDN server: a
+/// connection waiting, else `None` after [`ACCEPT_POLL`] (nothing came),
+/// [`ACCEPT_ERROR_WAIT`] (an error that may last), or at once (one that passes on its
+/// own, [`crate::backoff::retry_at_once`]). The connection is as the listener gave it
+/// (non-blocking on some systems: set it as the server needs).
+pub fn accept_or_wait(
+    l: &std::net::TcpListener,
+) -> Option<(std::net::TcpStream, std::net::SocketAddr)> {
+    match l.accept() {
+        Ok(x) => Some(x),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            std::thread::sleep(ACCEPT_POLL);
+            None
+        }
+        Err(e) if crate::backoff::retry_at_once(&e) => None,
+        Err(_) => {
+            std::thread::sleep(ACCEPT_ERROR_WAIT);
+            None
+        }
     }
 }
 
@@ -481,7 +531,9 @@ mod tests {
         assert_eq!(with_default_port("[fe80::1%3]", 5959), "[fe80::1%3]:5959");
         assert_eq!(with_default_port("fe80::1%3", 5959), "[fe80::1%3]:5959");
         assert_eq!(with_default_port("[fe80::1%3]:7", 5959), "[fe80::1%3]:7");
-        assert!(super::is_ipv6("fe80::1%eth0") && !super::is_ipv6("fe80::1%") && !super::is_ipv6("a:b"));
+        assert!(
+            super::is_ipv6("fe80::1%eth0") && !super::is_ipv6("fe80::1%") && !super::is_ipv6("a:b")
+        );
         assert_eq!(split_host(" a.org "), ("a.org", None));
         assert_eq!(split_host("a.org:"), ("a.org", None));
         assert_eq!(split_host("[::1]:8443"), ("::1", Some(8443)));
@@ -525,6 +577,8 @@ mod tests {
         let link = |a: [u8; 4], physical, wireless| Link {
             name: "x".into(),
             addr: Ipv4Addr::from(a),
+            prefix: 24,
+            multicast: true,
             up: true,
             speed_mbps: None,
             physical,

@@ -79,11 +79,11 @@ impl Hub {
             "joined": joined,
             "users": if who.user { Self::presence(st) } else { Vec::new() },
             "settings": settings,
-            "slots": SLOTS,
             "link": Self::link_block(st),
-            // A handset uses the WebSocket for its sound (reliable, over TCP): the server
-            // never steers it to WebRTC (§V.13).
-            "media": if who.handset.is_some() { "websocket" } else { "any" },
+            // How the site's sound travels (§V.8): the default mode and frame size (each
+            // channel's own in its list entry; a talk's in `talking`).
+            "latency": st.settings.latency.as_str(),
+            "frame_ms": st.settings.latency.frame_ms(),
         })
     }
 
@@ -91,6 +91,18 @@ impl Hub {
     /// the WebSocket when the site's `link` setting changes (§V.14).
     pub(crate) fn link_now(&self) -> Value {
         Self::link_block(&self.st.lock_ok())
+    }
+
+    /// The `settings` message the sessions are sent when the site's sound settings
+    /// change (§V.8): the site's latency mode and frame size (the default of channels
+    /// without their own) and `hello`'s `link` block.
+    pub(super) fn site_settings_message(st: &State) -> Value {
+        json!({
+            "t": "settings",
+            "latency": st.settings.latency.as_str(),
+            "frame_ms": st.settings.latency.frame_ms(),
+            "link": Self::link_block(st),
+        })
     }
 
     /// `hello`'s `link`: the site's timings, and where Voice's QUIC is (§V.14), `null`
@@ -126,6 +138,7 @@ impl Hub {
             "channels": st.channels.len(),
             "handsets": Self::handsets_on(&st),
             "frames_dropped": st.frames_dropped,
+            "datagrams_dropped": self.datagrams_dropped(),
             "frame_bytes": self.budget.used(),
             "budget_dropped": self.budget.dropped.load(std::sync::atomic::Ordering::Relaxed),
             "sos": st.alerts.values().map(handsets::Alert::json).collect::<Vec<_>>(),

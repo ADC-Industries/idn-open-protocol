@@ -126,6 +126,44 @@ pub struct ColorConfig {
     pub sdr_white_nits: f32,
 }
 
+impl ColorConfig {
+    /// One sample's 8-bit Y'CbCr (in this configuration's range) as non-linear R'G'B',
+    /// 0 to 1 and not clamped, by its matrix: for code that converts a sample at a time
+    /// (a colour, a look-up table, a preview). Pictures go through [`planes_to_rgba`].
+    pub fn ycbcr_to_rgb(&self, y: f32, cb: f32, cr: f32) -> [f32; 3] {
+        let (kr, kb) = self.matrix.kr_kb();
+        let (kr, kb) = (kr as f32, kb as f32);
+        let kg = 1.0 - kr - kb;
+        let (l, pb, pr) = if self.limited {
+            (
+                (y - 16.0) / 219.0,
+                (cb - 128.0) / 224.0,
+                (cr - 128.0) / 224.0,
+            )
+        } else {
+            (y / 255.0, (cb - 128.0) / 255.0, (cr - 128.0) / 255.0)
+        };
+        let r = l + 2.0 * (1.0 - kr) * pr;
+        let b = l + 2.0 * (1.0 - kb) * pb;
+        let g = (l - kr * r - kb * b) / kg;
+        [r, g, b]
+    }
+
+    /// Non-linear R'G'B' (0 to 1) as 8-bit Y'CbCr samples in this configuration's range,
+    /// not rounded, by its matrix (the other way from [`ColorConfig::ycbcr_to_rgb`]).
+    pub fn rgb_to_ycbcr(&self, [r, g, b]: [f32; 3]) -> [f32; 3] {
+        let (kr, kb) = self.matrix.kr_kb();
+        let (kr, kb) = (kr as f32, kb as f32);
+        let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+        let (pb, pr) = ((b - y) / (2.0 * (1.0 - kb)), (r - y) / (2.0 * (1.0 - kr)));
+        if self.limited {
+            [16.0 + 219.0 * y, 128.0 + 224.0 * pb, 128.0 + 224.0 * pr]
+        } else {
+            [255.0 * y, 128.0 + 255.0 * pb, 128.0 + 255.0 * pr]
+        }
+    }
+}
+
 impl Default for ColorConfig {
     fn default() -> Self {
         ColorConfig {

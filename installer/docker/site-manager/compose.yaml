@@ -17,10 +17,8 @@ services:
     #   - "29202:29202"           # the LAN API (https, /api/v1/)
     #   - "5959:5959"             # the discovery server and the site's trust connections
     #   - "8080:8080"             # HTTP: the link API (/api/), the WebSocket link, /mqtt
-    #   - "29206:29206/udp"       # the machines' link over QUIC
+    #   - "29206:29206/udp"       # the door: the machines' link and Voice over QUIC
     #   - "29203:29203"           # Voice over HTTPS
-    #   - "29203:29203/udp"       # Voice over IDN's link (QUIC)
-    #   - "29207:29207/udp"       # Voice's calls
     #   - "1883:1883"             # MQTT, when the broker is on
     # command: ["--no-announce"]  # added to --trust-dir /data off the site's network
     # Nothing written but /data and /tmp; no root, no extra privileges.

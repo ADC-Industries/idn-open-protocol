@@ -2,10 +2,13 @@
 //! text and sound frames, in order) and what goes out. A reader and a writer task each;
 //! the connection ends when either does (the incoming channel closes).
 //!
-//! - **WebSocket**: `GET …/ws` with `Authorization: Bearer CREDENTIAL` (TLS with the pin,
-//!   or plain where the site allows plain handsets), `?resume=TOKEN&have=…` to come back.
+//! - **WebSocket**: `GET …/ws` with `Authorization: Bearer CREDENTIAL` (TLS with the pin;
+//!   plain only to loopback, or with `allow_plain` where the site allows plain handsets),
+//!   `?resume=TOKEN&have=…` to come back.
 //! - **QUIC** (the link, `idn-voice/1`): one bidirectional stream; the first frame a JSON
-//!   `auth` with the credential, `resume` and `have`.
+//!   `auth` with the credential, `resume` and `have`. QUIC datagrams are taken in too (a
+//!   `datagram` site sends sound that way: each one sound message, as the stream's kind-1
+//!   payload), and the session sends its own through [`Conn::quic_connection`].
 //!
 //! Either way the server's first message is `hello` (or `bye`/`error` and the end).
 
@@ -29,10 +32,20 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 pub(crate) enum Wire {
     Json(String),
     Sound(Vec<u8>),
+    /// A sound message that came as a QUIC datagram (incoming only; written out, it goes
+    /// as sound on the stream).
+    Datagram(Vec<u8>),
 }
 
 /// Messages a writer holds before the session waits on it (a stalled link).
 const WRITER_QUEUE: usize = 256;
+
+/// QUIC datagrams received and not yet read, bytes at most (about a second of a few
+/// talkers' sound); past it quinn drops them.
+const DATAGRAM_RECEIVE: usize = 64 * 1024;
+/// QUIC datagrams waiting to be sent, bytes at most: a congested path drops the oldest
+/// rather than delaying the newest (a datagram talk is live or not at all).
+const DATAGRAM_SEND: usize = 16 * 1024;
 
 /// A connection that said `hello`.
 pub(crate) struct Conn {
@@ -48,6 +61,11 @@ pub(crate) struct Conn {
 }
 
 impl Conn {
+    /// The QUIC connection (QUIC only), for sending datagrams.
+    pub fn quic_connection(&self) -> Option<quinn::Connection> {
+        self.quic.clone()
+    }
+
     /// Ends it at once (no `bye`: the session waits for a resume, or moved on).
     pub fn drop_now(&mut self) {
         if let Some(q) = &self.quic {
@@ -164,6 +182,14 @@ pub(crate) async fn websocket(
     resume: Option<&ResumeState>,
 ) -> Result<(Conn, Value), Refused> {
     let u = parse_url(url).ok_or_else(|| other(format!("not an address: {url}")))?;
+    // The credential never in the clear on the network ([`Config::allow_plain`]): not
+    // even dialled.
+    if !u.tls && !cfg.allow_plain && !crate::config::loopback_host(&u.host) {
+        return Err(other(format!(
+            "{url}: plain ws:// to another machine (the credential in the clear); \
+             not without allow_plain"
+        )));
+    }
     let tcp = tokio::net::TcpStream::connect((u.host.as_str(), u.port))
         .await
         .map_err(|e| other(format!("{url}: {e}")))?;
@@ -259,7 +285,7 @@ pub(crate) async fn websocket(
         while let Some(w) = out_rx.recv().await {
             let m = match w {
                 Wire::Json(s) => Message::text(s),
-                Wire::Sound(b) => Message::binary(b),
+                Wire::Sound(b) | Wire::Datagram(b) => Message::binary(b),
             };
             if sink.send(m).await.is_err() {
                 break;
@@ -417,6 +443,10 @@ async fn quic_one(
     // Voice uses the one stream the client opens; the server opens none.
     t.max_concurrent_bidi_streams(0u32.into());
     t.max_concurrent_uni_streams(0u32.into());
+    // Datagrams taken (a `datagram` site sends sound that way) and sent, each way
+    // bounded.
+    t.datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE));
+    t.datagram_send_buffer_size(DATAGRAM_SEND);
     qc.transport_config(Arc::new(t));
     // The pin, not the name, is checked; the name only has to be one.
     let name = if rustls::pki_types::ServerName::try_from(host).is_ok() {
@@ -454,7 +484,30 @@ async fn quic_one(
     };
     let (in_tx, rx) = mpsc::channel(WRITER_QUEUE);
     let (tx, mut out_rx) = mpsc::channel::<Wire>(WRITER_QUEUE);
+    // The datagrams' reader ends with the stream's (the incoming channel then closes).
+    let (stream_done, mut stream_ended) = tokio::sync::oneshot::channel::<()>();
+    let datagram_in = in_tx.clone();
+    let dconn = conn.clone();
+    let datagrams = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                d = dconn.read_datagram() => match d {
+                    // (The session behind: dropped, as the network would.)
+                    Ok(b) => {
+                        if let Err(mpsc::error::TrySendError::Closed(_)) =
+                            datagram_in.try_send(Wire::Datagram(b.to_vec()))
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                },
+                _ = &mut stream_ended => break,
+            }
+        }
+    });
     let reader = tokio::spawn(async move {
+        let _done = stream_done;
         // A frame too long or cut ends it (a protocol error); another kind is skipped
         // (VOICE-CLIENT.md §12: a later server's).
         while let Ok(Some((kind, b))) = read_frame(&mut recv, MAX_FROM_SERVER).await {
@@ -472,7 +525,7 @@ async fn quic_one(
         while let Some(w) = out_rx.recv().await {
             let r = match w {
                 Wire::Json(s) => write_frame(&mut send, KIND_JSON, s.as_bytes()).await,
-                Wire::Sound(b) => write_frame(&mut send, KIND_SOUND, &b).await,
+                Wire::Sound(b) | Wire::Datagram(b) => write_frame(&mut send, KIND_SOUND, &b).await,
             };
             if r.is_err() {
                 break;
@@ -491,7 +544,8 @@ async fn quic_one(
             rx,
             pinned: true,
             quic: Some(conn),
-            tasks: vec![reader, writer],
+            // (The writer second: `flush` waits on it.)
+            tasks: vec![reader, writer, datagrams],
         },
         hello,
     ))

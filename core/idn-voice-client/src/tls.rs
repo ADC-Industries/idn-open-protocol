@@ -18,23 +18,11 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 
 /// The ALPN of Voice on the link.
-pub(crate) const ALPN_VOICE: &[u8] = b"idn-voice/1";
+pub(crate) const ALPN_VOICE: &[u8] = idn_voice_audio::link::ALPN.as_bytes();
 
-/// rustls with ring for every configuration (as `idn_open_protocol::secure::
-/// crypto_provider`, not a dependency here): ChaCha20 first on processors without AES
-/// instructions (32-bit ARM handsets), as it is much quicker there.
-pub(crate) fn provider() -> Arc<CryptoProvider> {
-    static P: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
-    P.get_or_init(|| {
-        let mut p = rustls::crypto::ring::default_provider();
-        if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
-            p.cipher_suites
-                .sort_by_key(|s| s.suite() != rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
-        }
-        Arc::new(p)
-    })
-    .clone()
-}
+/// rustls with ring for every configuration: IDN's one provider (idn-pin's), ChaCha20
+/// first on processors without AES instructions (32-bit ARM handsets).
+pub(crate) use idn_pin::crypto_provider as provider;
 
 pub(crate) use idn_pin::sha256;
 

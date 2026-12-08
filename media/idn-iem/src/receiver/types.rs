@@ -179,8 +179,6 @@ pub struct Config {
     pub multicast_wait: Duration,
     /// The interface to join the group on (`None`: the system's choice).
     pub multicast_interface: Option<Ipv4Addr>,
-    /// Ask to talk back (push-to-talk). A token that may not talk keeps listening.
-    pub talk: bool,
     /// The jitter buffer: its start (and first target), and its bounds (ms).
     pub buffer_ms: f32,
     pub min_buffer_ms: f32,
@@ -201,7 +199,6 @@ impl Default for Config {
             transport: Transport::Auto,
             multicast_wait: Duration::from_millis(1500),
             multicast_interface: None,
-            talk: false,
             buffer_ms: 15.0,
             min_buffer_ms: 10.0,
             max_buffer_ms: 100.0,
@@ -213,7 +210,7 @@ impl Default for Config {
 
 impl Config {
     /// From JSON (the C ABI's): `desk`, `token`, `mix`, `transport` (`auto`, `unicast`,
-    /// `multicast`), `ca_sha256`, `talk`, `buffer_ms`, `min_buffer_ms`, `max_buffer_ms`,
+    /// `multicast`), `ca_sha256`, `buffer_ms`, `min_buffer_ms`, `max_buffer_ms`,
     /// `multicast_wait_ms`, `multicast_interface`, `udp_port`, `connect_timeout_ms`. A
     /// certificate to pin comes beside it ([`Trust::Certificate`]).
     pub fn from_json(v: &Value) -> Result<Config, Error> {
@@ -255,7 +252,6 @@ impl Config {
                         .ok_or_else(|| bad("multicast_interface"))?,
                 ),
             },
-            talk: v["talk"].as_bool().unwrap_or(false),
             buffer_ms: f("buffer_ms", d.buffer_ms)?,
             min_buffer_ms: f("min_buffer_ms", d.min_buffer_ms)?,
             max_buffer_ms: f("max_buffer_ms", d.max_buffer_ms)?,
@@ -297,10 +293,6 @@ pub enum Event {
     MixChanged,
     /// The flow's channels changed (marked, unmarked, renamed, paired).
     ChannelsChanged,
-    /// The token may not talk back: listening only.
-    TalkRefused {
-        reason: String,
-    },
     Error(Error),
 }
 
@@ -320,7 +312,6 @@ impl Event {
             }
             Event::MixChanged => json!({"type": "mix_changed"}),
             Event::ChannelsChanged => json!({"type": "channels_changed"}),
-            Event::TalkRefused { reason } => json!({"type": "talk_refused", "reason": reason}),
             Event::Error(e) => {
                 json!({"type": "error", "error": e.kind(), "message": e.to_string()})
             }
@@ -353,8 +344,6 @@ pub struct Status {
     pub output_ms: f32,
     /// Desk to ear: the desk's part, half the round trip, the buffer and the output.
     pub latency_ms: f32,
-    pub talk_allowed: bool,
-    pub talking: bool,
     /// Channels decoded (those in the mix).
     pub channels: usize,
     pub counters: Counters,
@@ -377,7 +366,6 @@ impl Status {
             "loss_pct": r1(self.loss_pct), "rtt_ms": self.rtt_ms.map(r1),
             "desk_ms": r1(self.desk_ms), "output_ms": r1(self.output_ms),
             "latency_ms": r1(self.latency_ms),
-            "talk_allowed": self.talk_allowed, "talking": self.talking,
             "channels": self.channels,
             "counters": {"packets": c.packets, "duplicates": c.duplicates, "late": c.late,
                          "lost": c.lost, "concealed": c.concealed, "underruns": c.underruns,
@@ -398,8 +386,8 @@ pub struct Level {
 impl Default for Level {
     fn default() -> Self {
         Level {
-            peak_db: mixing::LEVEL_MIN,
-            rms_db: mixing::LEVEL_MIN,
+            peak_db: crate::levels::LEVEL_MIN,
+            rms_db: crate::levels::LEVEL_MIN,
         }
     }
 }
@@ -411,9 +399,9 @@ impl Level {
             let d = if v > 1e-7 && v.is_finite() {
                 20.0 * v.log10()
             } else {
-                mixing::LEVEL_MIN
+                crate::levels::LEVEL_MIN
             };
-            (d.max(mixing::LEVEL_MIN) * 10.0).round() / 10.0
+            (d.max(crate::levels::LEVEL_MIN) * 10.0).round() / 10.0
         };
         Level {
             peak_db: db(peak),
@@ -462,17 +450,16 @@ impl Meters {
         let seq = v["seq"].as_u64()?;
         let mut out = BTreeMap::new();
         for (id, l) in v["ch"].as_object()? {
-            let (Ok(id), Some(p), Some(r)) =
-                (id.parse::<u16>(), l[0].as_f64(), l[1].as_f64())
+            let (Ok(id), Some(p), Some(r)) = (id.parse::<u16>(), l[0].as_f64(), l[1].as_f64())
             else {
                 continue;
             };
             let level = |x: f64| {
                 let x = x as f32;
                 if x.is_finite() {
-                    x.max(mixing::LEVEL_MIN)
+                    x.max(crate::levels::LEVEL_MIN)
                 } else {
-                    mixing::LEVEL_MIN
+                    crate::levels::LEVEL_MIN
                 }
             };
             out.insert(

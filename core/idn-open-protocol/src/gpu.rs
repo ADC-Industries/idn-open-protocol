@@ -35,7 +35,10 @@ pub use ring::*;
 pub use scale::*;
 pub use share::*;
 pub use host::{import_host, request_device};
-pub use pool::{Buffers, Staging, block_on, instance_descriptor, open_device};
+pub use pool::{
+    AdapterOpts, Buffers, ErrorSlot, Software, Staging, adapter, adapter_name, block_on,
+    catch_errors, instance, instance_descriptor, open_device, open_on, with_idn_defaults,
+};
 #[cfg(target_os = "linux")]
 pub use external::{dmabuf_modifiers, exportable_buffer};
 /// The Vulkan bindings wgpu uses (for adapters that reach Vulkan directly: FFmpeg's

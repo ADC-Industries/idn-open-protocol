@@ -92,6 +92,12 @@ impl Host for QueuedHost {
     fn password_stamp(&self, name: &str) -> Option<u64> {
         self.inner.password_stamp(name)
     }
+    fn site_token(&self, token: &str) -> Option<crate::User> {
+        self.inner.site_token(token)
+    }
+    fn public_urls(&self) -> Vec<String> {
+        self.inner.public_urls()
+    }
     fn publish(&self, topic: &str, body: &Value, retain: bool) {
         let mut g = self.queue.q.lock_ok();
         if retain {

@@ -11,6 +11,9 @@ default = ["net"]
 # STUN, hole punching and port mapping, with the network crates they need. Without it only
 # `upgrade` is built (std and idn-common): what a phone library takes.
 net = ["dep:idn-open-protocol", "dep:quinn", "dep:tokio", "dep:serde"]
+# The door: one QUIC endpoint for a site's internet-facing services, told apart by ALPN
+# (needs TLS: rustls with ring).
+door = ["net", "dep:rustls", "dep:socket2", "quinn/rustls", "quinn/ring"]
 
 [dependencies]
 idn-common = { path = "../idn-common" }
@@ -22,6 +25,8 @@ idn-open-protocol = { path = "../idn-open-protocol", optional = true }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio"], optional = true }
 tokio = { version = "1", features = ["net", "time", "sync", "macros", "rt"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+socket2 = { version = "0.6.5", optional = true }
 
 [dev-dependencies]
 # A QUIC endpoint on the shared socket in the tests (`EndpointConfig::default` needs a

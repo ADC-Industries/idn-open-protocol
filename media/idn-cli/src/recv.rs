@@ -7,7 +7,9 @@
 //! transports to advertise (chapter 6); `inline` asks for media on the control
 //! connection instead.
 
+use idn_common::pcm::Pcm;
 use idn_common::sync::LockOk as _;
+use idn_common::wav::WavWriter;
 use idn_open_protocol::control;
 use idn_open_protocol::hx;
 use idn_open_protocol::input::{
@@ -15,7 +17,7 @@ use idn_open_protocol::input::{
 };
 use idn_open_protocol::shq::{Fourcc, Picture, Plane};
 use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -342,12 +344,12 @@ impl Y4mOut {
     }
 }
 
-/// Float32 WAV writer; the header is rewritten as data arrives so the file is always valid.
+/// Float32 WAV writer (idn_common::wav); the header is rewritten as data arrives so the
+/// file is always valid.
 struct WavOut {
-    file: File,
+    w: WavWriter<File>,
     channels: u32,
     rate: u32,
-    bytes: u32,
 }
 
 impl WavOut {
@@ -356,69 +358,39 @@ impl WavOut {
             "   writing {} ({channels} ch, {rate} Hz, float32)",
             path.display()
         );
-        let mut w = WavOut {
-            file: File::create(path)?,
+        // (The channel count comes from the sender: a WAV says 65535 at most.)
+        let ch = channels.min(u32::from(u16::MAX)) as u16;
+        Ok(WavOut {
+            w: WavWriter::new(File::create(path)?, Pcm::F32, ch, rate)?,
             channels,
             rate,
-            bytes: 0,
-        };
-        w.header()?;
-        Ok(w)
-    }
-
-    fn header(&mut self) -> std::io::Result<()> {
-        let mut h = Vec::with_capacity(44);
-        h.extend_from_slice(b"RIFF");
-        // Sizes and rates saturate: the sample rate and channel count come from the sender,
-        // and a WAV file can't describe more than 4 GB anyway.
-        h.extend_from_slice(&self.bytes.saturating_add(36).to_le_bytes());
-        h.extend_from_slice(b"WAVEfmt ");
-        h.extend_from_slice(&16u32.to_le_bytes());
-        h.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
-        h.extend_from_slice(&(self.channels.min(u16::MAX as u32) as u16).to_le_bytes());
-        h.extend_from_slice(&self.rate.to_le_bytes());
-        let frame = self.channels.saturating_mul(4);
-        h.extend_from_slice(&self.rate.saturating_mul(frame).to_le_bytes());
-        h.extend_from_slice(&(frame.min(u16::MAX as u32) as u16).to_le_bytes());
-        h.extend_from_slice(&32u16.to_le_bytes());
-        h.extend_from_slice(b"data");
-        h.extend_from_slice(&self.bytes.to_le_bytes());
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&h)?;
-        self.file.seek(SeekFrom::End(0))?;
-        Ok(())
+        })
     }
 
     fn write(&mut self, planar: &[Vec<f32>]) -> std::io::Result<()> {
-        let n = planar.first().map_or(0, |c| c.len());
-        let mut buf = Vec::with_capacity(n * planar.len() * 4);
-        for t in 0..n {
-            for c in planar {
-                buf.extend_from_slice(&c[t].to_le_bytes());
-            }
-        }
-        self.file.write_all(&buf)?;
-        self.bytes = self.bytes.saturating_add(buf.len() as u32);
-        self.header()
+        self.w.write_planar(planar)?;
+        self.w.update_header()
     }
 }
 
-/// Preview only: BT.709 limited-range to RGB (colorimetry is an open question, §3.14).
+/// Preview only: the picture as RGB by the library's terms (BT.709, limited range: what
+/// the decoder hands over; the input's RGBA, with the source's own colorimetry, is
+/// written as PAM).
 fn write_ppm(path: PathBuf, pic: &Picture) -> std::io::Result<()> {
+    let bt709 = idn_open_protocol::color::ColorConfig::default();
     let (w, h) = (pic.width, pic.height);
     let (y, cb, cr) = (&pic.planes[0], &pic.planes[1], &pic.planes[2]);
     let (sx, sy) = (w.div_ceil(cb.width), h.div_ceil(cb.height));
     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
     for j in 0..h {
         for i in 0..w {
-            let yy = (y.data[j * w + i] as f32 - 16.0) * 255.0 / 219.0;
             let ci = (j / sy) * cb.width + i / sx;
-            let u = (cb.data[ci] as f32 - 128.0) * 255.0 / 224.0;
-            let v = (cr.data[ci] as f32 - 128.0) * 255.0 / 224.0;
-            let r = yy + 1.5748 * v;
-            let g = yy - 0.1873 * u - 0.4681 * v;
-            let b = yy + 1.8556 * u;
-            out.extend([r, g, b].map(|c| c.round().clamp(0.0, 255.0) as u8));
+            let rgb = bt709.ycbcr_to_rgb(
+                y.data[j * w + i] as f32,
+                cb.data[ci] as f32,
+                cr.data[ci] as f32,
+            );
+            out.extend(rgb.map(|c| (c * 255.0).round().clamp(0.0, 255.0) as u8));
         }
     }
     std::fs::write(path, out)
@@ -441,7 +413,11 @@ pub fn main() -> std::io::Result<()> {
     }
 
     // Discovery Server receiver advertising (§8.3.3): optionally wait to be told the source.
-    let full_name_adv = format!("{} ({})", hostname(), args.name);
+    let full_name_adv = format!(
+        "{} ({})",
+        idn_open_protocol::discovery::hostname(),
+        args.name
+    );
     let advertiser = if args.advertise {
         let sv = idn_open_protocol::discovery::ds::server_addr(args.server.as_deref().unwrap())?;
         let a = idn_open_protocol::discovery::ds::Advertiser::start(sv, &full_name_adv, "video")?;
@@ -729,10 +705,6 @@ pub fn main() -> std::io::Result<()> {
         }
     }
     run.summary(&args, input)
-}
-
-fn hostname() -> String {
-    idn_open_protocol::discovery::hostname()
 }
 
 /// What a run keeps between its events: the files written, the counts and timings the

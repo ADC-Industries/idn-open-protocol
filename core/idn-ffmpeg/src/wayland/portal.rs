@@ -18,7 +18,7 @@ pub struct Grant {
 }
 
 fn tokens_path() -> Option<std::path::PathBuf> {
-    idn_open_protocol::link::LinkConfig::default_dir().map(|d| d.join("screen-share.txt"))
+    Some(idn_common::paths::state_dir_or_temp().join("screen-share.txt"))
 }
 
 /// The restore token kept for `name`.

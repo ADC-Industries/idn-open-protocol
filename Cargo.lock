@@ -2345,6 +2345,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 
@@ -2407,6 +2408,7 @@ dependencies = [
  "idn-common",
  "idn-input",
  "idn-open-protocol",
+ "idn-voice-audio",
  "libc",
  "libloading 0.9.1",
  "serde_json",
@@ -2429,8 +2431,9 @@ dependencies = [
  "idn-mixer",
  "idn-open-protocol",
  "idn-pin",
+ "idn-voice-audio",
+ "idn-voice-client",
  "libc",
- "opusic-c",
  "ring",
  "rustls",
  "serde_json",
@@ -2461,6 +2464,7 @@ dependencies = [
  "idn-common",
  "idn-nat",
  "idn-open-protocol",
+ "idn-pin",
  "idn-store",
  "quinn",
  "ring",
@@ -2516,7 +2520,9 @@ dependencies = [
  "idn-common",
  "idn-open-protocol",
  "quinn",
+ "rustls",
  "serde",
+ "socket2",
  "tokio",
 ]
 
@@ -2600,10 +2606,12 @@ version = "0.4.9"
 dependencies = [
  "argon2",
  "ash",
+ "axum",
  "bytemuck",
  "bytes",
  "hkdf 0.13.0",
  "idn-common",
+ "idn-pin",
  "libc",
  "quinn",
  "quinn-proto",
@@ -2700,6 +2708,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "toml",
  "tungstenite 0.30.0",
@@ -2730,6 +2739,7 @@ version = "0.4.9"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
+ "idn-pin",
  "postgres",
  "rcgen",
  "redb",
@@ -2773,24 +2783,32 @@ version = "0.4.9"
 dependencies = [
  "axum",
  "bytes",
- "data-encoding",
  "futures-util",
  "hyper",
  "hyper-util",
  "idn-common",
  "idn-mqtt",
+ "idn-nat",
  "idn-open-protocol",
  "idn-store",
+ "idn-voice-audio",
  "qrcodegen",
  "quinn",
  "rustls",
  "serde",
  "serde_json",
- "str0m",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.30.0",
  "tower",
+]
+
+[[package]]
+name = "idn-voice-audio"
+version = "0.4.9"
+dependencies = [
+ "opusic-c",
+ "tokio",
 ]
 
 [[package]]
@@ -2804,7 +2822,7 @@ dependencies = [
  "idn-open-protocol",
  "idn-pin",
  "idn-voice",
- "opusic-c",
+ "idn-voice-audio",
  "quinn",
  "rcgen",
  "rustls",

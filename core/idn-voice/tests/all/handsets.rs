@@ -90,7 +90,6 @@ impl Host for RecHost {
 pub(crate) async fn server() -> (SocketAddr, Voice, Arc<Told>) {
     let dir = idn_common::testing::TempDir::new("voice-handsets");
     let mut cfg = VoiceConfig::new(dir.to_path_buf());
-    cfg.udp = None;
     cfg.cert_sha256 = None;
     cfg.urls = vec![];
     let told = Arc::new(Told::default());
@@ -438,7 +437,7 @@ async fn a_handset_signs_in_with_its_credential_is_never_admin_and_revoking_ends
     assert_eq!(me["admin"], false);
     assert_eq!(me["handset"]["name"], "Truck 7");
     assert_eq!(me["roles"], json!(["handset"]));
-    assert_eq!(h.hello["media"], "websocket");
+    assert!(h.hello.get("media").is_none());
     assert!(h.hello["resume"].as_str().is_some_and(|t| t.len() > 20));
     assert_eq!(h.hello["link"]["ping_s"], 10);
     assert_eq!(h.hello["link"]["jitter_start_ms"], 200);

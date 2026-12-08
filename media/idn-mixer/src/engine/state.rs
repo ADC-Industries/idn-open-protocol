@@ -351,8 +351,7 @@ pub struct InputSource {
     /// The desk input, from 1.
     pub input: usize,
     /// `idn` (a route of the site's routing matrix), `net` (a network-audio device's
-    /// channels used directly, R.33), `card` (a sound card), `talkback` (an IEM mix's);
-    /// null: nothing feeds it.
+    /// channels used directly, R.33) or `card` (a sound card); null: nothing feeds it.
     pub kind: Option<String>,
     /// In words, as `input_names` ("Stage box 13", "Net 5").
     pub label: String,
@@ -365,6 +364,12 @@ pub struct InputSource {
     /// Where the sound starts, where known: a network device's channel ("Stage Box Left",
     /// "Mic 5"), a sound card's input, a desk's bus.
     pub origin: Option<InputOrigin>,
+    /// Who is talking on it now, by name, when its transmitter says (`<idn_talkers>` in
+    /// its metadata: an IDN Voice channel's program output); empty while nobody is.
+    /// Absent for a source that never said; forgotten when its route goes, or when its
+    /// transmitter hasn't said it again for 5 s (it repeats it every 2 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talkers: Option<Vec<String>>,
 }
 
 /// A device and its channel, where a desk input's sound starts (§M.28.3).

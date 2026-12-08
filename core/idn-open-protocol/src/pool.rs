@@ -178,8 +178,7 @@ static MACHINE: AtomicUsize = AtomicUsize::new(0);
 /// else [`default_threads`].
 fn wanted_size() -> usize {
     let env = || {
-        std::env::var("IDN_WORKER_THREADS")
-            .ok()
+        idn_common::switches::value("IDN_WORKER_THREADS")
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
     };

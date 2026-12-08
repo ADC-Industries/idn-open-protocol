@@ -32,10 +32,9 @@
 //! ```
 
 use crate::Ffmpeg;
-use crate::failures::FailureRun;
-use crate::opus::OpusEncoder;
+use crate::opus_feed::{OpusFeed, source_and_channel};
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::codec::{Codec, EncoderConfig, VideoEncoder};
+use idn_open_protocol::codec::{Codec, bitrate_for};
 use idn_open_protocol::discovery::{Browser, BrowserConfig};
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
 use idn_open_protocol::web::{Handler, PasswordGate, Request, Response, serve};
@@ -94,21 +93,9 @@ pub struct ListenChannel {
     pub source: String,
 }
 
-/// A source and the first of the two channels taken from it: `SOURCE|ch=N` (N from 1)
-/// takes channels N and N+1 (a desk's matrix or aux pair), `SOURCE` alone the first two.
-pub fn source_and_channel(s: &str) -> (&str, usize) {
-    match s.rsplit_once("|ch=") {
-        Some((src, n)) => match n.trim().parse::<usize>() {
-            Ok(n) if n >= 1 => (src.trim(), n - 1),
-            _ => (s, 0),
-        },
-        None => (s, 0),
-    }
-}
-
 impl ListenChannel {
     /// `Name=SOURCE` or `Name=SOURCE|ch=N` (as `idn listen` and the Node's
-    /// `listen.channels` take it; see [`source_and_channel`]).
+    /// `listen.channels` take it: `|ch=N` takes channels N and N+1, from 1).
     pub fn parse(s: &str) -> Option<ListenChannel> {
         let (n, src) = s.split_once('=')?;
         let (name, source) = (n.trim(), src.trim());
@@ -402,10 +389,7 @@ fn handle_request(st: &Arc<State>, r: Request) -> Response {
             let Some(source) = percent_decode(&p["/whep/".len()..]) else {
                 return err("400 Bad Request", "the source's name is badly encoded");
             };
-            let source: String = source
-                .chars()
-                .filter(|c| !c.is_control())
-                .collect();
+            let source: String = source.chars().filter(|c| !c.is_control()).collect();
             let Ok(sdp) = std::str::from_utf8(&r.body) else {
                 return err("400 Bad Request", "the offer isn't text");
             };
@@ -817,24 +801,30 @@ fn run_feed(st: &State, feed: &str, f: &Feed) -> io::Result<()> {
         queue: 4,
         // (Made Opus for the browser: lossless would only double the network's load.)
         lossless_audio: false,
+        // A source that sends H.264 (codec/1, NDI|HX) passes through as it comes, not
+        // decoded and encoded again here; the others come as SpeedHQ and are encoded.
+        codec: (!listening).then(|| {
+            let decoder: Arc<dyn idn_open_protocol::codec::DecoderFactory> = st.ff.clone();
+            idn_open_protocol::codec::CodecInput {
+                prefer: vec![Codec::H264],
+                pass_through: true,
+                ..idn_open_protocol::codec::CodecInput::new(
+                    decoder,
+                    idn_open_protocol::codec::CodecUse::Prefer,
+                )
+            }
+        }),
         ..InputConfig::new(name)
     })?;
     log(&format!("{name}: receiving"));
     let t0 = Instant::now();
     let since = |w: Instant| w.duration_since(t0);
-    let mut enc: Option<(Box<dyn VideoEncoder>, (usize, usize))> = None;
-    let mut opus: Option<OpusEncoder> = None;
-    // Sound at 44.1 or 96 kHz to Opus's 48 kHz (§N.40): a sinc filter kept across blocks.
-    let mut to48 = To48k::default();
-    let mut aac: Option<(Vec<u8>, Box<dyn idn_open_protocol::codec::AudioDecoder>)> = None;
+    let mut enc = crate::live::LiveEncoder::new(Codec::H264, &format!("view: {name}"));
+    // Its sound (float, or an NDI|HX source's AAC) as stereo 48 kHz Opus, the one way
+    // every program does it (opus_feed).
+    let mut opus = OpusFeed::new(&format!("view: {name}"), first, kbps, OPUS_FRAME_MS);
     let mbps = st.cfg.mbps_1080p.unwrap_or(4.0);
     let mut sent_audio_samples: u64 = 0;
-    // An odd-sized picture's planes scaled to the even size H.264 takes.
-    let mut scaler = None;
-    let mut scaled_frame = None;
-    // Codec errors in a row: each costs a picture or a packet; too many end the feed.
-    let mut video_failures = FailureRun::default();
-    let mut audio_failures = FailureRun::default();
     while !f.stop.load(Ordering::Relaxed) {
         let Some(ev) = input.recv(Duration::from_millis(200)) else {
             continue;
@@ -842,119 +832,58 @@ fn run_feed(st: &State, feed: &str, f: &Feed) -> io::Result<()> {
         match ev {
             InputEvent::Video(v) => {
                 let p = &v.picture;
-                // H.264 at 4:2:0 takes even sizes only: an odd one scaled a pixel down.
-                let size = crate::gateway::fit(p.width, p.height, None);
-                if size.0 == 0 || size.1 == 0 {
-                    v.picture.recycle();
-                    continue;
-                }
-                if enc.as_ref().is_none_or(|e| e.1 != size) {
-                    let fps = (v.header.frame_rate_n.max(1), v.header.frame_rate_d.max(1));
-                    let cfg = EncoderConfig {
-                        codec: Codec::H264,
-                        width: size.0,
-                        height: size.1,
-                        frame_rate: fps,
-                        bitrate: ((mbps * 1e6) * (size.0 * size.1) as f64 / (1920.0 * 1080.0))
-                            .max(800_000.0) as u64,
-                        keyframe_interval: (fps.0.saturating_mul(2) / fps.1.max(1)).max(1),
-                    };
-                    // The GPU's H.264, else the CPU's (OpenH264, libx264).
-                    match st.ff.h264(&cfg) {
-                        Ok(e) => enc = Some((e.0, size)),
-                        Err(e) => {
-                            if video_failures.failed(&e)? {
-                                log(&format!("{name}: opening the H.264 encoder: {e}"));
-                            }
-                            v.picture.recycle();
-                            continue;
-                        }
-                    }
-                }
                 let wall = Instant::now();
                 let pts = since(wall).as_nanos() as i64 / 100;
                 let force = f.keyframe.swap(false, Ordering::Relaxed);
-                let scaled = if size == (p.width, p.height) {
-                    None
-                } else {
-                    match crate::gateway::scale_planes(
-                        &p.planes,
-                        p.fourcc,
-                        size.0,
-                        size.1,
-                        &mut scaler,
-                        &mut scaled_frame,
-                    ) {
-                        Ok(planes) => Some(planes),
-                        Err(e) => {
-                            if video_failures.failed(&e)? {
-                                log(&format!("{name}: scaling: {e}"));
-                            }
-                            f.keyframe.fetch_or(force, Ordering::Relaxed);
-                            v.picture.recycle();
-                            continue;
-                        }
-                    }
+                let pic = crate::live::LivePicture {
+                    planes: &p.planes,
+                    layout: p.fourcc,
+                    width: p.width,
+                    height: p.height,
+                    fps: (v.header.frame_rate_n, v.header.frame_rate_d),
                 };
-                let planes = scaled.as_deref().unwrap_or(p.planes.as_slice());
-                let out = enc.as_mut().unwrap().0.encode(planes, p.fourcc, pts, force);
+                let out = enc.encode(
+                    &st.ff,
+                    &pic,
+                    |(w, h)| bitrate_for(mbps, w, h, MIN_BITRATE),
+                    pts,
+                    force,
+                )?;
                 // Its memory back to the decoder for the next picture.
                 v.picture.recycle();
-                let out = match out {
-                    Ok(out) => {
-                        video_failures.ok();
-                        out
-                    }
-                    // This picture dropped and the encoder opened again for the next
-                    // (with a keyframe): one codec error doesn't cut every viewer.
-                    Err(e) => {
-                        if video_failures.failed(&e)? {
-                            log(&format!("{name}: H.264 encode: {e}"));
-                        }
-                        enc = None;
-                        f.keyframe.store(true, Ordering::Relaxed);
-                        continue;
-                    }
-                };
-                for e in out {
-                    let mut data = e.data;
-                    if e.keyframe && !e.extra.is_empty() && !has_sps(&data) {
-                        let mut d = e.extra.clone();
-                        d.extend_from_slice(&data);
-                        data = d;
-                    }
+                for e in out.into_iter().flatten() {
                     fan_out(
                         f,
                         Media::Video {
-                            data: data.into(),
+                            data: crate::h264::with_params(e).into(),
                             t: MediaTime::from_90khz((since(wall).as_micros() * 9 / 100) as u64),
                             wall,
                         },
                     );
                 }
             }
-            // NDI|HX H.264: as it came (keyframe requests can't reach it; its own interval).
+            // H.264 from the source (codec/1, NDI|HX): as it came, its parameter sets in
+            // band on keyframes (keyframe requests can't reach it; its own interval).
             InputEvent::Compressed(c) if c.codec == Codec::H264 => {
                 let wall = Instant::now();
+                let data = crate::h264::with_params(idn_open_protocol::codec::Encoded {
+                    data: c.data,
+                    keyframe: c.keyframe,
+                    extra: c.extra,
+                });
                 fan_out(
                     f,
                     Media::Video {
-                        data: c.data.into(),
+                        data: data.into(),
                         t: MediaTime::from_90khz((since(wall).as_micros() * 9 / 100) as u64),
                         wall,
                     },
                 );
             }
-            InputEvent::Audio(a) => {
-                let o = match opus.as_mut() {
-                    Some(o) => o,
-                    None => opus.insert(OpusEncoder::open_kbps(kbps)?),
-                };
-                let ch = to48.run(
-                    a.channels.get(first..).unwrap_or_default(),
-                    a.header.sample_rate,
-                );
-                for pkt in o.push(&ch)? {
+            ev @ (InputEvent::Audio(_) | InputEvent::CompressedAudio(_)) => {
+                let ch = opus.sound(&ev)?;
+                let packet_samples = u64::from(opus.frame_ms()) * 48;
+                for pkt in opus.encode(&ch)? {
                     let wall = Instant::now();
                     fan_out(
                         f,
@@ -967,61 +896,7 @@ fn run_feed(st: &State, feed: &str, f: &Feed) -> io::Result<()> {
                             wall,
                         },
                     );
-                    sent_audio_samples += 960;
-                }
-            }
-            InputEvent::CompressedAudio(c) => {
-                if aac.as_ref().is_none_or(|a| a.0 != c.config) {
-                    match DecoderFactoryExt::open_aac(&*st.ff, &c.config) {
-                        Ok(d) => aac = Some((c.config.clone(), d)),
-                        Err(e) => {
-                            if audio_failures.failed(&e)? {
-                                log(&format!("{name}: opening the AAC decoder: {e}"));
-                            }
-                            continue;
-                        }
-                    }
-                }
-                // A packet the decoder refuses: dropped, the decoder opened again for the
-                // next (the feed goes on for its viewers).
-                let channels = match aac.as_mut().unwrap().1.decode(&c.data) {
-                    Ok(ch) => {
-                        audio_failures.ok();
-                        ch
-                    }
-                    Err(e) => {
-                        if audio_failures.failed(&e)? {
-                            log(&format!("{name}: AAC decode: {e}"));
-                        }
-                        aac = None;
-                        continue;
-                    }
-                };
-                if channels.is_empty() {
-                    continue;
-                }
-                let o = match opus.as_mut() {
-                    Some(o) => o,
-                    None => opus.insert(OpusEncoder::open_kbps(kbps)?),
-                };
-                let ch = to48.run(
-                    channels.get(first..).unwrap_or_default(),
-                    c.header.sample_rate,
-                );
-                for pkt in o.push(&ch)? {
-                    let wall = Instant::now();
-                    fan_out(
-                        f,
-                        Media::Audio {
-                            data: pkt.into(),
-                            t: MediaTime::new(
-                                sent_audio_samples,
-                                str0m::media::Frequency::FORTY_EIGHT_KHZ,
-                            ),
-                            wall,
-                        },
-                    );
-                    sent_audio_samples += 960;
+                    sent_audio_samples += packet_samples;
                 }
             }
             _ => {}
@@ -1033,75 +908,11 @@ fn run_feed(st: &State, feed: &str, f: &Feed) -> io::Result<()> {
     Ok(())
 }
 
-use idn_open_protocol::codec::DecoderFactory as DecoderFactoryExt;
+/// The least a viewer's picture is sent at, bits a second.
+const MIN_BITRATE: u64 = 800_000;
 
-/// Whether an access unit already starts with its parameter sets.
-fn has_sps(au: &[u8]) -> bool {
-    au.windows(4)
-        .take(64)
-        .any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == 7)
-}
-
-/// A stream's sound to stereo at 48 kHz (Opus's rate), through a sinc filter kept
-/// across blocks: IDN runs at 44.1 and 96 kHz too (§N.40); this was a nearest-sample
-/// conversion while other rates were rare.
-#[derive(Default)]
-pub(crate) struct To48k {
-    conv: Option<(u32, idn_open_protocol::audio::resample::Rate)>,
-}
-
-impl To48k {
-    pub(crate) fn run(&mut self, ch: &[Vec<f32>], rate: u32) -> Vec<Vec<f32>> {
-        let two: Vec<Vec<f32>> = match ch {
-            [] => return Vec::new(),
-            [m] => vec![m.clone(), m.clone()],
-            [l, r, ..] => vec![l.clone(), r.clone()],
-        };
-        if rate == 48_000
-            || !idn_open_protocol::media::AUDIO_RATES.contains(&rate)
-            || two.iter().any(|c| c.is_empty())
-        {
-            self.conv = None;
-            return two;
-        }
-        if self.conv.as_ref().is_none_or(|(r, _)| *r != rate) {
-            self.conv = idn_open_protocol::audio::resample::Rate::new(rate, 48_000, 2, 480, 0.0)
-                .ok()
-                .map(|c| (rate, c));
-        }
-        let Some((_, c)) = self.conv.as_mut() else {
-            return resample_to_48k(ch, rate);
-        };
-        c.push(&two);
-        let mut out = vec![Vec::new(), Vec::new()];
-        let _ = c.pull(|o, n| {
-            for (d, s) in out.iter_mut().zip(o) {
-                d.extend_from_slice(&s[..n]);
-            }
-        });
-        out
-    }
-}
-
-/// Sound at other rates: nearest-sample resampling to 48 kHz, stereo (one block alone, no
-/// state; the voice feed's, and [`To48k`]'s fallback).
-pub(crate) fn resample_to_48k(ch: &[Vec<f32>], rate: u32) -> Vec<Vec<f32>> {
-    let two: Vec<&Vec<f32>> = match ch {
-        [] => return Vec::new(),
-        [m] => vec![m, m],
-        [l, r, ..] => vec![l, r],
-    };
-    // An empty channel, or a rate no sound has (the input refuses those already): as is.
-    if rate == 48_000
-        || !idn_open_protocol::media::AUDIO_RATES.contains(&rate)
-        || two.iter().any(|c| c.is_empty())
-    {
-        return two.into_iter().cloned().collect();
-    }
-    two.iter()
-        .map(|c| idn_open_protocol::audio::resample::simple(c, rate, 48_000))
-        .collect()
-}
+/// Opus packets' length, ms (48 samples a millisecond at 48 kHz).
+const OPUS_FRAME_MS: u32 = 20;
 
 #[cfg(test)]
 mod tests {
@@ -1149,12 +960,6 @@ mod tests {
                 source: "MIXER (Matrix 2)".into()
             })
         );
-        assert_eq!(
-            source_and_channel("BOOTH (Mixer)|ch=37"),
-            ("BOOTH (Mixer)", 36)
-        );
-        assert_eq!(source_and_channel("BOOTH (Mixer)"), ("BOOTH (Mixer)", 0));
-        assert_eq!(source_and_channel("X (1)|ch=0"), ("X (1)|ch=0", 0));
         assert_eq!(ListenChannel::parse("English"), None);
         assert_eq!(ListenChannel::parse("=X (1)"), None);
     }
@@ -1196,13 +1001,7 @@ mod tests {
         // A path: a plus stays one; a bad escape is refused.
         assert_eq!(percent_decode("a+b").as_deref(), Some("a+b"));
         assert_eq!(percent_decode("CAM%2"), None);
-        assert!(has_sps(&[0, 0, 0, 1, 0x67, 1, 2]));
-        assert!(!has_sps(&[0, 0, 0, 1, 0x65, 1, 2]));
-        let r = resample_to_48k(&[vec![0.0; 441]], 44_100);
-        assert_eq!((r.len(), r[0].len()), (2, 480));
-        // A source's absurd rate or an empty channel: no giant block, no panic.
-        assert_eq!(resample_to_48k(&[vec![0.0; 1024]], 1)[0].len(), 1024);
-        let r = resample_to_48k(&[vec![0.0; 441], vec![]], 44_100);
-        assert_eq!((r[0].len(), r[1].len()), (441, 0));
+        assert!(crate::h264::has_sps(&[0, 0, 0, 1, 0x67, 1, 2]));
+        assert!(!crate::h264::has_sps(&[0, 0, 0, 1, 0x65, 1, 2]));
     }
 }

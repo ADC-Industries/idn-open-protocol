@@ -7,6 +7,51 @@
 
 use crate::shq::Plane;
 
+/// Where a picture goes inside another size, fitted with its shape kept and centred, bars
+/// around (a letterbox): even sides and an even corner, so 4:2:2 and 4:2:0 packing lines
+/// up; and which source sample each place takes (nearest: a webcam's picture, not a
+/// scaler's). The one step every virtual camera's packer takes (YUYV, NV12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Letterbox {
+    /// The picture's size inside.
+    pub w: usize,
+    /// Its height inside.
+    pub h: usize,
+    /// Its left column.
+    pub x: usize,
+    /// Its top row.
+    pub y: usize,
+    src_w: usize,
+    src_h: usize,
+}
+
+impl Letterbox {
+    /// A `src_w` × `src_h` picture fitted inside `w` × `h`.
+    pub fn fit(src_w: usize, src_h: usize, w: usize, h: usize) -> Letterbox {
+        let k = (w as f64 / src_w.max(1) as f64).min(h as f64 / src_h.max(1) as f64);
+        let fw = ((src_w as f64 * k) as usize).min(w) & !1;
+        let fh = ((src_h as f64 * k) as usize).min(h) & !1;
+        Letterbox {
+            w: fw,
+            h: fh,
+            x: ((w - fw) / 2) & !1,
+            y: ((h - fh) / 2) & !1,
+            src_w,
+            src_h,
+        }
+    }
+
+    /// The source column for column `col` inside (0 to `w`).
+    pub fn src_x(&self, col: usize) -> usize {
+        col * self.src_w / self.w.max(1)
+    }
+
+    /// The source row for row `row` inside (0 to `h`).
+    pub fn src_y(&self, row: usize) -> usize {
+        row * self.src_h / self.h.max(1)
+    }
+}
+
 /// Area-average resampling of one plane to `nw` × `nh`.
 pub fn area(p: &Plane, nw: usize, nh: usize) -> Plane {
     // Whole numbers of source samples to each (a 1080p screen to IDN Remote's 320 × 180
@@ -404,13 +449,20 @@ mod speed {
     #[test]
     #[ignore]
     fn area_speed() {
-        let p = crate::shq::Plane { width: 1920, height: 1080, data: (0..1920 * 1080).map(|i| (i % 251) as u8).collect() };
+        let p = crate::shq::Plane {
+            width: 1920,
+            height: 1080,
+            data: (0..1920 * 1080).map(|i| (i % 251) as u8).collect(),
+        };
         for (w, h) in [(480usize, 270usize), (476, 268), (640, 360), (636, 358)] {
             let t = std::time::Instant::now();
             for _ in 0..30 {
                 std::hint::black_box(super::area(&p, w, h));
             }
-            eprintln!("1080p luma -> {w}x{h}: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0 / 30.0);
+            eprintln!(
+                "1080p luma -> {w}x{h}: {:.2} ms",
+                t.elapsed().as_secs_f64() * 1000.0 / 30.0
+            );
         }
     }
 }

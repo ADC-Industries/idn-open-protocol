@@ -73,13 +73,25 @@ pub fn ipv4_multicast_interfaces() -> Vec<Interface> {
     out
 }
 
-/// Not on Unix (Windows): the interface the default route uses, found by connecting a
-/// UDP socket to the mDNS group, as one interface with a /24. Enough to publish and
-/// browse on the usual single-network machine; the full adapter list is a later item.
+/// Not on Unix (Windows): every adapter that is up and carries multicast, each address
+/// with its own subnet (the system's list, `idn_common::net::links`); with none, the
+/// interface the default route uses (loopback when that is all there is).
 #[cfg(not(unix))]
 pub fn ipv4_multicast_interfaces() -> Vec<Interface> {
-    let addr = idn_common::net::local_v4_towards(Ipv4Addr::new(224, 0, 0, 251));
-    match addr {
+    let out: Vec<Interface> = idn_common::net::links()
+        .into_iter()
+        .filter(|l| l.up && l.multicast && !l.addr.is_unspecified())
+        .map(|l| Interface {
+            name: l.name,
+            addr: l.addr,
+            netmask: netmask(l.prefix),
+            loopback: l.addr.is_loopback(),
+        })
+        .collect();
+    if !out.is_empty() {
+        return out;
+    }
+    match idn_common::net::local_v4_towards(Ipv4Addr::new(224, 0, 0, 251)) {
         Some(addr) => vec![Interface {
             name: "default".into(),
             addr,
@@ -87,6 +99,15 @@ pub fn ipv4_multicast_interfaces() -> Vec<Interface> {
             loopback: addr.is_loopback(),
         }],
         None => Vec::new(),
+    }
+}
+
+/// A prefix length's netmask (24: 255.255.255.0).
+#[cfg_attr(unix, allow(dead_code))]
+fn netmask(prefix: u8) -> Ipv4Addr {
+    match prefix {
+        0 => Ipv4Addr::UNSPECIFIED,
+        p => Ipv4Addr::from(u32::MAX << (32 - u32::from(p.min(32)))),
     }
 }
 
@@ -127,9 +148,14 @@ pub fn is_on_link(ip: Ipv4Addr) -> bool {
     on
 }
 
+/// As on Unix: on one of this host's subnets (its adapters' list), or loopback.
 #[cfg(not(unix))]
 pub fn is_on_link(ip: Ipv4Addr) -> bool {
-    ip.is_loopback() || ip.is_private() || ip.is_link_local()
+    ip.is_loopback()
+        || idn_common::net::links().into_iter().any(|l| {
+            let m = u32::from(netmask(l.prefix));
+            u32::from(l.addr) & m == u32::from(ip) & m
+        })
 }
 
 #[cfg(test)]

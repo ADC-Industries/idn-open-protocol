@@ -12,7 +12,7 @@
 //! and renamed once complete: a cancelled or failed conversion leaves nothing behind.
 
 use super::*;
-use crate::encode::{FfEncoder, open_ff_encoder};
+use crate::encode::FfEncoder;
 use crate::mux::{AacEncoder, Muxer, StreamSpec};
 use idn_open_protocol::codec::{Codec, EncoderConfig, VideoEncoder};
 use idn_open_protocol::shq::{Fourcc, Plane};
@@ -173,6 +173,8 @@ struct VideoOut {
     enc: FfEncoder,
     scaler: Option<Scaler>,
     scaler2: Option<Scaler>,
+    /// The second scaler's output, kept between pictures.
+    scaled2: Option<Frame>,
     /// The previous picture as decoded (for the deinterlacer's motion test).
     prev: Option<Vec<Vec<u8>>>,
     /// The last picture placed and the next output frame's number.
@@ -295,6 +297,7 @@ impl Job<'_> {
                 enc,
                 scaler: None,
                 scaler2: None,
+                scaled2: None,
                 prev: None,
                 last: None,
                 n: 0,
@@ -659,8 +662,10 @@ impl VideoOut {
             Deinterlace::Auto => frame_interlaced || self.file_interlaced,
         };
         let full_range = f.full_range();
+        // Quarter turns counter-clockwise (the display matrix's; any other angle as it is).
         let rotation = self.src.rotation % 360;
-        let mut planes = if deint || rotation != 0 {
+        let quarters = if rotation.is_multiple_of(90) { rotation / 90 } else { 0 };
+        let mut planes = if deint || quarters != 0 {
             // At its own size first: the fields' lines apart, then turned, then scaled.
             let pic = Picture {
                 size: None,
@@ -695,11 +700,21 @@ impl VideoOut {
                 self.prev = Some(now);
                 self.deinterlaced += 1;
             }
-            if rotation != 0 {
-                p = p.iter().map(|pl| rotate(pl, rotation)).collect();
+            if quarters != 0 {
+                p = p
+                    .iter()
+                    .map(|pl| crate::player::turn(pl, quarters))
+                    .collect();
             }
             if (p[0].width, p[0].height) != self.size {
-                p = scale_planes(&p, self.size, &mut self.scaler2)?;
+                p = crate::gateway::scale_planes(
+                    &p,
+                    Fourcc::Shq0,
+                    self.size.0,
+                    self.size.1,
+                    &mut self.scaler2,
+                    &mut self.scaled2,
+                )?;
             }
             p
         } else {
@@ -728,7 +743,7 @@ impl VideoOut {
                 .collect()
         };
         if full_range {
-            to_limited(&mut planes);
+            crate::player::to_limited(&mut planes);
         }
         Ok(planes)
     }
@@ -738,25 +753,25 @@ impl VideoOut {
 const FLAG_INTERLACED: c_int = 1 << 3;
 const FLAG_TOP_FIELD_FIRST: c_int = 1 << 4;
 
-/// The encoder for `ec`: the GPU's for its codec where asked and it opens, else the CPU's.
+/// The encoder for `ec`, opened as every encoder is
+/// ([`crate::encode::open_video_encoder`]): with `gpu` the GPU's for its codec where it
+/// opens (the CPU's first on a machine set to the CPU), else the CPU's.
 fn open_video(
     ff: &crate::Ffmpeg,
     ec: &EncoderConfig,
     gpu: bool,
 ) -> io::Result<(FfEncoder, &'static str)> {
-    let mut why = None;
-    if gpu && let Some(&(_, b)) = ff.encoders.iter().find(|e| e.0 == ec.codec) {
-        match open_ff_encoder(&ff.device_for(b), b, ec, true) {
-            Ok(e) => return Ok((e, b.label())),
-            Err(e) => why = Some(e),
-        }
-    }
-    if let Some(&(_, b)) = ff.cpu_encoders.iter().find(|e| e.0 == ec.codec) {
-        return Ok((open_ff_encoder(&None, b, ec, true)?, b.label()));
-    }
-    Err(why.unwrap_or_else(|| {
-        io::Error::other(format!("no {} encoder on this machine", ec.codec.name()))
-    }))
+    let side = if gpu {
+        crate::encode::Side::Any
+    } else {
+        crate::encode::Side::Cpu
+    };
+    let need = crate::encode::Need {
+        global_header: true,
+        must_have: true,
+    };
+    let (e, b, _) = crate::encode::open_video_encoder(ff, ec, side, need)?;
+    Ok((e, b.label()))
 }
 
 /// `(w, h)` fitted inside `max` (never larger), its shape kept, even sides.
@@ -823,19 +838,6 @@ fn default_bitrate(codec: Codec, (w, h): (usize, usize), fps: f64) -> u64 {
     ((w * h) as f64 * fps * k).clamp(1e6, 60e6) as u64
 }
 
-/// Full-range samples made limited (Y 16–235, Cb/Cr 16–240), as the encoders take them.
-fn to_limited(planes: &mut [Plane]) {
-    for (k, p) in planes.iter_mut().enumerate() {
-        let (lo, span) = if k == 0 { (16.0, 219.0) } else { (16.0, 224.0) };
-        let lut: Vec<u8> = (0..256)
-            .map(|v| (lo + f64::from(v) * span / 255.0).round() as u8)
-            .collect();
-        for s in &mut p.data {
-            *s = lut[*s as usize];
-        }
-    }
-}
-
 /// One plane deinterlaced in place, one picture a frame: the first field's lines kept
 /// (`tff`: the top's, even lines), the other's rebuilt. A sample of the other field that
 /// hasn't changed since `prev` (nor its neighbours above and below) is kept as it is (a
@@ -885,76 +887,6 @@ fn deinterlace_plane(data: &mut [u8], prev: Option<&[u8]>, w: usize, h: usize, t
             data[i] = v.clamp(0, 255) as u8;
         }
     }
-}
-
-/// A plane turned counter-clockwise by `deg` (90, 180, 270).
-fn rotate(p: &Plane, deg: u16) -> Plane {
-    let (w, h) = (p.width, p.height);
-    let (nw, nh) = if deg % 180 == 90 { (h, w) } else { (w, h) };
-    let mut out = vec![0u8; nw * nh];
-    for y in 0..h {
-        for x in 0..w {
-            let (nx, ny) = match deg {
-                90 => (y, w - 1 - x),
-                180 => (w - 1 - x, h - 1 - y),
-                270 => (h - 1 - y, x),
-                _ => (x, y),
-            };
-            out[ny * nw + nx] = p.data[y * w + x];
-        }
-    }
-    Plane {
-        width: nw,
-        height: nh,
-        data: out,
-    }
-}
-
-/// 4:2:0 planes scaled to `size` (FFmpeg's scaler, area averaging).
-fn scale_planes(
-    p: &[Plane],
-    size: (usize, usize),
-    scaler: &mut Option<Scaler>,
-) -> io::Result<Vec<Plane>> {
-    let src = Frame::alloc(
-        p[0].width,
-        p[0].height,
-        ff::AVPixelFormat::AV_PIX_FMT_YUV420P,
-    )?;
-    for (k, pl) in p.iter().enumerate().take(3) {
-        let (dst, stride) = src.plane(k);
-        for r in 0..pl.height {
-            // SAFETY: plane `k` of the frame just allocated for this size holds `height`
-            // rows of at least `width` bytes `stride` apart.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    pl.data[r * pl.width..].as_ptr(),
-                    dst.add(r * stride),
-                    pl.width,
-                );
-            }
-        }
-    }
-    let dst = Frame::alloc(size.0, size.1, ff::AVPixelFormat::AV_PIX_FMT_YUV420P)?;
-    Scaler::run(scaler, src.as_ref(), &dst)?;
-    let (cw, ch) = (size.0.div_ceil(2), size.1.div_ceil(2));
-    Ok([(size.0, size.1), (cw, ch), (cw, ch)]
-        .into_iter()
-        .enumerate()
-        .map(|(k, (w, h))| {
-            let (s, stride) = dst.plane(k);
-            let mut data = Vec::with_capacity(w * h);
-            for r in 0..h {
-                // SAFETY: as above, for the frame allocated for `size`.
-                data.extend_from_slice(unsafe { std::slice::from_raw_parts(s.add(r * stride), w) });
-            }
-            Plane {
-                width: w,
-                height: h,
-                data,
-            }
-        })
-        .collect())
 }
 
 /// The converting thread at a low priority while it lives (Linux: threads it starts too),
@@ -1069,13 +1001,14 @@ mod tests {
         // 1 2 3      3 6
         // 4 5 6  ->  2 5   (90° counter-clockwise)
         //            1 4
-        let r = rotate(&p, 90);
+        let turn = crate::player::turn;
+        let r = turn(&p, 1);
         assert_eq!(
             (r.width, r.height, r.data.clone()),
             (2, 3, vec![3, 6, 2, 5, 1, 4])
         );
-        assert_eq!(rotate(&rotate(&r, 270), 0).data, p.data);
-        assert_eq!(rotate(&p, 180).data, vec![6, 5, 4, 3, 2, 1]);
+        assert_eq!(turn(&r, 3).data, p.data);
+        assert_eq!(turn(&p, 2).data, vec![6, 5, 4, 3, 2, 1]);
         let mut planes = vec![
             Plane {
                 width: 2,
@@ -1093,7 +1026,7 @@ mod tests {
                 data: vec![255],
             },
         ];
-        to_limited(&mut planes);
+        crate::player::to_limited(&mut planes);
         assert_eq!(planes[0].data, vec![16, 235]);
         assert_eq!((planes[1].data[0], planes[2].data[0]), (128, 240));
         assert_eq!(default_bitrate(Codec::H264, (1920, 1080), 30.0), 7_464_960);

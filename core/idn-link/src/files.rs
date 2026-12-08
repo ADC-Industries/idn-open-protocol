@@ -8,7 +8,10 @@
 //! `<idn_fetch id=… offset=… version=…/>`. The holder answers a status, a length and
 //! `<idn_file size=… version=… name=…/>` (`version` the file's SHA-256), then the bytes
 //! from `offset`, then ends its side. `ST_UNKNOWN`: no such file; `ST_REFUSED`: refused;
-//! `ST_ERROR` with [`CHANGED`]: the file isn't the version asked for (start again at 0).
+//! [`FETCH_CHANGED`] (4): the file isn't the version asked for, or more is held than it
+//! has: the answer describes the new version and its bytes start at 0 (as the channel's,
+//! §E.12.5); `ST_ERROR` with [`CHANGED`]: the file under the offer changed on disk (asked
+//! again from the start).
 //! The fetcher reads to the end of the stream, checks the SHA-256, keeps the file (on
 //! disk, synced), and only then writes one byte and ends its side ([`Ack::taken`]): the
 //! holder, seeing that byte, knows the file was taken whole and may delete its copy (a
@@ -38,9 +41,13 @@ pub const OFFER: &str = "idn.file.offer";
 /// missed the end of the fetch), or has dropped the offer for good.
 pub const TAKEN: &str = "idn.file.taken";
 /// File streams' priority on QUIC: below everything else on the link.
-pub const PRIORITY: i32 = -10;
-/// Why a fetch is answered `ST_ERROR` when the file isn't the version asked for.
+pub const PRIORITY: i32 = idn_open_protocol::mux::priority::FILES;
+/// Why a fetch is answered `ST_ERROR` when the file under the offer isn't the one offered
+/// any more (its size changed on disk: the new version isn't known).
 pub const CHANGED: &str = "changed";
+/// A fetch's status (§E.12.5): the file changed since the version asked for; the answer
+/// describes the new one and its bytes start at 0.
+pub const FETCH_CHANGED: u8 = 4;
 /// The largest file by default, bytes (16 GiB).
 pub const MAX_DEFAULT: u64 = 16 << 30;
 /// Fetches at once per link each way, by default.
@@ -136,7 +143,9 @@ pub fn dir_bytes(dir: &Path) -> u64 {
     let mut n = 0;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for e in rd.flatten() {
             match e.file_type() {
                 Ok(t) if t.is_dir() => stack.push(e.path()),
@@ -150,7 +159,10 @@ pub fn dir_bytes(dir: &Path) -> u64 {
 
 /// The file at `path` synced to the disk (its bytes and length).
 pub fn sync_file(path: &Path) -> io::Result<()> {
-    std::fs::OpenOptions::new().write(true).open(path)?.sync_all()
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()
 }
 
 /// A folder's entries (a rename, a new or removed file) synced to the disk. (Windows
@@ -236,7 +248,9 @@ impl Folder {
         // No description: gone, unless its bytes are there (a put or a remove under way).
         let undescribed = || -> io::Result<Option<(std::fs::File, FileInfo)>> {
             match std::fs::metadata(&path) {
-                Ok(_) => Err(io::Error::other("the file is being put in place or removed")),
+                Ok(_) => Err(io::Error::other(
+                    "the file is being put in place or removed",
+                )),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e),
             }
@@ -535,9 +549,7 @@ where
     let mut hold = budget.hold(length.unwrap_or(0)).ok_or(Refused::NoRoom)?;
     std::fs::create_dir_all(folder.dir()).map_err(Refused::Io)?;
     // Its own name, so two uploads under one id don't write one file.
-    let tmp = folder
-        .dir()
-        .join(format!("{id}.{}.up.part", new_id()));
+    let tmp = folder.dir().join(format!("{id}.{}.up.part", new_id()));
     let mut scrap = Scrap(Some(tmp.clone()));
     let mut f = tokio::fs::File::create(&tmp).await.map_err(Refused::Io)?;
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
@@ -825,7 +837,9 @@ fn parse_fetch(payload: &[u8]) -> Option<(String, u64, Option<String>)> {
     Some((
         e.attr("id")?.to_owned(),
         offset,
-        e.attr("version").filter(|v| !v.is_empty()).map(str::to_owned),
+        e.attr("version")
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned),
     ))
 }
 
@@ -882,25 +896,28 @@ pub async fn serve(
     };
     let mut f = tokio::fs::File::from_std(f);
     if f.metadata().await?.len() != info.size {
+        // The file under the offer isn't the one offered any more: its version unknown.
         wire::write_answer(&mut send, wire::ST_ERROR, CHANGED.as_bytes()).await?;
         return Ok(false);
     }
-    if version.as_deref().is_some_and(|v| !v.eq_ignore_ascii_case(&info.sha256)) {
-        wire::write_answer(&mut send, wire::ST_ERROR, CHANGED.as_bytes()).await?;
-        return Ok(false);
-    }
-    if offset > info.size {
-        // (Only a fetcher whose part grew past the file asks this: start again at 0.)
-        wire::write_answer(&mut send, wire::ST_ERROR, CHANGED.as_bytes()).await?;
-        return Ok(false);
-    }
+    // Resuming a version that no longer exists, or more held than the file has: start
+    // over (§E.12.5's status 4, the new version, the bytes from 0; as the channel does).
+    let (status, offset) = if version
+        .as_deref()
+        .is_some_and(|v| !v.eq_ignore_ascii_case(&info.sha256))
+        || offset > info.size
+    {
+        (FETCH_CHANGED, 0)
+    } else {
+        (wire::ST_OK, offset)
+    };
     let xml = idn_open_protocol::xml::Element::new("idn_file")
         .with_attr("size", &info.size.to_string())
         .with_attr("version", &info.sha256)
         .with_attr("name", &info.name)
         .to_xml();
     let mut head = Vec::with_capacity(5 + xml.len());
-    head.push(wire::ST_OK);
+    head.push(status);
     head.extend_from_slice(&(xml.len() as u32).to_le_bytes());
     head.extend_from_slice(xml.as_bytes());
     send.write_all(&head).await?;
@@ -987,7 +1004,9 @@ pub async fn fetch(
             Attempt::Again => expect = None,
         }
     }
-    Err(io::Error::other("the file kept changing while it was fetched"))
+    Err(io::Error::other(
+        "the file kept changing while it was fetched",
+    ))
 }
 
 async fn fetch_once(
@@ -1003,10 +1022,10 @@ async fn fetch_once(
     send.set_priority(PRIORITY);
     // What is held, and of which version (off the runtime: the disk may be slow).
     let p = part.to_path_buf();
-    let (held_version, mut have) = tokio::task::spawn_blocking(move || held(&p))
+    let (mut held_version, mut have) = tokio::task::spawn_blocking(move || held(&p))
         .await
         .map_err(io::Error::other)?;
-    let asked = held_version.clone().or(expect.map(str::to_owned));
+    let mut asked = held_version.clone().or(expect.map(str::to_owned));
     let it = Item::new(wire::OP_FETCH, KIND, fetch_xml(id, have, asked.as_deref()));
     wire::write_item(&mut send, &it).await?;
     let (status, body) = tokio::time::timeout(ANSWER_WAIT, wire::read_answer(&mut recv))
@@ -1014,6 +1033,11 @@ async fn fetch_once(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer to the fetch"))??;
     match status {
         wire::ST_OK => {}
+        // Changed since what was held: the new version, its bytes from 0 (§E.12.5).
+        FETCH_CHANGED => {
+            discard(part);
+            (held_version, have, asked) = (None, 0, None);
+        }
         wire::ST_ERROR if body == CHANGED.as_bytes() => {
             discard(part);
             return Ok(Attempt::Again);
@@ -1025,17 +1049,27 @@ async fn fetch_once(
                 format!("refused: {}", String::from_utf8_lossy(&body)),
             ));
         }
-        _ => return Err(io::Error::other(String::from_utf8_lossy(&body).into_owned())),
+        _ => {
+            return Err(io::Error::other(
+                String::from_utf8_lossy(&body).into_owned(),
+            ));
+        }
     }
     let file = parse_file(&body).ok_or_else(|| bad("bad file description"))?;
-    if asked.as_deref().is_some_and(|v| !v.eq_ignore_ascii_case(&file.sha256)) {
+    if asked
+        .as_deref()
+        .is_some_and(|v| !v.eq_ignore_ascii_case(&file.sha256))
+    {
         discard(part);
         return Err(bad("the holder sent another version than asked"));
     }
     if file.size > limits.max_size {
         return Err(io::Error::new(
             io::ErrorKind::FileTooLarge,
-            format!("{} bytes: over the largest file taken here ({})", file.size, limits.max_size),
+            format!(
+                "{} bytes: over the largest file taken here ({})",
+                file.size, limits.max_size
+            ),
         ));
     }
     if have > file.size {
@@ -1122,7 +1156,12 @@ async fn fetch_once(
             return Err(bad("more data than announced"));
         }
         Ok(Err(e)) => return Err(e),
-        Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "no end to the transfer")),
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "no end to the transfer",
+            ));
+        }
     }
     if idn_common::hex::hex(ctx.finish().as_ref()) != file.sha256 {
         discard(part);
@@ -1185,9 +1224,8 @@ mod tests {
         let holder = tokio::spawn(async move {
             let it = wire::read_item(&mut hr).await.unwrap();
             assert_eq!(it.op, wire::OP_FETCH);
-            let lookup = move |id: &str| {
-                Ok((id == i.id).then(|| (std::fs::File::open(&p).unwrap(), i)))
-            };
+            let lookup =
+                move |id: &str| Ok((id == i.id).then(|| (std::fs::File::open(&p).unwrap(), i)));
             serve(hs, hr, &it, lookup, None).await.unwrap_or(false)
         });
         let r = fetch_once(fs, fr, &info.id, part, expect, LIMITS, &unbounded()).await;
@@ -1237,8 +1275,13 @@ mod tests {
         let (p, info) = file(&d, &bytes);
         let part = d.join("in.part");
         let (r, whole) = once(&p, &info, &part, Some(&info.sha256)).await;
-        let Ok(Some(f)) = r else { panic!("not fetched") };
-        assert_eq!((f.size, f.sha256.as_str(), f.name.as_str()), (info.size, info.sha256.as_str(), "report.pdf"));
+        let Ok(Some(f)) = r else {
+            panic!("not fetched")
+        };
+        assert_eq!(
+            (f.size, f.sha256.as_str(), f.name.as_str()),
+            (info.size, info.sha256.as_str(), "report.pdf")
+        );
         assert_eq!(std::fs::read(&part).unwrap(), bytes);
         assert!(whole, "the holder saw the end acknowledged");
         // The version mark goes only once the file is kept.
@@ -1295,9 +1338,8 @@ mod tests {
         // Held from an older version of the file.
         std::fs::write(&part, vec![9u8; 1000]).unwrap();
         std::fs::write(version_path(&part), sha(b"older")).unwrap();
-        let (r, _) = once(&p, &info, &part, None).await;
-        assert!(matches!(r, Ok(None)));
-        assert!(!part.exists(), "what was held is let go");
+        // The holder answers "changed" (§E.12.5's 4) with the new version from 0: what was
+        // held is let go and the file comes whole in the same fetch.
         let (r, whole) = once(&p, &info, &part, None).await;
         assert!(matches!(r, Ok(Some(_))) && whole);
         assert_eq!(std::fs::read(&part).unwrap(), bytes);
@@ -1312,9 +1354,10 @@ mod tests {
         let part = d.join("in.part");
         std::fs::write(&part, vec![3u8; 100_001]).unwrap();
         std::fs::write(version_path(&part), &info.sha256).unwrap();
-        let (r, _) = once(&p, &info, &part, None).await;
-        assert!(matches!(r, Ok(None)), "start again, not an error for ever");
-        assert!(!part.exists());
+        // Started again from 0 in the same fetch, not an error for ever.
+        let (r, whole) = once(&p, &info, &part, None).await;
+        assert!(matches!(r, Ok(Some(_))) && whole);
+        assert_eq!(std::fs::read(&part).unwrap(), bytes);
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -1352,9 +1395,15 @@ mod tests {
         let (p2, i2) = (p.clone(), info.clone());
         let holder = tokio::spawn(async move {
             let it = wire::read_item(&mut hr).await.unwrap();
-            serve(hs, hr, &it, move |_| Ok(Some((std::fs::File::open(&p2).unwrap(), i2))), None)
-                .await
-                .unwrap_or(false)
+            serve(
+                hs,
+                hr,
+                &it,
+                move |_| Ok(Some((std::fs::File::open(&p2).unwrap(), i2))),
+                None,
+            )
+            .await
+            .unwrap_or(false)
         });
         let small = Budget::new(|| 50_000);
         let r = fetch_once(fs, fr, &info.id, &part, None, LIMITS, &small).await;
@@ -1369,16 +1418,32 @@ mod tests {
         assert!(valid_id("0f1e2d3c4b5a69788796a5b4c3d2e1f0"));
         assert!(valid_id("123e4567-e89b-12d3-a456-426614174000"));
         let long = "a".repeat(65);
-        for bad in ["", "..", "a/b", "a\\b", "a.b", "x.part", long.as_str(), "a b", "a\0"] {
+        for bad in [
+            "",
+            "..",
+            "a/b",
+            "a\\b",
+            "a.b",
+            "x.part",
+            long.as_str(),
+            "a b",
+            "a\0",
+        ] {
             assert!(!valid_id(bad), "{bad:?}");
         }
         let f = Folder::new("/srv/files");
         assert!(f.path("../x").is_none() && f.part("a/b").is_none());
         assert_eq!(f.path("abc").unwrap(), PathBuf::from("/srv/files/abc"));
-        assert_eq!(f.version_part("abc").unwrap(), PathBuf::from("/srv/files/abc.v.part"));
+        assert_eq!(
+            f.version_part("abc").unwrap(),
+            PathBuf::from("/srv/files/abc.v.part")
+        );
         assert_eq!(clean_name("C:\\x\\..\\report.pdf"), "report.pdf");
         assert_eq!(clean_name("../"), "file");
-        assert_eq!(version_path(Path::new("/a/b.part")), PathBuf::from("/a/b.v.part"));
+        assert_eq!(
+            version_path(Path::new("/a/b.part")),
+            PathBuf::from("/a/b.v.part")
+        );
     }
 
     #[test]
@@ -1388,7 +1453,10 @@ mod tests {
         assert_eq!(parse_range("bytes=-100", 1000), Some(Some((900, 999))));
         assert_eq!(parse_range("bytes=-5000", 1000), Some(Some((0, 999))));
         assert_eq!(parse_range("bytes=990-2000", 1000), Some(Some((990, 999))));
-        assert_eq!(parse_range("bytes=0-99999999999999999999999", 1000), Some(Some((0, 999))));
+        assert_eq!(
+            parse_range("bytes=0-99999999999999999999999", 1000),
+            Some(Some((0, 999)))
+        );
         // Valid but not satisfiable: 416.
         assert_eq!(parse_range("bytes=1000-", 1000), None);
         assert_eq!(parse_range("bytes=99999999999999999999999-", 1000), None);
@@ -1396,8 +1464,15 @@ mod tests {
         assert_eq!(parse_range("bytes=0-", 0), None);
         // Not valid: ignored, the whole file sent.
         for bad in [
-            "bytes=abc-", "bytes=9-3", "bytes=-", "bytes=5", "bytes=+5-9", "bytes=-x", "bytes=1-2x",
-            "bytes=0-1,5-6", "items=1-2",
+            "bytes=abc-",
+            "bytes=9-3",
+            "bytes=-",
+            "bytes=5",
+            "bytes=+5-9",
+            "bytes=-x",
+            "bytes=1-2x",
+            "bytes=0-1,5-6",
+            "items=1-2",
         ] {
             assert_eq!(parse_range(bad, 1000), Some(None), "{bad}");
         }
@@ -1413,7 +1488,9 @@ mod tests {
             async move {
                 let mut h = HeaderMap::new();
                 h.insert(header::RANGE, HeaderValue::from_static(r));
-                http_file(std::fs::File::open(&p).unwrap(), &info, &h).await.status()
+                http_file(std::fs::File::open(&p).unwrap(), &info, &h)
+                    .await
+                    .status()
             }
         };
         assert_eq!(get("bytes=9-3").await, StatusCode::OK);
@@ -1429,9 +1506,18 @@ mod tests {
         let folder = Folder::new(d.join("files"));
         let chunks: Vec<Result<Vec<u8>, String>> = vec![Ok(vec![1; 1000]), Ok(vec![2; 500])];
         let all = unbounded();
-        let info = receive(futures::stream::iter(chunks.clone()), &folder, "up1", "a/b.bin", 10_000, &all, None, None)
-            .await
-            .unwrap();
+        let info = receive(
+            futures::stream::iter(chunks.clone()),
+            &folder,
+            "up1",
+            "a/b.bin",
+            10_000,
+            &all,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(info.size, 1500);
         assert_eq!(info.name, "b.bin");
         let mut bytes = vec![1u8; 1000];
@@ -1442,25 +1528,69 @@ mod tests {
         assert_eq!((f.metadata().unwrap().len(), &opened), (1500, &info));
         assert_eq!(folder.list().len(), 1);
         assert!(matches!(
-            receive(futures::stream::iter(chunks.clone()), &folder, "up2", "x", 1200, &all, None, None).await,
+            receive(
+                futures::stream::iter(chunks.clone()),
+                &folder,
+                "up2",
+                "x",
+                1200,
+                &all,
+                None,
+                None
+            )
+            .await,
             Err(Refused::TooLarge(1200))
         ));
         assert!(matches!(
-            receive(futures::stream::iter(chunks.clone()), &folder, "up2", "x", 1200, &all, Some(1500), None).await,
+            receive(
+                futures::stream::iter(chunks.clone()),
+                &folder,
+                "up2",
+                "x",
+                1200,
+                &all,
+                Some(1500),
+                None
+            )
+            .await,
             Err(Refused::TooLarge(1200))
         ));
         // 1000 bytes free less what is in the folder (the kept file's 1500 not counted).
         let fdir = folder.dir().to_path_buf();
         let small = Budget::new(move || (2500 + dir_json(&fdir)).saturating_sub(dir_bytes(&fdir)));
         assert!(matches!(
-            receive(futures::stream::iter(chunks.clone()), &folder, "up3", "x", 10_000, &small, None, None).await,
+            receive(
+                futures::stream::iter(chunks.clone()),
+                &folder,
+                "up3",
+                "x",
+                10_000,
+                &small,
+                None,
+                None
+            )
+            .await,
             Err(Refused::NoRoom)
         ));
         assert!(matches!(
-            receive(futures::stream::iter(chunks), &folder, "up3", "x", 10_000, &small, Some(1500), None).await,
+            receive(
+                futures::stream::iter(chunks),
+                &folder,
+                "up3",
+                "x",
+                10_000,
+                &small,
+                Some(1500),
+                None
+            )
+            .await,
             Err(Refused::NoRoom)
         ));
-        assert_eq!(all.reserved() + small.reserved(), 0, "every reservation given back");
+        assert_eq!(
+            all.reserved() + small.reserved(),
+            0,
+            "every reservation given back"
+        );
         // Nothing left of the refused ones.
         assert_eq!(folder.list().len(), 1);
         assert!(folder.remove("up1").unwrap());
@@ -1582,9 +1712,15 @@ mod tests {
         let ((fs, fr), (hs, mut hr)) = pair();
         let holder = tokio::spawn(async move {
             let it = wire::read_item(&mut hr).await.unwrap();
-            serve(hs, hr, &it, |_| Err(io::Error::other("too many open files")), None)
-                .await
-                .unwrap_or(false)
+            serve(
+                hs,
+                hr,
+                &it,
+                |_| Err(io::Error::other("too many open files")),
+                None,
+            )
+            .await
+            .unwrap_or(false)
         });
         let r = fetch_once(fs, fr, "abc", &part, None, LIMITS, &unbounded()).await;
         let Err(e) = r else { panic!("failed") };

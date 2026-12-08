@@ -81,3 +81,70 @@ fn changes_parse_and_refuse_bad_ones() {
     );
     assert_eq!(parse_labels(Some("a, b")), ["a", "b"]);
 }
+
+#[test]
+fn metadata_is_passed_within_its_limits() {
+    use std::time::{Duration, Instant};
+    let mut l = super::router::MetadataLimit::default();
+    let t0 = Instant::now();
+    let x = "<idn_talkers><talker name=\"Alice\"/></idn_talkers>";
+    for _ in 0..METADATA_PER_SECOND {
+        assert!(l.pass(t0, x));
+    }
+    assert!(
+        !l.pass(t0 + Duration::from_millis(500), x),
+        "a fifth in the second"
+    );
+    assert!(
+        l.pass(t0 + Duration::from_secs(1), x),
+        "a second on: room again"
+    );
+    let long = format!("<a>{}</a>", "x".repeat(METADATA_MOST));
+    assert!(!l.pass(t0 + Duration::from_secs(5), &long), "too long");
+    let most = format!("<a>{}</a>", "x".repeat(METADATA_MOST - 7));
+    assert_eq!(most.len(), METADATA_MOST);
+    assert!(
+        l.pass(t0 + Duration::from_secs(5), &most),
+        "just long enough"
+    );
+}
+
+/// Over the rate the latest of each element name is held back, not lost: passed on once
+/// the second has room, an older one of its name superseded, oldest name first.
+#[test]
+fn metadata_over_the_rate_comes_once_there_is_room() {
+    use std::time::{Duration, Instant};
+    let mut l = super::router::MetadataLimit::default();
+    let t0 = Instant::now();
+    let tally = "<idn_tally_echo on_program=\"true\"/>";
+    for _ in 0..METADATA_PER_SECOND {
+        assert!(l.pass(t0, tally));
+    }
+    let alice = "<idn_talkers><talker name=\"Alice\"/></idn_talkers>";
+    let nobody = "<idn_talkers/>";
+    let t1 = t0 + Duration::from_millis(300);
+    assert!(!l.pass(t1, alice));
+    assert!(!l.pass(t1, tally));
+    assert!(
+        !l.pass(t1, nobody),
+        "held: the latest talkers, in place of Alice"
+    );
+    assert_eq!(l.due(t1), None, "no room yet");
+    let t2 = t0 + Duration::from_secs(1);
+    // Superseded Alice's place (the oldest name held now: the tally echo).
+    assert_eq!(l.due(t2).as_deref(), Some(tally));
+    assert_eq!(
+        l.due(t2).as_deref(),
+        Some(nobody),
+        "the last word on who talks"
+    );
+    assert_eq!(l.due(t2), None);
+    // Those count: two more fit in this second, then held again.
+    assert!(l.pass(t2, alice));
+    assert!(l.pass(t2, alice));
+    assert!(!l.pass(t2, alice));
+    // One of the name passed meanwhile supersedes what was held.
+    let t3 = t2 + Duration::from_secs(1);
+    assert!(l.pass(t3, nobody));
+    assert_eq!(l.due(t3), None);
+}

@@ -9,21 +9,42 @@
 use crate::VoiceConfig;
 use crate::hub::Program;
 use crate::model::{Channel, Kind};
-use idn_common::backoff::Backoff;
+use idn_common::supervisor::{ChildSpec, Keeper};
 use idn_common::sync::LockOk as _;
 use std::collections::HashMap;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// One program: its arguments (what it is), token, stop and state.
+/// One program: its arguments (what it is), token, and the keeper running it (`None`: it
+/// can't run here, `missing` says why).
 struct Prog {
     args: Vec<String>,
     token: String,
     name: String,
-    stop: Arc<AtomicBool>,
-    state: Arc<Mutex<String>>,
+    keeper: Option<Keeper>,
+    missing: Option<String>,
+}
+
+impl Prog {
+    /// How it is doing, in words.
+    fn state(&self) -> String {
+        let Some(k) = &self.keeper else {
+            return self.missing.clone().unwrap_or_default();
+        };
+        let st = k.state();
+        if st.up {
+            return "running".into();
+        }
+        let again = st
+            .again_in_s
+            .map(|s| format!("; starting again in {s} s"))
+            .unwrap_or_default();
+        if st.line.is_empty() {
+            format!("ended{again}")
+        } else {
+            format!("ended: {}{again}", st.line)
+        }
+    }
 }
 
 pub struct Feeds {
@@ -117,7 +138,7 @@ impl Feeds {
         let list: Vec<String> = m
             .iter()
             .filter(|((ch, _), _)| *ch == c)
-            .map(|((_, k), p)| format!("{}: {}", k.label(), p.state.lock_ok()))
+            .map(|((_, k), p)| format!("{}: {}", k.label(), p.state()))
             .collect();
         (!list.is_empty()).then(|| list.join("; "))
     }
@@ -133,37 +154,37 @@ impl Feeds {
             })
             .collect();
         let mut m = self.progs.lock_ok();
-        m.retain(|key, p| {
-            let keep = want.get(key).is_some_and(|(a, _)| *a == p.args);
-            if !keep {
-                p.stop.store(true, Ordering::Relaxed);
-            }
-            keep
-        });
+        // (A program no longer wanted, or changed, is stopped as its keeper drops.)
+        m.retain(|key, p| want.get(key).is_some_and(|(a, _)| *a == p.args));
         for (key, (args, name)) in want {
             if m.contains_key(&key) {
                 continue;
             }
-            let p = Prog {
-                args: args.clone(),
-                token: idn_open_protocol::random::token_hex(20),
-                name,
-                stop: Arc::new(AtomicBool::new(false)),
-                state: Arc::new(Mutex::new("starting".into())),
-            };
-            match (&self.cfg.codec, &self.cfg.feed_url) {
+            let token = idn_open_protocol::random::token_hex(20);
+            let (keeper, missing) = match (&self.cfg.codec, &self.cfg.feed_url) {
                 (Some(exe), Some(url)) => {
-                    let mut full = args;
-                    full.extend(["--url".to_owned(), url.clone()]);
-                    let (exe, token) = (exe.clone(), p.token.clone());
-                    let (stop, state) = (p.stop.clone(), p.state.clone());
-                    let _ = std::thread::Builder::new()
-                        .name("idn-voice-feed".into())
-                        .spawn(move || supervise(&exe, &full, &token, &stop, &state));
+                    let spec = ChildSpec::new(exe)
+                        .args(args.iter().cloned())
+                        .args(["--url".to_owned(), url.clone()])
+                        .env("IDN_VOICE_FEED_TOKEN", &token)
+                        // Its input closed first: it says goodbye (voice-out's empty
+                        // talkers, so the desk stops naming anyone) and ends.
+                        .stdin_goodbye(FEED_GOODBYE)
+                        .log_as(&format!("voice: {name}"));
+                    (Some(Keeper::start(spec)), None)
                 }
-                _ => *p.state.lock_ok() = "needs idn-codec on this machine".into(),
-            }
-            m.insert(key, p);
+                _ => (None, Some("needs idn-codec on this machine".to_owned())),
+            };
+            m.insert(
+                key,
+                Prog {
+                    args,
+                    token,
+                    name,
+                    keeper,
+                    missing,
+                },
+            );
         }
     }
 }
@@ -171,85 +192,9 @@ impl Feeds {
 impl Drop for Feeds {
     /// Voice let go: its programs end with it.
     fn drop(&mut self) {
-        for p in self.progs.lock_ok().values() {
-            p.stop.store(true, Ordering::Relaxed);
-        }
+        self.progs.lock_ok().clear();
     }
 }
 
-/// Runs a program until stopped, starting it again 3 s after it ends.
-fn supervise(
-    exe: &std::path::Path,
-    args: &[String],
-    token: &str,
-    stop: &AtomicBool,
-    state: &Mutex<String>,
-) {
-    // (Its last error line kept for the state, and longer waits while it keeps failing, 3 s
-    // doubling to a minute, again 3 s after a long run: a refused feed started every 3 s
-    // for good, saying only its exit status; bug run B.)
-    let mut backoff = Backoff::new(Duration::from_secs(3), Duration::from_secs(60));
-    let mut wait = Duration::from_secs(3);
-    while !stop.load(Ordering::Relaxed) {
-        let child = Command::new(exe)
-            .args(args)
-            .env("IDN_VOICE_FEED_TOKEN", token)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn();
-        let mut child: Child = match child {
-            Ok(c) => c,
-            Err(e) => {
-                *state.lock_ok() = format!("can't start idn-codec: {e}");
-                idn_open_protocol::audio::pace::sleep_unless_stopped(Duration::from_secs(10), stop);
-                continue;
-            }
-        };
-        *state.lock_ok() = "running".into();
-        let started = std::time::Instant::now();
-        let last_line = std::sync::Arc::new(Mutex::new(String::new()));
-        if let Some(err) = child.stderr.take() {
-            let l = last_line.clone();
-            let _ = std::thread::Builder::new()
-                .name("idn-voice-feed-err".into())
-                .spawn(move || {
-                    use std::io::BufRead;
-                    for line in std::io::BufReader::new(err).lines().map_while(Result::ok) {
-                        if !line.trim().is_empty() {
-                            *l.lock_ok() = line.chars().take(300).collect();
-                        }
-                    }
-                });
-        }
-        loop {
-            if stop.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return;
-            }
-            match child.try_wait() {
-                Ok(Some(st)) => {
-                    std::thread::sleep(Duration::from_millis(100));
-                    let why = last_line.lock_ok().clone();
-                    if started.elapsed() > Duration::from_secs(60) {
-                        backoff.reset();
-                    }
-                    wait = backoff.next();
-                    *state.lock_ok() = if why.is_empty() {
-                        format!("ended ({st}); starting again in {} s", wait.as_secs())
-                    } else {
-                        format!(
-                            "ended ({st}): {why}; starting again in {} s",
-                            wait.as_secs()
-                        )
-                    };
-                    break;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(500)),
-                Err(_) => break,
-            }
-        }
-        idn_open_protocol::audio::pace::sleep_unless_stopped(wait, stop);
-    }
-}
+/// How long a feed stopped may take to say goodbye once its input is closed.
+const FEED_GOODBYE: Duration = Duration::from_millis(2500);

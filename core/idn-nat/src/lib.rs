@@ -14,6 +14,8 @@
 //! nothing but std and idn-common, for a phone library. The Site Manager's link (idn-link.md §L.4.4) is
 //! the first user.
 
+#[cfg(feature = "door")]
+pub mod door;
 #[cfg(feature = "net")]
 pub mod portmap;
 #[cfg(feature = "net")]

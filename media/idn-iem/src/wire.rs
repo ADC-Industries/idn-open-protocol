@@ -4,7 +4,7 @@
 //! | Bytes | Field |
 //! | --- | --- |
 //! | 0–1 | magic `IE` |
-//! | 2 | version, 1 |
+//! | 2 | version, 2 |
 //! | 3 | kind ([`Kind`]) |
 //! | 4–7 | flow id: the desk's (random at its start, never 0); a phone's own packets carry the one it knows, or 0 |
 //!
@@ -13,8 +13,8 @@
 
 /// Starts every packet.
 pub const MAGIC: [u8; 2] = *b"IE";
-/// The format's version.
-pub const VERSION: u8 = 1;
+/// The format's version (2: SUBSCRIBE without the mix byte, no talk packets).
+pub const VERSION: u8 = 2;
 /// The common header's size.
 pub const HEADER: usize = 8;
 /// An AUDIO packet's own header after the common one (bytes 8–27).
@@ -26,8 +26,6 @@ pub const MAX_AUDIO: usize = 1400;
 pub const MAX_PACKET: usize = 4608;
 /// The largest Opus frame (RFC 6716 §3.2.1).
 pub const MAX_FRAME: usize = 1275;
-/// The longest mix id (as a token scope's, idn-site-manager.md §SM.3.5).
-pub const MAX_MIX_ID: usize = 64;
 /// The longest token (as the desk reads them).
 pub const MAX_TOKEN: usize = 4096;
 
@@ -43,9 +41,7 @@ pub enum Kind {
     Reply = 3,
     /// Phone → desk, every [`crate::KEEPALIVE_MS`]: the session is still wanted.
     Keepalive = 4,
-    /// Phone → desk: one talkback frame while push-to-talk is held.
-    Talk = 5,
-    /// Phone → desk: the session ends now.
+    /// Phone → desk: the session ends now. (5 is not used.)
     Bye = 6,
 }
 
@@ -56,7 +52,6 @@ impl Kind {
             2 => Kind::Subscribe,
             3 => Kind::Reply,
             4 => Kind::Keepalive,
-            5 => Kind::Talk,
             6 => Kind::Bye,
             _ => return None,
         })
@@ -99,7 +94,6 @@ pub struct Audio {
 /// SUBSCRIBE's flags.
 pub const WANT_UNICAST: u8 = 1;
 pub const WANT_MULTICAST: u8 = 2;
-pub const WANT_TALK: u8 = 4;
 
 /// A phone's session request (and its renewal with a fresh token).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,11 +101,8 @@ pub struct Subscribe {
     pub flow: u32,
     /// The phone's own random id for the session (not 0), kept until it ends.
     pub client: u64,
-    /// [`WANT_UNICAST`], [`WANT_MULTICAST`], [`WANT_TALK`].
+    /// [`WANT_UNICAST`], [`WANT_MULTICAST`].
     pub flags: u8,
-    /// The mix whose talkback it talks into: needed with a `control` token; with an
-    /// `iem:` token, empty or the token's own.
-    pub mix: String,
     /// A site token (`idn1.…`); empty only from the desk's own machine.
     pub token: String,
 }
@@ -129,11 +120,11 @@ pub enum Status {
     Full = 3,
     /// Too many requests: try again in a second.
     Busy = 4,
-    /// The token's scope doesn't allow it (a talkback into another mix, a bus token).
+    /// The token's scope doesn't allow it (a bus token).
     NotAllowed = 5,
     /// Not a request the desk understands.
     Bad = 6,
-    /// A KEEPALIVE or TALK for a session the desk doesn't have (it restarted, or the
+    /// A KEEPALIVE for a session the desk doesn't have (it restarted, or the
     /// session timed out): subscribe again.
     Unknown = 7,
 }
@@ -168,23 +159,6 @@ pub struct Reply {
     pub message: String,
 }
 
-/// One talkback frame.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Talk {
-    pub flow: u32,
-    pub client: u64,
-    /// +1 a frame, wrapping.
-    pub seq: u32,
-    /// The frame's length at 48 kHz (120 to [`crate::MAX_TALK_SAMPLES`]).
-    pub frame_samples: u16,
-    /// [`TALK_LAST`]: push-to-talk released (this frame is the last of the press).
-    pub flags: u8,
-    pub data: Vec<u8>,
-}
-
-/// TALK's flag: the last frame of a press.
-pub const TALK_LAST: u8 = 1;
-
 /// Any packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Packet {
@@ -192,7 +166,6 @@ pub enum Packet {
     Subscribe(Subscribe),
     Reply(Reply),
     Keepalive { flow: u32, client: u64 },
-    Talk(Talk),
     Bye { flow: u32, client: u64 },
 }
 
@@ -253,9 +226,6 @@ impl Packet {
                 header(&mut o, Kind::Subscribe, s.flow);
                 o.extend_from_slice(&s.client.to_be_bytes());
                 o.push(s.flags);
-                let mix = &s.mix.as_bytes()[..s.mix.len().min(MAX_MIX_ID)];
-                o.push(mix.len() as u8);
-                o.extend_from_slice(mix);
                 let tok = &s.token.as_bytes()[..s.token.len().min(MAX_TOKEN)];
                 o.extend_from_slice(&(tok.len() as u16).to_be_bytes());
                 o.extend_from_slice(tok);
@@ -274,15 +244,6 @@ impl Packet {
             Packet::Keepalive { flow, client } => {
                 header(&mut o, Kind::Keepalive, *flow);
                 o.extend_from_slice(&client.to_be_bytes());
-            }
-            Packet::Talk(t) => {
-                header(&mut o, Kind::Talk, t.flow);
-                o.extend_from_slice(&t.client.to_be_bytes());
-                o.extend_from_slice(&t.seq.to_be_bytes());
-                o.extend_from_slice(&t.frame_samples.to_be_bytes());
-                o.push(t.flags);
-                o.extend_from_slice(&(t.data.len() as u16).to_be_bytes());
-                o.extend_from_slice(&t.data);
             }
             Packet::Bye { flow, client } => {
                 header(&mut o, Kind::Bye, *flow);
@@ -348,11 +309,6 @@ pub fn parse(b: &[u8]) -> Option<Packet> {
         Kind::Subscribe => {
             let client = r.u64()?;
             let flags = r.u8()?;
-            let ml = r.u8()? as usize;
-            if ml > MAX_MIX_ID {
-                return None;
-            }
-            let mix = String::from_utf8(r.take(ml)?.to_vec()).ok()?;
             let tl = r.u16()? as usize;
             if tl > MAX_TOKEN {
                 return None;
@@ -362,7 +318,6 @@ pub fn parse(b: &[u8]) -> Option<Packet> {
                 flow,
                 client,
                 flags,
-                mix,
                 token,
             })
         }
@@ -386,24 +341,6 @@ pub fn parse(b: &[u8]) -> Option<Packet> {
             flow,
             client: r.u64()?,
         },
-        Kind::Talk => {
-            let client = r.u64()?;
-            let seq = r.u32()?;
-            let frame_samples = r.u16()?;
-            let flags = r.u8()?;
-            let len = r.u16()? as usize;
-            if len > MAX_FRAME {
-                return None;
-            }
-            Packet::Talk(Talk {
-                flow,
-                client,
-                seq,
-                frame_samples,
-                flags,
-                data: r.take(len)?.to_vec(),
-            })
-        }
         Kind::Bye => Packet::Bye {
             flow,
             client: r.u64()?,
@@ -489,8 +426,7 @@ mod tests {
             Packet::Subscribe(Subscribe {
                 flow: 0,
                 client: 99,
-                flags: WANT_UNICAST | WANT_TALK,
-                mix: "drums".into(),
+                flags: WANT_UNICAST,
                 token: "idn1.abc.def".into(),
             }),
             Packet::Reply(Reply {
@@ -503,14 +439,6 @@ mod tests {
                 message: "the desk sends to 32 phones already".into(),
             }),
             Packet::Keepalive { flow: 7, client: 1 },
-            Packet::Talk(Talk {
-                flow: 7,
-                client: 2,
-                seq: 5,
-                frame_samples: 480,
-                flags: TALK_LAST,
-                data: vec![9; 100],
-            }),
             Packet::Bye { flow: 7, client: 3 },
         ];
         for p in all {
@@ -533,10 +461,17 @@ mod tests {
         b[0] = b'X';
         assert_eq!(parse(&b), None);
         let mut b = ok.clone();
-        b[2] = 2;
+        // Version 1 (before talkback moved to Voice), or one not made yet.
+        b[2] = 1;
+        assert_eq!(parse(&b), None);
+        b[2] = VERSION + 1;
         assert_eq!(parse(&b), None);
         let mut b = ok.clone();
         b[3] = 99;
+        assert_eq!(parse(&b), None);
+        // Kind 5 (once a talkback frame) is no packet.
+        let mut b = ok.clone();
+        b[3] = 5;
         assert_eq!(parse(&b), None);
         assert_eq!(parse(&vec![0; MAX_PACKET + 1]), None);
         // An entry claiming more than an Opus frame can be.

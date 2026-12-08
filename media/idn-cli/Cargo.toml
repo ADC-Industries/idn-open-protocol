@@ -15,7 +15,8 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-idn-open-protocol = { path = "../../core/idn-open-protocol" }
+# `http-client`: the doctor's off-site checks ask the Site Manager's API (`--site-manager`).
+idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["http-client"] }
 idn-audio = { path = "../idn-audio" }
 idn-mixer = { path = "../idn-mixer" }
 # `idn iem listen`: the phone mixing library on this sound card (idn-iem.md §I.8).

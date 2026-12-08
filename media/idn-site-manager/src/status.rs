@@ -348,6 +348,12 @@ const STATUS_FRESH: Duration = Duration::from_millis(250);
 
 /// `v` with who asks (`me`).
 fn with_me(mut v: serde_json::Value, user: &str, role: Option<users::Role>) -> serde_json::Value {
+    // The broker's logins are the administrators' (§SM.6.1).
+    if role < Some(users::Role::Admin)
+        && let Some(m) = v.get_mut("mqtt").and_then(|m| m.as_object_mut())
+    {
+        m.remove("users");
+    }
     let (all, limited) = role.map(users::capabilities).unzip();
     v["me"] = serde_json::to_value(Me {
         user: user.to_owned(),

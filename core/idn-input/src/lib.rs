@@ -2,7 +2,8 @@
 //! support (idn-site-manager.md §SM.10.4) and IDN remote control (R.25, idn-extensions.md
 //! §E.25, through [`control`]). Keys travel as the browser's `KeyboardEvent.code` (a
 //! physical key, so layouts don't matter) and are sent as PS/2 scan codes; the mouse as
-//! an absolute position in 0..=65535 of the desktop.
+//! an absolute position in 0..=65535 of the desktop. Both ask the person at the machine
+//! first ([`ask`]) unless the site's unattended setting is on.
 //!
 //! Windows uses `SendInput`, with `SendSAS` for Ctrl+Alt+Del; Linux a uinput virtual
 //! device (X11 and Wayland alike; `/dev/uinput` needs the user's access: `idn-node
@@ -10,6 +11,7 @@
 //! counts events without acting; it is also what the tests use.
 
 use idn_common::sync::LockOk as _;
+pub mod ask;
 pub mod clipboard;
 pub mod control;
 

@@ -15,10 +15,14 @@
 //!   (what a burst added): one out every 200 ms. A margin unused for 10 s shrinks by
 //!   1 ms (not below `min_ms`). Far too much (past `max_ms`) jumps back to the target at
 //!   once, as does the start: playing begins with the newest frames.
+//! - Sequence numbers are extended to 64 bits as IDN Voice's are
+//!   (`idn_voice_audio::jitter::SeqExtend`); the rest is this buffer's own (see
+//!   `Jitter` for why it isn't the shared one).
 //! - Frames again (a duplicate, the same packet by unicast and multicast) and frames
 //!   after their turn (late) are dropped and counted.
 
 use crate::wire::Audio;
+use idn_voice_audio::jitter::SeqExtend;
 use std::collections::BTreeMap;
 
 /// One frame's channels, as far as they came.
@@ -91,6 +95,12 @@ const CALM: u32 = 2000;
 /// Frames kept at most (5 s).
 const MAX_SLOTS: usize = 1000;
 
+/// The musicians' buffer. Not `idn_voice_audio::Jitter`: that one holds whole Opus
+/// packets of one size and adapts in whole frames with integer settings; this one gathers
+/// frames sent in several packets (parts, with a loss share each), adapts its margin by
+/// 1 ms within `min_ms`..`max_ms`, takes frames out by the least waiting over a window,
+/// and passes over old frames at a start: the 5 ms policy above, which the shared buffer
+/// would need its own mode for.
 pub(crate) struct Jitter {
     frame_ms: f32,
     min_ms: f32,
@@ -172,13 +182,7 @@ impl Jitter {
     }
 
     fn ext(&self, seq: u32) -> u64 {
-        match self.last_ext {
-            None => (1u64 << 32) + u64::from(seq),
-            Some(l) => {
-                let d = i64::from(seq.wrapping_sub(l as u32) as i32);
-                (l as i64 + d).max(0) as u64
-            }
-        }
+        SeqExtend::extend(seq, self.last_ext)
     }
 
     /// An AUDIO packet in.
@@ -200,7 +204,7 @@ impl Jitter {
             seq: a.seq,
             time: a.time,
             flags: a.flags,
-            samples: usize::from(a.frame_samples).clamp(120, crate::MAX_TALK_SAMPLES),
+            samples: usize::from(a.frame_samples).clamp(120, crate::MAX_FRAME_SAMPLES),
             entries: Vec::new(),
             parts: a.parts,
             seen: 0,

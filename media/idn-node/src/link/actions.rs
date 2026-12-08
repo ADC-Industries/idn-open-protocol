@@ -214,7 +214,7 @@ pub fn run(actions: &[Action], body: &serde_json::Value) -> io::Result<serde_jso
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        cmd.creation_flags(idn_common::supervisor::CREATE_NO_WINDOW);
     }
     // (In a group of its own: a timeout stops what it started too, and a program it left
     // running with the pipes held no longer kept the answer from coming; bug review 3.)

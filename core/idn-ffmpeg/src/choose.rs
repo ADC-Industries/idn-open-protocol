@@ -276,25 +276,23 @@ impl Ffmpeg {
         self.cpu
     }
 
-    /// An H.264 encoder for `cfg`: the GPU's, else the CPU's (site links and browser
-    /// viewing, which need H.264 whatever the machine has; idn-remote.md X.12.6); which
-    /// one it is.
+    /// An H.264 encoder for `cfg` (site links, browser viewing, remote support, which
+    /// need H.264 whatever the machine has; idn-remote.md X.12.6), opened as every
+    /// encoder is ([`crate::encode::open_video_encoder`]): the GPU's, else the CPU's; on a
+    /// machine set to the CPU (§N.13) the CPU's first. Which one it is.
     pub fn h264(&self, cfg: &EncoderConfig) -> io::Result<(Box<dyn VideoEncoder>, Backend)> {
         let cfg = EncoderConfig {
             codec: Codec::H264,
             ..cfg.clone()
         };
-        if let Some(&(_, b)) = self.encoders.iter().find(|e| e.0 == Codec::H264)
-            && let Ok(e) = open_encoder(&self.device_for(b), b, &cfg)
-        {
-            return Ok((e, b));
-        }
-        let b = self.cpu.ok_or_else(|| {
-            io::Error::other(
-                "no H.264 encoder here (no GPU one, and FFmpeg has neither OpenH264 nor libx264)",
-            )
-        })?;
-        Ok((open_encoder(&None, b, &cfg)?, b))
+        let need = crate::encode::Need {
+            global_header: false,
+            must_have: true,
+        };
+        let (e, b, _) =
+            crate::encode::open_video_encoder(self, &cfg, crate::encode::Side::Any, need)?;
+        let e: Box<dyn VideoEncoder> = Box::new(e);
+        Ok((e, b))
     }
 }
 
@@ -363,16 +361,12 @@ fn backend_named(v: &str) -> Option<Backend> {
 /// to be on the same one.
 #[cfg(all(target_os = "linux", feature = "gpu"))]
 pub(crate) fn gpu_name() -> Option<String> {
-    let mut d = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    d.backends = wgpu::Backends::VULKAN;
-    let instance = wgpu::Instance::new(d);
-    let a =
-        idn_open_protocol::gpu::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            ..Default::default()
-        }))
-        .ok()?;
-    (a.get_info().device_type != wgpu::DeviceType::Cpu).then(|| a.get_info().name)
+    let a = idn_open_protocol::gpu::adapter(&idn_open_protocol::gpu::AdapterOpts {
+        backends: Some(wgpu::Backends::VULKAN),
+        ..Default::default()
+    })
+    .ok()?;
+    Some(a.get_info().name)
 }
 #[cfg(all(target_os = "linux", not(feature = "gpu")))]
 pub(crate) fn gpu_name() -> Option<String> {

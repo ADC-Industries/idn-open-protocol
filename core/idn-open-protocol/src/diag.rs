@@ -90,7 +90,7 @@ pub fn init_in(app: &str, dir: &Path) {
     }));
     // For trying the path to the Site Manager: a thread of its own panics a second after
     // start (the program goes on), with `IDN_CRASH_TEST` set.
-    if std::env::var_os("IDN_CRASH_TEST").is_some_and(|v| !v.is_empty()) {
+    if idn_common::switches::value("IDN_CRASH_TEST").is_some_and(|v| !idn_common::switches::says_off(&v)) {
         let _ = std::thread::Builder::new()
             .name("idn-crash-test".into())
             .spawn(|| {

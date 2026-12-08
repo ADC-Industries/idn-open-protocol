@@ -45,14 +45,16 @@ pub(crate) fn browse(
     let kind = mdns::type_name("_netaudio-arc");
     let chan = mdns::type_name("_netaudio-chan");
     let mut next = Instant::now();
-    let mut every = ASK_FIRST;
+    // How often the devices are asked: from ASK_FIRST, doubling, up to a cap that depends
+    // on whether every listed device answers.
+    let mut every = idn_common::backoff::Backoff::new(ASK_FIRST, ASK_MOST);
     let mut chan_next = Instant::now() + CHANNELS_EVERY;
     let mut failed_resolves: std::collections::HashMap<String, Instant> = Default::default();
     let mut buf = vec![0u8; 9000];
     loop {
         let now = Instant::now();
         if dropped.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            every = ASK_FIRST;
+            every.reset();
             next = next.min(now + ASK_FIRST);
         }
         if now >= next {
@@ -83,7 +85,6 @@ pub(crate) fn browse(
                 &mdns::query_with_known(&[(kind.clone(), dns::TYPE_PTR)], &known),
                 None,
             );
-            next = now + every;
             // Under a minute while a listed device doesn't answer reads (it stays listed by
             // mDNS alone; bug run L3-5: it dropped out every ~2 min).
             let unread = devices.lock_ok().values().any(|e| {
@@ -91,7 +92,8 @@ pub(crate) fn browse(
                     && e.answered_at
                         .is_none_or(|t| now.duration_since(t) >= UNSEEN)
             });
-            every = (every * 2).min(if unread { UNSEEN / 2 } else { ASK_MOST });
+            every.set_max(if unread { UNSEEN / 2 } else { ASK_MOST });
+            next = now + every.next();
         }
         // The channels, only while a device refuses its channel reads (announced ones
         // are all that is listed of it).

@@ -29,13 +29,15 @@ mod status;
 mod sync;
 mod tokens;
 mod voice;
-/// The audience of the Site Manager's own `/api/…` API for named keys and access tokens
-/// (§SM.3.5, §SM.11).
-pub use tokens::SITE_API;
+/// The audiences of the Site Manager's own `/api/…` API for named keys and access tokens
+/// (§SM.3.5, §SM.11), and of Voice's sign-in with a site token (§SM.12); a site token
+/// checked, with its holder's role (`host::Handle::verify_token`).
+pub use tokens::{SITE_API, SiteToken, VOICE_APP};
 
 /// The site's templates (idn-site-manager.md §SM.5.1) in the Site Manager's folder.
 const TEMPLATES: &str = "templates.json";
 mod commands;
+pub mod config;
 pub mod discovery_server;
 mod events;
 mod files;
@@ -220,39 +222,6 @@ pub const BACKUP_SKIP: &[&str] = &[
 /// The panel's default port (idn-site-manager.md §SM.3.8).
 pub const PANEL_PORT: u16 = idn_common::ports::SITE_MANAGER;
 
-/// A tokio runtime the Site Manager owns (Voice's, the MQTT broker's), shut down safely
-/// wherever it is dropped: waited for (a second at most, its ports then free) from a
-/// plain thread; let go to end by itself from inside an async context (a host's `Handle`
-/// dropped or stopped in a task, or the last reference going on another runtime's
-/// thread), where tokio panics on waiting ("Cannot drop a runtime in a context where
-/// blocking is not allowed").
-pub(crate) struct OwnedRuntime(Option<tokio::runtime::Runtime>);
-
-impl OwnedRuntime {
-    pub(crate) fn new(rt: tokio::runtime::Runtime) -> OwnedRuntime {
-        OwnedRuntime(Some(rt))
-    }
-}
-
-impl std::ops::Deref for OwnedRuntime {
-    type Target = tokio::runtime::Runtime;
-    fn deref(&self) -> &tokio::runtime::Runtime {
-        self.0.as_ref().expect("taken only when dropped")
-    }
-}
-
-impl Drop for OwnedRuntime {
-    fn drop(&mut self) {
-        if let Some(rt) = self.0.take() {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                rt.shutdown_background();
-            } else {
-                rt.shutdown_timeout(std::time::Duration::from_secs(1));
-            }
-        }
-    }
-}
-
 /// The file in the authority's directory that holds the site password's hash.
 const PASSWORD_FILE: &str = web::SITE_PASSWORD_FILE;
 
@@ -399,6 +368,8 @@ impl SiteManagerPanel {
             keys_lock: Mutex::default(),
             status_seen: Mutex::new((0, 0, serde_json::Value::Null, std::time::Instant::now())),
             status_cache: Mutex::new(None),
+            voice: Mutex::new(None),
+            revoker: Mutex::new(None),
         });
         // The Site Manager's own typed events (§N.41) into the site's log, with the
         // machines' alerts (a minute apart at most per event and subject).
@@ -570,6 +541,11 @@ struct State {
     status_seen: Mutex<(u64, u64, serde_json::Value, std::time::Instant)>,
     /// The site's part of the status last made, when, and its version (`status.rs`).
     status_cache: Mutex<Option<(std::time::Instant, serde_json::Value, u64)>>,
+    /// Where the Site Manager's Voice is, once it runs (`GET /api/v1/voice`, §SM.12).
+    voice: Mutex<Option<voice::Found>>,
+    /// With the link component: its revoke ([`machines::Revoker`]), the one rule every
+    /// path takes; without it, [`machines::revoke_on_authority`].
+    revoker: Mutex<Option<machines::Revoker>>,
 }
 
 fn ok() -> Response {
@@ -622,7 +598,8 @@ impl State {
             self.sessions.end_all();
             // The site password is the built-in administrator's: their engine tokens end
             // too (idn-site-manager.md §SM.3.5), the first password set included (it was read at the start).
-            self.withdraw_tokens(users::ADMIN);
+            // (Not written: said in the log.)
+            let _ = self.withdraw_tokens(users::ADMIN);
         }
     }
 

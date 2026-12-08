@@ -225,13 +225,6 @@ impl rustls::server::ResolvesServerCert for ServerCert {
     }
 }
 
-/// [`server_config`] with the site link's transport.
-pub(super) fn site_server_config(local: &Arc<Local>) -> io::Result<quinn::ServerConfig> {
-    let mut c = server_config(local)?;
-    c.transport_config(transport(true));
-    Ok(c)
-}
-
 /// TLS alerts that mean authentication failed: bad, unsupported, revoked, expired or
 /// unknown certificate, unknown CA, access denied.
 pub(super) fn auth_alert(a: u8) -> bool {

@@ -24,6 +24,20 @@ pub struct Found {
     pub addr: Ipv4Addr,
     /// Its port.
     pub port: u16,
+    /// Its TXT strings (`key=value`).
+    pub txt: Vec<String>,
+}
+
+/// One instance announced: its name ("STUDIO (Program)"), port and TXT strings (none:
+/// one empty string, as DNS-SD has it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instance {
+    /// Its name, one DNS label whatever it holds.
+    pub name: String,
+    /// The TCP port it listens on.
+    pub port: u16,
+    /// Its TXT strings.
+    pub txt: Vec<Vec<u8>>,
 }
 
 /// The service's labels ("_omt._tcp.local" → `_omt`, `_tcp`, `local`).
@@ -31,17 +45,16 @@ fn labels(service: &str) -> Name {
     dns::name(service)
 }
 
-fn records(
-    service: &str,
-    host: &str,
-    addr: Ipv4Addr,
-    list: &[(String, u16)],
-    ttl: u32,
-) -> Vec<Record> {
+fn records(service: &str, host: &str, addr: Ipv4Addr, list: &[Instance], ttl: u32) -> Vec<Record> {
     let svc = labels(service);
     let target = dns::name(&format!("{}.local", host.to_lowercase()));
     let mut out = Vec::new();
-    for (instance, port) in list {
+    for Instance {
+        name: instance,
+        port,
+        txt,
+    } in list
+    {
         // The instance is one label, whatever it holds (dots, brackets).
         let mut inst = vec![instance.clone()];
         inst.extend(svc.iter().cloned());
@@ -69,7 +82,11 @@ fn records(
             rtype: TYPE_TXT,
             class: CLASS_IN | CLASS_TOP_BIT,
             ttl: 4500 * ttl,
-            data: RData::Txt(vec![Vec::new()]),
+            data: RData::Txt(if txt.is_empty() {
+                vec![Vec::new()]
+            } else {
+                txt.clone()
+            }),
         });
     }
     if !list.is_empty() {
@@ -87,7 +104,7 @@ fn records(
 struct Shared {
     service: String,
     host: String,
-    list: Mutex<Vec<(String, u16)>>,
+    list: Mutex<Vec<Instance>>,
     /// Announce again now (the list changed).
     changed: AtomicBool,
     stop: AtomicBool,
@@ -108,10 +125,7 @@ impl ServiceAnnouncer {
             true,
             Ipv4Addr::UNSPECIFIED,
         )?;
-        let ifaces: Vec<Ipv4Addr> = super::ifaces::ipv4_multicast_interfaces()
-            .into_iter()
-            .map(|i| i.addr)
-            .collect();
+        let ifaces = interfaces();
         for i in &ifaces {
             let _ = sock.join_multicast_v4(&MDNS_GROUP, i);
         }
@@ -137,8 +151,22 @@ impl ServiceAnnouncer {
         })
     }
 
-    /// The instances announced from now on: (name, port). Ones taken away are withdrawn.
+    /// The instances announced from now on: (name, port), no TXT. Ones taken away are
+    /// withdrawn.
     pub fn set(&self, list: Vec<(String, u16)>) {
+        self.set_instances(
+            list.into_iter()
+                .map(|(name, port)| Instance {
+                    name,
+                    port,
+                    txt: Vec::new(),
+                })
+                .collect(),
+        );
+    }
+
+    /// The instances announced from now on, with their TXT. Ones taken away are withdrawn.
+    pub fn set_instances(&self, list: Vec<Instance>) {
         *self.shared.list.lock_ok() = list;
         self.shared.changed.store(true, Ordering::Relaxed);
     }
@@ -158,7 +186,7 @@ fn send(
     sock: &UdpSocket,
     ifaces: &[Ipv4Addr],
     sh: &Shared,
-    list: &[(String, u16)],
+    list: &[Instance],
     ttl: u32,
     to: Option<SocketAddr>,
 ) {
@@ -180,21 +208,49 @@ fn send(
     }
 }
 
-fn announce_loop(sock: UdpSocket, ifaces: Vec<Ipv4Addr>, sh: &Shared) {
+/// The interfaces are read again this often (a network card that comes up later, a laptop
+/// docked, a late DHCP address): one announced on from then on.
+const RESCAN_EVERY: Duration = Duration::from_secs(60);
+
+/// The multicast-capable interfaces' addresses now.
+fn interfaces() -> Vec<Ipv4Addr> {
+    super::ifaces::ipv4_multicast_interfaces()
+        .into_iter()
+        .map(|i| i.addr)
+        .collect()
+}
+
+fn announce_loop(sock: UdpSocket, mut ifaces: Vec<Ipv4Addr>, sh: &Shared) {
     let svc = labels(&sh.service);
     let (mut next, mut announced) = (Instant::now(), 0u32);
-    let mut said: Vec<(String, u16)> = Vec::new();
+    let mut said: Vec<Instance> = Vec::new();
+    let mut rescan = Instant::now() + RESCAN_EVERY;
     let mut buf = [0u8; 9000];
     while !sh.stop.load(Ordering::Relaxed) {
         if sh.changed.swap(false, Ordering::Relaxed) {
             let now = sh.list.lock_ok().clone();
-            let gone: Vec<(String, u16)> =
-                said.iter().filter(|x| !now.contains(x)).cloned().collect();
+            let gone: Vec<Instance> = said.iter().filter(|x| !now.contains(x)).cloned().collect();
             if !gone.is_empty() {
                 send(&sock, &ifaces, sh, &gone, 0, None);
             }
             said = now;
             (next, announced) = (Instant::now(), 0);
+        }
+        if Instant::now() >= rescan {
+            rescan = Instant::now() + RESCAN_EVERY;
+            let now = interfaces();
+            let new: Vec<Ipv4Addr> = now
+                .iter()
+                .filter(|i| !ifaces.contains(i))
+                .copied()
+                .collect();
+            for i in &new {
+                let _ = sock.join_multicast_v4(&MDNS_GROUP, i);
+            }
+            if !new.is_empty() {
+                (next, announced) = (Instant::now(), 0);
+            }
+            ifaces = now;
         }
         if Instant::now() >= next && !said.is_empty() {
             send(&sock, &ifaces, sh, &said, 1, None);
@@ -286,11 +342,30 @@ pub fn find(service: &str, timeout: Duration) -> Vec<Found> {
                 continue;
             };
             let instance = inst.first().cloned().unwrap_or_default();
-            if !found.iter().any(|f| f.instance == instance) {
+            let txt: Vec<String> = m
+                .records
+                .iter()
+                .filter(|r| dns::name_eq(&r.name, &inst))
+                .find_map(|r| match &r.data {
+                    RData::Txt(t) => Some(
+                        t.iter()
+                            .filter(|x| !x.is_empty())
+                            .map(|x| String::from_utf8_lossy(x).into_owned())
+                            .collect(),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            // (At most 64: forged answers grew the list, and its look-ups, without end
+            // while the browse ran.)
+            // One per name and TXT: two Site Managers on hosts of one name (another
+            // site's CA) both found.
+            if found.len() < 64 && !found.iter().any(|f| f.instance == instance && f.txt == txt) {
                 found.push(Found {
                     instance,
                     addr,
                     port,
+                    txt,
                 });
             }
         }
@@ -347,7 +422,11 @@ mod tests {
             "_omt._tcp.local",
             "Studio",
             Ipv4Addr::new(10, 0, 0, 5),
-            &[("STUDIO (Program 1.5)".into(), 6400)],
+            &[Instance {
+                name: "STUDIO (Program 1.5)".into(),
+                port: 6400,
+                txt: Vec::new(),
+            }],
             1,
         );
         let msg = dns::encode_response(0, &r, &[]);

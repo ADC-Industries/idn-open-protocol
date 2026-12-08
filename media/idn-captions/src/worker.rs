@@ -107,8 +107,8 @@ const POLL: Duration = Duration::from_millis(100);
 type Frame = (Value, Vec<u8>);
 
 /// The program's name: `idn`, `idn.exe` on Windows.
-fn idn_name() -> &'static str {
-    if cfg!(windows) { "idn.exe" } else { "idn" }
+fn idn_name() -> String {
+    idn_common::paths::exe_name("idn")
 }
 
 /// One frame: the header's JSON on a line, then `payload`.
@@ -549,9 +549,9 @@ pub(crate) fn find_programs(
         return Ok(vec![PathBuf::from(v)]);
     }
     let name = idn_name();
-    let mut found: Vec<PathBuf> = dir.map(|d| d.join(name)).into_iter().collect();
+    let mut found: Vec<PathBuf> = dir.map(|d| d.join(&name)).into_iter().collect();
     if let Some(paths) = path {
-        found.extend(std::env::split_paths(&paths).map(|d| d.join(name)));
+        found.extend(std::env::split_paths(&paths).map(|d| d.join(&name)));
     }
     let mut out: Vec<PathBuf> = Vec::new();
     for p in found {
@@ -572,7 +572,7 @@ pub(crate) fn find_programs_here(given: Option<&Path>) -> Result<Vec<PathBuf>, S
     find_programs(
         given,
         idn_common::switches::value("IDN_CAPTIONS_WORKER"),
-        idn_common::supervisor::programs_dir(),
+        idn_common::paths::programs_dir(),
         std::env::var_os("PATH"),
     )
 }
@@ -625,18 +625,10 @@ impl Worker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // No console window of its own (`idn.exe` is a console program; a host application may not be).
-            cmd.creation_flags(0x0800_0000);
-        }
-        let mut child = cmd
-            .spawn()
+        // No console window of its own (`idn.exe` is a console program; a host application
+        // may not be); it ends with this process, a crash included.
+        let mut child = idn_common::supervisor::spawn_owned(&mut cmd)
             .map_err(|e| format!("starting {}: {e}", program.display()))?;
-        // (Windows: it ends with this process, a crash included. Unix: its input closes.)
-        #[cfg(windows)]
-        idn_common::supervisor::in_job(&child);
         let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
             reap(child, true);
             return Err("its pipes".to_owned());

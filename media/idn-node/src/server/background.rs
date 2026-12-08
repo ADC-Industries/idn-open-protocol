@@ -39,8 +39,22 @@ impl NodeCore {
         m: &Element,
         e: &Arc<idn_open_protocol::trust::Enrollment>,
     ) -> bool {
-        if m.child("remote").is_none() {
+        let Some(r) = m.child("remote") else {
             return false;
+        };
+        // A direct link's offer for a source here (idn-link.md §L.4.6): every Node takes
+        // it, with or without remote support or a link.
+        if r.attr("kind") == Some(crate::link::punch::DIRECT_OFFER) {
+            let (id, payload, e) = (
+                m.attr("id").unwrap_or("0").to_owned(),
+                r.text.clone().into_bytes(),
+                e.clone(),
+            );
+            crate::link::client::runtime().spawn(async move {
+                let (status, answer) = crate::link::direct::offered(&payload).await;
+                e.send_to_authority(&crate::link::remote::trust_answer(&id, status, &answer));
+            });
+            return true;
         }
         let remote = self
             .remote_support

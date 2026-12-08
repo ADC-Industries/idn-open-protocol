@@ -3,13 +3,14 @@
 //! talker's Opus packets to the others — unchanged, never mixed — with their recording.
 
 use crate::Host;
-use crate::model::{Access, Channel, Handset, InstantFrom, Settings, UserSettings};
+use crate::model::{Access, Channel, Handset, InstantFrom, Latency, Settings, UserSettings};
 use crate::record::Recorder;
 use crate::store::{self, Store, Transmission};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,8 +31,6 @@ use publish::QueuedHost;
 /// A connected session's number.
 pub type Sid = u32;
 
-/// Talker slots a WebRTC client receives (§V.8).
-pub const SLOTS: usize = 6;
 /// The longest talk, whatever the channel (§V.12).
 const MAX_TALK: Duration = Duration::from_secs(600);
 /// A call that isn't answered in this long is missed (§V.5).
@@ -75,6 +74,20 @@ pub struct Who {
     /// The client's own address (behind a trusted proxy, as it says): what a channel
     /// password's tries count against; `None`: the connection's.
     pub client: Option<std::net::IpAddr>,
+    /// The site token it signed in with ([`crate::Host::site_token`]): checked again
+    /// every few seconds instead of the site's user list and password stamps; the
+    /// session ends once it no longer holds.
+    pub site_token: Option<SiteToken>,
+}
+
+/// A site token a session signed in with: never shown (its `Debug` hides it).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SiteToken(pub String);
+
+impl std::fmt::Debug for SiteToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SiteToken(…)")
+    }
 }
 
 impl Who {
@@ -137,12 +150,6 @@ pub enum Out {
     Close(String),
 }
 
-/// Sound over WebRTC: handed to the WebRTC thread (`rtc.rs`).
-pub trait RtcSink: Send + Sync {
-    fn send(&self, sid: Sid, slot: usize, data: &[u8]);
-    fn forget(&self, sid: Sid);
-}
-
 /// Where a talk goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -167,6 +174,18 @@ struct Talk {
     /// Its last sound packet (the site's `talk_silence_s`).
     heard: Option<Instant>,
     recordings: Vec<Recording>,
+    /// The client's number for this talk (`talk`'s `n`; 0: none given): its datagrams
+    /// carry it, and only those of the talk in progress are taken (§V.14).
+    n: u32,
+    /// The client's last packet number taken for this talk: from its datagrams, and
+    /// counted on from 0 by its stream packets until its first datagram (§V.14).
+    up_seq: Option<u32>,
+    /// Whether a datagram of this talk has come yet.
+    up_datagrams: bool,
+    /// Stream packets since its last datagram, once datagrams came (the path's too-large
+    /// fallback, or stream packets from before the switch arriving late): taken off the
+    /// next datagram's gap, as they filled it.
+    up_streamed: u32,
 }
 
 struct Session {
@@ -187,11 +206,12 @@ struct Session {
     /// Channels it was put in by its driver's assignment (left when that changes).
     by_driver: BTreeSet<u32>,
     channels: BTreeMap<u32, bool>,
-    rtc: bool,
     talk: Option<Talk>,
     seq: u32,
-    /// The talker each slot carries (WebRTC).
-    slots: [Option<Sid>; SLOTS],
+    /// Its connection on IDN's link, when that takes QUIC datagrams: a talk whose mode is
+    /// `datagram` (its channel's, else the site's) comes to it as datagrams there, not
+    /// through `frames` (§V.14).
+    datagram: Option<quinn::Connection>,
     /// Its last messages' times: thirty a minute at most (each kept on disk; E5-3).
     sent: std::collections::VecDeque<Instant>,
     /// Its last talk starts' times: [`TALK_STARTS_PER_MINUTE`] at most (each ends the last
@@ -267,7 +287,6 @@ pub struct Hub {
     messages: Mutex<()>,
     pub dir: PathBuf,
     pub host: Arc<dyn Host>,
-    rtc: Mutex<Option<Arc<dyn RtcSink>>>,
     /// When the signed-in sessions were last checked against the site's users.
     users_checked: Mutex<Instant>,
     /// When a guest from each address was last audited (once a minute an address).
@@ -278,7 +297,21 @@ pub struct Hub {
     /// Bumped when what `hello`'s `link` block says of QUIC changes (the setting, the
     /// listener's offer): the sessions on the WebSocket get a `link` message.
     link_changed: tokio::sync::watch::Sender<u64>,
+    /// Whether any sound may come as datagrams: the site's `latency` or a channel's is
+    /// `datagram` (kept with the settings and channels, under `st`). Read without `st`, so
+    /// a datagram where no mode takes them is dropped without the lock every talker's
+    /// sound takes.
+    pub(crate) datagrams_used: AtomicBool,
+    /// Sound datagrams from clients not taken (another latency mode, malformed, over a
+    /// session's rate, no talk or another talk's number, late or repeated), since the
+    /// start (§V.14). Counted without `st`.
+    datagrams_dropped: AtomicU64,
 }
+
+/// Sound datagrams a session's link connection may send a second (§V.14); the rest are
+/// dropped (and counted) before anything is locked. Twice the `datagram` mode's 10 ms
+/// frames (100 a second): room for a burst after a stall, not for a flood.
+pub const MAX_DATAGRAMS_PER_S: u32 = 200;
 
 /// Milliseconds since 1970.
 pub(crate) fn now_ms() -> i64 {
@@ -301,6 +334,15 @@ fn frame(kind: u8, talker: Sid, channel: u32, seq: u32, data: &[u8]) -> Vec<u8> 
 }
 
 /// Whether `who` has the dispatch permission under `settings`.
+/// Whether any sound may come as datagrams: the site's latency mode or a channel's is
+/// `datagram` (§V.8).
+fn uses_datagrams<'a>(
+    settings: &Settings,
+    mut channels: impl Iterator<Item = &'a Channel>,
+) -> bool {
+    settings.latency == Latency::Datagram || channels.any(|c| c.latency == Some(Latency::Datagram))
+}
+
 fn is_dispatch(who: &Who, settings: &Settings) -> bool {
     who.admin || listed(who, &settings.dispatch).is_some()
 }
@@ -319,6 +361,14 @@ fn listed(who: &Who, list: &[crate::model::Allowed]) -> Option<bool> {
         }
     }
     talk
+}
+
+/// Whether member `r` hears talk in `channel`: in a talkback channel only its program
+/// listener (voice-out of its IDN source) and administrators do.
+fn hears(channels: &BTreeMap<u32, Channel>, r: &Session, channel: u32) -> bool {
+    !channels.get(&channel).is_some_and(|c| c.talkback)
+        || (r.who.feed == Some(channel) && r.who.program == Program::Out)
+        || (r.who.admin && r.who.feed.is_none())
 }
 
 /// What `who` may do in `c`: (listen, talk), or none.
@@ -355,10 +405,12 @@ impl Hub {
                 }
             }
         }
-        let channels = store.channels()?.into_iter().map(|c| (c.id, c)).collect();
+        let channels: BTreeMap<u32, Channel> =
+            store.channels()?.into_iter().map(|c| (c.id, c)).collect();
         let settings = store.settings();
         let link_on = tokio::sync::watch::Sender::new(settings.link);
         let link_changed = tokio::sync::watch::Sender::new(0u64);
+        let datagrams_used = AtomicBool::new(uses_datagrams(&settings, channels.values()));
         let settings_budget = settings.frame_budget_mb as u64 * 1_000_000;
         let hs = store
             .handsets()?
@@ -381,20 +433,23 @@ impl Hub {
             messages: Mutex::default(),
             dir,
             host: QueuedHost::wrap(host),
-            rtc: Mutex::new(None),
             users_checked: Mutex::new(Instant::now()),
             guest_audits: Mutex::default(),
             link_on,
             link_changed,
+            datagrams_used,
+            datagrams_dropped: AtomicU64::new(0),
         }))
     }
 
-    pub fn set_rtc(&self, sink: Arc<dyn RtcSink>) {
-        *self.rtc.lock_ok() = Some(sink);
+    /// A client's sound datagram not taken: counted (no lock).
+    pub(crate) fn datagram_dropped(&self) {
+        self.datagrams_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn rtc(&self) -> Option<Arc<dyn RtcSink>> {
-        self.rtc.lock_ok().clone()
+    /// Sound datagrams not taken since the start.
+    pub fn datagrams_dropped(&self) -> u64 {
+        self.datagrams_dropped.load(Ordering::Relaxed)
     }
 
     pub fn settings(&self) -> Settings {

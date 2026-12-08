@@ -24,7 +24,15 @@ pub fn request(
     insecure: bool,
     timeout: Duration,
 ) -> io::Result<(u16, Vec<u8>)> {
-    request_with(method, url, headers, body, insecure, timeout, &Policy::default())
+    request_with(
+        method,
+        url,
+        headers,
+        body,
+        insecure,
+        timeout,
+        &Policy::default(),
+    )
 }
 
 /// As [`request`], under `policy`: its address check applies to the one connection
@@ -39,8 +47,10 @@ pub fn request_with(
     timeout: Duration,
     policy: &Policy,
 ) -> io::Result<(u16, Vec<u8>)> {
-    exchange(method, url, headers, body, insecure, timeout, MAX_BODY, policy)
-        .map(|(s, _, b)| (s, b))
+    exchange(
+        method, url, headers, body, insecure, timeout, MAX_BODY, policy,
+    )
+    .map(|(s, _, b)| (s, b))
 }
 
 /// GETs `url`, following redirects (up to 5): the body of a 2xx answer, else an error
@@ -642,14 +652,16 @@ fn exchange(
     tcp.set_write_timeout(Some(timeout))?;
     // The caller's own `User-Agent` in place of ours (two would be malformed: a DDNS
     // provider can answer `badagent`).
-    let agent = if headers.iter().any(|(k, _)| k.trim().eq_ignore_ascii_case("user-agent")) {
+    let agent = if headers
+        .iter()
+        .any(|(k, _)| k.trim().eq_ignore_ascii_case("user-agent"))
+    {
         ""
     } else {
         "User-Agent: idn-open-protocol\r\n"
     };
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {hostport}\r\n{agent}Connection: close\r\n"
-    );
+    let mut req =
+        format!("{method} {path} HTTP/1.1\r\nHost: {hostport}\r\n{agent}Connection: close\r\n");
     for (k, v) in headers {
         if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
             return Err(bad("a header can't hold a line break"));
@@ -797,7 +809,7 @@ pub fn client_config(insecure: bool) -> io::Result<rustls::ClientConfig> {
         .map_err(bad)?;
     Ok(if insecure {
         b.dangerous()
-            .with_custom_certificate_verifier(Arc::new(AnyCert(p)))
+            .with_custom_certificate_verifier(Arc::new(idn_pin::AnyCert(p)))
             .with_no_client_auth()
     } else {
         b.with_root_certificates(rustls::RootCertStore {
@@ -805,43 +817,6 @@ pub fn client_config(insecure: bool) -> io::Result<rustls::ClientConfig> {
         })
         .with_no_client_auth()
     })
-}
-
-/// `insecure`: any certificate (a plant device's self-signed one); the connection is
-/// still encrypted, not authenticated.
-#[derive(Debug)]
-struct AnyCert(Arc<rustls::crypto::CryptoProvider>);
-
-impl rustls::client::danger::ServerCertVerifier for AnyCert {
-    fn verify_server_cert(
-        &self,
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &[rustls::pki_types::CertificateDer<'_>],
-        _: &rustls::pki_types::ServerName<'_>,
-        _: &[u8],
-        _: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        m: &[u8],
-        c: &rustls::pki_types::CertificateDer<'_>,
-        d: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
-    }
-    fn verify_tls13_signature(
-        &self,
-        m: &[u8],
-        c: &rustls::pki_types::CertificateDer<'_>,
-        d: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
 }
 
 #[cfg(test)]
@@ -1032,14 +1007,23 @@ mod tests {
                         "x".repeat(1001)
                     )
                 } else {
-                    write!(c, "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{}", "x".repeat(1000))
+                    write!(
+                        c,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{}",
+                        "x".repeat(1000)
+                    )
                 };
             }
         });
         let t = std::time::Duration::from_secs(5);
         let p = super::Policy::default().allowing(|_| true);
         let at = |path: &str| format!("http://127.0.0.1:{port}{path}");
-        assert_eq!(super::get_with_up_to(&at("/ok"), t, 1000, &p).unwrap().len(), 1000);
+        assert_eq!(
+            super::get_with_up_to(&at("/ok"), t, 1000, &p)
+                .unwrap()
+                .len(),
+            1000
+        );
         let e = super::get_with_up_to(&at("/ok"), t, 999, &p).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
         assert!(e.to_string().contains("999 bytes"), "{e}");
@@ -1060,13 +1044,8 @@ mod tests {
                 }
             }
         });
-        let e = super::get_with_up_to(
-            &format!("http://127.0.0.1:{bport}/big"),
-            t,
-            1 << 20,
-            &p,
-        )
-        .unwrap_err();
+        let e = super::get_with_up_to(&format!("http://127.0.0.1:{bport}/big"), t, 1 << 20, &p)
+            .unwrap_err();
         assert!(e.to_string().contains("1 MiB"), "{e}");
     }
 
@@ -1096,7 +1075,11 @@ mod tests {
         let got = h.join().unwrap();
         assert_eq!(got[0].matches("user-agent:").count(), 1, "{}", got[0]);
         assert!(got[0].contains("user-agent: mine/1"), "{}", got[0]);
-        assert!(got[1].contains("user-agent: idn-open-protocol"), "{}", got[1]);
+        assert!(
+            got[1].contains("user-agent: idn-open-protocol"),
+            "{}",
+            got[1]
+        );
     }
 
     /// `request_with` checks its one connection's address (bug run 2026-12-02).

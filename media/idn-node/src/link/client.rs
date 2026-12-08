@@ -803,6 +803,33 @@ impl LinkClient {
         Ok((s, r))
     }
 
+    /// A request about the link itself (op `OP_LINK`), answered by the Site Manager's
+    /// link (direct links, idn-link.md §L.4.6): (status, payload). The link must be up.
+    pub async fn link_ask(
+        &self,
+        kind: &str,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> io::Result<(u8, Vec<u8>)> {
+        let link = self
+            .0
+            .link
+            .lock_ok()
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "not connected"))?;
+        ask(&link, &Item::new(wire::OP_LINK, kind, payload), timeout).await
+    }
+
+    /// The STUN servers of the Site Manager's last offer (none: no offer yet, or none set).
+    pub fn stun_servers(&self) -> Vec<String> {
+        self.0
+            .offer
+            .borrow()
+            .as_ref()
+            .map(|o| o.stun.clone())
+            .unwrap_or_default()
+    }
+
     /// Asks the Site Manager (the application server behind it) and waits for the
     /// answer: not queued, so the link must be up. Returns (ok, payload).
     pub fn request(
@@ -1574,7 +1601,8 @@ impl LinkClient {
         // session's many inputs pushed the plant's commands out of the claims kept, and a
         // held plant command sent again would then run twice (deep bug run 2026-11-09).
         // Sent again, an input is at worst repeated.
-        if it.kind.starts_with("remote.") {
+        // (A direct link's offer alike: a path asked again is a new one.)
+        if it.kind.starts_with("remote.") || it.kind == idn_link::punch::DIRECT_OFFER {
             return self.run_command(it).await;
         }
         match self.0.outbox.claim(&id) {

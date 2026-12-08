@@ -16,9 +16,26 @@ trucks that change networks all day); any native app can use it.
   A link that goes silent without a word is given up after `hello`'s `idle_timeout_s`.
 - **Talks through dead zones**: a driver who talks while the link is down loses nothing
   (up to `hold_mic_s`, 30 s): see "A talk through a dead zone" below.
-- **Sound**: the app pushes microphone PCM and pulls speaker PCM; the library cuts 20 ms
-  frames, codes Opus (mono, 24 kbit/s, in-band FEC), sends only while talking, keeps a
-  jitter buffer per talker, decodes, conceals losses and mixes, at 48 kHz mono.
+- **Sound**: the app pushes microphone PCM and pulls speaker PCM; the library cuts frames
+  of the talk's length (its channel's `frame_ms` in the channel list, else `hello`'s:
+  20 ms, 10 ms in the `low` and `datagram` modes; the server's `talking` confirms it),
+  codes Opus (mono, 24 kbit/s, in-band FEC), sends only while talking,
+  keeps a jitter buffer per talker, decodes packets of either length (each by its own
+  duration), conceals losses and mixes, at 48 kHz mono.
+- **Latency modes** (each channel's `latency` in the channel list, else the site's, from
+  `hello` and `settings` messages; a talk to a person, a call and an all-call have the
+  site's; a change applies to the next talk's frame length, to whether it goes as
+  datagrams at once, a `settings` message's jitter settings at once):
+  `standard` and `low` send sound on the reliable stream or the WebSocket; `datagram`
+  sends it as QUIC datagrams while on QUIC (a `2`, the talk start's number `n`, the
+  packet's `seq` in the start, the Opus packet; a talk's first packets go on the stream
+  until the server's `talking` on for that start, and one larger than the path's
+  `max_datagram_size` goes on the stream, its `seq` counted all the same), with no hold
+  and no resend: a packet that can't go now, or made while the QUIC link is down, is
+  dropped, counted. A session on the WebSocket keeps the reliable way (held through a
+  dead zone) on a `datagram` site too. Datagrams from the server are taken in always on
+  QUIC; the jitter buffer treats a gap as loss.
+- **Talk only** (a phone's talkback): see "A talk-only app" below.
 - **Everything else** (channels, talk, messages, SOS, calls, drivers) as commands and
   events, in the protocol's own JSON.
 
@@ -62,7 +79,45 @@ client.close();
 
 Commands: `join`, `leave`, `talk_start`/`talk_stop`, `message`, `sos`, `call`, `answer`,
 `hangup`, `send_json` (anything else in VOICE-CLIENT.md §4.3), `set_channel_volume`,
-`network_changed`. State: `transport`, `resume_state`, `stats`.
+`network_changed`. State: `transport`, `resume_state`, `stats` (with `latency`,
+`frame_ms`, `datagrams_out`, `datagrams_in`), `channels`, `channel_id`.
+
+Channels the app joined (`join`, or a `join` through `send_json`) are remembered once
+the server answers `joined`: a session that has to start afresh (its resume window
+over: a site-token or program session the server no longer holds) joins them again
+before anything else, a held talk included (a join still waiting to go is sent once, in
+its turn). A join the server refuses (`error`, `what` "join") is not remembered; a
+channel the server takes the session out of (`left`), one no longer in the channel list
+(deleted), or one a resumed session no longer has (`hello`'s `joined`) is forgotten.
+
+## A talk-only app
+
+A phone's talkback (media/idn-iem builds on this) only talks into a channel:
+
+```rust
+use idn_voice_client::{Client, Config};
+
+// The Site Manager's GET /api/v1/voice answer and a site token for Voice
+// (POST /api/v1/token {"aud": {"engine": "app:voice"}, "scope": "read"}; "control"
+// keeps an operator's or administrator's own role in Voice, "read" is a viewer's).
+let mut cfg = Config::from_voice_info(&voice_answer, &site_token)?;
+cfg.listen = false;                   // nothing heard: nothing decoded or kept
+let client = Client::connect(cfg, |e| { /* Event::Hello, Event::Talk, Event::Closed */ })?;
+// After Event::Hello:
+let ch = client.channel_id("Desk talkback").expect("a talkback channel");
+client.join(ch, None);
+client.talk_start(ch);
+client.push_mic_f32(&samples, 48_000)?; // mono, at the microphone's own rate
+client.talk_stop();
+```
+
+The credential may be a handset's (`idnv1.`), a program's API key or a Site Manager
+site token (`idn1.`, up to 4,096 characters): the WebSocket sends it as `Authorization:
+Bearer`, QUIC as the sign-in's `credential`. It never goes over plain `ws://`/`http://`
+to another machine unless `allow_plain` is set: such addresses are left out (loopback
+ones are kept). In C: `"listen": false` in the
+configuration JSON, `idn_voice_channel_id`, `idn_voice_send_json` with a `join`,
+`idn_voice_talk`, `idn_voice_push_mic_i16`, `idn_voice_stats_json`.
 
 ## The C ABI
 
@@ -78,6 +133,8 @@ int32_t idn_voice_push_mic_i16(const IdnVoiceClient *client, const int16_t *pcm,
 int32_t idn_voice_pull_speaker_i16(const IdnVoiceClient *client, int16_t *out,
                                    size_t samples);
 int32_t idn_voice_network_changed(const IdnVoiceClient *client);
+int64_t idn_voice_channel_id(const IdnVoiceClient *client, const char *name);
+char *idn_voice_stats_json(const IdnVoiceClient *client);
 char *idn_voice_resume_state(const IdnVoiceClient *client);
 void idn_voice_close(IdnVoiceClient *client);
 void idn_voice_free_string(char *s);
@@ -189,18 +246,24 @@ uses nothing Linux-only (no desktop audio, no `/proc`, no Linux socket options).
  "app": "Fleet Driver", "version": "2.4.0",
  "transport": "auto", "link_connect_ms": 3000, "link_retry_s": 60,
  "link_keepalive_ms": 5000, "ws_connect_ms": 10000, "retry_overlap_ms": 3000,
- "hold_mic_s": 30, "fec_loss_pct": 10}
+ "hold_mic_s": 30, "fec_loss_pct": 10, "listen": true, "allow_plain": false}
 ```
 
 The enrolment or provisioning answer's fields keep their names: pass it with the
 credential. `urls` may be base addresses (`https://…/voice`) or WebSocket ones
-(`wss://…/voice/ws`); plain `http://` only where the site allows plain handsets.
+(`wss://…/voice/ws`). Plain `http://`/`ws://` to another machine carries the credential
+in the clear: such addresses are left out (never dialled) unless `allow_plain` (default
+false) is set, for a site that allows plain handsets on a network the app trusts;
+loopback ones (`localhost`, `127.0.0.0/8`, `::1`) are always taken.
 Fingerprints: 64 hex digits, colons optional. `hold_mic_s` (0–300, default 30): how much
 of a talk is held while the link is down (below). `fec_loss_pct` (0–50, default 10): the
 loss the microphone's Opus plans its in-band FEC for; each packet then carries a coarse
 copy of the one before, so a frame the server dropped for a slow listener is rebuilt
 from the next (out of the same 24 kbit/s). Opus adds FEC only from about 10 %; 0 turns
-it off.
+it off. `listen` (default true): false lets sound that comes go at once (a talk-only
+app). The Site Manager's `GET /api/v1/voice` answer is read too (`https`, Voice's
+origin, `/voice` added; `link` as its object `{"port", "addrs", "cert_sha256"}`), so it
+may be passed with the credential added (`Config::from_voice_info` in Rust).
 
 ## A talk through a dead zone
 
@@ -237,7 +300,8 @@ A truck drives into a dead zone while its driver talks. Nothing of the talk is l
   packets: each packet belongs to the talk it was made in, and that talk's own `talk` on
   goes once before its first packet (a talk with no packet before its end isn't started
   again). Then they go in order before the live microphone, at 4× real time (one every
-  5 ms). The server forwards packets as they come (no pacing, no limit but a packet's
+  5 ms, 2.5 ms for 10 ms frames). (Not on a `datagram` site while on QUIC: nothing is
+  held there.) The server forwards packets as they come (no pacing, no limit but a packet's
   size), and has no mark for late ones: they are an ordinary continuing talk. **What
   listeners hear**: the held speech in full, late, as a burst: their jitter buffer takes
   it at once, plays it at normal speed and catches up (skipping silence, up to 1.25×);
@@ -300,7 +364,8 @@ From `hello`'s `link` block (the configuration's values until the first `hello`)
 `ping_s` (pings), `idle_timeout_s` (a silent link is dead; QUIC's idle timeout too),
 `link_connect_ms` (also how long a ping may go unanswered), `link_retry_s`, `link_keepalive_ms`, `quic` (where the link is, or
 off), and the jitter
-buffer's `jitter_start_ms`/`jitter_max_ms` (each channel's own winning). Fixed in the
+buffer's `jitter_start_ms`/`jitter_max_ms` (each channel's own winning; 10 ms at the
+least). From `hello` and `settings`: `latency` and `frame_ms`. Fixed in the
 library: Opus at 24 kbit/s with FEC; the buffer grows by a stall's length (100 ms at
 most a stall), shrinks 4 ms a second while steady and halfway back to its start after a
 talk, jumps a gap that a reliable link will never fill (one concealment, from the next
@@ -323,7 +388,7 @@ cargo run -p idn-voice-client --example handset -- handset.json \
 `handset.json` is the configuration above. It connects, joins `--channel` (or stays in
 the channels the server puts it in, talking in the first it may talk in), and every
 `--every` seconds (10) talks for `--talk` seconds (3): a sine tone at -12 dBFS (`--tone`,
-440 Hz) or a WAV file looped (`--wav`: 16-bit PCM, mono or stereo, at a microphone rate),
+440 Hz) or a WAV file looped (`--wav`: 16-bit PCM, mono or stereo, at any rate),
 pushed in 20 ms pieces in real time. The speaker is pulled in real time on its own
 thread; `--out` writes what is heard (16-bit mono 48 kHz, written every second, so a
 killed run leaves a valid file). It prints each event on one line with the time (UTC),

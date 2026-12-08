@@ -54,10 +54,9 @@ impl Hub {
             resume: resume.iter().cloned().collect(),
             by_driver: BTreeSet::new(),
             channels: BTreeMap::new(),
-            rtc: false,
             talk: None,
             seq: 0,
-            slots: [None; SLOTS],
+            datagram: None,
             sent: Default::default(),
             talks: Default::default(),
             calls: Default::default(),
@@ -125,13 +124,9 @@ impl Hub {
         let mut st = self.st.lock_ok();
         self.drop_session_locked(&mut st, id);
         drop(st);
-        if let Some(r) = self.rtc() {
-            r.forget(id);
-        }
     }
 
-    /// A session ended: its talk, channels and calls, then the session itself (its WebRTC
-    /// is the caller's to forget, with the lock let go).
+    /// A session ended: its talk, channels and calls, then the session itself.
     pub(super) fn drop_session_locked(&self, st: &mut State, id: Sid) {
         self.stop_talk_locked(st, id, "left");
         let chans: Vec<u32> = st
@@ -160,10 +155,14 @@ impl Hub {
         }
     }
 
-    pub fn set_rtc_media(&self, id: Sid, on: bool) {
-        if let Some(s) = self.st.lock_ok().sessions.get_mut(&id) {
-            s.rtc = on;
-            s.slots = [None; SLOTS];
+    /// Session `id`'s connection on IDN's link, numbered `conn`, takes QUIC datagrams on
+    /// `link` (`None`: it doesn't, or it is gone): its sound goes there while the site's
+    /// `latency` is `datagram` (§V.14).
+    pub(crate) fn set_datagrams(&self, id: Sid, conn: u64, link: Option<quinn::Connection>) {
+        if let Some(s) = self.st.lock_ok().sessions.get_mut(&id)
+            && s.conn == conn
+        {
+            s.datagram = link;
         }
     }
 

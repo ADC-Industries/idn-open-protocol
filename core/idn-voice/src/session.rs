@@ -311,7 +311,7 @@ pub(crate) async fn run(
             // An IEM feed talks all the time; a talk source starts its own; voice-out
             // listens.
             if program == crate::hub::Program::Feed {
-                hub.talk_start(sid, Target::Channel(c)).map(|_| ())
+                hub.talk_start(sid, Target::Channel(c), 0).map(|_| ())
             } else {
                 Ok(())
             }
@@ -326,6 +326,38 @@ pub(crate) async fn run(
             return;
         }
     }
+    // On the link, with a client that takes QUIC datagrams: its sound may go as
+    // datagrams (in a talk whose mode is `datagram`), and it may send its own so
+    // (§V.14), read beside the stream (whose frame reads can't be interrupted).
+    let link = match &rd {
+        Reader::Link(_, c) => Some(c.clone()),
+        Reader::Ws(_) => None,
+    };
+    if let Some(c) = link.as_ref().filter(|c| c.max_datagram_size().is_some()) {
+        hub.set_datagrams(sid, generation, Some(c.clone()));
+    }
+    let datagrams_in = link.map(|c| {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            // At most `MAX_DATAGRAMS_PER_S` a second go on to the hub; the rest are dropped
+            // here, counted, before anything is locked (datagrams have no flow control).
+            let mut window = std::time::Instant::now();
+            let mut in_window = 0u32;
+            while let Ok(d) = c.read_datagram().await {
+                let now = std::time::Instant::now();
+                if now.duration_since(window) >= std::time::Duration::from_secs(1) {
+                    window = now;
+                    in_window = 0;
+                }
+                in_window = in_window.saturating_add(1);
+                if in_window > crate::hub::MAX_DATAGRAMS_PER_S {
+                    hub.datagram_dropped();
+                    continue;
+                }
+                hub.datagram_in(sid, generation, &d);
+            }
+        })
+    });
     let sound = frames.clone();
     let writer_name = name.clone();
     // A write that takes nothing for the idle timeout: the client is as gone as one that
@@ -390,7 +422,7 @@ pub(crate) async fn run(
                     bye = true;
                     break;
                 }
-                if let Some(reply) = command(&voice, sid, &v, peer, client).await
+                if let Some(reply) = command(&voice, sid, &v, client).await
                     && tx.send(Out::Json(reply)).is_err()
                 {
                     break;
@@ -415,6 +447,9 @@ pub(crate) async fn run(
     }
     drop(tx);
     writer.abort();
+    if let Some(t) = datagrams_in {
+        t.abort();
+    }
 }
 
 /// The target a command names: `channel`, `user`, `all` or `call`.
@@ -435,9 +470,8 @@ pub(crate) fn err(what: &str, e: impl ToString) -> Value {
     json!({"t": "error", "what": what, "error": e.to_string()})
 }
 
-/// `peer`: the connection's address; `client`: the client's own (what a channel
-/// password's tries count against).
-async fn command(voice: &Voice, sid: u32, v: &Value, peer: IpAddr, client: IpAddr) -> Option<Value> {
+/// `client`: the client's own address (what a channel password's tries count against).
+async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<Value> {
     let hub = &voice.hub;
     let t = v["t"].as_str().unwrap_or_default();
     match t {
@@ -492,7 +526,12 @@ async fn command(voice: &Voice, sid: u32, v: &Value, peer: IpAddr, client: IpAdd
         "talk" => {
             if v["on"].as_bool() == Some(true) {
                 let to = target(v)?;
-                hub.talk_start(sid, to)
+                // The client's talk number (its datagrams carry it, §V.14); 0: none.
+                let n = v["n"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(0);
+                hub.talk_start(sid, to, n)
                     .err()
                     .filter(|e| e != "busy")
                     .map(|e| err("talk", e))
@@ -572,23 +611,6 @@ async fn command(voice: &Voice, sid: u32, v: &Value, peer: IpAddr, client: IpAdd
             let mut names: Vec<String> = hub.host.users().into_iter().map(|u| u.name).collect();
             names.sort();
             Some(json!({"t": "users", "all": names}))
-        }
-        "rtc_offer" => {
-            let Some(rtc) = voice.rtc.clone() else {
-                return Some(err("rtc", "WebRTC is off on this server"));
-            };
-            let sdp = v["sdp"].as_str()?.to_owned();
-            let r = tokio::task::spawn_blocking(move || rtc.offer(sid, sdp, peer))
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-            Some(match r {
-                Ok(sdp) => json!({"t": "rtc_answer", "sdp": sdp}),
-                Err(e) => err("rtc", e),
-            })
-        }
-        "rtc_off" => {
-            hub.set_rtc_media(sid, false);
-            None
         }
         // A handset's SOS button (§V.13): to every dispatcher until acknowledged.
         "sos" => {

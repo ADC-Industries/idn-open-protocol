@@ -180,8 +180,7 @@ pub fn max_need_ms() -> f64 {
     if bits != u64::MAX {
         return f64::from_bits(bits);
     }
-    let v = std::env::var("IDN_SYNC_MAX_NEED_MS")
-        .ok()
+    let v = idn_common::switches::value("IDN_SYNC_MAX_NEED_MS")
         .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite())
         .map_or(DEFAULT_MAX_NEED_MS, |v| v.clamp(0.0, MAX_DELAY_MS));

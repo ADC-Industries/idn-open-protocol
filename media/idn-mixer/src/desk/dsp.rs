@@ -1,5 +1,6 @@
-//! The desk's signal arithmetic: filters, pan law, gain and level glides, a bus's
-//! dynamics and fader, a stage of plugins.
+//! The desk's signal arithmetic: filters, gain and level glides, a bus's dynamics and
+//! fader, a stage of plugins. The pan law is the phones' (idn_iem::levels::pan_law): a
+//! phone's IEM mix sounds as the desk's own.
 
 use super::*;
 
@@ -16,17 +17,6 @@ pub(super) fn retune(f: &mut [Filter; EQ_BANDS], bands: &[Band; EQ_BANDS]) {
     }
 }
 
-/// The equal-power pan law: (left, right) gains, −3 dB each at the centre.
-pub(super) fn pan_law(p: f32) -> (f32, f32) {
-    let p = if p.is_finite() {
-        p.clamp(-1.0, 1.0)
-    } else {
-        0.0
-    };
-    let a = (p + 1.0) * std::f32::consts::FRAC_PI_4;
-    (a.cos(), a.sin())
-}
-
 /// The channel whose settings channel `i` uses: a linked pair's first.
 pub(super) fn lead(s: &Settings, i: usize) -> usize {
     if i % 2 == 1 && s.channels[i - 1].link {
@@ -38,7 +28,10 @@ pub(super) fn lead(s: &Settings, i: usize) -> usize {
 
 /// A shelf or peak: a band with a gain (0 dB passes the sound unchanged).
 pub(super) fn has_gain(s: Shape) -> bool {
-    matches!(s, Shape::Peak | Shape::Veq | Shape::LowShelf | Shape::HighShelf)
+    matches!(
+        s,
+        Shape::Peak | Shape::Veq | Shape::LowShelf | Shape::HighShelf
+    )
 }
 
 /// Whether an EQ band (as played, see [`effective`]) changes anything: on, and not a

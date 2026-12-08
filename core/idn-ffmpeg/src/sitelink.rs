@@ -1,6 +1,7 @@
 //! The site link (roadmap R.18, spec/extensions/idn-remote.md): a remote site's sources
-//! at the main site and the main site's at the remote one, over one QUIC connection
-//! across the internet (or a VPN).
+//! at the main site and the main site's at the remote one. It crosses the internet on the
+//! remote machine's link to the Site Manager (the site's one door, idn-node.md §N.14.2): the IDN Node at
+//! the remote end and the Site Manager at the main one hand it to `idn link` on loopback.
 //!
 //! Both ends run the same session. Each tells the other which of its sources may cross
 //! (its catalogue, X.3); the other offers each as an ordinary IDN source under its own
@@ -13,8 +14,10 @@
 //! ```no_run
 //! # fn run(s: idn_ffmpeg::sitelink::LinkSettings, ff: std::sync::Arc<idn_ffmpeg::Ffmpeg>) -> std::io::Result<()> {
 //! use idn_ffmpeg::sitelink::{Gateway, RemoteLink};
-//! let gateway = Gateway::serve(29205, s.clone(), ff.clone())?; // the main site
-//! let remote = RemoteLink::connect("church.example.org", s, ff); // a remote site
+//! // The main site: the Site Manager hands it each remote end's link (idn-node.md §N.14.2).
+//! let gateway = Gateway::serve_local("127.0.0.1:0".parse().unwrap(), "token".into(), s.clone(), ff.clone())?;
+//! // A remote site: through its IDN Node's relay to the Site Manager.
+//! let remote = RemoteLink::connect_via("127.0.0.1:29299".parse().unwrap(), "token".into(), s, ff);
 //! # Ok(()) }
 //! ```
 
@@ -24,14 +27,14 @@ use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig,
 };
 use idn_open_protocol::codec::{
-    Codec, CodedPicture, DecoderFactory, EncoderConfig, EncoderFactory, VideoDecoder, VideoEncoder,
+    Codec, CodedPicture, DecoderFactory, EncoderFactory, VideoDecoder, bitrate_for,
 };
 use idn_open_protocol::discovery::{Browser, BrowserConfig, groups_match};
 use idn_open_protocol::input::{ConnectionState, Input, InputConfig, InputEvent};
-use idn_open_protocol::link::{LinkConfig, SiteConn, SiteListener, SiteSend, site_connect};
+use idn_open_protocol::link::{Handoff, LinkConfig, SITE_MEDIA, SITE_TRUST, SiteConn, SiteSend};
 use idn_open_protocol::secure::SecureConfig;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,17 +44,22 @@ use std::time::{Duration, Instant};
 mod wire;
 use wire::*;
 
+mod direct;
 mod media;
 mod offers;
+pub use direct::DIRECT_MBPS;
 mod rate;
 
-/// The gateway's UDP port when none is given (X.1).
-pub const DEFAULT_PORT: u16 = idn_common::ports::SITE_LINK;
+/// A hand-off's first line is read within this.
+const HANDOFF_WAIT: Duration = Duration::from_secs(5);
 
 /// Bit rate reserved for a stream before its picture size is known (1080p).
 const FIRST_RESERVE: u64 = 8_000_000;
 /// The lowest bit rate a video stream is given when the link is nearly full.
 const MIN_VIDEO: u64 = 1_500_000;
+/// The least a picture is encoded at, however full the link, bits a second (scaled by
+/// its size from 1 Mbit/s at 1080p).
+const MIN_BITRATE: u64 = 300_000;
 
 /// How a link end runs.
 #[derive(Clone)]
@@ -71,16 +79,17 @@ pub struct LinkSettings {
     pub codec: Codec,
     /// 1080p's bit rate across the link, Mbit/s (default 8; scaled by picture area).
     pub mbps_1080p: f64,
-    /// Gateway: the site authority's Discovery Server, to which remote machines' trust
-    /// connections are relayed (joining and membership over the link, X.12.2); `None`:
-    /// no relay.
-    pub trust_upstream: Option<SocketAddr>,
     /// Remote link: the TCP port of the campus Discovery Server it runs (discovery for
     /// the campus, trust relayed to the main site, the site announced on the campus's
     /// LAN); `None`: none (default 5959).
     pub campus_server: Option<u16>,
     /// How sound crosses (X.12.8).
     pub sound: SoundCoding,
+    /// A remote end takes a source straight from its machine (a hole punched between
+    /// the two; idn-link.md §L.4.6), at full quality, when the link's limit is at least
+    /// this many Mbit/s; else, or when no path can be made, the link's copy. `None`: never
+    /// (the main site's end; `idn link connect --direct off`).
+    pub direct_mbps: Option<f64>,
 }
 
 /// How a source's sound crosses the link (X.12.8).
@@ -120,13 +129,13 @@ impl LinkSettings {
             limit_mbps: 40.0,
             groups: vec!["public".into()],
             discovery_server: None,
-            trust_upstream: None,
             campus_server: Some(idn_open_protocol::discovery::ds::DEFAULT_PORT),
             secure,
             link: LinkConfig::default(),
             codec: Codec::H264,
             mbps_1080p: 8.0,
             sound: SoundCoding::Auto,
+            direct_mbps: None,
         }
     }
 }
@@ -185,37 +194,71 @@ fn split_name(full: &str) -> Option<(&str, &str)> {
     Some((host, rest.strip_suffix(')')?))
 }
 
-/// The main site's end: accepts remote links on a forwarded UDP port.
+/// The main site's end: takes the remote ends' links the Site Manager hands it (idn-node.md §N.14.2).
 pub struct Gateway {
-    listener: SiteListener,
+    port: u16,
+    stop: Arc<AtomicBool>,
     sessions: Arc<Mutex<Vec<Arc<Session>>>>,
 }
 
 impl Gateway {
-    /// Listens on UDP `port` (0: any) for remote links of this site.
-    pub fn serve(port: u16, settings: LinkSettings, ff: Arc<Ffmpeg>) -> io::Result<Gateway> {
+    /// Listens on loopback `addr` (port 0: any) for hand-offs carrying `token`.
+    pub fn serve_local(
+        addr: SocketAddr,
+        token: String,
+        settings: LinkSettings,
+        ff: Arc<Ffmpeg>,
+    ) -> io::Result<Gateway> {
+        let l = std::net::TcpListener::bind(addr)?;
+        let port = l.local_addr()?.port();
+        l.set_nonblocking(true)?;
         let sessions: Arc<Mutex<Vec<Arc<Session>>>> = Default::default();
-        let (link, secure) = (settings.link.clone(), settings.secure.clone());
+        let stop = Arc::new(AtomicBool::new(false));
         let settings = Arc::new(settings);
-        let list = sessions.clone();
-        let listener =
-            SiteListener::bind(port, link, secure, settings.trust_upstream, move |conn| {
-                let (settings, ff, list) = (settings.clone(), ff.clone(), list.clone());
-                std::thread::spawn(move || {
-                    log(&format!("{} connected from {}", conn.peer_name, conn.peer));
-                    let s = Arc::new(Session::new(conn, settings, ff));
-                    list.lock_ok().push(s.clone());
-                    let why = s.run(false);
-                    log(&format!("{}: {why}", s.conn.peer_name));
-                    list.lock_ok().retain(|x| !Arc::ptr_eq(x, &s));
-                });
+        let (list, halt) = (sessions.clone(), stop.clone());
+        std::thread::Builder::new()
+            .name("idn-site-gateway".into())
+            .spawn(move || {
+                while !halt.load(Ordering::Relaxed) {
+                    let Some((mut tcp, from)) = idn_common::net::accept_or_wait(&l) else {
+                        continue;
+                    };
+                    let (settings, ff, list, token) =
+                        (settings.clone(), ff.clone(), list.clone(), token.clone());
+                    std::thread::spawn(move || {
+                        let _ = tcp.set_nonblocking(false);
+                        let h = match Handoff::read_from(&mut tcp, HANDOFF_WAIT) {
+                            Ok(h) if from.ip().is_loopback()
+                                && h.token_is(&token)
+                                && h.service == SITE_MEDIA => h,
+                            Ok(_) => return log("a hand-off refused: not ours"),
+                            Err(e) => return log(&format!("a hand-off: {e}")),
+                        };
+                        let peer = h.peer(from);
+                        let conn = match SiteConn::over_tcp(tcp, false, h.name, h.fingerprint, peer)
+                        {
+                            Ok(c) => c,
+                            Err(e) => return log(&format!("a hand-off: {e}")),
+                        };
+                        log(&format!("{} connected from {}", conn.peer_name, conn.peer));
+                        let s = Arc::new(Session::new(conn, settings, ff));
+                        list.lock_ok().push(s.clone());
+                        let why = s.run(false);
+                        log(&format!("{}: {why}", s.conn.peer_name));
+                        list.lock_ok().retain(|x| !Arc::ptr_eq(x, &s));
+                    });
+                }
             })?;
-        Ok(Gateway { listener, sessions })
+        Ok(Gateway {
+            port,
+            stop,
+            sessions,
+        })
     }
 
-    /// The UDP port listened on.
+    /// The loopback TCP port listened on.
     pub fn port(&self) -> u16 {
-        self.listener.port()
+        self.port
     }
 
     /// The links connected now.
@@ -227,6 +270,7 @@ impl Gateway {
 impl Gateway {
     /// Closes every link, telling the remote sites (they reconnect when it is back).
     pub fn close(&self) {
+        self.stop.store(true, Ordering::Relaxed);
         for s in self.sessions.lock_ok().drain(..) {
             s.stop.store(true, Ordering::Relaxed);
             s.conn.close("the gateway stopped");
@@ -240,8 +284,8 @@ impl Drop for Gateway {
     }
 }
 
-/// A remote site's end: dials the main site's gateway and stays connected, reconnecting
-/// by itself (back-off to a minute).
+/// A remote site's end: reaches the main site's gateway through its IDN Node's relay
+/// and stays connected, reconnecting by itself (back-off to a minute).
 pub struct RemoteLink {
     _campus: Option<idn_open_protocol::discovery::DiscoveryServer>,
     stop: Arc<AtomicBool>,
@@ -251,13 +295,18 @@ pub struct RemoteLink {
 }
 
 impl RemoteLink {
-    /// Connects to `addr` (`host` or `host:port`; the default port is 29205), looked up
-    /// again on each attempt (dynamic DNS).
-    pub fn connect(addr: &str, mut settings: LinkSettings, ff: Arc<Ffmpeg>) -> RemoteLink {
+    /// Connects through the IDN Node's relay on loopback `via`, with its `token`.
+    pub fn connect_via(
+        via: SocketAddr,
+        token: String,
+        mut settings: LinkSettings,
+        ff: Arc<Ffmpeg>,
+    ) -> RemoteLink {
         let stop = Arc::new(AtomicBool::new(false));
+        let addr = "the main site".to_owned();
         let campus = settings
             .campus_server
-            .and_then(|port| campus_server(addr, port, &settings.link, &stop));
+            .and_then(|port| campus_server(via, &token, port, &settings.secure, &stop));
         // The campus's sources are found, and the main site's offered, on its server.
         if let Some(c) = &campus
             && settings.discovery_server.is_none()
@@ -284,13 +333,8 @@ impl RemoteLink {
                 .spawn(move || {
                     let mut fails = 0u32;
                     while !stop.load(Ordering::Relaxed) {
-                        let r = resolve(&addr).and_then(|a| {
-                            site_connect(
-                                a,
-                                &settings.link,
-                                &settings.secure,
-                                Duration::from_secs(10),
-                            )
+                        let r = handoff(via, &token, SITE_MEDIA).and_then(|tcp| {
+                            SiteConn::over_tcp(tcp, true, addr.clone(), String::new(), via)
                         });
                         let wait = match r {
                             Ok(conn) => {
@@ -308,12 +352,17 @@ impl RemoteLink {
                                 *current.lock_ok() = None;
                                 log(&format!("{why}; reconnecting"));
                                 status.lock_ok().note = format!("lost: {why}");
-                                // A link that held a while starts the back-off again.
+                                // A link that held a while starts the back-off again;
+                                // one refused at once (no gateway) backs off.
                                 if started.elapsed() > Duration::from_secs(60) {
                                     fails = 0;
                                 }
                                 fails += 1;
-                                Duration::from_secs(1)
+                                if started.elapsed() < Duration::from_secs(10) {
+                                    Duration::from_secs((1u64 << fails.min(6)).min(60))
+                                } else {
+                                    Duration::from_secs(1)
+                                }
                             }
                             Err(e) => {
                                 fails += 1;
@@ -370,23 +419,34 @@ impl Drop for RemoteLink {
     }
 }
 
+/// A hand-off connection for `service` to the IDN Node's relay at `via`.
+fn handoff(via: SocketAddr, token: &str, service: &str) -> io::Result<std::net::TcpStream> {
+    let mut tcp = std::net::TcpStream::connect_timeout(&via, HANDOFF_WAIT)?;
+    Handoff {
+        token: token.to_owned(),
+        service: service.to_owned(),
+        ..Default::default()
+    }
+    .write_to(&mut tcp)?;
+    Ok(tcp)
+}
+
 /// The campus Discovery Server (X.12.2): discovery answered here, trust connections
-/// relayed to the main site through the gateway at `addr`, and the site announced on the
-/// campus's LAN once its CA is known (so its machines find it and join by themselves).
+/// relayed to the main site's authority through the IDN Node's relay at `via` (the
+/// machine link), and the site announced on the campus's LAN (so its machines find it
+/// and join by themselves).
 fn campus_server(
-    addr: &str,
+    via: SocketAddr,
+    token: &str,
     port: u16,
-    link: &LinkConfig,
+    secure: &SecureConfig,
     stop: &Arc<AtomicBool>,
 ) -> Option<idn_open_protocol::discovery::DiscoveryServer> {
-    let (a, l) = (addr.to_owned(), link.clone());
+    let (t, sec) = (token.to_owned(), secure.clone());
     let relay: Arc<dyn Fn(std::net::TcpStream, Vec<u8>) + Send + Sync> =
         Arc::new(move |tcp, hello| {
-            match resolve(&a).and_then(|gw| {
-                idn_open_protocol::link::relay_trust_to(gw, &l, tcp, hello, Duration::from_secs(10))
-            }) {
-                Ok(()) => {}
-                Err(e) => log(&format!("trust relay to {a}: {e}")),
+            if let Err(e) = relay_trust(via, &t, &sec, tcp, &hello) {
+                log(&format!("trust relay: {e}"));
             }
         });
     let ds = match idn_open_protocol::discovery::DiscoveryServer::start_with_relay(port, relay) {
@@ -402,14 +462,17 @@ fn campus_server(
         "campus Discovery Server on TCP {}; joining and membership go to the main site through the link",
         ds.port()
     ));
-    let (a, l, stop, p) = (addr.to_owned(), link.clone(), stop.clone(), ds.port());
-    std::thread::spawn(move || {
-        let mut tries = 0u32;
-        while !stop.load(Ordering::Relaxed) {
-            match resolve(&a).and_then(|gw| {
-                idn_open_protocol::link::site_ca_via(gw, &l, Duration::from_secs(10))
-            }) {
-                Ok(ca) => match idn_open_protocol::discovery::site::SiteAnnouncer::start(p, &ca) {
+    // The site CA (fingerprint): this machine's own membership's.
+    let ca = secure
+        .site
+        .as_ref()
+        .and_then(|e| e.creds())
+        .map(|c| c.anchor.ca_fp.clone());
+    let (stop, p) = (stop.clone(), ds.port());
+    match ca {
+        Some(ca) => {
+            std::thread::spawn(move || {
+                match idn_open_protocol::discovery::site::SiteAnnouncer::start(p, &ca) {
                     Ok(ann) => {
                         log("the site announced on the campus's network");
                         // Kept until the link stops.
@@ -417,36 +480,55 @@ fn campus_server(
                             std::thread::sleep(Duration::from_millis(500));
                         }
                         drop(ann);
-                        return;
                     }
                     Err(e) => log(&format!("announcing the site: {e}")),
-                },
-                Err(e) => {
-                    tries += 1;
-                    if tries <= 3 || tries.is_multiple_of(20) {
-                        log(&format!("the site's CA through {a}: {e}"));
-                    }
                 }
-            }
-            for _ in 0..100 {
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
+            });
         }
-    });
+        None => log("the site isn't announced on the campus's network: no site membership here"),
+    }
     Some(ds)
 }
 
-/// `addr` (`host[:port]`, `[v6]:port`) resolved, [`DEFAULT_PORT`] where it names none.
-/// The shared reading (consistency round 2026-12-02): a bare IPv6 address (`fd00::5`)
-/// had its last group read as the port.
-fn resolve(addr: &str) -> io::Result<SocketAddr> {
-    idn_common::net::resolve_with_default(addr, DEFAULT_PORT)?
-        .into_iter()
-        .find(|a| a.is_ipv4())
-        .ok_or_else(|| io::Error::other(format!("{addr}: no IPv4 address")))
+/// One trust connection (its `hello` read, without its NUL) carried to the main site's
+/// authority through the IDN Node's relay at `via`, until either side closes. The hello
+/// goes on vouched for with this machine's site credentials: the campus machine's
+/// address, signed, stands in for the relay's at the authority (§E.10.10).
+fn relay_trust(
+    via: SocketAddr,
+    token: &str,
+    secure: &SecureConfig,
+    tcp: std::net::TcpStream,
+    hello: &[u8],
+) -> io::Result<()> {
+    use idn_open_protocol::trust::proto::{unvouched, vouched};
+    use std::io::Write as _;
+    let said = std::str::from_utf8(hello)
+        .ok()
+        .and_then(idn_open_protocol::xml::parse)
+        .filter(|e| e.name == "idn_trust")
+        .ok_or_else(|| io::Error::other("not a trust connection"))?;
+    let from = tcp.peer_addr()?.ip();
+    let relayed = match secure.site.as_ref().and_then(|e| e.creds()) {
+        Some(c) => vouched(&said, &c.key, &c.cert_der, from).unwrap_or_else(|e| {
+            log(&format!("couldn't vouch for a trust connection's address ({e})"));
+            unvouched(&said)
+        }),
+        None => unvouched(&said),
+    };
+    let mut up = handoff(via, token, SITE_TRUST)?;
+    up.write_all(relayed.to_xml().as_bytes())?;
+    up.write_all(&[0])?;
+    let (mut up_r, mut down_w) = (up.try_clone()?, tcp.try_clone()?);
+    let (mut down_r, mut up_w) = (tcp, up);
+    let t = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut down_r, &mut up_w);
+        let _ = up_w.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut up_r, &mut down_w);
+    let _ = down_w.shutdown(std::net::Shutdown::Write);
+    let _ = t.join();
+    Ok(())
 }
 
 /// A source sent across.
@@ -469,6 +551,12 @@ enum Back {
 /// A far source offered here.
 struct Offer {
     output: Arc<Output>,
+    /// The source's address at the far end (for a direct path), as its catalogue said.
+    to: Option<SocketAddr>,
+    /// Fed straight from the source's machine now (stopped by setting it).
+    direct: Option<Arc<AtomicBool>>,
+    /// The last direct feed failed then (the link's copy used meanwhile).
+    direct_failed: Arc<Mutex<Option<Instant>>>,
     /// Its receivers' tally as last told to the far end.
     tally: (bool, bool),
     subscribed: bool,
@@ -477,6 +565,19 @@ struct Offer {
     retry_at: Option<Instant>,
     receiving: Arc<AtomicBool>,
 }
+
+impl Drop for Offer {
+    /// A far source no longer offered here (gone from the catalogue, the link ended): its
+    /// direct feed stops with it.
+    fn drop(&mut self) {
+        if let Some(d) = &self.direct {
+            d.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A catalogue: each source's name → (its groups, its address).
+type Catalogue = HashMap<String, (Vec<String>, Option<String>)>;
 
 /// One connected link, the same at both ends.
 struct Session {
@@ -488,8 +589,8 @@ struct Session {
     subs: Mutex<HashMap<String, Sub>>,
     offers: Mutex<HashMap<String, Offer>>,
     publishers: Mutex<HashMap<String, Publisher>>,
-    /// Our catalogue as last sent: name → groups.
-    catalogue: Mutex<HashMap<String, Vec<String>>>,
+    /// Our catalogue as last sent: name → (groups, the source's address).
+    catalogue: Mutex<Catalogue>,
     received: AtomicU64,
     rates: Mutex<(Instant, u64, u64, f64, f64)>,
     /// Adaptation (X.12.4): the video bit rate as a share of each stream's target, in %,
@@ -543,7 +644,7 @@ impl Session {
             Err(e) => return format!("no control stream: {e}"),
         };
         *self.ctl.lock_ok() = Some(send);
-        self.send_ctl(json!({"t": "hello", "version": 1, "limit_mbps": self.settings.limit_mbps, "opus": true}));
+        self.send_ctl(json!({"t": "hello", "version": 1, "limit_mbps": self.settings.limit_mbps, "opus": crate::opus::AVAILABLE}));
         // The control stream.
         {
             let me = self.clone();

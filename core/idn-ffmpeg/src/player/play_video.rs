@@ -14,7 +14,7 @@ impl Play {
                 self.ctl.status.lock_ok().pass_through = Err("the file has B-frames".into());
                 self.pass = None;
             } else if let Some(data) = to_annex_b(&p.data, pass.length_size) {
-                self.coded.push_back((
+                self.coded.push(
                     Self::us(tb, pts) + self.loop_offset,
                     CodedPicture {
                         codec: pass.codec,
@@ -26,10 +26,7 @@ impl Play {
                             Vec::new()
                         },
                     },
-                ));
-                while self.coded.len() > 32 {
-                    self.coded.pop_front();
-                }
+                );
             }
         }
         if p.keyframe
@@ -523,13 +520,7 @@ impl Play {
 
     /// The compressed picture of time `t`; older ones never got a picture.
     pub(super) fn coded_for(&mut self, t: i64) -> Option<CodedPicture> {
-        while self.coded.front().is_some_and(|c| c.0 < t) {
-            self.coded.pop_front();
-        }
-        match self.coded.front() {
-            Some(c) if c.0 == t => self.coded.pop_front().map(|c| c.1),
-            _ => None,
-        }
+        self.coded.take_in_order(t)
     }
 
     /// A decoded picture as planes ([`to_planar`]), with its compressed form when passing

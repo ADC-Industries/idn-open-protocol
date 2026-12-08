@@ -12,7 +12,10 @@
 //! - `POST /requests` `{"type": "...", "payload": ..., "timeout_s": 30}` → the answer
 //! - `GET /commands` → the next command `{"id", "type", "payload"}`, or 204 after 25 s
 //! - `POST /commands/{id}` `{"ok": true, "payload": ...}`
-//! - `GET /status`; `POST /enrol` `{"token": "IDNJ1-..."}` (joins a site by token)
+//! - `GET /status`: the Node's status as its panel gives it (`NodeStatus`, with `link`:
+//!   the link's), and `tags`, `sql`
+//! - `POST /join` `{"token": "IDNJ1-..."}` or `{"code": "482 913"}`: joins a site, by
+//!   token or by a join code from its Site Manager; `POST /leave`: leaves the active site
 //! - `GET /streams/{service}`: a WebSocket to a site service (idn-link.md §L.9.3), binary
 //!   messages carrying the bytes both ways
 //! - the settings (§N.45): `GET /settings`, `PUT|DELETE /settings/files/{name}` (JSON, or
@@ -43,55 +46,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// An error answer: `{"ok": false, "error": why}` as JSON with `status`, the one error
-/// format of every IDN program's HTTP API.
-pub(crate) fn err(status: StatusCode, why: impl std::fmt::Display) -> Response {
-    (
-        status,
-        Json(serde_json::json!({"ok": false, "error": why.to_string()})),
-    )
-        .into_response()
-}
-
-/// The framework's own refusals (a body that isn't the JSON asked for, a bad path, a
-/// method not allowed, a body too large) in the one error format, as every IDN program's
-/// HTTP API answers them. Answers that already have a body type other than plain text are
-/// left alone; other headers (`Allow`) are kept.
-async fn json_errors(r: Response) -> Response {
-    use axum::http::header;
-    let status = r.status();
-    if !(status.is_client_error() || status.is_server_error()) {
-        return r;
-    }
-    let plain = r
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .is_none_or(|v| v.as_bytes().starts_with(b"text/plain"));
-    if !plain || r.headers().contains_key(header::CONTENT_ENCODING) {
-        return r;
-    }
-    let (parts, body) = r.into_parts();
-    let text = axum::body::to_bytes(body, 64 * 1024).await.unwrap_or_default();
-    let mut why = String::from_utf8_lossy(&text).trim().to_owned();
-    if why.is_empty() {
-        why = status.canonical_reason().unwrap_or("refused").to_owned();
-    }
-    let mut out = err(status, why);
-    for (k, v) in &parts.headers {
-        // The headers that describe the old body don't describe the new one.
-        let about_body = [
-            header::CONTENT_TYPE,
-            header::CONTENT_LENGTH,
-            header::CONTENT_RANGE,
-            header::TRANSFER_ENCODING,
-            header::ETAG,
-        ];
-        if !about_body.contains(k) {
-            out.headers_mut().append(k.clone(), v.clone());
-        }
-    }
-    out
-}
+/// The one error answer and the layer for the framework's own refusals: the shared ones
+/// (`idn_open_protocol::web::axum`).
+pub(crate) use idn_open_protocol::web::axum::err;
+use idn_open_protocol::web::axum::json_errors;
 
 #[derive(Clone)]
 pub(super) struct Api {
@@ -129,7 +87,8 @@ pub fn router_with(
     };
     Router::new()
         .route("/status", get(status))
-        .route("/enrol", post(enrol))
+        .route("/join", post(join))
+        .route("/leave", post(leave))
         .route("/messages", post(message))
         .route("/values", post(values))
         // Files (idn-link.md §L.9.2): the body streamed to disk, up to `[files] max_gb`;
@@ -234,8 +193,7 @@ pub fn token(dir: &std::path::Path) -> std::io::Result<String> {
 /// launches a one-time secret ([`crate::link::worker::Launches`]), and this token opens
 /// nothing.
 pub fn worker_token_of(api_token: &str) -> String {
-    let d =
-        idn_open_protocol::hash::sha256(format!("idn-node worker\0{api_token}").as_bytes());
+    let d = idn_open_protocol::hash::sha256(format!("idn-node worker\0{api_token}").as_bytes());
     data_encoding::BASE32_NOPAD.encode(&d)
 }
 
@@ -438,38 +396,79 @@ async fn answer(
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// The one status (§N.46): the Node's as its panel gives it (`NodeStatus`, its `link`
+/// the link's), with the site's `tags` and the SQL module's queries (`sql`). A link with
+/// no Node's panel here: `node_version` and `link` only.
 async fn status(State(api): State<Api>, h: HeaderMap) -> Response {
     if !local(&h) || !authorised(&api, &h) {
         return denied(&h);
     }
-    Json(serde_json::json!({
-        "status": api.node.status(),
-        "tags": api.node.tags(),
-        "version": env!("CARGO_PKG_VERSION"),
-        // The SQL module's queries (idn-node.md §N.47.6): ok, unavailable, timeout, error, waiting,
-        // refused, with the last error.
-        "sql": api.sup.as_ref().map(|s| s.sql_states()).unwrap_or_default(),
-    }))
-    .into_response()
+    let sites = api.node.sites();
+    let node = tokio::task::spawn_blocking(move || sites.node_status())
+        .await
+        .ok()
+        .flatten()
+        .filter(serde_json::Value::is_object);
+    let mut v =
+        node.unwrap_or_else(|| serde_json::json!({ "node_version": env!("CARGO_PKG_VERSION") }));
+    if v["link"].is_null() {
+        v["link"] = serde_json::json!(api.node.status());
+    }
+    v["tags"] = serde_json::json!(api.node.tags());
+    // The SQL module's queries (idn-node.md §N.47.6): ok, unavailable, timeout, error,
+    // waiting, refused, with the last error.
+    v["sql"] = serde_json::json!(api.sup.as_ref().map(|s| s.sql_states()).unwrap_or_default());
+    Json(v).into_response()
 }
 
 #[derive(Deserialize)]
-struct EnrolBody {
-    token: String,
+struct JoinBody {
+    token: Option<String>,
+    code: Option<String>,
 }
 
-async fn enrol(State(api): State<Api>, h: HeaderMap, Json(b): Json<EnrolBody>) -> Response {
+/// The one join (§N.46): by an `IDNJ1-…` token through the link (the site joined is kept
+/// as a remembered site and made the active one), or by a join code from the site's Site
+/// Manager through the Node. `{"ok": true, "link"}`.
+async fn join(State(api): State<Api>, h: HeaderMap, Json(b): Json<JoinBody>) -> Response {
     if !local(&h) || !authorised(&api, &h) {
         return denied(&h);
     }
     let node = api.node.clone();
-    match tokio::task::spawn_blocking(move || node.enrol(&b.token)).await {
-        Ok(Ok(st)) => Json(st).into_response(),
+    let r = tokio::task::spawn_blocking(move || {
+        let token = b.token.filter(|t| !t.trim().is_empty());
+        let code = b.code.filter(|c| !c.trim().is_empty());
+        let joined = match (token, code) {
+            (Some(t), _) => node.enrol(t.trim()).map(|_| ()),
+            (None, Some(c)) => node.sites().join_by_code(&c),
+            (None, None) => Err(idn_common::err::invalid_input(
+                "token (IDNJ1-…) or code: how to join",
+            )),
+        };
+        joined.map(|()| node.status())
+    })
+    .await;
+    match r {
+        Ok(Ok(st)) => Json(serde_json::json!({"ok": true, "link": st})).into_response(),
         // A join the Node refuses (its site locked it, it runs its Site Manager) or the
-        // Site Manager refused: 403; anything else wrong with the token: 400.
+        // Site Manager refused: 403; anything else wrong with the token or code: 400.
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             err(StatusCode::FORBIDDEN, e)
         }
+        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// Leaves the active site (§N.43.3): the Site Manager told first when the link is up, the
+/// site forgotten. Refused on a machine its site locked.
+async fn leave(State(api): State<Api>, h: HeaderMap) -> Response {
+    if !local(&h) || !authorised(&api, &h) {
+        return denied(&h);
+    }
+    let node = api.node.clone();
+    match tokio::task::spawn_blocking(move || node.leave()).await {
+        Ok(Ok(())) => Json(serde_json::json!({ "ok": true })).into_response(),
         Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -492,16 +491,12 @@ async fn webhook(
     if !local(&h) {
         return denied(&h);
     }
-    let Some(hook) = api
-        .sup
-        .as_ref()
-        .and_then(|s| {
-            s.settings()
-                .webhook
-                .into_iter()
-                .find(|w| w.name == name && w.enabled)
-        })
-    else {
+    let Some(hook) = api.sup.as_ref().and_then(|s| {
+        s.settings()
+            .webhook
+            .into_iter()
+            .find(|w| w.name == name && w.enabled)
+    }) else {
         return err(StatusCode::NOT_FOUND, "no such webhook");
     };
     let bearer = web::bearer(&h).map(str::to_owned);
@@ -647,7 +642,10 @@ async fn launched_from(_pid: u32, _peer: SocketAddr) -> bool {
 /// The supervisor, for a settings request (loopback, the token). (The refusal
 /// is returned as it is, at once: its size doesn't matter here.)
 #[allow(clippy::result_large_err)]
-fn settings_sup(api: &Api, h: &HeaderMap) -> Result<Arc<crate::link::modules::Supervisor>, Response> {
+fn settings_sup(
+    api: &Api,
+    h: &HeaderMap,
+) -> Result<Arc<crate::link::modules::Supervisor>, Response> {
     if !local(h) || !authorised(api, h) {
         return Err(denied(h));
     }
@@ -843,7 +841,8 @@ async fn settings_backup(State(api): State<Api>, h: HeaderMap) -> Response {
                 format!("attachment; filename=\"idn-node-settings-{file}.json\""),
             ),
         ],
-        serde_json::to_string_pretty(&crate::link::settings::backup(sup.state())).unwrap_or_default(),
+        serde_json::to_string_pretty(&crate::link::settings::backup(sup.state()))
+            .unwrap_or_default(),
     )
         .into_response()
 }
@@ -869,12 +868,8 @@ async fn settings_restore(
     let s2 = sup.clone();
     let sites = api.node.sites();
     let r = tokio::task::spawn_blocking(move || {
-        let missing = crate::link::settings::restore(
-            s2.state(),
-            &b.backup,
-            b.replace,
-            Some(sites.as_ref()),
-        )?;
+        let missing =
+            crate::link::settings::restore(s2.state(), &b.backup, b.replace, Some(sites.as_ref()))?;
         s2.reload();
         Ok::<_, std::io::Error>(missing)
     })

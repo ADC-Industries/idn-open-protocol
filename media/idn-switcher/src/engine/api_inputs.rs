@@ -520,7 +520,7 @@ impl Switcher {
         } else {
             f.fitted(w, h)
         };
-        Ok(crate::jpeg::encode(&p, 75))
+        Ok(p.jpeg(75))
     }
 
     pub fn input_jpeg(&self, id: u32, width: usize) -> Result<Vec<u8>, String> {
@@ -552,7 +552,7 @@ impl Switcher {
                 }
             }
         }
-        Ok(crate::jpeg::encode(&p, 80))
+        Ok(p.jpeg(80))
     }
 
     /// An input's sound sync offset (ms, 0–500, OBS-style per-source sync): while its sound

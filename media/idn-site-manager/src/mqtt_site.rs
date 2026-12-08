@@ -29,10 +29,27 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// The broker's runtime's worker threads (it waits on the network).
+const MQTT_WORKERS: usize = 2;
+
 /// The broker's settings (`mqtt.json` in the Site Manager's folder).
 fn settings_path(dir: &Path) -> PathBuf {
     dir.join("mqtt.json")
 }
+
+/// The broker's address `mqtt.json` in `dir` keeps it on at, if it does (the layer under
+/// `IDN_MQTT`, [`crate::config`]). A missing or damaged file: off (the file left as it
+/// is: the broker sets a damaged one aside and says so when it opens).
+pub fn saved_listen(dir: &Path) -> Option<SocketAddr> {
+    let v = idn_common::fsutil::load_json_readonly::<Value>(&settings_path(dir)).ok()??;
+    if v["on"].as_bool() != Some(true) {
+        return None;
+    }
+    v["listen"].as_str().unwrap_or(DEFAULT_LISTEN).parse().ok()
+}
+
+/// The broker's TCP address when its settings name none.
+const DEFAULT_LISTEN: &str = "0.0.0.0:1883";
 
 struct Running {
     listen: SocketAddr,
@@ -43,7 +60,7 @@ struct Running {
 pub struct SiteMqtt {
     dir: PathBuf,
     /// (Shut down safely wherever the Site Manager's last reference goes.)
-    rt: crate::OwnedRuntime,
+    rt: idn_common::runtime::OwnedRuntime,
     broker: Broker,
     running: Mutex<Option<Running>>,
     /// The machines as last published (topic → JSON), to publish only what changed.
@@ -81,11 +98,7 @@ impl SiteMqtt {
     /// the site has one broker (§SM.6). This listens on TCP as its settings say; the link
     /// component serves the same broker at `/mqtt` on its HTTP port.
     pub fn with_broker(dir: &Path, broker: Option<Broker>) -> io::Result<SiteMqtt> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("idn-site-mqtt")
-            .enable_all()
-            .build()?;
+        let rt = idn_common::runtime::build("idn-site-mqtt", Some(MQTT_WORKERS))?;
         let broker = match broker {
             Some(b) => b,
             // Commands off (as it opens): it carries what is published, and IDN's own
@@ -97,7 +110,7 @@ impl SiteMqtt {
         };
         let m = SiteMqtt {
             dir: dir.to_owned(),
-            rt: crate::OwnedRuntime::new(rt),
+            rt,
             broker,
             running: Mutex::new(None),
             said: Mutex::new(BTreeMap::new()),
@@ -107,7 +120,7 @@ impl SiteMqtt {
         };
         let s = m.settings();
         if s["on"].as_bool() == Some(true)
-            && let Err(e) = m.listen(s["listen"].as_str().unwrap_or("0.0.0.0:1883"))
+            && let Err(e) = m.listen(s["listen"].as_str().unwrap_or(DEFAULT_LISTEN))
         {
             idn_open_protocol::log::log(&format!("site MQTT: {e}"));
         }
@@ -122,7 +135,7 @@ impl SiteMqtt {
                 idn_open_protocol::log::log(&format!("site MQTT: {e}"));
                 None
             });
-        let mut v = saved.unwrap_or_else(|| json!({ "on": false, "listen": "0.0.0.0:1883" }));
+        let mut v = saved.unwrap_or_else(|| json!({ "on": false, "listen": DEFAULT_LISTEN }));
         v["users"] = json!(self.broker.users().unwrap_or_default());
         v["clients"] = json!(self.broker.clients());
         v["listening"] = json!(
@@ -181,32 +194,8 @@ impl SiteMqtt {
             }
         };
         let listen = l.local_addr()?;
-        let b = self.broker.clone();
-        let accept = self.rt.spawn(async move {
-            // One failed accept (a client reset before it was taken, too many open
-            // files) isn't the end of the broker: it stopped for good, the panel still
-            // saying it listened (deep bug run 2026-11-09).
-            loop {
-                let (s, from) = match l.accept().await {
-                    Ok(x) => x,
-                    Err(e) => {
-                        idn_open_protocol::log::log(&format!("mqtt: a connection not taken: {e}"));
-                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                        continue;
-                    }
-                };
-                let _ = s.set_nodelay(true);
-                let b = b.clone();
-                tokio::spawn(async move {
-                    // Programs on this machine without a login; everyone else with one.
-                    if from.ip().is_loopback() {
-                        b.serve_open(s, from.to_string()).await
-                    } else {
-                        b.serve(s, from.to_string()).await
-                    }
-                });
-            }
-        });
+        // Programs on this machine without a login; everyone else with one.
+        let accept = self.rt.spawn(accept(l, self.broker.clone(), true));
         if let Some(old) = self.running.lock_ok().replace(Running { listen, accept }) {
             old.accept.abort();
         }
@@ -217,7 +206,7 @@ impl SiteMqtt {
     /// Turns the broker on (at `listen`) or off, and keeps it so.
     pub fn set(&self, on: bool, listen: &str) -> io::Result<()> {
         let listen = if listen.trim().is_empty() {
-            "0.0.0.0:1883"
+            DEFAULT_LISTEN
         } else {
             listen.trim()
         };
@@ -434,6 +423,33 @@ fn name_of(m: &Value) -> &str {
     m["name"].as_str().unwrap_or("")
 }
 
+/// Serves MQTT clients connecting on `l` with broker `b` until aborted: with a login, or
+/// (`open_loopback`) without one from this machine. The one accept loop of the site's
+/// broker (the panel's setting and `IDN_MQTT`).
+pub(crate) async fn accept(l: tokio::net::TcpListener, b: Broker, open_loopback: bool) {
+    // One failed accept (a client reset before it was taken, too many open files) isn't
+    // the end of the broker: it stopped for good, the panel still saying it listened.
+    loop {
+        let (s, from) = match l.accept().await {
+            Ok(x) => x,
+            Err(e) => {
+                idn_open_protocol::log::log(&format!("mqtt: a connection not taken: {e}"));
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+        let _ = s.set_nodelay(true);
+        let b = b.clone();
+        tokio::spawn(async move {
+            if open_loopback && from.ip().is_loopback() {
+                b.serve_open(s, from.to_string()).await
+            } else {
+                b.serve(s, from.to_string()).await
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,7 +497,10 @@ mod tests {
         // The site listing them the other way round: the same topics.
         assert_eq!(levels(&m, json!([b, a])), one);
         // Nothing of either name kept: still apart, and never an empty level.
-        let two = levels(&m, json!([booth("  ", "aa11bb22cc33"), booth("#", "ff99ee88dd77")]));
+        let two = levels(
+            &m,
+            json!([booth("  ", "aa11bb22cc33"), booth("#", "ff99ee88dd77")]),
+        );
         assert_eq!(
             two.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(),
             ["machine-aa11bb22", "machine-ff99ee88"]
@@ -542,9 +561,14 @@ mod tests {
             c.publish("idn/site/machines", QoS::AtLeastOnce, false, "forged")
                 .await
                 .unwrap();
-            c.publish("idn/sanctuary-pc/lights/aisle", QoS::AtLeastOnce, true, "on")
-                .await
-                .unwrap();
+            c.publish(
+                "idn/sanctuary-pc/lights/aisle",
+                QoS::AtLeastOnce,
+                true,
+                "on",
+            )
+            .await
+            .unwrap();
             let mut got = Vec::new();
             let end = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             while tokio::time::Instant::now() < end && got.len() < 3 {

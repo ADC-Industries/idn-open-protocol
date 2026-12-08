@@ -19,39 +19,25 @@ const USAGE: &str = "usage: idn router NAME=SOURCE… [--no-node] [--seconds S]
   The IDN Node runs the routers of its own setting itself (idn-node set routers=…,
   route=…, its panel's Routers card).";
 
-fn fail(m: &str) -> ! {
-    eprintln!("idn router: {m}");
-    std::process::exit(2)
-}
-
 pub fn main() -> io::Result<()> {
-    let args: Vec<String> = std::env::args().skip(2).collect();
+    let mut args = idn_open_protocol::cli::Args::new(USAGE);
     let (mut use_node, mut seconds) = (true, None::<f64>);
     let mut items = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
+    while let Some(a) = args.next() {
         match a.as_str() {
             "--no-node" => use_node = false,
-            "--seconds" => {
-                seconds = it.next().and_then(|s| s.parse().ok());
-                if seconds.is_none() {
-                    fail("--seconds takes a number");
-                }
-            }
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                return Ok(());
-            }
+            "--seconds" => seconds = Some(args.value("--seconds")),
+            "-h" | "--help" => args.help(),
             s if !s.starts_with('-') && s.contains('=') => items.push(s.to_owned()),
-            other => fail(&format!("unknown argument {other:?}\n{USAGE}")),
+            other => args.fail(&format!("idn router: unknown argument {other:?}")),
         }
     }
     if items.is_empty() {
-        fail(USAGE);
+        args.fail("idn router: at least one NAME=SOURCE");
     }
     let mut want = RoutersSetting::default();
     want.set("list", &items.join("; "))
-        .unwrap_or_else(|e| fail(&e));
+        .unwrap_or_else(|e| args.fail(&format!("idn router: {e}")));
     // The routers' messages (started, switched, ended) come from the library's log.
     idn_open_protocol::log::set_logger(idn_open_protocol::log::print_logger);
     let node = if use_node {

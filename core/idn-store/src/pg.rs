@@ -433,6 +433,8 @@ impl Worker {
         let start = std::time::Instant::now();
         let until = start + if again.is_some() { LOCK_WAIT_AGAIN } else { LOCK_WAIT };
         let mut pause = LOCK_RETRY;
+        let mut longer = idn_common::backoff::Backoff::new(LOCK_RETRY, LOCK_RETRY_MAX);
+        longer.next();
         let mut said = false;
         let got = loop {
             let got: bool = c
@@ -456,7 +458,7 @@ impl Worker {
                     ));
                     self.end_old_session(c, old);
                 }
-                pause = (pause * 2).min(LOCK_RETRY_MAX);
+                pause = longer.next();
             }
             std::thread::sleep(pause);
         };

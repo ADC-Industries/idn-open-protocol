@@ -151,8 +151,9 @@ The log says what it chose and why, for example `SpeedHQ decoded by the GPU (f64
 CPU; the GPU (f64): 12.8 ms of CPU a picture, hold-back 15.0 ms; the CPU decoder: 15.1 ms
 …)`. Measured on a Radeon 680M at 2160p30 (lab 198): a grainy camera 15.1 → 12.8 ms of CPU
 a picture on the GPU; a test card 6.8 on the CPU against 7.9 on the GPU.
-`IDN_OBS_SHQ_GPU=0` or `1` overrides the setting (CPU, GPU); `IDN_OBS_IDCT=f32` or `f64`
-fixes the GPU's arithmetic. A GPU that fails is left for the CPU decoder.
+`IDN_OBS_SHQ_GPU=0` or `1` overrides the setting (CPU, GPU); `IDN_GPU_IDCT=f32` or `f64`
+fixes the GPU's arithmetic. A picture too large for the GPU goes to the CPU alone; a GPU
+that fails is left for the CPU decoder.
 
 ## IDN Routed Audio
 

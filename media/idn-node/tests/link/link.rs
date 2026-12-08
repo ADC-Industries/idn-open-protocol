@@ -614,3 +614,47 @@ fn a_site_manager_that_is_not_a_sidecar_takes_snapshots() {
     assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
     hub.stop();
 }
+
+/// Remote access is one setting (idn-site-manager.md §SM.17.2): a wrong part changes
+/// nothing, a token left out stays and is never shown, and the reach names each service.
+#[test]
+fn remote_access_is_one_setting_and_the_reach_names_each_service() {
+    use idn_site_manager::link::server::{Reached, RemoteAccess, TunnelAccess};
+    let d = dir("remote-access");
+    let hub = Hub::start(&d.join("hub"), free_tcp(), free_udp(), true, true);
+    let r = hub.sm.reach();
+    assert_eq!(r.services.machine_link, Reached::ViaWebsocket, "{r:?}");
+    assert_eq!(r.services.site_media, Reached::No);
+    assert!(!r.site_media.on);
+    let mut ra = RemoteAccess {
+        quic_public: Some("127.0.0.1:29206".into()),
+        stun: Vec::new(),
+        portmap: false,
+        tunnel: Some(TunnelAccess {
+            mode: "token".into(),
+            token: Some("t0ken".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // A bad part: nothing changes.
+    let mut bad = ra.clone();
+    bad.site_media.sound = Some("loud".into());
+    assert!(hub.sm.set_remote_access(bad).is_err());
+    assert_eq!(hub.sm.remote_access().quic_public, None);
+    hub.sm.set_remote_access(ra.clone()).unwrap();
+    let got = hub.sm.remote_access();
+    assert_eq!(got.quic_public.as_deref(), Some("127.0.0.1:29206"));
+    let t = got.tunnel.clone().unwrap();
+    assert!(t.token_set && t.token.is_none(), "{t:?}");
+    assert!(!serde_json::to_string(&got).unwrap().contains("t0ken"));
+    // Forwarded: the door's services are reached on it.
+    let r = hub.sm.reach();
+    assert_eq!(r.services.machine_link, Reached::Yes, "{r:?}");
+    // The token left out: kept.
+    ra.tunnel.as_mut().unwrap().token = None;
+    ra.portmap = false;
+    hub.sm.set_remote_access(ra).unwrap();
+    assert!(hub.sm.remote_access().tunnel.unwrap().token_set);
+    hub.stop();
+}

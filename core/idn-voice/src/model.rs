@@ -52,6 +52,37 @@ fn yes() -> bool {
     true
 }
 
+/// The last channel a feed's `|ch=N` may name: the pair N, N+1 within an IDN source's 64.
+pub const MAX_FEED_CHANNEL: u32 = 63;
+
+/// Why `s` can't be an IEM channel's source, if it can't (§V.4): `SOURCE`, an IDN source's
+/// name, or `SOURCE|ch=N`, its channels N and N+1 (N from 1 to [`MAX_FEED_CHANNEL`]: a
+/// desk's matrix or aux pair); at most 200 characters, no control characters.
+pub fn iem_source_error(s: &str) -> Option<String> {
+    let s = s.trim();
+    let source = match s.rsplit_once("|ch=") {
+        Some((source, n)) => {
+            match n.trim().parse::<u32>() {
+                Ok(n) if (1..=MAX_FEED_CHANNEL).contains(&n) => {}
+                _ => {
+                    return Some(format!(
+                        "source: |ch= takes a channel from 1 to {MAX_FEED_CHANNEL}"
+                    ));
+                }
+            }
+            source.trim()
+        }
+        None => s,
+    };
+    if source.is_empty() {
+        return Some("an IEM channel needs its source".into());
+    }
+    if s.chars().count() > 200 || s.chars().any(char::is_control) || source.contains('|') {
+        return Some("source: an IDN source's name, or SOURCE|ch=N".into());
+    }
+    None
+}
+
 /// A channel (§V.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
@@ -83,6 +114,15 @@ pub struct Channel {
     pub jitter_start_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jitter_max_ms: Option<u32>,
+    /// Its own latency mode (§V.8): its talks' frame length, jitter start and whether
+    /// they go as datagrams; unset: the site's ([`Settings::latency`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency: Option<Latency>,
+    /// A talkback channel (full-duplex Walkie-Talkie only): its members talk but don't
+    /// hear each other; their talk goes to the channel's program listeners (voice-out of
+    /// its IDN source, so `as_source` is always on) and to administrators who joined it.
+    #[serde(default)]
+    pub talkback: bool,
 }
 
 impl Channel {
@@ -118,6 +158,40 @@ pub enum InstantFrom {
     Anyone,
     Dispatch,
     Never,
+}
+
+/// How sound travels (§V.8), the site's and each channel's: the Opus frame size encoders
+/// send, the jitter buffer clients start with, and whether QUIC datagrams carry it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Latency {
+    /// 20 ms frames, the site's jitter settings, sound on the reliable stream or WebSocket.
+    #[default]
+    Standard,
+    /// 10 ms frames, the jitter buffer starting at `low_jitter_start_ms`; still reliable.
+    Low,
+    /// As `low`, and sound as QUIC datagrams on the link where both ends take them (no
+    /// resend, no queueing: a gap is a loss).
+    Datagram,
+}
+
+impl Latency {
+    /// The Opus frame length encoders send, ms.
+    pub fn frame_ms(self) -> u32 {
+        match self {
+            Latency::Standard => 20,
+            Latency::Low | Latency::Datagram => 10,
+        }
+    }
+
+    /// As written in settings, channels and `hello`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Latency::Standard => "standard",
+            Latency::Low => "low",
+            Latency::Datagram => "datagram",
+        }
+    }
 }
 
 /// A user's own Voice settings.
@@ -198,6 +272,14 @@ pub struct Settings {
     /// ... and to grow to at most, after stalls. start–20000, default 2000.
     #[serde(default = "d_jitter_max")]
     pub jitter_max_ms: u32,
+    /// How sound travels (§V.8): `standard` (default), `low` or `datagram`; the mode of
+    /// every channel without its own, and of calls and talks to a person or all-calls.
+    #[serde(default)]
+    pub latency: Latency,
+    /// In the `low` and `datagram` modes, the jitter buffer clients start with at most,
+    /// ms (a channel's or the site's start, if smaller, stays). 10–5000, default 20.
+    #[serde(default = "d_low_jitter_start")]
+    pub low_jitter_start_ms: u32,
     /// A session that sends nothing for this long ends, seconds. 20–600, default 30.
     #[serde(default = "thirty")]
     pub idle_timeout_s: u32,
@@ -259,6 +341,9 @@ fn d_jitter_start() -> u32 {
 fn d_jitter_max() -> u32 {
     2000
 }
+fn d_low_jitter_start() -> u32 {
+    20
+}
 fn d_link_connect() -> u32 {
     3000
 }
@@ -308,6 +393,7 @@ impl Settings {
             self.jitter_start_ms,
             20_000,
         )?;
+        within("low_jitter_start_ms", self.low_jitter_start_ms, 10, 5000)?;
         within("idle_timeout_s", self.idle_timeout_s, 20, 600)?;
         within("ping_s", self.ping_s, 2, (self.idle_timeout_s / 2).min(300))?;
         within("link_connect_ms", self.link_connect_ms, 500, 30_000)?;
@@ -323,13 +409,29 @@ impl Settings {
         Ok(())
     }
 
+    /// A channel's latency mode: its own, else the site's.
+    pub fn latency_of(&self, c: &Channel) -> Latency {
+        c.latency.unwrap_or(self.latency)
+    }
+
+    /// The jitter buffer clients are told to start with for sound in mode `latency` whose
+    /// own start is `own` (a channel's; unset: the site's): in the `low` and `datagram`
+    /// modes, no more than `low_jitter_start_ms`.
+    pub fn jitter_start(&self, own: Option<u32>, latency: Latency) -> u32 {
+        let start = own.unwrap_or(self.jitter_start_ms);
+        match latency {
+            Latency::Standard => start,
+            Latency::Low | Latency::Datagram => start.min(self.low_jitter_start_ms),
+        }
+    }
+
     /// What clients are told in `hello` to keep their link and play sound with.
     pub fn link(&self) -> serde_json::Value {
         serde_json::json!({
             "ping_s": self.ping_s,
             "idle_timeout_s": self.idle_timeout_s,
             "resume_s": self.resume_s,
-            "jitter_start_ms": self.jitter_start_ms,
+            "jitter_start_ms": self.jitter_start(None, self.latency),
             "jitter_max_ms": self.jitter_max_ms,
             "link_connect_ms": self.link_connect_ms,
             "link_retry_s": self.link_retry_s,
@@ -340,8 +442,28 @@ impl Settings {
 
 impl Channel {
     /// Its own overrides checked: store-and-forward 0–300 s, jitter 20–5000 ms to start
-    /// and at most 20000 ms, the start not above the maximum.
+    /// and at most 20000 ms, the start not above the maximum; talkback only on a
+    /// full-duplex Walkie-Talkie channel made an IDN source, with no talk source.
     pub fn check_overrides(&self) -> Result<(), String> {
+        if self.talkback {
+            if !matches!(
+                self.kind,
+                Kind::Walkie {
+                    half_duplex: false,
+                    ..
+                }
+            ) {
+                return Err("talkback: a full-duplex Walkie-Talkie channel only".into());
+            }
+            if !self.as_source {
+                return Err("talkback: the channel must be an IDN source (as_source)".into());
+            }
+            // (Its sound goes to the desk: a source talking into it would come back to
+            // the desk late, as an echo.)
+            if self.talk_source.is_some() {
+                return Err("talkback: a talkback channel takes no talk_source".into());
+            }
+        }
         if self.store_forward_s.is_some_and(|v| v > 300) {
             return Err("store_forward_s: 0 to 300".into());
         }
@@ -519,6 +641,8 @@ mod tests {
             store_forward_s: Some(0),
             jitter_start_ms: None,
             jitter_max_ms: None,
+            latency: Some(Latency::Low),
+            talkback: false,
         };
         let j = serde_json::to_string(&c).unwrap();
         let back: Channel = serde_json::from_str(&j).unwrap();
@@ -531,6 +655,89 @@ mod tests {
         .unwrap();
         assert!(iem.is_iem() && iem.record);
         assert_eq!(iem.store_forward_s, None);
+        assert!(!iem.talkback);
+    }
+
+    /// An IEM channel's source: a source's name, or `SOURCE|ch=N` (its channels N, N+1).
+    #[test]
+    fn iem_sources_may_name_their_channels() {
+        assert_eq!(iem_source_error("PC (Aux 1)"), None);
+        assert_eq!(iem_source_error("DESK (Matrix)|ch=37"), None);
+        assert_eq!(iem_source_error("DESK (Matrix) |ch= 1"), None);
+        for bad in [
+            "",
+            "  ",
+            "|ch=3",
+            "DESK (Matrix)|ch=0",
+            "DESK (Matrix)|ch=64",
+            "DESK (Matrix)|ch=x",
+            "A|B",
+            "DESK\n(Matrix)",
+        ] {
+            assert!(iem_source_error(bad).is_some(), "{bad:?}");
+        }
+    }
+
+    /// Talkback only on a full-duplex Walkie-Talkie channel that is an IDN source.
+    #[test]
+    fn talkback_channels_are_full_duplex_sources() {
+        let mut c: Channel = serde_json::from_value(serde_json::json!({
+            "id": 5, "name": "Phones", "kind": "walkie", "access": "open",
+            "talkback": true, "as_source": true
+        }))
+        .unwrap();
+        assert!(c.talkback && c.check_overrides().is_ok());
+        c.as_source = false;
+        assert!(c.check_overrides().is_err());
+        c.as_source = true;
+        c.kind = Kind::Walkie {
+            half_duplex: true,
+            limit_s: 60,
+        };
+        assert!(c.check_overrides().is_err());
+        c.kind = Kind::Iem {
+            source: "PC (Aux 1)".into(),
+        };
+        assert!(c.check_overrides().is_err());
+    }
+
+    /// The latency modes: frame sizes and the jitter start clients are told.
+    #[test]
+    fn latency_modes_set_frames_and_jitter() {
+        let mut s = Settings::default();
+        assert_eq!(s.latency, Latency::Standard);
+        assert_eq!(s.low_jitter_start_ms, 20);
+        assert_eq!(s.latency.frame_ms(), 20);
+        assert_eq!(s.jitter_start(None, s.latency), 200);
+        assert_eq!(s.jitter_start(Some(60), s.latency), 60);
+        // A channel's own mode: its start capped, the site's left as it is.
+        assert_eq!(s.jitter_start(Some(60), Latency::Datagram), 20);
+        assert_eq!(s.link()["jitter_start_ms"], 200);
+        s.latency = Latency::Low;
+        assert_eq!(s.latency.frame_ms(), 10);
+        assert_eq!(s.jitter_start(None, s.latency), 20);
+        assert_eq!(s.jitter_start(Some(15), s.latency), 15);
+        assert_eq!(s.jitter_start(None, Latency::Standard), 200);
+        assert_eq!(s.link()["jitter_start_ms"], 20);
+        // A channel without its own mode has the site's; with one, its own.
+        let mut c: Channel = serde_json::from_value(serde_json::json!({
+            "id": 1, "name": "Stage", "kind": "walkie", "access": "open"
+        }))
+        .unwrap();
+        assert_eq!((c.latency, s.latency_of(&c)), (None, Latency::Low));
+        assert!(c.public().get("latency").is_none());
+        c.latency = Some(Latency::Standard);
+        assert_eq!(s.latency_of(&c), Latency::Standard);
+        assert_eq!(c.public()["latency"], "standard");
+        let d: Settings = serde_json::from_str(r#"{"latency": "datagram"}"#).unwrap();
+        assert_eq!(d.latency, Latency::Datagram);
+        assert_eq!(serde_json::to_value(d.latency).unwrap(), "datagram");
+        let bad = Settings {
+            low_jitter_start_ms: 5,
+            ..Settings::default()
+        };
+        assert!(bad.check().is_err());
+        assert!(serde_json::from_str::<Settings>(r#"{"latency": "fast"}"#).is_err());
     }
 
     /// Settings stored before §V.13 load with the new defaults; each range is checked.

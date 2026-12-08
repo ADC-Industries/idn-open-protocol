@@ -3,21 +3,27 @@
 //! resume token and `have`, and while on the WebSocket try QUIC again every
 //! `link_retry_s` (idn-nat's `upgrade` policy, with a fixed wait), moving the session over
 //! when it connects. Every timing comes from
-//! `hello`'s `link` block (the configuration's until the first `hello`).
+//! `hello`'s `link` block (the configuration's until the first `hello`); the latency mode
+//! and the microphone's frame length from each channel's (its list entry's `latency` and
+//! `frame_ms`), else the site's (`hello`'s and a `settings` message's), and a talk's
+//! `talking`.
 
 use crate::Config;
 use crate::LockOk as _;
-use crate::config::{ResumeState, TransportChoice, parse_fingerprint, parse_url, split_host_port};
+use crate::config::{
+    Latency, ResumeState, TransportChoice, parse_fingerprint, parse_url, split_host_port,
+};
 use crate::conn::{self, Conn, Endpoints, LinkTarget, LinkTimes, Refused, Wire};
 use crate::event::{Event, Talker, Transport};
-use crate::framing::AudioFrame;
+use crate::framing::{AudioFrame, datagram_message};
 use crate::mic::Mic;
-use crate::outbox::{self, Item, Outbox, TalkId};
+use crate::outbox::{Item, Outbox, TalkId};
 use crate::speaker::Speaker;
 use idn_nat::upgrade::{self, Upgrade, UpgradeTimings};
+use idn_voice_audio::frame::uplink;
 use serde_json::{Value, json};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -112,9 +118,38 @@ pub(crate) struct State {
     pub talk: Option<(TalkId, Value)>,
     driver: Option<Value>,
     hellos: u64,
+    /// The site's latency mode and frame length, ms (`hello`, `settings`): calls, talks to
+    /// a person, all-calls and channels without their own.
+    pub latency: Latency,
+    pub frame_ms: u32,
+    /// The channels this session may see, (id, name), from `hello` and `channels`.
+    pub channels: Vec<(u32, String)>,
+    /// Each listed channel's latency mode and frame length (its own, else the site's).
+    channel_sound: HashMap<u32, (Latency, u32)>,
+    /// The channels the server says the app joined, each with its `join` command: joined
+    /// again on a fresh session.
+    joined: BTreeMap<u32, String>,
+    /// The app's joins sent or waiting, not yet answered, oldest first: remembered at
+    /// the server's `joined`, forgotten at its refusal (`error`, `what` "join").
+    joining: VecDeque<(u32, String)>,
 }
 
 impl State {
+    /// The latency mode and frame length of a talk with this `talk` command: its
+    /// channel's, else the site's (the server's `talking` says the same).
+    pub fn sound_for(&self, talk: &Value) -> (Latency, u32) {
+        talk["channel"]
+            .as_u64()
+            .and_then(|c| u32::try_from(c).ok())
+            .and_then(|c| self.channel_sound.get(&c).copied())
+            .unwrap_or((self.latency, self.frame_ms))
+    }
+
+    /// The held talk's latency mode and frame length; `None` while not talking.
+    pub fn talk_sound(&self) -> Option<(Latency, u32)> {
+        self.talk.as_ref().map(|(_, v)| self.sound_for(v))
+    }
+
     pub fn resume(&self) -> Option<ResumeState> {
         let token = self.token.clone()?;
         let have = self
@@ -137,6 +172,17 @@ pub(crate) fn in_callback(sh: &Shared) -> bool {
     IN_CALLBACK.with(Cell::get) == sh as *const Shared as usize
 }
 
+/// Where a microphone packet goes: the QUIC connection while on it, whether the talk's
+/// mode (its channel's, else the site's) wants sound as datagrams there, and whether the
+/// last connection was QUIC (kept while away: a WebSocket session holds its talk through
+/// a dead zone, a QUIC one in a `datagram` talk doesn't).
+#[derive(Default)]
+pub(crate) struct Path {
+    quic: Option<quinn::Connection>,
+    pub datagram: bool,
+    quic_last: bool,
+}
+
 /// Shared by the app's calls and the session task.
 pub(crate) struct Shared {
     pub cfg: Config,
@@ -152,6 +198,9 @@ pub(crate) struct Shared {
     pub outbox: Mutex<Outbox>,
     /// Something was put in the outbox.
     pub out_ready: Notify,
+    /// A `ping` wanted now: a talk's stream packets confirmed so its sound may move to
+    /// datagrams without one overtaking them.
+    pub ping_soon: Notify,
     pub close: watch::Sender<bool>,
     /// The network changed: the back-off's wait cut short (`net`); a WebSocket made
     /// before the change (`net_gen` counts them) given up (`net_drive`).
@@ -162,6 +211,10 @@ pub(crate) struct Shared {
     /// Bytes handed to the connection's writer (sound and JSON), for how long a `ping`
     /// behind them may take.
     pub written: AtomicU64,
+    pub path: Mutex<Path>,
+    /// Sound messages sent and received as QUIC datagrams.
+    pub datagrams_out: AtomicU64,
+    pub datagrams_in: AtomicU64,
 }
 
 impl Shared {
@@ -186,12 +239,19 @@ impl Shared {
             talk: None,
             driver: None,
             hellos: 0,
+            latency: Latency::Standard,
+            frame_ms: 20,
+            channels: Vec::new(),
+            channel_sound: HashMap::new(),
+            joined: BTreeMap::new(),
+            joining: VecDeque::new(),
         };
-        let outbox = Mutex::new(Outbox::new(cfg.hold_mic_s));
+        let outbox = Mutex::new(Outbox::new(cfg.hold_mic_s, 20));
         let mic = Mutex::new(Mic::new(cfg.fec_loss_pct));
         Shared {
             outbox,
             out_ready: Notify::new(),
+            ping_soon: Notify::new(),
             cfg,
             events,
             cb: Mutex::new(()),
@@ -206,6 +266,9 @@ impl Shared {
             net_drive: Notify::new(),
             endpoints: Mutex::new(Endpoints::default()),
             written: AtomicU64::new(0),
+            path: Mutex::new(Path::default()),
+            datagrams_out: AtomicU64::new(0),
+            datagrams_in: AtomicU64::new(0),
         }
     }
 
@@ -277,6 +340,10 @@ impl Shared {
         st.transport = Some(conn.transport);
         st.pinned = conn.pinned;
         drop(st);
+        let mut p = self.path.lock_ok();
+        p.quic = conn.quic_connection();
+        p.quic_last = conn.transport == Transport::Quic;
+        drop(p);
         self.connected.store(true, Ordering::SeqCst);
     }
 
@@ -285,7 +352,233 @@ impl Shared {
         st.transport = None;
         st.pinned = false;
         drop(st);
+        self.path.lock_ok().quic = None;
         self.connected.store(false, Ordering::SeqCst);
+    }
+
+    /// One microphone packet of talk `talk`. In a `datagram` talk on QUIC: on the stream
+    /// (the outbox) until the server's `talking on` for this talk's start has come and
+    /// nothing of it waits there, then a QUIC datagram at once (`2`, the start's `n`, the
+    /// packet's `seq`; one too big for the path, or one the connection won't take as a
+    /// datagram, on the stream; one the connection lost is dropped, counted: no hold, no
+    /// resend), and dropped, counted, while the QUIC link is down (a late burst is no use
+    /// to a live talk). Otherwise (a WebSocket session on any site too) into the outbox:
+    /// held while the link is down (unless `hold_mic_s` is 0), kept until confirmed.
+    pub fn send_mic(&self, talk: TalkId, packet: &[u8]) {
+        let (datagram, quic, quic_last) = {
+            let p = self.path.lock_ok();
+            (p.datagram, p.quic.clone(), p.quic_last)
+        };
+        let connected = self.connected.load(Ordering::SeqCst);
+        if datagram && quic_last {
+            let mut ob = self.outbox.lock_ok();
+            let Some(q) = quic.filter(|_| connected) else {
+                ob.drop_one();
+                return;
+            };
+            if let Some((n, seq)) = ob.datagram_slot(talk) {
+                let bytes = datagram_message(n, seq, packet);
+                if q.max_datagram_size().is_some_and(|m| bytes.len() <= m) {
+                    match q.send_datagram(bytes.into()) {
+                        Ok(()) => {
+                            ob.datagram_sent();
+                            self.datagrams_out.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        // (Its `seq` used: the server sees the gap as a loss.)
+                        Err(quinn::SendDatagramError::ConnectionLost(_)) => {
+                            ob.datagram_sent();
+                            ob.drop_one();
+                            return;
+                        }
+                        // Too big after all (the path's size fell), or not taken as a
+                        // datagram: on the stream, its `seq` counted when it goes.
+                        Err(_) => {}
+                    }
+                }
+            }
+            ob.push(Item::Sound {
+                talk,
+                bytes: uplink(packet),
+            });
+            if ob.sound_unconfirmed(talk) && ob.needs_ping() {
+                self.ping_soon.notify_one();
+            }
+            return;
+        }
+        let mut ob = self.outbox.lock_ok();
+        if self.cfg.hold_mic_s > 0 || connected {
+            ob.push(Item::Sound {
+                talk,
+                bytes: uplink(packet),
+            });
+        } else {
+            ob.drop_one();
+        }
+    }
+
+    /// `latency` and `frame_ms` of a `hello` or `settings` message, where given: the
+    /// site's, for the next talk's frames where its channel has no mode of its own (the
+    /// microphone's and the outbox's limits are set at the talk's start, `Client::talk`:
+    /// a talk on keeps its length).
+    fn learn_latency(&self, v: &Value) {
+        let latency = v["latency"].as_str().and_then(Latency::from_name);
+        let frame_ms = v["frame_ms"].as_u64();
+        if latency.is_none() && frame_ms.is_none() {
+            return;
+        }
+        let mut st = self.state.lock_ok();
+        if let Some(l) = latency {
+            st.latency = l;
+        }
+        if let Some(f) = frame_ms {
+            st.frame_ms = frame_of(f);
+        }
+    }
+
+    /// Whether the held talk's sound goes as datagrams, as its mode is now (a mode changed
+    /// during a talk counts at once, as at the server; its frame length stays).
+    pub fn talk_datagrams(&self) {
+        let datagram = self.state.lock_ok().talk_sound().map(|(l, _)| l) == Some(Latency::Datagram);
+        self.path.lock_ok().datagram = datagram;
+    }
+
+    /// The server's `talking` on, with the talk's mode and frame length: where they aren't
+    /// what the app's talk started with (a channel list not yet come), the microphone
+    /// codes in the server's from now on.
+    fn talking_sound(&self, v: &Value) {
+        let Some(f) = v["frame_ms"].as_u64().map(frame_of) else {
+            return;
+        };
+        let datagram =
+            v["latency"].as_str().and_then(Latency::from_name) == Some(Latency::Datagram);
+        let mut mic = self.mic.lock_ok();
+        if self.state.lock_ok().talk.is_none() {
+            return;
+        }
+        mic.set_frame_ms(f);
+        self.outbox.lock_ok().set_frame_ms(f);
+        self.path.lock_ok().datagram = datagram;
+    }
+
+    /// The app joins `channel` with this `join` command: sent in order with the rest,
+    /// remembered (joined again on a fresh session) once the server says `joined`.
+    pub fn join(&self, channel: u32, join: &Value) {
+        let json = join.to_string();
+        // (Both under the outbox's lock: a fresh session's `hello` sees the join either
+        // waiting there and pending, or neither.)
+        let mut ob = self.outbox.lock_ok();
+        ob.push(Item::Cmd(json.clone()));
+        self.state.lock_ok().joining.push_back((channel, json));
+        drop(ob);
+        self.out_ready.notify_one();
+    }
+
+    /// The app left `channel`, or the server took it out.
+    pub fn left(&self, channel: u32) {
+        let mut st = self.state.lock_ok();
+        st.joined.remove(&channel);
+        st.joining.retain(|(c, _)| *c != channel);
+    }
+
+    /// The server's `joined`: the app's join of `channel` is remembered (a channel the
+    /// server joined it to of its own, with no join of the app's, isn't).
+    fn on_joined(&self, channel: u32) {
+        let mut st = self.state.lock_ok();
+        if let Some(k) = st.joining.iter().position(|(c, _)| *c == channel)
+            && let Some((_, cmd)) = st.joining.remove(k)
+        {
+            st.joined.insert(channel, cmd);
+        }
+    }
+
+    /// A channel list (`hello`'s, `channels`): a channel remembered that is in it no
+    /// longer (deleted, or no longer the session's to join) is forgotten.
+    fn forget_unlisted(st: &mut State, channels: &Value) {
+        let Some(list) = channels.as_array() else {
+            return;
+        };
+        let listed: BTreeSet<u64> = list.iter().filter_map(|c| c["id"].as_u64()).collect();
+        st.joined.retain(|c, _| listed.contains(&u64::from(*c)));
+    }
+
+    /// The joins a session's `hello` asks for, put in front of the outbox (`fresh`: a new
+    /// session, in no channel). A fresh session joins again every channel remembered and
+    /// every join pending that no longer waits in the outbox (sent, its answer lost with
+    /// the connection), each once, all pending again until answered; one waiting is sent
+    /// in its turn. A resumed one kept its channels (`hello`'s `joined`): those it no
+    /// longer has are forgotten, and a join pending that it has and that no longer
+    /// waits is remembered.
+    fn rejoin(&self, v: &Value, fresh: bool) {
+        let mut ob = self.outbox.lock_ok();
+        let mut st = self.state.lock_ok();
+        if fresh {
+            Self::forget_unlisted(&mut st, &v["channels"]);
+            let listed: Option<BTreeSet<u64>> = v["channels"]
+                .as_array()
+                .map(|l| l.iter().filter_map(|c| c["id"].as_u64()).collect());
+            let shown = |c: u32| listed.as_ref().is_none_or(|l| l.contains(&u64::from(c)));
+            // Every join waiting in the outbox (unconfirmed ones put back by the reconnect
+            // among them) taken out: the channels still meant are joined again once each,
+            // in front of the held talk; a join the server refused meanwhile is not.
+            ob.take_cmds(|c| serde_json::from_str::<Value>(c).is_ok_and(|v| v["t"] == "join"));
+            let joined = std::mem::take(&mut st.joined);
+            let joining = std::mem::take(&mut st.joining);
+            let mut again: VecDeque<(u32, String)> = VecDeque::new();
+            for (c, cmd) in joined.into_iter().chain(joining) {
+                if shown(c) && !again.iter().any(|(a, _)| *a == c) {
+                    again.push_back((c, cmd));
+                }
+            }
+            let cmds: Vec<String> = again.iter().map(|(_, cmd)| cmd.clone()).collect();
+            st.joining = again;
+            drop(st);
+            if !cmds.is_empty() {
+                ob.push_front_cmds(cmds);
+            }
+        } else if let Some(list) = v["joined"].as_array() {
+            let has: BTreeSet<u64> = list.iter().filter_map(|j| j["channel"].as_u64()).collect();
+            st.joined.retain(|c, _| has.contains(&u64::from(*c)));
+            let joining = std::mem::take(&mut st.joining);
+            for (c, cmd) in joining {
+                if has.contains(&u64::from(c)) && !ob.queued_cmd(&cmd) {
+                    st.joined.insert(c, cmd);
+                } else {
+                    st.joining.push_back((c, cmd));
+                }
+            }
+        }
+    }
+
+    /// The channels' ids and names, from a channel list.
+    fn learn_channels(&self, channels: &Value) {
+        let Some(list) = channels.as_array() else {
+            return;
+        };
+        let named = list
+            .iter()
+            .filter_map(|c| {
+                Some((
+                    u32::try_from(c["id"].as_u64()?).ok()?,
+                    c["name"].as_str().unwrap_or_default().to_owned(),
+                ))
+            })
+            .collect();
+        let mut st = self.state.lock_ok();
+        // Each channel's mode and frame length (a list without them: the site's).
+        let site = (st.latency, st.frame_ms);
+        st.channel_sound = list
+            .iter()
+            .filter_map(|c| {
+                let id = u32::try_from(c["id"].as_u64()?).ok()?;
+                let latency = c["latency"].as_str().and_then(Latency::from_name);
+                let frame = c["frame_ms"].as_u64().map(frame_of);
+                Some((id, (latency.unwrap_or(site.0), frame.unwrap_or(site.1))))
+            })
+            .collect();
+        st.channels = named;
+        drop(st);
+        self.talk_datagrams();
     }
 
     /// The talk the app holds, by number.
@@ -342,14 +635,17 @@ impl Shared {
                 }
             }
         }
-        self.speaker
-            .lock_ok()
-            .put((f.kind, f.talker, f.channel), f.seq, f.packet.to_vec());
+        // (An app that only talks: let go at once.)
+        if self.cfg.listen {
+            self.speaker
+                .lock_ok()
+                .put((f.kind, f.talker, f.channel), f.seq, f.packet.to_vec());
+        }
     }
 
-    /// The jitter settings from `hello`'s `link` and each channel.
+    /// The jitter settings from `hello`'s `link` and each channel (a low-latency site's
+    /// start comes in each channel's: as low as 10 ms).
     fn jitter_settings(&self, site: &Value, channels: &Value) {
-        let ms = |v: &Value, k: &str| v[k].as_u64().map(|n| n.clamp(20, 20_000) as u32);
         let site = (
             ms(site, "jitter_start_ms").unwrap_or(200),
             ms(site, "jitter_max_ms").unwrap_or(2000),
@@ -369,10 +665,25 @@ impl Shared {
         self.speaker.lock_ok().set_limits(site, each);
     }
 
+    /// A `settings` or `link` message's `link` block: the site's jitter settings where it
+    /// gives them (the channels' own kept until a channel list comes).
+    fn site_jitter(&self, link: &Value) {
+        let mut sp = self.speaker.lock_ok();
+        let (start, max) = sp.site_limits();
+        let site = (
+            ms(link, "jitter_start_ms").unwrap_or(start),
+            ms(link, "jitter_max_ms").unwrap_or(max),
+        );
+        if site != (start, max) {
+            sp.set_site_limits(site);
+        }
+    }
+
     /// A `hello`: the token, `have` afresh for a new session, the timings, the driver
     /// (`first`: the connection's first). (A held talk is started again by the outbox.)
     fn on_hello(&self, v: Value, first: bool, out: &mut Handled) {
         let resumed = v["resumed"].as_bool() == Some(true);
+        let again;
         let driver_changed = {
             let mut st = self.state.lock_ok();
             st.hellos += 1;
@@ -383,6 +694,11 @@ impl Shared {
                 st.have.clear();
                 st.heard.clear();
             }
+            // A fresh session is in no channel: the app's are joined again, in front of
+            // anything waiting (a held talk's start among it). A resumed one kept them
+            // (those it no longer has forgotten). (Once the state's lock is let go: the
+            // outbox's is taken first.)
+            again = first && st.hellos > 1;
             st.link.update(&v["link"]);
             // (Where the link is, and what to pin there, only from a server pinned.)
             if st.pinned {
@@ -394,6 +710,11 @@ impl Shared {
             st.driver = driver.clone();
             changed.then_some(driver)
         };
+        if again {
+            self.rejoin(&v, !resumed);
+        }
+        self.learn_latency(&v);
+        self.learn_channels(&v["channels"]);
         self.jitter_settings(&v["link"], &v["channels"]);
         out.hello = true;
         self.emit(Event::Hello { resumed, hello: v });
@@ -415,11 +736,14 @@ impl Shared {
             // block, as `hello` gives it. With QUIC offered again, a session on the
             // WebSocket tries it at its next `link_retry_s`.
             "link" => {
-                let mut st = self.state.lock_ok();
-                st.link.update(&v["link"]);
-                if st.pinned {
-                    self.learn_quic(&mut st, &v["link"]["quic"]);
+                {
+                    let mut st = self.state.lock_ok();
+                    st.link.update(&v["link"]);
+                    if st.pinned {
+                        self.learn_quic(&mut st, &v["link"]["quic"]);
+                    }
                 }
+                self.site_jitter(&v["link"]);
                 out.hello = true;
                 out.quic_offered = v["link"]["quic"].is_object();
             }
@@ -428,14 +752,20 @@ impl Shared {
                 out.pong = true;
             }
             "bye" => out.bye = Some(v["why"].as_str().unwrap_or("ended").to_owned()),
-            "joined" => self.emit(Event::Joined {
-                channel,
-                may_talk: v["may_talk"].as_bool().unwrap_or(false),
-            }),
-            "left" => self.emit(Event::Left {
-                channel,
-                why: v["why"].as_str().unwrap_or_default().to_owned(),
-            }),
+            "joined" => {
+                self.on_joined(channel);
+                self.emit(Event::Joined {
+                    channel,
+                    may_talk: v["may_talk"].as_bool().unwrap_or(false),
+                })
+            }
+            "left" => {
+                self.left(channel);
+                self.emit(Event::Left {
+                    channel,
+                    why: v["why"].as_str().unwrap_or_default().to_owned(),
+                })
+            }
             "talkers" => {
                 let talkers = v["talkers"]
                     .as_array()
@@ -455,7 +785,11 @@ impl Shared {
                 // while away: started again (the packets held go after it). By the
                 // server otherwise (a time limit, taken…): the app's talk is over.
                 match (on, why.as_deref()) {
-                    (true, _) => self.outbox.lock_ok().talking_on(),
+                    (true, _) => {
+                        self.talking_sound(&v);
+                        let n = v["n"].as_u64().and_then(|n| u32::try_from(n).ok());
+                        self.outbox.lock_ok().talking_on(n)
+                    }
                     (false, Some("released" | "replaced" | "a new recording") | None) => {
                         self.outbox.lock_ok().released()
                     }
@@ -510,6 +844,11 @@ impl Shared {
                         self.talk_ended(t);
                     }
                 }
+                // A join refused (no such channel, a wrong password, no right): the
+                // oldest pending (the server answers in order), not joined again.
+                if what.as_deref() == Some("join") {
+                    self.state.lock_ok().joining.pop_front();
+                }
                 self.emit(Event::Error {
                     what,
                     error: v["error"].as_str().unwrap_or_default().to_owned(),
@@ -518,7 +857,36 @@ impl Shared {
             "channels" => {
                 let (start, max) = self.speaker.lock_ok().site_limits();
                 let site = json!({"jitter_start_ms": start, "jitter_max_ms": max});
+                self.learn_channels(&v["channels"]);
+                Self::forget_unlisted(&mut self.state.lock_ok(), &v["channels"]);
                 self.jitter_settings(&site, &v["channels"]);
+                self.emit(Event::Other(v));
+            }
+            // The site's settings changed: the latency mode and frame length for the next
+            // talk (and the channels' jitter settings, where it gives them).
+            "settings" => {
+                self.learn_latency(&v);
+                self.talk_datagrams();
+                if v["link"].is_object() {
+                    {
+                        let mut st = self.state.lock_ok();
+                        st.link.update(&v["link"]);
+                        if st.pinned {
+                            self.learn_quic(&mut st, &v["link"]["quic"]);
+                        }
+                    }
+                    // The site's jitter start (lower in `low` and `datagram`): for every
+                    // stream, a call's and a talk to a person's (channel 0) too.
+                    self.site_jitter(&v["link"]);
+                    out.quic_offered = v["link"]["quic"].is_object();
+                }
+                if v["channels"].is_array() {
+                    let (start, max) = self.speaker.lock_ok().site_limits();
+                    let site = json!({"jitter_start_ms": start, "jitter_max_ms": max});
+                    self.learn_channels(&v["channels"]);
+                    self.jitter_settings(&site, &v["channels"]);
+                }
+                out.hello = true;
                 self.emit(Event::Other(v));
             }
             _ => self.emit(Event::Other(v)),
@@ -538,6 +906,20 @@ pub(crate) struct Handled {
     pub pong: bool,
     /// A `link` message offered QUIC (the site turned it on again).
     pub quic_offered: bool,
+}
+
+/// A jitter setting, ms, held to 10 ms – 20 s.
+/// A frame length as the server gives it: one of [`crate::FRAME_MS_CHOICES`], else the
+/// standard one.
+fn frame_of(ms: u64) -> u32 {
+    crate::FRAME_MS_CHOICES
+        .into_iter()
+        .find(|f| u64::from(*f) == ms)
+        .unwrap_or(crate::FRAME_MS_CHOICES[0])
+}
+
+fn ms(v: &Value, k: &str) -> Option<u32> {
+    v[k].as_u64().map(|n| n.clamp(10, 20_000) as u32)
 }
 
 /// `TALKER:SEQ,…` read (what can't be read is left out).
@@ -681,13 +1063,18 @@ enum End {
     Dropped(String),
 }
 
+/// The first wait after a failure, and the longest (VOICE-CLIENT.md §6).
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_MOST: Duration = Duration::from_secs(10);
+
 /// The wait before the `attempt`th try after failures: 1, 2, 4, 8, then 10 s
-/// (VOICE-CLIENT.md §6; `idn_common::backoff`'s shape, not a dependency here).
+/// (VOICE-CLIENT.md §6), by the shared back-off.
 pub(crate) fn backoff(attempt: u32) -> Duration {
-    Duration::from_secs(match attempt {
-        0 => 0,
-        n => (1u64 << (n - 1).min(4)).min(10),
-    })
+    let mut b = idn_common::backoff::Backoff::new(RETRY_FIRST, RETRY_MOST);
+    (1..=attempt)
+        .map(|_| b.next())
+        .last()
+        .unwrap_or(Duration::ZERO)
 }
 
 /// The session until closed or ended for good.
@@ -819,13 +1206,15 @@ fn every(start: Instant, period: Duration) -> tokio::time::Interval {
 /// backlog waits for it). A full writer leaves the rest for later.
 fn drain(sh: &Shared, conn: &Conn, paced: bool) {
     let mut ob = sh.outbox.lock_ok();
-    let backlog = ob.waiting() > outbox::LIVE;
+    let backlog = ob.backlog();
     if backlog && !paced {
         return;
     }
     let mut sounds = 0;
     while let Some(item) = ob.front() {
         let w = match item {
+            // (Each start with the number it gets as it goes.)
+            Item::Talk { json, on: true, .. } => Wire::Json(ob.start_json(json)),
             Item::Talk { json, .. } | Item::Cmd(json) => Wire::Json(json.clone()),
             Item::Sound { .. } if backlog && sounds == 1 => break,
             Item::Sound { bytes, .. } => {
@@ -835,7 +1224,7 @@ fn drain(sh: &Shared, conn: &Conn, paced: bool) {
         };
         let n = match &w {
             Wire::Json(t) => t.len(),
-            Wire::Sound(b) => b.len(),
+            Wire::Sound(b) | Wire::Datagram(b) => b.len(),
         };
         if conn.tx.try_send(w).is_err() {
             break;
@@ -932,7 +1321,8 @@ async fn drive(
     // While anything sent is unconfirmed: a ping a second (at most that much is sent
     // twice after a silent drop).
     let mut confirm = every(start + Duration::from_secs(1), Duration::from_secs(1));
-    let mut pace = every(start, outbox::PACE);
+    let mut pace_period = sh.outbox.lock_ok().pace();
+    let mut pace = every(start, pace_period);
     let mut candidate: Option<Task<Connected>> = None;
     // When each ping not yet answered went and the bytes written up to it, oldest
     // first; the bytes up to the last one answered.
@@ -1006,10 +1396,15 @@ async fn drive(
             && candidate.is_none()
             && sh.quic_target().is_some();
         let retry_at = retry.due().map(Instant::from_std);
-        let (waiting, unconfirmed) = {
+        let (waiting, unconfirmed, p) = {
             let ob = sh.outbox.lock_ok();
-            (ob.waiting() > 0, ob.unconfirmed())
+            (ob.waiting() > 0, ob.unconfirmed(), ob.pace())
         };
+        // The frame length changed (set at a talk's start): a backlog at its pace.
+        if p != pace_period {
+            pace_period = p;
+            pace = every(Instant::now(), p);
+        }
         // The oldest ping unanswered, and nothing heard since it went: dead at this time.
         let dead_at = pings
             .front()
@@ -1030,7 +1425,7 @@ async fn drive(
                         break;
                     }
                     drain(sh, &conn, true);
-                    tokio::time::sleep(outbox::PACE).await;
+                    tokio::time::sleep(pace_period).await;
                 }
                 let _ = timeout(
                     Duration::from_secs(1),
@@ -1066,6 +1461,11 @@ async fn drive(
                     last_rx = Instant::now();
                     sh.on_sound(&b);
                 }
+                Some(Wire::Datagram(b)) => {
+                    last_rx = Instant::now();
+                    sh.datagrams_in.fetch_add(1, Ordering::Relaxed);
+                    sh.on_sound(&b);
+                }
             },
             _ = sh.out_ready.notified() => drain(sh, &conn, false),
             _ = pace.tick(), if waiting => drain(sh, &conn, true),
@@ -1080,6 +1480,11 @@ async fn drive(
                 }
             }
             _ = ping_every.tick() => pinged(ping(sh, &conn), &mut pings, &mut blocked, sh),
+            _ = sh.ping_soon.notified() => {
+                // (What waits goes first, so the ping confirms it.)
+                drain(sh, &conn, false);
+                pinged(ping(sh, &conn), &mut pings, &mut blocked, sh)
+            }
             _ = confirm.tick(), if unconfirmed => {
                 pinged(ping(sh, &conn), &mut pings, &mut blocked, sh)
             }
@@ -1182,6 +1587,12 @@ mod tests {
             talk: None,
             driver: None,
             hellos: 0,
+            latency: Latency::Standard,
+            frame_ms: 20,
+            channels: Vec::new(),
+            channel_sound: HashMap::new(),
+            joined: BTreeMap::new(),
+            joining: VecDeque::new(),
         };
         assert_eq!(
             st.resume(),
@@ -1223,6 +1634,184 @@ mod tests {
         let mut cfg = Config::from_json(cfg).unwrap();
         cfg.check().unwrap();
         Shared::new(cfg, Box::new(|_| {}), watch::channel(false).0)
+    }
+
+    #[test]
+    fn hello_and_settings_say_the_latency_and_frame_length() {
+        let sh = shared(r#"{"credential": "c", "urls": ["https://h/voice"]}"#);
+        sh.on_json(
+            &json!({"t": "hello", "sid": 1, "latency": "low", "frame_ms": 10,
+                    "channels": [{"id": 4, "name": "Desk", "jitter_start_ms": 10}]})
+            .to_string(),
+            true,
+        );
+        {
+            let st = sh.state.lock_ok();
+            assert_eq!((st.latency, st.frame_ms), (Latency::Low, 10));
+            assert_eq!(st.channels, [(4, "Desk".to_owned())]);
+        }
+        assert!(!sh.path.lock_ok().datagram);
+        // The outbox's frame length is a talk's, set at its start: not yet.
+        assert_eq!(sh.outbox.lock_ok().pace(), Duration::from_millis(5));
+        // A talk held (an all-call: the site's mode); datagrams follow its mode.
+        sh.state.lock_ok().talk = Some((1, json!({"t": "talk", "on": true, "all": true})));
+        sh.on_json(
+            &json!({"t": "settings", "latency": "datagram", "frame_ms": 10,
+                    "link": {"jitter_start_ms": 20, "jitter_max_ms": 1000}})
+            .to_string(),
+            false,
+        );
+        assert!(sh.path.lock_ok().datagram);
+        // The link block's jitter settings for every stream (a call's too).
+        assert_eq!(sh.speaker.lock_ok().site_limits(), (20, 1000));
+        // Never connected (so not over QUIC): the reliable way, held while away.
+        sh.send_mic(1, &[0xf8, 1, 2]);
+        assert_eq!(sh.outbox.lock_ok().held(), 1, "held while away");
+        // Last on QUIC: dropped while away, not held.
+        sh.path.lock_ok().quic_last = true;
+        sh.send_mic(1, &[0xf8, 1, 2]);
+        let ob = sh.outbox.lock_ok();
+        assert_eq!((ob.held(), ob.dropped), (1, 1));
+        drop(ob);
+        sh.path.lock_ok().quic_last = false;
+        sh.on_json(
+            &json!({"t": "settings", "latency": "standard", "frame_ms": 20}).to_string(),
+            false,
+        );
+        sh.send_mic(1, &[0xf8, 1, 2]);
+        assert_eq!(sh.outbox.lock_ok().held(), 2, "held while away");
+        assert_eq!(sh.state.lock_ok().frame_ms, 20);
+        assert_eq!(sh.speaker.lock_ok().site_limits(), (20, 1000), "kept");
+        assert!(!sh.path.lock_ok().datagram);
+    }
+
+    /// A channel's own mode (its list entry's `latency` and `frame_ms`): a talk there is
+    /// coded in its frames and sent as datagrams where it is `datagram`, whatever the
+    /// site's; the server's `talking` has the last word on the frame length.
+    #[test]
+    fn a_channel_s_own_mode_is_its_talks() {
+        let sh = shared(r#"{"credential": "c", "urls": ["https://h/voice"]}"#);
+        sh.on_json(
+            &json!({"t": "hello", "sid": 1, "latency": "standard", "frame_ms": 20,
+                    "channels": [{"id": 4, "name": "Fast", "latency": "datagram",
+                                  "frame_ms": 10},
+                                 {"id": 5, "name": "Plain"}]})
+            .to_string(),
+            true,
+        );
+        {
+            let st = sh.state.lock_ok();
+            let talk = |c: u32| json!({"t": "talk", "on": true, "channel": c});
+            assert_eq!(st.sound_for(&talk(4)), (Latency::Datagram, 10));
+            assert_eq!(st.sound_for(&talk(5)), (Latency::Standard, 20));
+            assert_eq!(
+                st.sound_for(&talk(9)),
+                (Latency::Standard, 20),
+                "not listed"
+            );
+            assert_eq!(st.talk_sound(), None);
+        }
+        // A talk into the fast channel: datagrams.
+        sh.state.lock_ok().talk = Some((1, json!({"t": "talk", "on": true, "channel": 4})));
+        sh.talk_datagrams();
+        assert!(sh.path.lock_ok().datagram);
+        // Its mode taken off (the channel now the site's): reliable at once.
+        sh.on_json(
+            &json!({"t": "channels", "channels": [{"id": 4, "name": "Fast",
+                    "latency": "standard", "frame_ms": 20}]})
+            .to_string(),
+            false,
+        );
+        assert!(!sh.path.lock_ok().datagram);
+        // The server's `talking` names the frame length: the outbox paces by it.
+        sh.on_json(
+            &json!({"t": "talking", "on": true, "n": 1, "latency": "low", "frame_ms": 10})
+                .to_string(),
+            false,
+        );
+        assert_eq!(sh.outbox.lock_ok().pace(), Duration::from_micros(2500));
+        assert!(!sh.path.lock_ok().datagram);
+    }
+
+    /// A channel is remembered once the server says `joined`; one refused is not, nor
+    /// one no longer listed; a fresh session joins the remembered ones again, once each
+    /// (not those still waiting to go); a resumed one keeps those it still has.
+    #[test]
+    fn joins_are_remembered_as_the_server_answers_them() {
+        let sh = shared(r#"{"credential": "c", "urls": ["https://h/voice"]}"#);
+        let list = json!([{"id": 3, "name": "Crew"}, {"id": 4, "name": "Yard"},
+                          {"id": 5, "name": "Gate"}]);
+        sh.on_json(
+            &json!({"t": "hello", "sid": 1, "channels": list}).to_string(),
+            true,
+        );
+        let join = |c: u32| json!({"t": "join", "channel": c});
+        sh.join(3, &join(3));
+        sh.join(9, &join(9));
+        sh.join(4, &join(4));
+        // All three sent.
+        {
+            let mut ob = sh.outbox.lock_ok();
+            while ob.front().is_some() {
+                ob.sent();
+            }
+            ob.ping();
+            ob.pong();
+        }
+        sh.on_json(&json!({"t": "joined", "channel": 3}).to_string(), false);
+        sh.on_json(
+            &json!({"t": "error", "what": "join", "error": "no such channel"}).to_string(),
+            false,
+        );
+        sh.on_json(&json!({"t": "joined", "channel": 4}).to_string(), false);
+        {
+            let st = sh.state.lock_ok();
+            assert_eq!(st.joined.keys().copied().collect::<Vec<_>>(), [3, 4]);
+            assert!(st.joining.is_empty());
+        }
+        // Channel 4 deleted: forgotten.
+        sh.on_json(
+            &json!({"t": "channels", "channels": [{"id": 3, "name": "Crew"},
+                                                  {"id": 5, "name": "Gate"}]})
+            .to_string(),
+            false,
+        );
+        // A join of the app's waits when a fresh session starts: sent once, in its turn.
+        sh.join(5, &join(5));
+        sh.on_json(
+            &json!({"t": "hello", "sid": 2, "channels": list}).to_string(),
+            true,
+        );
+        let mut sent = Vec::new();
+        {
+            let mut ob = sh.outbox.lock_ok();
+            while let Some(Item::Cmd(c)) = ob.front().cloned() {
+                sent.push(c);
+                ob.sent();
+            }
+        }
+        assert_eq!(sent, [join(3).to_string(), join(5).to_string()]);
+        // Pending again until answered.
+        assert!(sh.state.lock_ok().joined.is_empty());
+        sh.on_json(&json!({"t": "joined", "channel": 3}).to_string(), false);
+        sh.on_json(&json!({"t": "joined", "channel": 5}).to_string(), false);
+        // Resumed without channel 5 (taken out meanwhile): 5 forgotten.
+        sh.on_json(
+            &json!({"t": "hello", "sid": 2, "resumed": true, "channels": list,
+                    "joined": [{"channel": 3, "may_talk": true}]})
+            .to_string(),
+            true,
+        );
+        assert_eq!(
+            sh.state
+                .lock_ok()
+                .joined
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [3]
+        );
+        assert_eq!(sh.outbox.lock_ok().waiting(), 0, "nothing joined again");
     }
 
     #[test]

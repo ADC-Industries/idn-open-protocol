@@ -1,6 +1,10 @@
 //! One client's connection: served (with a login, or open), its packets handled until it goes.
 
 use super::*;
+use rumqttc::v5::mqttbytes::v5::{Subscribe, Unsubscribe};
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::Relaxed;
 
 impl Broker {
     /// Serves one client connection (TCP, or a WebSocket's bytes) until it ends.
@@ -197,14 +201,20 @@ impl Broker {
             Ok(())
         }
         .await;
-        // In flight to the client: packet id → the stored message's sequence (0: not
-        // stored).
-        let mut inflight: BTreeMap<u16, u64> = BTreeMap::new();
-        let mut next_pkid: u16 = 1;
-        let mut sent_upto = 0u64;
-        // QoS 1 messages (not stored) waiting for room in the client's window.
-        let mut waiting: std::collections::VecDeque<Msg> = std::collections::VecDeque::new();
         let persistent = expiry_s > 0 || keep_while_on;
+        let mut conn_state = Conn {
+            client_id: &client_id,
+            v4,
+            tx: &tx,
+            queued: &queued,
+            recv_max,
+            persistent,
+            inflight: BTreeMap::new(),
+            next_pkid: 1,
+            sent_upto: 0,
+            waiting: std::collections::VecDeque::new(),
+        };
+        let c = &mut conn_state;
         let mut will = will;
         let mut last_heard = tokio::time::Instant::now();
         let limit = if keep_alive > 0 {
@@ -224,258 +234,58 @@ impl Broker {
                     p = read_packet(&mut rd, &mut buf, v4) => {
                         let p = match p { Ok(p) => p, Err(e) => break Err(e) };
                         last_heard = tokio::time::Instant::now();
-                        match p {
-                            Packet::Publish(p) => {
-                                if p.qos == QoS::ExactlyOnce {
-                                    let _ = write_packet(&mut wr, v4, &disconnect(DisconnectReasonCode::QoSNotSupported)).await;
-                                    break Ok(false);
-                                }
-                                let m = match Msg::from_publish(&p) {
-                                    Ok(m) => m,
-                                    Err(e) => break Err(e),
-                                };
-                                let allowed = mb::valid_topic(&m.topic)
-                                    && !self.0.role.reserves(&m.topic);
-                                let resent = allowed
-                                    && p.qos == QoS::AtLeastOnce
-                                    && self.0.state.lock_ok().seen_before(&client_id, p.pkid, &m, p.dup);
-                                let reason = if !allowed {
-                                    PubAckReason::NotAuthorized
-                                } else if resent {
-                                    PubAckReason::Success
-                                } else {
-                                    let kept = self.hook(&m);
-                                    let routed = self.route(&m, Some(&client_id), false).is_ok();
-                                    // A command (or a local message going up) acked once it is
-                                    // kept; not kept (or not in 10 s): an error, and a resend
-                                    // isn't taken as a copy.
-                                    let kept = match kept {
-                                        Some(rx) => tokio::time::timeout(std::time::Duration::from_secs(10), rx)
-                                            .await
-                                            .is_ok_and(|r| r.unwrap_or(true)),
-                                        None => true,
-                                    };
-                                    if routed && kept {
-                                        if p.qos == QoS::AtLeastOnce {
-                                            self.0.state.lock_ok().taken(&client_id, p.pkid, &m);
-                                        }
-                                        PubAckReason::Success
-                                    } else {
-                                        PubAckReason::UnspecifiedError
-                                    }
-                                };
-                                if p.qos == QoS::AtLeastOnce
-                                    && let Err(e) = write_packet(&mut wr, v4, &Packet::PubAck(PubAck { pkid: p.pkid, reason, properties: None })).await
-                                {
-                                    break Err(e);
-                                }
-                            }
-                            Packet::Subscribe(s) => {
-                                let mut codes = Vec::new();
-                                let mut send_retained = Vec::new();
-                                {
-                                    let mut st = self.0.state.lock_ok();
-                                    let sess = st.sessions.entry(client_id.clone()).or_default();
-                                    for f in &s.filters {
-                                        if !mb::valid_filter(&f.path) {
-                                            codes.push(SubscribeReasonCode::TopicFilterInvalid);
-                                            continue;
-                                        }
-                                        if f.path.starts_with("$share/") {
-                                            codes.push(SubscribeReasonCode::SharedSubscriptionsNotSupported);
-                                            continue;
-                                        }
-                                        let qos = (f.qos as u8).min(1);
-                                        let new = !sess.subs.iter().any(|x| x.filter == f.path);
-                                        sess.subs.retain(|x| x.filter != f.path);
-                                        sess.subs.push(Sub { filter: f.path.clone(), qos, nolocal: f.nolocal, rap: f.preserve_retain });
-                                        codes.push(SubscribeReasonCode::Success(if qos == 1 { QoS::AtLeastOnce } else { QoS::AtMostOnce }));
-                                        let rule_sends = match f.retain_forward_rule {
-                                            RetainForwardRule::OnEverySubscribe => true,
-                                            RetainForwardRule::OnNewSubscribe => new,
-                                            RetainForwardRule::Never => false,
-                                        };
-                                        if rule_sends {
-                                            send_retained.push((f.path.clone(), qos));
-                                        }
-                                    }
-                                }
-                                let _ = self.save_session(&client_id, false);
-                                if let Err(e) = write_packet(&mut wr, v4, &Packet::SubAck(SubAck { pkid: s.pkid, return_codes: codes, properties: None })).await {
-                                    break Err(e);
-                                }
-                                // Each filter's retained messages once a packet, counted as
-                                // any delivery is: past MAX_BEHIND the client is too far
-                                // behind (one SUBSCRIBE naming `#` a thousand times copied the
-                                // whole retained store a thousand times; bug review 3).
-                                let mut seen = std::collections::BTreeSet::new();
-                                let mut behind = false;
-                                'filters: for (filter, qos) in send_retained {
-                                    if !seen.insert(filter.clone()) {
-                                        continue;
-                                    }
-                                    for mut m in self.retained(&filter) {
-                                        m.qos = m.qos.min(qos);
-                                        m.retain = true;
-                                        let n = m.payload.len();
-                                        if queued.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n > MAX_BEHIND {
-                                            behind = true;
-                                            break 'filters;
-                                        }
-                                        let _ = tx.send(Out::Deliver(m));
-                                    }
-                                }
-                                if behind {
-                                    let _ = write_packet(&mut wr, v4, &disconnect(DisconnectReasonCode::QuotaExceeded)).await;
-                                    break Ok(false);
-                                }
-                                let _ = self.0.hooks.send(Hook::Subscribed);
-                            }
-                            Packet::Unsubscribe(u) => {
-                                let mut reasons = Vec::new();
-                                {
-                                    let mut st = self.0.state.lock_ok();
-                                    let sess = st.sessions.entry(client_id.clone()).or_default();
-                                    for f in &u.filters {
-                                        let had = sess.subs.iter().any(|x| &x.filter == f);
-                                        sess.subs.retain(|x| &x.filter != f);
-                                        reasons.push(if had { UnsubAckReason::Success } else { UnsubAckReason::NoSubscriptionExisted });
-                                    }
-                                }
-                                let _ = self.save_session(&client_id, false);
-                                if let Err(e) = write_packet(&mut wr, v4, &Packet::UnsubAck(UnsubAck { pkid: u.pkid, reasons, properties: None })).await {
-                                    break Err(e);
-                                }
-                            }
-                            Packet::PubAck(a) => {
-                                if let Some(seq) = inflight.remove(&a.pkid)
-                                    && seq > 0
-                                {
-                                    let _ = self.unqueue(&client_id, seq);
-                                }
-                                // The held ones first, in order, as the window allows (sent
-                                // here: through the channel, newer messages already in it
-                                // would go before them).
-                                let mut failed = None;
-                                while inflight.len() < recv_max as usize {
-                                    let Some(m) = waiting.pop_front() else { break };
-                                    queued.fetch_sub(m.payload.len().min(queued.load(std::sync::atomic::Ordering::Relaxed)), std::sync::atomic::Ordering::Relaxed);
-                                    if m.expired() { continue; }
-                                    let id = take_pkid(&mut next_pkid, &inflight);
-                                    inflight.insert(id, 0);
-                                    if let Err(e) = write_packet(&mut wr, v4, &Packet::Publish(m.to_publish(id, false))).await {
-                                        failed = Some(e);
-                                        break;
-                                    }
-                                }
-                                if let Some(e) = failed {
-                                    break Err(e);
-                                }
-                                let _ = tx.send(Out::Queued);
-                            }
+                        let end = match p {
+                            Packet::Publish(p) => self.on_publish(c, &mut wr, p).await,
+                            Packet::Subscribe(s) => self.on_subscribe(c, &mut wr, s).await,
+                            Packet::Unsubscribe(u) => self.on_unsubscribe(c, &mut wr, u).await,
+                            Packet::PubAck(a) => self.on_puback(c, &mut wr, a.pkid).await,
                             Packet::PingReq(_) => {
-                                if let Err(e) = write_packet(&mut wr, v4, &Packet::PingResp(PingResp)).await {
-                                    break Err(e);
-                                }
+                                write_packet(&mut wr, v4, &Packet::PingResp(PingResp)).await.err().map(Err)
                             }
                             Packet::Disconnect(d) => {
                                 // A normal end: no will. Any other reason (0x04 "with will",
                                 // an error) publishes it (it was skipped for every DISCONNECT;
                                 // bug round E, E8-6).
-                                let normal = d.reason_code == DisconnectReasonCode::NormalDisconnection;
+                                let normal = self.on_disconnect(c, d);
                                 if normal {
                                     will = None;
                                 }
-                                // (Not for a session that began with expiry 0: MQTT 5 makes
-                                // that a protocol error, and a clean session made lasting
-                                // here kept up to 10 000 messages for a week, each time;
-                                // bug run 2026-11-25.)
-                                if let Some(e) = d.properties.and_then(|p| p.session_expiry_interval)
-                                    && persistent
-                                    && let Some(s) = self.0.state.lock_ok().sessions.get_mut(&client_id)
-                                {
-                                    s.expiry_s = e.min(MAX_SESSION_EXPIRY);
-                                }
-                                break Ok(normal);
+                                Some(Ok(normal))
                             }
                             _ => {
                                 let _ = write_packet(&mut wr, v4, &disconnect(DisconnectReasonCode::ProtocolError)).await;
-                                break Ok(false);
+                                Some(Ok(false))
                             }
+                        };
+                        if let Some(end) = end {
+                            break end;
                         }
                     }
                     out = rx.recv() => {
                         let Some(out) = out else { break Ok(false) };
-                        match out {
+                        let end = match out {
                             Out::Kick => {
                                 let _ = write_packet(&mut wr, v4, &disconnect(DisconnectReasonCode::SessionTakenOver)).await;
                                 will = None;
-                                break Ok(true);
+                                Some(Ok(true))
                             }
                             Out::Shutdown => {
                                 let _ = write_packet(&mut wr, v4, &disconnect(DisconnectReasonCode::ServerShuttingDown)).await;
-                                break Ok(false);
+                                Some(Ok(false))
                             }
                             Out::Behind => {
                                 let _ = write_packet(&mut wr, v4, &disconnect(DisconnectReasonCode::QuotaExceeded)).await;
-                                break Ok(false);
+                                Some(Ok(false))
                             }
                             Out::LoginGone => {
                                 let _ = write_packet(&mut wr, v4, &disconnect(DisconnectReasonCode::NotAuthorized)).await;
-                                break Ok(false);
+                                Some(Ok(false))
                             }
-                            Out::Deliver(m) => {
-                                // (Its bytes stay counted while it waits for room in the
-                                // client's window: a client that never acknowledged held up
-                                // to 10 000 messages of any size past MAX_BEHIND; bug review
-                                // 3.)
-                                let done = |m: &Msg| {
-                                    queued.fetch_sub(m.payload.len().min(queued.load(std::sync::atomic::Ordering::Relaxed)), std::sync::atomic::Ordering::Relaxed);
-                                };
-                                if m.expired() { done(&m); continue; }
-                                let pkid = if m.qos >= 1 {
-                                    // Behind any already held: one topic's messages stay in
-                                    // order.
-                                    if inflight.len() >= recv_max as usize || !waiting.is_empty() {
-                                        // Over the client's window: later (a bounded wait;
-                                        // a client this far behind loses the oldest).
-                                        if waiting.len() >= 10_000 && let Some(old) = waiting.pop_front() { done(&old); }
-                                        waiting.push_back(m);
-                                        continue;
-                                    }
-                                    let id = take_pkid(&mut next_pkid, &inflight);
-                                    inflight.insert(id, 0);
-                                    id
-                                } else { 0 };
-                                done(&m);
-                                if let Err(e) = write_packet(&mut wr, v4, &Packet::Publish(m.to_publish(pkid, false))).await {
-                                    break Err(e);
-                                }
-                            }
-                            Out::Queued => {
-                                if !persistent { continue; }
-                                let room = (recv_max as usize).saturating_sub(inflight.len());
-                                if room == 0 { continue; }
-                                let batch = match self.queued(&client_id, sent_upto, room) {
-                                    Ok(b) => b,
-                                    Err(e) => break Err(e),
-                                };
-                                let mut failed = None;
-                                for (seq, m) in batch {
-                                    sent_upto = seq;
-                                    if m.expired() {
-                                        let _ = self.unqueue(&client_id, seq);
-                                        continue;
-                                    }
-                                    let id = take_pkid(&mut next_pkid, &inflight);
-                                    inflight.insert(id, seq);
-                                    if let Err(e) = write_packet(&mut wr, v4, &Packet::Publish(m.to_publish(id, false))).await {
-                                        failed = Some(e);
-                                        break;
-                                    }
-                                }
-                                if let Some(e) = failed { break Err(e); }
-                            }
+                            Out::Deliver(m) => deliver(c, &mut wr, m).await,
+                            Out::Queued => self.send_queued(c, &mut wr).await,
+                        };
+                        if let Some(end) = end {
+                            break end;
                         }
                     }
                     _ = tokio::time::sleep_until(deadline) => {
@@ -518,6 +328,348 @@ impl Broker {
         self.save_session(&client_id, false)?;
         result.map(|_| ())
     }
+}
+
+/// One connection's delivery state, kept across its packets.
+struct Conn<'c> {
+    client_id: &'c str,
+    v4: bool,
+    /// The connection's own channel (retained messages after a SUBSCRIBE go through it).
+    tx: &'c mpsc::UnboundedSender<Out>,
+    /// Bytes handed to the connection and not yet written.
+    queued: &'c AtomicUsize,
+    /// The client's window: QoS 1 messages in flight at once.
+    recv_max: u16,
+    /// Whether the session outlives the connection (its messages stored).
+    persistent: bool,
+    /// In flight to the client: packet id → the stored message's sequence (0: not
+    /// stored).
+    inflight: BTreeMap<u16, u64>,
+    next_pkid: u16,
+    /// The last stored message sent.
+    sent_upto: u64,
+    /// QoS 1 messages (not stored) waiting for room in the client's window.
+    waiting: VecDeque<Msg>,
+}
+
+impl Conn<'_> {
+    /// Takes a message's bytes off the count of those not yet written.
+    fn done(&self, m: &Msg) {
+        self.queued
+            .fetch_sub(m.payload.len().min(self.queued.load(Relaxed)), Relaxed);
+    }
+}
+
+/// A step's result: `None` to go on, `Some` to end the connection with it (`Ok(true)`:
+/// ended without the will).
+type End = Option<io::Result<bool>>;
+
+impl Broker {
+    /// A PUBLISH from the client: checked, handed on, and (QoS 1) acknowledged.
+    async fn on_publish<W: AsyncWrite + Unpin>(
+        &self,
+        c: &mut Conn<'_>,
+        wr: &mut W,
+        p: Publish,
+    ) -> End {
+        if p.qos == QoS::ExactlyOnce {
+            let _ =
+                write_packet(wr, c.v4, &disconnect(DisconnectReasonCode::QoSNotSupported)).await;
+            return Some(Ok(false));
+        }
+        let m = match Msg::from_publish(&p) {
+            Ok(m) => m,
+            Err(e) => return Some(Err(e)),
+        };
+        let allowed = mb::valid_topic(&m.topic) && !self.0.role.reserves(&m.topic);
+        let resent = allowed
+            && p.qos == QoS::AtLeastOnce
+            && self
+                .0
+                .state
+                .lock_ok()
+                .seen_before(c.client_id, p.pkid, &m, p.dup);
+        let reason = if !allowed {
+            PubAckReason::NotAuthorized
+        } else if resent {
+            PubAckReason::Success
+        } else {
+            let kept = self.hook(&m);
+            let routed = self.route(&m, Some(c.client_id), false).is_ok();
+            // A command (or a local message going up) acked once it is kept; not kept (or
+            // not in 10 s): an error, and a resend isn't taken as a copy.
+            let kept = match kept {
+                Some(rx) => tokio::time::timeout(Duration::from_secs(10), rx)
+                    .await
+                    .is_ok_and(|r| r.unwrap_or(true)),
+                None => true,
+            };
+            if routed && kept {
+                if p.qos == QoS::AtLeastOnce {
+                    self.0.state.lock_ok().taken(c.client_id, p.pkid, &m);
+                }
+                PubAckReason::Success
+            } else {
+                PubAckReason::UnspecifiedError
+            }
+        };
+        if p.qos == QoS::AtLeastOnce
+            && let Err(e) = write_packet(
+                wr,
+                c.v4,
+                &Packet::PubAck(PubAck {
+                    pkid: p.pkid,
+                    reason,
+                    properties: None,
+                }),
+            )
+            .await
+        {
+            return Some(Err(e));
+        }
+        None
+    }
+
+    /// A SUBSCRIBE: the session's filters set, acknowledged, and the retained messages
+    /// its filters ask for queued.
+    async fn on_subscribe<W: AsyncWrite + Unpin>(
+        &self,
+        c: &mut Conn<'_>,
+        wr: &mut W,
+        s: Subscribe,
+    ) -> End {
+        let mut codes = Vec::new();
+        let mut send_retained = Vec::new();
+        {
+            let mut st = self.0.state.lock_ok();
+            let sess = st.sessions.entry(c.client_id.to_owned()).or_default();
+            for f in &s.filters {
+                if !mb::valid_filter(&f.path) {
+                    codes.push(SubscribeReasonCode::TopicFilterInvalid);
+                    continue;
+                }
+                if f.path.starts_with("$share/") {
+                    codes.push(SubscribeReasonCode::SharedSubscriptionsNotSupported);
+                    continue;
+                }
+                let qos = (f.qos as u8).min(1);
+                let new = !sess.subs.iter().any(|x| x.filter == f.path);
+                sess.subs.retain(|x| x.filter != f.path);
+                sess.subs.push(Sub {
+                    filter: f.path.clone(),
+                    qos,
+                    nolocal: f.nolocal,
+                    rap: f.preserve_retain,
+                });
+                codes.push(SubscribeReasonCode::Success(if qos == 1 {
+                    QoS::AtLeastOnce
+                } else {
+                    QoS::AtMostOnce
+                }));
+                let rule_sends = match f.retain_forward_rule {
+                    RetainForwardRule::OnEverySubscribe => true,
+                    RetainForwardRule::OnNewSubscribe => new,
+                    RetainForwardRule::Never => false,
+                };
+                if rule_sends {
+                    send_retained.push((f.path.clone(), qos));
+                }
+            }
+        }
+        let _ = self.save_session(c.client_id, false);
+        if let Err(e) = write_packet(
+            wr,
+            c.v4,
+            &Packet::SubAck(SubAck {
+                pkid: s.pkid,
+                return_codes: codes,
+                properties: None,
+            }),
+        )
+        .await
+        {
+            return Some(Err(e));
+        }
+        // Each filter's retained messages once a packet, counted as any delivery is: past
+        // MAX_BEHIND the client is too far behind (one SUBSCRIBE naming `#` a thousand
+        // times copied the whole retained store a thousand times; bug review 3).
+        let mut seen = std::collections::BTreeSet::new();
+        let mut behind = false;
+        'filters: for (filter, qos) in send_retained {
+            if !seen.insert(filter.clone()) {
+                continue;
+            }
+            for mut m in self.retained(&filter) {
+                m.qos = m.qos.min(qos);
+                m.retain = true;
+                let n = m.payload.len();
+                if c.queued.fetch_add(n, Relaxed) + n > MAX_BEHIND {
+                    behind = true;
+                    break 'filters;
+                }
+                let _ = c.tx.send(Out::Deliver(m));
+            }
+        }
+        if behind {
+            let _ = write_packet(wr, c.v4, &disconnect(DisconnectReasonCode::QuotaExceeded)).await;
+            return Some(Ok(false));
+        }
+        let _ = self.0.hooks.send(Hook::Subscribed);
+        None
+    }
+
+    /// An UNSUBSCRIBE: the filters taken off the session, and acknowledged.
+    async fn on_unsubscribe<W: AsyncWrite + Unpin>(
+        &self,
+        c: &mut Conn<'_>,
+        wr: &mut W,
+        u: Unsubscribe,
+    ) -> End {
+        let mut reasons = Vec::new();
+        {
+            let mut st = self.0.state.lock_ok();
+            let sess = st.sessions.entry(c.client_id.to_owned()).or_default();
+            for f in &u.filters {
+                let had = sess.subs.iter().any(|x| &x.filter == f);
+                sess.subs.retain(|x| &x.filter != f);
+                reasons.push(if had {
+                    UnsubAckReason::Success
+                } else {
+                    UnsubAckReason::NoSubscriptionExisted
+                });
+            }
+        }
+        let _ = self.save_session(c.client_id, false);
+        if let Err(e) = write_packet(
+            wr,
+            c.v4,
+            &Packet::UnsubAck(UnsubAck {
+                pkid: u.pkid,
+                reasons,
+                properties: None,
+            }),
+        )
+        .await
+        {
+            return Some(Err(e));
+        }
+        None
+    }
+
+    /// A PUBACK from the client: its message done (unqueued when stored), then the held
+    /// ones sent as the window allows, and the stored queue asked for more.
+    async fn on_puback<W: AsyncWrite + Unpin>(
+        &self,
+        c: &mut Conn<'_>,
+        wr: &mut W,
+        pkid: u16,
+    ) -> End {
+        if let Some(seq) = c.inflight.remove(&pkid)
+            && seq > 0
+        {
+            let _ = self.unqueue(c.client_id, seq);
+        }
+        // The held ones first, in order, as the window allows (sent here: through the
+        // channel, newer messages already in it would go before them).
+        while c.inflight.len() < c.recv_max as usize {
+            let Some(m) = c.waiting.pop_front() else {
+                break;
+            };
+            c.done(&m);
+            if m.expired() {
+                continue;
+            }
+            let id = take_pkid(&mut c.next_pkid, &c.inflight);
+            c.inflight.insert(id, 0);
+            if let Err(e) = write_packet(wr, c.v4, &Packet::Publish(m.to_publish(id, false))).await
+            {
+                return Some(Err(e));
+            }
+        }
+        let _ = c.tx.send(Out::Queued);
+        None
+    }
+
+    /// A DISCONNECT: a new session expiry taken (for a lasting session). Returns whether
+    /// it was a normal end (no will).
+    fn on_disconnect(&self, c: &Conn<'_>, d: Disconnect) -> bool {
+        let normal = d.reason_code == DisconnectReasonCode::NormalDisconnection;
+        // (Not for a session that began with expiry 0: MQTT 5 makes that a protocol error,
+        // and a clean session made lasting here kept up to 10 000 messages for a week, each
+        // time; bug run 2026-11-25.)
+        if let Some(e) = d.properties.and_then(|p| p.session_expiry_interval)
+            && c.persistent
+            && let Some(s) = self.0.state.lock_ok().sessions.get_mut(c.client_id)
+        {
+            s.expiry_s = e.min(MAX_SESSION_EXPIRY);
+        }
+        normal
+    }
+
+    /// The next stored messages, as many as the client's window has room for.
+    async fn send_queued<W: AsyncWrite + Unpin>(&self, c: &mut Conn<'_>, wr: &mut W) -> End {
+        if !c.persistent {
+            return None;
+        }
+        let room = (c.recv_max as usize).saturating_sub(c.inflight.len());
+        if room == 0 {
+            return None;
+        }
+        let batch = match self.queued(c.client_id, c.sent_upto, room) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        for (seq, m) in batch {
+            c.sent_upto = seq;
+            if m.expired() {
+                let _ = self.unqueue(c.client_id, seq);
+                continue;
+            }
+            let id = take_pkid(&mut c.next_pkid, &c.inflight);
+            c.inflight.insert(id, seq);
+            if let Err(e) = write_packet(wr, c.v4, &Packet::Publish(m.to_publish(id, false))).await
+            {
+                return Some(Err(e));
+            }
+        }
+        None
+    }
+}
+
+/// A message for the client (not stored): sent now, or (QoS 1, the window full or others
+/// already held) held until a PUBACK makes room.
+async fn deliver<W: AsyncWrite + Unpin>(c: &mut Conn<'_>, wr: &mut W, m: Msg) -> End {
+    // (Its bytes stay counted while it waits for room in the client's window: a client
+    // that never acknowledged held up to 10 000 messages of any size past MAX_BEHIND; bug
+    // review 3.)
+    if m.expired() {
+        c.done(&m);
+        return None;
+    }
+    let pkid = if m.qos >= 1 {
+        // Behind any already held: one topic's messages stay in order.
+        if c.inflight.len() >= c.recv_max as usize || !c.waiting.is_empty() {
+            // Over the client's window: later (a bounded wait; a client this far behind
+            // loses the oldest).
+            if c.waiting.len() >= 10_000
+                && let Some(old) = c.waiting.pop_front()
+            {
+                c.done(&old);
+            }
+            c.waiting.push_back(m);
+            return None;
+        }
+        let id = take_pkid(&mut c.next_pkid, &c.inflight);
+        c.inflight.insert(id, 0);
+        id
+    } else {
+        0
+    };
+    c.done(&m);
+    if let Err(e) = write_packet(wr, c.v4, &Packet::Publish(m.to_publish(pkid, false))).await {
+        return Some(Err(e));
+    }
+    None
 }
 
 /// Whether a client id may be used: no NUL in it (it ends the id in a queue key).

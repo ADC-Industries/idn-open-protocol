@@ -38,6 +38,8 @@ struct App {
     tickets: std::sync::Arc<ScreenTickets>,
     /// Whose forwarded-address headers this router believes.
     trust: std::sync::Arc<TrustedProxies>,
+    /// Voice's routes are mounted at `/voice` here (phones are told this origin).
+    voice_here: bool,
 }
 
 /// How [`router_opts`] builds the routes.
@@ -51,6 +53,38 @@ pub struct RouterOptions {
     pub voice_routes: Option<Router>,
     /// Whose forwarded-address headers are believed.
     pub trust: TrustedProxies,
+}
+
+/// The HTTP port served: `router` on `listener` (bound by the caller), each request
+/// knowing its peer's address, until `true` is sent on the stop returned (connections
+/// still open then finish). TCP_NODELAY: Voice's packets (§V.8) and the API's live
+/// updates go at once, not held by Nagle until the last one is acknowledged (up to 40 ms,
+/// profile round 8); little unsent in the socket ([`idn_open_protocol::mux::limit_unsent`]),
+/// so a link's realtime streams pass its bulk ones on the WebSocket. Call on a runtime.
+pub fn serve(
+    listener: tokio::net::TcpListener,
+    router: Router,
+) -> (
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    use axum::serve::ListenerExt as _;
+    let listener = listener.tap_io(|tcp| {
+        let _ = tcp.set_nodelay(true);
+        idn_open_protocol::mux::limit_unsent(tcp);
+    });
+    let (go, mut gone) = tokio::sync::watch::channel(false);
+    let served = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            let _ = gone.wait_for(|g| *g).await;
+        })
+        .await
+    });
+    (go, served)
 }
 
 /// The routes (see [`SiteManager::router`]): Voice's too unless the sidecar turned it
@@ -79,15 +113,20 @@ pub fn router_with(sm: SiteManager, api_key: String, voice: bool) -> Router {
 pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Router {
     let mqtt = sm.sidecar().is_none();
     let trust = std::sync::Arc::new(opts.trust);
-    let app = App {
+    let mut app = App {
         sm,
         key: std::sync::Arc::new(api_key),
         tickets: Default::default(),
         trust: trust.clone(),
+        voice_here: false,
     };
     let mut r = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/site", get(site).put(site_put))
+        .route("/api/remote-access", get(remote_access).put(remote_access_put))
+        .route("/api/reach", get(reach))
+        .route("/api/voice", get(voice_info))
+        .route("/api/token", post(api::engine_token))
         .route("/api/machines/{fp}/values", get(machine_values))
         .route(idn_link::transport::WS_PATH, get(link))
         .route("/api/tokens", post(mint).get(tokens))
@@ -124,7 +163,10 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         // role is checked: release_put), offers, pins, rollback.
         .route("/api/releases", get(releases_list).put(release_put))
         // The carrying applications' release keys (admins; audited).
-        .route("/api/releases/keys", get(release_keys_get).put(release_keys_put))
+        .route(
+            "/api/releases/keys",
+            get(release_keys_get).put(release_keys_put),
+        )
         .route("/api/releases/{product}/{version}", delete(release_delete))
         .route("/api/updates", get(updates_get).post(updates_offer))
         .route("/api/machines/{fp}/rollback", post(machine_rollback))
@@ -133,7 +175,10 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         .route("/api/machines/{fp}/tags", axum::routing::put(machine_tags))
         .route("/api/machines/{fp}/chat", post(chat_send))
         // A machine's service over the link, as a WebSocket (idn-link.md §L.9.3).
-        .route("/api/machines/{fp}/streams/{service}", get(streams::machine_stream))
+        .route(
+            "/api/machines/{fp}/streams/{service}",
+            get(streams::machine_stream),
+        )
         // Remote support (idn-site-manager.md §SM.10): users, screen sessions, and the screen viewer (a page
         // to embed, opened with the one-time ticket `screen_start` gives).
         .route("/api/users", get(users).post(user_set))
@@ -154,8 +199,6 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         .route("/api/events", get(sidecar::events));
     if mqtt {
         r = r
-            .route("/api/mqtt-users", post(mqtt_user).get(mqtt_users))
-            .route("/api/mqtt-users/{name}", delete(mqtt_user_remove))
             .route("/mqtt", get(mqtt_ws));
     }
     // IDN Voice (§SM.12) at /voice: the Site Manager's own, or (a sidecar's) started here.
@@ -166,12 +209,15 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
     };
     if let Some(v) = voice_routes {
         r = r.nest_service("/voice", v);
+        app.voice_here = true;
     }
     // An address with no route: the one error format too (axum's own answers an empty
     // 404; bug run 2026-12-02). The router's trusted proxies go with each request, for
     // `remote` (which the handlers call with the request's parts, not the state).
     r.fallback(|| async { err(StatusCode::NOT_FOUND, "no such page") })
-        .layer(axum::middleware::map_response(idn_voice::http::json_errors))
+        .layer(axum::middleware::map_response(
+            idn_open_protocol::web::axum::json_errors,
+        ))
         .layer(axum::middleware::from_fn(with_request_line))
         .layer(axum::Extension(trust))
         .with_state(app)
@@ -180,16 +226,55 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
 tokio::task_local! {
     /// The request being answered (`METHOD /path`), for the audit of a refusal.
     static REQUEST_LINE: String;
+    /// Where the request being answered came from and its client (`X-IDN-Client`), for
+    /// the audit: every change over this API is written with them, as over the LAN API.
+    static REQUEST_FROM: (String, String);
 }
 
-/// Runs the request with its method and path at hand ([`REQUEST_LINE`]): a handler's
-/// refusal by role ([`require`]) is audited with them.
-async fn with_request_line(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
+/// The longest client name the audit keeps (`X-IDN-Client`).
+const CLIENT_CHARS: usize = 64;
+
+/// Runs the request with its method and path, its address and client at hand
+/// ([`REQUEST_LINE`], [`REQUEST_FROM`]): a handler's refusal by role ([`require`]) and
+/// every change it audits are written with them.
+async fn with_request_line(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let line = format!("{} {}", req.method(), req.uri().path());
-    REQUEST_LINE.scope(line, next.run(req)).await
+    let h = req.headers();
+    let peer = match req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+    {
+        Some(c) => {
+            let trust = req
+                .extensions()
+                .get::<std::sync::Arc<TrustedProxies>>()
+                .cloned()
+                .unwrap_or_default();
+            remote_with(&trust, h, c.0)
+        }
+        None => "unknown".into(),
+    };
+    let client = client_of(h);
+    REQUEST_FROM
+        .scope((peer, client), REQUEST_LINE.scope(line, next.run(req)))
+        .await
+}
+
+/// The client a request names (`X-IDN-Client`), as the audit keeps it.
+pub(crate) fn client_of(h: &HeaderMap) -> String {
+    h.get("x-idn-client")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(CLIENT_CHARS)
+        .collect()
+}
+
+/// Where the request being answered came from and its client, for the audit; empty
+/// outside a request of this API (a machine's own change, a task of the Site Manager's).
+pub(crate) fn request_from() -> (String, String) {
+    REQUEST_FROM.try_with(Clone::clone).unwrap_or_default()
 }
 
 /// Where a request came from: the connection's address (when the server was started with
@@ -245,6 +330,59 @@ async fn link(
         })
 }
 
+/// Where phones find Voice (§SM.12), as the LAN API's `GET /api/v1/voice` says it: any
+/// caller (a viewer reads it), or a valid token for Voice itself (`app:voice`: a phone
+/// refreshing it). Its addresses: the origin this request came by first (Voice at
+/// `/voice` here), then the configured ones. `{"enabled": false}` when the Site Manager's
+/// Voice isn't running.
+async fn voice_info(
+    State(app): State<App>,
+    h: HeaderMap,
+    parts: axum::http::request::Parts,
+) -> Response {
+    if !authorised(&app, &h) {
+        // A token for Voice (its check reads the users file: off the runtime's workers).
+        let given = web::bearer(&h)
+            .filter(|t| t.starts_with(idn_open_protocol::trust::token::PREFIX))
+            .map(str::to_owned);
+        let Some(t) = given else {
+            return refused(&h);
+        };
+        let sm = app.sm.clone();
+        let ok = tokio::task::spawn_blocking(move || {
+            crate::voice::voice_token_ok(sm.authority(), sm.site_users(), &t)
+        })
+        .await
+        .unwrap_or(false);
+        if !ok {
+            return refused(&h);
+        }
+    }
+    // Its `Host`, or an HTTP/2 request's `:authority`.
+    let host = h
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .or_else(|| parts.uri.authority().map(|a| a.as_str().to_owned()));
+    let reached = if app.voice_here {
+        let https = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|c| web::came_by_https(&h, c.0.ip(), false, |ip| app.trust.trusts(ip)));
+        crate::voice::reached_origin(host.as_deref(), https)
+    } else {
+        None
+    };
+    let found = app.sm.voice_found();
+    // (Off the runtime's workers: a Voice stopping meanwhile may be let go here last.)
+    let v = tokio::task::spawn_blocking(move || {
+        crate::voice::info(found.as_ref(), host.as_deref(), reached.as_deref())
+    })
+    .await
+    .unwrap_or_else(|_| serde_json::json!({"enabled": false}));
+    Json(v).into_response()
+}
+
 /// Whether the request carries the API key (`Authorization: Bearer …`, compared in
 /// constant time): the application's (a sidecar's contract), a full administrator.
 fn api_key_given(app: &App, h: &HeaderMap) -> bool {
@@ -258,12 +396,12 @@ pub(crate) fn key_given(key: &str, h: &HeaderMap) -> bool {
 }
 
 /// Who a request is (§SM.3, §SM.11), from its `Authorization: Bearer …`: the API key
-/// (`api`, a full administrator), or a named API key or access token for the Site
-/// Manager's API ([`crate::tokens::SITE_API`]) with its role. Its role and the name its
-/// changes are audited under; `None`: neither.
+/// ([`LINK_KEY_CALLER`], a full administrator), or a named API key or access token for
+/// the Site Manager's API ([`crate::tokens::SITE_API`]) with its role. Its role and the
+/// name its changes are audited under; `None`: neither.
 pub(crate) fn caller(sm: &SiteManager, key: &str, h: &HeaderMap) -> Option<(Role, String)> {
     if key_given(key, h) {
-        return Some((Role::Admin, "api".into()));
+        return Some((Role::Admin, LINK_KEY_CALLER.into()));
     }
     let given = web::bearer(h)?;
     if !given.starts_with(idn_open_protocol::trust::token::PREFIX) {
@@ -319,25 +457,24 @@ pub(crate) fn without_payload(v: &mut serde_json::Value) {
     }
 }
 
-/// The caller's name for the audit: the API key is "api", a token its user (a named key
-/// `key:<id>`).
+/// The name the application's own API key (`IDN_API_KEY`, else `<folder>/api.key`) is
+/// audited under: the `key:<id>` of the named keys, its id `link` as the API key list has
+/// it (named "IDN_API_KEY" there, §SM.3).
+pub const LINK_KEY_CALLER: &str = "key:link";
+
+/// The caller's name for the audit: the API key [`LINK_KEY_CALLER`], a token its user (a
+/// named key `key:<id>`).
 fn who(app: &App, h: &HeaderMap) -> String {
     caller(&app.sm, &app.key, h)
         .map(|(_, n)| n)
-        .unwrap_or_else(|| "api".into())
+        .unwrap_or_else(|| LINK_KEY_CALLER.into())
 }
 
 /// An error answer: `{"ok": false, "error": why}` as JSON with `status`, the one error
-/// format of every IDN program's HTTP API (Media's `web::Response::json_err`; was plain
-/// text here until 2026-12-02). Every refusal and failure of the Site Manager's and the
-/// Node's local API goes through it; a success without a body stays an empty 204.
-pub(crate) fn err(status: StatusCode, why: impl std::fmt::Display) -> Response {
-    (
-        status,
-        Json(serde_json::json!({"ok": false, "error": why.to_string()})),
-    )
-        .into_response()
-}
+/// format of every IDN program's HTTP API (the shared `idn_open_protocol::web::axum`).
+/// Every refusal and failure of the Site Manager's API goes through it; a success
+/// without a body stays an empty 204.
+pub(crate) use idn_open_protocol::web::axum::err;
 
 /// Not allowed: 401.
 fn refused(_h: &HeaderMap) -> Response {

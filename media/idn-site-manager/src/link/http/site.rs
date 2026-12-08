@@ -8,12 +8,8 @@ pub(super) async fn site(State(app): State<App>, h: HeaderMap) -> Response {
         return refused(&h);
     }
     Json(serde_json::json!({
+        // (How the site is reached from off site: `GET /api/reach`, one surface.)
         "ca_fingerprint": app.sm.ca_fingerprint(),
-        "public_urls": app.sm.public_urls(),
-        // Its own DDNS updater (idn-site-manager.md §SM.17); null when off.
-        "ddns": app.sm.ddns(),
-        // The Cloudflare Tunnel it runs (§SM.17); null when off.
-        "tunnel": app.sm.tunnel(),
         "version": env!("CARGO_PKG_VERSION"),
         "mqtt_clients": app.sm.broker().clients(),
         // Whether the broker acts on commands published to it (idn-site-manager.md §SM.6); off, it carries
@@ -22,8 +18,6 @@ pub(super) async fn site(State(app): State<App>, h: HeaderMap) -> Response {
         "hold_days": app.sm.hold_days(),
         // Screen sessions start without asking the person at the machine (§SM.10.2).
         "remote_unattended": app.sm.remote_unattended(),
-        // How machines on the WebSocket reach QUIC: STUN, the router's mapping (idn-link.md §L.4.4).
-        "reach": app.sm.reach(),
     }))
     .into_response()
 }
@@ -249,4 +243,57 @@ fn to_toml(v: &serde_json::Value) -> std::io::Result<String> {
         Some(_) => return Err(idn_common::err::invalid_input("the settings are a table")),
     };
     toml::to_string(&t).map_err(|e| idn_common::err::invalid_input(e.to_string()))
+}
+
+/// `GET /api/remote-access` (admins; §SM.17.2): everything that makes the site reachable
+/// from off site, tokens left out.
+pub(super) async fn remote_access(State(app): State<App>, h: HeaderMap) -> Response {
+    if let Err(e) = require(&app, &h, Role::Admin) {
+        return e;
+    }
+    Json(app.sm.remote_access()).into_response()
+}
+
+/// `PUT /api/remote-access` (admins): the whole setting, checked first (nothing changes
+/// when a part is wrong); a DDNS or tunnel token left out stays. Audited without tokens.
+pub(super) async fn remote_access_put(
+    State(app): State<App>,
+    h: HeaderMap,
+    Json(b): Json<crate::link::server::RemoteAccess>,
+) -> Response {
+    if let Err(e) = require(&app, &h, Role::Admin) {
+        return e;
+    }
+    let before = app.sm.remote_access();
+    let r = app.sm.set_remote_access(b);
+    let after = app.sm.remote_access();
+    app.sm.audit_result(
+        &who(&app, &h),
+        "",
+        "site.remote_access",
+        serde_json::json!({ "from": before, "to": after }),
+        r.as_ref().err().map(ToString::to_string).as_deref(),
+    );
+    match r {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            err(StatusCode::BAD_REQUEST, e.to_string())
+        }
+        Err(e) => fail(e),
+    }
+}
+
+/// `GET /api/reach` (§SM.17.2): how the site is reached from off site now: the door's
+/// public address, mapping, STUN, each service's reach, site media.
+pub(super) async fn reach(State(app): State<App>, h: HeaderMap) -> Response {
+    if !authorised(&app, &h) {
+        return refused(&h);
+    }
+    Json(serde_json::json!({
+        "reach": app.sm.reach(),
+        "ddns": app.sm.ddns(),
+        "tunnel": app.sm.tunnel(),
+        "public_urls": app.sm.public_urls(),
+    }))
+    .into_response()
 }

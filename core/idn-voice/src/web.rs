@@ -1,8 +1,4 @@
-//! The web client's files (§V.11) and the QR code of a channel's link.
-
-pub const INDEX_HTML: &str = include_str!("web/index.html");
-pub const APP_JS: &str = include_str!("web/app.js");
-pub const APP_CSS: &str = include_str!("web/app.css");
+//! The QR code of a handset's enrolment link (§V.13).
 
 /// A QR code of `text` as SVG.
 pub fn qr_svg(text: &str) -> String {

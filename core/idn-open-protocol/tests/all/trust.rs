@@ -599,7 +599,7 @@ mod sessions {
         while got.len() < sent.len() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(50));
             let (e, r) = out.recv_control();
-            got.extend(e);
+            got.extend(e.into_iter().flat_map(|c| c.events));
             refused += r;
         }
         assert_eq!((got, refused), (sent, 0));
@@ -652,7 +652,7 @@ mod sessions {
         while got.is_empty() && Instant::now() < end {
             let (e, r) = out.wait_control(Duration::from_millis(500));
             assert_eq!(r, 0);
-            got.extend(e);
+            got.extend(e.into_iter().flat_map(|c| c.events));
         }
         assert_eq!(got, sent);
         drop(input);
@@ -736,7 +736,7 @@ mod sessions {
         while got.len() < sent.len() && Instant::now() < end {
             let (e, r) = out.wait_control(Duration::from_secs(1));
             assert_eq!(r, 0);
-            got.extend(e);
+            got.extend(e.into_iter().flat_map(|c| c.events));
         }
         assert_eq!(got, sent);
         // Answered (idn-codec does so after its next picture): back at the receiver.

@@ -50,7 +50,8 @@ typedef void (*IdnVoiceEventCallback)(void *user_data, const char *event_json);
 /*
  * Starts a client; returns at once (it connects in the background: "connected" and
  * "hello" events follow, or "reconnecting" while it can't).
- * config_json: {"credential": "idnv1.<id>.<secret>",
+ * config_json: {"credential": "idnv1.<id>.<secret>" (or a program's API key, or a Site
+ *                              Manager site token for Voice, "idn1.<...>"),
  *               "link": ["HOST:PORT"], "link_cert_sha256": "3F:1A:...",
  *               "urls": ["https://HOST:29203/voice"], "cert_sha256": "3F:1A:...",
  *               "resume": "<token>", "have": "TALKER:SEQ,...",
@@ -58,8 +59,15 @@ typedef void (*IdnVoiceEventCallback)(void *user_data, const char *event_json);
  *               "transport": "auto"|"quic"|"websocket",
  *               "link_connect_ms": 3000, "link_retry_s": 60, "link_keepalive_ms": 5000,
  *               "ws_connect_ms": 10000, "retry_overlap_ms": 3000,
- *               "hold_mic_s": 30, "fec_loss_pct": 10}
+ *               "hold_mic_s": 30, "fec_loss_pct": 10, "listen": true,
+ *               "allow_plain": false}
  * (the enrolment answer's fields keep their names: pass it with the credential).
+ * The Site Manager's GET /api/v1/voice answer may be passed too, with the credential
+ * added: "https" (Voice's HTTPS origin; /voice is added) joins "urls", and "link" may be
+ * its object {"port", "addrs", "cert_sha256"}. "listen": false for an app that only talks
+ * (talkback): sound that comes is let go, the speaker stays silent. Plain http:// or
+ * ws:// "urls" to another machine (the credential in the clear) are left out unless
+ * "allow_plain": true; loopback ones are kept.
  * callback may be NULL (no events). On a configuration that can't work: NULL, and the
  * callback is called once before this returns with
  * {"event": "error", "what": "config", "error": "..."} (with no callback the reason
@@ -84,10 +92,14 @@ int32_t idn_voice_send_json(const IdnVoiceClient *client, const char *json);
  * starts the talk again itself (a dead zone): keep recording while the button is held. */
 int32_t idn_voice_talk(const IdnVoiceClient *client, uint32_t channel, int32_t on);
 
-/* The microphone: samples mono at rate (48000; or 8000, 12000, 16000, 24000), any count.
- * Coded and sent in 20 ms frames while talking (held while the link is down, up to
- * hold_mic_s, and sent after the resume); dropped when not talking. IDN_VOICE_BAD_RATE
- * for another rate, IDN_VOICE_CODEC if the encoder fails. From the recording thread, as
+/* The microphone: samples mono at rate (any above 0: 8000, 12000, 16000, 24000 and 48000
+ * are coded as they come, another such as 44100 converted to 48 kHz first), any count.
+ * Coded and sent in frames of the site's length while talking (hello's "frame_ms": 20, or
+ * 10 at a "low" or "datagram" latency site; taken at each talk's start), held while the
+ * link is down, up to hold_mic_s, and sent after the resume (on a "datagram" site: sent
+ * as QUIC datagrams while on QUIC, dropped while the link is down); dropped when not
+ * talking. IDN_VOICE_BAD_RATE
+ * for a rate of 0, IDN_VOICE_CODEC if the encoder fails. From the recording thread, as
  * samples come. */
 int32_t idn_voice_push_mic_i16(const IdnVoiceClient *client, const int16_t *pcm,
                                size_t samples, uint32_t rate);
@@ -100,6 +112,18 @@ int32_t idn_voice_pull_speaker_i16(const IdnVoiceClient *client, int16_t *out,
 /* The device's network changed (ConnectivityManager.NetworkCallback): QUIC moves to a
  * fresh socket and goes on; a WebSocket on the old network is resumed on the new one. */
 int32_t idn_voice_network_changed(const IdnVoiceClient *client);
+
+/* A channel's id by its name (hello's channel list), or -1 (none of that name, no hello
+ * yet, or a bad argument). Channels joined (idn_voice_send_json "join") are joined again
+ * by the library on a fresh session, before a held talk starts again. */
+int64_t idn_voice_channel_id(const IdnVoiceClient *client, const char *name);
+
+/* How the client is doing, as JSON: {"transport": "quic"|"websocket"|null, "talking",
+ * "latency": "standard"|"low"|"datagram", "frame_ms", "streams", "packets",
+ * "buffered_ms", "target_ms", "mic_held", "mic_dropped", "lost", "stalls", "late",
+ * "duplicates", "dropped", "datagrams_out", "datagrams_in"}. NULL for a NULL handle.
+ * Free with idn_voice_free_string. */
+char *idn_voice_stats_json(const IdnVoiceClient *client);
 
 /* The session to come back to after an app restart (within the site's resume_s), as
  * {"resume": "...", "have": "..."}: merge it into the next config_json. NULL while there

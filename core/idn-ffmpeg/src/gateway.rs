@@ -706,10 +706,8 @@ const STREAM_MAX_WAIT: Duration = Duration::from_secs(3);
 /// An AAC-LC frame's samples (each sound packet's length).
 const AAC_FRAME: i64 = 1024;
 
-/// H.264/HEVC parameter sets with start codes (what goes in band); not AV1's `av1C`.
-fn annex_b(x: &[u8]) -> bool {
-    x.starts_with(&[0, 0, 0, 1]) || x.starts_with(&[0, 0, 1])
-}
+// Parameter sets with start codes (the group's check; one copy in `h264`).
+use crate::h264::annex_b;
 
 /// `w` × `h` fitted inside `max` (shape kept, even, never larger). With no `max`, rounded
 /// down to even (4:2:0 encoders refuse odd sizes).

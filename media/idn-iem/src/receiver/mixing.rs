@@ -5,13 +5,10 @@
 
 use super::jitter::{Frame, Pop};
 use crate::codec::Decoder;
+use crate::levels::{gain, pan_law};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-
-/// Levels: dB, −144 (off) to +10, as the desk keeps them.
-pub const LEVEL_MIN: f32 = -144.0;
-pub const LEVEL_MAX: f32 = 10.0;
 
 /// A linked pair's side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,10 +98,6 @@ pub struct Mix {
     /// By channel id: the channels in the mix (a pair by its left side's id); a channel
     /// not listed is not heard.
     pub channels: BTreeMap<u16, ChannelMix>,
-    /// The desk input the musician's push-to-talk arrives on.
-    pub talkback_input: Option<u32>,
-    /// A phone talks into this mix now.
-    pub talking: bool,
 }
 
 impl Mix {
@@ -128,8 +121,6 @@ impl Mix {
             name: v["name"].as_str().unwrap_or_default().to_owned(),
             master_db: v["master_db"].as_f64().unwrap_or(0.0) as f32,
             channels,
-            talkback_input: v["talkback_input"].as_u64().map(|x| x as u32),
-            talking: v["talking"].as_bool().unwrap_or(false),
         })
     }
 
@@ -144,29 +135,8 @@ impl Mix {
                 )
             })
             .collect();
-        json!({"id": self.id, "name": self.name, "master_db": self.master_db, "channels": ch,
-               "talkback_input": self.talkback_input, "talking": self.talking})
+        json!({"id": self.id, "name": self.name, "master_db": self.master_db, "channels": ch})
     }
-}
-
-/// dB as a gain (−144 and below: off).
-pub(crate) fn gain(db: f32) -> f32 {
-    if !db.is_finite() || db <= LEVEL_MIN {
-        0.0
-    } else {
-        10f32.powf(db / 20.0)
-    }
-}
-
-/// The equal-power pan law: (left, right), −3 dB each at the centre.
-pub(crate) fn pan_law(p: f32) -> (f32, f32) {
-    let p = if p.is_finite() {
-        p.clamp(-1.0, 1.0)
-    } else {
-        0.0
-    };
-    let a = (p + 1.0) * std::f32::consts::FRAC_PI_4;
-    (a.cos(), a.sin())
 }
 
 /// The mix as gains: each channel to decode, its left and right gain.
@@ -392,7 +362,14 @@ mod tests {
     #[test]
     fn the_output_meter_stays_finite() {
         let mut e = Engine::new();
-        e.out = vec![f32::NAN, f32::INFINITY, 0.5, f32::MAX, f32::NEG_INFINITY, -f32::MAX];
+        e.out = vec![
+            f32::NAN,
+            f32::INFINITY,
+            0.5,
+            f32::MAX,
+            f32::NEG_INFINITY,
+            -f32::MAX,
+        ];
         for _ in 0..1000 {
             e.measure();
         }
@@ -472,12 +449,10 @@ mod tests {
     #[test]
     fn mixes_go_to_and_from_json() {
         let v = json!({"id": "drums", "name": "Drums", "master_db": -2.0,
-            "channels": {"2": {"level_db": -6.0, "pan": 0.25, "mute": true, "solo": false}},
-            "talkback": 1, "talkback_input": 65, "talking": false});
+            "channels": {"2": {"level_db": -6.0, "pan": 0.25, "mute": true, "solo": false}}});
         let m = Mix::from_json(&v).unwrap();
         assert_eq!(m.channels[&2].level_db, -6.0);
         assert!(m.channels[&2].mute);
-        assert_eq!(m.talkback_input, Some(65));
         assert_eq!(Mix::from_json(&m.to_json()).unwrap(), m);
         let c = Channel::from_json(
             &json!({"id": 3, "name": "Keys L", "color": "", "pair": 4, "side": "L"}),
