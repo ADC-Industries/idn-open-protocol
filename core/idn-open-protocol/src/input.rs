@@ -573,6 +573,9 @@ struct Worker {
     /// its way over the connection came after a newer one from the ring).
     delivered: Option<(i64, &'static str)>,
     quick_drops: u32,
+    /// The waits while the source keeps refusing (closing before any media, three
+    /// times running): 2 s, doubling, up to 30 s.
+    refused_backoff: idn_common::backoff::Backoff,
 }
 
 // Inputs are shared between threads by applications.

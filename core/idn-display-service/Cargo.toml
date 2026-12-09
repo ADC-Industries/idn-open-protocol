@@ -1,0 +1,17 @@
+[package]
+name = "idn-display-service"
+description = "The display service's engine (spec/extensions/idn-display.md §D.8): screens' feeds and settings, the API, events and audit; shared by idn-display (desktop) and idn-android"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version = "0.4.10"
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+[dependencies]
+idn-open-protocol = { path = "../idn-open-protocol" }
+idn-common = { path = "../idn-common" }
+idn-display-proto = { path = "../idn-display-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"

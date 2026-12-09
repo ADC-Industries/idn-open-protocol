@@ -1,0 +1,36 @@
+[package]
+name = "idn-android"
+description = "IDN display on Android: hardware-decoded IDN sources on a Surface, a one-screen display service for Android TV devices (spec/extensions/idn-display.md, Android)"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version = "0.4.10"
+edition = "2024"
+# Never published to crates.io (nor the AAR to Maven): a release asset only.
+publish = false
+
+[lib]
+# cdylib: libidn_android.so inside the AAR; rlib: the workspace's own tests.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+idn-open-protocol = { path = "../../core/idn-open-protocol" }
+idn-link = { path = "../../core/idn-link" }
+idn-common = { path = "../../core/idn-common" }
+# The screen protocol, settings and figures, shared with the desktop display (§D.8).
+idn-display-proto = { path = "../../core/idn-display-proto" }
+# The display service's engine: the same API as a desktop's (§D.8.3).
+idn-display-service = { path = "../../core/idn-display-service" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The link's file events (a broadcast channel).
+tokio = { version = "1", features = ["sync"] }
+# Thumbnails as base64 in the screen protocol.
+data-encoding = "2"
+# The monotonic clock in nanoseconds (MediaCodec's and AAudio's).
+libc = "0.2.191"
+# The Kotlin API's native side (MIT OR Apache-2.0).
+jni = "0.21.1"
+
+# Android's own: MediaCodec to a Surface, AAudio, the native window (MIT OR Apache-2.0).
+[target.'cfg(target_os = "android")'.dependencies]
+ndk = { version = "0.9", default-features = false, features = ["media", "audio", "jni", "api-level-33"] }

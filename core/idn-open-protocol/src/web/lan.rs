@@ -217,9 +217,7 @@ impl Large {
     /// are uploads, which a read-only token is refused anyway: not held in memory first).
     fn gate(&self) -> super::Gate {
         let tokens = self.tokens.clone();
-        Arc::new(move |r: &Request| {
-            matches!(tokens.who(r), Some(Ok(w)) if w.may_change().is_ok())
-        })
+        Arc::new(move |r: &Request| matches!(tokens.who(r), Some(Ok(w)) if w.may_change().is_ok()))
     }
 }
 
@@ -276,6 +274,63 @@ pub fn start_when_large(
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+        });
+}
+
+/// As [`start_when`], but following `want` both ways: the port runs while it says so and
+/// is stopped when it no longer does (a device taken off its site's network stops
+/// listening on the one it is on), started again when it does again; a start that
+/// failed is tried again. Looked at every few seconds, until `stop`.
+pub fn start_while(
+    dir: &Path,
+    name: &'static str,
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handler: Handler,
+    want: impl Fn() -> bool + Send + 'static,
+    say: impl Fn(&str) + Send + 'static,
+) {
+    use std::sync::atomic::Ordering;
+    let dir = dir.to_owned();
+    let _ = std::thread::Builder::new()
+        .name("idn-lan-follow".into())
+        .spawn(move || {
+            // The running port's own stop.
+            let mut running: Option<Arc<AtomicBool>> = None;
+            while !stop.load(Ordering::Relaxed) {
+                match (want(), &running) {
+                    (true, None) => {
+                        let mine = Arc::new(AtomicBool::new(false));
+                        match start_for_large(
+                            &dir,
+                            name,
+                            port,
+                            mine.clone(),
+                            handler.clone(),
+                            process_membership(),
+                            None,
+                        ) {
+                            Ok(fp) => {
+                                say(&format!(
+                                    "on the network at https://<this machine>:{port}/ (in a site: the site's certificate; else this one, {fp})"
+                                ));
+                                running = Some(mine);
+                            }
+                            Err(e) => say(&format!("not on the network: {e}")),
+                        }
+                    }
+                    (false, Some(r)) => {
+                        r.store(true, Ordering::Relaxed);
+                        running = None;
+                        say("off the network (no longer wanted there)");
+                    }
+                    _ => {}
+                }
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+            if let Some(r) = running {
+                r.store(true, Ordering::Relaxed);
             }
         });
 }

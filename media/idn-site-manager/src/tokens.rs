@@ -412,19 +412,19 @@ fn answer(tok: &str, c: &token::Claims) -> Value {
 }
 
 impl State {
-    /// `POST /api/v1/token` for `user` with `role`.
+    /// `POST /api/v1/token` for `user` with `role` (a session: no token presented),
+    /// through the one operation `POST /api/token` takes too
+    /// ([`crate::site_api::engine_token`]).
     pub(super) fn token_request(&self, body: &[u8], user: &str, role: users::Role) -> Response {
         let v: Value = serde_json::from_slice(body).unwrap_or_default();
-        let ask = match Ask::parse(&v) {
-            Ok(a) => a,
-            Err(e) => return Response::json_err("400 Bad Request", &e),
+        let who = crate::site_api::TokenCaller {
+            sub: user,
+            role,
+            token_left: None,
         };
-        if let Some(why) = refusal(role, &ask) {
-            return Response::json_err("403 Forbidden", &why);
-        }
-        match self.issue(user, &ask) {
+        match crate::site_api::engine_token(&self.authority, &who, &v) {
             Ok(v) => Response::json(v.to_string()),
-            Err(e) => Response::json_err("400 Bad Request", &e),
+            Err(e) => e.lan(),
         }
     }
 

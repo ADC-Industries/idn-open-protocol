@@ -622,7 +622,7 @@ impl SiteManager {
         self.update_machine(fp, |m| m.tags = tags)?
             .ok_or_else(|| idn_common::err::invalid_input("no such machine"))?;
         self.publish_status(fp);
-        self.push_settings(&format!("machine:{fp}")).await;
+        self.push_machine_settings(fp).await;
         Ok(())
     }
 

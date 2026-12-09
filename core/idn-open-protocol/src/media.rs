@@ -434,7 +434,16 @@ pub fn idf3_encode<C: AsRef<[f32]>>(channels: &[C]) -> Vec<u8> {
     }
     for (c, on) in channels.iter().zip(&active) {
         if *on {
-            for x in c.as_ref() {
+            let c = c.as_ref();
+            // Little-endian floats are their bytes as they lie: one copy, not four bytes
+            // at a time.
+            #[cfg(target_endian = "little")]
+            // SAFETY: `c`'s `len` f32s are `4 len` initialised bytes; u8 has no alignment.
+            out.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(c.as_ptr().cast::<u8>(), 4 * c.len())
+            });
+            #[cfg(target_endian = "big")]
+            for x in c {
                 out.extend_from_slice(&x.to_le_bytes());
             }
         }
@@ -465,7 +474,23 @@ pub fn idf3_decode(h: &AudioHeader, payload: &[u8]) -> Result<Vec<Vec<f32>>, Med
             if !on(ch) {
                 return vec![0.0; n];
             }
-            let v = payload[pos..pos + 4 * n]
+            let bytes = &payload[pos..pos + 4 * n];
+            #[cfg(target_endian = "little")]
+            let v = {
+                let mut v = vec![0f32; n];
+                // SAFETY: `v` holds `n` f32s, `4 n` bytes, and `bytes` is `4 n` bytes long;
+                // little-endian floats are their bytes as they lie.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        bytes.as_ptr(),
+                        v.as_mut_ptr().cast::<u8>(),
+                        4 * n,
+                    )
+                };
+                v
+            };
+            #[cfg(target_endian = "big")]
+            let v = bytes
                 .as_chunks::<4>()
                 .0
                 .iter()

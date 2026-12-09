@@ -2,7 +2,7 @@
 //! counter, plus a 1 kHz tone. Publishes on mDNS (chapter 5) and/or a Discovery Server
 //! (chapter 8).
 //!
-//! Options: `idn-send --help`.
+//! Options: `idn send --help`.
 
 // Frames end in `..Default::default()`: the library's `gpu` feature adds a field (this file
 // is also built into the `idn` command, whose own features don't say).
@@ -159,7 +159,7 @@ struct Opts {
 
 fn parse_args() -> Opts {
     let mut args = idn_open_protocol::cli::Args::new(
-        "usage: idn-send [--name NAME] [--size WxH] [--fps N/D] [--fourcc SHQ2|SHQ0|SHQ7] [--quality Q]\n\
+        "usage: idn send [--name NAME] [--size WxH] [--fps N/D] [--fourcc SHQ2|SHQ0|SHQ7] [--quality Q]\n\
          \x20               [--seconds N (30)] [--port P] [--server HOST[:PORT]] [--no-mdns | --mdns] [--groups a,b] [--ptz]\n\
          \x20               [--multicast] [--interlaced] [--hx FILE.h264|.hevc [--hevc] [--aac FILE.aac]]\n\
          \x20               [--ds-advertise (with --server)] [--bitrate MBPS] [--static]\n\

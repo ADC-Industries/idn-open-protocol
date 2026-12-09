@@ -1,7 +1,7 @@
 //! Lists IDN / NDI-Compatible sources found by mDNS (spec §5.1) and, optionally, by querying hosts'
 //! listing ports (§5.2).
 //!
-//! Options: `idn-find --help`.
+//! Options: `idn find --help`.
 
 use idn_open_protocol::discovery::{
     BrowseOptions, LISTING_PORT, Source, browse, groups_match, query_listing,
@@ -12,7 +12,7 @@ use std::time::Duration;
 pub fn main() {
     idn_open_protocol::log::set_logger(idn_open_protocol::log::print_logger);
     let mut args = idn_open_protocol::cli::Args::new(
-        "usage: idn-find [--seconds N] [--iface IPV4] [--groups a,b] [--host IP[:PORT]]... [--server HOST[:PORT]] [--no-node]\n\
+        "usage: idn find [--seconds N] [--iface IPV4] [--groups a,b] [--host IP[:PORT]]... [--server HOST[:PORT]] [--no-node]\n\
          \n\
          Without --server, the machine's IDN Node's Discovery Server when it has one (unless\n\
          --no-node), else mDNS.",

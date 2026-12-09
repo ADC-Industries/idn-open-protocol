@@ -100,42 +100,23 @@ fn engine_token_for(app: &App, h: &HeaderMap, peer: &str, body: &[u8]) -> Respon
         .and_then(|t| app.sm.site_api_token(t))
         .map(|c| c.exp.saturating_sub(idn_common::epoch::secs() + 1))
         .unwrap_or(0);
-    let (status, answer) = match crate::tokens::Ask::parse(&ask) {
-        Err(e) => (StatusCode::BAD_REQUEST, Err(e)),
-        Ok(_) if left == 0 => (
-            StatusCode::FORBIDDEN,
-            Err("the token presented is at its end: sign in again".to_owned()),
-        ),
-        Ok(a) if a.engine == crate::tokens::SITE_API => (
-            StatusCode::FORBIDDEN,
-            Err(format!(
-                "no token for {} from a token (it would outlive this one): sign in \
-                 (POST /api/v1/token on the Site Manager's API) for a new one",
-                crate::tokens::SITE_API
-            )),
-        ),
-        Ok(mut a) => match crate::tokens::refusal(role, &a) {
-            Some(why) => (StatusCode::FORBIDDEN, Err(why)),
-            None => {
-                a.ttl = a.ttl.min(left);
-                (
-                    StatusCode::BAD_REQUEST,
-                    crate::tokens::issue_on(app.sm.authority(), &sub, &a),
-                )
-            }
-        },
+    let who = crate::site_api::TokenCaller {
+        sub: &sub,
+        role,
+        token_left: Some(left),
     };
+    let answer = crate::site_api::engine_token(app.sm.authority(), &who, &ask);
     app.sm.site_users().audit_store().write(
         &sub,
         peer,
         &client,
         "token",
         &ask,
-        answer.as_ref().err().map(String::as_str),
+        answer.as_ref().err().map(|e| e.message()),
     );
     match answer {
         Ok(v) => Json(v).into_response(),
-        Err(e) => err(status, e),
+        Err(e) => api_err(&e),
     }
 }
 
@@ -186,9 +167,10 @@ pub(super) async fn withdraw(
 }
 
 /// `GET /api/machines`: every machine, however it is connected (idn-site-manager.md §SM.7),
-/// the same list as `GET /api/v1/machines`: the site authority's devices with their
-/// Nodes' reports, joined with the link's records and values, each with its `compat`
-/// (sidecar §SC.3.5), its health values and its part of the roll-up.
+/// the one list ([`crate::site_api::machines`]) `GET /api/v1/machines` gives: the site
+/// authority's devices with their Nodes' reports, joined with the link's records and
+/// values, each with its `compat` (sidecar §SC.3.5), its health values and its part of the
+/// roll-up (a rollout's problems too).
 pub(super) async fn machines(State(app): State<App>, h: HeaderMap) -> Response {
     if !authorised(&app, &h) {
         return refused(&h);
@@ -196,16 +178,11 @@ pub(super) async fn machines(State(app): State<App>, h: HeaderMap) -> Response {
     let sm = app.sm.clone();
     // (The store and the broker's retained values read off the runtime's threads.)
     let list = tokio::task::spawn_blocking(move || {
-        let a = sm.authority();
-        let (devices, reports, linked) = (a.devices(), a.node_reports(), sm.link_sides());
-        let roll = crate::attention::rollup(
-            &devices,
-            &reports,
-            &linked,
-            &crate::attention::own_version(),
-            &serde_json::Value::Null,
-        );
-        crate::status::machine_list(&devices, &reports, &linked, &roll["attention"])
+        crate::site_api::machines(
+            sm.authority(),
+            &sm.link_sides(),
+            &sm.updates().state()["job"],
+        )
     })
     .await;
     match list {
@@ -223,30 +200,23 @@ pub(super) async fn revoke(
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
     }
-    // Listed for good too (so a restore and the revocations the application applies
-    // keep it revoked), and a machine recovered after a restore, which the site CA's own
-    // list doesn't hold, is revoked as well (sidecar §SC.5). Audited there.
+    // The one rule (crate::site_api::revoke): listed for good too (so a restore and the
+    // revocations the application applies keep it revoked), and a machine recovered after
+    // a restore, which the site CA's own list doesn't hold, is revoked as well (sidecar
+    // §SC.5). A revoke done is audited where it is done; one refused here.
     let by = who(&app, &h);
-    let r = app.sm.revoke_machine(&fp, &by);
-    // (A revoke done is audited where it is done; one refused here.)
-    let refused = match &r {
-        Ok(true) => None,
-        Ok(false) => Some("no such machine".to_owned()),
-        Err(e) => Some(e.to_string()),
-    };
-    if let Some(e) = &refused {
-        app.sm.audit_result(
-            &by,
-            &fp,
-            "revoke",
-            serde_json::json!({ "fingerprint": fp }),
-            Some(e),
-        );
-    }
-    match r {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => err(StatusCode::NOT_FOUND, "no such machine"),
-        Err(e) => fail(e),
+    match crate::site_api::revoke(&app.sm, &fp, &by) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => {
+            app.sm.audit_result(
+                &by,
+                &fp,
+                "revoke",
+                serde_json::json!({ "fingerprint": fp }),
+                Some(e.message()),
+            );
+            api_err(&e)
+        }
     }
 }
 

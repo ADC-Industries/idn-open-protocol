@@ -5,7 +5,7 @@
 //! the blocks its consumer pulls (spec/extensions/idn-routing.md §A.7). `idn-audio`
 //! plays a mixer on a sound card; the OBS plugin pulls one at OBS's audio rate.
 
-use super::resample::{Rate, map_channels};
+use super::resample::Rate;
 use super::servo::Servo;
 use crate::ptp::{Mapping, Ns};
 use idn_common::sync::LockOk as _;
@@ -396,6 +396,9 @@ struct Inner {
     quiet_looked: Option<Instant>,
     /// The resampled block's buffer, kept between pushes.
     fresh_buf: Vec<f32>,
+    /// The block's channels mapped onto the device's, kept between pushes (no buffers
+    /// allocated per block).
+    mapped: Vec<Vec<f32>>,
     /// A lower latency was asked for: its surplus is cut at once.
     cut_asked: bool,
     /// Whether the samples may pass through, and holding them while they do.
@@ -664,6 +667,7 @@ impl Lane {
                 relevel: None,
                 quiet_looked: None,
                 fresh_buf: Vec::new(),
+                mapped: Vec::new(),
                 cut_asked: false,
                 watch: Watch::new(),
                 fade_left: None,
@@ -969,12 +973,64 @@ pub fn site_time(timestamp: i64, metadata: Option<&str>) -> Option<Ns> {
         .then(|| timestamp as Ns * 100 + crate::ptp::UTC_OFFSET_S as Ns * 1_000_000_000)
 }
 
+/// Where the lanes' sound is summed: interleaved frames of the mixer's channels (a sound
+/// card's buffer, AES67), or one buffer per channel (a consumer that works per channel:
+/// the desk, idn-aoip), so it isn't interleaved here only to be split there.
+enum Mix<'a> {
+    Interleaved(&'a mut [f32]),
+    Planar(&'a mut [Vec<f32>]),
+}
+
+impl Mix<'_> {
+    fn frames(&self, dev_ch: usize) -> usize {
+        match self {
+            Mix::Interleaved(m) => m.len() / dev_ch.max(1),
+            Mix::Planar(p) => p.iter().map(Vec::len).min().unwrap_or(0),
+        }
+    }
+
+    fn silence(&mut self) {
+        match self {
+            Mix::Interleaved(m) => m.fill(0.0),
+            Mix::Planar(p) => p.iter_mut().for_each(|c| c.fill(0.0)),
+        }
+    }
+
+    /// Adds `v` to channel `c` of frame `f` (a channel the consumer hasn't: nothing).
+    fn add(&mut self, f: usize, c: usize, dev_ch: usize, v: f32) {
+        match self {
+            Mix::Interleaved(m) => {
+                if c < dev_ch
+                    && let Some(d) = m.get_mut(f * dev_ch + c)
+                {
+                    *d += v;
+                }
+            }
+            Mix::Planar(p) => {
+                if let Some(d) = p.get_mut(c).and_then(|ch| ch.get_mut(f)) {
+                    *d += v;
+                }
+            }
+        }
+    }
+}
+
 impl Mixer {
     /// The consumer's next block: `out` (interleaved, the mixer's channels) is filled with
     /// the lanes' sound, summed; silence where none plays. Call it at the consumer's pace
     /// (a sound card's callback, a timer at the consumer's rate).
     pub fn fill(&self, out: &mut [f32]) {
-        let frames = out.len() / self.dev_ch.max(1);
+        self.fill_mix(Mix::Interleaved(out));
+    }
+
+    /// As [`fill`](Self::fill), into one buffer per channel (`out[c]`, each the block's
+    /// length): for a consumer that works per channel, summed straight into its buffers.
+    pub fn fill_planar(&self, out: &mut [Vec<f32>]) {
+        self.fill_mix(Mix::Planar(out));
+    }
+
+    fn fill_mix(&self, mut out: Mix<'_>) {
+        let frames = out.frames(self.dev_ch);
         self.cb_mono.store(crate::ptp::mono_ns(), Ordering::Relaxed);
         self.frames_out.fetch_add(frames as u64, Ordering::Relaxed);
         let now_ms = (crate::ptp::mono_ns() / 1_000_000).max(0) as u64;
@@ -990,14 +1046,14 @@ impl Mixer {
                 .fetch_max(frames as u32, Ordering::Relaxed);
             self.block.fetch_max(frames as u32, Ordering::Relaxed);
         }
-        out.fill(0.0);
+        out.silence();
         // (The consumer's alone: a second consumer would be a caller's mistake.)
         let mut cb = self.cb_lanes.lock_ok();
         if cb.0 != self.lanes_gen.load(Ordering::Acquire) {
             self.copy_lanes(&mut cb);
         }
         for lane in cb.1.iter() {
-            lane.take_into(out);
+            lane.take_into(&mut out);
         }
         // Lanes dropped while playing, once what was left of them has played (when the
         // list and their rings are free: else at a later block).
@@ -1039,12 +1095,12 @@ impl Shared {
     /// runs dry, what is left faded out. Never waits for the pushing side: with the ring
     /// held there, the block copied last time plays (see [`Spare`]); only without one
     /// (the first block, a larger block than the last) does it wait.
-    fn take_into(&self, mix: &mut [f32]) {
+    fn take_into(&self, mix: &mut Mix<'_>) {
         if !self.ready.load(Ordering::Relaxed) {
             return;
         }
         let dev_ch = self.dev_ch.max(1);
-        let want = mix.len() / dev_ch;
+        let want = mix.frames(dev_ch);
         if want == 0 {
             return;
         }
@@ -1118,11 +1174,8 @@ impl Shared {
             let n = want.min((self.dev_rate / 1000) as usize).max(1);
             for f in 0..n {
                 let g = 1.0 - (f + 1) as f32 / n as f32;
-                let row = &mut mix[f * dev_ch..(f + 1) * dev_ch];
                 for (k, &c) in ring.cols.iter().enumerate() {
-                    if let Some(d) = row.get_mut(c) {
-                        *d += spare.played_last[k] * g;
-                    }
+                    mix.add(f, c, dev_ch, spare.played_last[k] * g);
                 }
             }
         }
@@ -1162,7 +1215,7 @@ impl Shared {
             .fetch_max((data.len() / self.dev_ch.max(1)) as u32, Ordering::Relaxed);
         self.cb_mono.store(crate::ptp::mono_ns(), Ordering::Relaxed);
         data.fill(0.0);
-        self.take_into(data);
+        self.take_into(&mut Mix::Interleaved(data));
     }
 }
 
@@ -1170,7 +1223,7 @@ impl Shared {
 /// `k` for the device's channel `cols[k]`) into `mix` (frames of `dev_ch`), the last
 /// `fade` of them faded out.
 fn add_frames(
-    mix: &mut [f32],
+    mix: &mut Mix<'_>,
     a: &[f32],
     b: &[f32],
     cols: &[usize],
@@ -1179,7 +1232,10 @@ fn add_frames(
     fade: usize,
 ) {
     let whole = cols.len() == dev_ch && cols.iter().enumerate().all(|(k, &c)| k == c);
-    if fade == 0 && whole {
+    if let Mix::Interleaved(mix) = mix
+        && fade == 0
+        && whole
+    {
         // The usual case for a lane of all the device's channels: added a slice at a
         // time (the ring's two halves), not a sample at a time.
         let n = have * dev_ch;
@@ -1191,22 +1247,25 @@ fn add_frames(
         for (d, s) in mb.iter_mut().zip(&b[..n - na]) {
             *d += *s;
         }
-    } else {
-        // Each column into its channel (a routed lane's few).
-        let mut it = a.iter().chain(b.iter());
-        for f in 0..have {
-            let g = if have - f <= fade {
-                (have - f) as f32 / fade as f32
+        return;
+    }
+    // Each column into its channel (a routed lane's few; per channel for a planar
+    // consumer, the split done as the sound is summed).
+    let w = cols.len().max(1);
+    for f in 0..have {
+        let g = if have - f <= fade {
+            (have - f) as f32 / fade as f32
+        } else {
+            1.0
+        };
+        for (k, &c) in cols.iter().enumerate() {
+            let i = f * w + k;
+            let s = if i < a.len() {
+                a[i]
             } else {
-                1.0
+                b.get(i - a.len()).copied().unwrap_or(0.0)
             };
-            let row = &mut mix[f * dev_ch..(f + 1) * dev_ch];
-            for &c in cols {
-                let s = *it.next().unwrap_or(&0.0);
-                if let Some(d) = row.get_mut(c) {
-                    *d += s * g;
-                }
-            }
+            mix.add(f, c, dev_ch, s * g);
         }
     }
 }

@@ -378,6 +378,7 @@ impl FilterGpu {
                 cb: plane(1, cw * h),
                 cr: plane(2, cw * h),
                 a: had_alpha.then(|| plane(3, w * h)),
+                sampling: crate::frame::Sampling::S422,
                 coefs: None,
                 gpu: None,
             }
@@ -414,6 +415,7 @@ mod tests {
             cb: (0..cw * h).map(|_| next(16, 240)).collect(),
             cr: (0..cw * h).map(|_| next(16, 240)).collect(),
             a: alpha.then(|| (0..w * h).map(|_| next(0, 255)).collect()),
+            sampling: crate::frame::Sampling::S422,
             coefs: None,
             gpu: None,
         }

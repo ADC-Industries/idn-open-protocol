@@ -111,10 +111,11 @@ pub(crate) fn push_inner(
         inner.channels_seen = channels.len();
         stats.lock_ok().source_channels = channels.len() as u16;
     }
-    let mapped = match map {
-        Some(m) => route_channels(channels, frames, dev_ch, m),
-        None => map_channels(channels, frames, dev_ch),
-    };
+    let mut mapped = std::mem::take(&mut inner.mapped);
+    match map {
+        Some(m) => route_channels_into(channels, frames, dev_ch, m, &mut mapped),
+        None => crate::audio::resample::map_channels_into(channels, frames, dev_ch, &mut mapped),
+    }
     let now = Instant::now();
     let paused = note_pause(shared, inner, now);
     let Resampled {
@@ -123,6 +124,7 @@ pub(crate) fn push_inner(
         cols,
         rw,
     } = resample(shared, inner, map, &mapped, paused);
+    inner.mapped = mapped;
     let mut ring = shared.ring.lock_ok();
     let fresh_frames = take_in(shared, inner, &mut ring, fresh, &gone, &cols, rw);
     let underruns = shared.underruns.load(Ordering::Relaxed);

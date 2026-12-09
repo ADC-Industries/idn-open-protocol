@@ -327,6 +327,13 @@ pub(super) fn scene_worker(shared: &std::sync::Weak<Shared>, mut drawer: SceneDr
         }
         let mut drawn: BTreeMap<u32, Arc<Frame>> = BTreeMap::new();
         drawer.timing = [0.0; 3];
+        // In 4:2:0 on the CPU while the CPU compositor composes so (§S.2a): drawn in 4:2:2,
+        // each scene was averaged down again by the compositor.
+        drawer.sampling = if sh.chroma.lock_ok().keep_420 {
+            crate::frame::Sampling::S420
+        } else {
+            crate::frame::Sampling::S422
+        };
         // Left on the GPU while the compositor takes them there, not while a delay input
         // holds pictures (each would hold a buffer there).
         drawer.keep_scenes = sh.views_on_gpu.load(Ordering::Relaxed)
@@ -381,6 +388,7 @@ pub(super) fn mix_frames(a: &Frame, b: &Frame, w: u32) -> Frame {
         cb: lerp(&a.cb, &b.cb),
         cr: lerp(&a.cr, &b.cr),
         a: a_plane,
+        sampling: crate::frame::Sampling::S422,
         coefs: None,
         gpu: None,
     }
@@ -408,7 +416,19 @@ impl SceneDrawer {
         #[cfg(feature = "gpu")]
         if let Some(g) = self.gpu.as_mut() {
             let keep = std::mem::take(&mut self.keep) || (self.keep_scenes && opaque);
-            match g.render(w, h, items, pic, opaque, keep) {
+            // The GPU's scenes read 4:2:2: a 4:2:0 picture (kept so on the CPU after the
+            // compositor's GPU failed, §S.2a) goes up first, else its chroma rows were
+            // read twice as far apart (bug run 2026-12-08-1 B4).
+            let pic422 = |k: u32| {
+                pic(k).map(|p| {
+                    if p.sampling == crate::frame::Sampling::S420 {
+                        Arc::new((*p).clone().into_422())
+                    } else {
+                        p
+                    }
+                })
+            };
+            match g.render(w, h, items, &pic422, opaque, keep) {
                 Ok(f) => {
                     for (t, ms) in self
                         .timing
@@ -416,6 +436,11 @@ impl SceneDrawer {
                         .zip([g.timing.0, g.timing.1, g.timing.2])
                     {
                         *t += ms;
+                    }
+                    // In the chroma the compositor takes (a picture kept on the GPU is
+                    // only kept there while the GPU composes, in 4:2:2).
+                    if self.sampling == crate::frame::Sampling::S420 && f.has_samples() {
+                        return Arc::new(Arc::unwrap_or_clone(f).into_420());
                     }
                     return f;
                 }
@@ -431,7 +456,7 @@ impl SceneDrawer {
                 }
             }
         }
-        let mut f = crate::scene::render(w, h, items, pic);
+        let mut f = crate::scene::render_as(w, h, items, pic, self.sampling);
         if opaque {
             f.a = None;
         }

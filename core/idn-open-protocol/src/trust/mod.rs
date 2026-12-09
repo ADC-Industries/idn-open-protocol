@@ -27,4 +27,4 @@ pub use device::{
     DeviceRole, DirEntry, Enrollment, EnrollmentConfig, NodeMachine, PairLease, TrustState,
     install_issued,
 };
-pub use options::{OptionScope, Resolved, SiteOptions};
+pub use options::{OptionScope, OptionsFile, OptionsStore, Resolved, SiteOptions};

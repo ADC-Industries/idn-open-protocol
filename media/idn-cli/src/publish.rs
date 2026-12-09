@@ -1,7 +1,7 @@
 //! Publishes IDN source names (NDI-Compatible) on mDNS (spec §5.1.2) and serves the host listing port
 //! (§5.2) for a while. Discovery only: nothing listens on the advertised control ports.
 //!
-//! Options: `idn-publish --help`.
+//! Options: `idn publish --help`.
 //! The host part of the full NDI name is this machine's upper-case host name.
 
 use idn_open_protocol::discovery::responder::{HostInfo, Published, Responder};
@@ -12,7 +12,7 @@ pub fn main() -> std::io::Result<()> {
     // Ctrl+C / service stop: send mDNS goodbyes and departure notices first (§5.1.2).
     idn_open_protocol::shutdown::install();
     let mut args = idn_open_protocol::cli::Args::new(
-        "usage: idn-publish [--seconds N] [--iface IPV4] [--no-listing] [--listing-port P] [--server HOST[:PORT]]\n\
+        "usage: idn publish [--seconds N] [--iface IPV4] [--no-listing] [--listing-port P] [--server HOST[:PORT]]\n\
          \x20                  \"NAME:PORT[:groups][:routing]\"...",
     );
     let (mut secs, mut iface, mut listing, mut listing_port, mut specs) =

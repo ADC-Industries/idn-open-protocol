@@ -1,6 +1,8 @@
 //! Pictures as the compositor works on them: 8-bit Y'CbCr 4:2:2 planes, limited range
 //! (Y 16–235, Cb/Cr 16–240), with an optional alpha plane (0–255), at the program size
-//! (spec/extensions/idn-switcher.md §S.2).
+//! (spec/extensions/idn-switcher.md §S.2). A program composed in 4:2:0 (§S.2a) is a
+//! [`Frame`] whose [`sampling`](Frame::sampling) says so: its chroma planes have half the
+//! rows.
 
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::shq::{CoefPicture, Fourcc, Picture, Plane};
@@ -39,7 +41,72 @@ pub fn hdr16_of(f: &Arc<Frame>) -> Option<Arc<Hdr16>> {
         .map(|(_, h)| h.clone())
 }
 
-/// A 4:2:2 picture: `cb` and `cr` are `(width + 1) / 2` samples wide, full height.
+/// How a picture's chroma is laid out (§S.2a): every row (4:2:2) or every other row
+/// (4:2:0). Both are half width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sampling {
+    /// 4:2:2: `cb` and `cr` are `(width + 1) / 2` × `height`.
+    #[default]
+    S422,
+    /// 4:2:0: `cb` and `cr` are `(width + 1) / 2` × `(height + 1) / 2`, as H.264 and HEVC
+    /// pictures are.
+    S420,
+}
+
+impl Sampling {
+    /// The chroma planes' rows for a picture `height` rows high.
+    pub fn chroma_height(self, height: usize) -> usize {
+        match self {
+            Sampling::S422 => height,
+            Sampling::S420 => height.div_ceil(2),
+        }
+    }
+
+    /// The plane layout an output is sent with (no alpha).
+    pub fn fourcc(self) -> Fourcc {
+        match self {
+            Sampling::S422 => Fourcc::Shq2,
+            Sampling::S420 => Fourcc::Shq0,
+        }
+    }
+
+    /// As the state says it: `4:2:2` or `4:2:0`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Sampling::S422 => "4:2:2",
+            Sampling::S420 => "4:2:0",
+        }
+    }
+
+    /// The chroma row that serves picture row `row`: the same row (4:2:2), or half of it
+    /// (4:2:0).
+    pub fn chroma_row(self, row: usize) -> usize {
+        match self {
+            Sampling::S422 => row,
+            Sampling::S420 => row / 2,
+        }
+    }
+
+    /// The picture rows chroma row `j` serves in a picture `height` rows high: itself
+    /// twice (4:2:2), or the pair `2j` and `2j + 1` (4:2:0; an odd height's last row
+    /// alone, given twice).
+    pub fn rows_of(self, j: usize, height: usize) -> (usize, usize) {
+        match self {
+            Sampling::S422 => (j, j),
+            Sampling::S420 => (2 * j, (2 * j + 1).min(height.saturating_sub(1))),
+        }
+    }
+}
+
+/// The mean of two samples, rounded up: how a pair of 4:2:2 chroma rows makes one 4:2:0 row
+/// (as [`Frame::into_420`] and the GPU's 4:2:0 compositor do).
+#[inline]
+pub fn mean_up(a: u8, b: u8) -> u8 {
+    (a as u16 + b as u16).div_ceil(2) as u8
+}
+
+/// A picture: `cb` and `cr` are `(width + 1) / 2` samples wide, full height (4:2:2), or
+/// half the rows when [`sampling`](Frame::sampling) is 4:2:0 (a program composed so).
 #[derive(Debug, PartialEq)]
 pub struct Frame {
     pub width: usize,
@@ -47,6 +114,8 @@ pub struct Frame {
     pub y: Vec<u8>,
     pub cb: Vec<u8>,
     pub cr: Vec<u8>,
+    /// Its chroma's rows: 4:2:2 (every picture but a program composed in 4:2:0, §S.2a).
+    pub sampling: Sampling,
     /// Coverage, 0 (transparent) to 255 (opaque); `None`: opaque.
     pub a: Option<Vec<u8>>,
     /// A picture that came as coefficients, for the GPU to reconstruct (perf queue 2b),
@@ -208,6 +277,7 @@ impl Clone for Frame {
             cb: copy(&self.cb),
             cr: copy(&self.cr),
             a: self.a.as_ref().map(copy),
+            sampling: self.sampling,
             coefs: self.coefs.clone(),
             gpu: self.gpu.clone(),
         }
@@ -241,8 +311,13 @@ impl Frame {
         width.div_ceil(2)
     }
 
-    /// This picture (its 4:2:2 planes in memory, limited range) as a JPEG at `quality`
-    /// (1–100), by `idn_common::jpeg`; empty for a picture whose planes aren't here.
+    /// The chroma planes' rows: the height, or half of it for a 4:2:0 picture.
+    pub fn chroma_height(&self) -> usize {
+        self.sampling.chroma_height(self.height)
+    }
+
+    /// This picture (its planes in memory, limited range) as a JPEG at `quality` (1–100),
+    /// by `idn_common::jpeg`; empty for a picture whose planes aren't here.
     pub fn jpeg(&self, quality: u8) -> Vec<u8> {
         idn_common::jpeg::encode(
             &idn_common::jpeg::Planes {
@@ -252,21 +327,131 @@ impl Frame {
                 cb: &self.cb,
                 cr: &self.cr,
                 limited: true,
+                sampling: match self.sampling {
+                    Sampling::S422 => idn_common::jpeg::Sampling::S422,
+                    Sampling::S420 => idn_common::jpeg::Sampling::S420,
+                },
             },
             quality,
         )
     }
 
+    /// This picture with 4:2:0 chroma (§S.2a): each pair of chroma rows averaged into one,
+    /// rounded up, as an encoder takes 4:2:2 down to 4:2:0 (`idn-ffmpeg`'s `to_nv12`), so
+    /// the program is the same whichever does it. The last row of an odd height stands
+    /// alone. Alpha and the luma are kept as they are; a 4:2:0 picture comes back as it is.
+    pub fn into_420(self) -> Frame {
+        if self.sampling == Sampling::S420 {
+            return self;
+        }
+        if self.deferred() {
+            return self.pixels().into_420();
+        }
+        let (cw, h) = (Frame::chroma_width(self.width), self.height);
+        let ch = Sampling::S420.chroma_height(h);
+        let halve = |c: &[u8]| -> Vec<u8> {
+            let mut out = Plane::buffer(cw * ch);
+            for (j, row) in out.chunks_exact_mut(cw.max(1)).enumerate().take(ch) {
+                let (r0, r1) = (2 * j, (2 * j + 1).min(h - 1));
+                let (a, b) = (&c[r0 * cw..][..cw], &c[r1 * cw..][..cw]);
+                for ((o, &p), &q) in row.iter_mut().zip(a).zip(b) {
+                    *o = mean_up(p, q);
+                }
+            }
+            out
+        };
+        let mut f = self;
+        if cw == 0 || h == 0 || f.cb.len() < cw * h || f.cr.len() < cw * h {
+            // (Nothing to halve: sizes only, or no picture.)
+            f.sampling = Sampling::S420;
+            return f;
+        }
+        let (cb, cr) = (halve(&f.cb), halve(&f.cr));
+        let old = (
+            std::mem::replace(&mut f.cb, cb),
+            std::mem::replace(&mut f.cr, cr),
+        );
+        for data in [old.0, old.1] {
+            Plane {
+                width: 0,
+                height: 0,
+                data,
+            }
+            .recycle();
+        }
+        f.sampling = Sampling::S420;
+        f
+    }
+
+    /// This picture with 4:2:2 chroma: a 4:2:0 picture's chroma rows each written twice
+    /// (the one up-conversion an output that needs 4:2:2 gets, §S.2a); a 4:2:2 picture
+    /// comes back as it is.
+    pub fn into_422(self) -> Frame {
+        if self.sampling == Sampling::S422 {
+            return self;
+        }
+        let (cw, h) = (Frame::chroma_width(self.width), self.height);
+        let ch = Sampling::S420.chroma_height(h);
+        let mut f = self;
+        if cw == 0 || h == 0 || f.cb.len() < cw * ch || f.cr.len() < cw * ch {
+            f.sampling = Sampling::S422;
+            return f;
+        }
+        let double = |c: &[u8]| -> Vec<u8> {
+            let mut out = Plane::buffer(cw * h);
+            for (r, row) in out.chunks_exact_mut(cw).enumerate().take(h) {
+                row.copy_from_slice(&c[(r / 2) * cw..][..cw]);
+            }
+            out
+        };
+        let (cb, cr) = (double(&f.cb), double(&f.cr));
+        let old = (
+            std::mem::replace(&mut f.cb, cb),
+            std::mem::replace(&mut f.cr, cr),
+        );
+        for data in [old.0, old.1] {
+            Plane {
+                width: 0,
+                height: 0,
+                data,
+            }
+            .recycle();
+        }
+        f.sampling = Sampling::S422;
+        f
+    }
+
+    /// This picture with its chroma laid out as `s` ([`into_420`](Self::into_420) or
+    /// [`into_422`](Self::into_422)); as it is when it already is.
+    pub fn into_sampling(self, s: Sampling) -> Frame {
+        match s {
+            Sampling::S420 => self.into_420(),
+            Sampling::S422 => self.into_422(),
+        }
+    }
+
+    /// Whether its planes hold samples here (not sizes only, not coefficients, not a
+    /// picture kept on the GPU).
+    pub fn has_samples(&self) -> bool {
+        !self.deferred() && self.width > 0 && self.y.len() == self.width * self.height
+    }
+
     /// A picture of one colour, opaque.
     pub fn solid(width: usize, height: usize, c: Ycc) -> Frame {
-        let cw = Frame::chroma_width(width);
+        Frame::solid_as(width, height, c, Sampling::S422)
+    }
+
+    /// A picture of one colour, opaque, its chroma laid out as `s`.
+    pub fn solid_as(width: usize, height: usize, c: Ycc, s: Sampling) -> Frame {
+        let (cw, ch) = (Frame::chroma_width(width), s.chroma_height(height));
         Frame {
             width,
             height,
             y: vec![c.0; width * height],
-            cb: vec![c.1; cw * height],
-            cr: vec![c.2; cw * height],
+            cb: vec![c.1; cw * ch],
+            cr: vec![c.2; cw * ch],
             a: None,
+            sampling: s,
             coefs: None,
             gpu: None,
         }
@@ -284,7 +469,43 @@ impl Frame {
     /// pictures were copied, 7% of a switcher with four 1080p30 inputs); others are
     /// converted and the picture's memory goes back to the decoder.
     pub fn from_owned(p: Picture) -> Frame {
+        Frame::from_owned_as(p, false)
+    }
+
+    /// As [`from_owned`](Self::from_owned); with `keep_420`, a 4:2:0 picture whose planes
+    /// are exactly its size stays 4:2:0, its planes the frame's with no copy (§S.2a: the
+    /// CPU compositor working in 4:2:0 takes it so, its chroma rows never doubled).
+    pub fn from_owned_as(p: Picture, keep_420: bool) -> Frame {
         let (w, h) = (p.width, p.height);
+        if keep_420 && p.coefficients.is_none() && p.fourcc == Fourcc::Shq0 {
+            let (cw, ch) = (Frame::chroma_width(w), Sampling::S420.chroma_height(h));
+            let fits = |pl: &Plane, pw: usize, ph: usize| {
+                pl.width == pw && pl.height == ph && pl.data.len() == pw * ph
+            };
+            if p.planes.len() == 3
+                && fits(&p.planes[0], w, h)
+                && fits(&p.planes[1], cw, ch)
+                && fits(&p.planes[2], cw, ch)
+            {
+                let mut planes = p.planes.into_iter().map(|pl| pl.data);
+                let (y, cb, cr) = (
+                    planes.next().unwrap_or_default(),
+                    planes.next().unwrap_or_default(),
+                    planes.next().unwrap_or_default(),
+                );
+                return Frame {
+                    width: w,
+                    height: h,
+                    y,
+                    cb,
+                    cr,
+                    a: None,
+                    sampling: Sampling::S420,
+                    coefs: None,
+                    gpu: None,
+                };
+            }
+        }
         if let Some(c) = p.coefficients {
             return Frame {
                 width: w,
@@ -293,6 +514,7 @@ impl Frame {
                 cb: Vec::new(),
                 cr: Vec::new(),
                 a: c.fourcc.has_alpha().then(Vec::new),
+                sampling: Sampling::S422,
                 coefs: Some(c),
                 gpu: None,
             };
@@ -325,6 +547,7 @@ impl Frame {
             cb,
             cr,
             a,
+            sampling: Sampling::S422,
             coefs: None,
             gpu: None,
         }
@@ -340,6 +563,14 @@ impl Frame {
                 // 4:2:0: each chroma row serves two picture rows.
                 Fourcc::Shq0 => {
                     let mut out = Vec::with_capacity(cw * h);
+                    // Whole rows copied (each twice), not sample by sample.
+                    if pl.width >= cw && pl.height > 0 && pl.data.len() >= pl.width * pl.height {
+                        for row in 0..h {
+                            let r = (row / 2).min(pl.height - 1);
+                            out.extend_from_slice(&pl.data[r * pl.width..][..cw]);
+                        }
+                        return out;
+                    }
                     for row in 0..h {
                         let r = (row / 2).min(pl.height.saturating_sub(1));
                         out.extend((0..cw).map(|x| sample(pl, x, r)));
@@ -367,6 +598,7 @@ impl Frame {
             cb: chroma(&p.planes[1]),
             cr: chroma(&p.planes[2]),
             a: p.fourcc.has_alpha().then(|| crop(&p.planes[3], w, h)),
+            sampling: Sampling::S422,
             coefs: None,
             gpu: None,
         }
@@ -412,18 +644,19 @@ impl Frame {
             cb: Vec::new(),
             cr: Vec::new(),
             a: None,
+            sampling: Sampling::S422,
             coefs: None,
             gpu: Some(Arc::new(OnGpu { picture, hand })),
         }
     }
 
-    /// The planes as an output sends them (Y, Cb, Cr; the alpha is dropped: the program
-    /// is opaque).
+    /// The planes as an output sends them (Y, Cb, Cr as its [`sampling`](Self::sampling)
+    /// lays them out; the alpha is dropped: the program is opaque).
     pub fn into_planes(mut self) -> Vec<Plane> {
         if self.deferred() {
             return self.pixels().into_planes();
         }
-        let cw = Frame::chroma_width(self.width);
+        let (cw, ch) = (Frame::chroma_width(self.width), self.chroma_height());
         let t = std::mem::take;
         vec![
             Plane {
@@ -433,12 +666,12 @@ impl Frame {
             },
             Plane {
                 width: cw,
-                height: self.height,
+                height: ch,
                 data: t(&mut self.cb),
             },
             Plane {
                 width: cw,
-                height: self.height,
+                height: ch,
                 data: t(&mut self.cr),
             },
         ]
@@ -453,11 +686,11 @@ impl Frame {
     }
 
     /// This picture fitted into `width` × `height`: scaled keeping its aspect, centred,
-    /// the rest black (transparent when it has alpha). The same picture when it fits
-    /// exactly.
+    /// the rest black (transparent when it has alpha), always 4:2:2. The same picture when
+    /// it fits exactly.
     pub fn fitted(&self, width: usize, height: usize) -> Frame {
         if (self.width, self.height) == (width, height) {
-            return self.pixels();
+            return self.pixels().into_422();
         }
         let s = (width as f64 / self.width.max(1) as f64)
             .min(height as f64 / self.height.max(1) as f64);
@@ -476,8 +709,19 @@ impl Frame {
         out
     }
 
+    /// As [`fitted`](Self::fitted), its chroma laid out as `s` (§S.2a). Scaled, the
+    /// picture is fitted at 4:2:2 and each pair of chroma rows averaged, as the GPU's
+    /// 4:2:0 compositor makes a scaled layer; at its own size it is only converted (a
+    /// 4:2:0 picture for a 4:2:0 compositor: copied as it is).
+    pub fn fitted_as(&self, width: usize, height: usize, s: Sampling) -> Frame {
+        if (self.width, self.height) == (width, height) {
+            return self.pixels().into_sampling(s);
+        }
+        self.fitted(width, height).into_sampling(s)
+    }
+
     /// The part `crop` (x0, y0, x1, y1 as fractions of the picture) scaled to exactly
-    /// `width` × `height`, bilinear (8-bit weights, rows in parallel).
+    /// `width` × `height`, bilinear (8-bit weights, rows in parallel), as 4:2:2.
     pub fn scaled(&self, crop: (f64, f64, f64, f64), width: usize, height: usize) -> Frame {
         #[cfg(feature = "gpu")]
         if let Some(g) = &self.gpu
@@ -508,12 +752,13 @@ impl Frame {
         let cw = Frame::chroma_width(width);
         let scw = Frame::chroma_width(self.width);
         // Each plane on the library's worker pool, in bands (threads started for each
-        // plane and band cost more than the scaling).
-        let (w, h) = (self.width, self.height);
+        // plane and band cost more than the scaling). A 4:2:0 picture's chroma is scaled
+        // from its own rows: the result is 4:2:2 either way.
+        let (w, h, ch) = (self.width, self.height, self.chroma_height());
         let mut planes = vec![
             (&self.y[..], w, h, width, height),
-            (&self.cb[..], scw, h, cw, height),
-            (&self.cr[..], scw, h, cw, height),
+            (&self.cb[..], scw, ch, cw, height),
+            (&self.cr[..], scw, ch, cw, height),
         ];
         if let Some(a) = &self.a {
             planes.push((&a[..], w, h, width, height));
@@ -532,32 +777,59 @@ impl Frame {
             cb,
             cr,
             a,
+            sampling: Sampling::S422,
             coefs: None,
             gpu: None,
         }
     }
 
-    /// Copies `src` into this picture with its top left at (`x`, `y`) (`x` even),
-    /// clipped; alpha too, where both have it.
+    /// Copies `src` into this picture with its top left at (`x`, `y`) (`x` even), clipped;
+    /// alpha too, where both have it. Either may be 4:2:0 (§S.2a): each chroma row of this
+    /// picture takes `src`'s for the picture rows it serves, and a 4:2:0 row only half
+    /// covered (an odd `y`, or `src`'s rows differing) the mean of its two rows, rounded
+    /// up, as [`into_420`](Self::into_420) of the 4:2:2 paste.
     pub fn paste(&mut self, src: &Frame, x: usize, y: usize) {
         if src.deferred() {
             return self.paste(&src.pixels(), x, y);
         }
-        let (cw, scw) = (
-            Frame::chroma_width(self.width),
-            Frame::chroma_width(src.width),
-        );
-        for row in 0..src.height.min(self.height.saturating_sub(y)) {
-            let n = src.width.min(self.width.saturating_sub(x));
+        let rows = src.height.min(self.height.saturating_sub(y));
+        let n = src.width.min(self.width.saturating_sub(x));
+        if rows == 0 || n == 0 {
+            return;
+        }
+        for row in 0..rows {
             let (d, s) = ((y + row) * self.width + x, row * src.width);
             self.y[d..d + n].copy_from_slice(&src.y[s..s + n]);
             if let (Some(da), Some(sa)) = (self.a.as_mut(), src.a.as_ref()) {
                 da[d..d + n].copy_from_slice(&sa[s..s + n]);
             }
-            let cn = scw.min(cw.saturating_sub(x / 2));
-            let (dc, sc) = ((y + row) * cw + x / 2, row * scw);
-            self.cb[dc..dc + cn].copy_from_slice(&src.cb[sc..sc + cn]);
-            self.cr[dc..dc + cn].copy_from_slice(&src.cr[sc..sc + cn]);
+        }
+        let (cw, scw) = (
+            Frame::chroma_width(self.width),
+            Frame::chroma_width(src.width),
+        );
+        let cn = scw.min(cw.saturating_sub(x / 2));
+        let (h, mine, theirs) = (self.height, self.sampling, src.sampling);
+        // `src`'s chroma row (its start) for picture row `k` of this one, where it covers it.
+        let from = |k: usize| (k >= y && k < y + rows).then(|| theirs.chroma_row(k - y) * scw);
+        for j in mine.chroma_row(y)..=mine.chroma_row(y + rows - 1) {
+            let (k0, k1) = mine.rows_of(j, h);
+            let d = j * cw + x / 2;
+            for (dst, s) in [(&mut self.cb, &src.cb), (&mut self.cr, &src.cr)] {
+                match (from(k0), from(k1)) {
+                    (Some(a), Some(b)) if a == b => {
+                        dst[d..d + cn].copy_from_slice(&s[a..a + cn]);
+                    }
+                    (a, b) => {
+                        for i in 0..cn {
+                            let keep = dst[d + i];
+                            let p = a.map_or(keep, |a| s[a + i]);
+                            let q = b.map_or(keep, |b| s[b + i]);
+                            dst[d + i] = mean_up(p, q);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -574,15 +846,80 @@ fn crop(p: &Plane, w: usize, h: usize) -> Vec<u8> {
         return p.data.clone();
     }
     let mut out = Vec::with_capacity(w * h);
+    // A plane wide enough: whole rows (the last repeated below it), not sample by sample.
+    if p.width >= w && p.height > 0 && p.data.len() >= p.width * p.height {
+        for y in 0..h {
+            out.extend_from_slice(&p.data[y.min(p.height - 1) * p.width..][..w]);
+        }
+        return out;
+    }
     for y in 0..h {
         out.extend((0..w).map(|x| sample(p, x, y)));
     }
     out
 }
 
+/// A 4:2:2 test picture with something different in each sample (seeded by `seed`): luma by
+/// pixel; chroma by column and by pair of rows, each pair alike as a 4:2:0 picture written
+/// up is, or by column only (`flat`: alike all the way down, so scaling it from its own
+/// rows or from their 4:2:0 half is the same).
+#[cfg(test)]
+pub(crate) fn varied(w: usize, h: usize, seed: usize, flat: bool) -> Frame {
+    let mut f = Frame::black(w, h);
+    let cw = Frame::chroma_width(w);
+    for r in 0..h {
+        for x in 0..w {
+            f.y[r * w + x] = (16 + (x * 7 + r * 13 + seed * 31) % 220) as u8;
+        }
+        let rr = if flat { 0 } else { r / 2 };
+        for c in 0..cw {
+            f.cb[r * cw + c] = (16 + (c * 11 + rr * 5 + seed * 17) % 225) as u8;
+            f.cr[r * cw + c] = (16 + (c * 3 + rr * 19 + seed * 7) % 225) as u8;
+        }
+    }
+    f
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 1080p 4:2:0 picture into the compositor's 4:2:2 (the CPU path's cost per input
+    /// picture). `cargo test -p idn-switcher --release from_picture_420_speed -- --nocapture`
+    #[test]
+    fn from_picture_420_speed() {
+        let (w, h) = (1920usize, 1080usize);
+        let (cw, ch) = (w / 2, h / 2);
+        let plane = |pw: usize, ph: usize| Plane {
+            width: pw,
+            height: ph,
+            data: (0..pw * ph).map(|i| (i % 251) as u8).collect(),
+        };
+        let p = Picture {
+            fourcc: Fourcc::Shq0,
+            width: w,
+            height: h,
+            format: idn_open_protocol::shq::Format::New,
+            quality: 100,
+            short_dc: false,
+            high_precision: false,
+            planes: vec![plane(w, h), plane(cw, ch), plane(cw, ch)],
+            precise: None,
+            coefficients: None,
+        };
+        let n = 30;
+        let t = std::time::Instant::now();
+        let mut f = Frame::from_picture(&p);
+        for _ in 1..n {
+            f = Frame::from_picture(&p);
+        }
+        let ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        eprintln!("4:2:0 → 4:2:2, 1080p: {ms:.2} ms a picture");
+        // Each chroma row twice.
+        assert_eq!(f.cb.len(), cw * h);
+        assert_eq!(&f.cb[..cw], &f.cb[cw..2 * cw]);
+        assert_eq!(&f.cb[..cw], &p.planes[1].data[..cw]);
+    }
 
     /// A picture as a JPEG: well formed, smaller than its samples; odd sizes too.
     #[test]
@@ -644,5 +981,155 @@ mod tests {
         assert!(right.y[8 * 64 + 4..8 * 64 + 60].iter().all(|&v| v == 16));
         let left = f.scaled((0.0, 0.0, 0.5, 1.0), 16, 8);
         assert!(left.y.iter().all(|&v| v == 235));
+    }
+
+    /// A 6 × 5 picture whose chroma rows differ: row r holds 10 r + x (Cb), 200 − r (Cr).
+    fn rows_420_test(w: usize, h: usize) -> Frame {
+        let mut f = Frame::black(w, h);
+        let cw = Frame::chroma_width(w);
+        for r in 0..h {
+            for x in 0..cw {
+                f.cb[r * cw + x] = (10 * r + x) as u8;
+                f.cr[r * cw + x] = (200 - r) as u8;
+            }
+        }
+        f
+    }
+
+    /// Down to 4:2:0 (§S.2a): each pair of chroma rows averaged, rounded up as the
+    /// encoders' down step does; an odd height's last row alone; the luma kept.
+    #[test]
+    fn into_420_averages_row_pairs() {
+        let (w, h) = (6, 5);
+        let f = rows_420_test(w, h);
+        let y = f.y.clone();
+        let g = f.into_420();
+        assert_eq!(g.sampling, Sampling::S420);
+        assert_eq!(g.chroma_height(), 3);
+        assert_eq!((g.cb.len(), g.cr.len()), (3 * 3, 3 * 3));
+        assert_eq!(g.y, y);
+        // Rows 0 and 1: (x + 10 + x) / 2 rounded up = x + 5; rows 2 and 3: x + 25.
+        assert_eq!(&g.cb[..3], &[5, 6, 7]);
+        assert_eq!(&g.cb[3..6], &[25, 26, 27]);
+        // Row 4 alone.
+        assert_eq!(&g.cb[6..], &[40, 41, 42]);
+        // 200 and 199: 199.5 up to 200.
+        assert_eq!(g.cr[0], 200);
+        // Already 4:2:0: as it is.
+        assert_eq!(g.clone().into_420(), g);
+    }
+
+    /// Up to 4:2:2: each 4:2:0 chroma row written twice; down again it is the same
+    /// picture (a 4:2:0 picture loses nothing through the round trip).
+    #[test]
+    fn into_422_doubles_rows_and_round_trips() {
+        let (w, h) = (6, 5);
+        let small = rows_420_test(w, h).into_420();
+        let big = small.clone().into_422();
+        assert_eq!(big.sampling, Sampling::S422);
+        assert_eq!(big.chroma_height(), h);
+        let cw = 3;
+        for r in 0..h {
+            assert_eq!(
+                &big.cb[r * cw..][..cw],
+                &small.cb[(r / 2) * cw..][..cw],
+                "row {r}"
+            );
+        }
+        assert_eq!(big.clone().into_420(), small);
+        // Already 4:2:2: as it is.
+        assert_eq!(big.clone().into_422(), big);
+        // The planes as sent: half the chroma rows.
+        let planes = small.into_planes();
+        assert_eq!((planes[1].width, planes[1].height), (cw, 3));
+        assert_eq!(planes[2].data.len(), cw * 3);
+    }
+
+    /// A 4:2:0 picture fitted or scaled (the multiview's program tile) comes out 4:2:2: at
+    /// its own size exactly its 4:2:2 version; scaled, the luma the same and the chroma
+    /// (interpolated from its own rows) within a row pair's step of it.
+    #[test]
+    fn a_420_picture_fits_and_scales_as_422() {
+        let (w, h) = (64, 36);
+        let mut f = Frame::black(w, h);
+        let cw = Frame::chroma_width(w);
+        // A smooth slope, the same in each pair of rows (a 4:2:0 picture's 4:2:2 form).
+        for r in 0..h {
+            for x in 0..cw {
+                f.cb[r * cw + x] = (16 + x * 3 + (r / 2) * 5) as u8;
+            }
+        }
+        let small = f.clone().into_420();
+        let same = small.fitted(w, h);
+        assert_eq!(same.sampling, Sampling::S422);
+        assert_eq!(same, f);
+        let near = |a: &Frame, b: &Frame| {
+            assert_eq!(a.sampling, Sampling::S422);
+            assert_eq!(
+                (a.width, a.height, a.cb.len()),
+                (b.width, b.height, b.cb.len())
+            );
+            assert_eq!(a.y, b.y);
+            let d = a.cb.iter().zip(&b.cb).map(|(p, q)| p.abs_diff(*q)).max();
+            assert!(d.unwrap_or(0) <= 5, "chroma off by {d:?}");
+        };
+        near(&small.fitted(32, 18), &f.fitted(32, 18));
+        near(
+            &small.scaled((0.25, 0.25, 0.75, 0.75), 32, 18),
+            &f.scaled((0.25, 0.25, 0.75, 0.75), 32, 18),
+        );
+    }
+
+    /// §S.2a: pasted into a 4:2:0 picture (at an odd row too, and clipped), the same as the
+    /// 4:2:2 paste averaged down; a 4:2:0 picture pasted into a 4:2:2 one, as its 4:2:2
+    /// form is; into a 4:2:0 one at an even row, its own rows copied.
+    #[test]
+    fn a_paste_in_420_is_the_422_one_averaged_down() {
+        let (w, h) = (64, 35);
+        let dst = varied(w, h, 1, false);
+        let mut src = varied(30, 15, 2, false);
+        // Rows that differ in a pair (a 4:2:2 picture of its own).
+        let scw = Frame::chroma_width(30);
+        for r in (1..15).step_by(2) {
+            src.cb[r * scw..(r + 1) * scw]
+                .iter_mut()
+                .for_each(|v| *v = v.wrapping_add(9));
+        }
+        for (x, y) in [(0, 0), (10, 7), (40, 30), (2, 1)] {
+            let mut want = dst.clone();
+            want.paste(&src, x, y);
+            let mut got = dst.clone().into_420();
+            got.paste(&src, x, y);
+            assert_eq!(got, want.into_420(), "at ({x}, {y})");
+        }
+        let small = varied(30, 15, 3, false).into_420();
+        for (x, y) in [(4, 6), (10, 7)] {
+            let mut want = dst.clone();
+            want.paste(&small.clone().into_422(), x, y);
+            let mut got = dst.clone();
+            got.paste(&small, x, y);
+            assert_eq!(got, want, "4:2:0 into 4:2:2 at ({x}, {y})");
+            let mut got = dst.clone().into_420();
+            got.paste(&small, x, y);
+            assert_eq!(got, want.into_420(), "4:2:0 into 4:2:0 at ({x}, {y})");
+        }
+    }
+
+    /// Fitted in 4:2:0 (§S.2a): at its own size, a picture converted; scaled, fitted at
+    /// 4:2:2 and averaged down (as the GPU makes a scaled layer).
+    #[test]
+    fn fitted_as_420() {
+        let f = varied(64, 36, 4, false);
+        let g = f.fitted_as(64, 36, Sampling::S420);
+        assert_eq!(g, f.clone().into_420());
+        assert_eq!(g.fitted_as(64, 36, Sampling::S420), g);
+        assert_eq!(
+            f.fitted_as(40, 30, Sampling::S420),
+            f.fitted(40, 30).into_420()
+        );
+        assert_eq!(
+            Frame::solid_as(8, 5, Ycc::BLACK, Sampling::S420),
+            Frame::black(8, 5).into_420()
+        );
     }
 }

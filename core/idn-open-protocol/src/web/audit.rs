@@ -165,6 +165,11 @@ pub trait Sink: Send + Sync {
     fn write(&self, line: &Value) -> bool;
     /// The newest `n` lines, newest first; `None`: not there (the file is read instead).
     fn newest(&self, n: usize) -> Option<Vec<Value>>;
+    /// The newest `n` lines numbered after `after` (each line's `seq`), newest first;
+    /// `None`: not there. By default only `after` 0 is answered, as [`newest`](Self::newest).
+    fn newest_after(&self, after: u64, n: usize) -> Option<Vec<Value>> {
+        if after == 0 { self.newest(n) } else { None }
+    }
 }
 
 struct Pending {
@@ -398,6 +403,20 @@ impl Audit {
             .collect()
     }
 
+    /// The newest `n` lines numbered after `after`, newest first: the sink's (its lines
+    /// carry their `seq`); without a sink, or one that doesn't number them, `after` 0 is
+    /// [`newest`](Self::newest) and any other gives none (the file's lines have no
+    /// numbers).
+    pub fn newest_after(&self, after: u64, n: usize) -> Vec<Value> {
+        if after == 0 {
+            return self.newest(n);
+        }
+        self.flush();
+        let sink = self.sink.lock_ok().clone();
+        sink.and_then(|s| s.newest_after(after, n))
+            .unwrap_or_default()
+    }
+
     /// The place of the newest line written (for [`since`](Self::since)).
     pub fn seq(&self) -> u64 {
         self.inner.lock_ok().seq
@@ -575,7 +594,14 @@ mod tests {
         let t = Arc::new(Table::default());
         a.set_sink(t.clone());
         assert!(a.has_sink());
-        a.write("sam", "10.0.0.5", "", "route", &json!({"password": "x"}), None);
+        a.write(
+            "sam",
+            "10.0.0.5",
+            "",
+            "route",
+            &json!({"password": "x"}),
+            None,
+        );
         a.write_line(json!({
             "user": "dispatch",
             "machine": "batch-1",

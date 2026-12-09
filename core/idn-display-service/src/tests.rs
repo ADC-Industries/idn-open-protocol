@@ -2,7 +2,7 @@
 //! screens' processes (what they were sent, what they say).
 
 use super::*;
-use crate::proto::{Showing, Stats};
+use idn_display_proto::proto::{Showing, Stats};
 use idn_open_protocol::trust::pki::KeyFile;
 use idn_open_protocol::trust::token::{self, Claims, Scope};
 use idn_open_protocol::web::{Request, SiteKeys, TokenCheck};
@@ -94,12 +94,12 @@ fn screen(name: &str, x: i32) -> ScreenInfo {
         x,
         y: 0,
         modes: vec![
-            crate::proto::ScreenMode {
+            idn_display_proto::proto::ScreenMode {
                 width: 1920,
                 height: 1080,
                 refresh_hz: 60.0,
             },
-            crate::proto::ScreenMode {
+            idn_display_proto::proto::ScreenMode {
                 width: 1280,
                 height: 720,
                 refresh_hz: 60.0,

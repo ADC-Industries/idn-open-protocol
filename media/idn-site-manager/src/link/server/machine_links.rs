@@ -574,6 +574,56 @@ impl SiteManager {
     }
 }
 
+/// The link's side of the machines for the site's commands (`crate::machine_ops`): a
+/// Site Manager that may have stopped, and the runtime its requests run on.
+struct LinkCommands {
+    sm: WeakSiteManager,
+    rt: tokio::runtime::Handle,
+}
+
+impl crate::machine_ops::LinkSide for LinkCommands {
+    fn online(&self, fp: &str) -> bool {
+        self.sm
+            .upgrade()
+            .is_some_and(|sm| sm.0.online.lock_ok().contains_key(fp))
+    }
+
+    fn request(
+        &self,
+        fp: &str,
+        kind: &str,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> io::Result<(u8, Vec<u8>)> {
+        let sm = self.sm.upgrade().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "the link isn't running")
+        })?;
+        // (From a thread outside the runtime: the LAN API's, or a blocking task.)
+        self.rt.block_on(sm.command(fp, kind, payload, timeout))
+    }
+}
+
+impl SiteManager {
+    /// The link's side of the machines for the site's commands (`crate::machine_ops`):
+    /// who it reaches now, and a request to one, waited for on a thread outside the
+    /// link's runtime.
+    pub(crate) fn link_side(&self) -> Arc<dyn crate::machine_ops::LinkSide> {
+        Arc::new(LinkCommands {
+            sm: self.downgrade(),
+            rt: self.0.rt.clone(),
+        })
+    }
+
+    /// The ways to the site's machines for a command (`crate::machine_ops`): the site
+    /// authority's trust connections and this link.
+    pub(crate) fn ways(&self) -> crate::machine_ops::Ways<'_> {
+        crate::machine_ops::Ways {
+            authority: &self.0.authority,
+            link: Some(self.link_side()),
+        }
+    }
+}
+
 // ---- moving WebSocket links to QUIC (idn-link.md §L.4.4)
 
 impl SiteManager {

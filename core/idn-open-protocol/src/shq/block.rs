@@ -233,6 +233,7 @@ pub(super) fn stream_into(dst: &mut [u8], src: &[u8]) {
         0
     };
     dst[..head].copy_from_slice(&src[..head]);
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut i = head;
     #[cfg(target_arch = "x86_64")]
     // SAFETY: SSE2 is part of x86-64; stores go to 16-byte-aligned addresses in bounds.

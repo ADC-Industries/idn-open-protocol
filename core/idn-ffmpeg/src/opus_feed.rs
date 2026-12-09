@@ -83,7 +83,13 @@ impl To48k {
     /// `ch` at `rate` as stereo at 48 kHz.
     #[cfg(any(feature = "whep", feature = "voice"))]
     pub(crate) fn stereo(&mut self, ch: &[Vec<f32>], rate: u32) -> Vec<Vec<f32>> {
-        self.convert(&stereo(ch), rate).0
+        let two = stereo(ch);
+        // At 48 kHz (the usual case) the two channels as they are: not copied again.
+        if rate == 48_000 || rate == 0 || two.is_empty() || two.iter().any(|c| c.is_empty()) {
+            self.conv = None;
+            return two;
+        }
+        self.convert(&two, rate).0
     }
 
     /// The filter let go (the sound starts again: what it held must not come out ahead).
@@ -159,7 +165,14 @@ mod feed {
         pub(crate) fn sound(&mut self, ev: &InputEvent) -> io::Result<Vec<Vec<f32>>> {
             match ev {
                 InputEvent::Audio(a) => {
-                    let ch = a.channels.get(self.first..).unwrap_or_default();
+                    // The sender sent only the channels asked for (`first` and the next):
+                    // they start the block; else the block is all of the source's.
+                    let from = if a.source_channels().is_some() {
+                        0
+                    } else {
+                        self.first
+                    };
+                    let ch = a.channels.get(from..).unwrap_or_default();
                     Ok(self.to48.stereo(ch, a.header.sample_rate))
                 }
                 InputEvent::CompressedAudio(c) => {

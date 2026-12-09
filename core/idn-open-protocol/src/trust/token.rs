@@ -478,6 +478,9 @@ pub fn not_before(opts: &SiteOptions, fp: &str, user: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
+mod guards;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

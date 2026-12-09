@@ -75,8 +75,11 @@ fn a_slideshow_moves_on() {
         ..Default::default()
     })
     .unwrap();
-    // "Pictures" whose name is their luma; a smaller one, fitted.
-    sw.set_picture_loader(Arc::new(|p: &str| {
+    // "Pictures" whose name is their luma; a smaller one, fitted. Each read counted.
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let r = reads.clone();
+    sw.set_picture_loader(Arc::new(move |p: &str| {
+        r.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let y: u8 = p.parse().map_err(|_| "not a picture".to_string())?;
         Ok(Frame::solid(W / 2, H / 2, Ycc(y, 128, 128)))
     }));
@@ -119,6 +122,8 @@ fn a_slideshow_moves_on() {
     wait(100, "the next, by hand");
     sw.slideshow(show, SlideAction::Goto(0)).unwrap();
     wait(50, "back to the first");
+    // Each picture read once at most: shown again from the fitted ones kept.
+    assert!(reads.load(std::sync::atomic::Ordering::Relaxed) <= 3);
     assert!(sw.slideshow(show, SlideAction::Goto(9)).is_err());
     // Playing: through the pictures to the end, where the trigger cuts to the camera.
     sw.slideshow(show, SlideAction::Play).unwrap();

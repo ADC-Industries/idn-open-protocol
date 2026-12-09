@@ -3,7 +3,7 @@
 //! (spec/extensions/idn-node.md §N.11): devices join, and the operator approves, denies and
 //! revokes them in the Site Manager's web panel or with commands typed on the console.
 //!
-//! Options: `idn-discovery-server --help`.
+//! Options: `idn discovery-server --help` (the `idn-site-manager` program takes the same).
 
 use crate::typed::SiteCommand;
 use idn_open_protocol::trust::OptionScope;
@@ -11,9 +11,10 @@ use std::io::BufRead;
 use std::sync::mpsc;
 use std::time::Duration;
 
-const USAGE: &str = "usage: idn-discovery-server [--port P] [--trust-dir DIR [--passphrase TEXT | env IDN_PASSPHRASE]\n\
+const USAGE: &str = "usage: idn discovery-server [--port P] [--trust-dir DIR [--passphrase TEXT | env IDN_PASSPHRASE]\n\
     \x20                   [--panel-port N | --no-panel] [--panel-password-file FILE] [--no-announce]\n\
     \x20                   [--restore BACKUP] [--setup]]\n\
+    \x20                  (the idn-site-manager program takes the same options and is always a Site Manager)\n\
     \x20 --trust-dir DIR   be the site authority and IDN Site Manager (site CA and device list kept in DIR)\n\
     \x20 --site-manager    the same, in IDN_SITE_MANAGER_DIR (the IDN Node's: how its service runs it),\n\
     \x20                   else \"site-manager\" in the state folder\n\
@@ -36,7 +37,7 @@ const USAGE: &str = "usage: idn-discovery-server [--port P] [--trust-dir DIR [--
     \x20 pairing [SECONDS]  open the pairing window (default 120)   close     close it\n\
     \x20 pending            list join requests with their codes      devices   list enrolled devices\n\
     \x20 approve ID | deny ID | revoke FINGERPRINT | clear FINGERPRINT (allow a denied/revoked device again)\n\
-    \x20 options            list the site's options (E.20)\n\
+    \x20 options            list the site's options (E.20)   settings  everything the site sets, by scope\n\
     \x20 set KEY VALUE [device FP | output NAME | input NAME]   unset KEY [same scope]\n\
     \x20 panel-password TEXT   set the Site Manager's site password (at least 8 characters)\n\
     \x20 backup FILE        a backup of the site (its keys, devices, options), its passphrase\n\
@@ -266,7 +267,19 @@ fn run(standalone: bool) -> std::io::Result<()> {
                  instead (it makes the site CA in the database at its first start)",
             ));
         }
-        crate::host::open_authority(&dir, passphrase, restored, None, &|line| println!("{line}"))?;
+        // The site's options in its one settings store (§SM.5.4), as at a start: a staged
+        // backup put in place first (it holds the store's file).
+        std::fs::create_dir_all(&dir)?;
+        let mut restored = restored;
+        if idn_open_protocol::backup::apply_staged(&dir)? {
+            println!("restored the backup the panel staged");
+            restored = true;
+        }
+        let store = idn_store::Store::open_redb(&dir.join("site.redb"))?;
+        let settings = crate::site_settings::SiteSettings::open(&store)?;
+        crate::host::open_authority(&dir, passphrase, restored, None, &settings, &|line| {
+            println!("{line}")
+        })?;
         if let Some(p) = crate::env_site_password() {
             crate::set_password(&dir, &p)?;
             println!("site password set");
@@ -389,9 +402,9 @@ fn run(standalone: bool) -> std::io::Result<()> {
                     fingerprint: (*fp).to_owned(),
                 },
             ),
-            // Site-wide options (§E.20): set KEY VALUE [device FP | output NAME | input NAME]
-            ["options"] => {
-                let o = a.options();
+            // Site-wide options (§E.20): set KEY VALUE [device FP | output NAME | input NAME],
+            // kept in the site's one settings store (§SM.5.4).
+            ["options"] => site.settings().options().map(|o| {
                 println!("  version {}", o.version);
                 for (scope, k, v) in o.entries() {
                     let where_ = match scope {
@@ -402,8 +415,18 @@ fn run(standalone: bool) -> std::io::Result<()> {
                     };
                     println!("  {where_}: {k} = {v}");
                 }
-                Ok(())
-            }
+            }),
+            // Everything the site sets for its machines, by scope (§SM.5.4): the options,
+            // the module files (by name) and the templates (by name).
+            ["settings"] => site.settings().entries().map(|all| {
+                for e in all {
+                    let shown = match e.kind {
+                        crate::site_settings::Kind::Option => format!("{} = {}", e.name, e.value),
+                        _ => e.name.clone(),
+                    };
+                    println!("  {} {}: {shown}", e.kind.name(), e.scope.text());
+                }
+            }),
             // "Require encryption" blocks every NDI device: repeated with `confirm` to apply.
             ["set", "secure.require", "true", rest @ ..] if rest.last() != Some(&"confirm") => {
                 println!(
@@ -488,4 +511,24 @@ fn as_admin(site: &crate::host::Handle, c: &SiteCommand) -> std::io::Result<()> 
             e
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use idn_common::ports;
+
+    /// The usage names the command as it is typed (`idn discovery-server`) and the ports
+    /// the port list gives (idn-ports.md P.2, P.5).
+    #[test]
+    fn the_usage_names_the_command_and_its_ports() {
+        let usage = super::USAGE;
+        assert!(usage.starts_with("usage: idn discovery-server "));
+        assert!(!usage.contains("idn-discovery-server"));
+        assert!(usage.contains(&format!("default {})", ports::SITE_MANAGER)));
+        assert!(usage.contains(&format!("0.0.0.0:{}", ports::SITE_MANAGER_HTTP)));
+        assert_eq!(
+            crate::config::DEFAULT_HTTP,
+            format!("0.0.0.0:{}", ports::SITE_MANAGER_HTTP)
+        );
+    }
 }

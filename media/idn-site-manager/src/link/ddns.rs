@@ -913,7 +913,7 @@ pub(crate) async fn run(
         ..Default::default()
     });
     let mut said: Option<String> = None;
-    let mut retry = RETRY_FIRST;
+    let mut retry = idn_common::backoff::Backoff::new(RETRY_FIRST, RETRY_MAX);
     loop {
         let servers = stun();
         let ip = stun_v4(&servers).await;
@@ -960,7 +960,7 @@ pub(crate) async fn run(
                     }
                     st.error = None;
                     said = None;
-                    retry = RETRY_FIRST;
+                    retry.reset();
                     s.check
                 }
                 Outcome::Stop(why) | Outcome::Wait(_, why) | Outcome::Fail(why) => {
@@ -977,11 +977,7 @@ pub(crate) async fn run(
                             return;
                         }
                         Outcome::Wait(d, _) => *d,
-                        _ => {
-                            let w = retry;
-                            retry = (retry * 2).min(RETRY_MAX);
-                            w
-                        }
+                        _ => retry.next(),
                     }
                 }
             }

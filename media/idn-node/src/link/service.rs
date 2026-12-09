@@ -259,6 +259,11 @@ fn start_now(
         name: machine_name(state, name),
         version: env!("CARGO_PKG_VERSION").into(),
         sites: Some(sites.clone()),
+        settings: Some(crate::link::modules::load(state).settings),
+        carrier: Some({
+            let state = state.to_owned();
+            Arc::new(move || crate::update::managed_by(&state).map(|m| m.product))
+        }),
     })?;
     // The local MQTT endpoint first, before the modules: a message the Site Manager kept
     // while the Node was stopped comes as soon as the link connects and waits for it, and
@@ -278,11 +283,12 @@ fn start_now(
                 node.no_downlink();
                 say(&format!(
                     "no local MQTT endpoint: {} ({e}). Another program has the port (a Site \
-                 Manager on this machine?): set [mqtt] loopback = \"127.0.0.1:1885\" in \
+                 Manager on this machine?): set [mqtt] loopback = \"127.0.0.1:{}\" in \
                  node.toml, or turn the module off",
                     mqtt.loopback
                         .as_deref()
-                        .unwrap_or(crate::link::bridge::default_loopback(state))
+                        .unwrap_or(crate::link::bridge::default_loopback(state)),
+                    idn_common::ports::NODE_MQTT_LOOPBACK,
                 ))
             }
         }
@@ -296,7 +302,14 @@ fn start_now(
     sup.remote().set_interactive(interactive(service));
     // Remote support over the trust connection too, for a machine with no link
     // (idn-site-manager.md §SM.10.7).
-    sites.set_remote_support(Arc::downgrade(sup.remote()));
+    let remote: Arc<dyn std::any::Any + Send + Sync> = sup.remote().clone();
+    sites.set_remote_support(Arc::downgrade(&remote));
+    // The site's settings over the trust connection too, for a machine its Site Manager
+    // doesn't reach by the link now: taken as the link's are (idn-site-manager.md §SM.5.3).
+    sites.set_pushed_settings({
+        let node = node.clone();
+        Arc::new(move |cfg: serde_json::Value| node.take_settings(cfg))
+    });
     let Some(listen) = listen else {
         // A hosted Node (idn-link.md §L.9.1): the program hosting it takes the commands,
         // once it asks for them ("unknown" until then).

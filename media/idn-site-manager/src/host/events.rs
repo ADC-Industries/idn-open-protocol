@@ -122,8 +122,12 @@ fn send_link_urls(a: &Authority, fp: &str, urls: String) {
                     .iter()
                     .any(|d| d.fingerprint == fp && d.online && !d.revoked);
                 if online
-                    && a.set_node(&fp, &[("link_urls", urls.as_str())], Duration::from_secs(10))
-                        .is_ok()
+                    && a.set_node(
+                        &fp,
+                        &[("link_urls", urls.as_str())],
+                        Duration::from_secs(10),
+                    )
+                    .is_ok()
                 {
                     return;
                 }
@@ -146,7 +150,7 @@ pub(super) fn online_now(a: &Authority) -> std::collections::BTreeMap<String, (S
 /// roll-up's `offline` say it there).
 pub(super) fn online_events(
     a: &Authority,
-    ev: &idn_open_protocol::web::problems::Events,
+    ev: &crate::journal::Journal,
     was: &mut std::collections::BTreeMap<String, (String, bool)>,
 ) {
     use idn_open_protocol::web::problems::event;
@@ -175,7 +179,7 @@ pub(super) fn online_events(
 /// log, for a join denied or refused, a device revoked, a join code burned or tried wrong;
 /// join requests, joins and codes used are the log's lines already).
 pub(super) fn typed_event(
-    ev: &idn_open_protocol::web::problems::Events,
+    ev: &crate::journal::Journal,
     p: Option<&crate::SiteManagerPanel>,
     e: &AuthorityEvent,
 ) {
@@ -255,7 +259,7 @@ pub(super) fn typed_event(
 
 /// The typed events that go to the log too.
 pub(super) fn typed_problem(
-    ev: &idn_open_protocol::web::problems::Events,
+    ev: &crate::journal::Journal,
     p: Option<&crate::SiteManagerPanel>,
     e: &AuthorityEvent,
 ) {

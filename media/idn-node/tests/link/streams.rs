@@ -1,8 +1,9 @@
-//! Live streams over the link (idn-link.md §L.9.3, §L.9.4 test 3), on the WebSocket link:
+//! Live streams over the link (idn-link.md §L.9.3, §L.9.4 tests 3 and 4), on the WebSocket link:
 //! a TCP server behind a site service reached through a Node forward, a service refused
 //! for the machine's tags, the stream cap, a site service served in-process, a machine's
-//! service the application opens (in-process and over the API's WebSocket), and a stream
-//! relayed from one machine to another.
+//! service the application opens (in-process and over the API's WebSocket), a stream
+//! relayed from one machine to another, and a machine's display API forwarded over
+//! HTTP with a site token checked by the keys its link gave (§L.4.8, §L.9.5).
 
 use crate::common;
 use common::{dir, free_tcp, wait};
@@ -47,7 +48,9 @@ impl Hub {
         let sm = rt.block_on(SiteManager::start(cfg)).unwrap();
         let router = sm.router("test-key".into());
         rt.spawn(async move {
-            let l = tokio::net::TcpListener::bind(("127.0.0.1", http)).await.unwrap();
+            let l = tokio::net::TcpListener::bind(("127.0.0.1", http))
+                .await
+                .unwrap();
             axum::serve(
                 l,
                 router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -71,6 +74,8 @@ impl Hub {
             name: name.into(),
             version: "test".into(),
             sites: None,
+            settings: None,
+            carrier: None,
         })
         .unwrap();
         n.enrol(&token).unwrap();
@@ -177,9 +182,13 @@ fn site_services_through_a_forward_with_tags_and_the_cap() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
 
     // Opened directly; one in-process.
-    let mut st = runtime().block_on(n.open_stream("app.api", Class::Normal)).unwrap();
+    let mut st = runtime()
+        .block_on(n.open_stream("app.api", Class::Normal))
+        .unwrap();
     echoes(&mut st, b"hello");
-    let mut sh = runtime().block_on(n.open_stream("app.shout", Class::Normal)).unwrap();
+    let mut sh = runtime()
+        .block_on(n.open_stream("app.shout", Class::Normal))
+        .unwrap();
     runtime().block_on(async {
         sh.write_all(b"quiet").await.unwrap();
         let mut b = [0u8; 5];
@@ -189,23 +198,35 @@ fn site_services_through_a_forward_with_tags_and_the_cap() {
     drop(sh);
 
     // Not for this machine's tags; no such service.
-    let e = runtime().block_on(n.open_stream("app.stage", Class::Normal)).unwrap_err();
+    let e = runtime()
+        .block_on(n.open_stream("app.stage", Class::Normal))
+        .unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
-    let e = runtime().block_on(n.open_stream("app.none", Class::Normal)).unwrap_err();
+    let e = runtime()
+        .block_on(n.open_stream("app.none", Class::Normal))
+        .unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
 
     // The cap: 4 open at once, the 5th refused; one ended, one more taken.
     wait("one stream open", 10, || hub.sm.streams_open(&fp) == 1);
     let mut held = vec![st];
     for _ in 0..3 {
-        held.push(runtime().block_on(n.open_stream("app.api", Class::Normal)).unwrap());
+        held.push(
+            runtime()
+                .block_on(n.open_stream("app.api", Class::Normal))
+                .unwrap(),
+        );
     }
-    let e = runtime().block_on(n.open_stream("app.api", Class::Normal)).unwrap_err();
+    let e = runtime()
+        .block_on(n.open_stream("app.api", Class::Normal))
+        .unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
     assert!(e.to_string().contains("too many streams"), "{e}");
     drop(held.pop());
     wait("a stream ended", 10, || hub.sm.streams_open(&fp) < 4);
-    let mut st = runtime().block_on(n.open_stream("app.api", Class::Normal)).unwrap();
+    let mut st = runtime()
+        .block_on(n.open_stream("app.api", Class::Normal))
+        .unwrap();
     echoes(&mut st, b"again");
     drop(held);
     drop(st);
@@ -251,7 +272,10 @@ fn the_application_and_another_machine_open_a_machines_service() {
     let fp = hub.fp("STAGE-PC");
 
     // The application, in-process.
-    let mut st = hub.rt.block_on(hub.sm.open_stream(&fp, "remote.preview", Class::Normal)).unwrap();
+    let mut st = hub
+        .rt
+        .block_on(hub.sm.open_stream(&fp, "remote.preview", Class::Normal))
+        .unwrap();
     hub.rt.block_on(async {
         st.write_all(b"frame").await.unwrap();
         let mut b = [0u8; 5];
@@ -277,7 +301,9 @@ fn the_application_and_another_machine_open_a_machines_service() {
         req.headers_mut()
             .insert("authorization", "Bearer test-key".parse().unwrap());
         let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
-        ws.send(Message::binary(b"over the API".to_vec())).await.unwrap();
+        ws.send(Message::binary(b"over the API".to_vec()))
+            .await
+            .unwrap();
         let mut got = Vec::new();
         while got.len() < 12 {
             match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
@@ -296,7 +322,9 @@ fn the_application_and_another_machine_open_a_machines_service() {
     });
 
     // Machine to machine, relayed by the Site Manager: the stage sees who opened it.
-    let mut st = runtime().block_on(desk.open_stream("stage.who", Class::Normal)).unwrap();
+    let mut st = runtime()
+        .block_on(desk.open_stream("stage.who", Class::Normal))
+        .unwrap();
     let said = runtime().block_on(async {
         let mut s = String::new();
         tokio::time::timeout(Duration::from_secs(10), st.read_to_string(&mut s))
@@ -310,14 +338,156 @@ fn the_application_and_another_machine_open_a_machines_service() {
 
     // A second machine with the relay target's name: refused, not guessed between.
     let twin = hub.join(&d.join("twin"), "STAGE-PC", "stage");
-    let e = runtime().block_on(desk.open_stream("stage.who", Class::Normal)).unwrap_err();
+    let e = runtime()
+        .block_on(desk.open_stream("stage.who", Class::Normal))
+        .unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused, "{e}");
     assert!(
-        e.to_string().contains("more than one machine has this name"),
+        e.to_string()
+            .contains("more than one machine has this name"),
         "{e}"
     );
     twin.stop();
     desk.stop();
     stage.stop();
+    hub.rt.shutdown_timeout(Duration::from_secs(2));
+}
+
+/// One HTTP request on loopback (`Connection: close`): its status and body.
+fn http(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, String) {
+    let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    c.write_all(req.as_bytes()).unwrap();
+    c.write_all(body).unwrap();
+    let mut out = String::new();
+    c.read_to_string(&mut out).unwrap();
+    let status = out[9..12].parse().unwrap();
+    let body = out
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_owned())
+        .unwrap_or_default();
+    (status, body)
+}
+
+#[test]
+fn a_machines_display_api_through_the_site_manager_with_the_links_keys() {
+    use idn_open_protocol::trust::token::Scope;
+    use idn_open_protocol::web::{Request, Response, TokenCheck};
+    let d = dir("streams-display");
+    let hub = Hub::start(&d.join("hub"), |_| {});
+    let stick = Arc::new(hub.join(&d, "STICK", "display"));
+    let fp = hub.fp("STICK");
+    // Its settings carried the site's options: the keys to check tokens with, no trust
+    // connection needed.
+    wait("keys", 20, || stick.site_keys().is_some());
+    let k = stick.site_keys().unwrap();
+    assert_eq!(k.machine, fp);
+    let ls = Arc::downgrade(&stick);
+    let tokens = TokenCheck::new("display", move || ls.upgrade()?.site_keys());
+    idn_link::http::serve(
+        stick.streams(),
+        "display.api",
+        Arc::new(move |r: Request| match tokens.who(&r) {
+            Some(Ok(w)) => Response::ok(
+                "application/json",
+                serde_json::json!({
+                    "user": w.user, "method": r.method, "path": r.path, "query": r.query,
+                    "body": String::from_utf8_lossy(&r.body),
+                    "display": r.header("x-idn-display"),
+                    "cookie": r.header("cookie"),
+                })
+                .to_string(),
+            ),
+            Some(Err(e)) => idn_open_protocol::web::auth::refused(&e),
+            None => Response::json_err("401 Unauthorized", "a token"),
+        }),
+    )
+    .unwrap();
+    let (tok, _) = hub
+        .sm
+        .authority()
+        .issue_token("ann", "ann", "display", &fp, Scope::Control, 300)
+        .unwrap();
+    let url = format!("/api/machines/{fp}/display/api/v1/identify?s=3");
+    let auth = ("Authorization", "Bearer test-key");
+    let (st, body) = http(
+        hub.http,
+        "POST",
+        &url,
+        &[
+            auth,
+            ("X-IDN-Display-Token", &tok),
+            ("Content-Type", "application/json"),
+            ("X-IDN-Display", "1"),
+            ("Cookie", "sm=secret"),
+        ],
+        b"{\"on\":true}",
+    );
+    assert_eq!(st, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["user"], "ann");
+    assert_eq!(v["method"], "POST");
+    assert_eq!(v["path"], "/api/v1/identify");
+    assert_eq!(v["query"], "s=3");
+    assert_eq!(v["body"], "{\"on\":true}");
+    // The display's change header passed on; the Site Manager's cookies not.
+    assert_eq!(v["display"], "1");
+    assert!(v["cookie"].is_null(), "{v}");
+    // A WebSocket can't go this way.
+    let (st, _) = http(
+        hub.http,
+        "GET",
+        &url,
+        &[auth, ("Upgrade", "websocket"), ("Connection", "Upgrade")],
+        b"",
+    );
+    assert_eq!(st, 501);
+    // The Site Manager's own key isn't passed on: no display token, refused there.
+    let (st, _) = http(hub.http, "GET", &url, &[auth], b"");
+    assert_eq!(st, 401);
+    // A token for another engine: refused by the machine.
+    let (other, _) = hub
+        .sm
+        .authority()
+        .issue_token("ann", "ann", "desk", &fp, Scope::Control, 300)
+        .unwrap();
+    let (st, body) = http(
+        hub.http,
+        "GET",
+        &url,
+        &[auth, ("X-IDN-Display-Token", &other)],
+        b"",
+    );
+    assert_eq!(st, 401, "{body}");
+    // Without the Site Manager's key: refused before anything is forwarded.
+    let (st, _) = http(hub.http, "GET", &url, &[("X-IDN-Display-Token", &tok)], b"");
+    assert_eq!(st, 401);
+    // A machine that serves no display: 404.
+    let other_pc = hub.join(&d, "OTHER-PC", "desk");
+    let ofp = hub.fp("OTHER-PC");
+    let (st, _) = http(
+        hub.http,
+        "GET",
+        &format!("/api/machines/{ofp}/display/api/v1/state"),
+        &[auth, ("X-IDN-Display-Token", &tok)],
+        b"",
+    );
+    assert_eq!(st, 404);
+    other_pc.stop();
+    stick.stop();
     hub.rt.shutdown_timeout(Duration::from_secs(2));
 }

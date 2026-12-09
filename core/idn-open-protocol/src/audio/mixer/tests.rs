@@ -63,6 +63,7 @@ fn rig(latency_ms: u32) -> (Shared, Inner, LaneConfig, Mutex<LaneStats>) {
         relevel: None,
         quiet_looked: None,
         fresh_buf: Vec::new(),
+        mapped: Vec::new(),
         cut_asked: false,
         watch: Watch::new(),
         fade_left: None,
@@ -151,4 +152,51 @@ fn edges(out: &[f32], from: usize) -> Vec<(usize, f32)> {
             (r.abs() > 0.0125).then_some((i, r))
         })
         .collect()
+}
+
+/// Summed per channel (`fill_planar`) is what summed interleaved and split gives: a lane
+/// of all the channels, a routed lane's few (one past the consumer's), with a fade, the
+/// ring in two halves.
+#[test]
+fn planar_mixing_matches_interleaved() {
+    let dev_ch = 4;
+    let have = 6;
+    for (cols, fade) in [
+        (vec![0, 1, 2, 3], 0),
+        (vec![0, 1, 2, 3], 3),
+        (vec![2, 0, 9], 2),
+    ] {
+        let w = cols.len();
+        let samples: Vec<f32> = (0..have * w).map(|i| i as f32 * 0.01 - 0.1).collect();
+        let (a, b) = samples.split_at(5);
+        let mut inter = vec![0.5f32; have * dev_ch];
+        add_frames(
+            &mut Mix::Interleaved(&mut inter),
+            a,
+            b,
+            &cols,
+            dev_ch,
+            have,
+            fade,
+        );
+        let mut planes = vec![vec![0.5f32; have]; dev_ch];
+        add_frames(
+            &mut Mix::Planar(&mut planes),
+            a,
+            b,
+            &cols,
+            dev_ch,
+            have,
+            fade,
+        );
+        for (c, plane) in planes.iter().enumerate() {
+            for (f, v) in plane.iter().enumerate() {
+                assert_eq!(
+                    *v,
+                    inter[f * dev_ch + c],
+                    "cols {cols:?} fade {fade}: ({f}, {c})"
+                );
+            }
+        }
+    }
 }

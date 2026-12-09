@@ -81,6 +81,7 @@ impl Switcher {
                 cut_done: false,
                 mixes: BTreeMap::new(),
                 monitor: Monitor::default(),
+                chroma: crate::chroma::ChromaPrefs::default(),
             }),
             changed: Condvar::new(),
             inputs: Mutex::new(BTreeMap::new()),
@@ -122,6 +123,7 @@ impl Switcher {
             fonts: Mutex::new(None),
             slides: Mutex::new(BTreeMap::new()),
             loader: Mutex::new(None),
+            title_loader: Mutex::new(None),
             on_stinger: Mutex::new(None),
             publisher: publisher.clone(),
             mix_outs: Mutex::new(BTreeMap::new()),
@@ -149,6 +151,7 @@ impl Switcher {
             #[cfg(feature = "card")]
             monitor_card: Mutex::new(None),
             compositor: Mutex::new("CPU".into()),
+            chroma: Mutex::new(ChromaRun::default()),
             frame_us: AtomicU64::new(0),
             parts: Default::default(),
             gpu_parts: Default::default(),

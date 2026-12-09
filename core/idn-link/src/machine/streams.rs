@@ -10,12 +10,12 @@
 //! and the reason. Services and forwards come from the machine's own files only: a pushed
 //! file can't open this machine's ports to the site.
 
-use crate::link::client::LinkClient;
+use crate::config::{ForwardConfig, ServiceConfig};
+use crate::machine::client::LinkClient;
+use crate::stream::{self, Counter, LinkStream};
+use crate::transport::{Recv, Send};
+use crate::wire::{self, Item};
 use idn_common::sync::LockOk as _;
-use idn_link::config::{ForwardConfig, ServiceConfig};
-use idn_link::stream::{self, Counter, LinkStream};
-use idn_link::transport::{Recv, Send};
-use idn_link::wire::{self, Item};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -122,7 +122,10 @@ pub fn services_from(list: &[ServiceConfig]) -> (HashMap<String, SocketAddr>, Ve
         match loopback_addr(&s.target) {
             Ok(a) => {
                 if ok.insert(s.name.clone(), a).is_some() {
-                    warnings.push(format!("[[service]] \"{}\": a second one; the last kept", s.name));
+                    warnings.push(format!(
+                        "[[service]] \"{}\": a second one; the last kept",
+                        s.name
+                    ));
                 }
             }
             Err(e) => warnings.push(format!("[[service]] \"{}\": {e}", s.name)),
@@ -137,7 +140,10 @@ pub fn forwards_from(list: &[ForwardConfig]) -> (Vec<(SocketAddr, String)>, Vec<
     let mut warnings = Vec::new();
     for f in list {
         if !wire::valid_kind(&f.service) {
-            warnings.push(format!("[[forward]] {}: no valid service \"{}\"", f.listen, f.service));
+            warnings.push(format!(
+                "[[forward]] {}: no valid service \"{}\"",
+                f.listen, f.service
+            ));
             continue;
         }
         match loopback_addr(&f.listen) {
@@ -237,21 +243,22 @@ impl Streams {
             stream::refuse(s, wire::ST_UNKNOWN, "no such service").await;
             return;
         };
-        let tcp = match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(target))
-            .await
-        {
-            Ok(Ok(t)) => t,
-            Ok(Err(e)) => {
-                say(&format!("{service}{from} refused: {target}: {e}"));
-                stream::refuse(s, wire::ST_ERROR, &format!("{target}: {e}")).await;
-                return;
-            }
-            Err(_) => {
-                say(&format!("{service}{from} refused: {target}: no answer"));
-                stream::refuse(s, wire::ST_ERROR, &format!("{target}: no answer")).await;
-                return;
-            }
-        };
+        let tcp =
+            match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(target))
+                .await
+            {
+                Ok(Ok(t)) => t,
+                Ok(Err(e)) => {
+                    say(&format!("{service}{from} refused: {target}: {e}"));
+                    stream::refuse(s, wire::ST_ERROR, &format!("{target}: {e}")).await;
+                    return;
+                }
+                Err(_) => {
+                    say(&format!("{service}{from} refused: {target}: no answer"));
+                    stream::refuse(s, wire::ST_ERROR, &format!("{target}: no answer")).await;
+                    return;
+                }
+            };
         let _ = tcp.set_nodelay(true);
         let class = asked.unwrap_or_default();
         let Ok(mut st) = stream::accept(s, r, Some(self.idle()), Some(slot), class).await else {
@@ -264,7 +271,8 @@ impl Streams {
     }
 }
 
-fn ended(service: &str, r: io::Result<(u64, u64)>) {
+/// Logs how a stream ended (its bytes each way, or the error).
+pub fn ended(service: &str, r: io::Result<(u64, u64)>) {
     match r {
         Ok((a, b)) => say(&format!("{service} ended ({a} bytes in, {b} out)")),
         Err(e) => say(&format!("{service} ended: {e}")),
@@ -309,11 +317,15 @@ impl LinkClient {
 /// its loopback address and opens its service for each TCP connection. A port another
 /// program holds is tried again every second (the last settings' forward may still hold
 /// it a moment), logged once. Connections open keep going after a stop.
-pub fn start_forwards(node: &LinkClient, forwards: Vec<(SocketAddr, String)>, stop: Arc<AtomicBool>) {
+pub fn start_forwards(
+    node: &LinkClient,
+    forwards: Vec<(SocketAddr, String)>,
+    stop: Arc<AtomicBool>,
+) {
     for (listen, service) in forwards {
         let node = node.clone();
         let stop = stop.clone();
-        crate::link::client::runtime().spawn(async move {
+        crate::machine::client::runtime().spawn(async move {
             forward(node, listen, service, stop).await;
         });
     }
@@ -342,7 +354,8 @@ async fn forward(node: LinkClient, listen: SocketAddr, service: String, stop: Ar
         if stop.load(Ordering::Relaxed) || node.stopped() {
             return;
         }
-        let (mut tcp, _) = match tokio::time::timeout(Duration::from_millis(250), l.accept()).await {
+        let (mut tcp, _) = match tokio::time::timeout(Duration::from_millis(250), l.accept()).await
+        {
             Err(_) => continue,
             Ok(Ok(x)) => x,
             Ok(Err(_)) => {
@@ -363,68 +376,78 @@ async fn forward(node: LinkClient, listen: SocketAddr, service: String, stop: Ar
     }
 }
 
-/// The local API's `GET /streams/{service}` (idn-link.md §L.9.3): the service opened, then
-/// the WebSocket's binary messages carry the bytes both ways.
-pub async fn websocket(
-    node: LinkClient,
-    service: String,
-    ws: axum::extract::WebSocketUpgrade,
-) -> axum::response::Response {
-    use axum::http::StatusCode;
-    let mut st = match node.open_stream(&service, stream::Class::Normal).await {
-        Ok(s) => s,
-        Err(e) => {
-            let code = match e.kind() {
-                io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
-                io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
-                io::ErrorKind::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
-                io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
-                io::ErrorKind::TimedOut => StatusCode::GATEWAY_TIMEOUT,
-                _ => StatusCode::BAD_GATEWAY,
-            };
-            return crate::link::local_api::err(code, e);
-        }
-    };
-    ws.on_upgrade(move |socket| async move {
-        let mut io = idn_link::transport::axum_bytes(socket);
-        let r = stream::splice(&mut st, &mut io).await;
-        ended(&service, r);
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn forwards_and_services_listen_and_go_to_loopback_only() {
-        for ok in ["127.0.0.1:29280", "[::1]:80", "localhost:8080", "127.0.0.2:1"] {
+        for ok in [
+            "127.0.0.1:29280",
+            "[::1]:80",
+            "localhost:8080",
+            "127.0.0.2:1",
+        ] {
             assert!(loopback_addr(ok).is_ok(), "{ok}");
         }
-        for bad in ["0.0.0.0:29280", "192.168.1.5:80", "[::]:80", "example.com:80", "127.0.0.1:0", "x"] {
+        for bad in [
+            "0.0.0.0:29280",
+            "192.168.1.5:80",
+            "[::]:80",
+            "example.com:80",
+            "127.0.0.1:0",
+            "x",
+        ] {
             assert!(loopback_addr(bad).is_err(), "{bad}");
         }
         let (f, w) = forwards_from(&[
-            ForwardConfig { listen: "127.0.0.1:29280".into(), service: "app.api".into() },
-            ForwardConfig { listen: "0.0.0.0:29281".into(), service: "app.api".into() },
-            ForwardConfig { listen: "127.0.0.1:29282".into(), service: "Bad Name".into() },
-            ForwardConfig { listen: "127.0.0.1:29280".into(), service: "app.events".into() },
+            ForwardConfig {
+                listen: "127.0.0.1:29280".into(),
+                service: "app.api".into(),
+            },
+            ForwardConfig {
+                listen: "0.0.0.0:29281".into(),
+                service: "app.api".into(),
+            },
+            ForwardConfig {
+                listen: "127.0.0.1:29282".into(),
+                service: "Bad Name".into(),
+            },
+            ForwardConfig {
+                listen: "127.0.0.1:29280".into(),
+                service: "app.events".into(),
+            },
         ]);
-        assert_eq!(f, vec![("127.0.0.1:29280".parse().unwrap(), "app.api".to_owned())]);
+        assert_eq!(
+            f,
+            vec![("127.0.0.1:29280".parse().unwrap(), "app.api".to_owned())]
+        );
         assert_eq!(w.len(), 3, "{w:?}");
         let (s, w) = services_from(&[
-            ServiceConfig { name: "remote.preview".into(), target: "127.0.0.1:9000".into() },
-            ServiceConfig { name: "remote.lan".into(), target: "10.0.0.5:9000".into() },
-            ServiceConfig { name: "idn.own".into(), target: "127.0.0.1:9001".into() },
+            ServiceConfig {
+                name: "remote.preview".into(),
+                target: "127.0.0.1:9000".into(),
+            },
+            ServiceConfig {
+                name: "remote.lan".into(),
+                target: "10.0.0.5:9000".into(),
+            },
+            ServiceConfig {
+                name: "idn.own".into(),
+                target: "127.0.0.1:9001".into(),
+            },
         ]);
         assert_eq!(s.len(), 1);
-        assert_eq!(s["remote.preview"], "127.0.0.1:9000".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            s["remote.preview"],
+            "127.0.0.1:9000".parse::<SocketAddr>().unwrap()
+        );
         assert_eq!(w.len(), 2, "{w:?}");
     }
 
     #[test]
     fn the_node_toml_tables_are_read() {
-        let s: idn_link::config::Settings = toml::from_str(
+        let s: crate::config::Settings = toml::from_str(
             r#"
             [streams]
             max = 8

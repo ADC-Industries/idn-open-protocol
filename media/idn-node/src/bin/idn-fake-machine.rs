@@ -93,6 +93,8 @@ fn main() {
         name: a.name.clone(),
         version: env!("CARGO_PKG_VERSION").into(),
         sites: None,
+        settings: None,
+        carrier: None,
     }) {
         Ok(n) => n,
         Err(e) => {

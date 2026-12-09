@@ -90,8 +90,12 @@ pub(super) fn connection(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
         *slot.latest.lock_ok() = None;
         *slot.raw.lock_ok() = None;
         *slot.fitted.lock_ok() = None;
+        *slot.fitted_420.lock_ok() = None;
         *slot.tile.lock_ok() = None;
         *slot.tile_small.lock_ok() = None;
+        // Its chroma unknown again: a gone 4:2:2 source no longer holds the compositor
+        // in 4:2:2 (§S.2a; bug run 2026-12-08-1 B2).
+        slot.chroma_in.store(0, Ordering::Relaxed);
         slot.seq.fetch_add(1, Ordering::Relaxed);
         if let Some(sh) = shared.upgrade() {
             let mut s = sh.state.lock_ok();
@@ -114,7 +118,7 @@ fn receive(
 ) {
     let mailbox: Arc<Mailbox> = Arc::default();
     let maker = {
-        let (slot, mailbox) = (slot.clone(), mailbox.clone());
+        let (slot, mailbox, shared) = (slot.clone(), mailbox.clone(), shared.clone());
         std::thread::Builder::new()
             .name("idn-switcher-pi".into())
             .spawn(move || {
@@ -132,7 +136,7 @@ fn receive(
                             None => return,
                         }
                     };
-                    let f = Arc::new(Frame::from_owned(next.0));
+                    let f = Arc::new(Frame::from_owned_as(next.0, keep_420(&shared)));
                     if let Some(h) = next.2 {
                         crate::frame::attach_hdr16(&f, h);
                     }
@@ -167,6 +171,9 @@ fn receive(
                 if !slot.running.swap(true, Ordering::Relaxed) {
                     *slot.told.lock_ok() = None;
                 }
+                // Its pictures' chroma, for the compositor's choice (§S.2a).
+                slot.chroma_in
+                    .store(native_of(&v).code(), Ordering::Relaxed);
                 // Kept on the GPU (§E.27): its sizes here, its planes there; nothing for the
                 // picture thread to do.
                 #[cfg(feature = "gpu")]
@@ -239,7 +246,7 @@ fn receive(
                     // planes kept beside the picture, for the compositor's HDR pass.
                     let mut v = v;
                     let hdr16 = hdr16_of_video(&mut v, shared);
-                    let f = Arc::new(Frame::from_owned(v.picture));
+                    let f = Arc::new(Frame::from_owned_as(v.picture, keep_420(shared)));
                     if let Some(h) = hdr16 {
                         crate::frame::attach_hdr16(&f, h);
                     }
@@ -354,6 +361,39 @@ fn receive(
     if let Some(t) = maker {
         let _ = t.join();
     }
+}
+
+/// An arriving picture's chroma (§S.2a), as its source sent it: by the codec its header
+/// names (SpeedHQ's layout; H.264 and HEVC, NDI|HX, are 4:2:0 even where a GPU decoder
+/// gives every chroma row); else a picture on the GPU by its planes, one as coefficients
+/// or samples by its layout (half the chroma rows is 4:2:0 whatever the layout says).
+fn native_of(v: &idn_open_protocol::input::VideoIn) -> crate::chroma::Native {
+    use crate::chroma::Native;
+    match &v.header.fourcc {
+        b"H264" | b"HEVC" => return Native::S420,
+        b => {
+            if let Some(f) = idn_open_protocol::shq::Fourcc::from_bytes(*b) {
+                return Native::of_fourcc(f);
+            }
+        }
+    }
+    #[cfg(feature = "gpu")]
+    if let Some(g) = &v.gpu {
+        let half = g
+            .planes
+            .get(1)
+            .zip(g.planes.first())
+            .is_some_and(|(c, y)| c.height < y.height);
+        return if half { Native::S420 } else { Native::S422 };
+    }
+    if let Some(c) = &v.picture.coefficients {
+        return Native::of_fourcc(c.fourcc);
+    }
+    let p = &v.picture;
+    if p.planes.len() >= 3 && p.planes[1].height < p.planes[0].height {
+        return Native::S420;
+    }
+    Native::of_fourcc(p.fourcc)
 }
 
 /// A new picture for an input: kept as it came, and shown through its filters (on the
@@ -553,12 +593,28 @@ pub(super) fn filters_tick(sh: &Arc<Shared>) {
 }
 
 /// The program size version of an input's newest picture (cached until a new one), its
-/// timestamp noted as shown.
+/// timestamp noted as shown: 4:2:2 (a 4:2:0 picture kept so for the CPU compositor,
+/// §S.2a, is written up for those that take this).
 pub(super) fn fitted(slot: &Slot, w: usize, h: usize) -> Option<Arc<Frame>> {
+    fitted_as(slot, w, h, crate::frame::Sampling::S422)
+}
+
+/// As [`fitted`], its chroma laid out as `s`: 4:2:0 for the CPU compositor working in
+/// 4:2:0 (§S.2a), cached apart from the 4:2:2 one. A picture already so (a 4:2:0 picture
+/// kept so, a scene drawn so) is taken as it is.
+pub(super) fn fitted_as(
+    slot: &Slot,
+    w: usize,
+    h: usize,
+    s: crate::frame::Sampling,
+) -> Option<Arc<Frame>> {
     let seq = slot.seq.load(Ordering::Relaxed);
-    let mut cache = slot.fitted.lock_ok();
-    if let Some((s, f, ts)) = cache.as_ref()
-        && *s == seq
+    let mut cache = match s {
+        crate::frame::Sampling::S422 => slot.fitted.lock_ok(),
+        crate::frame::Sampling::S420 => slot.fitted_420.lock_ok(),
+    };
+    if let Some((n, f, ts)) = cache.as_ref()
+        && *n == seq
     {
         slot.shown_ts.store(*ts, Ordering::Relaxed);
         return Some(f.clone());
@@ -569,13 +625,13 @@ pub(super) fn fitted(slot: &Slot, w: usize, h: usize) -> Option<Arc<Frame>> {
         // Coefficients (asked for while there was to be a GPU) as samples: the CPU's
         // compositing found no planes in them, so mixes, keys and fade to black did
         // nothing, and a mix from an empty bus panicked.
-        if raw.deferred() {
-            Arc::new(raw.pixels())
+        if raw.deferred() || raw.sampling != s {
+            Arc::new(raw.fitted_as(w, h, s))
         } else {
             raw
         }
     } else {
-        Arc::new(raw.fitted(w, h))
+        Arc::new(raw.fitted_as(w, h, s))
     };
     *cache = Some((seq, f.clone(), ts));
     Some(f)

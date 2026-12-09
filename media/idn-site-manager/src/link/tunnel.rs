@@ -78,7 +78,9 @@ impl Settings {
             value("IDN_TUNNEL_TOKEN").as_deref(),
             value("IDN_TUNNEL_HOST").as_deref(),
             value("IDN_CLOUDFLARED").as_deref(),
-            value("IDN_HTTP").as_deref().unwrap_or("0.0.0.0:8080"),
+            value("IDN_HTTP")
+                .as_deref()
+                .unwrap_or(crate::config::DEFAULT_HTTP),
         )
     }
 

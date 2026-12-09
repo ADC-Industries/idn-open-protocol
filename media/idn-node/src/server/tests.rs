@@ -87,12 +87,11 @@ fn damaged_settings_are_set_aside_not_saved_over() {
     std::fs::write(&p, "name = \"PC\"\n[video\n").unwrap();
     assert_eq!(Settings::load(&p).name, Settings::defaults().name);
     assert!(!p.exists());
-    assert!(
-        std::fs::read_dir(dir.path())
-            .unwrap()
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().starts_with("node.toml.bad-"))
-    );
+    assert!(std::fs::read_dir(dir.path()).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with("node.toml.bad-")
+    }));
 }
 
 #[test]
@@ -497,7 +496,10 @@ fn a_token_joined_site_found_on_the_lan_uses_its_certificate() {
         e.state()
     );
     let x = site(&core);
-    assert_eq!((x.via, x.server.as_str()), (SiteVia::Both, "10.255.255.1:5959"));
+    assert_eq!(
+        (x.via, x.server.as_str()),
+        (SiteVia::Both, "10.255.255.1:5959")
+    );
     // Reached either way: the link connected counts as reached for the auto-switch.
     assert!(core.link_connected(&s));
     // Once adopted, not again.
@@ -530,7 +532,35 @@ fn a_lan_membership_is_over_the_link_only_when_the_link_runs() {
     };
     assert_eq!(via(&core), SiteVia::Lan, "no link runs here");
     core.set_link_state(Arc::new(|| -> Option<crate::link::sites::LinkNow> { None }));
-    assert_eq!(via(&core), SiteVia::Both, "the link runs: it uses the addresses");
+    assert_eq!(
+        via(&core),
+        SiteVia::Both,
+        "the link runs: it uses the addresses"
+    );
+}
+
+/// One push, two ways (E6, §N.45): settings the Site Manager sends over the trust
+/// connection go to the link's modules as the link's do, aren't kept as a site setting,
+/// and a site left takes them with it.
+#[test]
+fn site_settings_over_the_lan_go_to_the_modules() {
+    use crate::link::sites::SiteStore;
+    let dir = idn_common::testing::TempDir::new("idn-node-site-settings");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let cfg = serde_json::json!({"modules": {"silo": "[[modbus]]"}, "remote_unattended": true});
+    assert!(
+        !core.take_site_settings(cfg.clone()),
+        "no link's modules run: not taken"
+    );
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let g = got.clone();
+    core.set_pushed_settings(Arc::new(move |v: serde_json::Value| g.lock_ok().push(v)));
+    assert!(core.take_site_settings(cfg.clone()));
+    assert_eq!(*got.lock_ok(), vec![cfg]);
+    assert!(
+        sites::NOT_KEPT.contains(&sites::SITE_SETTINGS),
+        "not a site setting"
+    );
 }
 
 /// The settings document (§N.45): the Node's save keeps the modules' keys and any key it
@@ -553,17 +583,25 @@ fn the_settings_document_keeps_what_isnt_the_nodes() {
     s.audio_rate = Some(96_000);
     s.save(&p).unwrap();
     let doc = read_document(&p);
-    assert_eq!(doc["future_key"].as_integer(), Some(7), "an unknown key kept");
+    assert_eq!(
+        doc["future_key"].as_integer(),
+        Some(7),
+        "an unknown key kept"
+    );
     assert_eq!(doc["health"]["processes"][0].as_str(), Some("a.exe"));
     assert_eq!(doc["outbox"]["max_mb"].as_integer(), Some(64));
     assert_eq!(doc["keep_awake"].as_bool(), Some(false));
     assert_eq!(doc["audio_rate"].as_integer(), Some(96_000));
     assert_eq!(doc["video"]["threads"].as_integer(), Some(4));
-    assert!(doc.get("audio").is_none(), "a table at its defaults is left out");
+    assert!(
+        doc.get("audio").is_none(),
+        "a table at its defaults is left out"
+    );
     let again = Settings::load(&p);
     assert_eq!(again, s);
     // The modules read their part of the same document.
-    let m: idn_link::config::Settings = toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    let m: idn_link::config::Settings =
+        toml::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
     assert_eq!(m.name.as_deref(), Some("BOOTH"));
     assert!(m.health.unwrap().enabled);
     // A stray node.xml is never read.
@@ -573,7 +611,11 @@ fn the_settings_document_keeps_what_isnt_the_nodes() {
     let bad: toml::Table = toml::from_str("[video]\nthreads = 999\n").unwrap();
     assert!(Settings::check_document(&bad).is_err());
     let bad: toml::Table = toml::from_str("[video]\nnope = 1\n").unwrap();
-    assert!(Settings::check_document(&bad).unwrap_err().contains("video.nope"));
+    assert!(
+        Settings::check_document(&bad)
+            .unwrap_err()
+            .contains("video.nope")
+    );
     let bad: toml::Table = toml::from_str("require = \"maybe\"\n").unwrap();
     assert!(Settings::check_document(&bad).is_err());
     std::fs::write(&p, "require = \"maybe\"\n[video]\nthreads = 999\n").unwrap();
@@ -597,7 +639,11 @@ fn a_document_changes_only_what_differs() {
         app: "A".into(),
     }];
     let doc = |t: &str| -> toml::Table { toml::from_str(t).unwrap() };
-    assert!(setting::changes_from_document(&now, &now.to_document()).unwrap().is_empty());
+    assert!(
+        setting::changes_from_document(&now, &now.to_document())
+            .unwrap()
+            .is_empty()
+    );
     let c = setting::changes_from_document(
         &now,
         &doc("keep_awake = false\n[video]\nthreads = 4\n[sites]\nmax = 3\n[health]\nenabled = true\n"),
@@ -609,7 +655,11 @@ fn a_document_changes_only_what_differs() {
     assert_eq!(c[0].sites, [("max".to_owned(), "3".to_owned())]);
     assert!(c[0].name.is_none() && c[0].require.is_none() && c[0].audio.is_empty());
     // The site, its key and the ports: as they are, or refused.
-    assert!(setting::changes_from_document(&now, &doc("site = \"site-1\"")).unwrap().is_empty());
+    assert!(
+        setting::changes_from_document(&now, &doc("site = \"site-1\""))
+            .unwrap()
+            .is_empty()
+    );
     assert!(setting::changes_from_document(&now, &doc("site = \"site-2\"")).is_err());
     assert!(setting::changes_from_document(&now, &doc("psk = \"\"")).is_err());
     assert!(setting::changes_from_document(&now, &doc("panel_port = 1")).is_err());
@@ -664,7 +714,11 @@ fn the_node_takes_its_part_of_a_document() {
     assert_eq!(s.video.threads, Some(6));
     let doc = read_document(&dir.join(SETTINGS_FILE));
     assert_eq!(doc["video"]["threads"].as_integer(), Some(6));
-    assert_eq!(doc["mqtt"]["enabled"].as_bool(), Some(false), "the modules' part kept");
+    assert_eq!(
+        doc["mqtt"]["enabled"].as_bool(),
+        Some(false),
+        "the modules' part kept"
+    );
     assert!(!dir.join("node.xml").exists());
     // All or nothing: one bad key, nothing taken.
     let bad: toml::Table = toml::from_str("keep_awake = true\n[video]\nthreads = 0\n").unwrap();
@@ -680,5 +734,8 @@ fn the_node_takes_its_part_of_a_document() {
     assert_eq!(core.settings().sites.max, 4);
     drop(core);
     let again = Settings::load(&dir.join(SETTINGS_FILE));
-    assert_eq!((again.video.threads, again.sites.max, again.keep_awake), (Some(6), 4, false));
+    assert_eq!(
+        (again.video.threads, again.sites.max, again.keep_awake),
+        (Some(6), 4, false)
+    );
 }

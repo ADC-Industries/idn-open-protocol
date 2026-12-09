@@ -172,12 +172,20 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         .route("/api/machines/{fp}/rollback", post(machine_rollback))
         .route("/api/machines/{fp}/pin", post(machine_pin))
         .route("/api/machines/{fp}/logs", post(machine_logs))
+        .route("/api/machines/{fp}/identify", post(machine_identify))
+        .route("/api/machines/{fp}/restart", post(machine_restart))
         .route("/api/machines/{fp}/tags", axum::routing::put(machine_tags))
         .route("/api/machines/{fp}/chat", post(chat_send))
         // A machine's service over the link, as a WebSocket (idn-link.md §L.9.3).
         .route(
             "/api/machines/{fp}/streams/{service}",
             get(streams::machine_stream),
+        )
+        // A machine's display API, forwarded over its link (idn-link.md §L.9.5).
+        .route(
+            "/api/machines/{fp}/display/{*path}",
+            axum::routing::any(streams::machine_display)
+                .layer(axum::extract::DefaultBodyLimit::max(idn_link::http::MAX_BODY)),
         )
         // Remote support (idn-site-manager.md §SM.10): users, screen sessions, and the screen viewer (a page
         // to embed, opened with the one-time ticket `screen_start` gives).
@@ -443,9 +451,14 @@ fn require(app: &App, h: &HeaderMap, need: Role) -> Result<Role, Response> {
 
 /// What machines sent left out of `v` (a journal event, a dead letter) for a caller below
 /// Operator: a viewer sees that a request came or an item was refused, not its payload
-/// (`payload`, `payload_b64`, `text`), as `/api/inbox` and the machines' values are an
-/// operator's to read (§SM.3.2).
+/// (`payload`, `payload_b64`; a dead letter's item, `text`), as `/api/inbox` and the
+/// machines' values are an operator's to read (§SM.3.2). A journal event's `text` is
+/// its line for people, kept ([`crate::journal::without_payload`]; bug run
+/// 2026-12-08-2b-3).
 pub(crate) fn without_payload(v: &mut serde_json::Value) {
+    if v.get("msg").and_then(|m| m.as_str()) == Some("event") {
+        return crate::journal::without_payload(v);
+    }
     if let Some(o) = v.as_object_mut() {
         let mut had = false;
         for k in ["payload", "payload_b64", "text"] {
@@ -476,6 +489,13 @@ fn who(app: &App, h: &HeaderMap) -> String {
 /// without a body stays an empty 204.
 pub(crate) use idn_open_protocol::web::axum::err;
 
+/// An operation's refusal or failure ([`crate::site_api::ApiError`]) in the one error
+/// format, with the same status the LAN API answers it with.
+pub(crate) fn api_err(e: &crate::site_api::ApiError) -> Response {
+    let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    err(status, e.message())
+}
+
 /// Not allowed: 401.
 fn refused(_h: &HeaderMap) -> Response {
     err(
@@ -501,12 +521,19 @@ mod tests {
     /// A viewer's copy of a request event or a dead letter: what came, not what it held.
     #[test]
     fn a_viewer_sees_no_payloads() {
-        let mut ev = serde_json::json!({"event": "request", "request": "ab", "type": "recipe",
-            "payload": {"secret": 1}});
+        let mut ev = crate::journal::complete(serde_json::json!({"event": "request",
+            "request": "ab", "item_type": "recipe", "name": "Batch 1",
+            "payload": {"secret": 1}}));
         without_payload(&mut ev);
         assert!(ev.get("payload").is_none(), "{ev}");
         assert_eq!(ev["payload_hidden"], true);
-        assert_eq!(ev["type"], "recipe");
+        assert_eq!(ev["item_type"], "recipe");
+        assert_eq!(ev["type"], "event");
+        // (An event's line for people kept.)
+        assert_eq!(ev["text"], "Batch 1: request");
+        let mut online = crate::journal::complete(serde_json::json!({"event": "online"}));
+        without_payload(&mut online);
+        assert!(online.get("payload_hidden").is_none() && online["text"] == "online", "{online}");
         let mut dead = serde_json::json!({"n": 3, "text": "the item", "kept": true});
         without_payload(&mut dead);
         assert!(dead.get("text").is_none() && dead["kept"] == true, "{dead}");

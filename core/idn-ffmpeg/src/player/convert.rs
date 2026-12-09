@@ -132,28 +132,16 @@ pub(crate) fn to_limited(planes: &mut [idn_open_protocol::shq::Plane]) {
 }
 
 /// A decoded still as 4:2:2 planes (and alpha), BT.709: swscale's default matrix is
-/// BT.601 whatever the size (red came out as BT.601's). A YCbCr picture
-/// (JPEG: BT.601, full range) goes through RGB with its own matrix.
+/// BT.601 whatever the size (red came out as BT.601's). A Y'CbCr picture (JPEG: BT.601,
+/// full range) is resampled and put in limited range by swscale in one pass, then given
+/// BT.709's matrix on its samples ([`rematrix_422`]: swscale changes no matrix between
+/// two Y'CbCr formats); it went through RGB, two whole-picture conversions.
+///
+/// [`rematrix_422`]: idn_open_protocol::color::rematrix_422
 pub(super) fn still_planar(f: FrameRef) -> io::Result<PlanarFrame> {
     use ff::AVPixelFormat::*;
     let (w, h) = f.size();
     let alpha = f.has_alpha();
-    let rgb;
-    let src = if f.is_rgb() {
-        f
-    } else {
-        rgb = Frame::alloc(
-            w,
-            h,
-            if alpha {
-                AV_PIX_FMT_RGBA
-            } else {
-                AV_PIX_FMT_RGB24
-            },
-        )?;
-        crate::ffi::convert_with(f, &rgb, f.ycbcr(), (true, true))?;
-        rgb.as_ref()
-    };
     let dst = Frame::alloc(
         w,
         h,
@@ -163,13 +151,31 @@ pub(super) fn still_planar(f: FrameRef) -> io::Result<PlanarFrame> {
             AV_PIX_FMT_YUV422P
         },
     )?;
-    crate::ffi::convert_with(src, &dst, (false, true), (true, false))?;
+    // An RGB picture: BT.709 from it (full range in). A Y'CbCr one: its own matrix kept
+    // here, its range made limited.
+    let ycbcr = !f.is_rgb();
+    let (src_709, src_full) = if ycbcr { f.ycbcr() } else { (false, true) };
+    crate::ffi::convert_with(f, &dst, (src_709, src_full), (!ycbcr || src_709, false))?;
     let cw = w.div_ceil(2);
     let mut planes = vec![
         dst.to_plane(0, w, h),
         dst.to_plane(1, cw, h),
         dst.to_plane(2, cw, h),
     ];
+    if ycbcr && !src_709 {
+        use idn_open_protocol::color::{Matrix, rematrix_422};
+        let [y, cb, cr, ..] = &mut planes[..] else {
+            unreachable!("three planes made above")
+        };
+        rematrix_422(
+            &mut y.data,
+            &mut cb.data,
+            &mut cr.data,
+            w,
+            Matrix::Bt601,
+            Matrix::Bt709,
+        );
+    }
     if alpha {
         planes.push(dst.to_plane(3, w, h));
     }
@@ -185,12 +191,21 @@ pub(super) fn still_planar(f: FrameRef) -> io::Result<PlanarFrame> {
     })
 }
 
-/// A picture file (PNG, JPEG, …: anything FFmpeg reads, its first frame) as 4:2:2 planes,
-/// decoded once: for showing a still as it is, rather than playing it as a looped
-/// one-frame file (the switcher's stills went through a 4K H.264 encode and decode at
-/// 4–10 pictures a second). BT.709, limited range; with its alpha (SHQ7)
-/// when the picture has one.
-pub fn still(path: impl AsRef<Path>) -> io::Result<PlanarFrame> {
+/// A decoded still as straight RGBA, sRGB-encoded and full range (a Y'CbCr picture by
+/// its own matrix): (width, height, `width * height * 4` bytes).
+fn still_rgba_of(f: FrameRef) -> io::Result<(usize, usize, Vec<u8>)> {
+    let (w, h) = f.size();
+    let dst = Frame::alloc(w, h, ff::AVPixelFormat::AV_PIX_FMT_RGBA)?;
+    let src = if f.is_rgb() { (false, true) } else { f.ycbcr() };
+    crate::ffi::convert_with(f, &dst, src, (true, true))?;
+    Ok((w, h, dst.to_plane(0, w * 4, h).data))
+}
+
+/// The first picture of a file (anything FFmpeg reads) through `make`.
+fn first_picture<T>(
+    path: impl AsRef<Path>,
+    make: impl Fn(FrameRef) -> io::Result<T>,
+) -> io::Result<T> {
     let path = path.as_ref().to_string_lossy().into_owned();
     let mut demux = Demuxer::open(&path)?;
     let v = demux
@@ -202,9 +217,9 @@ pub fn still(path: impl AsRef<Path>) -> io::Result<PlanarFrame> {
     // (A packet names FFmpeg's stream number, not the place in `streams`: a timecode
     // track first in a camera's file makes them differ.)
     let v_idx = demux.streams[v].index;
-    let first = |dec: &mut FileDecoder| -> io::Result<Option<PlanarFrame>> {
+    let first = |dec: &mut FileDecoder| -> io::Result<Option<T>> {
         match dec.receive()? {
-            Some((f, _)) => still_planar(f).map(Some),
+            Some((f, _)) => make(f).map(Some),
             None => Ok(None),
         }
     };
@@ -219,6 +234,23 @@ pub fn still(path: impl AsRef<Path>) -> io::Result<PlanarFrame> {
     }
     dec.drain();
     first(&mut dec)?.ok_or_else(|| io::Error::other(format!("{path}: no picture decoded")))
+}
+
+/// A picture file (PNG, JPEG, …: anything FFmpeg reads, its first frame) as 4:2:2 planes,
+/// decoded once: for showing a still as it is, rather than playing it as a looped
+/// one-frame file (the switcher's stills went through a 4K H.264 encode and decode at
+/// 4–10 pictures a second). BT.709, limited range; with its alpha (SHQ7)
+/// when the picture has one.
+pub fn still(path: impl AsRef<Path>) -> io::Result<PlanarFrame> {
+    first_picture(path, still_planar)
+}
+
+/// A picture file as [`still`] reads it, as straight RGBA instead (sRGB-encoded, full
+/// range; opaque where the file has no alpha): (width, height, `width * height * 4`
+/// bytes). For drawing it with other graphics (a title's logo), with no trip through
+/// Y'CbCr.
+pub fn still_rgba(path: impl AsRef<Path>) -> io::Result<(usize, usize, Vec<u8>)> {
+    first_picture(path, still_rgba_of)
 }
 
 /// A picture turned counter-clockwise by `ccw` degrees (90, 180, 270): what the file's

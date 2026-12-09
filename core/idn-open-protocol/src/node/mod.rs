@@ -35,8 +35,10 @@ use std::time::{Duration, Instant};
 
 pub mod bridges;
 pub mod clock;
+pub mod command;
 pub mod meters;
 pub mod rate;
+pub mod report;
 pub mod routing;
 pub mod session;
 pub mod sites;
@@ -76,13 +78,8 @@ pub fn user_endpoint() -> Option<String> {
         let user = std::env::var("USERNAME").ok().filter(|u| !u.is_empty())?;
         Some(format!(r"\\.\pipe\idn-node-{user}"))
     } else {
-        let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty())?;
-        Some(
-            std::path::Path::new(&dir)
-                .join("idn-node.sock")
-                .to_string_lossy()
-                .into_owned(),
-        )
+        let dir = idn_common::paths::runtime_dir()?;
+        Some(dir.join("idn-node.sock").to_string_lossy().into_owned())
     }
 }
 

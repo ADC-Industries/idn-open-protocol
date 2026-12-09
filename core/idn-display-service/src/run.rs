@@ -93,7 +93,7 @@ impl Service {
                 s.check()?;
                 if !s.fallback.logo.trim().is_empty() {
                     let p = self.allowed(&s.fallback.logo)?;
-                    if !p.is_file() || !crate::still::is_picture(&p) {
+                    if !p.is_file() || !crate::is_picture(&p) {
                         return Err(format!(
                             "fallback: logo {}: a PNG or JPEG file",
                             p.display()
@@ -273,7 +273,7 @@ impl Service {
                 w.col + 1,
                 w.rows,
                 w.cols,
-                crate::view::sync_group(w, &feed)
+                idn_display_proto::view::sync_group(w, &feed)
             ));
         }
         if !feed.is_empty() {

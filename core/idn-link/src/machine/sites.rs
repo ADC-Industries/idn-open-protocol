@@ -13,7 +13,7 @@
 //!   the site gives them.
 //!
 //! [`SiteStore`] is how the link client finds and changes them: the Node's own core in the
-//! service ([`crate::server::NodeCore`], which keeps the slots and which one is active),
+//! service ((the Node's core), which keeps the slots and which one is active),
 //! or [`Standalone`] for a link client with no Node around it (tests, `idn-fake-machine`).
 
 use idn_open_protocol::trust::pki::KeyFile;
@@ -113,6 +113,11 @@ pub type LinkStatus = std::sync::Arc<dyn Fn() -> Option<serde_json::Value> + Sen
 /// while the link isn't running.
 pub type TokenJoin = std::sync::Arc<dyn Fn(&str) -> Option<io::Result<()>> + Send + Sync>;
 
+/// Takes the settings the active site's Site Manager pushed over the machine's LAN trust
+/// connection (`site_settings`, idn-node.md §N.45) as the link's are taken
+/// (`LinkClient::take_settings`).
+pub type PushedSettings = std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync>;
+
 /// Where the link's site comes from and goes to.
 pub trait SiteStore: Send + Sync {
     /// The machine's key (one for every site).
@@ -150,6 +155,9 @@ pub trait SiteStore: Send + Sync {
     /// How to join a site by token through the link, for the Node's own join (one join
     /// taking a code or a token, §N.46).
     fn set_token_join(&self, _f: TokenJoin) {}
+    /// How to take settings the Site Manager pushes over the LAN trust connection (one
+    /// push, two ways: idn-site-manager.md §SM.5.3).
+    fn set_pushed_settings(&self, _f: PushedSettings) {}
     /// The Node's status as its panel and API give it (`NodeStatus` as JSON), for the
     /// local API's `GET /status` (§N.46); `None` without one here (a link on its own, or
     /// a Node whose panel isn't running).
@@ -165,14 +173,25 @@ pub trait SiteStore: Send + Sync {
         ))
     }
     /// Remote support (§N.48), once the modules run: the store hands it the remote-support
-    /// requests that come over the trust connection (idn-site-manager.md §SM.10.7).
-    fn set_remote_support(&self, _r: std::sync::Weak<crate::link::remote::Remote>) {}
+    /// requests that come over the trust connection (idn-site-manager.md §SM.10.7). The
+    /// Node's own type, as `Any` (this crate doesn't know it).
+    fn set_remote_support(&self, _r: std::sync::Weak<dyn std::any::Any + Send + Sync>) {}
     /// Puts the Node's keys of the settings document (`node.toml`, §N.45) in force as a
     /// change made on this machine, and saves them there: each key given set, the others
     /// as they are, all checked before any is taken. `Ok(false)`: no Node holds them here
     /// (the caller writes them to the file as given).
     fn set_node_settings(&self, _part: &toml::Table) -> io::Result<bool> {
         Ok(false)
+    }
+    /// Runs a command the Site Manager sent over the link (`idn.identify`, `idn.restart`:
+    /// `idn_open_protocol::node::command`) with the Node's one handler, the one its trust
+    /// connection's commands take too (idn-site-manager.md §SM.7.6). Refused where no Node
+    /// holds the machine's screens and services.
+    fn run_command(&self, _c: &idn_open_protocol::node::command::Command) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this needs the IDN Node",
+        ))
     }
 }
 

@@ -1,27 +1,26 @@
-//! `idn-omt`: the bridge between Open Media Transport and IDN (spec/extensions/
+//! `idn omt`: the bridge between Open Media Transport and IDN (spec/extensions/
 //! idn-omt.md §O.5). `idn omt recv` offers an OMT source as an IDN source; `idn omt send`
 //! offers an IDN source as an OMT source; tally goes back the other way in both. The IDN
 //! Node runs one for each of its `omt.recvs` and `omt.sends`.
 //!
-//!   idn-omt list
-//!   idn-omt recv "HOST (Name)" | omt://host:port [--name NAME] [--no-node] [--seconds S]
-//!   idn-omt send "HOST (Source)" [--name NAME] [--quality low|standard|high] [--no-node] [--seconds S]
+//!   idn omt list
+//!   idn omt recv "HOST (Name)" | omt://host:port [--name NAME] [--no-node] [--seconds S]
+//!   idn omt send "HOST (Source)" [--name NAME] [--quality low|standard|high] [--no-node] [--seconds S]
 
-use crate::vmx::{Profile, to_uyvy, uyvy_to_planes};
+use crate::vmx::{Profile, planes_to_wire, to_uyvy, uyvy_to_planes};
 use crate::{Event, Receiver, Sender, SenderConfig};
 use idn_open_protocol::api::{
-    AudioBlock, Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig, VideoFrame,
+    AudioBlock, Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig,
 };
-use idn_open_protocol::color::{AlphaMode, ColorConfig};
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
 use idn_open_protocol::shq::{Fourcc, Plane};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-usage: idn-omt list
-       idn-omt recv \"HOST (Name)\" | omt://host:port [--name NAME] [--no-node] [--seconds S]
-       idn-omt send \"HOST (Source)\" [--name NAME] [--quality low|standard|high] [--no-node] [--seconds S]
+usage: idn omt list
+       idn omt recv \"HOST (Name)\" | omt://host:port [--name NAME] [--no-node] [--seconds S]
+       idn omt send \"HOST (Source)\" [--name NAME] [--quality low|standard|high] [--no-node] [--seconds S]
 
   Open Media Transport (OMT) and IDN, both ways. list: the OMT sources on the network.
   recv: an OMT source as the IDN source NAME (default: \"OMT NAME\", its own name);
@@ -122,7 +121,6 @@ fn recv(src: &str, name: &str, node: Option<&idn_open_protocol::node::Node>, unt
     // A new frame rate seen, and in how many pictures in a row.
     let mut rate_seen: Option<((u32, u32), u32)> = None;
     let mut tally_at = Instant::now();
-    let cc = ColorConfig::default();
     while Instant::now() < until {
         // Tally is passed on whether pictures come or not.
         let e = rx.recv(Duration::from_millis(200));
@@ -169,57 +167,51 @@ fn recv(src: &str, name: &str, node: Option<&idn_open_protocol::node::Node>, unt
                     *has_alpha = p.alpha;
                 }
                 let o = &*o;
-                let (y, cb, cr, a) = uyvy_to_planes(&p.uyvy, p.width, p.height, p.alpha);
+                let (mut y, mut cb, mut cr, a) =
+                    uyvy_to_planes(&p.uyvy, p.width, p.height, p.alpha);
                 let (w, h) = (p.width, p.height);
+                // An IDN output carries straight alpha and BT.709 (a BT.601 picture's
+                // planes sent as they were came out with its colours off). Premultiplied
+                // or BT.601 pictures are put right on the planes themselves; the rest go
+                // as they came. (They went through RGBA and back, three whole-picture
+                // conversions, for graphics with alpha that needed none.)
+                let premultiplied = a.is_some() && p.premultiplied;
+                let bt601 = p.color_space == 601;
+                if premultiplied || bt601 {
+                    planes_to_wire(
+                        &mut y,
+                        &mut cb,
+                        &mut cr,
+                        a.as_deref(),
+                        w,
+                        premultiplied,
+                        bt601,
+                    );
+                }
                 let plane = |data: Vec<u8>, pw: usize| Plane {
                     width: pw,
                     height: h,
                     data,
                 };
-                // Through RGBA with alpha (graphics for keying: it keeps it), and for a
-                // BT.601 picture (SD): its planes would go out as BT.709, colours off (bug
-                // run 2026-11-25); the output makes RGBA its own again.
-                let rgba_path = a.is_some() || p.color_space == 601;
-                let r = match a {
-                    _ if rgba_path => {
-                        let mut planes = vec![plane(y, w), plane(cb, w / 2), plane(cr, w / 2)];
-                        if let Some(a) = a {
-                            planes.push(plane(a, w));
-                        }
-                        // (As the source says: its matrix and its alpha's convention.)
-                        let cc = ColorConfig {
-                            matrix: if p.color_space == 601 {
-                                idn_open_protocol::color::Matrix::Bt601
-                            } else {
-                                idn_open_protocol::color::Matrix::Bt709
-                            },
-                            wire_alpha: if p.premultiplied {
-                                AlphaMode::Premultiplied
-                            } else {
-                                AlphaMode::Straight
-                            },
-                            ..cc
-                        };
-                        let rgba = idn_open_protocol::color::planes_to_rgba(
-                            &planes,
-                            w,
-                            h,
-                            AlphaMode::Straight,
-                            &cc,
-                        );
-                        o.send(VideoFrame::rgba(w, h, rgba.into(), AlphaMode::Straight))
+                let mut planes = vec![plane(y, w), plane(cb, w / 2), plane(cr, w / 2)];
+                // With alpha (graphics for keying) as SHQ7, the alpha plane as it is.
+                let layout = match a {
+                    Some(a) => {
+                        planes.push(plane(a, w));
+                        Fourcc::Shq7
                     }
-                    _ => o.send_planes(PlanarFrame {
-                        layout: Fourcc::Shq2,
-                        width: w,
-                        height: h,
-                        planes: Arc::new(vec![plane(y, w), plane(cb, w / 2), plane(cr, w / 2)]),
-                        timestamp: None,
-                        timecode: None,
-                        audio: None,
-                        coded: None,
-                    }),
+                    None => Fourcc::Shq2,
                 };
+                let r = o.send_planes(PlanarFrame {
+                    layout,
+                    width: w,
+                    height: h,
+                    planes: Arc::new(planes),
+                    timestamp: None,
+                    timecode: None,
+                    audio: None,
+                    coded: None,
+                });
                 if let Err(e) = r {
                     eprintln!("idn-omt: {e}");
                 }
@@ -323,4 +315,3 @@ fn send(
         }
     }
 }
-

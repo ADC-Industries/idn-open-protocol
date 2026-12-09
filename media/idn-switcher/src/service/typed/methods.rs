@@ -38,6 +38,7 @@ impl Command {
         "multiview_layout",
         "multiview",
         "publish_program",
+        "compositor_chroma",
         "remove_input",
         "rename_input",
         "audio_offset",

@@ -166,7 +166,8 @@ pub struct Output {
 /// (§5.1.2). Longer names would be published cut short, under a name that doesn't match.
 pub const MAX_FULL_NAME: usize = 63;
 
-/// The previous RGBA frame (buffer, width, height, stride, alpha) and its planes.
+/// The previous RGBA frame (buffer, width, height, stride, alpha, layout, BGRA) and its
+/// planes.
 type LastFrame = (
     Arc<[u8]>,
     usize,
@@ -174,6 +175,8 @@ type LastFrame = (
     usize,
     AlphaMode,
     Fourcc,
+    // BGRA rather than RGBA.
+    bool,
     Arc<Vec<Plane>>,
 );
 

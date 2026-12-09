@@ -5,9 +5,16 @@
 // Each invocation makes 8 pixels of a row: 8 luma samples and 4 of each chroma. Pictures
 // are read as bytes from one storage buffer (each picture's Y, Cb, Cr, then A, at the
 // offsets in its layer), the result written as bytes, 4 to a word.
+//
+// Composed in 4:2:0 (idn-switcher.md §S.2a; `size.w` 1 or 2), a chroma sample is made
+// once for each two rows, on the first of them: the mean of the two rows' 4:2:2
+// composite, rounded up, as an encoder takes 4:2:2 down to 4:2:0 (so a 4:2:0 picture shown
+// at its own size comes out as it came). Written as 4:2:0 planes (1), or as 4:2:2 with the
+// row written twice (2: the one up-conversion, for outputs that need 4:2:2).
 
 struct Globals {
-    // Program width, height, chroma width, (unused).
+    // Program width, height, chroma width; the chroma written: 0 4:2:2, 1 4:2:0, 2 4:2:0
+    // written as 4:2:2 (each chroma row twice).
     size: vec4<u32>,
     // Words a row: luma, chroma; first word of Cb, of Cr.
     strides: vec4<u32>,
@@ -34,7 +41,9 @@ struct Layer {
     // The border's colour Y, Cb, Cr.
     bcol: vec4<f32>,
     // Opacity (0–256 as the CPU's weight), mode (0 a bus, 1 a keyed layer),
-    // 1 when the picture is shown at its own size, whole (read as it is, not scaled).
+    // 1 when the picture is shown at its own size, whole (read as it is, not scaled),
+    // 1 when its chroma is 4:2:0 in its region (half the rows: a 4:2:0 picture kept so
+    // while composing in 4:2:0).
     par: vec4<f32>,
 };
 
@@ -89,7 +98,9 @@ fn inside(l: Layer, plane: u32, i: u32, row: u32) -> vec3<i32> {
 fn sample(l: Layer, plane: u32, i: i32, j: i32) -> f32 {
     let chroma = plane == 1u || plane == 2u;
     let pw = select(l.size.x, l.size.z, chroma);
-    let ph = l.size.y;
+    // A 4:2:0 picture's chroma: half the rows (each serving two of the picture's).
+    let half = chroma && l.par.w > 0.5;
+    let ph = select(l.size.y, (l.size.y + 1u) / 2u, half);
     var off: u32;
     switch plane {
         case 0u: { off = l.offs.x; }
@@ -98,7 +109,7 @@ fn sample(l: Layer, plane: u32, i: i32, j: i32) -> f32 {
         default: { off = l.offs.w; }
     }
     if l.par.z > 0.5 {
-        return rd(off + u32(j) * pw + u32(i));
+        return rd(off + select(u32(j), u32(j) / 2u, half) * pw + u32(i));
     }
     let ow = select(l.rect.z, f32((u32(l.rect.z) + 1u) / 2u), chroma);
     let oh = l.rect.w;
@@ -310,14 +321,43 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         outb[row * g.strides.x + gx * 2u + w] = word;
     }
     // 4 of each chroma, a word each.
+    if g.size.w == 0u {
+        for (var plane = 1u; plane < 3u; plane++) {
+            var word = 0u;
+            for (var b = 0u; b < 4u; b++) {
+                let c = gx * 4u + b;
+                let v = select(0.0, composite(plane, c, row), c < g.size.z);
+                word |= (u32(v) & 0xFFu) << (b * 8u);
+            }
+            let base = select(g.strides.w, g.strides.z, plane == 1u);
+            outb[base + row * g.strides.y + gx] = word;
+        }
+        return;
+    }
+    // Composed in 4:2:0: a chroma row for each two rows, made on the first (the last row
+    // of an odd height alone).
+    if (row & 1u) == 1u {
+        return;
+    }
+    let below = min(row + 1u, g.size.y - 1u);
     for (var plane = 1u; plane < 3u; plane++) {
         var word = 0u;
         for (var b = 0u; b < 4u; b++) {
             let c = gx * 4u + b;
-            let v = select(0.0, composite(plane, c, row), c < g.size.z);
+            var v = 0.0;
+            if c < g.size.z {
+                v = ceil((composite(plane, c, row) + composite(plane, c, below)) / 2.0);
+            }
             word |= (u32(v) & 0xFFu) << (b * 8u);
         }
         let base = select(g.strides.w, g.strides.z, plane == 1u);
-        outb[base + row * g.strides.y + gx] = word;
+        if g.size.w == 1u {
+            outb[base + (row / 2u) * g.strides.y + gx] = word;
+        } else {
+            outb[base + row * g.strides.y + gx] = word;
+            if row + 1u < g.size.y {
+                outb[base + (row + 1u) * g.strides.y + gx] = word;
+            }
+        }
     }
 }

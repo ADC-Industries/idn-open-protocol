@@ -156,7 +156,8 @@ pub struct VideoFrame {
     pub height: usize,
     /// Bytes from one RGBA row to the next, at least `4 * width`. Unused for P216.
     pub stride: usize,
-    /// RGBA, 8 bits per channel, sRGB-encoded (as rendered). Unused for P216.
+    /// RGBA (BGRA with [`bgr`](field@VideoFrame::bgr)), 8 bits per channel, sRGB-encoded
+    /// (as rendered). Unused for P216.
     pub rgba: Arc<[u8]>,
     /// How the RGBA's colour relates to its alpha: [`AlphaMode::Opaque`] (alpha
     /// ignored), `Straight` or `Premultiplied` (as most GPU renderers produce).
@@ -175,6 +176,10 @@ pub struct VideoFrame {
     /// samples. Limited range; an 8-bit value `v` is `v << 8`. Width must be even. Use
     /// [`VideoFrame::p216`] to build one.
     pub p216: Option<Arc<[u16]>>,
+    /// The pixels are B, G, R, A in that order rather than R, G, B, A (a screen's BGRx,
+    /// as most desktops give it): converted as they are, with no reordered copy. Use
+    /// [`VideoFrame::bgra`] to build one.
+    pub bgr: bool,
 }
 
 impl VideoFrame {
@@ -190,6 +195,18 @@ impl VideoFrame {
             timecode: None,
             audio: None,
             p216: None,
+            bgr: false,
+        }
+    }
+
+    /// A BGRA frame (a screen's BGRx: alpha ignored with [`AlphaMode::Opaque`]) with rows
+    /// packed tightly; set [`stride`](field@VideoFrame::stride) for padded rows. The
+    /// same as [`VideoFrame::rgba`] but for the byte order: the output converts it as it
+    /// is, without a reordered copy first.
+    pub fn bgra(width: usize, height: usize, bgra: Arc<[u8]>, alpha: AlphaMode) -> Self {
+        VideoFrame {
+            bgr: true,
+            ..VideoFrame::rgba(width, height, bgra, alpha)
         }
     }
 
@@ -208,6 +225,7 @@ impl VideoFrame {
             timecode: None,
             audio: None,
             p216: Some(data),
+            bgr: false,
         }
     }
 }

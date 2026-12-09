@@ -47,3 +47,33 @@ pub mod wav;
 #[cfg(windows)]
 pub mod win;
 pub mod worker;
+
+#[cfg(test)]
+mod workspace_tests {
+    /// The README's Layout names every crate of the workspace (`Cargo.toml`'s
+    /// `members`), so a new crate is described there too.
+    #[test]
+    fn the_readme_layout_names_every_workspace_crate() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cargo = std::fs::read_to_string(root.join("Cargo.toml")).expect("Cargo.toml");
+        let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md");
+        let members = cargo
+            .split("members = [")
+            .nth(1)
+            .and_then(|m| m.split(']').next())
+            .expect("the workspace's members");
+        let layout = readme
+            .split("## Layout")
+            .nth(1)
+            .and_then(|l| l.split("\n## ").next())
+            .expect("README.md's Layout");
+        let missing: Vec<&str> = members
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .filter_map(|m| m.rsplit('/').next())
+            .filter(|name| !layout.contains(&format!("`{name}`")))
+            .collect();
+        assert!(missing.is_empty(), "not in README.md's Layout: {missing:?}");
+    }
+}

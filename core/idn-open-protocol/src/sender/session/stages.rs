@@ -71,9 +71,7 @@ impl Health {
 
     /// The report, once a second, to a receiver that takes them (`stats`).
     pub(super) fn report(&mut self, cx: &Ctx, quality: u8) {
-        if !cx.client.ext.lock_ok().has("stats")
-            || self.since.elapsed() < Duration::from_secs(1)
-        {
+        if !cx.client.ext.lock_ok().has("stats") || self.since.elapsed() < Duration::from_secs(1) {
             return;
         }
         let secs = self.since.elapsed().as_secs_f64();
@@ -160,8 +158,8 @@ pub(super) fn through_rings<'a>(
         if (pic.there() || sound.there())
             && let Some(generation) = rings.offered
         {
-            let taken = client.machine_ok.lock_ok().as_deref()
-                == Some(generation.to_string().as_str());
+            let taken =
+                client.machine_ok.lock_ok().as_deref() == Some(generation.to_string().as_str());
             let mode = taken.then(|| client.machine_gpu.load(Ordering::Relaxed));
             if rings.take.as_ref().map(|t| t.gpu) != mode {
                 rings.take = mode.map(|gpu| Take::new(cache, gpu));
@@ -415,9 +413,14 @@ pub(super) fn choose_codec(
                 // An encoder already running for another receiver, rather than a
                 // second encode or SpeedHQ (§E.18.9); not for an input that only allows
                 // compressed video when the output offers it only to those that prefer it.
+                // (Only where the machine has a hardware encoder: a hub there only for the
+                // CPU's, for receivers that take compressed video only, changes nothing
+                // for the others.)
+                let only = wn.codec_use.as_deref() == Some("only");
+                let gpu = !hub.offered.is_empty();
                 let joins = match wn.codec_use.as_deref() {
-                    Some("prefer") => true,
-                    Some("allow") => hub.out.policy != crate::codec::CodecPolicy::Offer,
+                    Some("prefer") => gpu,
+                    Some("allow") => gpu && hub.out.policy != crate::codec::CodecPolicy::Offer,
                     _ => false,
                 };
                 // The source's own compressed pictures in a codec it decodes, at their
@@ -425,10 +428,9 @@ pub(super) fn choose_codec(
                 // HEVC file was decoded and encoded again as H.264 for receivers on
                 // default settings).
                 let (w, h) = target_size(f, wn);
-                if let Some(c) = hub
-                    .passing()
-                    .filter(|c| joins && wn.codecs.contains(c) && (w, h) == (f.width, f.height))
-                {
+                if let Some(c) = hub.passing().filter(|c| {
+                    (joins || only) && wn.codecs.contains(c) && (w, h) == (f.width, f.height)
+                }) {
                     return Some(c);
                 }
                 if let Some(c) = joins
@@ -441,19 +443,28 @@ pub(super) fn choose_codec(
                 {
                     return Some(c);
                 }
-                crate::codec::choose(
-                    &hub.out,
+                crate::codec::choose_cpu(
                     &hub.offered,
+                    &hub.cpu,
                     &wn.codecs,
                     wn.codec_use.as_deref(),
-                    w * h,
                 )
+                .or_else(|| {
+                    crate::codec::choose(
+                        &hub.out,
+                        &hub.offered,
+                        &wn.codecs,
+                        wn.codec_use.as_deref(),
+                        w * h,
+                    )
+                })
             })
             .flatten()
             .map(|codec| EncKey {
                 codec,
                 size: wn.size,
                 low: wn.low,
+                only: wn.codec_use.as_deref() == Some("only"),
             });
         if coding.coded.as_ref().map(|c| c.1) != want {
             if let Some((slot, _)) = coding.coded.take() {

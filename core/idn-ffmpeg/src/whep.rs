@@ -801,6 +801,8 @@ fn run_feed(st: &State, feed: &str, f: &Feed) -> io::Result<()> {
         queue: 4,
         // (Made Opus for the browser: lossless would only double the network's load.)
         lossless_audio: false,
+        // The two channels it plays, not all of a desk's 32 or 64 sent and decoded.
+        audio_channels: Some(vec![first as u16, first as u16 + 1]),
         // A source that sends H.264 (codec/1, NDI|HX) passes through as it comes, not
         // decoded and encoded again here; the others come as SpeedHQ and are encoded.
         codec: (!listening).then(|| {

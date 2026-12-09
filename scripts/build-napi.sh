@@ -47,6 +47,13 @@ for a in "$@"; do
 done
 [ ${#VARIANTS[@]} -eq 0 ] && VARIANTS=(x64-musl x64-gnu)
 VER="$(sed -n 's/^version = "\(.*\)"/\1/p' "$CRATE/Cargo.toml" | head -1)"
+# package.json is copied as it is: its version must be the crate's (the tarball is named
+# from the crate's), else a bump that missed it ships a package saying the old one.
+PKG_VER="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "$CRATE/package.json" | head -1)"
+if [ "$PKG_VER" != "$VER" ]; then
+  echo "build-napi: package.json says version ${PKG_VER:-(none)}, Cargo.toml $VER: make them the same" >&2
+  exit 1
+fi
 BUILD="${IDN_BUILD:-napi}"
 
 # (IDN_HEAVY_LOCK_HELD=1: run by scripts/package.sh, which holds it already.)

@@ -53,29 +53,28 @@ impl ScreenTickets {
     }
 }
 
+/// `GET /api/users` (admins): [`crate::site_api::users`].
 pub(super) async fn users(State(app): State<App>, h: HeaderMap) -> Response {
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
     }
-    match app.sm.users() {
-        Ok(v) => Json(
-            v.into_iter()
-                .map(|(name, role)| serde_json::json!({ "name": name, "role": role.as_str() }))
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
-        Err(e) => fail(e),
+    match crate::site_api::users(app.sm.site_users()) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
 #[derive(Deserialize)]
 pub(super) struct UserSetBody {
     username: String,
+    #[serde(default)]
     password: String,
     #[serde(default)]
     role: String,
 }
 
+/// `POST /api/users {username, password?, role?}` (admins): [`crate::site_api::user_set`],
+/// audited as the LAN API's `user` command is, a failure too.
 pub(super) async fn user_set(
     State(app): State<App>,
     h: HeaderMap,
@@ -84,16 +83,8 @@ pub(super) async fn user_set(
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
     }
-    // No role: the user's own kept (a password reset doesn't demote), a new user a viewer.
-    let role = match b.role.trim() {
-        "" => None,
-        r => match Role::parse(r) {
-            Some(r) => Some(r),
-            None => return err(StatusCode::BAD_REQUEST, "role is viewer, operator or admin"),
-        },
-    };
-    // Audited as the LAN API's `user` command is, a failure too.
-    let r = app.sm.set_user(&b.username, &b.password, role);
+    let r = crate::site_api::role_of(Some(&b.role))
+        .and_then(|role| crate::site_api::user_set(&app.sm, &b.username, Some(&b.password), role));
     app.sm.audit_result(
         &who(&app, &h),
         "",
@@ -103,14 +94,12 @@ pub(super) async fn user_set(
         r.as_ref().err().map(ToString::to_string).as_deref(),
     );
     match r {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-            err(StatusCode::BAD_REQUEST, e.to_string())
-        }
-        Err(e) => fail(e),
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
+/// `DELETE /api/users/{name}` (admins): [`crate::site_api::user_remove`], audited.
 pub(super) async fn user_remove(
     State(app): State<App>,
     h: HeaderMap,
@@ -119,23 +108,17 @@ pub(super) async fn user_remove(
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
     }
-    let r = app.sm.remove_user(&name);
-    let error = match &r {
-        Ok(true) => None,
-        Ok(false) => Some("no such user".to_owned()),
-        Err(e) => Some(e.to_string()),
-    };
+    let r = crate::site_api::user_remove(&app.sm, &name);
     app.sm.audit_result(
         &who(&app, &h),
         "",
         "user",
         serde_json::json!({ "action": "remove", "name": name }),
-        error.as_deref(),
+        r.as_ref().err().map(ToString::to_string).as_deref(),
     );
     match r {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => err(StatusCode::NOT_FOUND, "no such user"),
-        Err(e) => fail(e),
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
@@ -146,6 +129,7 @@ pub(super) struct AuditQuery {
     n: Option<usize>,
 }
 
+/// `GET /api/audit?after=&n=` (any role): [`crate::site_api::audit`].
 pub(super) async fn audit(
     State(app): State<App>,
     h: HeaderMap,
@@ -154,19 +138,13 @@ pub(super) async fn audit(
     if let Err(e) = require(&app, &h, Role::Viewer) {
         return e;
     }
-    match app.sm.audit_log(q.after, q.n.unwrap_or(200).min(1000)) {
-        Ok(v) => Json(
-            v.into_iter()
-                .map(|(seq, mut rec)| {
-                    if let Some(o) = rec.as_object_mut() {
-                        o.insert("seq".into(), seq.into());
-                    }
-                    rec
-                })
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
-        Err(e) => fail(e),
+    let sm = app.sm.clone();
+    // (The store read off the runtime's workers.)
+    let read =
+        tokio::task::spawn_blocking(move || crate::site_api::audit(sm.site_users(), q.after, q.n));
+    match read.await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => fail(std::io::Error::other(e.to_string())),
     }
 }
 

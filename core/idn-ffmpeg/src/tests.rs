@@ -113,6 +113,57 @@ fn nv12_fast_paths_match_the_general_average() {
     }
 }
 
+/// I420 written at once is what NV12 then I420 gave (the two passes it replaces).
+#[test]
+fn i420_at_once_matches_nv12_then_i420() {
+    let mut seed = 7u32;
+    let mut rnd = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as u8
+    };
+    for (w, h, ch) in [
+        (64usize, 36usize, 36usize),
+        (63, 35, 35),
+        (64, 36, 18),
+        (63, 35, 18),
+    ] {
+        let cw = w.div_ceil(2);
+        let mut plane = |pw: usize, ph: usize| Plane {
+            width: pw,
+            height: ph,
+            data: (0..pw * ph).map(|_| rnd()).collect(),
+        };
+        let planes = vec![plane(w, h), plane(cw, ch), plane(cw, ch)];
+        let (nv12, old, new) = (
+            ffi::Frame::nv12(w, h).unwrap(),
+            ffi::Frame::i420(w, h).unwrap(),
+            ffi::Frame::i420(w, h).unwrap(),
+        );
+        to_nv12(&planes, &nv12);
+        nv12_to_i420(&nv12, &old, (w, h));
+        to_i420(&planes, &new);
+        for (k, (pw, ph)) in [
+            (0, (w, h)),
+            (1, (cw, h.div_ceil(2))),
+            (2, (cw, h.div_ceil(2))),
+        ] {
+            let ((a, sa), (b, sb)) = (old.plane(k), new.plane(k));
+            for r in 0..ph {
+                // SAFETY: row r of plane k of both frames, pw bytes.
+                let (ra, rb) = unsafe {
+                    (
+                        std::slice::from_raw_parts(a.add(r * sa), pw),
+                        std::slice::from_raw_parts(b.add(r * sb), pw),
+                    )
+                };
+                assert_eq!(ra, rb, "{w}x{h} chroma rows {ch}: plane {k} row {r}");
+            }
+        }
+    }
+}
+
 #[test]
 fn av1_sequence_headers_are_found() {
     // Temporal delimiter (type 2, size 0), sequence header (type 1, size 3), frame.

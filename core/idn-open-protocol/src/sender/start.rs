@@ -61,16 +61,19 @@ impl Sender {
         let identify_in: IdentifyQueue = Default::default();
         let mc_demand: Arc<Mutex<(usize, usize)>> = Default::default();
         let cache: Arc<EncodeCache> = Default::default();
-        // Hardware encoders, if the machine has one (§E.18.1: no software fallback).
+        // Hardware encoders, if the machine has one (§E.18.1); the CPU's only for
+        // receivers that take compressed video only.
         let codec_hub = cfg.codec.clone().and_then(|out| {
             let offered = out.encoder.codecs();
-            if offered.is_empty() {
-                crate::log::log("no hardware video encoder: SpeedHQ only");
+            let cpu = out.encoder.cpu_codecs();
+            if offered.is_empty() && cpu.is_empty() {
+                crate::log::log("no video encoder: SpeedHQ only");
                 return None;
             }
             Some(Arc::new(CodecHub {
                 out,
                 offered,
+                cpu,
                 slots: Mutex::default(),
                 coded: Mutex::default(),
                 passed: Default::default(),

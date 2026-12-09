@@ -28,6 +28,23 @@
 
 use std::io;
 
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+use libc::{shm_open, shm_unlink};
+
+/// Android has no POSIX shared memory (bionic leaves `shm_open` out). IDN's programs don't
+/// share pictures on one Android device, so a region is refused there (`ENOSYS`).
+#[cfg(target_os = "android")]
+unsafe fn shm_open(_: *const libc::c_char, _: libc::c_int, _: libc::mode_t) -> libc::c_int {
+    // SAFETY: bionic's errno location for this thread.
+    unsafe { *libc::__errno() = libc::ENOSYS };
+    -1
+}
+
+#[cfg(target_os = "android")]
+unsafe fn shm_unlink(_: *const libc::c_char) -> libc::c_int {
+    -1
+}
+
 /// A mapped region.
 pub struct Region {
     name: String,
@@ -1044,7 +1061,7 @@ impl Region {
             libc::O_RDWR
         };
         // SAFETY: a NUL-terminated name of our own.
-        let fd = unsafe { libc::shm_open(path.as_ptr(), flags, 0o600) };
+        let fd = unsafe { shm_open(path.as_ptr(), flags, 0o600) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1054,7 +1071,7 @@ impl Region {
             unsafe {
                 libc::close(fd);
                 if create {
-                    libc::shm_unlink(path.as_ptr());
+                    shm_unlink(path.as_ptr());
                 }
             }
             Err(e)
@@ -1320,7 +1337,7 @@ impl Drop for Region {
             if self.owner
                 && let Ok(p) = std::ffi::CString::new(format!("/{}", self.name))
             {
-                libc::shm_unlink(p.as_ptr());
+                shm_unlink(p.as_ptr());
             }
         }
         #[cfg(windows)]

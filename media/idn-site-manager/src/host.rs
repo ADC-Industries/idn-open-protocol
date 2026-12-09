@@ -2,8 +2,8 @@
 //! UI in the client): the site authority, the discovery server, the Site Manager's API on the
 //! network, the site on mDNS, the authority's events and the link component
 //! ([`Config::link`]: machines from outside, the `/api/…` API on HTTP, one broker with the
-//! API's), started with [`start`] and stopped with its [`Handle`]. The `idn-discovery-server` program (and `idn site-manager`, as the
-//! Node runs it) is its command line around this.
+//! API's), started with [`start`] and stopped with its [`Handle`]. The `idn discovery-server` command and the `idn-site-manager` program
+//! (as the Node runs it) are its command line around this.
 
 pub use crate::host_api::{
     ApiKeyInfo, Caller, DeviceHealth, DeviceMachine, DeviceProblem, DeviceService, SiteEvent,
@@ -157,14 +157,17 @@ pub struct Handle {
     stop: Arc<AtomicBool>,
     events: Option<std::thread::JoinHandle<()>>,
     dir: PathBuf,
-    /// The site's typed events (the API's push channel's list, or its own without the API).
-    site_events: Arc<idn_open_protocol::web::problems::Events>,
+    /// The site's one event log (`crate::journal`): the API's push channel's, the link's
+    /// stream's, the broker's `idn/site/events`.
+    journal: crate::journal::Journal,
     /// Each machine's last report, for its health after it goes offline.
     last_seen: Arc<crate::host_api::LastSeen>,
     /// When each API key checked here was last noted as used (at most once a minute).
     keys_noted: crate::tokens::KeyUse,
     /// The site's users (the role a token's subject has).
     users: Arc<crate::users::Users>,
+    /// The site's one settings store (§SM.5.4): options, module files, templates.
+    settings: crate::site_settings::SiteSettings,
     /// The link component, when it runs ([`Config::link`]).
     link: Option<LinkRunning>,
     /// Why the link component asked for doesn't run, or its HTTP port isn't served.
@@ -177,6 +180,12 @@ impl Handle {
     /// The site authority (machines, approvals, options, keys).
     pub fn authority(&self) -> &Authority {
         &self.authority
+    }
+
+    /// The site's one settings store (idn-site-manager.md §SM.5.4): the options the
+    /// authority keeps there, the module files and the templates, by scope.
+    pub fn settings(&self) -> &crate::site_settings::SiteSettings {
+        &self.settings
     }
 
     /// The discovery server's port.
@@ -287,13 +296,13 @@ impl Handle {
     /// the machines' own: [`SiteEvent::Other`]). The same list as the push channel's.
     /// `missed`: some after `since` are no longer kept (read the whole state again).
     pub fn events(&self, since: u64) -> SiteEvents {
-        SiteEvents::of(self.site_events.since_numbered(since))
+        SiteEvents::of(self.journal.since(since))
     }
 
     /// [`events`](Self::events), waiting up to `timeout` for one when there is none after
     /// `since` yet (a host's thread, instead of polling).
     pub fn events_wait(&self, since: u64, timeout: Duration) -> SiteEvents {
-        SiteEvents::of(self.site_events.wait(since, timeout))
+        SiteEvents::of(self.journal.wait(since, timeout))
     }
 
     /// Each machine of the site (not removed), typed, however it is connected (the trust
@@ -667,11 +676,21 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
             Err(e) => say(format!("the restored store not renewed: {e}")),
         }
     }
+    // The site's one settings store (E6, idn-site-manager.md §SM.5.4), on the store: the
+    // site authority keeps its options there from its first moment.
+    let settings = match crate::site_settings::SiteSettings::open(&store) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::files::unregister(&cfg.dir);
+            return Err(e);
+        }
+    };
     let a = match open_authority(
         &cfg.dir,
         cfg.passphrase.clone(),
         restored,
         cfg.host.as_ref(),
+        &settings,
         &*say,
     ) {
         Ok(a) => a,
@@ -685,23 +704,47 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
     // The site's one list of users (§SM.3.1), shared by the API, the link and Voice.
     let users = Arc::new(crate::users::Users::new(&cfg.dir));
     let dir = cfg.dir.clone();
-    let r = start_with(cfg, say, a, store, backend, users);
+    let r = start_with(cfg, say, a, (store, backend, settings), users);
     if r.is_err() {
         crate::files::unregister(&dir);
     }
     r
 }
 
-/// [`start`] once the store and the site authority are open.
+/// [`start`] once the store, the settings on it and the site authority are open.
 fn start_with(
     cfg: Config,
     say: Arc<dyn Fn(String) + Send + Sync>,
     a: Authority,
-    store: idn_store::Store,
-    backend: idn_store::Backend,
+    (store, backend, settings): (
+        idn_store::Store,
+        idn_store::Backend,
+        crate::site_settings::SiteSettings,
+    ),
     users: Arc<crate::users::Users>,
 ) -> io::Result<Handle> {
     let server = DiscoveryServer::start(cfg.discovery_port, Some(a.clone()))?;
+    // The site's one event log, on its one store (§SM.6.2), and its one update manager
+    // (§SM.9; its audit the site's until the link takes it over).
+    let journal = crate::journal::Journal::open(&store)?;
+    let updates = crate::updates::Updates::new(&cfg.dir, a.clone(), Some(store.clone()));
+    {
+        let u = users.clone();
+        updates.set_audit(Arc::new(
+            move |by: &str, fp: &str, action: &str, detail: serde_json::Value| {
+                let mut detail = detail;
+                if !fp.is_empty() {
+                    detail["machine"] = fp.into();
+                }
+                u.audit(by, "", action, &detail, None);
+            },
+        ));
+    }
+    let parts = crate::SiteParts {
+        journal: journal.clone(),
+        updates: updates.clone(),
+        settings: settings.clone(),
+    };
     say(format!(
         "discovery server listening on port {}",
         server.port()
@@ -737,6 +780,7 @@ fn start_with(
             cfg.api_port.is_some(),
             (&store, &backend),
             &users,
+            &parts,
             std::net::SocketAddr::from(([127, 0, 0, 1], server.port())),
         ) {
             Ok(r) => Some(r),
@@ -765,6 +809,7 @@ fn start_with(
                 port,
                 link.as_ref().map(|l| l.sm.broker().clone()),
                 Some(users.clone()),
+                parts.clone(),
             ) {
                 Ok(p) => {
                     say(format!(
@@ -827,6 +872,9 @@ fn start_with(
             let _in = rt.enter();
             sm.revoke_machine(fp, by)
         }));
+        // The site's commands (identify, restart, logs; `crate::machine_ops`): a machine
+        // reached only on the link is sent them there.
+        *p.state.link_side.lock_ok() = Some(l.sm.link_side());
         // The link's side of the machines (§SM.7): one list of them with the trust
         // connection's, and a machine connected on the link is reporting (the roll-up's
         // `offline`), its first report still to come right after a token join.
@@ -834,79 +882,11 @@ fn start_with(
         p.state.watch.linked.set(Arc::new(move || {
             w.upgrade().map(|sm| sm.link_sides()).unwrap_or_default()
         }));
-        // One rollout either way (lab N28): a machine not reporting on the LAN is offered
-        // the release over the link, held until it connects (on the link's runtime: the
-        // panel's rollout sends from threads of its own).
-        let (w, rt) = (l.sm.downgrade(), l.rt.handle().clone());
-        p.state.updates.set_link(Arc::new(
-            move |fp: &str, product: &str, version: &str, when: &str, by: &str| {
-                let sm = w.upgrade().ok_or("the link isn't running")?;
-                let _in = rt.enter();
-                match sm.offer_update(product, version, &format!("machine:{fp}"), when, by) {
-                    Ok(m) if !m.is_empty() => Ok(()),
-                    Ok(_) => {
-                        Err("it isn't reporting on the LAN and isn't a machine of the link".into())
-                    }
-                    Err(e) => Err(e.to_string()),
-                }
-            },
-        ));
-        // And the link's API sends a machine reporting on the LAN there.
-        let st = Arc::downgrade(&p.state);
-        l.sm.set_lan_update(Arc::new(
-            move |asked: Option<&[String]>,
-                  skip: &[String],
-                  product: &str,
-                  version: &str,
-                  when: &str,
-                  by: &str| {
-                let Some(s) = st.upgrade() else {
-                    return Vec::new();
-                };
-                let reports = s.authority.node_reports();
-                let to: Vec<String> = reports
-                    .iter()
-                    .filter(|r| r.report.child("update").is_some())
-                    .map(|r| r.fingerprint.clone())
-                    .filter(|fp| asked.is_none_or(|a| a.contains(fp)) && !skip.contains(fp))
-                    .collect();
-                if to.is_empty() {
-                    return Vec::new();
-                }
-                let name = |fp: &str| {
-                    reports
-                        .iter()
-                        .find(|r| r.fingerprint == fp)
-                        .and_then(|r| r.report.attr("name"))
-                        .unwrap_or(fp)
-                        .to_owned()
-                };
-                // A rollout of its own (not the panel's job), each machine sent or refused
-                // alone (another carrier, the track).
-                s.updates
-                    .send_lan(&s.authority, product, version, to, when, s.port, by)
-                    .into_iter()
-                    .map(|(fp, r)| {
-                        // (Said as the link's are: without the machine's "update: ".)
-                        let r = r
-                            .map(|_| ())
-                            .map_err(|e| e.trim_start_matches("update: ").to_owned());
-                        let n = name(&fp);
-                        (fp, n, r)
-                    })
-                    .collect()
-            },
-        ));
+        // One update manager (E7): the API's LAN way and the link's way are both its
+        // (`crate::updates`, set as each starts), so one rollout reaches either.
         if let Some(m) = &p.state.mqtt {
-            let (w1, w2) = (l.sm.downgrade(), l.sm.downgrade());
-            m.set_link(
-                Arc::new(move |fp: &str| w1.upgrade()?.topic_of(fp)),
-                Arc::new(move |ev: serde_json::Value| {
-                    if let Some(sm) = w2.upgrade() {
-                        sm.journal(ev);
-                    }
-                }),
-            );
+            let w = l.sm.downgrade();
+            m.set_link(Arc::new(move |fp: &str| w.upgrade()?.topic_of(fp)));
         }
     }
     // IDN Voice: one per Site Manager (§SM.12), its users the site's, at `/voice` on the
@@ -1015,17 +995,12 @@ fn start_with(
         })
     };
     let stop = Arc::new(AtomicBool::new(false));
-    let site_events = api
-        .as_ref()
-        .map_or_else(idn_open_protocol::web::problems::Events::new, |p| {
-            p.state.watch.events.clone()
-        });
     let last_seen = Arc::new(crate::host_api::LastSeen::default());
     // The authority's events, as they happen (looked at each second for the stop); and
     // the devices' comings and goings, and their reports kept.
     let events = {
         let (a, stop, say, api) = (a.clone(), stop.clone(), say_too, api.clone());
-        let (ev, seen) = (site_events.clone(), last_seen.clone());
+        let (ev, seen) = (journal.clone(), last_seen.clone());
         let link_sm = link.as_ref().map(|l| l.sm.downgrade());
         let link_rt = link.as_ref().map(|l| l.rt.handle().clone());
         let dir = cfg.dir.clone();
@@ -1035,26 +1010,37 @@ fn start_with(
                 let mut online = online_now(&a);
                 // Machines that typed a join code, until their join is told (its method).
                 let mut by_code = std::collections::BTreeSet::new();
-                // Each linked machine's unattended remote support (its own, else the
-                // site's) as last seen: set here as an option (site-wide or the machine's,
-                // from the panel or the console), each machine whose value changed is
-                // sent its settings again (§SM.10.2). A machine linking gets them then.
-                let mut unattended: std::collections::HashMap<String, bool> = Default::default();
+                // The site's options' version as last sent: on a change (from the API, the
+                // console or a host) every machine is sent its settings again, each the way
+                // it is connected (one push, §SM.5.3: they carry unattended remote support,
+                // and over the link the options, which a machine with no trust connection
+                // checks tokens with; idn-link.md §L.4.8).
+                let mut options_v = a.options().version;
+                // The Nodes reporting on their trust connection as last looked at.
+                let mut reporting = std::collections::BTreeSet::new();
                 while !stop.load(Ordering::Relaxed) {
                     let e = a.recv(Duration::from_secs(1));
-                    seen.note(&a.node_reports());
+                    let reports = a.node_reports();
+                    seen.note(&reports);
+                    let now: std::collections::BTreeSet<String> =
+                        reports.into_iter().map(|r| r.fingerprint).collect();
                     if let (Some(sm), Some(rt)) =
                         (link_sm.as_ref().and_then(|w| w.upgrade()), &link_rt)
                     {
-                        let now = sm.remote_unattended_online();
-                        for (fp, on) in &now {
-                            if unattended.get(fp).is_some_and(|was| was != on) {
-                                let (sm, fp) = (sm.clone(), fp.clone());
-                                rt.spawn(async move { sm.push_machine_settings(&fp).await });
-                            }
+                        let v = a.options().version;
+                        if v != options_v {
+                            options_v = v;
+                            let sm = sm.clone();
+                            rt.spawn(async move { sm.push_site_settings().await });
                         }
-                        unattended = now;
+                        // A Node that started reporting on the LAN: its settings there (one
+                        // on the link gets them at its hello).
+                        for fp in now.difference(&reporting) {
+                            let (sm, fp) = (sm.clone(), fp.clone());
+                            rt.spawn(async move { sm.push_machine_settings(&fp).await });
+                        }
                     }
+                    reporting = now;
                     // Relayed pairings past their life: their relays told, the host too.
                     a.expire_key_requests();
                     // Keys made for pairings taken back as they were sent: nobody holds
@@ -1131,10 +1117,11 @@ fn start_with(
         stop,
         events: Some(events),
         dir: cfg.dir,
-        site_events,
+        journal,
         last_seen,
         keys_noted: Default::default(),
         users,
+        settings,
         link,
         link_error,
         voice,
@@ -1145,6 +1132,7 @@ fn start_with(
 /// authority `a` and the Site Manager's folder `dir`. With the API (`api`), the broker's
 /// TCP port is the API's to keep (its MQTT settings, §SM.6.1): none here ([`start`] has
 /// the link serve it when the API then doesn't start).
+#[allow(clippy::too_many_arguments)]
 fn start_link(
     l: &LinkComponent,
     dir: &std::path::Path,
@@ -1152,6 +1140,7 @@ fn start_link(
     api: bool,
     (store, backend): (&idn_store::Store, &idn_store::Backend),
     users: &Arc<crate::users::Users>,
+    parts: &crate::SiteParts,
     discovery: std::net::SocketAddr,
 ) -> io::Result<LinkRunning> {
     // (At most `DEFAULT_WORKERS_MOST` workers: it waits on the network, never computes.)
@@ -1161,6 +1150,8 @@ fn start_link(
     c.authority = Some(a.clone());
     c.store = Some((store.clone(), backend.clone()));
     c.users = Some(users.clone());
+    c.journal = Some(parts.journal.clone());
+    c.updates = Some(parts.updates.clone());
     c.discovery = Some(discovery);
     if api {
         c.mqtt = None;
@@ -1219,6 +1210,7 @@ pub(crate) fn open_authority(
     passphrase: Option<String>,
     restored: bool,
     host: Option<&(String, String)>,
+    settings: &crate::site_settings::SiteSettings,
     say: &(dyn Fn(String) + Send + Sync),
 ) -> io::Result<Authority> {
     // (Already done by `start`, before the store opened: here for `--setup`.)
@@ -1227,13 +1219,18 @@ pub(crate) fn open_authority(
         say("restored the backup the panel staged".into());
         restored = true;
     }
-    // A new site (no CA key yet) takes machines by code or approval
-    // (extensions §E.10.10); a site made before keeps approval until changed.
-    let new_site = !dir.join("ca.key").exists();
-    let a = Authority::open(AuthorityConfig {
-        state_dir: dir.to_owned(),
-        passphrase,
-    })?;
+    // A new site takes machines by code or approval (extensions §E.10.10); a site made
+    // before keeps what it has. New: no options kept in the settings store yet (not "no
+    // CA key": a Node that makes a site makes its keys first, bug run 2026-12-08-2a-2).
+    let new_site = idn_open_protocol::trust::OptionsStore::load(settings)?.is_none();
+    // Its options in the site's one settings store (E6, §SM.5.4), never a file of its own.
+    let a = Authority::open_with_options(
+        AuthorityConfig {
+            state_dir: dir.to_owned(),
+            passphrase,
+        },
+        Arc::new(settings.clone()),
+    )?;
     if new_site {
         a.set_join_mode(idn_open_protocol::trust::JoinMode::CodeOrApproval)?;
     }

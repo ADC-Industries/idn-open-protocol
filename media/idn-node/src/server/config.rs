@@ -230,7 +230,7 @@ impl Default for ClockSettings {
 }
 
 /// The LAN panel's port (§N.11.3).
-pub const LAN_PANEL_PORT: u16 = idn_common::ports::NODE_LAN_PANEL;
+pub const LAN_PANEL_PORT: u16 = idn_common::ports::NODE_LAN_API;
 
 /// A change of settings: `None` leaves a setting as it is; for the optional ones,
 /// `Some(None)` clears it.

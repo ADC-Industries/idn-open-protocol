@@ -1,5 +1,5 @@
-//! Sound cards and IDN: `idn-audio devices` lists them; `idn-audio send` makes a sound
-//! card's input a source; `idn-audio recv` plays a source on a sound card. Dante Virtual
+//! Sound cards and IDN: `idn audio devices` lists them; `idn audio send` makes a sound
+//! card's input a source; `idn audio recv` plays a source on a sound card. Dante Virtual
 //! Soundcard appears as a sound card, so Dante works through it.
 
 use crate::{Capture, CaptureConfig, Playback, PlaybackConfig};
@@ -10,28 +10,28 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-usage: idn-audio devices
-       idn-audio send --name NAME [--device DEV | --loopback | --app PROGRAM] [--channels N] [--labels \"A,B,…\"] [--rate HZ]
+usage: idn audio devices
+       idn audio send --name NAME [--device DEV | --loopback | --app PROGRAM] [--channels N] [--labels \"A,B,…\"] [--rate HZ]
                       [--block-ms MS | --low-latency | --ultra-low] [--device-buffer FRAMES]
                       [--port PORT] [--server HOST[:PORT]] [--no-mdns] [--no-correction]
                       [--seconds N] [--passphrase TEXT | env IDN_PASSPHRASE] [--require-encryption]
                       [--trust-dir DIR [--admin-code CODE]] [--no-node] [--identify-led NAME]
                       [--identify-blink-ms MS]
-       idn-audio recv SOURCE [--device DEV] [--latency MS | --low-latency | --ultra-low] [--device-buffer FRAMES]
+       idn audio recv SOURCE [--device DEV] [--latency MS | --low-latency | --ultra-low] [--device-buffer FRAMES]
                       [--server HOST[:PORT]] [--no-correction]
                       [--baseline-audio] [--seconds N] [--passphrase TEXT | env IDN_PASSPHRASE]
                       [--require-encryption] [--trust-dir DIR [--admin-code CODE]] [--no-node]
                       [--identify-led NAME] [--identify-blink-ms MS]
-       idn-audio recv --routable NAME [--device DEV] [--channels N] [--latency MS | --low-latency | --ultra-low]
+       idn audio recv --routable NAME [--device DEV] [--channels N] [--latency MS | --low-latency | --ultra-low]
                       [--device-buffer FRAMES]
                       [--baseline-audio] [--seconds N] [--identify-led NAME] [--identify-blink-ms MS]
-       idn-audio mic [--name NAME] [--device DEV] [--latency MS] [--seconds N]
-       idn-audio speaker [--name NAME] [--channels N] [send's options]
-       idn-audio apps [--tsv]
-       idn-audio aes67 list [--seconds N (35)] [--interface IP] [--tsv]
-       idn-audio aes67 recv NAME|SDP-FILE [--name NAME] [--jitter-ms MS (4)] [--low-latency] [--interface IP]
+       idn audio mic [--name NAME] [--device DEV] [--latency MS] [--seconds N]
+       idn audio speaker [--name NAME] [--channels N] [send's options]
+       idn audio apps [--tsv]
+       idn audio aes67 list [--seconds N (35)] [--interface IP] [--tsv]
+       idn audio aes67 recv NAME|SDP-FILE [--name NAME] [--jitter-ms MS (4)] [--low-latency] [--interface IP]
                       [--seconds N] [--no-node]
-       idn-audio aes67 send SOURCE --name NAME [--rate 44100|48000|96000 (the machine's)] [--channels N (2)] [--address 239.69.X.Y] [--port P (5004)]
+       idn audio aes67 send SOURCE --name NAME [--rate 44100|48000|96000 (the machine's)] [--channels N (2)] [--address 239.69.X.Y] [--port P (5004)]
                       [--ttl T (32)] [--latency MS (20)] [--interface IP] [--sdp-file FILE] [--no-sap]
                       [--seconds N] [--no-node]
 

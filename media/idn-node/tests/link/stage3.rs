@@ -52,6 +52,8 @@ fn node(d: &Path, h: &Hub, name: &str) -> LinkClient {
         name: name.into(),
         version: "test".into(),
         sites: None,
+        settings: None,
+        carrier: None,
     })
     .unwrap();
     n.enrol(
@@ -371,6 +373,8 @@ fn lan_machine(d: &Path, h: &Hub, name: &str) -> LanMachine {
         name: name.into(),
         version: "test".into(),
         sites: None,
+        settings: None,
+        carrier: None,
     })
     .unwrap();
     let sup = Supervisor::start(n.clone(), d.join("node"));
@@ -417,6 +421,154 @@ fn first_picture(h: &Hub, session: &str) -> Vec<u8> {
         })
     });
     rec.expect("a picture reached the relay").to_vec()
+}
+
+/// A machine on the trust connection only, reporting as a Node, whose `site_settings`
+/// pushes (idn-node.md §N.45) are kept as they come and answered taken.
+struct LanSettings {
+    e: std::sync::Arc<idn_open_protocol::trust::Enrollment>,
+    fp: String,
+    got: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _ds: idn_open_protocol::discovery::DiscoveryServer,
+}
+
+impl Drop for LanSettings {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.e.close();
+    }
+}
+
+impl LanSettings {
+    /// The newest settings it was pushed (null before any).
+    fn last(&self) -> serde_json::Value {
+        self.got.lock().unwrap().last().cloned().unwrap_or_default()
+    }
+}
+
+fn lan_settings_machine(d: &Path, h: &Hub, name: &str) -> LanSettings {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (e, ds) = trust_device(d, h, name);
+    let fp = e.fingerprint();
+    e.send_to_authority(
+        &idn_open_protocol::xml::Element::new(idn_open_protocol::node::report::ELEMENT)
+            .with_attr("v", "1")
+            .with_attr("name", name),
+    );
+    wait("reporting on the LAN", 10, || h.sm.authority().node_online(&fp));
+    let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let (e2, got2, stop2) = (e.clone(), got.clone(), stop.clone());
+    std::thread::spawn(move || {
+        while !stop2.load(Ordering::Relaxed) {
+            let Some(m) = e2.next_node_set(Duration::from_millis(200)) else {
+                continue;
+            };
+            if let Some(v) = m.attr("site_settings")
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(v)
+            {
+                got2.lock().unwrap().push(v);
+            }
+            e2.send_to_authority(
+                &idn_open_protocol::xml::Element::new("idn_node_set_result")
+                    .with_attr("id", m.attr("id").unwrap_or("0"))
+                    .with_attr("ok", "true"),
+            );
+        }
+    });
+    LanSettings {
+        e,
+        fp,
+        got,
+        stop,
+        _ds: ds,
+    }
+}
+
+/// One settings store (E6, idn-site-manager.md §SM.5.4): one write (a site option, then
+/// module files) is what the site authority holds, what the store keeps, what `config_of`
+/// gives, what a LAN machine is pushed on its trust connection and what a linked machine
+/// is pushed over its link; a machine's own file wins over its tag's, which wins over the
+/// site's.
+#[test]
+fn one_settings_write_reaches_every_reader() {
+    let d = dir("one-settings");
+    let h = hub(&d);
+    let linked = node(&d.join("linked"), &h, "Linked");
+    let fp = h
+        .sm
+        .machines()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.name == "Linked")
+        .unwrap()
+        .fingerprint;
+    let tags = BTreeMap::from([("plant".to_owned(), "PD".to_owned())]);
+    h.rt.block_on(h.sm.set_tags(&fp, tags.clone())).unwrap();
+    let lan = lan_settings_machine(&d.join("lan"), &h, "Lan");
+
+    // A site option, through the authority.
+    h.rt.block_on(h.sm.set_remote_unattended(true)).unwrap();
+    let a = h.sm.authority();
+    assert_eq!(a.options().for_device(&fp).bool("remote.unattended"), Some(true));
+    let kept = h.sm.settings().options().unwrap();
+    assert_eq!(kept.version, a.options().version, "the store holds the authority's");
+    assert_eq!(kept.for_device(&lan.fp).bool("remote.unattended"), Some(true));
+    assert_eq!(h.sm.config_of(&lan.fp, &BTreeMap::new())["remote_unattended"], true);
+    wait("the LAN machine's push", 10, || lan.last()["remote_unattended"] == true);
+    wait("the LAN machine's options/1", 10, || {
+        lan.e.options().for_device(&lan.fp).bool("remote.unattended") == Some(true)
+    });
+    wait("the linked machine's push", 10, || {
+        linked.site_config()["remote_unattended"] == true
+    });
+
+    // Module files at three scopes.
+    let file = |who: &str| {
+        format!("[[modbus]]\nenabled = false\nname = \"{who}\"\naddress = \"127.0.0.1:1\"\n")
+    };
+    let put = |scope: &str, text: &str| {
+        h.rt.block_on(h.sm.put_module(scope, "silo", text)).unwrap();
+    };
+    put("site", &file("site"));
+    wait("the site's file on the LAN", 10, || {
+        lan.last()["modules"]["silo"] == file("site").as_str()
+    });
+    wait("the site's file on the link", 10, || {
+        linked.site_config()["modules"]["silo"] == file("site").as_str()
+    });
+    put("tag:plant=PD", &file("tag"));
+    put(&format!("machine:{fp}"), &file("machine"));
+    assert_eq!(h.sm.config_of(&fp, &tags)["modules"]["silo"], file("machine").as_str());
+    assert_eq!(
+        h.sm.config_of(&lan.fp, &BTreeMap::new())["modules"]["silo"],
+        file("site").as_str(),
+        "no tag, not its machine: the site's"
+    );
+    wait("the machine's own file on the link", 10, || {
+        linked.site_config()["modules"]["silo"] == file("machine").as_str()
+    });
+    assert!(
+        h.rt.block_on(h.sm.remove_module(&format!("machine:{fp}"), "silo"))
+            .unwrap()
+    );
+    wait("the tag's file once its own is gone", 10, || {
+        linked.site_config()["modules"]["silo"] == file("tag").as_str()
+    });
+    assert_eq!(lan.last()["modules"]["silo"], file("site").as_str());
+    // The listing, by scope.
+    let scopes: Vec<String> = h
+        .sm
+        .module_files()
+        .unwrap()
+        .into_iter()
+        .map(|(scope, ..)| scope)
+        .collect();
+    assert_eq!(scopes, ["site", "tag:plant=PD"]);
+    drop(lan);
+    linked.stop();
+    h.rt.shutdown_timeout(Duration::from_secs(2));
 }
 
 #[test]

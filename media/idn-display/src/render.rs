@@ -245,6 +245,9 @@ pub struct Renderer {
     pub view: View,
     /// The GPU's name, for the log.
     pub adapter: String,
+    /// It is a software one (llvmpipe, WARP: wgpu's `DeviceType::Cpu`), drawing on the
+    /// CPU's cores.
+    pub software: bool,
 }
 
 /// A texture of `size` and `format` to draw from.
@@ -303,7 +306,8 @@ impl Renderer {
             ..Default::default()
         })
         .map_err(|e| format!("for the display: {e}"))?;
-        let name = adapter.get_info().name;
+        let info = adapter.get_info();
+        let (name, software) = (info.name, info.device_type == wgpu::DeviceType::Cpu);
         let idn_open_protocol::gpu::GpuHandIn { device, queue } = idn_open_protocol::gpu::open_on(
             &adapter,
             &wgpu::DeviceDescriptor {
@@ -410,6 +414,7 @@ impl Renderer {
             mode: Mode::Feed,
             view: View::default(),
             adapter: name,
+            software,
         })
     }
 
@@ -495,6 +500,35 @@ impl Renderer {
                 }
                 self.picture = Some(slot);
             }
+            // HDR tone-mapped on this GPU: its RGBA copied into the texture there.
+            Kind::GpuRgba(g) => {
+                let old = self.picture.take();
+                let slot = self.rgba_slot(old, size, false);
+                if let (Held::Rgba(tex), Some(at)) = (&slot.held, g.planes.first())
+                    && at.width >= size.0 * 4
+                    && at.height >= size.1
+                {
+                    let mut enc = self.device.create_command_encoder(&Default::default());
+                    enc.copy_buffer_to_texture(
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &g.buffer,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: at.offset,
+                                bytes_per_row: Some(at.row_bytes),
+                                rows_per_image: Some(at.height),
+                            },
+                        },
+                        tex.as_image_copy(),
+                        wgpu::Extent3d {
+                            width: size.0,
+                            height: size.1,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    self.queue.submit([enc.finish()]);
+                }
+                self.picture = Some(slot);
+            }
             Kind::Planes { chroma, rgb, .. } | Kind::Gpu { chroma, rgb, .. } => {
                 let fresh = !matches!(&self.picture, Some(s) if matches!(s.held, Held::Yuv(..)) && s.size == size && s.chroma == Some(*chroma));
                 if fresh {
@@ -577,7 +611,7 @@ impl Renderer {
                             }
                             self.queue.submit([enc.finish()]);
                         }
-                        Kind::Rgba(_) => {}
+                        Kind::Rgba(_) | Kind::GpuRgba(_) => {}
                     }
                     let k = terms(rgb);
                     let bytes: Vec<u8> = k.iter().flat_map(|v| v.to_le_bytes()).collect();

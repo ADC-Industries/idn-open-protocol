@@ -4,7 +4,7 @@
 //! it shows (program, scenes, mixes, the multiview). Keys and masks give the
 //! picture an alpha plane (or multiply the one it has).
 
-use crate::frame::{Frame, Ycc};
+use crate::frame::{Frame, Sampling, Ycc};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::shq::Plane;
 use serde_json::{Value, json};
@@ -627,8 +627,19 @@ impl Chain {
             .any(|s| matches!(s, Step::Scroll(x, y) if *x != 0.0 || *y != 0.0))
     }
 
-    /// `f` through the filters, at `t` seconds (for a scroll).
+    /// `f` through the filters, at `t` seconds (for a scroll). A 4:2:0 picture comes out
+    /// 4:2:0 (§S.2a), as [`into_420`](Frame::into_420) of the same filters on it made 4:2:2:
+    /// the filters that work sample by sample run on its own chroma rows (the same thing);
+    /// a chroma key, a LUT (a chroma sample from its pixels) and a scroll (by single rows)
+    /// run on it made 4:2:2, then averaged down.
     pub fn apply(&self, f: &Frame, t: f64) -> Frame {
+        let across_rows = self
+            .steps
+            .iter()
+            .any(|s| matches!(s, Step::ChromaKey(_) | Step::Lut(_) | Step::Scroll(..)));
+        if f.sampling == Sampling::S420 && across_rows && !f.deferred() {
+            return self.apply(&f.clone().into_422(), t).into_420();
+        }
         let mut f = copy(f);
         for s in &self.steps {
             match s {
@@ -720,6 +731,7 @@ fn copy(f: &Frame) -> Frame {
         cb: take(&f.cb),
         cr: take(&f.cr),
         a: f.a.as_deref().map(take),
+        sampling: f.sampling,
         coefs: None,
         gpu: None,
     }
@@ -741,9 +753,12 @@ fn ramp(v: f32, at: f32, width: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// A picture's rows, a band of them to a thread.
+/// A picture's rows, a band of them to a thread (a 4:2:0 picture's in pairs: the band's
+/// chroma rows are its own, [`Sampling::chroma_row`] of its rows counted from its first).
 struct Rows<'a> {
     width: usize,
+    /// How the chroma is laid out.
+    sampling: Sampling,
     y: &'a mut [u8],
     cb: &'a mut [u8],
     cr: &'a mut [u8],
@@ -761,14 +776,20 @@ fn par_rows(f: &mut Frame, work: impl Fn(Rows) + Sync) {
         crate::par::threads()
     };
     let band = h.div_ceil(threads).max(1);
+    // (A 4:2:0 band an even number of rows, half as many of chroma.)
+    let (band, cband) = match f.sampling {
+        Sampling::S422 => (band, band),
+        Sampling::S420 => (band.div_ceil(2) * 2, band.div_ceil(2)),
+    };
+    let sampling = f.sampling;
     let mut no_alpha: Vec<u8> = Vec::new();
     let a: &mut [u8] = f.a.as_deref_mut().unwrap_or(&mut no_alpha);
     let has_a = !a.is_empty();
     let work = &work;
     crate::par::scope(|s| {
         let mut ys = f.y.chunks_mut(band * w);
-        let mut cbs = f.cb.chunks_mut(band * cw);
-        let mut crs = f.cr.chunks_mut(band * cw);
+        let mut cbs = f.cb.chunks_mut(cband * cw);
+        let mut crs = f.cr.chunks_mut(cband * cw);
         let mut as_ = a.chunks_mut(band * w);
         while let (Some(y), Some(cb), Some(cr)) = (ys.next(), cbs.next(), crs.next()) {
             let a = if has_a {
@@ -778,6 +799,7 @@ fn par_rows(f: &mut Frame, work: impl Fn(Rows) + Sync) {
             };
             let r = Rows {
                 width: w,
+                sampling,
                 y,
                 cb,
                 cr,
@@ -803,10 +825,8 @@ fn key_by(f: &mut Frame, cover: impl Fn(u8, u8, u8) -> u8 + Sync) {
         let w = r.width;
         let cw = Frame::chroma_width(w);
         for row in 0..r.y.len() / w {
-            let (cb, cr) = (
-                &r.cb[row * cw..(row + 1) * cw],
-                &r.cr[row * cw..(row + 1) * cw],
-            );
+            let c = r.sampling.chroma_row(row);
+            let (cb, cr) = (&r.cb[c * cw..(c + 1) * cw], &r.cr[c * cw..(c + 1) * cw]);
             let (y, a) = (
                 &r.y[row * w..(row + 1) * w],
                 &mut r.a[row * w..(row + 1) * w],
@@ -1325,5 +1345,31 @@ mod tests {
         let back: Vec<Value> = items.iter().map(Item::to_json).collect();
         assert_eq!(items_from_json(&Value::Array(back)).unwrap(), items);
         assert!(items_from_json(&json!([{"type": "blur"}])).is_err());
+    }
+
+    /// §S.2a: a 4:2:0 picture through the filters comes out 4:2:0, the filters on its 4:2:2
+    /// form averaged down, to the bit: those sample by sample on its own rows (in bands in
+    /// parallel: a picture large enough, an odd height), a chroma key and a scroll by way
+    /// of 4:2:2.
+    #[test]
+    fn a_420_picture_filters_as_its_422_form() {
+        let (w, h) = (1000, 405);
+        let f = crate::frame::varied(w, h, 7, false).into_420();
+        for v in [
+            json!([
+                {"type": "correct", "brightness": 0.1, "saturation": 1.4, "hue": 12},
+                {"type": "luma_key", "min": 0.1, "min_smooth": 0.05},
+                {"type": "sharpen", "amount": 0.5},
+            ]),
+            json!([
+                {"type": "chroma_key", "colour": "#00ff00", "similarity": 0.3},
+                {"type": "scroll", "x": 0.1, "y": 0.13},
+            ]),
+        ] {
+            let c = chain(v);
+            let got = c.apply(&f, 1.0);
+            assert_eq!(got.sampling, Sampling::S420);
+            assert_eq!(got, c.apply(&f.clone().into_422(), 1.0).into_420());
+        }
     }
 }

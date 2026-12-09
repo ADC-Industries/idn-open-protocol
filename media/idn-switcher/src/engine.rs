@@ -19,6 +19,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 mod frame_clock;
+mod chroma_choice;
 mod hdr_sender;
 mod inputs;
 mod mixes;
@@ -29,6 +30,7 @@ mod tallies;
 mod titling;
 mod triggering;
 mod views;
+use chroma_choice::*;
 use frame_clock::*;
 use inputs::*;
 use mixes::*;
@@ -65,7 +67,7 @@ use support::{
 };
 pub use types::{
     AudioSource, PictureLoader, SlideAction, Slideshow, Source, Stinger, TimerAction, TimerMode,
-    Trigger, TriggerAction, TriggerEvent, View,
+    TitlePictureLoader, Trigger, TriggerAction, TriggerEvent, View,
 };
 
 /// Pictures in a slideshow, at most.
@@ -303,6 +305,8 @@ struct State {
     mixes: BTreeMap<u32, MixState>,
     /// What the operator hears (§S.24).
     monitor: Monitor,
+    /// The compositor's chroma setting (§S.2a): auto, 4:2:2 or 4:2:0; graphics; the hold.
+    chroma: crate::chroma::ChromaPrefs,
 }
 
 /// The switcher's monitor (§S.24): what the operator hears, as streamed. The stream's
@@ -387,6 +391,9 @@ struct Slot {
     /// How its pictures are decoded (lab 521: nothing showed it): 0 not yet, 1 on the
     /// CPU, 2 kept on the GPU (decoded there), 3 coefficients reconstructed on the GPU.
     decode_path: std::sync::atomic::AtomicU8,
+    /// Its pictures' chroma as they arrive (`chroma::Native::code`: 0 none yet, 1 4:2:0,
+    /// 2 4:2:2, 3 4:4:4), for the compositor's choice (§S.2a).
+    chroma_in: std::sync::atomic::AtomicU8,
     /// The receiver's last error and when (lab 521-A: an 8K picture was refused with
     /// nothing said), in the state for 30 s.
     last_error: Mutex<Option<(Instant, String)>>,
@@ -400,6 +407,10 @@ struct Slot {
     /// The newest picture fitted to the program size, the count it was made from and its
     /// timestamp.
     fitted: Mutex<Option<(u64, Arc<Frame>, i64)>>,
+    /// The same at 4:2:0, for the CPU compositor working in 4:2:0 (§S.2a), kept apart so
+    /// that it and the 4:2:2 takers (the preview output, the multiview) don't make each
+    /// other's again every frame.
+    fitted_420: Mutex<Option<(u64, Arc<Frame>, i64)>>,
     connected: AtomicBool,
     /// Pictures arrive in this session (cleared at each connection change).
     running: AtomicBool,
@@ -506,7 +517,7 @@ struct Shared {
     /// Each title's texts as last drawn (drawn again when a clock or timer changes them).
     title_texts: Mutex<BTreeMap<u32, Vec<String>>>,
     /// Pictures titles show, read once (§S.19).
-    title_pictures: Mutex<BTreeMap<String, Arc<Frame>>>,
+    title_pictures: Mutex<BTreeMap<String, Arc<crate::title::Picture>>>,
     /// Timers, by name (§S.19).
     timers: Mutex<BTreeMap<String, Timer>>,
     /// Counts the timers' seconds moving on (a running timer's or an until timer's), raised
@@ -552,6 +563,8 @@ struct Shared {
     /// Slideshows' places, by input id.
     slides: Mutex<BTreeMap<u32, Arc<SlideCtl>>>,
     loader: Mutex<Option<PictureLoader>>,
+    /// How titles read their pictures, as RGBA (else through `loader`).
+    title_loader: Mutex<Option<TitlePictureLoader>>,
     /// Called with a stinger's clip input as the stinger starts (to play a file from its
     /// start), see [`Switcher::on_stinger`].
     on_stinger: Mutex<Option<StingerHook>>,
@@ -606,6 +619,9 @@ struct Shared {
     monitor_card: Mutex<Option<crate::card::CardOut>>,
     /// What composites: "GPU: name" or "CPU" (with why not the GPU).
     compositor: Mutex<String>,
+    /// The compositor's chroma as chosen frame to frame (§S.2a), and the program output's
+    /// layout as last sent.
+    chroma: Mutex<ChromaRun>,
     /// The last frame's compositing time, µs, and frames late.
     frame_us: AtomicU64,
     /// Its parts, µs: composing, the multiview, sending.
@@ -625,6 +641,20 @@ struct Shared {
     /// The worst frame time and the worst lateness of a frame's start in the last full
     /// 10 s, µs (for finding stalls), and the window being measured.
     worst: Mutex<Worst>,
+}
+
+/// The compositor's chroma from frame to frame (§S.2a).
+#[derive(Default)]
+struct ChromaRun {
+    /// The mode and why.
+    chooser: crate::chroma::Chooser,
+    /// The program output's planes as last sent: 4:2:0 only while nothing on it needs
+    /// 4:2:2.
+    sent: crate::frame::Sampling,
+    /// Pictures are kept 4:2:0 where they come so (inputs' decoded SpeedHQ pictures,
+    /// scenes drawn on the CPU): set by the frame clock while the program is composed on
+    /// the CPU in 4:2:0 (no GPU compositor: nothing takes these pictures to a GPU).
+    keep_420: bool,
 }
 
 /// Worst frame times, by 10 s windows.
@@ -663,6 +693,13 @@ impl Switcher {
     /// slideshow shows its error).
     pub fn set_picture_loader(&self, loader: PictureLoader) {
         *self.shared.loader.lock_ok() = Some(loader);
+    }
+
+    /// How titles read their pictures, as RGBA: drawn with the title's other graphics as
+    /// they are (without it, from the [picture loader](Switcher::set_picture_loader),
+    /// turned into RGBA once).
+    pub fn set_title_picture_loader(&self, loader: TitlePictureLoader) {
+        *self.shared.title_loader.lock_ok() = Some(loader);
     }
 
     /// Called with a stinger's clip input as each stinger starts — a program plays a file
@@ -810,6 +847,9 @@ struct SceneDrawer {
     // (Used by the GPU path only.)
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     keep_scenes: bool,
+    /// The chroma scenes drawn on the CPU are laid out in (§S.2a: 4:2:0 for the scene
+    /// worker while the CPU compositor works in 4:2:0).
+    sampling: crate::frame::Sampling,
 }
 
 #[cfg(test)]

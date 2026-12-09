@@ -17,25 +17,30 @@ impl State {
         role: Option<users::Role>,
     ) -> Response {
         match cmd {
-            "release/done" => match self.updates.upload_done() {
+            "release/done" => match self.updates.upload_done(user) {
                 Ok(m) => {
-                    self.log(&format!("panel: release {} {} kept", m.product, m.version));
+                    let s = |k: &str| m[k].as_str().unwrap_or("").to_owned();
+                    self.log(&format!(
+                        "panel: release {} {} kept",
+                        s("product"),
+                        s("version")
+                    ));
                     Response::json(
-                        serde_json::json!({"ok": true, "product": m.product, "version": m.version})
+                        serde_json::json!({"ok": true, "product": m["product"], "version": m["version"]})
                             .to_string(),
                     )
                 }
                 Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
             },
-            "release/delete" => {
-                match self.updates.delete(
-                    &field(body, "product").unwrap_or_default(),
-                    &field(body, "version").unwrap_or_default(),
-                ) {
-                    Ok(()) => ok(),
-                    Err(e) => Response::json_err("400 Bad Request", &e.to_string()),
-                }
-            }
+            "release/delete" => match crate::site_api::release_delete(
+                &self.updates,
+                &field(body, "product").unwrap_or_default(),
+                &field(body, "version").unwrap_or_default(),
+                user,
+            ) {
+                Ok(()) => ok(),
+                Err(e) => e.lan(),
+            },
             "update" => {
                 let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
                 let to: Vec<String> = v["to"]
@@ -47,13 +52,11 @@ impl State {
                     })
                     .unwrap_or_default();
                 match self.updates.start(
-                    &self.authority,
                     v["product"].as_str().unwrap_or(""),
                     v["version"].as_str().unwrap_or(""),
                     to,
                     v["when"].as_str().unwrap_or("now"),
                     v["staged"].as_bool().unwrap_or(true),
-                    self.port,
                     user,
                 ) {
                     Ok(j) => {
@@ -73,7 +76,7 @@ impl State {
             }
             "rollback" => {
                 let fp = field(body, "fingerprint").unwrap_or_default();
-                match updates::rollback(&self.authority, &fp) {
+                match crate::site_api::rollback(&self.updates, &fp, user) {
                     Ok(()) => {
                         self.log(&format!(
                             "panel: rollback asked of {}",
@@ -81,7 +84,15 @@ impl State {
                         ));
                         ok()
                     }
-                    Err(e) => Response::json_err("400 Bad Request", &e),
+                    Err(e) => e.lan(),
+                }
+            }
+            // The one revoke rule (§SM.4.5, crate::site_api::revoke), by this user.
+            "revoke" => {
+                let fp = field(body, "fingerprint").unwrap_or_default();
+                match crate::site_api::revoke(self, &fp, user) {
+                    Ok(()) => ok(),
+                    Err(e) => e.lan(),
                 }
             }
             "apply" => match self.apply(body) {
@@ -296,47 +307,27 @@ impl State {
             },
             // A token for an engine (idn-site-manager.md §SM.3.5), for this user, as their role allows.
             "token" => self.token_request(body, user, role.unwrap_or(users::Role::Viewer)),
-            // Users (idn-site-manager.md §SM.3): added, changed or removed; their sessions end.
+            // Users (idn-site-manager.md §SM.3): added, changed or removed; their sessions
+            // end (crate::site_api, as `/api/users` does it).
             "user" => {
                 let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
                 let name = v["name"].as_str().unwrap_or("").trim().to_owned();
-                // One lifecycle (users::set_user, users::remove_user): their engine tokens
-                // withdrawn first, on every machine (§SM.3.5); not written: nothing
-                // changed.
                 let res = match v["action"].as_str().unwrap_or("") {
-                    // No role: the user's own kept (a password reset doesn't demote), a
-                    // new user a viewer (bug run O).
-                    "set" => match v["role"].as_str().filter(|r| !r.is_empty()) {
-                        Some(r) if users::Role::parse(r).is_none() => {
-                            Err("role: viewer, operator or admin".into())
-                        }
-                        r => users::set_user(
-                            &self.authority,
-                            &self.dir,
-                            &self.users,
-                            &name,
-                            v["password"].as_str(),
-                            r.and_then(users::Role::parse),
-                        )
-                        .map(|_| ())
-                        .map_err(|e| e.to_string()),
-                    },
-                    "remove" => {
-                        match users::remove_user(&self.authority, &self.dir, &self.users, &name) {
-                            Ok(true) => Ok(()),
-                            Ok(false) => Err(format!("no user {name:?}")),
-                            Err(e) => Err(e.to_string()),
-                        }
-                    }
-                    _ => Err("action: set or remove".into()),
+                    "set" => crate::site_api::role_of(v["role"].as_str()).and_then(|role| {
+                        crate::site_api::user_set(self, &name, v["password"].as_str(), role)
+                            .map(|_| ())
+                    }),
+                    "remove" => crate::site_api::user_remove(self, &name),
+                    _ => Err(crate::site_api::ApiError::BadRequest(
+                        "action: set or remove".into(),
+                    )),
                 };
                 match res {
                     Ok(()) => {
-                        self.sessions.end_user(&name);
                         self.log(&format!("panel: user {name} changed by {user}"));
                         ok()
                     }
-                    Err(e) => Response::json_err("400 Bad Request", &e),
+                    Err(e) => e.lan(),
                 }
             }
             _ => match self.change(cmd, body) {
@@ -364,6 +355,15 @@ impl State {
                     "body": body,
                 }))
             }
+        }
+    }
+
+    /// The ways to the site's machines for a command ([`crate::machine_ops`]): the trust
+    /// connection, and the link when it runs.
+    pub(super) fn ways(&self) -> crate::machine_ops::Ways<'_> {
+        crate::machine_ops::Ways {
+            authority: &self.authority,
+            link: self.link_side.lock_ok().clone(),
         }
     }
 
@@ -428,54 +428,29 @@ impl State {
                 .parse()
                 .map_err(|_| io::Error::other("no request"))
                 .and_then(|id| a.deny(id)),
-            // The one rule (§SM.4.5): the link's revoke when it runs (listed for good too),
-            // else the site authority's.
-            "revoke" => {
-                let fp = s("fingerprint");
-                let revoker = self.revoker.lock_ok().clone();
-                match revoker {
-                    Some(r) => r(&fp, "lan api"),
-                    None => crate::machines::revoke_on_authority(a, &self.dir, &fp),
-                }
-                .and_then(|known| {
-                    known
-                        .then_some(())
-                        .ok_or_else(|| io::Error::other("no such machine"))
-                })
-            }
             // A pairing relay, or not.
             "relay" => a.set_relay(&s("fingerprint"), field_bool(b, "on").unwrap_or(false)),
-            // A service on a machine restarted, or the machine identified on its screens
-            // (a client's Site page).
-            "restart" | "identify" => {
+            // A service on a machine restarted, the machine identified on its screens, or its
+            // logs asked for now (idn-node.md §N.16): the site's one handler each
+            // (`crate::machine_ops`), on the LAN or over the link.
+            "restart" | "identify" | "logs" => {
+                use idn_open_protocol::node::command::Command;
                 let fp = s("fingerprint");
-                let (k, v) = if cmd == "restart" {
-                    let svc = s("service");
-                    if svc.is_empty() {
-                        return Err("service: the service to restart".into());
-                    }
-                    ("restart", svc)
-                } else {
-                    let secs = field(b, "seconds")
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                        .unwrap_or(10)
-                        .clamp(1, 60);
-                    ("identify", secs.to_string())
+                let c = match cmd {
+                    "restart" => Command::restart(&s("service"))
+                        .ok_or_else(|| "service: the service to restart".to_owned())?,
+                    "identify" => Command::identify(
+                        field(b, "seconds").and_then(|v| v.trim().parse::<u64>().ok()),
+                    ),
+                    _ => Command::Logs,
                 };
-                match a.set_node(&fp, &[(k, v.as_str())], Duration::from_secs(5)) {
-                    Ok(r) if r.attr("ok") == Some("true") => Ok(()),
-                    Ok(r) => Err(io::Error::other(
-                        r.attr("error").unwrap_or("refused").to_owned(),
-                    )),
-                    Err(e) => Err(e),
-                }
-            }
-            // A machine's logs, asked for now (idn-node.md §N.16).
-            "logs" => {
-                let fp = s("fingerprint");
-                a.collect_logs(&fp, Duration::from_secs(20)).map(|snap| {
-                    self.log(&format!("panel: logs collected from {fp} ({snap})"));
-                })
+                crate::machine_ops::run(&self.ways(), &fp, &c)
+                    .map(|v| {
+                        if let Some(snap) = v["snapshot"].as_str() {
+                            self.log(&format!("panel: logs collected from {fp} ({snap})"));
+                        }
+                    })
+                    .map_err(crate::site_api::ApiError::into_io)
             }
             "clear" => a.clear_denied(&s("fingerprint")),
             "node" => {
@@ -704,7 +679,7 @@ impl State {
         // The site CA's lists (devices, revocations, denials) sent to the store's copy of
         // the folder at once: a container replaced within the 30 s sync must not trust a
         // machine revoked here.
-        if r.is_ok() && matches!(cmd, "approve" | "deny" | "revoke" | "clear") {
+        if r.is_ok() && matches!(cmd, "approve" | "deny" | "clear") {
             crate::files::changed(&self.dir);
         }
         r.map_err(|e| e.to_string())

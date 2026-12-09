@@ -443,3 +443,324 @@ fn a_compositor_made_again_takes_the_first_ones_gpu_pictures() {
         "the picture on the first device composed"
     );
 }
+
+/// Composed in 4:2:0 (§S.2a): every transition is the 4:2:2 composite with each pair of
+/// chroma rows averaged (as the encoders' down step), within the steps the 4:2:2
+/// comparison allows; written as 4:2:2 (the up-conversion in the same pass), the same
+/// rows doubled.
+#[test]
+fn composes_in_420_as_the_cpu_averages_down() {
+    let _one = crate::GPU_TESTS.lock_ok();
+    // (An odd height: the last chroma row alone.)
+    for (w, h) in [(1280, 720), (640, 361)] {
+        let Some(mut g) = gpu(w, h) else { return };
+        let a = Arc::new(pattern(w, h, 1));
+        let b = Arc::new(pattern(w, h, 2));
+        let bus = |p: &Arc<Frame>| Layer::fitted(p.clone(), w, h);
+        let kinds = [
+            Kind::Mix,
+            Kind::Fade,
+            Kind::Wipe(Direction::Left, 0.0),
+            Kind::Wipe(Direction::Down, 0.05),
+            Kind::Wipe(Direction::Circle, 0.1),
+            Kind::Zoom,
+        ];
+        for kind in kinds {
+            for t in [0.0, 0.3, 0.5, 1.0] {
+                let scene = Scene {
+                    width: w,
+                    height: h,
+                    program: bus(&a),
+                    transition: Some((bus(&b), kind, t)),
+                    ftb: 0.0,
+                    pattern: None,
+                    stinger: None,
+                };
+                let cpu = compose::transition(&a, &b, kind, t);
+                let allowed = match kind {
+                    Kind::Wipe(Direction::Circle, _) => 1,
+                    Kind::Zoom => ZOOM_STEPS,
+                    _ => 0,
+                };
+                g.out_chroma = OutChroma::S420;
+                let gpu = g.compose(&scene).unwrap();
+                assert_eq!(gpu.sampling, Sampling::S420, "{kind:?}");
+                assert_eq!(gpu.cb.len(), Frame::chroma_width(w) * h.div_ceil(2));
+                let want = cpu.clone().into_420();
+                let d = max_diff(&gpu, &want);
+                assert!(d <= allowed, "4:2:0 {w}x{h} {kind:?} at {t}: off by {d}");
+                g.out_chroma = OutChroma::S420As422;
+                let gpu = g.compose(&scene).unwrap();
+                assert_eq!(gpu.sampling, Sampling::S422, "{kind:?}");
+                let d = max_diff(&gpu, &want.into_422());
+                assert!(d <= allowed, "4:2:0 as 4:2:2 {kind:?} at {t}: off by {d}");
+            }
+        }
+        // A key and fade to black, likewise.
+        let mut lower = pattern(w, h, 3);
+        lower.a = Some((0..w * h).map(|i| ((i % w) * 255 / w) as u8).collect());
+        let scene = Scene {
+            width: w,
+            height: h,
+            program: bus(&a),
+            transition: None,
+            ftb: 0.3,
+            pattern: None,
+            stinger: Some(bus(&Arc::new(lower.clone()))),
+        };
+        let mut cpu = (*a).clone();
+        compose::key(&mut cpu, &lower, 1.0);
+        compose::to_black(&mut cpu, 0.3);
+        g.out_chroma = OutChroma::S420;
+        let gpu = g.compose(&scene).unwrap();
+        assert_eq!(max_diff(&gpu, &cpu.into_420()), 0, "key and fade in 4:2:0");
+    }
+}
+
+/// A 4:2:0 picture (SpeedHQ 4:2:0 coefficients, as NDI sends above 1080p) at the
+/// program's size, composed in 4:2:0: its own chroma rows come out as they are (no
+/// doubling and averaging back), to the bit in f64; odd sizes too.
+#[test]
+fn a_420_picture_passes_through_a_420_program() {
+    let _one = crate::GPU_TESTS.lock_ok();
+    use idn_open_protocol::shq::encode::{EncodeInput, EncodeOptions, encode};
+    use idn_open_protocol::shq::{
+        Fourcc, Limits, Picture, Plane, VideoParams, decode_coefficients,
+    };
+    for (w, h) in [(1280, 720), (722, 301)] {
+        let Some(mut g) = gpu(w, h) else { return };
+        let src = pattern(w, h, 6);
+        let (cw, ch) = (Frame::chroma_width(w), h.div_ceil(2));
+        let half = |p: &[u8]| -> Vec<u8> {
+            (0..ch)
+                .flat_map(|r| p[2 * r * cw..][..cw].iter().copied())
+                .collect()
+        };
+        let plane = |width, height, data| Plane {
+            width,
+            height,
+            data,
+        };
+        let planes = vec![
+            plane(w, h, src.y.clone()),
+            plane(cw, ch, half(&src.cb)),
+            plane(cw, ch, half(&src.cr)),
+        ];
+        let payload = encode(
+            &EncodeInput {
+                fourcc: Fourcc::Shq0,
+                width: w,
+                height: h,
+                planes: &planes,
+                precise: None,
+            },
+            &EncodeOptions {
+                quality: 92,
+                ..Default::default()
+            },
+        );
+        let vp = VideoParams {
+            fourcc: *b"SHQ0",
+            width: w as u32,
+            height: h as u32,
+            field_id: 0,
+        };
+        let c = decode_coefficients(&vp, &payload, &Limits::default()).unwrap();
+        let pic = Arc::new(Frame::from_owned(Picture::from_coefficients(c)));
+        let scene = Scene {
+            width: w,
+            height: h,
+            program: Layer::fitted(pic.clone(), w, h),
+            transition: None,
+            ftb: 0.0,
+            pattern: None,
+            stinger: None,
+        };
+        g.out_chroma = OutChroma::S420;
+        let gpu = g.compose(&scene).unwrap();
+        assert_eq!(gpu.sampling, Sampling::S420);
+        // The CPU's decode (rows doubled) taken down again: its own rows.
+        let want = pic.pixels().into_420();
+        let allowed = match g.precision() {
+            crate::idct::Precision::F64 => 0,
+            crate::idct::Precision::F32 => 1,
+        };
+        let d = max_diff(&gpu, &want);
+        assert!(d <= allowed, "{w}x{h}: off by {d}");
+        // And as 4:2:2 again (an output that needs it): the same picture as before.
+        g.out_chroma = OutChroma::S422;
+        let gpu = g.compose(&scene).unwrap();
+        let d = max_diff(&gpu, &pic.pixels());
+        assert!(d <= allowed, "{w}x{h} back in 4:2:2: off by {d}");
+    }
+}
+
+/// The mode changed between pipelined frames: each frame comes out wholly in the chroma
+/// it went in with (a clean switch at a picture's boundary).
+#[test]
+fn a_chroma_switch_between_pipelined_frames_is_clean() {
+    let _one = crate::GPU_TESTS.lock_ok();
+    let (w, h) = (640, 360);
+    let Some(mut g) = gpu(w, h) else { return };
+    let pics: Vec<Arc<Frame>> = (0..5).map(|k| Arc::new(pattern(w, h, k as u8))).collect();
+    let scene = |p: &Arc<Frame>| Scene {
+        width: w,
+        height: h,
+        program: Layer::fitted(p.clone(), w, h),
+        transition: None,
+        ftb: 0.0,
+        pattern: None,
+        stinger: None,
+    };
+    let modes = [
+        OutChroma::S422,
+        OutChroma::S420,
+        OutChroma::S420,
+        OutChroma::S420As422,
+        OutChroma::S422,
+    ];
+    let mut f = Frame::black(1, 1);
+    g.out_chroma = modes[0];
+    assert!(!g.compose_next(&scene(&pics[0]), &mut f).unwrap());
+    for k in 1..5 {
+        g.out_chroma = modes[k];
+        assert!(g.compose_next(&scene(&pics[k]), &mut f).unwrap());
+        let before = (*pics[k - 1]).clone();
+        let want = match modes[k - 1] {
+            OutChroma::S422 => before,
+            OutChroma::S420 => before.into_420(),
+            OutChroma::S420As422 => before.into_420().into_422(),
+        };
+        assert_eq!(f.sampling, want.sampling, "frame {}", k - 1);
+        assert_eq!(f, want, "frame {} as it went in", k - 1);
+    }
+}
+
+/// §S.2a: the CPU compositor in 4:2:0 (a run without a GPU) makes what the GPU's 4:2:0
+/// compositor makes from the same pictures: the GPU's 4:2:2 layers, the CPU's their 4:2:0
+/// form (as a decoded 4:2:0 picture is kept there), within the steps the 4:2:2 comparison
+/// allows. (The zoom's preview alike all the way down: the GPU scales it from its 4:2:2
+/// rows, the CPU from its 4:2:0 half.)
+#[test]
+fn the_cpu_in_420_makes_what_the_gpu_makes_in_420() {
+    let _one = crate::GPU_TESTS.lock_ok();
+    use crate::frame::varied;
+    // (An odd height: the last chroma row alone.)
+    for (w, h) in [(1280, 720), (640, 361)] {
+        let Some(mut g) = gpu(w, h) else { return };
+        g.out_chroma = OutChroma::S420;
+        let bus = |p: &Arc<Frame>| Layer::fitted(p.clone(), w, h);
+        let kinds = [
+            Kind::Mix,
+            Kind::Fade,
+            Kind::Wipe(Direction::Left, 0.0),
+            Kind::Wipe(Direction::Down, 0.05),
+            Kind::Wipe(Direction::Circle, 0.1),
+            Kind::Zoom,
+        ];
+        for kind in kinds {
+            let flat = kind == Kind::Zoom;
+            let a = Arc::new(varied(w, h, 1, flat));
+            let b = Arc::new(varied(w, h, 2, flat));
+            let (a4, b4) = ((*a).clone().into_420(), (*b).clone().into_420());
+            for t in [0.0, 0.3, 0.5, 1.0] {
+                let scene = Scene {
+                    width: w,
+                    height: h,
+                    program: bus(&a),
+                    transition: Some((bus(&b), kind, t)),
+                    ftb: 0.0,
+                    pattern: None,
+                    stinger: None,
+                };
+                let gpu = g.compose(&scene).unwrap();
+                let cpu = compose::transition(&a4, &b4, kind, t);
+                assert_eq!(
+                    (gpu.sampling, cpu.sampling),
+                    (Sampling::S420, Sampling::S420)
+                );
+                let allowed = match kind {
+                    Kind::Wipe(Direction::Circle, _) => 1,
+                    Kind::Zoom => ZOOM_STEPS,
+                    _ => 0,
+                };
+                let d = max_diff(&gpu, &cpu);
+                assert!(d <= allowed, "{w}x{h} {kind:?} at {t}: off by {d}");
+            }
+        }
+        // A key and fade to black over a 4:2:0 program.
+        let a = Arc::new(varied(w, h, 3, false));
+        let mut lower = varied(w, h, 4, false);
+        lower.a = Some((0..w * h).map(|i| ((i % w) * 255 / w) as u8).collect());
+        let scene = Scene {
+            width: w,
+            height: h,
+            program: bus(&a),
+            transition: None,
+            ftb: 0.3,
+            pattern: None,
+            stinger: Some(bus(&Arc::new(lower.clone()))),
+        };
+        let gpu = g.compose(&scene).unwrap();
+        let mut cpu = (*a).clone().into_420();
+        compose::key(&mut cpu, &lower, 1.0);
+        compose::to_black(&mut cpu, 0.3);
+        assert_eq!(max_diff(&gpu, &cpu), 0, "{w}x{h} key and fade in 4:2:0");
+    }
+}
+
+/// How far the GPU's HDR program may be from the CPU's, in 16-bit steps: the CPU's tables
+/// are within a 10-bit step (64) of the exact sums for Y, two (128) for Cb and Cr (each
+/// the average of two pixels' rounded values), as `color::to_hdr`'s own tests allow; the
+/// GPU (`lift.wgsl`) computes the exact sums in f32.
+const HDR_Y_STEPS: u16 = 64;
+/// See [`HDR_Y_STEPS`].
+const HDR_C_STEPS: u16 = 128;
+
+/// The HDR program (R.24, §S.34) made on the GPU (each picture lifted by `lift.wgsl`,
+/// composed in 16 bits, read back as P216) against the CPU's (the 8-bit program made HDR
+/// by `color::to_hdr::ToHdr`, as the HDR sender does), for the same varied picture, PQ and
+/// HLG: every sample within [`HDR_Y_STEPS`] / [`HDR_C_STEPS`].
+#[test]
+fn the_gpu_makes_the_hdr_program_the_cpu_makes() {
+    use crate::frame::varied;
+    use idn_open_protocol::color::Transfer;
+    use idn_open_protocol::color::to_hdr::ToHdr;
+    let _one = crate::GPU_TESTS.lock_ok();
+    // (An odd height: the last row alone.)
+    for (w, h) in [(1280, 720), (640, 361)] {
+        let Some(mut g) = gpu(w, h) else { return };
+        let a = Arc::new(varied(w, h, 5, false));
+        let scene = Scene {
+            width: w,
+            height: h,
+            program: Layer::fitted(a.clone(), w, h),
+            transition: None,
+            ftb: 0.0,
+            pattern: None,
+            stinger: None,
+        };
+        for transfer in [Transfer::Pq, Transfer::Hlg] {
+            g.set_hdr(transfer);
+            g.compose(&scene).unwrap();
+            let Some(gpu) = g.take_hdr() else {
+                // (Its 16-bit pictures more than this GPU's buffers take: made on the CPU.)
+                eprintln!("{w}x{h} {transfer:?}: no HDR program on this GPU: not tested");
+                continue;
+            };
+            let cpu = ToHdr::new(transfer, 203.0).picture(&a.y, &a.cb, &a.cr, w, h, 4);
+            assert_eq!(gpu.len(), cpu.len(), "{w}x{h} {transfer:?}: P216's size");
+            let worst = |r: std::ops::Range<usize>| {
+                gpu[r.clone()]
+                    .iter()
+                    .zip(&cpu[r])
+                    .map(|(p, q)| p.abs_diff(*q))
+                    .max()
+                    .unwrap_or(0)
+            };
+            let (y, c) = (worst(0..w * h), worst(w * h..2 * w * h));
+            assert!(y <= HDR_Y_STEPS, "{w}x{h} {transfer:?}: Y off by {y}");
+            assert!(c <= HDR_C_STEPS, "{w}x{h} {transfer:?}: Cb Cr off by {c}");
+        }
+    }
+}

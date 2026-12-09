@@ -1,13 +1,13 @@
 //! The PipeWire stream of a granted screen: formats offered and chosen (DMA-BUF where
 //! the device imports it, else shared memory), each picture taken on PipeWire's thread
-//! and handed to ours, which makes it RGBA or planar on the GPU and gives the sink the
-//! newest at the asked rate.
+//! and handed to ours, which keeps it in memory or makes it planar on the GPU and gives
+//! the sink the newest at the asked rate.
 
 use super::*;
 use idn_common::sync::LockOk as _;
 
 /// A picture as it came: (format, width, height, stride, bytes).
-pub(super) type Raw = (u32, usize, usize, usize, Vec<u8>);
+pub(super) type Raw = (u32, usize, usize, usize, Arc<[u8]>);
 
 /// A DMA-BUF picture as it came, its buffer held until the GPU has read it.
 // (Read with the `gpu` feature only.)
@@ -39,10 +39,17 @@ pub type ShareDevice = idn_open_protocol::gpu::GpuHandIn;
 #[cfg(not(feature = "gpu"))]
 pub type ShareDevice = std::convert::Infallible;
 
-/// A picture for the sink: RGBA in memory, or planar on the GPU.
+/// A picture for the sink: in memory, or planar on the GPU.
 #[derive(Clone)]
 pub enum Shot {
-    Rgba(Arc<[u8]>),
+    /// Four bytes a pixel, `stride` bytes from one row to the next (at least four times
+    /// the width), the fourth byte ignored: R, G, B in that order, or B, G, R with `bgr`
+    /// (the desktop's own order, kept: the output converts either as it is).
+    Memory {
+        data: Arc<[u8]>,
+        stride: usize,
+        bgr: bool,
+    },
     #[cfg(feature = "gpu")]
     Gpu(idn_open_protocol::gpu::GpuPicture),
 }
@@ -118,9 +125,9 @@ pub(super) struct State {
     awaiting: Arc<Mutex<Option<Instant>>>,
     /// To our own thread: PipeWire's is small and must not wait.
     tx: std::sync::mpsc::SyncSender<Incoming>,
-    /// Picture buffers our thread is done with, copied into again (
-    /// a new one each picture).
-    back: std::sync::mpsc::Receiver<Vec<u8>>,
+    /// Picture buffers our thread is done with, copied into again once nobody holds
+    /// them (not a new one each picture).
+    back: std::sync::mpsc::Receiver<Arc<[u8]>>,
     pictures: Arc<AtomicU64>,
     ended: Arc<Mutex<Option<String>>>,
     /// The buffers our thread holds (see [`RequeueState`]).
@@ -363,20 +370,15 @@ pub(super) unsafe extern "C" fn on_process(data: *mut c_void) {
                                 (m as *const u8).add(d.mapoffset as usize + off),
                                 need,
                             );
-                            let mut v = s.back.try_recv().unwrap_or_default();
-                            v.clear();
-                            v.extend_from_slice(src);
+                            let v = copy_shared(src, free_buffer(&s.back, need));
                             libc::munmap(m, len);
                             Some(v)
                         }
                     } else if d.kind == 1 && !d.data.is_null() {
-                        let mut v = s.back.try_recv().unwrap_or_default();
-                        v.clear();
-                        v.extend_from_slice(std::slice::from_raw_parts(
-                            (d.data as *const u8).add(off),
-                            need,
-                        ));
-                        Some(v)
+                        Some(copy_shared(
+                            std::slice::from_raw_parts((d.data as *const u8).add(off), need),
+                            free_buffer(&s.back, need),
+                        ))
                     } else {
                         None
                     };
@@ -392,6 +394,19 @@ pub(super) unsafe extern "C" fn on_process(data: *mut c_void) {
     }
     // SAFETY: a buffer dequeued from this stream, given back once.
     unsafe { (s.lib.stream_queue_buffer)(s.stream, newest) };
+}
+
+/// A buffer of `len` bytes from those our thread gave back that nobody holds any more
+/// (the output lets a picture go once the next replaces it), for [`copy_shared`]; ones
+/// still held are dropped from the pool (freed by their last holder), as are ones of
+/// another size.
+fn free_buffer(back: &std::sync::mpsc::Receiver<Arc<[u8]>>, len: usize) -> Option<Arc<[u8]>> {
+    while let Ok(mut a) = back.try_recv() {
+        if a.len() == len && Arc::get_mut(&mut a).is_some() {
+            return Some(a);
+        }
+    }
+    None
 }
 
 /// A running screen share stream; stops when dropped.
@@ -417,7 +432,8 @@ unsafe impl Send for ScreenStream {}
 impl ScreenStream {
     /// Reads the granted screen: every `period`, the newest picture to `sink`, or the last
     /// one again (a desktop sends pictures only when something changes; a still slide is
-    /// still a source). RGBA, the same buffer when repeated; or, given a `gpu` device
+    /// still a source). In memory (the desktop's byte order where the output takes it),
+    /// the same buffer when repeated; or, given a `gpu` device
     /// that imports the desktop's DMA-BUF pictures, planar on that GPU (nothing through
     /// this memory), shared memory again if a picture can't be read there.
     pub fn start(
@@ -445,7 +461,7 @@ impl ScreenStream {
         };
         // Pictures converted and handed on here; it ends when the stream is gone.
         let (tx, rx) = std::sync::mpsc::sync_channel::<Incoming>(2);
-        let (back_tx, back) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        let (back_tx, back) = std::sync::mpsc::sync_channel::<Arc<[u8]>>(4);
         let (rq, nd, aw) = (requeue.clone(), no_dmabuf.clone(), awaiting.clone());
         std::thread::Builder::new()
             .name("idn-screen-share".into())
@@ -474,15 +490,33 @@ impl ScreenStream {
                     }
                     match newest {
                         Some(Incoming::Raw((fmt, w, h, stride, data))) => {
-                            // The buffer from two pictures back: the output kept the last
-                            // one until this one replaces it, so that one is free by now.
-                            let reuse = spare.take();
-                            let rgba = to_rgba(fmt, &data, w, h, stride, reuse);
-                            spare = match last.replace((w, h, Shot::Rgba(rgba))) {
-                                Some((_, _, Shot::Rgba(a))) => Some(a),
-                                _ => None,
+                            // The desktop's own order is handed on in the buffer it came
+                            // in; other formats are reordered as RGBA, into the buffer
+                            // from two pictures back (the output kept the last one until
+                            // this one replaces it, so that one is free by now).
+                            let shot = match direct_order(fmt) {
+                                Some(bgr) => Shot::Memory { data, stride, bgr },
+                                None => {
+                                    let rgba = to_rgba(fmt, &data, w, h, stride, spare.take());
+                                    let _ = back_tx.try_send(data);
+                                    Shot::Memory {
+                                        data: rgba,
+                                        stride: w * 4,
+                                        bgr: false,
+                                    }
+                                }
                             };
-                            let _ = back_tx.try_send(data);
+                            // The picture replaced: copied into again by PipeWire's
+                            // thread (once the output lets it go), or reordered into.
+                            if let Some((_, _, Shot::Memory { data: old, .. })) =
+                                last.replace((w, h, shot))
+                            {
+                                if direct_order(fmt).is_some() {
+                                    let _ = back_tx.try_send(old);
+                                } else {
+                                    spare = Some(old);
+                                }
+                            }
                         }
                         Some(Incoming::Dma(d)) => {
                             #[cfg(feature = "gpu")]

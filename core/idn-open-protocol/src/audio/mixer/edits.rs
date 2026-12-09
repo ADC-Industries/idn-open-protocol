@@ -3,16 +3,21 @@
 use super::*;
 
 /// Places a routed block's channels on the device's (see [`Lane::push`]).
-pub(crate) fn route_channels(
+pub(crate) fn route_channels_into(
     src: &[Vec<f32>],
     frames: usize,
     n: usize,
     map: &[(usize, u16)],
-) -> Vec<Vec<f32>> {
+    out: &mut Vec<Vec<f32>>,
+) {
     // Only the channels the routes feed (the resampler takes no others): the rest empty,
     // not a zeroed block each (16 stereo sources on a 32-channel desk allocated and zeroed
-    // 32 channels a block each).
-    let mut out = vec![Vec::new(); n];
+    // 32 channels a block each). The buffers are the caller's, kept between blocks.
+    out.resize_with(n, Vec::new);
+    out.truncate(n);
+    for o in out.iter_mut() {
+        o.clear();
+    }
     for &(i, d) in map {
         if let (Some(s), Some(o)) = (src.get(i), out.get_mut(d as usize)) {
             if o.is_empty() {
@@ -23,7 +28,6 @@ pub(crate) fn route_channels(
             }
         }
     }
-    out
 }
 
 /// Fades the interleaved ring's front in over `fade` frames. What it doesn't hold yet of

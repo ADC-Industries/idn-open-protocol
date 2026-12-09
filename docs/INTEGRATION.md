@@ -15,7 +15,7 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.9-Beta50`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.10-Beta51`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
@@ -448,7 +448,7 @@ for d in monitor.devices() {                            // or monitor.recv() for
 NDI devices appear too if their application advertises them, with NDI's standard values
 (no frame counters for NDI receivers). While the server is unreachable the last known
 list stays and `monitor.server_reachable()` is false. On the command line:
-`idn-dsctl --server HOST status`. Outputs and inputs re-register by themselves when the
+`idn dsctl --server HOST status`. Outputs and inputs re-register by themselves when the
 Discovery Server restarts, and an output starts fine even if the server is down.
 
 **Source list hints.** `Source::is_idn()` and `Source::offers("secure")` come from the
@@ -579,7 +579,7 @@ at the next session, the channel caps at once.
 **Setting options.** At the server's console: `options`, `set adapt.floor 60`,
 `set channel.max_rate_mbps 50 device <fingerprint>`, `set mcast.mode encrypted output
 Program`, `unset …`. From an application embedding the server: `Authority::set_option`.
-From a device with the admin role: `idn-dsctl --server … --trust-dir … set …`.
+From a device with the admin role: `idn dsctl --server … --trust-dir … set …`.
 
 **Access tokens.** The same site key signs access tokens for the media engines
 (idn-site-manager.md §SM.3.5): `Authority::issue_token(user, name, engine, machine, scope, ttl)`

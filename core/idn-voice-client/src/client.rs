@@ -462,3 +462,13 @@ impl Drop for Client {
         self.close();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// [`Client::message`](super::Client::message)'s "1–2,000 characters" is the server's
+    /// limit (idn-voice's `MAX_MESSAGE_CHARS`).
+    #[test]
+    fn the_message_limit_said_is_the_servers() {
+        assert_eq!(idn_voice::model::MAX_MESSAGE_CHARS, 2000);
+    }
+}

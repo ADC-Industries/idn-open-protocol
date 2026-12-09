@@ -55,6 +55,12 @@ fn yes() -> bool {
 /// The last channel a feed's `|ch=N` may name: the pair N, N+1 within an IDN source's 64.
 pub const MAX_FEED_CHANNEL: u32 = 63;
 
+/// A text message's length at most, in characters (a person's or a program's post).
+pub const MAX_MESSAGE_CHARS: usize = 2000;
+
+/// A site's Voice channels at most (and so the most a driver's list can name).
+pub const MAX_CHANNELS: usize = 100;
+
 /// Why `s` can't be an IEM channel's source, if it can't (§V.4): `SOURCE`, an IDN source's
 /// name, or `SOURCE|ch=N`, its channels N and N+1 (N from 1 to [`MAX_FEED_CHANNEL`]: a
 /// desk's matrix or aux pair); at most 200 characters, no control characters.
@@ -556,7 +562,7 @@ pub struct Driver {
 }
 
 impl Driver {
-    /// Checked as given: an id, a name, at most 32 roles and 100 channels.
+    /// Checked as given: an id, a name, at most 32 roles and [`MAX_CHANNELS`] channels.
     pub fn check(&self) -> Result<(), String> {
         let id = self.id.trim();
         if id.is_empty() || id.chars().count() > 128 || id.chars().any(char::is_control) {
@@ -568,8 +574,8 @@ impl Driver {
         if self.roles.len() > 32 || !self.roles.iter().all(|r| valid_name(r)) {
             return Err("driver roles: at most 32, each 1 to 64 characters".into());
         }
-        if self.channels.len() > 100 || !self.channels.iter().all(|c| valid_name(c)) {
-            return Err("driver channels: at most 100 names".into());
+        if self.channels.len() > MAX_CHANNELS || !self.channels.iter().all(|c| valid_name(c)) {
+            return Err(format!("driver channels: at most {MAX_CHANNELS} names"));
         }
         Ok(())
     }

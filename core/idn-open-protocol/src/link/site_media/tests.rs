@@ -1,0 +1,446 @@
+use super::*;
+use std::net::SocketAddr;
+use std::sync::mpsc;
+
+/// A site link on a byte stream in memory: (the viewer's end, the serving end).
+fn pair() -> (SiteConn, SiteConn) {
+    let (a, b) = {
+        let _g = crate::quic::runtime().enter();
+        tokio::io::duplex(1 << 16)
+    };
+    let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    (
+        SiteConn::over(a, true, "site".into(), "g".into(), addr),
+        SiteConn::over(b, false, "viewer".into(), "v".into(), addr),
+    )
+}
+
+/// A stand-in for the gateway: its control stream's messages as they come, and its end.
+struct Fake {
+    conn: SiteConn,
+    ctl: SiteSend,
+    got: mpsc::Receiver<Control>,
+}
+
+impl Fake {
+    fn on(conn: SiteConn) -> Fake {
+        let (ctl, mut r) = conn.accept_bi().unwrap();
+        let (tx, got) = mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(Some(m)) = r.recv() {
+                let c = serde_json::from_slice(&m).expect("a control message");
+                if tx.send(c).is_err() {
+                    break;
+                }
+            }
+        });
+        Fake { conn, ctl, got }
+    }
+
+    fn say(&mut self, c: &Control) {
+        self.ctl.send(&serde_json::to_vec(c).unwrap()).unwrap();
+    }
+
+    fn heard(&self) -> Control {
+        self.got
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a message")
+    }
+
+    fn catalogue(&mut self, names: &[&str]) {
+        let sources = names
+            .iter()
+            .map(|n| CatalogueEntry {
+                name: (*n).into(),
+                groups: vec!["public".into()],
+                addr: None,
+            })
+            .collect();
+        self.say(&Control::Catalogue { sources });
+    }
+
+    fn stream(&self, source: &str, kind: StreamKind) -> SiteSend {
+        let mut s = self.conn.open_uni().unwrap();
+        let h = StreamHeader {
+            source: source.into(),
+            kind,
+        };
+        s.send(&serde_json::to_vec(&h).unwrap()).unwrap();
+        s
+    }
+}
+
+fn event(v: &Viewer, f: impl Fn(&ViewerEvent) -> bool) -> ViewerEvent {
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until {
+        if let Some(e) = v.next(Duration::from_millis(100))
+            && f(&e)
+        {
+            return e;
+        }
+    }
+    panic!("no such event")
+}
+
+const CAM: &str = "STUDIO (Camera 1)";
+
+/// The viewer says hello (no Opus, no AAC), asks for a source once the catalogue has it
+/// (with a keyframe), hands on its pictures, sound and metadata, sends tally back, and
+/// lets go when it no longer wants it.
+#[test]
+fn a_viewer_takes_a_source_from_the_catalogue() {
+    let (near, far) = pair();
+    let v = Viewer::start(near, 12.0).unwrap();
+    let mut f = Fake::on(far);
+    assert_eq!(
+        f.heard(),
+        Control::Hello {
+            version: 1,
+            limit_mbps: 12.0,
+            opus: false,
+            aac: false
+        }
+    );
+    // Wanted before it is offered: asked for once it is.
+    v.want(Some(CAM));
+    f.catalogue(&[CAM, "STUDIO (Slides)"]);
+    let ViewerEvent::Catalogue(c) = event(&v, |e| matches!(e, ViewerEvent::Catalogue(_))) else {
+        unreachable!()
+    };
+    assert_eq!(c.len(), 2);
+    assert_eq!(v.catalogue(), c);
+    assert_eq!(f.heard(), Control::Subscribe { source: CAM.into() });
+    assert_eq!(f.heard(), Control::Keyframe { source: CAM.into() });
+
+    let mut video = f.stream(CAM, StreamKind::Video);
+    let (sps, idr) = (b"\0\0\0\x01\x67sps", b"\0\0\0\x01\x65idr");
+    video
+        .send(&video_message(
+            Codec::H264,
+            true,
+            (1280, 720),
+            (30000, 1001),
+            1000,
+            sps,
+            idr,
+        ))
+        .unwrap();
+    video.send(&meta_message("<ptz/>")).unwrap();
+    let mut audio = f.stream(CAM, StreamKind::Audio);
+    audio
+        .send(&audio_message(48_000, &[vec![0.5; 4], vec![-0.5; 4]]))
+        .unwrap();
+
+    // (Pictures and sound come on streams of their own: in either order.)
+    let (mut p, mut xml, mut block) = (None, None, None);
+    let until = Instant::now() + Duration::from_secs(5);
+    while (p.is_none() || xml.is_none() || block.is_none()) && Instant::now() < until {
+        match v.next(Duration::from_millis(100)) {
+            Some(ViewerEvent::Video(x)) => p = Some(x),
+            Some(ViewerEvent::Meta { xml: x, .. }) => xml = Some(x),
+            Some(ViewerEvent::Audio { block: x, .. }) => block = Some(x),
+            _ => {}
+        }
+    }
+    let (p, xml, block) = (p.unwrap(), xml.unwrap(), block.unwrap());
+    assert_eq!(
+        (
+            p.source.as_str(),
+            p.codec,
+            p.keyframe,
+            p.width,
+            p.height,
+            p.fps,
+            p.pts
+        ),
+        (CAM, Codec::H264, true, 1280, 720, (30000, 1001), 1000)
+    );
+    // The parameter sets put in-band, ahead of the picture.
+    assert_eq!(p.data, [&sps[..], &idr[..]].concat());
+    assert_eq!(xml, "<ptz/>");
+    assert_eq!((block.sample_rate, block.channels.len()), (48_000, 2));
+    assert!((block.channels[1][3] + 0.5).abs() < 1e-6);
+
+    v.tally(CAM, true, false);
+    assert_eq!(
+        f.heard(),
+        Control::Tally {
+            source: CAM.into(),
+            program: true,
+            preview: false
+        }
+    );
+    v.want(None);
+    assert_eq!(f.heard(), Control::Unsubscribe { source: CAM.into() });
+}
+
+/// A refused source is not asked for again at once (not on the next catalogue, not when
+/// wanted again), and the link's end reaches the reader.
+#[test]
+fn a_refused_source_waits_and_the_end_is_seen() {
+    let (near, far) = pair();
+    let v = Viewer::start(near, 40.0).unwrap();
+    let mut f = Fake::on(far);
+    assert!(matches!(f.heard(), Control::Hello { .. }));
+    f.catalogue(&[CAM]);
+    v.want(Some(CAM));
+    assert_eq!(f.heard(), Control::Subscribe { source: CAM.into() });
+    assert_eq!(f.heard(), Control::Keyframe { source: CAM.into() });
+    f.say(&Control::Refused {
+        source: CAM.into(),
+        why: "the link is full".into(),
+    });
+    let ViewerEvent::Refused { source, why } =
+        event(&v, |e| matches!(e, ViewerEvent::Refused { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!((source.as_str(), why.as_str()), (CAM, "the link is full"));
+    f.catalogue(&[CAM, "STUDIO (Slides)"]);
+    v.want(None);
+    v.want(Some(CAM));
+    // (Two of the viewer's ticks.)
+    assert!(f.got.recv_timeout(Duration::from_millis(700)).is_err());
+
+    // Asked of it, it sends nothing.
+    f.say(&Control::Subscribe {
+        source: "VIEWER (x)".into(),
+    });
+    assert!(matches!(f.heard(), Control::Refused { .. }));
+
+    f.conn.close("the gateway stopped");
+    event(&v, |e| matches!(e, ViewerEvent::Closed(_)));
+    assert!(v.closed().is_some());
+}
+
+/// A reader that falls behind loses pictures up to the next keyframe (one asked for),
+/// never more than the queue holds.
+#[test]
+fn a_slow_reader_loses_pictures_to_the_next_keyframe() {
+    let (near, far) = pair();
+    let v = Viewer::start(near, 40.0).unwrap();
+    let mut f = Fake::on(far);
+    f.heard();
+    f.catalogue(&[CAM]);
+    v.want(Some(CAM));
+    f.heard();
+    f.heard();
+    let mut video = f.stream(CAM, StreamKind::Video);
+    for i in 0..(QUEUE_VIDEO as i64 + 10) {
+        let m = video_message(
+            Codec::Hevc,
+            i == 0,
+            (64, 64),
+            (25, 1),
+            i,
+            b"",
+            b"\0\0\x01\x02",
+        );
+        video.send(&m).unwrap();
+    }
+    assert_eq!(f.heard(), Control::Keyframe { source: CAM.into() });
+    // The queue's pictures, in order, then nothing of those dropped.
+    let mut pts = Vec::new();
+    for _ in 0..QUEUE_VIDEO {
+        if let ViewerEvent::Video(p) = event(&v, |e| matches!(e, ViewerEvent::Video(_))) {
+            pts.push(p.pts);
+        }
+    }
+    assert_eq!(pts, (0..QUEUE_VIDEO as i64).collect::<Vec<_>>());
+    // The next keyframe starts again.
+    video
+        .send(&video_message(
+            Codec::Hevc,
+            false,
+            (64, 64),
+            (25, 1),
+            98,
+            b"",
+            b"\0\0\x01\x02",
+        ))
+        .unwrap();
+    video
+        .send(&video_message(
+            Codec::Hevc,
+            true,
+            (64, 64),
+            (25, 1),
+            99,
+            b"",
+            b"\0\0\x01\x02",
+        ))
+        .unwrap();
+    let ViewerEvent::Video(p) = event(&v, |e| matches!(e, ViewerEvent::Video(_))) else {
+        unreachable!()
+    };
+    assert_eq!((p.pts, p.keyframe), (99, true));
+}
+
+/// Every message crosses as it was made; one cut short is none.
+#[test]
+fn the_messages_round_trip() {
+    let m = video_message(
+        Codec::Hevc,
+        true,
+        (1920, 1080),
+        (30000, 1001),
+        -1234,
+        b"sps",
+        b"frame",
+    );
+    assert_eq!(m[0], MSG_VIDEO);
+    assert_eq!(
+        parse_video(&m),
+        Some(VideoMsg {
+            codec: Codec::Hevc,
+            keyframe: true,
+            width: 1920,
+            height: 1080,
+            fps: (30000, 1001),
+            pts: -1234,
+            extra: b"sps",
+            data: b"frame",
+        })
+    );
+    assert!(parse_video(&m[..36]).is_none());
+    // A parameter-set length past the end (or past a 32-bit device's sizes).
+    let mut long = m.clone();
+    long[30..34].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(parse_video(&long).is_none());
+
+    let a = parse_audio(&audio_message(
+        48000,
+        &[vec![0.5, -1.0, 0.0], vec![0.25, 1.0, -0.125]],
+    ))
+    .unwrap();
+    assert_eq!(a.sample_rate, 48000);
+    for (got, want) in a
+        .channels
+        .concat()
+        .iter()
+        .zip([0.5, -1.0, 0.0, 0.25, 1.0, -0.125])
+    {
+        assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    }
+    let m = audio_message(44_100, &[vec![0.1; 8]]);
+    assert!(parse_audio(&m[..m.len() - 1]).is_none());
+    let mut huge = m.clone();
+    huge[7..11].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(parse_audio(&huge).is_none());
+
+    let c = CodedAudio {
+        data: vec![0x21, 0x10, 0x05, 0xff],
+        config: vec![0x11, 0x90],
+        samples: 1024,
+        channels: 2,
+        sample_rate: 48_000,
+    };
+    let m = aac_message(&c);
+    assert_eq!(m[0], MSG_AAC);
+    let back = parse_aac(&m).unwrap();
+    assert_eq!(
+        (
+            back.data,
+            back.config,
+            back.samples,
+            back.channels,
+            back.sample_rate
+        ),
+        (c.data.clone(), c.config.clone(), 1024, 2, 48_000)
+    );
+    assert!(parse_aac(&m[..16]).is_none());
+    assert!(parse_aac(&m[..10]).is_none());
+
+    assert_eq!(opus_message(&[1, 2, 3]), [MSG_OPUS, 1, 2, 3]);
+    assert_eq!(meta_message("<x/>"), b"M<x/>");
+}
+
+/// The control messages read as the full session writes them (`json!`, idn-ffmpeg's
+/// sitelink), and are written so.
+#[test]
+fn the_control_messages_read_as_the_session_writes_them() {
+    let hello = serde_json::to_value(Control::Hello {
+        version: 1,
+        limit_mbps: 40.0,
+        opus: false,
+        aac: false,
+    })
+    .unwrap();
+    assert_eq!(
+        hello,
+        serde_json::json!({"t": "hello", "version": 1, "limit_mbps": 40.0, "opus": false, "aac": false})
+    );
+    let read = |s: &str| serde_json::from_str::<Control>(s).unwrap();
+    assert_eq!(
+        read(
+            r#"{"t":"catalogue","sources":[{"name":"A (b)","groups":["public"],"addr":null},{"name":"C (d)","groups":[],"addr":"10.0.0.2:5961"}]}"#
+        ),
+        Control::Catalogue {
+            sources: vec![
+                CatalogueEntry {
+                    name: "A (b)".into(),
+                    groups: vec!["public".into()],
+                    addr: None
+                },
+                CatalogueEntry {
+                    name: "C (d)".into(),
+                    groups: vec![],
+                    addr: Some("10.0.0.2:5961".into())
+                },
+            ]
+        }
+    );
+    assert_eq!(
+        read(r#"{"t":"refused","source":"A (b)","why":"the link is full"}"#),
+        Control::Refused {
+            source: "A (b)".into(),
+            why: "the link is full".into()
+        }
+    );
+    assert_eq!(
+        read(r#"{"t":"tally","source":"A (b)","program":true,"preview":false}"#),
+        Control::Tally {
+            source: "A (b)".into(),
+            program: true,
+            preview: false
+        }
+    );
+    for (s, want) in [
+        (
+            r#"{"t":"subscribe","source":"A (b)"}"#,
+            Control::Subscribe {
+                source: "A (b)".into(),
+            },
+        ),
+        (
+            r#"{"t":"unsubscribe","source":"A (b)"}"#,
+            Control::Unsubscribe {
+                source: "A (b)".into(),
+            },
+        ),
+        (
+            r#"{"t":"keyframe","source":"A (b)"}"#,
+            Control::Keyframe {
+                source: "A (b)".into(),
+            },
+        ),
+        (
+            r#"{"t":"meta","source":"A (b)","xml":"<x/>"}"#,
+            Control::Meta {
+                source: "A (b)".into(),
+                xml: "<x/>".into(),
+            },
+        ),
+    ] {
+        assert_eq!(read(s), want);
+        assert_eq!(read(&serde_json::to_string(&want).unwrap()), want);
+    }
+    assert!(serde_json::from_str::<Control>(r#"{"t":"future"}"#).is_err());
+    assert_eq!(
+        serde_json::from_str::<StreamHeader>(r#"{"source":"A (b)","kind":"audio"}"#).unwrap(),
+        StreamHeader {
+            source: "A (b)".into(),
+            kind: StreamKind::Audio
+        }
+    );
+}

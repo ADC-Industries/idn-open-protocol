@@ -9,7 +9,7 @@ use std::time::Duration;
 
 /// A picture to show: its Y'CbCr planes, turned into RGB by the GPU as it draws (they
 /// were converted to RGBA here first: 12% of a core at 1080p30 and twice the upload),
-/// or RGBA where the CPU must convert (HDR, tone-mapped).
+/// or RGBA where an HDR picture was tone-mapped (on the GPU, else on the CPU).
 pub struct Picture {
     pub width: u32,
     pub height: u32,
@@ -34,6 +34,118 @@ pub enum Kind {
         chroma: (u32, u32),
         rgb: ColorConfig,
     },
+    /// RGBA on the display's GPU: an HDR picture tone-mapped there, one that came on the
+    /// GPU or one decoded on the CPU whose planes went up
+    /// ([`idn_open_protocol::gpu::GpuToneMap`]: one plane, `width * 4` bytes a row, rows
+    /// on 256 bytes).
+    GpuRgba(idn_open_protocol::gpu::GpuPicture),
+}
+
+/// HDR pictures tone-mapped on the display's GPU ([`GpuToneMap`]): those that come on the
+/// GPU, and those decoded on the CPU (their planes uploaded), with the rule every
+/// receiver's GPU work falls back by (as `idn_shq_gpu::OrCpu`): a picture too large for the
+/// GPU's buffers tone-mapped on the CPU alone; any other failure, and every later one is.
+/// Made at the first HDR picture. Never on a software GPU (llvmpipe, WARP): its shader runs
+/// on the CPU's cores anyway, computing per pixel what the CPU's tone map looks up in
+/// tables. `IDN_DISPLAY_GPU_TONEMAP=0`: on the CPU (to compare).
+///
+/// [`GpuToneMap`]: idn_open_protocol::gpu::GpuToneMap
+struct ToneOnGpu {
+    map: Option<idn_open_protocol::gpu::GpuToneMap>,
+    off: bool,
+    /// Why it is off from the start, said at the first HDR picture.
+    off_why: Option<&'static str>,
+    too_large_said: bool,
+}
+
+impl ToneOnGpu {
+    /// For a display whose GPU is a software one (`software`) or a real one.
+    fn new(software: bool) -> ToneOnGpu {
+        ToneOnGpu {
+            map: None,
+            off: software,
+            off_why: software.then_some("a software GPU: the CPU's tables are quicker"),
+            too_large_said: false,
+        }
+    }
+
+    /// `picture` (`w` × `h`, as `rgb` describes it, PQ or HLG), on the GPU, as RGBA there;
+    /// `None`: this one is the CPU's.
+    fn map(
+        &mut self,
+        hand: &idn_open_protocol::gpu::GpuHandIn,
+        picture: &idn_open_protocol::gpu::GpuPicture,
+        (w, h): (u32, u32),
+        rgb: &ColorConfig,
+    ) -> Option<idn_open_protocol::gpu::GpuPicture> {
+        self.with(hand, |t| t.tone_map(hand, picture, w, h, rgb))
+    }
+
+    /// The same for a picture decoded on the CPU: its `planes` uploaded, then tone-mapped.
+    fn map_planes(
+        &mut self,
+        hand: &idn_open_protocol::gpu::GpuHandIn,
+        planes: &[idn_open_protocol::shq::Plane],
+        (w, h): (u32, u32),
+        rgb: &ColorConfig,
+    ) -> Option<idn_open_protocol::gpu::GpuPicture> {
+        self.with(hand, |t| t.tone_map_planes(hand, planes, w, h, rgb))
+    }
+
+    /// `run` on the tone map (made the first time), the fallback rule applied to its
+    /// result.
+    fn with(
+        &mut self,
+        hand: &idn_open_protocol::gpu::GpuHandIn,
+        run: impl FnOnce(
+            &mut idn_open_protocol::gpu::GpuToneMap,
+        ) -> std::io::Result<idn_open_protocol::gpu::GpuPicture>,
+    ) -> Option<idn_open_protocol::gpu::GpuPicture> {
+        if self.off {
+            if let Some(why) = self.off_why.take() {
+                eprintln!("idn-display: HDR tone-mapped on the CPU ({why})");
+            }
+            return None;
+        }
+        if self.map.is_none() {
+            if !idn_common::switches::on("IDN_DISPLAY_GPU_TONEMAP") {
+                eprintln!("idn-display: HDR tone-mapped on the CPU (IDN_DISPLAY_GPU_TONEMAP=0)");
+                self.off = true;
+                return None;
+            }
+            match idn_open_protocol::gpu::GpuToneMap::new(hand) {
+                Ok(t) => {
+                    eprintln!("idn-display: HDR tone-mapped on the GPU");
+                    self.map = Some(t);
+                }
+                Err(e) => {
+                    eprintln!("idn-display: HDR tone-mapped on the CPU (the GPU's shader: {e})");
+                    self.off = true;
+                    return None;
+                }
+            }
+        }
+        match run(self.map.as_mut()?) {
+            Ok(p) => Some(p),
+            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+                if !self.too_large_said {
+                    self.too_large_said = true;
+                    eprintln!(
+                        "idn-display: HDR pictures too large for the GPU tone-mapped on the CPU ({e})"
+                    );
+                }
+                None
+            }
+            // (A picture its planes don't describe: the CPU's checks have the last word.)
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => None,
+            Err(e) => {
+                eprintln!("idn-display: HDR tone-mapped on the CPU from now ({e})");
+                self.off = true;
+                self.map = None;
+                None
+            }
+        }
+    }
 }
 
 /// The newest picture, waiting to be drawn (older ones not drawn are dropped: the screen
@@ -123,6 +235,8 @@ pub struct Config {
     pub discovery_server: Option<String>,
     /// The display's GPU, for pictures handed over GPU to GPU (§E.27).
     pub gpu: Option<idn_open_protocol::gpu::GpuHandIn>,
+    /// That GPU is a software one (llvmpipe, WARP): HDR pictures tone-mapped on the CPU.
+    pub gpu_software: bool,
     /// For games (R.25 stage 2): this thread at real-time priority, the fewest pictures
     /// waiting.
     pub game: bool,
@@ -197,6 +311,7 @@ pub fn run(
             let mut on_gpu_said = false;
             // A picture too large for the GPU's buffers on the CPU alone; every one once the
             // GPU fails (one 8K picture kept a display on the CPU for good: A2).
+            let mut tone = ToneOnGpu::new(cfg.gpu_software);
             let mut recon = match &cfg.gpu {
                 Some(h) => idn_shq_gpu::OrCpu::adopt(h),
                 None => idn_shq_gpu::OrCpu::new(None),
@@ -209,7 +324,7 @@ pub fn run(
                     Some(InputEvent::Video(mut v)) => {
                         let (w, h) = (v.picture.width, v.picture.height);
                         // On the GPU (§E.27). Read back only for what needs the samples
-                        // here: HDR tone-mapped on the CPU.
+                        // here: HDR the GPU couldn't tone-map, tone-mapped on the CPU.
                         let mut on_gpu = v.gpu.take();
                         // SpeedHQ as coefficients: reconstructed there, as a picture
                         // handed over there; on the CPU what the GPU can't take.
@@ -246,25 +361,46 @@ pub fn run(
                                 idn_shq_gpu::Rebuilt::Cpu(p) => v.picture = p,
                             }
                         }
+                        if v.picture.planes.len() < 3 || w == 0 || h == 0 {
+                            continue;
+                        }
+                        // HDR on the GPU: tone-mapped there into RGBA (the CPU's
+                        // arithmetic), else read back for the CPU's. HDR decoded on the
+                        // CPU: its planes up and tone-mapped on the GPU (less to upload
+                        // than its RGBA, none of the work here), else on the CPU.
+                        let mut toned = None;
+                        let mut toned_from_memory = false;
                         if let Some(g) = &on_gpu
                             && v.rgb.transfer != Transfer::Sdr
                         {
                             let Some(hand) = &cfg.gpu else { continue };
-                            match g.read_planes(hand) {
-                                Ok(data) => {
-                                    for (pl, d) in v.picture.planes.iter_mut().zip(data) {
-                                        pl.data = d;
+                            toned = tone.map(hand, g, (w as u32, h as u32), &v.rgb);
+                            if toned.is_none() {
+                                match g.read_planes(hand) {
+                                    Ok(data) => {
+                                        for (pl, d) in v.picture.planes.iter_mut().zip(data) {
+                                            pl.data = d;
+                                        }
+                                        on_gpu = None;
                                     }
-                                    on_gpu = None;
+                                    Err(_) => continue,
                                 }
-                                Err(_) => continue,
                             }
+                        } else if v.rgb.transfer != Transfer::Sdr
+                            && let Some(hand) = &cfg.gpu
+                        {
+                            toned = tone.map_planes(
+                                hand,
+                                &v.picture.planes,
+                                (w as u32, h as u32),
+                                &v.rgb,
+                            );
+                            toned_from_memory = toned.is_some();
                         }
                         let p = &v.picture.planes;
-                        if p.len() < 3 || w == 0 || h == 0 {
-                            continue;
-                        }
-                        let kind = if let Some(picture) = on_gpu {
+                        let kind = if let Some(rgba) = toned {
+                            Kind::GpuRgba(rgba)
+                        } else if let Some(picture) = on_gpu {
                             let cb = &v.picture.planes[1];
                             Kind::Gpu {
                                 chroma: (cb.width as u32, cb.height as u32),
@@ -303,7 +439,10 @@ pub fn run(
                             s.frame_rate = (v.header.frame_rate_d > 0).then(|| {
                                 v.header.frame_rate_n as f64 / v.header.frame_rate_d as f64
                             });
-                            s.on_gpu = matches!(kind, Kind::Gpu { .. });
+                            // (Decoded or handed over there: not a CPU's picture put
+                            // there to be tone-mapped.)
+                            s.on_gpu = matches!(kind, Kind::Gpu { .. } | Kind::GpuRgba(_))
+                                && !toned_from_memory;
                             s.via = v.via;
                         }
                         latest.put(Picture {

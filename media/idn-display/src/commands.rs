@@ -5,12 +5,12 @@
 //! received beside the one shown, which stays on the screen until the new one's first
 //! picture (or the fallback); the process and its window stay.
 
-use crate::fallback;
 use crate::proto::{FromChild, ScreenInfo, Settings, Showing, State, Status, ToChild};
 use crate::receive::{self, Latest, Link};
 use crate::render::Mode;
 use crate::{App, Wake};
 use idn_common::sync::LockOk as _;
+use idn_display_proto::fallback;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -66,6 +66,8 @@ pub struct Child {
     /// It could be read (else black is shown).
     still_ok: bool,
     slides: Vec<PathBuf>,
+    /// The logo and slides read so far (each file decoded once per settings).
+    stills: crate::still::Kept,
     identify_until: Option<Instant>,
     /// The test pattern is up (`test_pattern`).
     test: bool,
@@ -92,6 +94,7 @@ impl Default for Child {
             still: None,
             still_ok: false,
             slides: Vec::new(),
+            stills: crate::still::Kept::default(),
             identify_until: None,
             test: false,
             shown_count: 0,
@@ -283,6 +286,7 @@ impl App {
             secure: base.secure.clone(),
             discovery_server: base.discovery_server.clone(),
             gpu: self.renderer.as_ref().map(|r| r.hand_in()),
+            gpu_software: self.renderer.as_ref().is_some_and(|r| r.software),
             game: false,
             sync: with.2.as_ref().map(|g| {
                 idn_open_protocol::sync::SyncConfig::new(
@@ -354,6 +358,7 @@ impl App {
                 ch.still = None;
                 ch.still_ok = false;
                 ch.slides.clear();
+                ch.stills.clear();
                 ch.feed.clone()
             }
             None => return,
@@ -575,21 +580,29 @@ impl App {
             if still != ch.still {
                 ch.still = still.clone();
                 let size = r.size();
-                let pic = still.as_deref().and_then(|p| {
-                    match if p == std::path::Path::new(TEST_PATTERN) {
-                        Ok(crate::still::test_pattern(size.0, size.1))
-                    } else {
-                        crate::still::load(p)
-                    } {
-                        Ok(p) => Some(p),
-                        Err(e) => {
-                            eprintln!("idn-display: {e}");
-                            None
+                let pattern;
+                let pic = match still.as_deref() {
+                    None => None,
+                    Some(p) => {
+                        let got = if p == std::path::Path::new(TEST_PATTERN) {
+                            pattern = crate::still::test_pattern(size.0, size.1);
+                            Ok(&pattern)
+                        } else {
+                            // Read once, then kept (a slideshow going round again, the
+                            // logo coming back).
+                            ch.stills.get(p)
+                        };
+                        match got {
+                            Ok(p) => Some(p),
+                            Err(e) => {
+                                eprintln!("idn-display: {e}");
+                                None
+                            }
                         }
                     }
-                });
+                };
                 ch.still_ok = pic.is_some();
-                r.set_still(pic.as_ref());
+                r.set_still(pic);
                 changed = true;
             }
             // A logo that can't be read: black.

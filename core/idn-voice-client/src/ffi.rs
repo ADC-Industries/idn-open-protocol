@@ -360,6 +360,91 @@ pub unsafe extern "C" fn idn_voice_free_string(s: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The C header kept by hand beside this file (`HEADER`): the error codes it defines
+    /// (`#define NAME VALUE`) and the functions it declares (`PREFIX…(` outside comments).
+    fn header_items(header: &str, prefix: &str) -> (Vec<(String, String)>, Vec<String>) {
+        let mut defines = Vec::new();
+        let mut functions = Vec::new();
+        for line in header.lines() {
+            let code = line.split("/*").next().unwrap_or("").trim();
+            if code.starts_with('*') || code.is_empty() {
+                continue;
+            }
+            if let Some(d) = code.strip_prefix("#define ") {
+                let mut w = d.split_whitespace();
+                if let (Some(n), Some(v)) = (w.next(), w.next()) {
+                    defines.push((n.to_owned(), v.to_owned()));
+                }
+                continue;
+            }
+            functions.extend(names_before_paren(code, prefix));
+        }
+        defines.sort();
+        functions.sort();
+        functions.dedup();
+        (defines, functions)
+    }
+
+    /// The names starting `prefix` that a `(` follows in `text`.
+    fn names_before_paren(text: &str, prefix: &str) -> Vec<String> {
+        text.match_indices(prefix)
+            .filter_map(|(at, _)| {
+                let name: String = text[at..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                text[at + name.len()..].starts_with('(').then_some(name)
+            })
+            .collect()
+    }
+
+    /// This file's error codes (`pub const NAME: i32 = VALUE;`) and exported functions
+    /// (`extern "C" fn NAME(`, and the names given to `setter!(`).
+    fn rust_items(rust: &str, prefix: &str) -> (Vec<(String, String)>, Vec<String>) {
+        let mut consts: Vec<(String, String)> = rust
+            .lines()
+            .filter_map(|l| {
+                let (name, v) = l.strip_prefix("pub const ")?.split_once(": i32 = ")?;
+                Some((name.to_owned(), v.trim_end_matches(';').to_owned()))
+            })
+            .collect();
+        let mut functions: Vec<String> = ["extern \"C\" fn ", "setter!("]
+            .iter()
+            .flat_map(|marker| {
+                rust.match_indices(marker).filter_map(move |(at, m)| {
+                    let rest = &rust[at + m.len()..];
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    name.starts_with(prefix).then_some(name)
+                })
+            })
+            .collect();
+        consts.sort();
+        functions.sort();
+        functions.dedup();
+        (consts, functions)
+    }
+
+    /// The C header is kept by hand: it defines every error code with this file's value,
+    /// and declares every exported function and no other.
+    #[test]
+    fn the_c_header_matches_the_exports() {
+        let (defines, declared) =
+            header_items(include_str!("../include/idn_voice_client.h"), "idn_voice_");
+        let (consts, exported) = rust_items(include_str!("ffi.rs"), "idn_voice_");
+        assert!(!consts.is_empty() && !exported.is_empty());
+        assert_eq!(
+            defines, consts,
+            "the error codes: idn_voice_client.h vs ffi.rs"
+        );
+        assert_eq!(
+            declared, exported,
+            "the functions: idn_voice_client.h vs ffi.rs"
+        );
+    }
     use crate::LockOk as _;
     use std::sync::Mutex;
 

@@ -301,17 +301,38 @@ pub(super) fn media_frames(
         ));
         return out;
     }
+    let key = (w.audio_f32, w.plain, w.channels.clone());
     let audio = (w.audio && !f.audio.is_empty())
-        .then_some(())
-        .and_then(|()| {
-            let (audio, metadata) = pick_channels(&f.audio, w);
-            // The block's own metadata (the site clock's tag, §C.3) goes with the channel list.
-            let metadata = crate::ext::join_metadata(metadata, f.metadata.as_deref());
-            // Every listed channel is one the source lacks: nothing to send.
-            let samples = audio.first()?.len() as u32;
-            if w.audio_f32 {
+        .then(|| {
+            cache.audio_for(f, key, || {
+                let (audio, metadata) = pick_channels(&f.audio, w);
+                // The block's own metadata (the site clock's tag, §C.3) goes with the channel list.
+                let metadata = crate::ext::join_metadata(metadata, f.metadata.as_deref());
+                // Every listed channel is one the source lacks: nothing to send.
+                let samples = audio.first()?.len() as u32;
+                if w.audio_f32 {
+                    let ah = AudioHeader {
+                        fourcc: crate::media::FOURCC_IDF3,
+                        samples,
+                        channels: audio.len() as u32,
+                        sample_rate: f.sample_rate,
+                        timecode: f.timecode,
+                        timestamp: f.timestamp,
+                        metadata,
+                    };
+                    return Some(
+                        Frame {
+                            kind: kind::AUDIO,
+                            scrambled: !w.plain,
+                            version: 1,
+                            ext: ah.encode(),
+                            payload: crate::media::idf3_encode(&audio),
+                        }
+                        .encode(),
+                    );
+                }
                 let ah = AudioHeader {
-                    fourcc: crate::media::FOURCC_IDF3,
+                    fourcc: AudioHeader::FOWT,
                     samples,
                     channels: audio.len() as u32,
                     sample_rate: f.sample_rate,
@@ -319,37 +340,19 @@ pub(super) fn media_frames(
                     timestamp: f.timestamp,
                     metadata,
                 };
-                return Some(
+                Some(
                     Frame {
                         kind: kind::AUDIO,
                         scrambled: !w.plain,
                         version: 1,
                         ext: ah.encode(),
-                        payload: crate::media::idf3_encode(&audio),
+                        payload: fowt_encode(&audio),
                     }
                     .encode(),
-                );
-            }
-            let ah = AudioHeader {
-                fourcc: AudioHeader::FOWT,
-                samples,
-                channels: audio.len() as u32,
-                sample_rate: f.sample_rate,
-                timecode: f.timecode,
-                timestamp: f.timestamp,
-                metadata,
-            };
-            Some(
-                Frame {
-                    kind: kind::AUDIO,
-                    scrambled: !w.plain,
-                    version: 1,
-                    ext: ah.encode(),
-                    payload: fowt_encode(&audio),
-                }
-                .encode(),
-            )
-        });
+                )
+            })
+        })
+        .flatten();
     out.extend(audio.map(|a| (false, a)));
     out
 }

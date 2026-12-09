@@ -3,7 +3,7 @@ name = "idn-iem"
 description = "IDN in-ear monitoring (spec/extensions/idn-iem.md): the desk's IEM flow wire format and its Opus coding, shared by the desk and the phone mixing library, and the phone's talkback through IDN Voice"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.9"
+version = "0.4.10"
 edition = "2024"
 # Never published to crates.io.
 publish = false

@@ -141,6 +141,10 @@ fn samples() -> Vec<(&'static str, Value)> {
         ),
         ("multiview", json!({"output": true})),
         ("publish_program", json!({"on": false})),
+        (
+            "compositor_chroma",
+            json!({"setting": "420", "graphics_422": true, "hold_s": 2.5}),
+        ),
         ("remove_input", json!({"id": 9})),
         ("rename_input", json!({"id": "Cam 1", "label": "Camera 1"})),
         ("audio_offset", json!({"id": 1, "ms": 40})),
@@ -298,7 +302,13 @@ fn schema_lists_the_commands() {
     let s = schema();
     assert!(s.is_object());
     let text = s.to_string();
-    for n in ["cut", "add_input", "stream_add", "cue_fire", "destination_save"] {
+    for n in [
+        "cut",
+        "add_input",
+        "stream_add",
+        "cue_fire",
+        "destination_save",
+    ] {
         assert!(text.contains(&format!("\"{n}\"")), "{n} in the schema");
     }
     assert!(text.contains("Swaps preview and program at once."));

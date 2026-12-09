@@ -149,6 +149,37 @@ mod tests {
         }
     }
 
+    /// BGRx and RGBx are handed on as they came (rows and stride kept, the order said);
+    /// the formats with the padding first are reordered as RGBA.
+    #[test]
+    // (Without the `gpu` feature a shot is only ever in memory.)
+    #[allow(irrefutable_let_patterns)]
+    fn shots_keep_the_desktops_byte_order() {
+        // Two rows of one pixel, a stride of 8: the last row's padding needn't be there.
+        let src = [1, 2, 3, 4, 9, 9, 9, 9, 5, 6, 7, 8];
+        for (fmt, bgr) in [
+            (pod::BGRX, true),
+            (pod::BGRA, true),
+            (pod::RGBX, false),
+            (pod::RGBA, false),
+        ] {
+            let Shot::Memory { data, stride, bgr: b } = to_shot(fmt, &src, 1, 2, 8, None) else {
+                panic!("in memory")
+            };
+            assert_eq!((&*data, stride, b), (&src[..], 8, bgr), "format {fmt}");
+            // Into the same buffer again once nobody else holds it.
+            let ptr = data.as_ptr();
+            let Shot::Memory { data, .. } = to_shot(fmt, &src, 1, 2, 8, Some(data)) else {
+                panic!("in memory")
+            };
+            assert_eq!(data.as_ptr(), ptr);
+        }
+        let Shot::Memory { data, stride, bgr } = to_shot(pod::XRGB, &src, 1, 2, 8, None) else {
+            panic!("in memory")
+        };
+        assert_eq!((&*data, stride, bgr), (&[2, 3, 4, 255, 6, 7, 8, 255][..], 4, false));
+    }
+
     /// to_rgba at 2160p (cargo test --release -p idn-ffmpeg --lib to_rgba_speed -- --ignored --nocapture).
     #[test]
     #[ignore = "timing"]

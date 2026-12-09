@@ -115,9 +115,147 @@ pub fn write(t: SampleType, b: &mut [u8], k: usize, v: f32) {
     }
 }
 
+/// One channel's `frames` samples of buffer `b` (type `t`) as f32, into `dst` from `at`
+/// every `stride` (an interleaved buffer's column): the type chosen once for the buffer,
+/// not per sample, so each type's loop is a plain one.
+pub fn read_channel(
+    t: SampleType,
+    b: &[u8],
+    frames: usize,
+    dst: &mut [f32],
+    stride: usize,
+    at: usize,
+) {
+    fn each(
+        b: &[u8],
+        n: usize,
+        frames: usize,
+        dst: &mut [f32],
+        stride: usize,
+        at: usize,
+        conv: impl Fn(&[u8]) -> f32,
+    ) {
+        for (f, s) in b.chunks_exact(n).take(frames).enumerate() {
+            dst[f * stride + at] = finite(conv(s));
+        }
+    }
+    match t {
+        ST_Int16LSB => each(b, 2, frames, dst, stride, at, |s| {
+            pcm::read_one(Pcm::I16, false, s)
+        }),
+        ST_Int24LSB => each(b, 3, frames, dst, stride, at, |s| {
+            pcm::read_one(Pcm::I24, false, s)
+        }),
+        ST_Int32LSB => each(b, 4, frames, dst, stride, at, |s| {
+            pcm::read_one(Pcm::I32, false, s)
+        }),
+        ST_Float32LSB => each(b, 4, frames, dst, stride, at, |s| {
+            pcm::read_one(Pcm::F32, false, s)
+        }),
+        // The rest (64-bit float, the 32-bit containers): as `read` has them.
+        _ => {
+            for f in 0..frames {
+                dst[f * stride + at] = read(t, b, f);
+            }
+        }
+    }
+}
+
+/// One channel's `frames` samples from `src` (from `at` every `stride`) written into
+/// buffer `b` of type `t`, clipped to full scale: the type chosen once, as
+/// [`read_channel`].
+pub fn write_channel(
+    t: SampleType,
+    b: &mut [u8],
+    frames: usize,
+    src: &[f32],
+    stride: usize,
+    at: usize,
+) {
+    fn each(
+        b: &mut [u8],
+        n: usize,
+        frames: usize,
+        src: &[f32],
+        stride: usize,
+        at: usize,
+        conv: impl Fn(f32, &mut [u8]),
+    ) {
+        for (f, s) in b.chunks_exact_mut(n).take(frames).enumerate() {
+            let v = src[f * stride + at];
+            conv(
+                if v.is_finite() {
+                    v.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                },
+                s,
+            );
+        }
+    }
+    match t {
+        ST_Int16LSB => each(b, 2, frames, src, stride, at, |v, s| {
+            pcm::write_one(Pcm::I16, false, v, s)
+        }),
+        ST_Int24LSB => each(b, 3, frames, src, stride, at, |v, s| {
+            pcm::write_one(Pcm::I24, false, v, s)
+        }),
+        ST_Int32LSB => each(b, 4, frames, src, stride, at, |v, s| {
+            pcm::write_one(Pcm::I32, false, v, s)
+        }),
+        ST_Float32LSB => each(b, 4, frames, src, stride, at, |v, s| {
+            pcm::write_one(Pcm::F32, false, v, s)
+        }),
+        _ => {
+            for f in 0..frames {
+                write(t, b, f, src[f * stride + at]);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A channel at a time is the same as a sample at a time, for every type.
+    #[test]
+    fn a_channel_at_once_matches_sample_by_sample() {
+        let types = [
+            ST_Int16LSB,
+            ST_Int24LSB,
+            ST_Int32LSB,
+            ST_Float32LSB,
+            ST_Float64LSB,
+            ST_Int32LSB16,
+            ST_Int32LSB18,
+            ST_Int32LSB20,
+            ST_Int32LSB24,
+        ];
+        let (frames, stride, at) = (37, 3, 1);
+        let src: Vec<f32> = (0..frames * stride)
+            .map(|i| ((i as f32) * 0.173).sin() * 1.2)
+            .collect();
+        for t in types {
+            let n = size_of(t).unwrap();
+            let (mut one, mut all) = (vec![0u8; frames * n], vec![0u8; frames * n]);
+            for f in 0..frames {
+                write(t, &mut one, f, src[f * stride + at]);
+            }
+            write_channel(t, &mut all, frames, &src, stride, at);
+            assert_eq!(one, all, "write {t:?}");
+            let mut got = vec![9.0f32; frames * stride];
+            read_channel(t, &all, frames, &mut got, stride, at);
+            for f in 0..frames {
+                assert_eq!(
+                    got[f * stride + at],
+                    read(t, &all, f),
+                    "read {t:?} frame {f}"
+                );
+                assert_eq!(got[f * stride], 9.0, "other columns untouched");
+            }
+        }
+    }
 
     #[test]
     fn every_type_round_trips() {

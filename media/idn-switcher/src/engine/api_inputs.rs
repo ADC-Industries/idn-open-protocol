@@ -113,11 +113,13 @@ impl Switcher {
             filters: Mutex::new(None),
             ptz_capable: AtomicBool::new(false),
             decode_path: std::sync::atomic::AtomicU8::new(0),
+            chroma_in: std::sync::atomic::AtomicU8::new(0),
             last_error: Mutex::new(None),
             lost: Mutex::new(None),
             seq: AtomicU64::new(0),
             fps: std::sync::atomic::AtomicU32::new(0),
             fitted: Mutex::new(None),
+            fitted_420: Mutex::new(None),
             connected: AtomicBool::new(false),
             running: AtomicBool::new(false),
             lane: Mutex::new(None),
@@ -399,10 +401,11 @@ impl Switcher {
                         waiting = None;
                     }
                     // Coefficients (for the GPU) as samples; else the planes as they are.
+                    // (4:2:2, as the layouts below say: a picture kept 4:2:0, §S.2a, made so.)
                     let frame = if pic.deferred() {
                         pic.pixels()
                     } else {
-                        (*pic).clone()
+                        (*pic).clone().into_422()
                     };
                     let alpha = frame.a.as_ref().is_some_and(|a| !a.is_empty());
                     let (w, h) = (frame.width, frame.height);
@@ -515,12 +518,11 @@ impl Switcher {
             .get(&id)
             .cloned()
             .unwrap_or_else(|| Arc::new(Frame::black(w, h)));
-        let p = if (f.width, f.height) == (w, h) {
-            (*f).clone()
-        } else {
-            f.fitted(w, h)
-        };
-        Ok(p.jpeg(75))
+        // (Coded from the drawn scene itself at its size: no copy of it first.)
+        if (f.width, f.height) == (w, h) {
+            return Ok(f.jpeg(75));
+        }
+        Ok(f.fitted(w, h).jpeg(75))
     }
 
     pub fn input_jpeg(&self, id: u32, width: usize) -> Result<Vec<u8>, String> {

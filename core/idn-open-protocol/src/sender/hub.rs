@@ -107,7 +107,7 @@ impl CodecHub {
         let slots = self.slots.lock_ok();
         slots
             .iter()
-            .filter(|s| s.key.size == size && s.key.low == low)
+            .filter(|s| s.key.size == size && s.key.low == low && !s.key.only)
             .map(|s| (s.key.codec, s.subscribers.lock_ok().len()))
             .filter(|r| r.1 > 0)
             .collect()
@@ -133,6 +133,9 @@ impl CodecHub {
         let mut counter = u64::from_le_bytes(crate::random::secure_random::<8>()) >> 16;
         let (mut last_key, mut last_forced) = (Instant::now(), None::<Instant>);
         let mut failed_at: Option<Instant> = None;
+        // The encoder open is the CPU's (a receiver that takes compressed video only).
+        #[cfg_attr(not(feature = "gpu"), allow(unused_variables, unused_assignments))]
+        let mut on_cpu = false;
         let fourcc = slot.key.codec.fourcc();
         // Passing pictures that came compressed straight through (from their keyframe on).
         let mut passing = false;
@@ -277,7 +280,25 @@ impl CodecHub {
                         .round()
                         .max(1.0) as u32,
                 };
-                match self.out.encoder.open(&cfg) {
+                // The hardware's where it has the codec; for receivers that take
+                // compressed video only, else (or when the hardware's fails) the CPU's
+                // (§E.18.1).
+                let k = &slot.key;
+                let mut on = false;
+                let mut opened = if self.offered.contains(&k.codec) {
+                    self.out.encoder.open(&cfg)
+                } else {
+                    Err(std::io::Error::other("no hardware encoder for it"))
+                };
+                if opened.is_err() && k.only && self.cpu.contains(&k.codec) {
+                    opened = self.out.encoder.open_cpu(&cfg);
+                    on = opened.is_ok();
+                }
+                #[cfg_attr(not(feature = "gpu"), allow(unused_assignments))]
+                {
+                    on_cpu = on;
+                }
+                match opened {
                     Ok(e) => {
                         enc = Some((e, shape));
                         failed_at = None;
@@ -314,6 +335,13 @@ impl CodecHub {
             let hand = self.gpu.lock_ok().clone();
             #[cfg(feature = "gpu")]
             let from_gpu = match (f.gpu.as_ref(), hand) {
+                // A CPU encoder takes samples: it keeps them coming (as a miss would)
+                // rather than counting a miss every picture.
+                _ if on_cpu => {
+                    self.gpu_ok.store(false, Ordering::Relaxed);
+                    *self.gpu_missed.lock_ok() = Some(Instant::now());
+                    None
+                }
                 (Some(g), Some(hand)) if self.gpu_try() => {
                     let r = e.encode_gpu(g, &hand, f.timecode, force);
                     match &r {

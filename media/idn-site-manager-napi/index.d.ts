@@ -75,13 +75,35 @@ export interface ItemMessage {
   payload_b64?: string;
 }
 
-/** A journal event: keep the last `n` (with the stream id) as the cursor; deduplicate by `id`. */
+/** The site's journal events this version names (the list is open: newer ones may come). */
+export type KnownEvent =
+  | 'joined' | 'recovered' | 'revoked' | 'revocations_applied' | 'online' | 'offline'
+  | 'dead_letter' | 'linked' | 'version' | 'request' | 'join_requested' | 'join_code_burned'
+  | 'clock_unlocked' | 'probe_link' | 'audit' | 'note';
+
+/**
+ * A journal event (the site's one event log, idn-site-manager.md §SM.7.5): keep the last `n`
+ * (with the stream id) as the cursor; deduplicate by `id`. The same entry the panel's
+ * `/api/events` gives (`type`, `level`, `text`, `at`).
+ */
 export interface EventMessage {
   msg: 'event';
   n: number;
+  /** The journal entry's id. */
   id: string;
-  event: 'joined' | 'recovered' | 'revoked' | 'revocations_applied' | 'online' | 'offline' | 'dead_letter';
+  /** An id the event came with (an audit entry's, an alert's; a join request's number), when it had one. */
+  ref?: string | number;
+  event: KnownEvent | (string & {});
   time_ms: number;
+  /** Always `'event'`. */
+  type: 'event';
+  /** A `request` event's kind (the machine's item type), and a dead letter's. */
+  item_type?: string;
+  level: 'info' | 'warning' | 'error' | (string & {});
+  /** One line for people. */
+  text: string;
+  /** Seconds since the epoch. */
+  at: number;
   [field: string]: unknown;
 }
 

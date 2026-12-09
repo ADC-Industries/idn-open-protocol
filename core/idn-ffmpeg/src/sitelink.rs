@@ -22,6 +22,7 @@
 //! ```
 
 use crate::Ffmpeg;
+use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig,
@@ -331,6 +332,9 @@ impl RemoteLink {
             std::thread::Builder::new()
                 .name("idn-site-link".into())
                 .spawn(move || {
+                    // Waits of 2 s, doubling to 60 s; `fails` paces the log.
+                    let mut backoff =
+                        Backoff::new(Duration::from_secs(2), Duration::from_secs(60));
                     let mut fails = 0u32;
                     while !stop.load(Ordering::Relaxed) {
                         let r = handoff(via, &token, SITE_MEDIA).and_then(|tcp| {
@@ -354,12 +358,15 @@ impl RemoteLink {
                                 status.lock_ok().note = format!("lost: {why}");
                                 // A link that held a while starts the back-off again;
                                 // one refused at once (no gateway) backs off.
-                                if started.elapsed() > Duration::from_secs(60) {
+                                let held = started.elapsed();
+                                if held > Duration::from_secs(60) {
                                     fails = 0;
+                                    backoff.reset();
                                 }
                                 fails += 1;
-                                if started.elapsed() < Duration::from_secs(10) {
-                                    Duration::from_secs((1u64 << fails.min(6)).min(60))
+                                let grown = backoff.next();
+                                if held < Duration::from_secs(10) {
+                                    grown
                                 } else {
                                     Duration::from_secs(1)
                                 }
@@ -370,7 +377,7 @@ impl RemoteLink {
                                 if fails <= 3 || fails.is_multiple_of(10) {
                                     log(&format!("{addr}: {e}"));
                                 }
-                                Duration::from_secs((1u64 << fails.min(6)).min(60))
+                                backoff.next()
                             }
                         };
                         let until = Instant::now() + wait;
@@ -601,6 +608,9 @@ struct Session {
     adapt: Mutex<(u64, u64, f64, Option<Instant>)>,
     /// The far side decodes Opus sound (its hello said so; X.12.8).
     far_opus: AtomicBool,
+    /// The far side takes AAC as it came (its hello said so): an NDI|HX source's sound
+    /// crosses as AAC, as its video crosses as it came, not decoded and coded again.
+    far_aac: AtomicBool,
 }
 
 impl Session {
@@ -621,6 +631,7 @@ impl Session {
             blocked: AtomicBool::new(false),
             adapt: Mutex::new((0, 0, 0.0, None)),
             far_opus: AtomicBool::new(false),
+            far_aac: AtomicBool::new(false),
         }
     }
 
@@ -644,7 +655,7 @@ impl Session {
             Err(e) => return format!("no control stream: {e}"),
         };
         *self.ctl.lock_ok() = Some(send);
-        self.send_ctl(json!({"t": "hello", "version": 1, "limit_mbps": self.settings.limit_mbps, "opus": crate::opus::AVAILABLE}));
+        self.send_ctl(json!({"t": "hello", "version": 1, "limit_mbps": self.settings.limit_mbps, "opus": crate::opus::AVAILABLE, "aac": true}));
         // The control stream.
         {
             let me = self.clone();
@@ -719,9 +730,12 @@ impl Session {
         let source = v["source"].as_str().unwrap_or_default().to_owned();
         match v["t"].as_str().unwrap_or_default() {
             // First on the stream, before any subscription.
-            "hello" => self
-                .far_opus
-                .store(v["opus"].as_bool().unwrap_or(false), Ordering::Relaxed),
+            "hello" => {
+                self.far_opus
+                    .store(v["opus"].as_bool().unwrap_or(false), Ordering::Relaxed);
+                self.far_aac
+                    .store(v["aac"].as_bool().unwrap_or(false), Ordering::Relaxed);
+            }
             "catalogue" => self.offer(v["sources"].as_array().cloned().unwrap_or_default()),
             "subscribe" => self.subscribe(&source),
             "unsubscribe" => {
@@ -762,15 +776,6 @@ impl Session {
             _ => {}
         }
     }
-}
-
-struct VideoMsg<'a> {
-    codec: Codec,
-    keyframe: bool,
-    fps: (u32, u32),
-    pts: i64,
-    extra: &'a [u8],
-    data: &'a [u8],
 }
 
 #[cfg(test)]

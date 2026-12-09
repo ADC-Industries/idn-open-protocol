@@ -90,23 +90,13 @@ pub(crate) fn revoke_on_authority(
 /// `<health><value name value time_ms/>…</health>`, `value` JSON), by name as a topic's
 /// levels, as the link's are kept.
 pub(crate) fn report_values(report: &Element) -> BTreeMap<String, Value> {
-    report
-        .child("health")
+    idn_open_protocol::node::report::health_values(report)
         .into_iter()
-        .flat_map(|h| h.children_named("value"))
         .filter_map(|v| {
-            let name = crate::link::server::point_topic(v.attr("name")?)?;
-            let value = v
-                .attr("value")
-                .and_then(|t| serde_json::from_str::<Value>(t).ok())
-                .unwrap_or(Value::Null);
-            let time_ms = v
-                .attr("time_ms")
-                .and_then(|t| t.parse::<i64>().ok())
-                .unwrap_or(0);
+            let name = crate::link::server::point_topic(&v.name)?;
             Some((
                 name,
-                json!({ "value": value, "time_ms": time_ms, "quality": "good" }),
+                json!({ "value": v.value, "time_ms": v.time_ms, "quality": "good" }),
             ))
         })
         .collect()
@@ -162,7 +152,7 @@ mod tests {
     fn health_values_from_the_report_and_the_link() {
         let r = idn_open_protocol::xml::parse(
             r#"<idn_node_report name="FOH"><health>
-                 <value name="health/cpu_percent" value="12.5" time_ms="2000"/>
+                 <value name="health/cpu/percent" value="12.5" time_ms="2000"/>
                  <value name="health/volume/C/free_bytes" value="1000" time_ms="1000"/>
                  <value name="health/process/a+b" value="true" time_ms="1000"/>
                </health></idn_node_report>"#,
@@ -172,7 +162,7 @@ mod tests {
             online: true,
             values: BTreeMap::from([
                 (
-                    "health/cpu_percent".to_owned(),
+                    "health/cpu/percent".to_owned(),
                     json!({"value": 40.0, "time_ms": 1000, "quality": "good"}),
                 ),
                 (
@@ -188,7 +178,7 @@ mod tests {
         };
         let v = values_of(Some(&r), Some(&link));
         assert_eq!(
-            v["health/cpu_percent"]["value"], 12.5,
+            v["health/cpu/percent"]["value"], 12.5,
             "the report's is newer"
         );
         assert_eq!(

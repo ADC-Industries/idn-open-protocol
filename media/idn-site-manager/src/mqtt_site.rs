@@ -14,7 +14,8 @@
 //! - `idn/site/events`: the site's events in one schema (`{"event", "time_ms", "id",
 //!   "machine", "fingerprint", "name", …}`): here a machine on the trust connection
 //!   `online` / `offline` (`transport: "trust"`) and `left`; `joined` from the Site
-//!   Manager's join events. With the link component they go through its journal.
+//!   Manager's join events. They go through the site's journal (`crate::journal`), which
+//!   publishes every event it keeps here.
 //!
 //! `idn/site/…` and what machines send are the Site Manager's own; every other topic is
 //! open to logged-in clients (an outside system's own topics, by convention under a name
@@ -71,20 +72,19 @@ pub struct SiteMqtt {
     /// it (its retained topic would change hands without a word). Renamed, it takes the
     /// level its new name gives.
     levels: Mutex<BTreeMap<String, (String, String)>>,
-    /// The link component's view, when it runs: each machine's topic from its record, and
-    /// where events go (its journal, which publishes them).
+    /// The link component's view, when it runs: each machine's topic from its record.
     link: Mutex<Option<LinkHooks>>,
+    /// The site's journal (the one event log, which publishes on `idn/site/events`);
+    /// `None` (a broker on its own): events published straight.
+    journal: Mutex<Option<crate::journal::Journal>>,
 }
 
 /// A machine's topic by fingerprint, from the link component's record.
 pub(crate) type TopicOf = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
-/// Where the site's events go (the link component's journal).
-pub(crate) type EventSink = std::sync::Arc<dyn Fn(Value) + Send + Sync>;
 
 #[derive(Clone)]
 struct LinkHooks {
     topic_of: TopicOf,
-    events: EventSink,
 }
 
 impl SiteMqtt {
@@ -117,6 +117,7 @@ impl SiteMqtt {
             online: Mutex::new(BTreeMap::new()),
             levels: Mutex::new(BTreeMap::new()),
             link: Mutex::new(None),
+            journal: Mutex::new(None),
         };
         let s = m.settings();
         if s["on"].as_bool() == Some(true)
@@ -248,19 +249,25 @@ impl SiteMqtt {
         self.running() || self.link.lock_ok().is_some()
     }
 
-    /// The link component runs beside it: machines' topics from its records, events
-    /// through its journal (§SM.6.2).
-    pub(crate) fn set_link(&self, topic_of: TopicOf, events: EventSink) {
-        *self.link.lock_ok() = Some(LinkHooks { topic_of, events });
+    /// The link component runs beside it: machines' topics from its records (§SM.6.2).
+    pub(crate) fn set_link(&self, topic_of: TopicOf) {
+        *self.link.lock_ok() = Some(LinkHooks { topic_of });
     }
 
-    /// One of the site's events (`{"event", …}`): its `id` and `time_ms` added, into the
-    /// link component's journal when it runs (which publishes it), else onto
-    /// `idn/site/events`.
+    /// The site's journal: every event goes there (and from there onto
+    /// `idn/site/events`); it publishes on this broker unless it has one already.
+    pub(crate) fn set_journal(&self, j: crate::journal::Journal) {
+        *self.journal.lock_ok() = Some(j);
+    }
+
+    /// One of the site's events (`{"event", …}`): into the site's journal (which numbers
+    /// and publishes it); without one, onto `idn/site/events` with its `id` and
+    /// `time_ms`.
     pub fn event(&self, mut ev: Value) {
-        let sink = self.link.lock_ok().as_ref().map(|l| l.events.clone());
-        if let Some(sink) = sink {
-            return sink(ev);
+        let j = self.journal.lock_ok().clone();
+        if let Some(j) = j {
+            j.add(ev);
+            return;
         }
         if ev.get("id").is_none() {
             ev["id"] = idn_open_protocol::random::token_hex(16).into();
@@ -454,6 +461,13 @@ pub(crate) async fn accept(l: tokio::net::TcpListener, b: Broker, open_loopback:
 mod tests {
     use super::*;
 
+    /// The broker's default address is MQTT's port in the port list (idn-ports.md P.5).
+    #[test]
+    fn the_default_listen_is_the_mqtt_port() {
+        let at: SocketAddr = DEFAULT_LISTEN.parse().unwrap();
+        assert_eq!(at.port(), idn_common::ports::MQTT);
+    }
+
     /// The list as the Site Manager publishes it: each machine's name and its topic.
     fn levels(m: &SiteMqtt, machines: Value) -> Vec<(String, String)> {
         m.publish_machines(&json!({ "machines": machines }));
@@ -509,19 +523,17 @@ mod tests {
 
     /// With the TCP broker off but the link component beside it, the machines are still
     /// published (the link's clients and journal take them), and their events reach the
-    /// link's journal.
+    /// site's journal.
     #[test]
     fn machines_published_with_the_link_and_no_tcp_broker() {
         let dir = idn_common::testing::TempDir::new("idn-site-mqtt-link-only");
         let m = SiteMqtt::new(&dir).unwrap();
         assert!(!m.running() && !m.publishes());
         use std::sync::Arc;
-        let events: Arc<Mutex<Vec<Value>>> = Arc::default();
-        let seen = events.clone();
-        m.set_link(
-            Arc::new(|_fp: &str| -> Option<String> { None }),
-            Arc::new(move |ev: Value| seen.lock_ok().push(ev)),
-        );
+        let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+        let journal = crate::journal::Journal::open(&store).unwrap();
+        m.set_journal(journal.clone());
+        m.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
         assert!(m.publishes());
         let machine = |online: bool| {
             json!({"machines": [{"name": "Lobby", "fingerprint": "ab12", "kind": "node",
@@ -530,11 +542,8 @@ mod tests {
         m.publish_machines(&machine(true));
         assert!(m.said.lock_ok().contains_key(""), "the list published");
         m.publish_machines(&machine(false));
-        assert!(
-            events.lock_ok().iter().any(|e| e["event"] == "offline"),
-            "{:?}",
-            events.lock_ok()
-        );
+        let events = journal.after(0, 100).unwrap();
+        assert!(events.iter().any(|e| e["event"] == "offline"), "{events:?}");
     }
 
     /// The broker on loopback: a program connects without a login, gets the machines

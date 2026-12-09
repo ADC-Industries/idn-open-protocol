@@ -7,7 +7,7 @@
 //! circle wipe's soft edge, within a step).
 
 use crate::compose::{Direction, Kind};
-use crate::frame::Frame;
+use crate::frame::{Frame, Sampling};
 use idn_common::sync::LockOk as _;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -71,6 +71,46 @@ pub struct Scene {
     pub pattern: Option<Layer>,
     /// A stinger's clip, keyed over the bus (§S.14).
     pub stinger: Option<Layer>,
+}
+
+/// How the compositor makes its chroma this frame (§S.2a, set by the switcher each frame).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutChroma {
+    /// Composed in 4:2:2, written as 4:2:2 (as always).
+    #[default]
+    S422,
+    /// Composed in 4:2:0 and written so: the program for outputs that take 4:2:0 (streams,
+    /// recordings), with no step down in their encoders. 4:2:0 pictures on the GPU or as
+    /// coefficients go into their regions with their chroma rows as they came.
+    S420,
+    /// Composed in 4:2:0, written as 4:2:2 with each chroma row twice: the one
+    /// up-conversion, made in the same pass, for outputs that need 4:2:2 (SpeedHQ
+    /// receivers), shared by all of them.
+    S420As422,
+}
+
+impl OutChroma {
+    /// Composed in 4:2:0.
+    pub fn is_420(self) -> bool {
+        self != OutChroma::S422
+    }
+
+    /// The shader's output mode (`compose.wgsl`'s `g.size.w`).
+    fn code(self) -> u32 {
+        match self {
+            OutChroma::S422 => 0,
+            OutChroma::S420 => 1,
+            OutChroma::S420As422 => 2,
+        }
+    }
+
+    /// The program's layout as written.
+    pub fn sampling(self) -> Sampling {
+        match self {
+            OutChroma::S420 => Sampling::S420,
+            _ => Sampling::S422,
+        }
+    }
 }
 
 /// A buffer the GPU maps for the CPU, and whether that has happened.
@@ -147,6 +187,8 @@ struct Pending {
     read: bool,
     /// Read back by [`Gpu::read_into`], straight into the output's shared memory.
     ring: bool,
+    /// Its chroma as written (4:2:0 planes only for [`OutChroma::S420`]).
+    sampling: Sampling,
 }
 
 pub struct Gpu {
@@ -219,8 +261,19 @@ pub struct Gpu {
     /// that memory (§E.26). Not on one memory while the program is shared GPU to GPU (the
     /// buffer read is the one shared).
     pub ring_only: bool,
-    /// The readback buffer a frame came out of still mapped, for `read_into`.
-    mapped: std::cell::Cell<Option<usize>>,
+    /// The readback buffer a frame came out of still mapped (and its chroma), for
+    /// `read_into`.
+    mapped: std::cell::Cell<Option<(usize, Sampling)>>,
+    /// How this frame's chroma is made (§S.2a; set by the switcher each frame). An HDR
+    /// program is always 4:2:2.
+    pub out_chroma: OutChroma,
+    /// The held regions were made for a 4:2:0 compositor (4:2:0 pictures kept so): when
+    /// that changes, every picture goes up again.
+    held_420: bool,
+    /// The chroma of the frame last read out ([`last_out`](Self::last_out)'s), and of the
+    /// one last written into `out`.
+    last_sampling: Sampling,
+    out_sampling: Sampling,
     share: Option<[wgpu::Buffer; 2]>,
     /// A program passed through as it came (not composed), uploaded for receivers on this
     /// machine that take it on the GPU: once here instead of once in each of them.
@@ -253,23 +306,54 @@ fn wait_mapped(device: &wgpu::Device, m: &Mapped) -> Result<(), String> {
     m.wait(device, None)
 }
 
-/// A program shrunk by [`Gpu::program_small_on_gpu`] (4:2:2, `w` × `h`), read back.
+/// A program shrunk by [`Gpu::program_small_on_gpu`] (`w` × `h`), read back, as 4:2:2
+/// (a 4:2:0 program's small picture has its chroma rows written twice here).
 pub fn read_small(
     small: &idn_open_protocol::gpu::GpuPicture,
     hand: &idn_open_protocol::gpu::GpuHandIn,
     w: usize,
     h: usize,
 ) -> Option<Frame> {
+    let half = small
+        .planes
+        .get(1)
+        .is_some_and(|c| (c.height as usize) < h);
     let mut p = small.read_planes(hand).ok()?.into_iter();
-    Some(Frame {
+    let f = Frame {
         width: w,
         height: h,
         y: p.next()?,
         cb: p.next()?,
         cr: p.next()?,
         a: None,
+        sampling: if half { Sampling::S420 } else { Sampling::S422 },
         coefs: None,
         gpu: None,
+    };
+    Some(f.into_422())
+}
+
+/// Whether `p` goes into its region at 4:2:0 in a frame composed in 4:2:0 (`s420`): a
+/// 4:2:0 picture on the GPU (its planes copied there in whole words) or as coefficients,
+/// its chroma rows as they came, not each written twice.
+pub(crate) fn kept_420(p: &Frame, s420: bool) -> bool {
+    if !s420 {
+        return false;
+    }
+    if let Some(c) = &p.coefs {
+        return c.fourcc == idn_open_protocol::shq::Fourcc::Shq0;
+    }
+    let (w, cw) = (p.width, Frame::chroma_width(p.width));
+    p.gpu.as_ref().is_some_and(|g| {
+        w.is_multiple_of(4)
+            && cw.is_multiple_of(4)
+            && g.picture
+                .planes
+                .get(1)
+                // Exactly the rows a 4:2:0 region holds: one with more (padded) would
+                // run into the next plane, one with fewer leave the last frame's (bug run
+                // 2026-12-08-1 B1); those are read back instead.
+                .is_some_and(|c| c.height as usize == p.height.div_ceil(2) && p.height > 1)
     })
 }
 
@@ -322,6 +406,7 @@ impl Gpu {
             cb: Vec::new(),
             cr: Vec::new(),
             a: None,
+            sampling: Sampling::S422,
             coefs: None,
             gpu: None,
         };
@@ -387,6 +472,14 @@ impl Gpu {
         }
         let i = self.next;
         let (ys, cs) = Gpu::strides(w);
+        // The chroma this frame (§S.2a): an HDR program's always 4:2:2.
+        let out_chroma = if self.hdr.is_some() {
+            OutChroma::S422
+        } else {
+            self.out_chroma
+        };
+        let s420 = out_chroma.is_420();
+        let ch = out_chroma.sampling().chroma_height(h);
         let t0 = std::time::Instant::now();
         // The layers' table: 7 vec4 each (112 bytes).
         let mut table = vec![0u8; LAYERS * 112];
@@ -425,13 +518,15 @@ impl Gpu {
             // Shown at its own size, whole: read as it is.
             let exact =
                 (l.rect.2, l.rect.3) == (p.width, p.height) && l.crop == (0.0, 0.0, 1.0, 1.0);
+            // Its chroma in its region at 4:2:0 (half the rows).
+            let half = kept_420(p, s420);
             f4(
                 &mut v,
                 [
                     (opacity.clamp(0.0, 1.0) * 256.0).round(),
                     mode,
                     exact as u32 as f32,
-                    0.0,
+                    half as u32 as f32,
                 ],
             );
             table[i * 112..(i + 1) * 112].copy_from_slice(&v);
@@ -448,7 +543,7 @@ impl Gpu {
         scene.extend(material.map(|m| &m.pic));
         // (A luma wipe's pattern is levels, not a picture: not lifted for HDR.)
         self.raw_lift = luma.then(|| material.map(|m| m.pic.clone())).flatten();
-        let mut offs = self.upload(&scene)?.into_iter();
+        let mut offs = self.upload(&scene, s420)?.into_iter();
         put(0, &s.program, 1.0, 0.0, offs.next().expect("program"));
         let (kind, dir, soft, t) = match &s.transition {
             Some((l, kind, t)) => {
@@ -504,14 +599,15 @@ impl Gpu {
         };
         let mut globals = Vec::with_capacity(64);
         let cw = Frame::chroma_width(w);
-        for x in [w as u32, h as u32, cw as u32, 0] {
+        for x in [w as u32, h as u32, cw as u32, out_chroma.code()] {
             globals.extend_from_slice(&x.to_le_bytes());
         }
+        // (Cr after Cb's rows: half of them when written as 4:2:0.)
         for x in [
             ys as u32,
             cs as u32,
             (ys * h) as u32,
-            (ys * h + cs * h) as u32,
+            (ys * h + cs * ch) as u32,
         ] {
             globals.extend_from_slice(&x.to_le_bytes());
         }
@@ -714,7 +810,9 @@ impl Gpu {
             shared,
             read,
             ring,
+            sampling: out_chroma.sampling(),
         });
+        self.out_sampling = out_chroma.sampling();
         self.next = 1 - i;
         self.timing.0 = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(())
@@ -768,10 +866,12 @@ impl Gpu {
                 })
                 .map_err(|e| format!("GPU: {e}"))?;
             (f.width, f.height, f.a) = (p.size.0, p.size.1, None);
+            f.sampling = p.sampling;
             f.y.clear();
             f.cb.clear();
             f.cr.clear();
             self.last_out = (self.unified || p.shared).then_some(p.index);
+            self.last_sampling = p.sampling;
             let t2 = std::time::Instant::now();
             self.timing.1 = (t2 - t1).as_secs_f64() * 1000.0;
             self.timing.2 = 0.0;
@@ -785,22 +885,26 @@ impl Gpu {
         if p.ring {
             // Left mapped for `read_into`: its sizes here and no samples.
             (f.width, f.height, f.a) = (w, h, None);
+            f.sampling = p.sampling;
             f.y.clear();
             f.cb.clear();
             f.cr.clear();
-            self.mapped.set(Some(p.index));
+            self.mapped.set(Some((p.index, p.sampling)));
             self.last_out = (self.unified || p.shared).then_some(p.index);
+            self.last_sampling = p.sampling;
             self.timing.1 = (t2 - t1).as_secs_f64() * 1000.0;
             self.timing.2 = 0.0;
             return Ok(true);
         }
         let (ys, cs) = Gpu::strides(w);
         let cw = Frame::chroma_width(w);
-        (f.width, f.height, f.a) = (w, h, None);
+        // (A 4:2:0 frame: half the chroma rows, Cr straight after them.)
+        let ch = p.sampling.chroma_height(h);
+        (f.width, f.height, f.a, f.sampling) = (w, h, None, p.sampling);
         // Sized, not cleared: at the same size nothing is filled before the copy.
         f.y.resize(w * h, 0);
-        f.cb.resize(cw * h, 0);
-        f.cr.resize(cw * h, 0);
+        f.cb.resize(cw * ch, 0);
+        f.cr.resize(cw * ch, 0);
         {
             let data = rb
                 .buffer
@@ -812,21 +916,21 @@ impl Gpu {
             // quarter of a 2160p60 switcher's CPU).
             use idn_open_protocol::mem::copy_uncached;
             // Rows are padded to whole invocations; read in one pass where they aren't.
+            let (cb0, cr0) = (ys * h * 4, (ys * h + cs * ch) * 4);
             if yb == w {
                 copy_uncached(&mut f.y, &data[..w * h]);
-                copy_uncached(&mut f.cb, &data[ys * h * 4..ys * h * 4 + cw * h]);
-                let c1 = (ys + cs) * h * 4;
-                copy_uncached(&mut f.cr, &data[c1..c1 + cw * h]);
+                copy_uncached(&mut f.cb, &data[cb0..cb0 + cw * ch]);
+                copy_uncached(&mut f.cr, &data[cr0..cr0 + cw * ch]);
             } else {
                 for r in 0..h {
                     copy_uncached(&mut f.y[r * w..(r + 1) * w], &data[r * yb..r * yb + w]);
                 }
-                for r in 0..h {
-                    let c0 = ys * h * 4 + r * cb;
+                for r in 0..ch {
+                    let c0 = cb0 + r * cb;
                     copy_uncached(&mut f.cb[r * cw..(r + 1) * cw], &data[c0..c0 + cw]);
                 }
-                for r in 0..h {
-                    let c1 = (ys + cs) * h * 4 + r * cb;
+                for r in 0..ch {
+                    let c1 = cr0 + r * cb;
                     copy_uncached(&mut f.cr[r * cw..(r + 1) * cw], &data[c1..c1 + cw]);
                 }
             }
@@ -834,6 +938,7 @@ impl Gpu {
         rb.buffer.unmap();
         rb.ready.store(false, Ordering::Release);
         self.last_out = (self.unified || p.shared).then_some(p.index);
+        self.last_sampling = p.sampling;
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
         self.timing.1 = ms(t1, t2);
         self.timing.2 = ms(t2, std::time::Instant::now());

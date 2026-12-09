@@ -14,6 +14,7 @@
 //! Site Manager as a message (`audit.modbus`, `audit.action`).
 
 use crate::link::client::{Command, LinkClient};
+use idn_open_protocol::node::command::Command as NodeCommand;
 use idn_common::sync::LockOk as _;
 /// The settings' types (shared with the Site Manager, which checks what it pushes).
 pub use idn_link::config::{MqttConfig, OutboxConfig, RemoteConfig, Settings};
@@ -577,14 +578,25 @@ impl Supervisor {
             return None;
         }
         let body: serde_json::Value = serde_json::from_slice(&c.payload).unwrap_or_default();
-        // "Send me the logs" (idn-site-manager.md §SM.11): the Node's recent logs, its crash reports and the
-        // update helper's log, as text.
-        if c.kind == "idn.logs" {
-            let state = self.state.clone();
-            let v = tokio::task::spawn_blocking(move || recent_logs(&state))
-                .await
-                .unwrap_or_default();
-            c.answer(true, serde_json::to_vec(&v).unwrap_or_default());
+        // The site's commands (`idn_open_protocol::node::command`): identify and restart go
+        // to the Node's one handler, the one the trust connection's take too
+        // (idn-site-manager.md §SM.7.6). "Send me the logs" (§SM.11) is answered here: the
+        // Node's recent logs, its crash reports and the update helper's log, as text.
+        if let Some(cmd) = NodeCommand::from_link(&c.kind, &c.payload) {
+            let (sites, state) = (self.node.sites(), self.state.clone());
+            let r = tokio::task::spawn_blocking(move || match cmd {
+                NodeCommand::Logs => Ok(recent_logs(&state)),
+                other => sites
+                    .run_command(&other)
+                    .map(|()| serde_json::json!({ "ok": true }))
+                    .map_err(|e| e.to_string()),
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            match r {
+                Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
+                Err(e) => c.answer(false, e.into_bytes()),
+            }
             return None;
         }
         // Updates over the link (idn-site-manager.md §SM.9).

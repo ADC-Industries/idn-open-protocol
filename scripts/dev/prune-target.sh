@@ -11,6 +11,9 @@
 # with FFmpeg 8.1), the test builds (debug and release, the library with `gpu`) and the
 # clippy checks (Linux, Windows): keep the list in step with them.
 S=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); source "$S/common.sh"
+# package.sh's program and crate lists.
+# shellcheck source=../programs.sh
+source "$S/../programs.sh"
 set -u
 delete=${1:-}
 W=$(workdir prune)
@@ -70,10 +73,10 @@ for line in sys.stdin:
             print(h)
 ' < "$W/units.json" >> "$keep"
 }
-units cargo build --release --workspace --exclude idn-switcher --exclude idn-display --exclude idn-ffmpeg
+units cargo build --release --workspace "${GPU_EXCLUDES[@]}"
 # (package.sh's exact builds: with `sound` too, or every prune removed what it uses;
 # bug round E, E7-12.)
-units cargo build --release -p idn-switcher -p idn-display -p idn-ffmpeg --features idn-ffmpeg/gpu,idn-ffmpeg/sound --bins --example va_gpu_check
+units cargo build --release "${GPU_ARGS[@]}" --bins --example va_gpu_check
 units cargo build --release -p idn-open-protocol --example avsync --example stream_log --example beep_offset --example audio_chain
 units cargo build --release -p idn-open-protocol --features gpu --example gpu_recv
 units cargo build --release -p idn-mqtt --example mqtt
@@ -85,9 +88,7 @@ units cargo test --release --features gpu -p idn-open-protocol --no-run
 units cargo test --workspace --no-run
 units cargo clippy --release --workspace --all-targets
 units FFMPEG_DIR=$KW/ffmpeg IDN_OBS_INCLUDE=$KW/include IDN_OBS_LIB=$KW/dll cargo build "${WIN[@]}" \
-  -p idn-node -p idn-site-manager -p idn-obs -p idn-obs-loader -p idn-open-protocol -p idn-ffmpeg -p idn-audio -p idn-mixer \
-  -p idn-plugin-host -p idn-audio-plugins -p idn-cli -p idn-asio -p idn-camera-source -p idn-aoip -p idn-release --bins --lib \
-  --features idn-site-manager/postgres
+  "${WINDOWS_ARGS[@]}" --bins --lib --features idn-site-manager/postgres
 # The OBS plugin's FFmpeg 8 build (OBS 33), in its own folder as package.sh makes it.
 units CARGO_TARGET_DIR=target/win-obs-ff8 FFMPEG_DIR=$KW/ffmpeg-obs33 IDN_OBS_INCLUDE=$KW/include IDN_OBS_LIB=$KW/dll \
   cargo build "${WIN[@]}" -p idn-obs

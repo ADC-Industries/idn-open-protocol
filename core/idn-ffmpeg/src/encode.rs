@@ -363,6 +363,34 @@ impl EncoderFactory for Ffmpeg {
             .ok_or_else(|| io::Error::other(format!("no hardware {} encoder", cfg.codec.name())))?;
         open_encoder(&self.device_for(b), b, cfg)
     }
+
+    /// The CPU's codecs (OpenH264 or libx264, Kvazaar, SVT-AV1) where the machine may use
+    /// them (not set to the GPU only): for receivers that take compressed video only.
+    fn cpu_codecs(&self) -> Vec<Codec> {
+        if self.cpu_fallback {
+            self.cpu_encoders.iter().map(|e| e.0).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn open_cpu(&self, cfg: &EncoderConfig) -> io::Result<Box<dyn VideoEncoder>> {
+        let b = self
+            .cpu_fallback
+            .then(|| {
+                self.cpu_encoders
+                    .iter()
+                    .find(|e| e.0 == cfg.codec)
+                    .map(|e| e.1)
+            })
+            .flatten()
+            .ok_or_else(|| io::Error::other(format!("no CPU {} encoder", cfg.codec.name())))?;
+        idn_open_protocol::log::log(&format!(
+            "{} for a receiver that takes compressed video only: on the CPU ({b:?})",
+            cfg.codec.name()
+        ));
+        open_encoder(&self.device_for(b), b, cfg)
+    }
 }
 
 pub(super) struct FfEncoder {
@@ -538,11 +566,13 @@ impl VideoEncoder for FfEncoder {
             let t1 = std::time::Instant::now();
             (t1, self.enc.encode_surface(hw, force_keyframe, &cc)?)
         } else {
-            self.nv12.make_writable()?;
-            to_nv12(&planes[..3], &self.nv12);
+            // Planar encoders (OpenH264): I420 written at once, not NV12 then I420.
             if let Some(f) = self.i420.as_mut() {
                 f.make_writable()?;
-                nv12_to_i420(&self.nv12, f, self.size);
+                to_i420(&planes[..3], f);
+            } else {
+                self.nv12.make_writable()?;
+                to_nv12(&planes[..3], &self.nv12);
             }
             let t1 = std::time::Instant::now();
             (
@@ -678,6 +708,7 @@ pub(super) fn p216_to_p010(
 /// Y'CbCr planes of any subsampling into the NV12 frame (chroma averaged down to
 /// 4:2:0).
 /// NV12's interleaved chroma into I420's two planes.
+#[cfg(test)]
 pub(super) fn nv12_to_i420(src: &ffi::Frame, dst: &ffi::Frame, (w, h): (usize, usize)) {
     let ((sy, sys), (suv, suvs)) = (src.plane(0), src.plane(1));
     let ((dy, dys), (du, dus), (dv, dvs)) = (dst.plane(0), dst.plane(1), dst.plane(2));
@@ -697,6 +728,49 @@ pub(super) fn nv12_to_i420(src: &ffi::Frame, dst: &ffi::Frame, (w, h): (usize, u
             for (i, p) in uv.as_chunks::<2>().0.iter().enumerate() {
                 u[i] = p[0];
                 v[i] = p[1];
+            }
+        }
+    }
+}
+
+/// `planes` (4:2:2 or 4:2:0, Y Cb Cr) into an I420 frame of their size, in one pass:
+/// for encoders that take planar 4:2:0 (OpenH264). 4:2:2 chroma rows are averaged in
+/// pairs, 4:2:0 copied, anything else averaged 2×2, as [`to_nv12`] does.
+pub(super) fn to_i420(planes: &[Plane], f: &ffi::Frame) {
+    let (y, cb, cr) = (&planes[0], &planes[1], &planes[2]);
+    let (w, h) = (y.width, y.height);
+    let (dy, sy) = f.plane(0);
+    for row in 0..h {
+        let src = &y.data[row * w..(row + 1) * w];
+        // SAFETY: row `row` of the I420 frame's Y plane, w bytes (the frame is w × h).
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dy.add(row * sy), w) };
+    }
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    for (p, k) in [(cb, 1), (cr, 2)] {
+        let (d, s) = f.plane(k);
+        let fx = if p.width < w { 1 } else { 2 };
+        let fy = if p.height < h { 1 } else { 2 };
+        for j in 0..ch {
+            // SAFETY: row j of the frame's plane k (ch rows of cw bytes at stride `s`).
+            let out = unsafe { std::slice::from_raw_parts_mut(d.add(j * s), cw) };
+            let r0 = (j * fy).min(p.height - 1);
+            let r1 = (j * fy + fy - 1).min(p.height - 1);
+            if fx == 1 && p.width == cw {
+                let (a, b) = (&p.data[r0 * cw..][..cw], &p.data[r1 * cw..][..cw]);
+                if r0 == r1 {
+                    out.copy_from_slice(a);
+                } else {
+                    for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
+                        *o = (a as u16 + b as u16).div_ceil(2) as u8;
+                    }
+                }
+                continue;
+            }
+            for (i, o) in out.iter_mut().enumerate() {
+                let c0 = (i * fx).min(p.width - 1);
+                let c1 = (i * fx + fx - 1).min(p.width - 1);
+                let at = |r: usize, c: usize| p.data[r * p.width + c] as u32;
+                *o = ((at(r0, c0) + at(r0, c1) + at(r1, c0) + at(r1, c1) + 2) / 4) as u8;
             }
         }
     }

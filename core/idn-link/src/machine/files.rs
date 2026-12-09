@@ -3,7 +3,7 @@
 //! files the Site Manager offers the machine (`idn.file.offer`) are fetched into
 //! `<state>/files/in/`, resumed after drops, checked, and kept until a program deletes
 //! them. The local API (§N.46: `POST /files`, `GET /files`, `GET|DELETE /files/{id}`), the
-//! local MQTT endpoint (`idn/local/file`, §N.47.5) and [`crate::link::handle::LinkHandle`]
+//! local MQTT endpoint (`idn/local/file`, §N.47.5) and (the Node's link handle)
 //! give them to the machine's programs.
 //!
 //! Limits (`[files]` in `node.toml`, the machine's own): the largest file `max_gb` (16),
@@ -12,11 +12,11 @@
 //! on the link (none), shared by its transfers. At most 4 fetches at once each way; more
 //! wait their turn.
 
-use crate::link::client::LinkClient;
-use crate::link::wire::{self, Item};
+use crate::config::FilesConfig;
+use crate::files::{self as lf, Budget, FileInfo, Folder, Offer, Pacer, Refused};
+use crate::machine::client::LinkClient;
+use crate::wire::{self, Item};
 use idn_common::sync::LockOk as _;
-use idn_link::config::FilesConfig;
-use idn_link::files::{self as lf, Budget, FileInfo, Folder, Offer, Pacer, Refused};
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -59,7 +59,9 @@ pub struct NodeFiles {
 
 impl std::fmt::Debug for NodeFiles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NodeFiles").field("root", &self.root).finish_non_exhaustive()
+        f.debug_struct("NodeFiles")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
     }
 }
 
@@ -100,9 +102,14 @@ impl NodeFiles {
     /// Uploads cut off before (`*.up.part`) removed.
     fn sweep(&self) {
         for d in [self.out.dir(), self.inbox.dir()] {
-            let Ok(rd) = std::fs::read_dir(d) else { continue };
+            let Ok(rd) = std::fs::read_dir(d) else {
+                continue;
+            };
             for e in rd.flatten() {
-                if e.file_name().to_str().is_some_and(|n| n.ends_with(".up.part")) {
+                if e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.ends_with(".up.part"))
+                {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
@@ -231,8 +238,17 @@ impl NodeFiles {
         E: std::fmt::Display,
     {
         let id = lf::new_id();
-        let info =
-            lf::receive(body, &self.out, &id, name, self.max, &self.budget, length, None).await?;
+        let info = lf::receive(
+            body,
+            &self.out,
+            &id,
+            name,
+            self.max,
+            &self.budget,
+            length,
+            None,
+        )
+        .await?;
         let (node, info2) = (node.clone(), info.clone());
         let r = tokio::task::spawn_blocking(move || node.files().queue_offer(&node, &info2))
             .await
@@ -415,7 +431,7 @@ impl NodeFiles {
 
     /// Fetches offer `o` from the Site Manager over `link`, resumable; once whole and
     /// checked, kept in `files/in/` and told.
-    async fn fetch(&self, link: &idn_link::transport::Link, o: &Offer) -> io::Result<FileInfo> {
+    async fn fetch(&self, link: &crate::transport::Link, o: &Offer) -> io::Result<FileInfo> {
         let part = self
             .inbox
             .part(&o.id)
@@ -426,8 +442,15 @@ impl NodeFiles {
         };
         // (What the part holds already is on disk: counted in the folder; the rest is
         // reserved before it comes.)
-        let (got, ack) =
-            lf::fetch(link, &o.id, &part, Some(o.sha256.as_str()), limits, &self.budget).await?;
+        let (got, ack) = lf::fetch(
+            link,
+            &o.id,
+            &part,
+            Some(o.sha256.as_str()),
+            limits,
+            &self.budget,
+        )
+        .await?;
         let info = FileInfo {
             id: o.id.clone(),
             name: lf::clean_name(&o.name),
@@ -450,8 +473,8 @@ impl NodeFiles {
     /// copy goes once it was taken whole.
     pub(crate) async fn serve(
         &self,
-        mut send: idn_link::transport::Send,
-        recv: idn_link::transport::Recv,
+        mut send: crate::transport::Send,
+        recv: crate::transport::Recv,
         it: &Item,
     ) {
         // More than its fetches at once wait their turn (answered "busy" only before the
@@ -479,104 +502,6 @@ impl NodeFiles {
             Ok(false) => {}
             Err(e) => idn_open_protocol::log::log(&format!("files: a fetch from here: {e}")),
         }
-    }
-}
-
-// ---- the local API (idn-node.md §N.46)
-
-use super::local_api::{Api, authorised, denied, err, local};
-use axum::Json;
-use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
-
-#[derive(serde::Deserialize)]
-pub(super) struct NameQuery {
-    name: String,
-}
-
-/// `POST /files?name=`: the body streamed into `files/out/` and offered to the Site
-/// Manager; `{"id"}`. 413 over `[files] max_gb`, 507 when `files/` is full.
-pub(super) async fn api_post(
-    State(api): State<Api>,
-    h: HeaderMap,
-    Query(q): Query<NameQuery>,
-    body: axum::body::Body,
-) -> Response {
-    if !local(&h) || !authorised(&api, &h) {
-        return denied(&h);
-    }
-    let files = api.node.files().clone();
-    // Said up front when the length is given (and reserved from the start).
-    let length = h
-        .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
-    match files.upload(&api.node, body.into_data_stream(), &q.name, length).await {
-        Ok(id) => Json(serde_json::json!({ "id": id })).into_response(),
-        Err(e @ Refused::TooLarge(_)) => err(StatusCode::PAYLOAD_TOO_LARGE, e),
-        Err(e @ Refused::NoRoom) => err(StatusCode::INSUFFICIENT_STORAGE, e),
-        Err(Refused::Io(e)) => {
-            let code = match e.kind() {
-                io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
-                io::ErrorKind::Other if e.to_string().starts_with("the upload:") => {
-                    StatusCode::BAD_REQUEST
-                }
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            };
-            err(code, e)
-        }
-    }
-}
-
-/// `GET /files`: the files the Site Manager sent, oldest first.
-pub(super) async fn api_list(State(api): State<Api>, h: HeaderMap) -> Response {
-    if !local(&h) || !authorised(&api, &h) {
-        return denied(&h);
-    }
-    let files = api.node.files().clone();
-    match tokio::task::spawn_blocking(move || files.list()).await {
-        Ok(l) => Json(l).into_response(),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
-}
-
-/// `GET /files/{id}`: a file the Site Manager sent, whole or the range asked.
-pub(super) async fn api_get(
-    State(api): State<Api>,
-    h: HeaderMap,
-    UrlPath(id): UrlPath<String>,
-) -> Response {
-    if !local(&h) || !authorised(&api, &h) {
-        return denied(&h);
-    }
-    let files = api.node.files().clone();
-    let opened = tokio::task::spawn_blocking(move || files.open(&id))
-        .await
-        .unwrap_or_else(|e| Err(io::Error::other(e)));
-    match opened {
-        Ok(Some((file, info))) => lf::http_file(file, &info, &h).await,
-        Ok(None) => err(StatusCode::NOT_FOUND, "no such file"),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
-    }
-}
-
-/// `DELETE /files/{id}`: a file the Site Manager sent, deleted.
-pub(super) async fn api_delete(
-    State(api): State<Api>,
-    h: HeaderMap,
-    UrlPath(id): UrlPath<String>,
-) -> Response {
-    if !local(&h) || !authorised(&api, &h) {
-        return denied(&h);
-    }
-    if !lf::valid_id(&id) {
-        return err(StatusCode::NOT_FOUND, "no such file");
-    }
-    match api.node.files().delete(&id) {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => err(StatusCode::NOT_FOUND, "no such file"),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -693,14 +618,23 @@ mod tests {
             size: 1 << 20,
             sha256: "ab".repeat(32),
         };
-        assert_eq!(f.offered(&serde_json::to_vec(&good).unwrap()).0, wire::ST_OK);
+        assert_eq!(
+            f.offered(&serde_json::to_vec(&good).unwrap()).0,
+            wire::ST_OK
+        );
         assert_eq!(f.pending(), vec![good.clone()]);
         let mut bad = good.clone();
         bad.id = "../x".into();
-        assert_eq!(f.offered(&serde_json::to_vec(&bad).unwrap()).0, wire::ST_REFUSED);
+        assert_eq!(
+            f.offered(&serde_json::to_vec(&bad).unwrap()).0,
+            wire::ST_REFUSED
+        );
         let mut big = good.clone();
         big.size = 17 << 30;
-        assert_eq!(f.offered(&serde_json::to_vec(&big).unwrap()).0, wire::ST_REFUSED);
+        assert_eq!(
+            f.offered(&serde_json::to_vec(&big).unwrap()).0,
+            wire::ST_REFUSED
+        );
         assert!(f.delete(&good.id).is_ok());
         assert!(f.pending().is_empty());
         assert_eq!(hex16(&"0f".repeat(16)), Some([0x0f; 16]));
@@ -729,7 +663,10 @@ mod tests {
         };
         let it = Item::new(wire::OP_FILE, lf::KIND, serde_json::to_vec(&offer).unwrap());
         assert_eq!(offer_id(&it).as_deref(), Some(kept.as_str()));
-        assert_eq!(offer_id(&Item::new(wire::OP_MESSAGE, lf::KIND, it.payload.clone())), None);
+        assert_eq!(
+            offer_id(&Item::new(wire::OP_MESSAGE, lf::KIND, it.payload.clone())),
+            None
+        );
         f.sweep_out(|| Ok([kept.clone()].into_iter().collect()));
         assert_eq!(out_ids(&out), HashSet::from([kept]));
         let _ = std::fs::remove_dir_all(d);

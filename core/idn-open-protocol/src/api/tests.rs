@@ -33,6 +33,30 @@ fn a_frame_that_panics_is_dropped_and_the_output_keeps_running() {
 }
 
 #[test]
+fn bgra_frames_are_rgba_frames_but_for_the_byte_order() {
+    let f = VideoFrame::bgra(4, 2, vec![1u8; 4 * 2 * 4].into(), AlphaMode::Opaque);
+    assert!(f.bgr && f.stride == 16 && f.p216.is_none());
+    assert!(!VideoFrame::rgba(4, 2, vec![1u8; 32].into(), AlphaMode::Opaque).bgr);
+    // Padded rows (a screen's), checked as RGBA's are.
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("Bgra")).unwrap();
+    let padded = VideoFrame {
+        stride: 24,
+        ..VideoFrame::bgra(4, 2, vec![7u8; 24 + 16].into(), AlphaMode::Opaque)
+    };
+    out.send(padded).unwrap();
+    let short = VideoFrame {
+        stride: 24,
+        ..VideoFrame::bgra(4, 2, vec![7u8; 32].into(), AlphaMode::Opaque)
+    };
+    assert!(out.send(short).is_err());
+}
+
+#[test]
 fn output_names_must_fit_one_label() {
     let full = |n: &str| format!("CHURCH-SERVER ({n})");
     assert!(check_name("Program", &full("Program")).is_ok());
@@ -96,7 +120,10 @@ fn audio_blocks_receivers_would_reject_are_refused() {
         channels: vec![vec![0.0; n]; c],
     };
     let total = crate::media::MAX_AUDIO_TOTAL;
-    assert!(check_audio(&block(256, total / 256 + 1)).is_err(), "256 channels");
+    assert!(
+        check_audio(&block(256, total / 256 + 1)).is_err(),
+        "256 channels"
+    );
     assert!(check_audio(&block(128, total / 128 + 1)).is_err());
     assert!(check_audio(&block(128, total / 128)).is_ok());
     assert!(check_audio(&block(2, 48_000)).is_ok());

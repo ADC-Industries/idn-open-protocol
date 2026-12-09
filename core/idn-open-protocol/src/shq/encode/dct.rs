@@ -1,6 +1,7 @@
 //! The forward DCT and the quantiser: the scalar path, the reference DCT for tests, and
 //! the choice between the SIMD paths.
 
+#[cfg_attr(not(target_arch = "x86_64"), allow(unused_imports))]
 use super::*;
 use crate::shq::vlc::{INTRA_QUANT, ZIGZAG};
 use std::sync::OnceLock;

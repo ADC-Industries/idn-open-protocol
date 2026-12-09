@@ -19,7 +19,10 @@
 #![deny(missing_docs)]
 
 pub mod config;
+pub mod direct;
 pub mod files;
+pub mod http;
+pub mod machine;
 pub mod punch;
 pub mod store;
 pub mod stream;
@@ -31,7 +34,7 @@ pub mod wire;
 /// A named value sent up the link (idn-link.md §L.6.2): a point's reading, a status, a health fact.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct Value {
-    /// The value's name (`silo/3/level`, `health/cpu_percent`).
+    /// The value's name (`silo/3/level`, `health/cpu/percent`).
     pub name: String,
     /// The value itself.
     pub value: serde_json::Value,

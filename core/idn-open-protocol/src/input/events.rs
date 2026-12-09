@@ -68,6 +68,16 @@ pub struct CompressedVideo {
     pub dts: i64,
     /// When it arrived here.
     pub received: Instant,
+    /// With [`InputConfig::sync`] (`sync/1`, §E.14): the moment this access unit's
+    /// picture should be on screen, on this machine's monotonic clock, for a hardware
+    /// decoder that renders at a given time (Android's `releaseOutputBufferAtTime`).
+    /// Compressed video is never held or dropped for sync (later pictures need this one
+    /// to decode): a picture whose moment has passed is the decoder's to skip. `None`
+    /// for unsynced inputs.
+    pub present_at: Option<Instant>,
+    /// The same moment in microseconds on the clock frames are stamped with (as
+    /// [`VideoIn::present_site_us`]). `None` for unsynced inputs.
+    pub present_site_us: Option<i64>,
 }
 
 /// Decoded audio.

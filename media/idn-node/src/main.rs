@@ -1171,3 +1171,18 @@ fn set(args: idn_open_protocol::cli::Args) -> std::io::Result<()> {
     println!("ok");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    /// The usage gives the Site Manager link's default ports as the port list does
+    /// (idn-ports.md P.5).
+    #[test]
+    fn the_usage_gives_the_site_manager_ports() {
+        let ports = format!(
+            "(its link: {}, {})",
+            idn_common::ports::SITE_MANAGER_HTTP,
+            idn_common::ports::SITE_MANAGER_QUIC
+        );
+        assert!(super::USAGE.contains(&ports), "usage lacks {ports}");
+    }
+}

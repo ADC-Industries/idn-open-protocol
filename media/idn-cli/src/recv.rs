@@ -1,7 +1,7 @@
 //! IDN receiver tool (NDI-Compatible) on top of the library's `Input` API: connects to a source
 //! and writes what it receives to files (Y4M, WAV, Annex B, ADTS) with a summary.
 //!
-//! Options: `idn-recv --help`.
+//! Options: `idn recv --help`.
 //!
 //! By default media is requested over QUIC (chapters 2 and 4). `--transport` lists the
 //! transports to advertise (chapter 6); `inline` asks for media on the control
@@ -76,7 +76,7 @@ type SizeCycle = (Vec<Option<(u32, u32)>>, Duration);
 
 fn parse_args() -> Args {
     let mut it = idn_open_protocol::cli::Args::new(
-        "usage: idn-recv <ip[:port] | \"HOST (source)\"> [--out DIR] [--seconds N] [--max-frames N]\n\
+        "usage: idn recv <ip[:port] | \"HOST (source)\"> [--out DIR] [--seconds N] [--max-frames N]\n\
          \x20               [--name NAME] [--iface IPV4] [--low] [--legacy]\n\
          \x20               [--transport link,quic,tcp,udp,multicast | inline] [--frame-streams] [--regions] [--max-size WxH] [--quic-port P]\n\
          \x20               [--server HOST[:PORT] [--advertise]] [--no-reconnect] [--baseline-audio]\n\

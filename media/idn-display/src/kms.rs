@@ -133,6 +133,7 @@ pub fn run(cfg: receive::Config, connector: &str) -> Result<(), String> {
     let _rx = receive::run(
         receive::Config {
             gpu: Some(r.hand_in()),
+            gpu_software: r.software,
             ..cfg
         },
         latest.clone(),

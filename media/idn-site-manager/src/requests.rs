@@ -249,7 +249,12 @@ impl State {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(100usize)
                     .min(500);
-                Response::json(serde_json::Value::Array(self.watch.events.newest(n)).to_string())
+                let mut list = self.watch.events.newest(n);
+                // A request's payload only to an operator (§SM.3.2).
+                if !role.is_some_and(|r| r >= users::Role::Operator) {
+                    list.iter_mut().for_each(crate::journal::without_payload);
+                }
+                Response::json(serde_json::Value::Array(list).to_string())
                     .with("Cache-Control", "no-store")
             }
             // A machine's settings form (idn-site-manager.md §SM.5.1): the groups and keys, and a machine's values.
@@ -290,28 +295,22 @@ impl State {
                     Err(e) => Response::json_err("400 Bad Request", &e),
                 }
             }
-            // The audit (idn-site-manager.md §SM.3): everyone logged in reads it.
+            // The audit (idn-site-manager.md §SM.3.3): everyone logged in reads it
+            // (`?after=&n=`, as `GET /api/audit`: crate::site_api::audit).
             ("GET", "/api/v1/audit") => {
-                let n = r
-                    .param("n")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(200usize)
-                    .min(5000);
-                Response::json(serde_json::Value::Array(self.users.audit_log(n)).to_string())
+                let after = r.param("after").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let n = r.param("n").and_then(|v| v.parse().ok());
+                let lines = crate::site_api::audit(&self.users, after, n);
+                Response::json(serde_json::Value::Array(lines).to_string())
+                    .with("Cache-Control", "no-store")
             }
             ("GET", "/api/v1/users") if role < Some(users::Role::Admin) => {
                 Response::json_err("403 Forbidden", "administrators only")
             }
-            ("GET", "/api/v1/users") => Response::json(
-                serde_json::Value::Array(
-                    self.users
-                        .list()
-                        .into_iter()
-                        .map(|(n, r)| serde_json::json!({"name": n, "role": r.as_str()}))
-                        .collect(),
-                )
-                .to_string(),
-            ),
+            ("GET", "/api/v1/users") => match crate::site_api::users(&self.users) {
+                Ok(v) => Response::json(serde_json::to_string(&v).unwrap_or_default()),
+                Err(e) => e.lan(),
+            },
             // Crash reports and logs (idn-node.md §N.16).
             ("GET", "/api/v1/reports") => Response::json(self.reports().to_string()),
             ("GET", "/api/v1/report") | ("GET", "/api/v1/logfile") => {

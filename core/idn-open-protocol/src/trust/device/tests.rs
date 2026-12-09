@@ -52,3 +52,45 @@ fn check_never_disturbs(alive: fn(&TcpStream) -> bool) {
     }
     assert!(!alive(&tracked), "a closed session is forgotten");
 }
+
+#[test]
+fn every_trust_state_round_trips_through_its_name() {
+    let all = [
+        TrustState::Starting,
+        TrustState::NoAuthority,
+        TrustState::WaitingForPairing,
+        TrustState::Pending {
+            code: "482913".into(),
+        },
+        TrustState::ConfirmCode {
+            code: "482913".into(),
+        },
+        TrustState::CodeNeeded,
+        TrustState::CodeAccepted,
+        TrustState::WrongCode { left: 3 },
+        TrustState::CodeExpired,
+        TrustState::Enrolled { connected: true },
+        TrustState::Denied,
+        TrustState::Revoked,
+        TrustState::Error("no route".into()),
+    ];
+    let names: Vec<&str> = all.iter().map(TrustState::name).collect();
+    assert_eq!(
+        names,
+        TrustState::NAMES,
+        "NAMES lists every state, in order"
+    );
+    for s in &all {
+        let value = |k: &str| match (s, k) {
+            (TrustState::Pending { code } | TrustState::ConfirmCode { code }, "code") => {
+                Some(code.as_str())
+            }
+            (TrustState::Enrolled { connected: true }, "connected") => Some("true"),
+            (TrustState::WrongCode { .. }, "left") => Some("3"),
+            (TrustState::Error(e), "error") => Some(e.as_str()),
+            _ => None,
+        };
+        assert_eq!(TrustState::from_name(s.name(), value).as_ref(), Some(s));
+    }
+    assert_eq!(TrustState::from_name("waiting_for_pairing", |_| None), None);
+}

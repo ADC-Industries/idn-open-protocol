@@ -56,6 +56,8 @@ pub struct SwitcherState {
     pub compositor: String,
     /// The HDR path in use.
     pub hdr_path: String,
+    /// The compositor's chroma (§S.2a): its setting, the mode in use and why.
+    pub chroma: Chroma,
     /// A frame's time, and its worst over 10 s, ms; its parts; the GPU's.
     pub frame_ms: f64,
     pub frame_ms_worst_10s: f64,
@@ -143,6 +145,9 @@ pub struct Input {
     /// Tally: shown on program (on air) or on preview, itself or in a scene.
     pub program: bool,
     pub preview: bool,
+    /// Its pictures' chroma as they arrive (§S.2a): `4:2:0`, `4:2:2`, `4:4:4`, or empty
+    /// before the first.
+    pub chroma: String,
     /// A title's text in one line, for lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
@@ -306,6 +311,26 @@ pub struct Multiview {
     pub output: bool,
     /// A layout of its own (not the default one).
     pub custom: bool,
+}
+
+/// The compositor's chroma (§S.2a).
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Chroma {
+    /// The setting: `auto`, `422` or `420`.
+    pub setting: String,
+    /// Graphics on air force 4:2:2.
+    pub graphics_422: bool,
+    /// Seconds 4:2:0 is wanted before it is taken.
+    pub hold_s: f64,
+    /// The mode in use: `4:2:0` or `4:2:2`.
+    pub mode: String,
+    /// Why, e.g. `4:2:2: input CAM 2 is 4:2:2`.
+    pub why: String,
+    /// Times the mode changed since the start.
+    pub switches: u64,
+    /// The program output's pictures as last sent: `4:2:0` (nothing on it needs 4:2:2)
+    /// or `4:2:2`.
+    pub program_out: String,
 }
 
 /// The operator's monitor.

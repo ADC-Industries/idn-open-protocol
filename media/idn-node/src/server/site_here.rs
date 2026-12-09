@@ -53,8 +53,8 @@ impl NodeCore {
                 state_dir: dir,
                 passphrase: None,
             })?;
-            // A new site takes machines by code or approval (extensions §E.10.10).
-            authority.set_join_mode(idn_open_protocol::trust::JoinMode::CodeOrApproval)?;
+            // (Its join mode is the Site Manager's to set, in its settings store, as it
+            // starts a new site: an option set here went to a file it doesn't read.)
             let (cert, _) = authority.enrol_approved(&self.device_key.spki(), &s.name, "app")?;
             (authority.ca_der(), cert)
         };

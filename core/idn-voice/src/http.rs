@@ -547,8 +547,8 @@ async fn channel_put(
     {
         return bad("there is a channel of that name");
     }
-    if b.id == 0 && existing.len() >= 100 {
-        return bad("100 channels at most");
+    if b.id == 0 && existing.len() >= crate::model::MAX_CHANNELS {
+        return bad(format!("{} channels at most", crate::model::MAX_CHANNELS));
     }
     let old = existing.iter().find(|c| c.id == b.id && b.id != 0);
     if b.id != 0 && old.is_none() {

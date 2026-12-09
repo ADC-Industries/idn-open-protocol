@@ -9,9 +9,10 @@ use cosmic_text::{
     Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight,
     Wrap,
 };
+use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Layers in a title, at most.
 pub const MAX_LAYERS: usize = 32;
@@ -505,6 +506,120 @@ impl Fonts {
     }
 }
 
+/// R, G, B (premultiplied) and A planes, shared.
+type Planes = Arc<[Vec<u8>; 4]>;
+
+/// A title's picture (a logo): premultiplied R'G'B'A planes as decoded, drawn onto the
+/// canvas as they are (no trip through Y'CbCr and back each time a title is drawn). The
+/// sizes it was fitted to are kept, so a title drawn again (a clock's, every second)
+/// scales nothing again.
+pub struct Picture {
+    pub width: usize,
+    pub height: usize,
+    /// R, G, B (premultiplied by A) and A, `width * height` samples each.
+    planes: Planes,
+    /// Fitted copies by size, the most recently used last.
+    kept: Mutex<Vec<((usize, usize), Planes)>>,
+}
+
+/// Sizes a picture's fitted copies are kept at, at most (one picture in titles of more
+/// sizes than this is scaled again as they take turns).
+const FITTED_KEPT: usize = 4;
+
+impl Picture {
+    /// From RGBA8, `width * height * 4` bytes (missing ones transparent), its alpha
+    /// straight or already premultiplied.
+    pub fn from_rgba(width: usize, height: usize, rgba: &[u8], premultiplied: bool) -> Picture {
+        let n = width * height;
+        let mut planes: [Vec<u8>; 4] = std::array::from_fn(|_| Vec::with_capacity(n));
+        for p in rgba.as_chunks::<4>().0.iter().take(n) {
+            let a = p[3] as u32;
+            let pm = |c: u8| {
+                if premultiplied || a == 255 {
+                    c
+                } else {
+                    ((c as u32 * a + 127) / 255) as u8
+                }
+            };
+            for (k, v) in [pm(p[0]), pm(p[1]), pm(p[2]), p[3]].into_iter().enumerate() {
+                planes[k].push(v);
+            }
+        }
+        for p in &mut planes {
+            p.resize(n, 0);
+        }
+        Picture::of_planes(width, height, planes)
+    }
+
+    /// From a switcher picture (4:2:2 BT.709, its alpha if it has one; opaque without).
+    pub fn from_frame(f: &Frame) -> Picture {
+        let px;
+        let f = if f.deferred() {
+            px = f.pixels();
+            &px
+        } else {
+            f
+        };
+        let (w, h) = (f.width, f.height);
+        let cw = Frame::chroma_width(w);
+        let mut planes: [Vec<u8>; 4] = std::array::from_fn(|_| vec![0u8; w * h]);
+        let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+        for row in 0..h {
+            for col in 0..w {
+                let i = row * w + col;
+                let a = f.alpha(col, row) as u32;
+                // (A 4:2:0 picture's chroma from its own row, §S.2a.)
+                let ci = f.sampling.chroma_row(row) * cw + col / 2;
+                let rgb = crate::frame::ycc_to_rgb(f.y[i] as f32, f.cb[ci] as f32, f.cr[ci] as f32)
+                    .map(q);
+                for (p, c) in planes.iter_mut().zip(rgb) {
+                    p[i] = ((c * a + 127) / 255) as u8;
+                }
+                planes[3][i] = a as u8;
+            }
+        }
+        Picture::of_planes(w, h, planes)
+    }
+
+    fn of_planes(width: usize, height: usize, planes: [Vec<u8>; 4]) -> Picture {
+        Picture {
+            width,
+            height,
+            planes: Arc::new(planes),
+            kept: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The picture scaled to `w` × `h` (bilinear on the premultiplied samples, which
+    /// keeps colour from bleeding out of transparent edges): kept from an earlier call
+    /// at that size.
+    fn fitted(&self, w: usize, h: usize) -> Planes {
+        if (w, h) == (self.width, self.height) {
+            return self.planes.clone();
+        }
+        let mut kept = self.kept.lock_ok();
+        if let Some(i) = kept.iter().position(|(s, _)| *s == (w, h)) {
+            let e = kept.remove(i);
+            let p = e.1.clone();
+            kept.push(e);
+            return p;
+        }
+        let (sw, sh) = (self.width, self.height);
+        let src: Vec<(&[u8], usize, usize, usize, usize)> =
+            self.planes.iter().map(|p| (&p[..], sw, sh, w, h)).collect();
+        let mut out =
+            idn_open_protocol::scale::bilinear_planes(&src, (0.0, 0.0, 1.0, 1.0)).into_iter();
+        let p: Planes = Arc::new(std::array::from_fn(|_| {
+            out.next().unwrap_or_else(|| vec![0; w * h])
+        }));
+        if kept.len() >= FITTED_KEPT {
+            kept.remove(0);
+        }
+        kept.push(((w, h), p.clone()));
+        p
+    }
+}
+
 /// A premultiplied RGBA canvas, drawn on layer by layer.
 struct Canvas {
     w: usize,
@@ -546,7 +661,7 @@ impl Canvas {
     }
 
     /// A picture fitted whole into `r` (pixels: x0, y0, x1, y1), centred, `opacity` of it.
-    fn picture(&mut self, p: &Frame, r: (f32, f32, f32, f32), opacity: f32) {
+    fn picture(&mut self, p: &Picture, r: (f32, f32, f32, f32), opacity: f32) {
         let (bw, bh) = (r.2 - r.0, r.3 - r.1);
         if bw < 1.0 || bh < 1.0 || p.width == 0 || p.height == 0 || opacity <= 0.0 {
             return;
@@ -558,9 +673,11 @@ impl Canvas {
         );
         let x0 = (r.0 + (bw - w as f32) / 2.0).round() as i64;
         let y0 = (r.1 + (bh - h as f32) / 2.0).round() as i64;
-        let f = p.scaled((0.0, 0.0, 1.0, 1.0), w, h);
-        let cw = Frame::chroma_width(w);
+        let f = p.fitted(w, h);
         let o = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+        // Premultiplied over premultiplied: the picture's samples (times the opacity)
+        // plus what was there times what the picture leaves uncovered.
+        let times_o = |v: u8| (v as u32 * o + 127) / 255;
         for row in 0..h {
             let y = y0 + row as i64;
             if y < 0 || y >= self.h as i64 {
@@ -571,25 +688,20 @@ impl Canvas {
                 if x < 0 || x >= self.w as i64 {
                     continue;
                 }
-                let a = (f.alpha(col, row) as u32 * o + 127) / 255;
+                let i = row * w + col;
+                let a = times_o(f[3][i]);
                 if a == 0 {
                     continue;
                 }
-                let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
-                let rgb = crate::frame::ycc_to_rgb(
-                    f.y[row * w + col] as f32,
-                    f.cb[row * cw + col / 2] as f32,
-                    f.cr[row * cw + col / 2] as f32,
-                )
-                .map(q);
                 let d = &mut self.px[y as usize * self.w + x as usize];
                 let inv = 255 - a;
-                let over = |s: u32, d: u8| ((s * a + d as u32 * inv + 127) / 255) as u8;
+                let over =
+                    |s: u8, d: u8| (times_o(s) + (d as u32 * inv + 127) / 255).min(255) as u8;
                 *d = [
-                    over(rgb[0], d[0]),
-                    over(rgb[1], d[1]),
-                    over(rgb[2], d[2]),
-                    (a + (d[3] as u32 * inv + 127) / 255) as u8,
+                    over(f[0][i], d[0]),
+                    over(f[1][i], d[1]),
+                    over(f[2][i], d[2]),
+                    (a + (d[3] as u32 * inv + 127) / 255).min(255) as u8,
                 ];
             }
         }
@@ -607,6 +719,7 @@ impl Canvas {
             cb: vec![128; cw * h],
             cr: vec![128; cw * h],
             a: Some(vec![0; w * h]),
+            sampling: crate::frame::Sampling::S422,
             coefs: None,
             gpu: None,
         };
@@ -870,7 +983,7 @@ fn text_mask(
 /// its pictures (read beforehand: drawing reads no files).
 pub struct Lookups<'a> {
     pub value: &'a dyn Fn(&str) -> Option<String>,
-    pub picture: &'a dyn Fn(&str) -> Option<Arc<Frame>>,
+    pub picture: &'a dyn Fn(&str) -> Option<Arc<Picture>>,
 }
 
 /// Draws a title at `width` × `height` (its fields filled in; no clock, no pictures):
@@ -1078,7 +1191,11 @@ mod tests {
         });
         assert!(t.is_moving());
         // A red picture fitted into the top-left quarter (centred: 16:9 into 16:9).
-        let red = Arc::new(Frame::solid(32, 18, Ycc::from_rgb(255, 0, 0)));
+        let red = Arc::new(Picture::from_frame(&Frame::solid(
+            32,
+            18,
+            Ycc::from_rgb(255, 0, 0),
+        )));
         let mut fonts = Fonts::new();
         let f = render_with(
             &t,
@@ -1095,6 +1212,35 @@ mod tests {
         let want = Ycc::from_rgb(255, 0, 0);
         assert!((f.y[40 * 320 + 40] as i32 - want.0 as i32).abs() <= 2);
         assert!((f.cr[40 * 160 + 20] as i32 - want.2 as i32).abs() <= 2);
+    }
+
+    /// A picture's samples are premultiplied once, and each size it is fitted to is
+    /// scaled once and kept (a few sizes at most).
+    #[test]
+    fn pictures_are_fitted_once_per_size() {
+        let p = Picture::from_rgba(4, 2, &[200, 100, 50, 128].repeat(8), false);
+        assert_eq!(
+            [
+                p.planes[0][0],
+                p.planes[1][0],
+                p.planes[2][0],
+                p.planes[3][0]
+            ],
+            [100, 50, 25, 128]
+        );
+        let same = Picture::from_rgba(1, 1, &[100, 50, 25, 128], true);
+        assert_eq!(same.planes[0][0], 100);
+        // Its own size: the planes themselves.
+        assert!(Arc::ptr_eq(&p.fitted(4, 2), &p.planes));
+        let half = p.fitted(2, 1);
+        assert_eq!((half[0].len(), half[3][0]), (2, 128));
+        assert!(Arc::ptr_eq(&half, &p.fitted(2, 1)));
+        for n in 1..=FITTED_KEPT {
+            p.fitted(n, n);
+        }
+        assert_eq!(p.kept.lock_ok().len(), FITTED_KEPT);
+        // The least recently used size went first.
+        assert!(!Arc::ptr_eq(&half, &p.fitted(2, 1)));
     }
 
     #[test]

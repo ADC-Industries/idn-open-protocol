@@ -10,8 +10,9 @@
 //!
 //! An LED two programs on the machine both name (`send` and `recv` on one box) has one
 //! owner at a time: a blink holds an exclusive lock on a file of the LED's own (in
-//! `$XDG_RUNTIME_DIR`, `/run/user/<uid>`, else `/tmp`) from saving the LED's trigger to
-//! putting it back; a program that can't take it skips its blink, the other blinking.
+//! `$XDG_RUNTIME_DIR`, `/run/user/<uid>`, else the temporary folder) from saving the LED's
+//! trigger to putting it back; a program that can't take it skips its blink, the other
+//! blinking.
 //! (Each saving and putting back on its own left the LED dark: one saved the other's
 //! blink as the LED's state.)
 
@@ -83,9 +84,9 @@ impl Identifier {
                     saved: Mutex::default(),
                 })
             });
-        let hook = led.clone().map(|l| {
-            Arc::new(idn_open_protocol::shutdown::register(move || l.stop()))
-        });
+        let hook = led
+            .clone()
+            .map(|l| Arc::new(idn_open_protocol::shutdown::register(move || l.stop())));
         Identifier {
             led,
             _hook: hook,
@@ -340,33 +341,17 @@ impl Led {
     }
 }
 
-/// The lock file for LED `name`: in `$XDG_RUNTIME_DIR`, else `/run/user/<uid>`, else
-/// `/tmp`; `None` where it can't be made safely (a link there).
+/// The lock file for LED `name`: in the runtime folder (`idn_common::paths::runtime_dir`:
+/// `$XDG_RUNTIME_DIR`, else `/run/user/<uid>`), else the temporary folder; `None` where it
+/// can't be made safely (a link there).
 fn lock_path(name: &str) -> Option<PathBuf> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|d| d.is_absolute() && d.is_dir())
-        .or_else(user_run_dir)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let dir = idn_common::paths::runtime_dir_or_temp();
     let path = dir.join(lock_file_name(name));
     // Not through a link (another account's, in a shared folder).
     match std::fs::symlink_metadata(&path) {
         Ok(m) if !m.file_type().is_file() => None,
         _ => Some(path),
     }
-}
-
-/// `/run/user/<uid>`, if there.
-#[cfg(unix)]
-fn user_run_dir() -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt as _;
-    let uid = std::fs::metadata("/proc/self").ok()?.uid();
-    Some(PathBuf::from(format!("/run/user/{uid}"))).filter(|d| d.is_dir())
-}
-
-#[cfg(not(unix))]
-fn user_run_dir() -> Option<PathBuf> {
-    None
 }
 
 /// `idn-identify-led-<NAME>.lock`.
@@ -432,11 +417,8 @@ mod tests {
 
     #[test]
     fn three_beeps_with_gaps_and_soft_edges() {
-        let peak = |from: usize, to: usize| {
-            (from..to)
-                .map(|k| beep_sample(k).abs())
-                .fold(0.0, f32::max)
-        };
+        let peak =
+            |from: usize, to: usize| (from..to).map(|k| beep_sample(k).abs()).fold(0.0, f32::max);
         for b in 0..3 {
             let at = b * 2 * BEEP;
             assert!(peak(at + FADE, at + BEEP - FADE) > 0.099, "beep {b}");
@@ -449,7 +431,10 @@ mod tests {
 
     #[test]
     fn led_names_are_names_not_paths() {
-        assert_eq!(led_name("input3::capslock".into()), Ok("input3::capslock".into()));
+        assert_eq!(
+            led_name("input3::capslock".into()),
+            Ok("input3::capslock".into())
+        );
         assert_eq!(led_name("ACT".into()), Ok("ACT".into()));
         for bad in ["../../power/state", "a/b", "..", "x..y", "/etc", ".", " . "] {
             assert!(led_name(bad.into()).is_err(), "{bad}");

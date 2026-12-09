@@ -29,11 +29,13 @@ mod pool;
 mod ring;
 mod scale;
 mod share;
+mod tone;
 pub use copy::*;
 pub use picture::*;
 pub use ring::*;
 pub use scale::*;
 pub use share::*;
+pub use tone::GpuToneMap;
 pub use host::{import_host, request_device};
 pub use pool::{
     AdapterOpts, Buffers, ErrorSlot, Software, Staging, adapter, adapter_name, block_on,

@@ -346,6 +346,7 @@ async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io:
             mqtt,
             mqtt_commands: config.mqtt_commands.value,
             sidecar: Some(sidecar_options),
+            http: Some(config.http.value),
             ..Config::default()
         }
         .link_from_env()?,

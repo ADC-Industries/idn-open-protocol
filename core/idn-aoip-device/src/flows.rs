@@ -332,13 +332,15 @@ pub fn create_ok(c: &Create, tx_count: usize) -> bool {
 /// A multicast group and port a flow may use, made or joined: not a group or port the
 /// network's own traffic uses (bug run M1-5: 224.0.0.x floods every switch port; mDNS, PTP,
 /// the devices' notifications and heartbeats; N1-5: IDN's multicast and AES67/SAP too, and
-/// a joined flow checked as a made one).
+/// a joined flow checked as a made one). IDN's multicast ports are `idn_common::ports`'
+/// (its whole multicast block, the desk's IEM flow's 29253 included).
 pub fn group_ok(ip: std::net::Ipv4Addr, port: u16) -> bool {
     let o = ip.octets();
     ip.is_multicast()
         && port != 0
         && !(o[0] == 224 && o[1] == 0 && (o[2] == 0 || o[2] == 1))
-        && !matches!(port, 319 | 320 | 5004 | 5353 | 9875 | 8700..=8800 | 29250..=29252)
+        && !matches!(port, 319 | 320 | 5004 | 5353 | 9875 | 8700..=8800)
+        && !idn_common::ports::is_idn_multicast(port)
 }
 
 /// The delete request's flow number (0x2202, D6 §6.2.4: `00 01 00 00` + u16).
@@ -367,6 +369,19 @@ mod tests {
             64,
             64,
         )
+    }
+
+    #[test]
+    fn every_idn_multicast_port_is_refused() {
+        let group = Ipv4Addr::new(239, 255, 10, 20);
+        assert!(group_ok(group, 4321), "Dante's own audio port is fine");
+        for &p in idn_common::ports::MULTICAST {
+            assert!(!group_ok(group, p), "{p}");
+        }
+        for p in idn_common::ports::MCAST_FIRST..=idn_common::ports::MCAST_LAST {
+            assert!(!group_ok(group, p), "{p}");
+        }
+        assert!(!group_ok(group, idn_common::ports::MCAST_IEM));
     }
 
     /// The transmit page's checks as D6 §7.7 lists them.

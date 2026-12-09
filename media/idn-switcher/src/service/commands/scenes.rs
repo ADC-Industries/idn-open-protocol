@@ -106,6 +106,24 @@ impl Service {
         Ok(json!({}))
     }
 
+    /// The compositor's chroma (§S.2a): {"setting": "auto"|"422"|"420", "graphics_422",
+    /// "hold_s"}, each optional; kept for the next start.
+    pub(super) fn cmd_compositor_chroma(&self, c: &Call<'_>) -> Result<Value, String> {
+        let v = c.v;
+        let setting = match &v["setting"] {
+            Value::Null => None,
+            Value::String(s) => Some(crate::chroma::ChromaSetting::parse(s)?),
+            _ => return Err("setting: auto, 422 or 420".into()),
+        };
+        c.sw.set_compositor_chroma(
+            setting,
+            v["graphics_422"].as_bool(),
+            v["hold_s"].as_f64().map(|h| h as f32),
+        )?;
+        self.save_chroma();
+        Ok(json!({}))
+    }
+
     /// The multiview sent on the network or not (§S.7).
     pub(super) fn cmd_multiview(&self, c: &Call<'_>) -> Result<Value, String> {
         let on = c.v["output"].as_bool().ok_or("output: true or false")?;

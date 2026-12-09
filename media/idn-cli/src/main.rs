@@ -335,3 +335,70 @@ fn main() -> ExitCode {
     eprintln!("idn: no command {command:?}\n\n{}", usage());
     ExitCode::from(2)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The source of each tool inside this program, where its usage text is.
+    const SOURCES: &[(&str, &str)] = &[
+        ("send", include_str!("send.rs")),
+        ("recv", include_str!("recv.rs")),
+        ("find", include_str!("find.rs")),
+        ("publish", include_str!("publish.rs")),
+        ("channel", include_str!("channel.rs")),
+        ("doctor", include_str!("doctor.rs")),
+        ("dsctl", include_str!("dsctl.rs")),
+        ("ptz", include_str!("ptz.rs")),
+        ("iem", include_str!("iem.rs")),
+        ("router", include_str!("router.rs")),
+        ("audio", include_str!("../../idn-audio/src/program.rs")),
+        ("asio", include_str!("asio.rs")),
+        ("mixer", include_str!("../../idn-mixer/src/program.rs")),
+        ("data", include_str!("../../idn-data/src/program.rs")),
+        ("omt", include_str!("../../../core/idn-omt/src/program.rs")),
+        ("captions", include_str!("../../idn-captions/src/program.rs")),
+    ];
+
+    /// A line's text after its indent, a `//!` and `\x20` escapes.
+    fn text(line: &str) -> &str {
+        let mut t = line.trim_start();
+        t = t.strip_prefix("//!").unwrap_or(t).trim_start();
+        while let Some(rest) = t.strip_prefix("\\x20") {
+            t = rest.trim_start();
+        }
+        t
+    }
+
+    /// The tools inside this program have no program of their own (README: the old
+    /// program names are gone): their usage says `idn NAME`, never `idn-NAME`.
+    #[test]
+    fn usage_names_the_idn_command_not_an_old_program() {
+        for (tool, _, _) in INSIDE {
+            // (discovery-server's usage is in idn-site-manager, checked there.)
+            if *tool == "discovery-server" {
+                continue;
+            }
+            let Some((_, src)) = SOURCES.iter().find(|(n, _)| n == tool) else {
+                panic!("idn {tool}: its source isn't in SOURCES");
+            };
+            assert!(
+                src.contains(&format!("usage: idn {tool}")),
+                "idn {tool}: no \"usage: idn {tool}\""
+            );
+        }
+        for (file_tool, src) in SOURCES {
+            for (tool, _, _) in INSIDE {
+                let old = format!("idn-{tool}");
+                for line in src.lines() {
+                    let t = text(line);
+                    let t = t.strip_prefix("usage: ").unwrap_or(t);
+                    assert!(
+                        !(t.starts_with(&format!("{old} ")) || t == old),
+                        "{file_tool}'s source names {old}: {line}"
+                    );
+                }
+            }
+        }
+    }
+}

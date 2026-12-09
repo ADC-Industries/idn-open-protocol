@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: idn-channel --server HOST[:PORT] --trust-dir DIR [--passphrase TEXT | env IDN_PASSPHRASE]\n\
+const USAGE: &str = "usage: idn channel --server HOST[:PORT] --trust-dir DIR [--passphrase TEXT | env IDN_PASSPHRASE]\n\
      \x20                 [--name NAME] [--seconds N] [--port P] [--inbox DIR] [--offer ID=PATH]...\n\
      \x20                 [--status APP ACTIVITY] [--field KEY=VALUE]... [--status-server HOST[:PORT]]\n\
      \x20                 [--max-rate MB/s (caps what this device serves)] [--trouble per-device|all|off]\n\

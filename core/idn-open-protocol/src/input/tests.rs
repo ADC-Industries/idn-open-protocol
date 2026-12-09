@@ -45,6 +45,8 @@ fn hx(keyframe: bool, pts: i64) -> InputEvent {
         pts,
         dts: pts,
         received: Instant::now(),
+        present_at: None,
+        present_site_us: None,
     })
 }
 
@@ -95,15 +97,14 @@ fn dropping_an_hx_frame_keeps_frames_from_a_queued_keyframe() {
     }
     // Keyframe 0 goes, and P-frame 1 with it; keyframe 2 and what follows it stay whole.
     q.push(hx(false, 4));
-    let kept: Vec<(bool, i64)> = q
-        .q
-        .lock_ok()
-        .iter()
-        .filter_map(|e| match e {
-            InputEvent::Compressed(c) => Some((c.keyframe, c.pts)),
-            _ => None,
-        })
-        .collect();
+    let kept: Vec<(bool, i64)> =
+        q.q.lock_ok()
+            .iter()
+            .filter_map(|e| match e {
+                InputEvent::Compressed(c) => Some((c.keyframe, c.pts)),
+                _ => None,
+            })
+            .collect();
     assert_eq!(kept, [(true, 2), (false, 3), (false, 4)]);
     assert!(!q.hx_broken.load(Ordering::Relaxed), "nothing to wait for");
     assert_eq!(q.stats.lock_ok().dropped, 2);
@@ -251,16 +252,32 @@ fn sealed_multicast_messages_count_against_the_inbox_caps() {
     };
     for i in 0..MAX_VIDEO_WAITING + 10 {
         inbox
-            .send(Incoming::Media(MediaKind::Video, "multicast", Ok(sealed((i % 2) as u8)), 0))
+            .send(Incoming::Media(
+                MediaKind::Video,
+                "multicast",
+                Ok(sealed((i % 2) as u8)),
+                0,
+            ))
             .unwrap();
     }
-    assert_eq!(inbox.video_waiting.load(Ordering::Relaxed), MAX_VIDEO_WAITING);
+    assert_eq!(
+        inbox.video_waiting.load(Ordering::Relaxed),
+        MAX_VIDEO_WAITING
+    );
     for _ in 0..MAX_AUDIO_WAITING + 5 {
         inbox
-            .send(Incoming::Media(MediaKind::Audio, "repair", Ok(sealed(2)), 0))
+            .send(Incoming::Media(
+                MediaKind::Audio,
+                "repair",
+                Ok(sealed(2)),
+                0,
+            ))
             .unwrap();
     }
-    assert_eq!(inbox.audio_waiting.load(Ordering::Relaxed), MAX_AUDIO_WAITING);
+    assert_eq!(
+        inbox.audio_waiting.load(Ordering::Relaxed),
+        MAX_AUDIO_WAITING
+    );
     assert_eq!(rx.try_iter().count(), MAX_VIDEO_WAITING + MAX_AUDIO_WAITING);
     assert_eq!(q.stats.lock_ok().late, 15);
 }

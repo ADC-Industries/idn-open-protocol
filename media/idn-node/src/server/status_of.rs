@@ -1,6 +1,7 @@
 //! What the Node reports: its status, identity, sound and services.
 
 use super::*;
+use idn_open_protocol::node::report;
 
 impl NodeCore {
     /// The status element (§N.4.2): what the panel and `idn-node status` show.
@@ -184,25 +185,30 @@ impl NodeCore {
         // there is one.
         let lan_panel = self.panel_running() && s.lan_password.is_some();
         let id = self.identity();
-        let mut e = Element::new("idn_node_report")
-            .with_attr("v", "1")
+        // The parts every reporter shares (idn_open_protocol::node::report), then the
+        // Node's own.
+        let head = report::Head {
+            build: idn_open_protocol::build_line(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            // Health for the site's machine list: the Node's uptime (the machine's CPU and
+            // GPU use are added as it is sent: `with_load`).
+            uptime_s: self.uptime().as_secs(),
+            name: s.name.clone(),
+            // Its host name: the default device names its services carry (bug run I4-9).
+            host: idn_open_protocol::discovery::hostname(),
+            state: id.attr("state").unwrap_or("").to_owned(),
+            lan_port: s.lan_port,
+            ..Default::default()
+        };
+        let mut e = head
+            .element()
             // Answers the matrix's level asks without holding its reports up (§A.15, bug
             // round 2026-11-09: a Node of before bug run 5 stopped reporting while asked,
             // so the Site Manager asks only Nodes that say this).
             .with_attr("levels", "1")
-            .with_attr("build", &idn_open_protocol::build_line())
-            .with_attr("version", env!("CARGO_PKG_VERSION"))
-            // Health for the site's machine list: the Node's uptime (the machine's CPU and
-            // GPU use are added as it is sent: `with_load`).
-            .with_attr("uptime_s", &self.uptime().as_secs().to_string())
-            .with_attr("name", &s.name)
-            // Its host name: the default device names its services carry (bug run I4-9).
-            .with_attr("host", &idn_open_protocol::discovery::hostname())
             .with_attr("interface", s.interface.as_deref().unwrap_or(""))
             .with_attr("require", if s.require { "true" } else { "false" })
             .with_attr("lan_panel", if lan_panel { "true" } else { "false" })
-            .with_attr("lan_port", &s.lan_port.to_string())
-            .with_attr("state", id.attr("state").unwrap_or(""))
             .with_attr(
                 "audio_rate",
                 &s.audio_rate.map(|r| r.to_string()).unwrap_or_default(),
@@ -561,54 +567,33 @@ fn network_devices(s: &Settings) -> Option<Element> {
 /// Measured only as a report goes: made every 2 s and sent only when it changed, the
 /// numbers covered the last 2 s (bug run 2026-11-24).
 pub(super) fn with_load(e: Element) -> Element {
-    e.with_attr(
-        "cpu_percent",
-        &machine_cpu_percent().map_or(String::new(), |p| format!("{p:.0}")),
-    )
-    .with_attr(
-        "gpu_percent",
-        &idn_common::gpu_load::machine_percent().map_or(String::new(), |p| format!("{p:.0}")),
+    report::with_load(
+        e,
+        machine_cpu_percent(),
+        idn_common::gpu_load::machine_percent(),
     )
 }
 
-/// What machine this is (§N.11.2): `<machine cpu cpus os os_version kernel boot_time
-/// mem_total mem_free><gpu name/>…</machine>`; what the system doesn't say left out.
+/// What machine this is (§N.11.2, [`report::Machine`]): what the system doesn't say
+/// left out.
 fn machine_element() -> Element {
     let m = idn_common::machine::info();
-    let mut e = Element::new("machine");
-    for (k, v) in [
-        ("cpu", m.cpu.clone()),
-        (
-            "cpus",
-            if m.cpus > 0 {
-                m.cpus.to_string()
-            } else {
-                String::new()
-            },
-        ),
-        ("os", m.os.clone()),
-        ("os_version", m.os_version.clone()),
-        ("kernel", m.kernel.clone()),
-        (
-            "boot_time",
-            m.boot_time.map(|b| b.to_string()).unwrap_or_default(),
-        ),
-    ] {
-        if !v.is_empty() {
-            e = e.with_attr(k, &v);
-        }
+    let (mem_total, mem_free) = match idn_common::machine::memory() {
+        Some((total, free)) => (Some(total), Some(free)),
+        None => (m.memory_total, None),
+    };
+    report::Machine {
+        cpu: m.cpu.clone(),
+        cpus: Some(m.cpus).filter(|&n| n > 0),
+        gpus: m.gpus.clone(),
+        os: m.os.clone(),
+        os_version: m.os_version.clone(),
+        kernel: m.kernel.clone(),
+        boot_time: m.boot_time,
+        mem_total,
+        mem_free,
     }
-    if let Some((total, free)) = idn_common::machine::memory() {
-        e = e
-            .with_attr("mem_total", &total.to_string())
-            .with_attr("mem_free", &free.to_string());
-    } else if let Some(total) = m.memory_total {
-        e = e.with_attr("mem_total", &total.to_string());
-    }
-    for g in &m.gpus {
-        e = e.with_child(Element::new("gpu").with_attr("name", g));
-    }
-    e
+    .element()
 }
 
 /// The machine's CPU use since the last call, % of all its cores (Linux: `/proc/stat`).

@@ -141,6 +141,8 @@ fn node_at(d: &Path, name: &str, version: &str) -> LinkClient {
         name: name.into(),
         version: version.into(),
         sites: None,
+        settings: None,
+        carrier: None,
     })
     .unwrap()
 }

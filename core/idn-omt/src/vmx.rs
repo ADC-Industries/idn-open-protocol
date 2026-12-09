@@ -2,6 +2,7 @@
 //! (vendor/libvmx, MIT). One [`Vmx`] codes pictures of one size; pictures are UYVY (8-bit
 //! 4:2:2, two bytes a pixel), with an alpha plane after them for UYVA.
 
+use idn_open_protocol::color::{Matrix, rematrix_422};
 use idn_open_protocol::shq::{Fourcc, Plane};
 use std::os::raw::{c_int, c_void};
 
@@ -404,6 +405,68 @@ pub fn uyvy_to_planes(
     (y, cb, cr, a)
 }
 
+/// Makes an OMT source's planar 4:2:2 (limited range, from [`uyvy_to_planes`]) what an
+/// IDN output carries as it is: straight alpha and BT.709. Premultiplied colour is
+/// un-premultiplied and BT.601 colour re-matrixed, both on the Y'CbCr samples, so the
+/// picture needs no trip through RGBA.
+///
+/// Un-premultiplying is exact in Y'CbCr: the samples are an affine function of R'G'B'
+/// (offset by black and by mid-grey chroma), so dividing by alpha around those offsets
+/// is the same as dividing R'G'B'. A chroma sample stands for a pair of pixels and is
+/// divided by the pair's mean alpha: its colour weighted by each pixel's coverage. The
+/// matrix is [`rematrix_422`]'s. Results are clamped to the limited range, as the RGBA
+/// path's clipping to 0–255 did.
+pub fn planes_to_wire(
+    y: &mut [u8],
+    cb: &mut [u8],
+    cr: &mut [u8],
+    alpha: Option<&[u8]>,
+    w: usize,
+    premultiplied: bool,
+    bt601: bool,
+) {
+    let cw = w / 2;
+    if cw == 0 {
+        return;
+    }
+    if premultiplied && let Some(alpha) = alpha {
+        // Rounded 16.16 reciprocals: a pixel's alpha (1–255) for luma, a pair's sum
+        // (1–510) for chroma; zero for transparent, whose colour is meaningless (black,
+        // no chroma).
+        let ry: Vec<i64> = (0..256i64)
+            .map(|a| if a == 0 { 0 } else { ((255 << 16) + a / 2) / a })
+            .collect();
+        let rc: Vec<i64> = (0..511i64)
+            .map(|s| if s == 0 { 0 } else { ((510 << 16) + s / 2) / s })
+            .collect();
+        let div = |v: i64, r: i64| (v * r + (1 << 15)) >> 16;
+        let rows = (y.len() / w)
+            .min(cb.len() / cw)
+            .min(cr.len() / cw)
+            .min(alpha.len() / w);
+        for r in 0..rows {
+            let yr = &mut y[r * w..][..w];
+            let (cbr, crr) = (&mut cb[r * cw..][..cw], &mut cr[r * cw..][..cw]);
+            let ar = &alpha[r * w..][..w];
+            for i in 0..cw {
+                let (a0, a1) = (ar[2 * i] as usize, ar[2 * i + 1] as usize);
+                if a0 == 255 && a1 == 255 {
+                    continue;
+                }
+                for (s, a) in [(2 * i, a0), (2 * i + 1, a1)] {
+                    yr[s] = (div(yr[s] as i64 - 16, ry[a]) + 16).clamp(16, 235) as u8;
+                }
+                let k = rc[a0 + a1];
+                cbr[i] = (div(cbr[i] as i64 - 128, k) + 128).clamp(16, 240) as u8;
+                crr[i] = (div(crr[i] as i64 - 128, k) + 128).clamp(16, 240) as u8;
+            }
+        }
+    }
+    if bt601 {
+        rematrix_422(y, cb, cr, w, Matrix::Bt601, Matrix::Bt709);
+    }
+}
+
 /// UYVY into Y, Cb and Cr, a pair of samples at a time.
 fn unpack(src: &[u8], y: &mut [u8], cb: &mut [u8], cr: &mut [u8]) {
     for (((q, y), u), v) in src
@@ -469,6 +532,118 @@ mod tests {
         };
         assert_eq!(row(uyvy_row), row(pack));
         assert_eq!(row(uyvy_row), p[..w * 2]);
+    }
+
+    /// [`planes_to_wire`] against the RGBA path it replaced (planes to RGBA as the source
+    /// says, RGBA to the output's straight BT.709): flat pixel pairs, so the two agree
+    /// but for rounding.
+    #[test]
+    fn wire_planes_match_the_rgba_path() {
+        use idn_open_protocol::color::{
+            AlphaMode, ColorConfig, Matrix, planes_to_rgba, rgba_to_planes,
+        };
+        // Pairs of (Y, Cb, Cr, alpha): greys, colours inside both matrices' gamut (out of
+        // it the RGBA path clipped R'G'B', this clamps Y'CbCr), half and no coverage.
+        let pairs: [(u8, u8, u8, u8); 8] = [
+            (16, 128, 128, 255),
+            (235, 128, 128, 255),
+            (126, 100, 160, 255),
+            (110, 150, 100, 255),
+            (170, 140, 120, 255),
+            (60, 110, 150, 128),
+            (30, 120, 135, 40),
+            (16, 128, 128, 0),
+        ];
+        let (w, h) = (pairs.len() * 2, 1);
+        for (premultiplied, bt601) in [(true, false), (false, true), (true, true)] {
+            // Premultiplied samples made from the straight ones, as a source would.
+            let pm = |v: u8, off: i32, a: u8| {
+                if premultiplied {
+                    (off + ((v as i32 - off) * a as i32 + 127) / 255) as u8
+                } else {
+                    v
+                }
+            };
+            let y: Vec<u8> = pairs.iter().flat_map(|p| [pm(p.0, 16, p.3); 2]).collect();
+            let cb: Vec<u8> = pairs.iter().map(|p| pm(p.1, 128, p.3)).collect();
+            let cr: Vec<u8> = pairs.iter().map(|p| pm(p.2, 128, p.3)).collect();
+            let a: Vec<u8> = pairs.iter().flat_map(|p| [p.3; 2]).collect();
+            let plane = |data: &[u8], pw: usize| Plane {
+                width: pw,
+                height: h,
+                data: data.to_vec(),
+            };
+            let src = ColorConfig {
+                matrix: if bt601 { Matrix::Bt601 } else { Matrix::Bt709 },
+                wire_alpha: if premultiplied {
+                    AlphaMode::Premultiplied
+                } else {
+                    AlphaMode::Straight
+                },
+                ..ColorConfig::default()
+            };
+            let planes = [
+                plane(&y, w),
+                plane(&cb, w / 2),
+                plane(&cr, w / 2),
+                plane(&a, w),
+            ];
+            let rgba = planes_to_rgba(&planes, w, h, AlphaMode::Straight, &src);
+            let want = rgba_to_planes(
+                &rgba,
+                w,
+                h,
+                w * 4,
+                Fourcc::Shq7,
+                AlphaMode::Straight,
+                &ColorConfig::default(),
+            );
+            let (mut y2, mut cb2, mut cr2) = (y.clone(), cb.clone(), cr.clone());
+            planes_to_wire(
+                &mut y2,
+                &mut cb2,
+                &mut cr2,
+                Some(&a[..]),
+                w,
+                premultiplied,
+                bt601,
+            );
+            for (i, p) in pairs.iter().enumerate() {
+                // Fully transparent: the colour is anything; the RGBA path's is black.
+                if p.3 == 0 {
+                    assert_eq!((y2[2 * i], cb2[i], cr2[i]), (16, 128, 128));
+                    continue;
+                }
+                // Low alpha magnifies the premultiplied samples' rounding.
+                let tol = match p.3 {
+                    255 => 2,
+                    64.. => 3,
+                    _ => 6,
+                };
+                let near = |a: u8, b: u8| (a as i32 - b as i32).abs() <= tol;
+                assert!(
+                    near(y2[2 * i], want[0].data[2 * i])
+                        && near(cb2[i], want[1].data[i])
+                        && near(cr2[i], want[2].data[i]),
+                    "{premultiplied} {bt601} pair {i}: {:?} vs {:?}",
+                    (y2[2 * i], cb2[i], cr2[i]),
+                    (want[0].data[2 * i], want[1].data[i], want[2].data[i])
+                );
+                assert_eq!(y2[2 * i], y2[2 * i + 1]);
+            }
+        }
+        // Opaque BT.709 straight: nothing to do, samples untouched.
+        let (mut y, mut cb, mut cr) = (vec![20u8, 230], vec![30u8], vec![220u8]);
+        planes_to_wire(
+            &mut y,
+            &mut cb,
+            &mut cr,
+            Some(&[255u8, 255][..]),
+            2,
+            true,
+            false,
+        );
+        assert_eq!((y, cb, cr), (vec![20, 230], vec![30], vec![220]));
     }
 
     #[test]

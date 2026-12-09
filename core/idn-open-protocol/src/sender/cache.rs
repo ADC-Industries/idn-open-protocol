@@ -367,6 +367,35 @@ impl EncodeCache {
         ))
     }
 
+    /// `f`'s sound as a receiver taking it as `key` gets it, encoded once however many
+    /// receivers take it that way (`enc` the first time).
+    pub(super) fn audio_for(
+        &self,
+        f: &Arc<MediaFrame>,
+        key: AudioKey,
+        enc: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
+        let addr = Arc::as_ptr(f) as usize;
+        let cell = {
+            let mut c = self.audio.lock_ok();
+            let found = c.iter().find(|(weak, a, k, _)| {
+                *a == addr && *k == key && weak.upgrade().is_some_and(|x| Arc::ptr_eq(&x, f))
+            });
+            match found {
+                Some((_, _, _, cell)) => cell.clone(),
+                None => {
+                    let cell = Arc::new(std::sync::OnceLock::new());
+                    if c.len() >= 32 {
+                        c.pop_front();
+                    }
+                    c.push_back((Arc::downgrade(f), addr, key, cell.clone()));
+                    cell
+                }
+            }
+        };
+        cell.get_or_init(enc).clone()
+    }
+
     /// `f` scaled to `w` × `h`, computed once however many receivers ask.
     pub(super) fn scaled_for(&self, f: &Arc<MediaFrame>, w: usize, h: usize) -> Arc<Vec<Plane>> {
         let addr = Arc::as_ptr(f) as usize;

@@ -141,51 +141,61 @@ pub(crate) fn machine_list(
             .flat_map(|m| m["problems"].as_array().cloned().unwrap_or_default())
             .collect()
     };
-    let entry = |fp: &str, enrolled_as: &str, kind: &str, admin: bool, revoked: bool, trust: bool| {
-        let report = reports.iter().find(|r| r.fingerprint == fp);
-        let side = link.get(fp);
-        let values = values_of(report.map(|r| &r.report), side);
-        let link_name = side.and_then(|l| l.record["name"].as_str());
-        let version = report
-            .and_then(|r| r.report.attr("version"))
-            .filter(|v| !v.is_empty())
-            .or(side.map(|l| l.version.as_str()))
-            .unwrap_or("")
-            .to_owned();
-        MachineStatus {
-            fingerprint: fp.to_owned(),
-            // The Node's current name when it reports one (a rename from the panel
-            // doesn't change the enrolment record).
-            name: report
-                .and_then(|n| n.report.attr("name"))
-                .or(link_name)
-                .filter(|n| !n.is_empty())
-                .unwrap_or(enrolled_as)
-                .to_owned(),
-            enrolled_as: enrolled_as.to_owned(),
-            kind: kind.to_owned(),
-            admin,
-            revoked,
-            online: trust || side.is_some_and(|l| l.online),
-            connections: connections(trust, side),
-            // The version shown judged, whichever way it came (a machine updated while
-            // its link was down reports the new one on the trust connection).
-            compat: match side {
-                Some(_) => crate::link::server::compat_json(&version),
-                None => serde_json::Value::Null,
-            },
-            version,
-            node: report.map(node_view),
-            link: side.map(|l| l.record.clone()),
-            health: under(&values, "health"),
-            node_values: under(&values, "node"),
-            down_waiting: side.map_or(0, |l| l.down_waiting),
-            attention: problems(fp),
-        }
-    };
+    let entry =
+        |fp: &str, enrolled_as: &str, kind: &str, admin: bool, revoked: bool, trust: bool| {
+            let report = reports.iter().find(|r| r.fingerprint == fp);
+            let side = link.get(fp);
+            let values = values_of(report.map(|r| &r.report), side);
+            let link_name = side.and_then(|l| l.record["name"].as_str());
+            let version = report
+                .and_then(|r| r.report.attr("version"))
+                .filter(|v| !v.is_empty())
+                .or(side.map(|l| l.version.as_str()))
+                .unwrap_or("")
+                .to_owned();
+            MachineStatus {
+                fingerprint: fp.to_owned(),
+                // The Node's current name when it reports one (a rename from the panel
+                // doesn't change the enrolment record).
+                name: report
+                    .and_then(|n| n.report.attr("name"))
+                    .or(link_name)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(enrolled_as)
+                    .to_owned(),
+                enrolled_as: enrolled_as.to_owned(),
+                kind: kind.to_owned(),
+                admin,
+                revoked,
+                online: trust || side.is_some_and(|l| l.online),
+                connections: connections(trust, side),
+                // The version shown judged, whichever way it came (a machine updated while
+                // its link was down reports the new one on the trust connection).
+                compat: match side {
+                    Some(_) => crate::link::server::compat_json(&version),
+                    None => serde_json::Value::Null,
+                },
+                version,
+                node: report.map(node_view),
+                link: side.map(|l| l.record.clone()),
+                health: under(&values, "health"),
+                node_values: under(&values, "node"),
+                down_waiting: side.map_or(0, |l| l.down_waiting),
+                attention: problems(fp),
+            }
+        };
     let mut out: Vec<MachineStatus> = devices
         .iter()
-        .map(|d| entry(&d.fingerprint, &d.name, &d.kind, d.admin, d.revoked, d.online))
+        .map(|d| {
+            entry(
+                &d.fingerprint,
+                &d.name,
+                &d.kind,
+                d.admin,
+                d.revoked,
+                d.online,
+            )
+        })
         .collect();
     for (fp, l) in link {
         if devices.iter().any(|d| &d.fingerprint == fp) {
@@ -526,14 +536,13 @@ impl State {
         let linked = self.watch.linked.now();
         // What needs attention (idn-site-manager.md §SM.7.4): the machines' problems, the
         // versions, the rollout; each machine's own in the list too.
-        let attention = crate::attention::rollup(
+        // (One list for both APIs: `crate::site_api::machines`.)
+        let (machines, attention) = crate::site_api::machines_with_rollup(
             &devices,
             &reports,
             &linked,
-            &crate::attention::own_version(),
             &self.updates.state()["job"],
         );
-        let machines = machine_list(&devices, &reports, &linked, &attention["attention"]);
         let pending = a
             .pending()
             .into_iter()
@@ -740,17 +749,19 @@ pub(super) fn audio_json(
 /// A machine's Node as its report says.
 fn node_view(n: &idn_open_protocol::trust::NodeReport) -> NodeView {
     let e = &n.report;
+    // The parts every reporter shares, read as written (idn_open_protocol::node::report).
+    let head = idn_open_protocol::node::report::Head::read(e).unwrap_or_default();
     let at = |k: &str| e.attr(k).unwrap_or("").to_owned();
     let child = |c: &str, k: &str| e.child(c).and_then(|v| v.attr(k)).unwrap_or("").to_owned();
     let video = |k: &str| child("video", k);
     let clock = |k: &str| child("clock", k);
     NodeView {
-        build: at("build"),
+        build: head.build,
         uptime_s: e.attr("uptime_s").and_then(|v| v.parse().ok()),
-        cpu_percent: e.attr("cpu_percent").and_then(|v| v.parse().ok()),
-        gpu_percent: e.attr("gpu_percent").and_then(|v| v.parse().ok()),
+        cpu_percent: head.cpu_percent,
+        gpu_percent: head.gpu_percent,
         last_seen_s: n.age.as_secs(),
-        name: at("name"),
+        name: head.name,
         interface: at("interface"),
         require: e.attr("require") == Some("true"),
         lan_panel: e.attr("lan_panel") == Some("true"),
@@ -758,7 +769,7 @@ fn node_view(n: &idn_open_protocol::trust::NodeReport) -> NodeView {
             .attr("lan_port")
             .and_then(|p| p.parse().ok())
             .unwrap_or(29201),
-        state: at("state"),
+        state: head.state,
         address: n.address.map(|x| x.to_string()).unwrap_or_default(),
         video: VideoView {
             threads: video("threads"),
@@ -886,12 +897,15 @@ mod tests {
                 "tt",
                 &format!(
                     r#"<idn_node_report name="TRUST" version="{v}"><health>
-                         <value name="health/cpu_percent" value="12.5" time_ms="1000"/>
+                         <value name="health/cpu/percent" value="12.5" time_ms="1000"/>
                          <value name="health/mem_available_bytes" value="8000000000" time_ms="1000"/>
                        </health></idn_node_report>"#
                 ),
             ),
-            report("bb", &format!(r#"<idn_node_report name="BOTH" version="{v}"/>"#)),
+            report(
+                "bb",
+                &format!(r#"<idn_node_report name="BOTH" version="{v}"/>"#),
+            ),
         ];
         let link = LinkSides::from([
             ("bb".to_owned(), side("BOTH", true, json!({}))),
@@ -901,7 +915,7 @@ mod tests {
                     "LINK",
                     true,
                     json!({
-                        "health/cpu_percent": {"value": 3.0, "time_ms": 5, "quality": "good"},
+                        "health/cpu/percent": {"value": 3.0, "time_ms": 5, "quality": "good"},
                         "node/restart_needed": {"value": [], "time_ms": 5, "quality": "good"},
                     }),
                 ),
@@ -929,14 +943,14 @@ mod tests {
         let trust = m("tt");
         assert_eq!(trust.connections, ["trust"]);
         assert!(trust.link.is_none() && trust.compat.is_null());
-        assert_eq!(trust.health["health/cpu_percent"]["value"], 12.5);
+        assert_eq!(trust.health["health/cpu/percent"]["value"], 12.5);
         assert_eq!(trust.health.len(), 2);
         assert_eq!(trust.version, v);
         // The link alone: its values, no report.
         let linked = m("ll");
         assert_eq!(linked.connections, ["link"]);
         assert!(linked.online && linked.node.is_none());
-        assert_eq!(linked.health["health/cpu_percent"]["value"], 3.0);
+        assert_eq!(linked.health["health/cpu/percent"]["value"], 3.0);
         assert_eq!(linked.node_values.len(), 1);
         assert_eq!(linked.down_waiting, 2);
         assert_eq!(m("tt").down_waiting, 0, "no link: none waiting");

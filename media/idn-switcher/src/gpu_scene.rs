@@ -396,6 +396,7 @@ impl SceneGpu {
                     cb: vec![0; cw * h],
                     cr: vec![0; cw * h],
                     a: (!opaque).then(|| vec![0; w * h]),
+                    sampling: crate::frame::Sampling::S422,
                     coefs: None,
                     gpu: None,
                 }));

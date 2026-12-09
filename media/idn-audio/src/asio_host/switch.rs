@@ -253,9 +253,7 @@ pub(super) fn switch(rt: &mut Rt, index: usize) {
         for (c, ch) in rt.ins.iter().enumerate() {
             // SAFETY: the driver's buffer of `frames` samples of its type.
             let b = unsafe { std::slice::from_raw_parts(ch.halves[index], frames * ch.size) };
-            for f in 0..frames {
-                rt.scratch_in[f * n + c] = asio_samples::read(ch.kind, b, f);
-            }
+            asio_samples::read_channel(ch.kind, b, frames, &mut rt.scratch_in, n, c);
         }
         // SAFETY: f32 samples, `len` of them, alive for the call.
         let data = unsafe {
@@ -307,9 +305,7 @@ pub(super) fn switch(rt: &mut Rt, index: usize) {
         for (c, ch) in rt.outs.iter().enumerate() {
             // SAFETY: the driver's buffer of `frames` samples of its type.
             let b = unsafe { std::slice::from_raw_parts_mut(ch.halves[index], frames * ch.size) };
-            for f in 0..frames {
-                asio_samples::write(ch.kind, b, f, rt.scratch_out[f * n + c]);
-            }
+            asio_samples::write_channel(ch.kind, b, frames, &rt.scratch_out, n, c);
         }
     }
     if rt.output_ready {

@@ -112,10 +112,7 @@ impl Session {
                         log(&format!("{name}: sound as Opus"));
                     }
                     for p in opus.as_mut().unwrap().push(ch)? {
-                        let mut m = Vec::with_capacity(p.len() + 1);
-                        m.push(b'O');
-                        m.extend_from_slice(&p);
-                        audio.as_mut().unwrap().send(&m)?;
+                        audio.as_mut().unwrap().send(&opus_message(&p))?;
                     }
                     return Ok(());
                 }
@@ -213,6 +210,19 @@ impl Session {
                     open(&mut audio, "audio")?;
                     sound(&mut audio, a.header.sample_rate, &a.channels)?;
                 }
+                // The far side takes AAC as it came: sent so (no decode, no re-encode).
+                InputEvent::CompressedAudio(c) if self.far_aac.load(Ordering::Relaxed) => {
+                    open(&mut audio, "audio")?;
+                    audio.as_mut().unwrap().send(&aac_message(
+                        &idn_open_protocol::codec::CodedAudio {
+                            data: c.data.clone(),
+                            config: c.config.clone(),
+                            samples: c.header.samples,
+                            channels: c.header.channels,
+                            sample_rate: c.header.sample_rate,
+                        },
+                    ))?;
+                }
                 InputEvent::CompressedAudio(c) => {
                     if aac.as_ref().is_none_or(|a| a.0 != c.config) {
                         match self.ff.open_aac(&c.config) {
@@ -247,9 +257,7 @@ impl Session {
                 }
                 InputEvent::Metadata { kind: 3, xml } => {
                     open(&mut video, "video")?;
-                    let mut m = vec![b'M'];
-                    m.extend_from_slice(xml.as_bytes());
-                    video.as_mut().unwrap().send(&m)?;
+                    video.as_mut().unwrap().send(&meta_message(&xml))?;
                 }
                 InputEvent::State(ConnectionState::Lost(why)) => log(&format!("{name}: {why}")),
                 _ => {}
@@ -282,6 +290,9 @@ impl Session {
         let mut coded = crate::coded::CodedByPts::<CodedPicture>::new(8);
         let mut rate = (0u32, 0u32);
         let mut opus: Option<crate::opus::OpusDecoder> = None;
+        // AAC as the source sent it: decoded here for receivers that take samples, and
+        // sent on as it came to those that take AAC.
+        let mut aac: Option<(Vec<u8>, Box<dyn idn_open_protocol::codec::AudioDecoder>)> = None;
         while let Ok(Some(m)) = r.recv() {
             self.received
                 .fetch_add(m.len() as u64 + 4, Ordering::Relaxed);
@@ -369,6 +380,32 @@ impl Session {
                         }
                         Ok(_) => {}
                         Err(e) => log(&format!("{name}: Opus: {e}")),
+                    }
+                }
+                Some(b'C') => {
+                    let Some(c) = parse_aac(&m) else { continue };
+                    if aac.as_ref().is_none_or(|a| a.0 != c.config) {
+                        match self.ff.open_aac(&c.config) {
+                            Ok(d) => aac = Some((c.config.clone(), d)),
+                            Err(e) => {
+                                log(&format!("{name}: no AAC decoder: {e}"));
+                                continue;
+                            }
+                        }
+                    }
+                    match aac.as_mut().unwrap().1.decode(&c.data) {
+                        Ok(ch) if !ch.is_empty() => {
+                            let block = AudioBlock {
+                                sample_rate: c.sample_rate,
+                                channels: ch,
+                            };
+                            let _ = output.send_audio_coded(block, None, c);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            log(&format!("{name}: AAC: {e}"));
+                            aac = None;
+                        }
                     }
                 }
                 Some(b'M') => {

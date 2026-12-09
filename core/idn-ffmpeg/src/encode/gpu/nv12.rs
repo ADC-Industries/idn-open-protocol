@@ -210,3 +210,147 @@ impl Nv12Draw {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! The GPU's NV12 drawing against the CPU's bilinear scaler (`scale::bilinear_planes`,
+    //! what CPU pictures are scaled with): the same sample positions (centres, edges
+    //! clamped), so the planes agree to within [`MOST`] per sample; the CPU weighs in
+    //! 1/256 steps, the GPU in floats.
+    use super::*;
+    use idn_open_protocol::gpu::{PlaneAt, open_device, slot_layout};
+    use std::sync::Arc;
+
+    /// The most a sample may differ from the CPU's.
+    const MOST: i32 = 2;
+    /// The most the samples may differ on average.
+    const MEAN: f64 = 0.5;
+
+    /// A source picture (Y, Cb, Cr of `sizes`) on the GPU, and its planes for the CPU.
+    fn source(
+        hand: &GpuHandIn,
+        sizes: &[(u32, u32); 3],
+        seed: &mut u32,
+    ) -> (GpuPicture, Vec<Vec<u8>>) {
+        let (at, bytes) = slot_layout(sizes);
+        let mut data = vec![0u8; bytes as usize];
+        let mut planes = Vec::new();
+        for p in &at {
+            let mut samples = Vec::with_capacity((p.width * p.height) as usize);
+            for y in 0..p.height as usize {
+                for x in 0..p.width as usize {
+                    *seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    let v = ((*seed >> 16) as u8 / 2).wrapping_add((x / 7 + y / 5) as u8);
+                    data[p.offset as usize + y * p.row_bytes as usize + x] = v;
+                    samples.push(v);
+                }
+            }
+            planes.push(samples);
+        }
+        let buffer = hand.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        hand.queue.write_buffer(&buffer, 0, &data);
+        let pic = GpuPicture {
+            buffer: Arc::new(buffer),
+            planes: at,
+        };
+        (pic, planes)
+    }
+
+    /// `pic` drawn as NV12 of `dw` × `dh` on the GPU, read back: Y, then CbCr pairs.
+    fn drawn(
+        hand: &GpuHandIn,
+        draw: &Nv12Draw,
+        pic: &GpuPicture,
+        (dw, dh): (u32, u32),
+    ) -> Vec<Vec<u8>> {
+        let pitch = nv12_pitch(dw);
+        let out = Arc::new(hand.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: nv12_size(dh, pitch),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        }));
+        draw.draw(pic, &out, (dw, dh), pitch).unwrap();
+        let (cw, ch) = (dw.div_ceil(2), dh.div_ceil(2));
+        let plane = |offset, width, height| PlaneAt {
+            offset,
+            row_bytes: pitch,
+            width,
+            height,
+        };
+        GpuPicture {
+            buffer: out,
+            planes: vec![
+                plane(0, dw, dh),
+                plane(u64::from(pitch) * u64::from(dh), 2 * cw, ch),
+            ],
+        }
+        .read_planes(hand)
+        .unwrap()
+    }
+
+    /// The worst and the mean difference of two planes.
+    fn differ(a: &[u8], b: &[u8]) -> (i32, f64) {
+        assert_eq!(a.len(), b.len());
+        let d: Vec<i32> = a
+            .iter()
+            .zip(b)
+            .map(|(x, y)| (*x as i32 - *y as i32).abs())
+            .collect();
+        let sum: i64 = d.iter().map(|&v| i64::from(v)).sum();
+        (
+            d.into_iter().max().unwrap_or(0),
+            sum as f64 / a.len().max(1) as f64,
+        )
+    }
+
+    #[test]
+    fn nv12_is_drawn_on_the_gpu_as_the_cpu_scales() {
+        let Some(hand) = open_device("nv12 test", false) else {
+            eprintln!("no GPU here: not tested");
+            return;
+        };
+        let draw = Nv12Draw::new(&hand);
+        let mut seed = 5u32;
+        // (source, its chroma: 4:2:0 or 4:2:2, the encoder's size)
+        let cases = [
+            ((1920u32, 1080u32), false, (1280u32, 720u32)),
+            ((1280, 720), true, (1920, 1080)),
+            ((1920, 1080), true, (1920, 1080)),
+            ((1920, 1080), false, (1920, 1080)),
+            ((37, 9), false, (50, 15)),
+        ];
+        for ((sw, sh), four22, (dw, dh)) in cases {
+            let sc = (sw.div_ceil(2), if four22 { sh } else { sh.div_ceil(2) });
+            let (pic, src) = source(&hand, &[(sw, sh), sc, sc], &mut seed);
+            let gpu = drawn(&hand, &draw, &pic, (dw, dh));
+            let (cw, ch) = (dw.div_ceil(2) as usize, dh.div_ceil(2) as usize);
+            let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+            let (scw, sch) = (sc.0 as usize, sc.1 as usize);
+            let cpu = idn_open_protocol::scale::bilinear_planes(
+                &[
+                    (src[0].as_slice(), sw, sh, dw, dh),
+                    (src[1].as_slice(), scw, sch, cw, ch),
+                    (src[2].as_slice(), scw, sch, cw, ch),
+                ],
+                (0.0, 0.0, 1.0, 1.0),
+            );
+            let cbcr: Vec<u8> = cpu[1]
+                .iter()
+                .zip(&cpu[2])
+                .flat_map(|(b, r)| [*b, *r])
+                .collect();
+            for (what, g, c) in [("Y", &gpu[0], &cpu[0]), ("CbCr", &gpu[1], &cbcr)] {
+                let (worst, mean) = differ(g, c);
+                let case = format!("{sw}x{sh} (4:2:2 {four22}) to {dw}x{dh}, {what}");
+                assert!(worst <= MOST, "{case}: a sample {worst} from the CPU's");
+                assert!(mean < MEAN, "{case}: {mean:.3} from the CPU's on average");
+            }
+        }
+    }
+}

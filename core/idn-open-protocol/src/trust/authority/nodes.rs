@@ -46,6 +46,19 @@ impl Authority {
         self.node_set(fingerprint, e, timeout)
     }
 
+    /// Sends a command to the IDN Node `fingerprint` on its trust connection
+    /// ([`Command`](crate::node::command::Command): identify, restart a service, the logs;
+    /// the encoding the link's items share) and waits up to `timeout` for its answer
+    /// (`ok`, `error`, and for the logs its `<log>` elements).
+    pub fn command_node(
+        &self,
+        fingerprint: &str,
+        c: &crate::node::command::Command,
+        timeout: Duration,
+    ) -> io::Result<Element> {
+        self.node_set(fingerprint, c.node_set(), timeout)
+    }
+
     /// Sends audio route changes to the IDN Node `fingerprint` (idn-routing.md §A.4),
     /// applied together, and waits up to `timeout` for its answer.
     pub fn route_node(
@@ -307,13 +320,12 @@ impl Authority {
     /// Asks the IDN Node `fingerprint` for its logs (idn-node.md §N.16) and keeps them as a
     /// snapshot (the newest 20 per device): its name (`YYYYMMDD-HHMMSS`).
     pub fn collect_logs(&self, fingerprint: &str, timeout: Duration) -> io::Result<String> {
-        let r = self.node_set(
-            fingerprint,
-            Element::new("idn_node_set").with_child(Element::new("logs")),
-            timeout,
-        )?;
+        let r = self.command_node(fingerprint, &crate::node::command::Command::Logs, timeout)?;
+        // Refused by the machine: the caller's request (InvalidInput, a 400 on the APIs),
+        // not this side's failure.
         if r.attr("ok") != Some("true") {
-            return Err(io::Error::other(
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
                 r.attr("error").unwrap_or("the Node refused").to_owned(),
             ));
         }

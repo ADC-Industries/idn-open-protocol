@@ -263,8 +263,12 @@ struct State {
     admin_code: Option<String>,
     /// Wrong admin codes given so far: at [`ADMIN_CODE_TRIES`] the code is used up.
     admin_tries: u32,
-    /// The site's options document (§E.20), kept in `options.xml`.
+    /// The site's options document (§E.20), as `options_store` keeps it.
     options: super::options::SiteOptions,
+    /// Where the site's options are kept: `options.xml` in the authority's folder, or the
+    /// application's store ([`Authority::open_with_options`],
+    /// [`Authority::keep_options_in`]).
+    options_store: Arc<dyn super::options::OptionsStore>,
     /// The newest report of each IDN Node (spec/extensions/idn-node.md §N.11.2), by
     /// connection id: (fingerprint, report, when).
     node_reports: BTreeMap<u64, (String, Element, Instant, Option<IpAddr>)>,
@@ -389,8 +393,8 @@ impl std::fmt::Debug for Authority {
 }
 
 /// Wrong admin codes before the code is used up (bug run 2026-11-24: any machine of the
-/// site could try codes without end).
-const ADMIN_CODE_TRIES: u32 = 5;
+/// site could try codes without end): the same as every typed code's.
+const ADMIN_CODE_TRIES: u32 = crate::trust::codes::CODE_TRIES;
 
 /// A one-time admin code: 8 characters of [`crate::random::CODE_ALPHABET`] (no 0/O or
 /// 1/I to misread).

@@ -173,6 +173,19 @@ pub trait EncoderFactory: Send + Sync {
     fn codecs(&self) -> Vec<Codec>;
     /// Opens an encoder; an error leaves that receiver on SpeedHQ.
     fn open(&self, cfg: &EncoderConfig) -> io::Result<Box<dyn VideoEncoder>>;
+
+    /// The codecs encoded on the CPU, for receivers that can't take SpeedHQ
+    /// ([`CodecUse::Only`], §E.18.1) where the hardware has none of theirs. None by
+    /// default.
+    fn cpu_codecs(&self) -> Vec<Codec> {
+        Vec::new()
+    }
+
+    /// Opens a CPU encoder ([`cpu_codecs`](Self::cpu_codecs)).
+    fn open_cpu(&self, cfg: &EncoderConfig) -> io::Result<Box<dyn VideoEncoder>> {
+        let _ = cfg;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "no CPU encoder"))
+    }
 }
 
 /// A decoded picture: 4:2:0 Y'CbCr planes (Y, Cb, Cr), 8 bits, limited range; a picture
@@ -458,6 +471,10 @@ pub enum CodecUse {
     Allow,
     /// Wants compressed video (e.g. a remote room or Wi-Fi).
     Prefer,
+    /// Takes compressed video only: SpeedHQ is beyond it (a low-power receiver with a
+    /// hardware decoder, idn-display.md §D.9). Encoded on the CPU where the sender's
+    /// hardware has none of its codecs.
+    Only,
 }
 
 impl CodecUse {
@@ -467,6 +484,7 @@ impl CodecUse {
             CodecUse::Never => None,
             CodecUse::Allow => Some("allow"),
             CodecUse::Prefer => Some("prefer"),
+            CodecUse::Only => Some("only"),
         }
     }
 }
@@ -545,7 +563,7 @@ pub fn choose(
     pixels: usize,
 ) -> Option<Codec> {
     let go = match use_ {
-        Some("prefer") => true,
+        Some("prefer" | "only") => true,
         Some("allow") => match output.policy {
             CodecPolicy::Force => true,
             CodecPolicy::Auto => pixels > LARGE_PICTURE,
@@ -557,9 +575,63 @@ pub fn choose(
         .flatten()
 }
 
+/// As [`choose`], for a receiver that takes compressed video only (`only`): the
+/// hardware's codecs first, else the CPU's (`cpu`). `None`: not such a receiver, or no
+/// codec in common.
+#[doc(hidden)]
+pub fn choose_cpu(
+    offered: &[Codec],
+    cpu: &[Codec],
+    wanted: &[Codec],
+    use_: Option<&str>,
+) -> Option<Codec> {
+    (use_ == Some("only"))
+        .then(|| {
+            wanted
+                .iter()
+                .copied()
+                .find(|c| offered.contains(c))
+                // On the CPU, H.264 first where both have it: HEVC there costs several
+                // times as much.
+                .or_else(|| {
+                    Some(Codec::H264)
+                        .filter(|c| wanted.contains(c) && cpu.contains(c))
+                        .or_else(|| wanted.iter().copied().find(|c| cpu.contains(c)))
+                })
+        })
+        .flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_receiver_that_takes_compressed_only_gets_the_cpus_codec_where_the_gpu_has_none() {
+        let w = [Codec::Hevc, Codec::H264];
+        // The GPU's first, whatever the CPU has.
+        assert_eq!(
+            choose_cpu(&[Codec::H264], &[Codec::Hevc], &w, Some("only")),
+            Some(Codec::H264)
+        );
+        // No GPU encoder: the CPU's, H.264 first even where HEVC is preferred.
+        assert_eq!(
+            choose_cpu(&[], &[Codec::H264], &w, Some("only")),
+            Some(Codec::H264)
+        );
+        assert_eq!(
+            choose_cpu(&[], &[Codec::Hevc, Codec::H264], &w, Some("only")),
+            Some(Codec::H264)
+        );
+        assert_eq!(
+            choose_cpu(&[], &[Codec::Hevc], &w, Some("only")),
+            Some(Codec::Hevc)
+        );
+        // Nothing in common; not such a receiver.
+        assert_eq!(choose_cpu(&[], &[Codec::Av1], &w, Some("only")), None);
+        assert_eq!(choose_cpu(&[], &[Codec::H264], &w, Some("prefer")), None);
+        assert_eq!(CodecUse::Only.name(), Some("only"));
+    }
 
     struct NoEncoder;
     impl EncoderFactory for NoEncoder {

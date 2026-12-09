@@ -169,8 +169,9 @@ protocol on UDP 10023, from public documentation only.
   `iem_mix` (partial), `iem_mix_delete`; an `iem:<mix>` token changes that mix alone and
   sees the IEM channels and its mix. Snapshots hold them with `include_iem`.
 - Phones talk back through IDN Voice (a talkback channel, idn-iem.md), not the flow:
-  route the channel's program output to a desk input. While someone talks, that input's
-  name says who ("Voice: Alice, Bob") and `input_sources[n].talkers` lists them.
+  route the channel's program output to a desk input. While someone talks, that
+  input's name says who (the usual name plus the talkers, e.g. "Voice 1 1: Alice, Bob")
+  and `input_sources[n].talkers` lists them.
 - `send {n, bus, level?, on?, pan?, pre?}`: one channel's send into one aux bus.
 - Meters for the phones (idn-iem.md §I.7.1): a push channel that subscribes to
   `iem_meters` gets `{"type": "iem_meters", "seq", "ch": {"<id>": [peak_db, rms_db]}}`,

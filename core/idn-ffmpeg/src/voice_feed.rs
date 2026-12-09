@@ -71,6 +71,8 @@ pub fn run(
         queue: 8,
         // (Made Opus for the radios: lossless would only double the network's load.)
         lossless_audio: false,
+        // The two channels it plays, not all of a desk's sent and decoded.
+        audio_channels: Some(vec![first as u16, first as u16 + 1]),
         ..InputConfig::new(name)
     })?;
     let mut opus = OpusFeed::new(name, first, FEED_KBPS, frame);

@@ -714,12 +714,24 @@ impl Direct {
                 // SAFETY: our mapping; the desktop is done writing (ready came) and
                 // writes again only once we ask.
                 let src = unsafe { std::slice::from_raw_parts(*map, *len) };
-                let rgba = to_rgba(spa, src, w, h, *stride as usize, spare.take());
                 if turn != 0 {
+                    // (Turned back from tightly packed RGBA: rare, not worth a path of
+                    // its own.)
+                    let rgba = to_rgba(spa, src, w, h, *stride as usize, None);
                     let (t, tw, th) = untransform(&rgba, w, h, turn);
-                    return Ok((tw, th, Shot::Rgba(t.into())));
+                    let shot = Shot::Memory {
+                        data: t.into(),
+                        stride: tw * 4,
+                        bgr: false,
+                    };
+                    return Ok((tw, th, shot));
                 }
-                Ok((w, h, Shot::Rgba(rgba)))
+                // The desktop's byte order kept where the output takes it as it is.
+                Ok((
+                    w,
+                    h,
+                    to_shot(spa, src, w, h, *stride as usize, spare.take()),
+                ))
             }
         }
     }
@@ -756,7 +768,7 @@ impl Direct {
                     }
                     match self.take(&mut spare) {
                         Ok(p) => {
-                            if let Some((_, _, Shot::Rgba(old))) = last.replace(p) {
+                            if let Some((_, _, Shot::Memory { data: old, .. })) = last.replace(p) {
                                 spare = Some(old);
                             }
                         }

@@ -1,6 +1,7 @@
 //! Messages and the record: text messages, their history, missed transmissions and replays.
 
 use super::*;
+use crate::model::MAX_MESSAGE_CHARS;
 
 /// Where a channel's messages are published on the site's broker (§V.10): the channel's
 /// name as one topic level, never the name as written.
@@ -21,14 +22,20 @@ fn connections(st: &State, want: impl Fn(&Session) -> bool) -> Vec<Listener> {
         .collect()
 }
 
+/// A message's text (trimmed) checked: 1 to [`MAX_MESSAGE_CHARS`] characters.
+fn message_ok(text: &str) -> Result<(), String> {
+    if text.is_empty() || text.chars().count() > MAX_MESSAGE_CHARS {
+        return Err(format!("a message: 1 to {MAX_MESSAGE_CHARS} characters"));
+    }
+    Ok(())
+}
+
 impl Hub {
     // ---- messages
 
     pub fn message(&self, id: Sid, to: &Target, text: &str) -> Result<(), String> {
         let text = text.trim();
-        if text.is_empty() || text.chars().count() > 2000 {
-            return Err("a message: 1 to 2,000 characters".into());
-        }
+        message_ok(text)?;
         let mut st = self.st.lock_ok();
         {
             let Some(me) = st.sessions.get_mut(&id) else {
@@ -115,9 +122,7 @@ impl Hub {
     /// A program's message (a dispatch system's HTTP API, cues): into a channel, as `from`.
     pub fn post(&self, channel: u32, from: &str, text: &str) -> Result<store::Message, String> {
         let text = text.trim();
-        if text.is_empty() || text.chars().count() > 2000 {
-            return Err("a message: 1 to 2,000 characters".into());
-        }
+        message_ok(text)?;
         {
             let st = self.st.lock_ok();
             if !st.channels.contains_key(&channel) {

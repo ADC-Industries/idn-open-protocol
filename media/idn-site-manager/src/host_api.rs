@@ -143,8 +143,9 @@ pub struct SiteEventEntry {
 }
 
 /// What [`Handle::events`](crate::host::Handle::events) gives: the events after the place
-/// asked from, the place to ask from next, and whether some were missed (only the newest
-/// 500 are kept: read the whole state again, then go on from `next`).
+/// asked from, the place to ask from next, and whether some were missed (a reader more
+/// than a page behind, 500 by default, gets the newest page: read the whole state again,
+/// then go on from `next`). They are the site's journal's (`crate::journal`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SiteEvents {
     pub events: Vec<SiteEventEntry>,
@@ -170,7 +171,7 @@ pub(crate) fn entry(seq: u64, v: &Value) -> SiteEventEntry {
     let (fp, name) = (s("fingerprint"), s("machine"));
     let event = match v["event"].as_str().unwrap_or("") {
         "join_requested" => SiteEvent::JoinRequested {
-            id: n("id"),
+            id: n("ref"),
             name,
             kind: s("kind"),
             fingerprint: fp,
@@ -178,7 +179,7 @@ pub(crate) fn entry(seq: u64, v: &Value) -> SiteEventEntry {
             address: opt("address"),
             by_code: v["by_code"] == true,
         },
-        "join_cancelled" => SiteEvent::JoinCancelled { id: n("id") },
+        "join_cancelled" => SiteEvent::JoinCancelled { id: n("ref") },
         "device_joined" => SiteEvent::DeviceJoined {
             fingerprint: fp,
             name,
@@ -209,24 +210,24 @@ pub(crate) fn entry(seq: u64, v: &Value) -> SiteEventEntry {
             name,
         },
         "join_code_used" => SiteEvent::CodeUsed {
-            id: n("id"),
+            id: n("ref"),
             fingerprint: fp,
             name,
         },
-        "join_code_expired" => SiteEvent::CodeExpired { id: n("id") },
+        "join_code_expired" => SiteEvent::CodeExpired { id: n("ref") },
         "join_code_burned" => SiteEvent::CodeBurned {
-            id: n("id"),
+            id: n("ref"),
             replaced: v["why"] == "replaced",
         },
         "key_requested" => SiteEvent::KeyRequested {
-            id: n("id"),
+            id: n("ref"),
             code_ok: v["code_ok"] == true,
             client: s("client"),
             via: name,
             via_fingerprint: fp,
             pin: v["pin"] == true,
         },
-        "key_request_cancelled" => SiteEvent::KeyRequestCancelled { id: n("id") },
+        "key_request_cancelled" => SiteEvent::KeyRequestCancelled { id: n("ref") },
         "device_left" => SiteEvent::DeviceLeft {
             fingerprint: fp,
             name,
@@ -239,7 +240,10 @@ pub(crate) fn entry(seq: u64, v: &Value) -> SiteEventEntry {
         other => {
             let mut fields = v.clone();
             if let Some(o) = fields.as_object_mut() {
-                for k in ["type", "event", "level", "text", "at"] {
+                // (The journal's own: `seq` and `at` say them.)
+                for k in [
+                    "type", "event", "level", "text", "at", "msg", "n", "id", "time_ms",
+                ] {
                     o.remove(k);
                 }
             }
@@ -374,22 +378,18 @@ pub struct DeviceMachine {
 impl DeviceMachine {
     /// From a Node's report (its `machine` element; `None` from a Node older than this).
     pub(crate) fn from_report(r: &idn_open_protocol::xml::Element) -> Option<DeviceMachine> {
-        let m = r.child("machine")?;
-        let s = |k: &str| m.attr(k).unwrap_or("").to_owned();
-        let n = |k: &str| m.attr(k).and_then(|v| v.parse::<u64>().ok());
+        // (Read as every reader reads it: idn_open_protocol::node::report.)
+        let m = idn_open_protocol::node::report::Machine::read(r)?;
         Some(DeviceMachine {
-            cpu: s("cpu"),
-            cpus: m.attr("cpus").and_then(|v| v.parse().ok()),
-            gpus: m
-                .children_named("gpu")
-                .filter_map(|g| g.attr("name").filter(|v| !v.is_empty()).map(str::to_owned))
-                .collect(),
-            os: s("os"),
-            os_version: s("os_version"),
-            kernel: s("kernel"),
-            boot_time: n("boot_time"),
-            memory_total: n("mem_total"),
-            memory_free: n("mem_free"),
+            cpu: m.cpu,
+            cpus: m.cpus,
+            gpus: m.gpus,
+            os: m.os,
+            os_version: m.os_version,
+            kernel: m.kernel,
+            boot_time: m.boot_time,
+            memory_total: m.mem_total,
+            memory_free: m.mem_free,
         })
     }
 }
@@ -529,10 +529,8 @@ impl LastSeen {
                     Some(at.saturating_sub(up))
                 });
                 let side = linked.get(&d.fingerprint);
-                let health = crate::machines::under(
-                    &crate::machines::values_of(rep, side),
-                    "health",
-                );
+                let health =
+                    crate::machines::under(&crate::machines::values_of(rep, side), "health");
                 DeviceHealth {
                     name: attr("name").unwrap_or_else(|| d.name.clone()),
                     online: d.online || side.is_some_and(|l| l.online),
@@ -634,11 +632,14 @@ mod tests {
 
     #[test]
     fn push_channel_events_typed() {
+        // (As the journal keeps them: an event's own number is its `ref`.)
         let e = entry(
             7,
-            &json!({"type": "event", "event": "join_requested", "level": "info",
+            &crate::journal::complete(
+                json!({"type": "event", "event": "join_requested", "level": "info",
                 "text": "x asks", "at": 5, "id": 3, "machine": "Stage PC", "kind": "output",
                 "fingerprint": "ab", "code": "12-34", "address": "10.0.0.2", "by_code": false}),
+            ),
         );
         assert_eq!((e.seq, e.at, e.level.as_str()), (7, 5, "info"));
         assert_eq!(
@@ -655,7 +656,9 @@ mod tests {
         );
         let e = entry(
             8,
-            &json!({"event": "join_code_burned", "id": 4, "why": "replaced"}),
+            &crate::journal::complete(
+                json!({"event": "join_code_burned", "id": 4, "why": "replaced"}),
+            ),
         );
         assert_eq!(
             e.event,
@@ -666,8 +669,8 @@ mod tests {
         );
         let e = entry(
             9,
-            &json!({"type": "event", "event": "clock_unlocked", "level": "warning",
-                "text": "t", "at": 1, "fingerprint": "cd"}),
+            &crate::journal::complete(json!({"type": "event", "event": "clock_unlocked",
+                "level": "warning", "text": "t", "at": 1, "fingerprint": "cd"})),
         );
         assert_eq!(
             e.event,

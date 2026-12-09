@@ -39,6 +39,7 @@ mod identity;
 mod media;
 mod handoff;
 mod site_bytes;
+pub mod site_media;
 pub use handoff::*;
 use site_bytes::{Bytes, RecvWay, SendWay};
 mod verify;

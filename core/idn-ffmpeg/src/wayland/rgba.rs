@@ -1,4 +1,5 @@
-//! A picture from shared memory reordered as RGBA (the CPU's path).
+//! A picture from shared memory for the CPU's path: kept in the desktop's byte order
+//! where the output converts that as it is, else reordered as RGBA.
 
 use super::*;
 
@@ -30,7 +31,11 @@ pub(super) fn untransform(buf: &[u8], bw: usize, bh: usize, t: u32) -> (Vec<u8>,
                 // Along a row the buffer is read at a constant step.
                 let x1 = (tx + T).min(w);
                 let i0 = at(tx, y) as isize;
-                let step = if x1 > tx + 1 { at(tx + 1, y) as isize - i0 } else { 0 };
+                let step = if x1 > tx + 1 {
+                    at(tx + 1, y) as isize - i0
+                } else {
+                    0
+                };
                 let row = &mut out[y * w + tx..y * w + x1];
                 let mut i = i0;
                 for o in row {
@@ -81,6 +86,60 @@ pub(super) fn to_rgba(
     unsafe { a.assume_init() }
 }
 
+/// The byte order of `fmt` when the output's converter takes it as it is: `Some(true)`
+/// for B, G, R (BGRx, BGRA: most desktops), `Some(false)` for R, G, B (RGBx, RGBA);
+/// `None` for the formats with the padding first, reordered by [`to_rgba`].
+pub(super) fn direct_order(fmt: u32) -> Option<bool> {
+    match fmt {
+        pod::BGRX | pod::BGRA => Some(true),
+        pod::RGBX | pod::RGBA => Some(false),
+        _ => None,
+    }
+}
+
+/// `src` in a shared buffer: `reuse`'s, when nobody else holds it any more and it is
+/// the size, else a new one. One copy, nothing reordered.
+pub(super) fn copy_shared(src: &[u8], reuse: Option<Arc<[u8]>>) -> Arc<[u8]> {
+    if let Some(mut a) = reuse.filter(|a| a.len() == src.len())
+        && let Some(dst) = Arc::get_mut(&mut a)
+    {
+        dst.copy_from_slice(src);
+        return a;
+    }
+    Arc::from(src)
+}
+
+/// A picture in one of the offered formats as the sink's [`Shot::Memory`]: BGRx/BGRA and
+/// RGBx/RGBA copied as they are, rows and stride kept (the output converts either byte
+/// order straight to planes; reordering BGRx into a new RGBA buffer first was a whole
+/// extra pass over every picture), the others reordered as RGBA. `reuse` as for
+/// [`copy_shared`] and [`to_rgba`].
+pub(super) fn to_shot(
+    fmt: u32,
+    src: &[u8],
+    w: usize,
+    h: usize,
+    stride: usize,
+    reuse: Option<Arc<[u8]>>,
+) -> Shot {
+    match direct_order(fmt) {
+        Some(bgr) => {
+            // (The last row needn't have its padding.)
+            let n = stride * h.saturating_sub(1) + w * 4;
+            Shot::Memory {
+                data: copy_shared(&src[..n], reuse),
+                stride,
+                bgr,
+            }
+        }
+        None => Shot::Memory {
+            data: to_rgba(fmt, src, w, h, stride, reuse),
+            stride: w * 4,
+            bgr: false,
+        },
+    }
+}
+
 /// One RGBA pixel as written (into memory that may not be initialised yet).
 pub(super) type Px = [std::mem::MaybeUninit<u8>; 4];
 
@@ -112,7 +171,10 @@ mod turn_tests {
             for _ in 0..10 {
                 std::hint::black_box(untransform(&buf, w, h, 1));
             }
-            println!("untransform {w}x{h} (90°): {:.2} ms", t.elapsed().as_secs_f64() * 100.0);
+            println!(
+                "untransform {w}x{h} (90°): {:.2} ms",
+                t.elapsed().as_secs_f64() * 100.0
+            );
         }
     }
 

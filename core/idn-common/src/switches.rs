@@ -16,6 +16,8 @@ pub enum Kind {
     Secret,
     /// Read when building, not by the programs.
     Build,
+    /// Read by IDN's own scripts (building, packaging, exporting), not by the programs.
+    Script,
     /// For tests, benchmarks and lab runs only.
     Test,
 }
@@ -46,11 +48,7 @@ pub const ALL: &[Switch] = &[
         Value,
         "the network audio device: plain leaves its sample-rate and encoding capability bits clear (a controller then says it doesn't support them; the default sets them, shown as fixed)",
     ),
-    s(
-        "IDN_API_KEY",
-        Secret,
-        "Site Manager: the API key",
-    ),
+    s("IDN_API_KEY", Secret, "Site Manager: the API key"),
     s(
         "IDN_AUDIO_HOST",
         Value,
@@ -60,6 +58,11 @@ pub const ALL: &[Switch] = &[
         "IDN_AUDIO_PLUGINS",
         Test,
         "plugin host test: a folder holding IDN.clap and IDN.vst3 (IDN Send, IDN Return)",
+    ),
+    s(
+        "IDN_AUDIT_PAGE",
+        Value,
+        "Site Manager: the most audit lines one read of /api/v1/audit or /api/audit gives (default 5000, at least 10; §SM.3.3)",
     ),
     s(
         "IDN_BACKUP_PASSPHRASE",
@@ -73,12 +76,27 @@ pub const ALL: &[Switch] = &[
     ),
     s("IDN_BENCH_TRACE", Test, "desk_bench: 1 traces one block"),
     s(
+        "IDN_BIN",
+        Script,
+        "scripts/dev (common.sh): the built programs' folder (default target/release)",
+    ),
+    s(
         "IDN_BLOCKED_SIGNAL_CHILD",
         Test,
         "shutdown test: marks its child process",
     ),
     s("IDN_BUILD", Build, "the build's tag (Build TAG)"),
     s("IDN_BUILD_DATE", Build, "the build's date"),
+    s(
+        "IDN_BUILD_KIT",
+        Script,
+        "scripts/dev (common.sh): the build kit's folder (default the one beside the repository)",
+    ),
+    s(
+        "IDN_CAP",
+        Script,
+        "package.sh, build-android.sh: what builds run through (default scripts/dev/capped.sh, a memory cap; none: plain cargo)",
+    ),
     s(
         "IDN_CAPTIONS_SCORES",
         Opt,
@@ -126,6 +144,11 @@ pub const ALL: &[Switch] = &[
         "Site Manager: the cloudflared program its tunnel runs (default: cloudflared on the PATH)",
     ),
     s(
+        "IDN_COMMAND_WAIT_S",
+        Value,
+        "Site Manager: seconds a machine has to answer identify or a service's restart, either way (default 5; §SM.7.6)",
+    ),
+    s(
         "IDN_CPU_IDCT",
         Value,
         "SpeedHQ decoding on the CPU: f32 (fast) or f64 (exact) inverse DCT",
@@ -140,11 +163,7 @@ pub const ALL: &[Switch] = &[
         Value,
         "ASIO on Linux: another folder than /etc/cwASIO for cwASIO's list of drivers (asio-interface.md §A.5)",
     ),
-    s(
-        "IDN_DATA",
-        Value,
-        "Site Manager: its data folder",
-    ),
+    s("IDN_DATA", Value, "Site Manager: its data folder"),
     s(
         "IDN_DATA_PANEL_KEY",
         Secret,
@@ -175,12 +194,12 @@ pub const ALL: &[Switch] = &[
         Value,
         "Site Manager: dyndns2's update server (https; /nic/update when no path is given)",
     ),
-    s("IDN_DDNS_TOKEN", Secret, "Site Manager: DDNS password or API token"),
     s(
-        "IDN_DDNS_USER",
-        Value,
-        "Site Manager: dyndns2's user",
+        "IDN_DDNS_TOKEN",
+        Secret,
+        "Site Manager: DDNS password or API token",
     ),
+    s("IDN_DDNS_USER", Value, "Site Manager: dyndns2's user"),
     s(
         "IDN_DECODER",
         Value,
@@ -197,6 +216,11 @@ pub const ALL: &[Switch] = &[
         "idn-display: SpeedHQ's inverse DCT on its GPU (§D.1)",
     ),
     s(
+        "IDN_DISPLAY_GPU_TONEMAP",
+        Default,
+        "idn-display: HDR pictures tone-mapped on its GPU, decoded there or on the CPU (§D.1)",
+    ),
+    s(
         "IDN_DOWNLINK_HOLD_DAYS",
         Value,
         "Node: days a `to/` message no device has subscribed for is held at the local MQTT endpoint (default 7; 0 until taken)",
@@ -205,6 +229,31 @@ pub const ALL: &[Switch] = &[
         "IDN_DOWNLINK_RETRY_S",
         Value,
         "Site Manager: seconds before a message nothing on the machine took is sent down again (default 30)",
+    ),
+    s(
+        "IDN_ENDPOINT_API_KEY",
+        Secret,
+        "the sidecar's compose file (installer/docker): the endpoint's API key, handed to the Site Manager as IDN_API_KEY",
+    ),
+    s(
+        "IDN_EVENTS_KEPT",
+        Value,
+        "Site Manager: journal events kept (default 100000, at least 1000; §SM.7.5)",
+    ),
+    s(
+        "IDN_EVENTS_PAGE",
+        Value,
+        "Site Manager: the most journal events a reader following the newest is given at once (default 500; §SM.7.5)",
+    ),
+    s(
+        "IDN_FAKE_MACHINE",
+        Test,
+        "the napi package's tests (tests/helpers.mjs): the idn-fake-machine program to run",
+    ),
+    s(
+        "IDN_FFMPEG_LIB",
+        Test,
+        "profile rounds (scripts/dev/profile): the FFmpeg libraries' folder",
     ),
     s(
         "IDN_FILES_MAX_GB",
@@ -253,10 +302,11 @@ pub const ALL: &[Switch] = &[
         "outputs: SpeedHQ encoded on the GPU (§E.27)",
     ),
     s(
-        "IDN_HTTP",
-        Value,
-        "Site Manager: its web address",
+        "IDN_HEAVY_LOCK_HELD",
+        Script,
+        "build-android.sh, build-napi.sh: 1 when the caller (package.sh) holds the heavy-build lock already",
     ),
+    s("IDN_HTTP", Value, "Site Manager: its web address"),
     s(
         "IDN_INPUT_RECORD",
         Test,
@@ -266,6 +316,11 @@ pub const ALL: &[Switch] = &[
         "IDN_KEY_PASSPHRASE",
         Secret,
         "idn-release: the key file's passphrase",
+    ),
+    s(
+        "IDN_KIT",
+        Script,
+        "package.sh, setup-windows-kit.sh: the Windows build kit's folder (default build-kit/windows)",
     ),
     s(
         "IDN_LANE_THROUGH",
@@ -303,6 +358,11 @@ pub const ALL: &[Switch] = &[
         "idn codec listen: the listeners' password",
     ),
     s(
+        "IDN_LOGS_WAIT_S",
+        Value,
+        "Site Manager: seconds a machine has to send its logs when asked, either way (default 20; §SM.7.6)",
+    ),
+    s(
         "IDN_LOG_JSON",
         Value,
         "Site Manager: logs as JSON lines with a level on stdout (on/off; on by default in the sidecar)",
@@ -332,15 +392,16 @@ pub const ALL: &[Switch] = &[
         Value,
         "media ports, one per connection: FIRST-LAST (default 29300-29499), or off (the system picks)",
     ),
-    s(
-        "IDN_MQTT",
-        Value,
-        "Site Manager: its MQTT address",
-    ),
+    s("IDN_MQTT", Value, "Site Manager: its MQTT address"),
     s(
         "IDN_MQTT_COMMANDS",
         Opt,
         "Site Manager: act on commands published to its MQTT broker (`idn/<machine>/cmd/…`, `res/`, `nack/`, `to/`; idn-site-manager.md §SM.6); off unless set, the broker carrying what is published and the HTTP API being the command path",
+    ),
+    s(
+        "IDN_NATIVE",
+        Value,
+        "the napi package's loader (index.js): another native module (.node file) to load than the package's own",
     ),
     s(
         "IDN_NETAUDIO_UNCHECKED",
@@ -352,6 +413,11 @@ pub const ALL: &[Switch] = &[
         "IDN_NODE_INPUT",
         Secret,
         "idn-node set KEY=-: the secret value read instead of standard input (a LAN password, a site password)",
+    ),
+    s(
+        "IDN_NO_LINUX_TEST",
+        Script,
+        "package.sh: 1 skips the Linux test run",
     ),
     s(
         "IDN_OBS_CLANG_ARGS",
@@ -369,6 +435,16 @@ pub const ALL: &[Switch] = &[
         "IDN_ODBC_LIB",
         Build,
         "The Node with the odbc feature: where libodbc is",
+    ),
+    s(
+        "IDN_PACKAGE_FRESH",
+        Script,
+        "package.sh: 1 starts a run over instead of resuming the last one",
+    ),
+    s(
+        "IDN_PACKAGE_SIDECAR",
+        Script,
+        "package.sh: builds the sidecar's container image and release assets too (on unless empty or off)",
     ),
     s("IDN_PASSPHRASE", Secret, "the site's passphrase"),
     s(
@@ -388,15 +464,16 @@ pub const ALL: &[Switch] = &[
         "Site Manager: the router's IPv4 address for PCP and NAT-PMP port mapping (default: the default route's gateway, found on Linux only; idn-link.md §L.4.4)",
     ),
     s(
+        "IDN_PUBLIC_SCAN",
+        Script,
+        "export-public.sh: the scan pattern file (default ../build-kit/public-scan.pattern)",
+    ),
+    s(
         "IDN_PUBLIC_URLS",
         Value,
         "Site Manager: its public addresses",
     ),
-    s(
-        "IDN_QUIC",
-        Value,
-        "Site Manager: its QUIC address",
-    ),
+    s("IDN_QUIC", Value, "Site Manager: its QUIC address"),
     s(
         "IDN_QUIC_PUBLIC",
         Value,
@@ -459,6 +536,11 @@ pub const ALL: &[Switch] = &[
         "Site Manager: run as an application's own endpoint, no MQTT broker (idn-site-manager-sidecar.md)",
     ),
     s(
+        "IDN_SIDECAR_IMAGE",
+        Value,
+        "the sidecar's compose file (installer/docker): the image to run (default idn-site-manager-sidecar:latest)",
+    ),
+    s(
         "IDN_SITE_HOST_NAME",
         Value,
         "the name of the machine a Site Manager runs on (its Node sets it; a restore)",
@@ -479,9 +561,19 @@ pub const ALL: &[Switch] = &[
         "idn link: the loopback hand-off's token (set by the Node or the Site Manager)",
     ),
     s(
+        "IDN_SITE_MANAGER_ARGS",
+        Value,
+        "the Site Manager's Linux service unit (installer/linux): more arguments, from idn-site-manager.env",
+    ),
+    s(
         "IDN_SITE_MANAGER_DIR",
         Value,
         "the Site Manager's state folder",
+    ),
+    s(
+        "IDN_SITE_MANAGER_IMAGE",
+        Value,
+        "the Site Manager's compose file (installer/docker): the image to run (default idn-site-manager:latest)",
     ),
     s("IDN_SITE_PASSWORD", Secret, "the Site Manager's password"),
     s(
@@ -640,7 +732,11 @@ pub const ALL: &[Switch] = &[
         Value,
         "Site Manager: the public name its Cloudflare Tunnel serves (added to the machines' addresses)",
     ),
-    s("IDN_TUNNEL_TOKEN", Secret, "Site Manager: its Cloudflare Tunnel's token"),
+    s(
+        "IDN_TUNNEL_TOKEN",
+        Secret,
+        "Site Manager: its Cloudflare Tunnel's token",
+    ),
     s(
         "IDN_UPDATE_INSTALL_TIMEOUT_S",
         Value,
@@ -772,7 +868,9 @@ mod tests {
         }
     }
 
-    /// Every `IDN_*` name in the code's sources is listed (so none grows up unknown again).
+    /// Every `IDN_*` name in the code's sources is listed (so none grows up unknown again):
+    /// the Rust sources' quoted names, and every name the scripts, the JavaScript, the
+    /// service units, `.env` and compose files read or set.
     #[test]
     fn every_name_in_the_code_is_listed() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -781,7 +879,10 @@ mod tests {
             root.join("core"),
             root.join("media"),
             root.join("tools"),
+            root.join("scripts"),
+            root.join("installer"),
         ];
+        let known = |name: &str| ALL.iter().any(|s| s.name[4..] == *name);
         while let Some(d) = stack.pop() {
             let Ok(rd) = std::fs::read_dir(&d) else {
                 continue;
@@ -789,24 +890,41 @@ mod tests {
             for e in rd.flatten() {
                 let p = e.path();
                 if p.is_dir() {
-                    if p.file_name().is_some_and(|n| n != "target") {
+                    if p.file_name()
+                        .is_some_and(|n| n != "target" && n != "node_modules")
+                    {
                         stack.push(p);
                     }
-                } else if p.extension().is_some_and(|x| x == "rs") {
-                    let text = std::fs::read_to_string(&p).unwrap_or_default();
-                    for part in text.split("\"IDN_").skip(1) {
-                        let name: String = part
-                            .chars()
-                            .take_while(|c| {
-                                c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_'
-                            })
-                            .collect();
-                        if !name.is_empty()
-                            && part[name.len()..].starts_with('"')
-                            && !ALL.iter().any(|s| s.name[4..] == name)
-                        {
-                            missing.insert(format!("IDN_{name} ({})", p.display()));
-                        }
+                    continue;
+                }
+                let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
+                let script = matches!(
+                    ext,
+                    "js" | "mjs" | "cjs" | "sh" | "service" | "env" | "yml" | "yaml"
+                );
+                if ext != "rs" && !script {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                // Rust: a quoted name; elsewhere any whole name (`$IDN_X`,
+                // `process.env.IDN_X`, `IDN_X=`).
+                for (at, _) in text.match_indices("IDN_") {
+                    let before = text[..at].chars().next_back();
+                    let part = &text[at + 4..];
+                    let name: String = part
+                        .chars()
+                        .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+                        .collect();
+                    let whole = !name.is_empty()
+                        && !name.ends_with('_')
+                        && before.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+                    let read = if script {
+                        whole
+                    } else {
+                        whole && before == Some('"') && part[name.len()..].starts_with('"')
+                    };
+                    if read && !known(&name) {
+                        missing.insert(format!("IDN_{name} ({})", p.display()));
                     }
                 }
             }

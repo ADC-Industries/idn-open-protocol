@@ -374,7 +374,7 @@ pub struct ScreenView {
     pub error: String,
     pub identify: bool,
     pub status: StatusView,
-    pub stats: crate::proto::Stats,
+    pub stats: idn_display_proto::proto::Stats,
     pub settings: Settings,
     /// The GPU drawing it.
     pub adapter: Option<String>,
@@ -387,7 +387,7 @@ pub struct ScreenView {
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct StatusView {
     pub state: State,
-    pub showing: crate::proto::Showing,
+    pub showing: idn_display_proto::proto::Showing,
     pub reason: String,
     pub attempts: u64,
     pub gave_up: bool,
@@ -403,7 +403,7 @@ pub struct Listed {
     pub refresh_hz: f64,
     pub x: i32,
     pub y: i32,
-    pub modes: Vec<crate::proto::ScreenMode>,
+    pub modes: Vec<idn_display_proto::proto::ScreenMode>,
 }
 
 /// [`DisplayState`]'s JSON schema, with a screen's ([`ScreenView`]).

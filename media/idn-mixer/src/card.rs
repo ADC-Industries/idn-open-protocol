@@ -68,10 +68,6 @@ impl Cards {
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(json!({})));
         let (tx, rx) = channel::<(Option<Arc<Lane>>, Option<CardTime>)>();
-        // An input card alone is the desk's clock: its blocks as the card gives them, not
-        // corrected to this machine's (the desk follows it, so there is nothing to
-        // correct).
-        let input_clocks = output.is_none();
         let counted = Arc::new(Counted::default());
         let thread = {
             let (stop, status) = (stop.clone(), status.clone());
@@ -93,7 +89,10 @@ impl Cards {
                             // whatever the block), each handed on as it comes.
                             block_ms: 0,
                             device_buffer: Some(block as u32),
-                            max_correction_ppm: if input_clocks { 0.0 } else { 1000.0 },
+                            // None here: the lane it feeds corrects the drift (to the
+                            // desk's clock), once; the capture then passes its samples
+                            // through at the desk's rate (no filter, no delay).
+                            max_correction_ppm: 0.0,
                             ..Default::default()
                         };
                         let mut map = Vec::new();

@@ -262,3 +262,163 @@ impl Converter {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! Modes 0–2 (a decoded surface's planes as textures) against the CPU: NV12 and three
+    //! planes against the CPU's decode path (`decode::from_ffmpeg`, what a picture
+    //! downloaded from the GPU goes through), packed YUYV against its byte order (the CPU
+    //! path takes no packed 4:2:2). The surfaces are plain textures uploaded here, so no
+    //! VA-API or Direct3D 12 is needed; only a GPU.
+    use super::*;
+    use crate::ff::AVPixelFormat;
+
+    /// Sizes tried: even, and odd (a lone last chroma sample, padded words).
+    const SIZES: [(usize, usize); 2] = [(64, 36), (37, 9)];
+
+    /// A texture of `format` and `size` holding `data` (rows packed).
+    fn texture(
+        hand: &GpuHandIn,
+        format: wgpu::TextureFormat,
+        (w, h): (usize, usize),
+        texel: usize,
+        data: &[u8],
+    ) -> wgpu::TextureView {
+        let size = wgpu::Extent3d {
+            width: w as u32,
+            height: h as u32,
+            depth_or_array_layers: 1,
+        };
+        let tex = hand.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        hand.queue.write_texture(
+            tex.as_image_copy(),
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some((w * texel) as u32),
+                rows_per_image: Some(h as u32),
+            },
+            size,
+        );
+        tex.create_view(&Default::default())
+    }
+
+    /// Bytes that differ from plane to plane and from place to place.
+    fn pattern(n: usize, seed: usize) -> Vec<u8> {
+        (0..n)
+            .map(|i| ((i * 31 + seed * 17 + i / 7) % 251) as u8)
+            .collect()
+    }
+
+    /// The CPU's planes of a decoded picture (rows packed, stride = width).
+    fn cpu_planes(
+        format: AVPixelFormat,
+        (w, h): (usize, usize),
+        planes: [(&[u8], usize); 3],
+    ) -> Vec<Vec<u8>> {
+        let pic = crate::ffi::Picture {
+            format,
+            width: w,
+            height: h,
+            planes,
+            color_range: 1,
+            colorspace: 1,
+            uncached: false,
+        };
+        let d = crate::decode::from_ffmpeg(pic).unwrap();
+        d.planes.into_iter().map(|p| p.data).collect()
+    }
+
+    fn same(gpu: &[Vec<u8>], cpu: &[Vec<u8>], what: &str) {
+        assert_eq!(gpu.len(), 3, "{what}: three planes");
+        for (k, (g, c)) in gpu.iter().zip(cpu).enumerate() {
+            assert_eq!(g.len(), c.len(), "{what}: plane {k}'s size");
+            assert!(g == c, "{what}: plane {k} differs from the CPU's");
+        }
+    }
+
+    #[test]
+    fn decoded_planes_are_made_planar_on_the_gpu_as_on_the_cpu() {
+        let Some(hand) = idn_open_protocol::gpu::open_device("gpu_convert test", false) else {
+            eprintln!("no GPU here: not tested");
+            return;
+        };
+        use wgpu::TextureFormat::{R8Unorm, Rg8Unorm, Rgba8Unorm};
+        let mut conv = Converter::new(&hand);
+        for (w, h) in SIZES {
+            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            let y = pattern(w * h, 1);
+
+            let luma = texture(&hand, R8Unorm, (w, h), 1, &y);
+            let (full, half) = ((w as u32, h as u32), (cw as u32, ch as u32));
+
+            // Mode 0, NV12: Y, then Cb Cr interleaved.
+            let cbcr = pattern(2 * cw * ch, 2);
+            let c = texture(&hand, Rg8Unorm, (cw, ch), 2, &cbcr);
+            let gpu = conv.convert([&luma, &c, &luma], 0, full, half).unwrap();
+            let cpu = cpu_planes(
+                AVPixelFormat::AV_PIX_FMT_NV12,
+                (w, h),
+                [(&y[..], w), (&cbcr[..], 2 * cw), (&[][..], 0)],
+            );
+            same(
+                &gpu.read_planes(&hand).unwrap(),
+                &cpu,
+                &format!("NV12 {w}x{h}"),
+            );
+
+            // Mode 1, three planes (4:2:0).
+            let (cb, cr) = (pattern(cw * ch, 3), pattern(cw * ch, 4));
+            let (tb, tr) = (
+                texture(&hand, R8Unorm, (cw, ch), 1, &cb),
+                texture(&hand, R8Unorm, (cw, ch), 1, &cr),
+            );
+            let gpu = conv.convert([&luma, &tb, &tr], 1, full, half).unwrap();
+            let cpu = cpu_planes(
+                AVPixelFormat::AV_PIX_FMT_YUV420P,
+                (w, h),
+                [(&y[..], w), (&cb[..], cw), (&cr[..], cw)],
+            );
+            same(
+                &gpu.read_planes(&hand).unwrap(),
+                &cpu,
+                &format!("three planes {w}x{h}"),
+            );
+
+            // Mode 2, packed YUYV (4:2:2): Y0 Cb Y1 Cr, a texel per two pixels.
+            let packed = pattern(4 * cw * h, 5);
+            let t = texture(&hand, Rgba8Unorm, (cw, h), 4, &packed);
+            let gpu = conv
+                .convert([&t, &t, &t], 2, full, (cw as u32, h as u32))
+                .unwrap()
+                .read_planes(&hand)
+                .unwrap();
+            same(
+                &gpu,
+                &yuyv_planes(&packed, (w, h)),
+                &format!("YUYV {w}x{h}"),
+            );
+        }
+    }
+
+    /// YUYV rows (`4 * ceil(w/2)` bytes each) as planes: Y at `w`, Cb and Cr at half.
+    fn yuyv_planes(packed: &[u8], (w, h): (usize, usize)) -> Vec<Vec<u8>> {
+        let cw = w.div_ceil(2);
+        let (mut y, mut cb, mut cr) = (Vec::new(), Vec::new(), Vec::new());
+        for row in packed.chunks_exact(4 * cw).take(h) {
+            y.extend((0..w).map(|x| row[4 * (x / 2) + 2 * (x % 2)]));
+            cb.extend(row.as_chunks::<4>().0.iter().map(|t| t[1]));
+            cr.extend(row.as_chunks::<4>().0.iter().map(|t| t[3]));
+        }
+        vec![y, cb, cr]
+    }
+}

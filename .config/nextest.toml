@@ -67,6 +67,13 @@ test-group = 'net-timing'
 filter = 'package(idn-node) & binary(all) & test(/^routing::a_routed_lane_starts_and_stops/)'
 test-group = 'real-time'
 
+# Its first test feeds sound in real time and waits 5 s at most for each step (routes,
+# levels, an adapting lane's need): in a run beside other heavy test programs it timed out
+# (2026-12-08), passing alone and in test-all. One at a time with the other timing tests.
+[[profile.default.overrides]]
+filter = 'package(idn-node) & binary(all) & test(/^routing::routed_channels_reach_the_receiving_program$/)'
+test-group = 'net-timing'
+
 # The IEM receiver's loss test plays a tone through a lossy relay in real time and checks
 # no 5 ms of it went quiet: at a debug run's start, beside the rest, it heard a gap (15% of
 # the level, 2026-11-19), passing alone. With the real-time ones.

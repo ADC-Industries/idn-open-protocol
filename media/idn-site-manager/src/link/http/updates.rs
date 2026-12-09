@@ -1,4 +1,6 @@
-//! Updates (idn-site-manager.md §SM.9): releases, offers, rollback and pins; a machine's logs and tags.
+//! Updates (idn-site-manager.md §SM.9): releases, offers, rollback and pins, through the
+//! site's one update manager (`crate::updates`); a machine's commands (logs, identify,
+//! restart: `crate::machine_ops`) and tags.
 
 use super::*;
 
@@ -6,7 +8,7 @@ pub(super) async fn releases_list(State(app): State<App>, h: HeaderMap) -> Respo
     if let Err(e) = require(&app, &h, Role::Viewer) {
         return e;
     }
-    Json(app.sm.releases()).into_response()
+    Json(app.sm.updates().releases()).into_response()
 }
 
 /// The carrying applications' release keys set here, each with the product it signs for,
@@ -16,7 +18,7 @@ pub(super) async fn release_keys_get(State(app): State<App>, h: HeaderMap) -> Re
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
     }
-    match app.sm.release_keys() {
+    match app.sm.updates().release_keys() {
         Ok(k) => Json(serde_json::json!({
             "keys": k
                 .iter()
@@ -51,7 +53,7 @@ pub(super) async fn release_keys_put(
         return e;
     }
     let keys: Vec<(String, String)> = b.keys.into_iter().map(|k| (k.product, k.key)).collect();
-    match app.sm.set_release_keys(&keys, &who(&app, &h)) {
+    match app.sm.updates().set_release_keys(&keys, &who(&app, &h)) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
             err(StatusCode::BAD_REQUEST, e.to_string())
@@ -104,7 +106,7 @@ pub(super) async fn release_put(
     let (sm, by) = (app.sm.clone(), who(&app, &h));
     match tokio::task::spawn_blocking(move || {
         let _part = part;
-        sm.add_release(&tmp, &by)
+        sm.updates().add_release(&tmp, &by)
     })
     .await
     {
@@ -135,10 +137,10 @@ pub(super) async fn release_delete(
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
     }
-    match app.sm.remove_release(&product, &version, &who(&app, &h)) {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => err(StatusCode::NOT_FOUND, "no such release"),
-        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+    let by = who(&app, &h);
+    match crate::site_api::release_delete(app.sm.updates(), &product, &version, &by) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
@@ -146,7 +148,7 @@ pub(super) async fn updates_get(State(app): State<App>, h: HeaderMap) -> Respons
     if let Err(e) = require(&app, &h, Role::Viewer) {
         return e;
     }
-    match app.sm.update_pins() {
+    match app.sm.updates().pins() {
         Ok(p) => Json(serde_json::json!({ "pinned": p })).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -180,7 +182,8 @@ pub(super) async fn updates_offer(
     // (Off the runtime: a machine on the LAN only is sent it there, waiting on its answer.)
     let (sm, by) = (app.sm.clone(), who(&app, &h));
     let r = tokio::task::spawn_blocking(move || {
-        sm.offer_update_to(&b.product, &b.version, &b.scope, &b.when, &by)
+        sm.updates()
+            .offer(&b.product, &b.version, &b.scope, &b.when, &by)
     })
     .await
     .unwrap_or_else(|e| Err(std::io::Error::other(e)));
@@ -205,12 +208,14 @@ pub(super) async fn machine_rollback(
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
     }
-    match app.sm.rollback_machine(&fp, &who(&app, &h)) {
+    // (Off the runtime: a machine on the LAN is asked there, waiting on its answer.)
+    let (sm, by) = (app.sm.clone(), who(&app, &h));
+    let r = tokio::task::spawn_blocking(move || crate::site_api::rollback(sm.updates(), &fp, &by))
+        .await
+        .unwrap_or_else(|e| Err(crate::site_api::ApiError::Internal(e.to_string())));
+    match r {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            err(StatusCode::NOT_FOUND, e.to_string())
-        }
-        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => api_err(&e),
     }
 }
 
@@ -228,13 +233,43 @@ pub(super) async fn machine_pin(
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
     }
-    match app.sm.set_pin(&fp, b.pinned, &who(&app, &h)) {
+    match app.sm.updates().set_pin(&fp, b.pinned, &who(&app, &h)) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => fail(e),
     }
 }
 
-/// "Send me the logs" (idn-site-manager.md §SM.11): the machine's recent logs, if it is connected (operators).
+/// A command to a machine (`crate::machine_ops`: the site's one handler, on the LAN or over
+/// the link, whichever the rule says), audited, off the runtime (it waits on the
+/// machine's answer).
+async fn machine_command(
+    app: &App,
+    h: &HeaderMap,
+    fp: String,
+    c: idn_open_protocol::node::command::Command,
+) -> Response {
+    let detail = match &c {
+        idn_open_protocol::node::command::Command::Identify { seconds } => {
+            serde_json::json!({ "seconds": seconds })
+        }
+        idn_open_protocol::node::command::Command::Restart { service } => {
+            serde_json::json!({ "service": service })
+        }
+        idn_open_protocol::node::command::Command::Logs => serde_json::json!({}),
+    };
+    app.sm.audit(&who(app, h), &fp, c.name(), detail);
+    let sm = app.sm.clone();
+    let r = tokio::task::spawn_blocking(move || crate::machine_ops::run(&sm.ways(), &fp, &c))
+        .await
+        .unwrap_or_else(|e| Err(crate::site_api::ApiError::Internal(e.to_string())));
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(&e),
+    }
+}
+
+/// "Send me the logs" (idn-site-manager.md §SM.11): the machine's recent logs, if it is
+/// connected either way (operators): `{via, at_ms, files: {name: {text, cut}}}`.
 pub(super) async fn machine_logs(
     State(app): State<App>,
     h: HeaderMap,
@@ -243,23 +278,62 @@ pub(super) async fn machine_logs(
     if let Err(e) = require(&app, &h, Role::Operator) {
         return e;
     }
-    app.sm
-        .audit(&who(&app, &h), &fp, "logs", serde_json::json!({}));
-    match app
-        .sm
-        .command(&fp, "idn.logs", b"{}".to_vec(), Duration::from_secs(15))
-        .await
-    {
-        Ok((st, body)) if st == idn_link::wire::ST_OK => {
-            ([("content-type", "application/json")], body).into_response()
-        }
-        Ok((_, body)) => err(StatusCode::BAD_GATEWAY, String::from_utf8_lossy(&body)),
-        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => err(
-            StatusCode::GATEWAY_TIMEOUT,
-            "no answer in 15 s: the machine may have just gone (it shows as offline within a minute)",
-        ),
-        Err(e) => err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+    machine_command(
+        &app,
+        &h,
+        fp,
+        idn_open_protocol::node::command::Command::Logs,
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct IdentifyBody {
+    seconds: Option<u64>,
+}
+
+/// The machine's name on its screens for `{"seconds"}` (1 to 60, default 10; the body
+/// may be left out; operators).
+pub(super) async fn machine_identify(
+    State(app): State<App>,
+    h: HeaderMap,
+    Path(fp): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(e) = require(&app, &h, Role::Operator) {
+        return e;
     }
+    let seconds = serde_json::from_slice::<IdentifyBody>(&body)
+        .ok()
+        .and_then(|b| b.seconds);
+    let c = idn_open_protocol::node::command::Command::identify(seconds);
+    machine_command(&app, &h, fp, c).await
+}
+
+#[derive(Deserialize)]
+pub(super) struct RestartBody {
+    service: String,
+}
+
+/// One of the machine's services off, then on (admins: as a service's switch).
+pub(super) async fn machine_restart(
+    State(app): State<App>,
+    h: HeaderMap,
+    Path(fp): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    // The role first, then the body (a `Json` extractor answered a bad body with 415/422
+    // before the role was looked at: bug run 2026-12-08-2a-5).
+    if let Err(e) = require(&app, &h, Role::Admin) {
+        return e;
+    }
+    let service = serde_json::from_slice::<RestartBody>(&body)
+        .map(|b| b.service)
+        .unwrap_or_default();
+    let Some(c) = idn_open_protocol::node::command::Command::restart(&service) else {
+        return err(StatusCode::BAD_REQUEST, "service: the service to restart");
+    };
+    machine_command(&app, &h, fp, c).await
 }
 
 /// A machine's tags, changed (admins): `{"plant": "PD", "role": "batch"}`.

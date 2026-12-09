@@ -133,8 +133,18 @@ fn fdct(b: &[f32; 64]) -> [f32; 64] {
     out
 }
 
-/// A picture's planes for [`encode`]: Y' (`width × height`) and Cb, Cr at half width
-/// (4:2:2, `(width + 1) / 2 × height`), 8 bits.
+/// How the chroma planes are sampled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sampling {
+    /// 4:2:2: half width, every row (`(width + 1) / 2 × height`).
+    S422,
+    /// 4:2:0: half width, every other row (`(width + 1) / 2 × (height + 1) / 2`), as
+    /// decoded H.264/HEVC is: no chroma to make up, and a quarter fewer blocks to code.
+    S420,
+}
+
+/// A picture's planes for [`encode`]: Y' (`width × height`) and Cb, Cr as `sampling`
+/// says, 8 bits.
 pub struct Planes<'a> {
     pub width: usize,
     pub height: usize,
@@ -143,19 +153,22 @@ pub struct Planes<'a> {
     pub cr: &'a [u8],
     /// Limited range (Y' 16–235, C 16–240), as video is; else full range (JFIF's own).
     pub limited: bool,
+    pub sampling: Sampling,
 }
 
-/// Encodes 4:2:2 planes as a JPEG of the same size at `quality` (1–100). Empty for an
-/// empty picture or planes too short for its size.
+/// Encodes 4:2:2 or 4:2:0 planes as a JPEG of the same size (and the same sampling) at
+/// `quality` (1–100). Empty for an empty picture or planes too short for its size.
 pub fn encode(f: &Planes<'_>, quality: u8) -> Vec<u8> {
     let cw = f.width.div_ceil(2);
+    let s420 = f.sampling == Sampling::S420;
+    let ch = if s420 { f.height.div_ceil(2) } else { f.height };
     if f.width == 0
         || f.height == 0
         || f.width > u16::MAX as usize
         || f.height > u16::MAX as usize
         || f.y.len() < f.width * f.height
-        || f.cb.len() < cw * f.height
-        || f.cr.len() < cw * f.height
+        || f.cb.len() < cw * ch
+        || f.cr.len() < cw * ch
     {
         return Vec::new();
     }
@@ -178,12 +191,13 @@ pub fn encode(f: &Planes<'_>, quality: u8) -> Vec<u8> {
         out.extend_from_slice(&[0xff, 0xdb, 0, 67, id]);
         out.extend(ZIGZAG.iter().map(|&z| t[z]));
     }
-    // SOF0: 8-bit, three components; Y 2×1, Cb and Cr 1×1 (4:2:2).
+    // SOF0: 8-bit, three components; Y 2×1 (4:2:2) or 2×2 (4:2:0), Cb and Cr 1×1.
     let (w, h) = (f.width as u16, f.height as u16);
     out.extend_from_slice(&[0xff, 0xc0, 0, 17, 8]);
     out.extend_from_slice(&h.to_be_bytes());
     out.extend_from_slice(&w.to_be_bytes());
-    out.extend_from_slice(&[3, 1, 0x21, 0, 2, 0x11, 1, 3, 0x11, 1]);
+    let ysf = if s420 { 0x22 } else { 0x21 };
+    out.extend_from_slice(&[3, 1, ysf, 0, 2, 0x11, 1, 3, 0x11, 1]);
     for (class_id, bits, vals) in [
         (0x00u8, &DC_LUMA_BITS, &DC_VALS[..]),
         (0x10, &AC_LUMA_BITS, &AC_LUMA_VALS[..]),
@@ -224,17 +238,22 @@ pub fn encode(f: &Planes<'_>, quality: u8) -> Vec<u8> {
             v as f32 - 128.0
         }
     };
-    let block =
-        |plane: &[u8], pw: usize, bx: usize, by: usize, conv: &dyn Fn(u8) -> f32| -> [f32; 64] {
-            let mut b = [0f32; 64];
-            for y in 0..8 {
-                let row = (by + y).min(f.height - 1);
-                for x in 0..8 {
-                    b[y * 8 + x] = conv(plane[row * pw + (bx + x).min(pw - 1)]);
-                }
+    let block = |plane: &[u8],
+                 pw: usize,
+                 ph: usize,
+                 bx: usize,
+                 by: usize,
+                 conv: &dyn Fn(u8) -> f32|
+     -> [f32; 64] {
+        let mut b = [0f32; 64];
+        for y in 0..8 {
+            let row = (by + y).min(ph - 1);
+            for x in 0..8 {
+                b[y * 8 + x] = conv(plane[row * pw + (bx + x).min(pw - 1)]);
             }
-            b
-        };
+        }
+        b
+    };
     let emit = |bits: &mut Bits,
                 samples: [f32; 64],
                 qt: &[u8; 64],
@@ -278,41 +297,36 @@ pub fn encode(f: &Planes<'_>, quality: u8) -> Vec<u8> {
             bits.put(c as u32, l as u32);
         }
     };
-    for my in (0..f.height).step_by(8) {
-        for mx in (0..f.width).step_by(16) {
+    // An MCU: 16×8 (4:2:2: two luma blocks) or 16×16 (4:2:0: four), then one block
+    // each of Cb and Cr.
+    let (fw, fh) = (f.width, f.height);
+    let mcu_h = if s420 { 16 } else { 8 };
+    for my in (0..fh).step_by(mcu_h) {
+        for mx in (0..fw).step_by(16) {
             let [py, pcb, pcr] = &mut pred;
-            emit(
-                &mut bits,
-                block(f.y, f.width, mx, my, &luma),
-                &ql,
-                py,
-                &dcl,
-                &acl,
-            );
-            emit(
-                &mut bits,
-                block(f.y, f.width, mx + 8, my, &luma),
-                &ql,
-                py,
-                &dcl,
-                &acl,
-            );
-            emit(
-                &mut bits,
-                block(f.cb, cw, mx / 2, my, &chroma),
-                &qc,
-                pcb,
-                &dcc,
-                &acc,
-            );
-            emit(
-                &mut bits,
-                block(f.cr, cw, mx / 2, my, &chroma),
-                &qc,
-                pcr,
-                &dcc,
-                &acc,
-            );
+            for dy in (0..mcu_h).step_by(8) {
+                for dx in [0, 8] {
+                    emit(
+                        &mut bits,
+                        block(f.y, fw, fh, mx + dx, my + dy, &luma),
+                        &ql,
+                        py,
+                        &dcl,
+                        &acl,
+                    );
+                }
+            }
+            let cy = if s420 { my / 2 } else { my };
+            for (plane, p) in [(f.cb, &mut *pcb), (f.cr, &mut *pcr)] {
+                emit(
+                    &mut bits,
+                    block(plane, cw, ch, mx / 2, cy, &chroma),
+                    &qc,
+                    p,
+                    &dcc,
+                    &acc,
+                );
+            }
         }
     }
     bits.flush();
@@ -322,38 +336,42 @@ pub fn encode(f: &Planes<'_>, quality: u8) -> Vec<u8> {
 }
 
 /// Encodes RGBA (`width * height * 4` bytes, alpha ignored) as a JPEG at `quality`:
-/// converted to full-range BT.601 Y'CbCr 4:2:2 (JFIF's), each chroma pair the mean of two
-/// pixels. Empty for an empty picture or too few bytes.
+/// converted to full-range BT.601 Y'CbCr 4:2:0 (JFIF's), each chroma sample the mean of
+/// a 2×2 block. Empty for an empty picture or too few bytes.
 pub fn encode_rgba(width: usize, height: usize, rgba: &[u8], quality: u8) -> Vec<u8> {
     if width == 0 || height == 0 || rgba.len() < width * height * 4 {
         return Vec::new();
     }
-    let cw = width.div_ceil(2);
+    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
     let (mut y, mut cb, mut cr) = (
         vec![0u8; width * height],
-        vec![0u8; cw * height],
-        vec![0u8; cw * height],
+        vec![0u8; cw * ch],
+        vec![0u8; cw * ch],
     );
-    let px = |i: usize| {
-        let p = &rgba[i * 4..i * 4 + 3];
+    let px = |x: usize, row: usize| {
+        let i = (row.min(height - 1) * width + x.min(width - 1)) * 4;
+        let p = &rgba[i..i + 3];
         (p[0] as f32, p[1] as f32, p[2] as f32)
     };
     for row in 0..height {
         for x in 0..width {
-            let (r, g, b) = px(row * width + x);
+            let (r, g, b) = px(x, row);
             y[row * width + x] = (0.299 * r + 0.587 * g + 0.114 * b)
                 .round()
                 .clamp(0.0, 255.0) as u8;
         }
+    }
+    for cy in 0..ch {
         for cx in 0..cw {
-            let (x0, x1) = (cx * 2, (cx * 2 + 1).min(width - 1));
-            let (r0, g0, b0) = px(row * width + x0);
-            let (r1, g1, b1) = px(row * width + x1);
-            let (r, g, b) = ((r0 + r1) / 2.0, (g0 + g1) / 2.0, (b0 + b1) / 2.0);
-            cb[row * cw + cx] = (128.0 - 0.168_736 * r - 0.331_264 * g + 0.5 * b)
+            let (mut r, mut g, mut b) = (0.0, 0.0, 0.0);
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let p = px(cx * 2 + dx, cy * 2 + dy);
+                (r, g, b) = (r + p.0 / 4.0, g + p.1 / 4.0, b + p.2 / 4.0);
+            }
+            cb[cy * cw + cx] = (128.0 - 0.168_736 * r - 0.331_264 * g + 0.5 * b)
                 .round()
                 .clamp(0.0, 255.0) as u8;
-            cr[row * cw + cx] = (128.0 + 0.5 * r - 0.418_688 * g - 0.081_312 * b)
+            cr[cy * cw + cx] = (128.0 + 0.5 * r - 0.418_688 * g - 0.081_312 * b)
                 .round()
                 .clamp(0.0, 255.0) as u8;
         }
@@ -366,6 +384,7 @@ pub fn encode_rgba(width: usize, height: usize, rgba: &[u8], quality: u8) -> Vec
             cb: &cb,
             cr: &cr,
             limited: false,
+            sampling: Sampling::S420,
         },
         quality,
     )
@@ -398,6 +417,7 @@ mod tests {
                 cb: &cb,
                 cr: &cr,
                 limited: true,
+                sampling: Sampling::S422,
             },
             80,
         );
@@ -435,10 +455,67 @@ mod tests {
                     cb: &cb,
                     cr: &cr,
                     limited,
+                    sampling: Sampling::S422,
                 },
                 100,
             );
             well_formed(&j);
         }
+    }
+
+    /// Both samplings decode (with an independent decoder) to the picture given: the
+    /// size, and colours where they are flat.
+    #[test]
+    fn both_samplings_decode_to_the_picture() {
+        let (w, h): (usize, usize) = (100, 60);
+        let y = vec![180u8; w * h];
+        for sampling in [Sampling::S422, Sampling::S420] {
+            let ch = if sampling == Sampling::S420 {
+                h.div_ceil(2)
+            } else {
+                h
+            };
+            let (cb, cr) = (
+                vec![90u8; w.div_ceil(2) * ch],
+                vec![200u8; w.div_ceil(2) * ch],
+            );
+            let j = encode(
+                &Planes {
+                    width: w,
+                    height: h,
+                    y: &y,
+                    cb: &cb,
+                    cr: &cr,
+                    limited: true,
+                    sampling,
+                },
+                90,
+            );
+            well_formed(&j);
+            let mut d = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(&j));
+            let rgb = d.decode().unwrap();
+            let info = d.info().unwrap();
+            assert_eq!(
+                (info.width as usize, info.height as usize),
+                (w, h),
+                "{sampling:?}"
+            );
+            // Limited-range Y'CbCr (180, 90, 200) as RGB, roughly.
+            let mid = ((h / 2) * w + w / 2) * 3;
+            let px = &rgb[mid..mid + 3];
+            assert!(
+                px[0] > 200 && px[1] < 190 && px[2] < 140,
+                "{sampling:?} {px:?}"
+            );
+        }
+        let rgba: Vec<u8> = (0..w * h).flat_map(|_| [40u8, 160, 220, 255]).collect();
+        let j = encode_rgba(w, h, &rgba, 90);
+        let mut d = zune_jpeg::JpegDecoder::new(std::io::Cursor::new(&j));
+        let rgb = d.decode().unwrap();
+        let px = &rgb[..3];
+        assert!(
+            px[0].abs_diff(40) < 8 && px[1].abs_diff(160) < 8 && px[2].abs_diff(220) < 8,
+            "{px:?}"
+        );
     }
 }

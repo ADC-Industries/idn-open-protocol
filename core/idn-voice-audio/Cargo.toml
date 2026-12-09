@@ -3,7 +3,7 @@ name = "idn-voice-audio"
 description = "IDN Voice's sound, shared by the handset library (idn-voice-client), the phone IEM library (idn-iem) and the Voice programs (idn-ffmpeg's voice-feed and voice-out): Opus coding, the sequence jitter buffer, a talker's playing and catching up, the limiter, the sound frame's header and a small resampler"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.9"
+version = "0.4.10"
 edition = "2024"
 # Never published to crates.io.
 publish = false

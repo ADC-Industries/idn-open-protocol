@@ -83,6 +83,10 @@ pub struct EncodeCache {
     /// which rules out a reused address) and size. Scaling 1080p down costs about 5 ms,
     /// and was done once per receiver.
     scaled: Mutex<VecDeque<ScaledEntry>>,
+    /// A frame's sound as sent, shared between receivers asking for it the same way (float
+    /// or 16-bit, scrambled or not, the same channels): encoded once a block, not once per
+    /// receiver.
+    audio: Mutex<VecDeque<AudioEntry>>,
     /// Receivers on this machine (`machine/1`, §E.26): the ring of shared memory their
     /// pictures go through, and the last pictures put in it (once however many read
     /// them), with their numbers.
@@ -180,6 +184,19 @@ enum InRing {
     No,
 }
 
+/// How a receiver takes a frame's sound: float (`audio-f32/1`), sent plain (unscrambled),
+/// the channels it asked for.
+type AudioKey = (bool, bool, Option<Vec<u16>>);
+
+/// A frame's sound encoded for one [`AudioKey`]: the frame by identity (as
+/// [`ScaledEntry`]), then the bytes once made (`None`: nothing to send).
+type AudioEntry = (
+    std::sync::Weak<MediaFrame>,
+    usize,
+    AudioKey,
+    Arc<std::sync::OnceLock<Option<Vec<u8>>>>,
+);
+
 type ScaledEntry = (
     std::sync::Weak<MediaFrame>,
     usize,
@@ -204,6 +221,9 @@ struct EncKey {
     codec: crate::codec::Codec,
     size: Option<(u32, u32)>,
     low: bool,
+    /// For receivers that take compressed video only (§E.18.1): the hardware's encoder,
+    /// else (none for the codec, or it failed) the CPU's. Others never join these.
+    only: bool,
 }
 
 /// Width, height and frame rate an encoder was opened for.
@@ -226,6 +246,8 @@ struct CodecHub {
     out: crate::codec::CodecOutput,
     /// The codecs the encoder has, in the order offered.
     offered: Vec<crate::codec::Codec>,
+    /// The codecs encoded on the CPU, for receivers that take compressed video only.
+    cpu: Vec<crate::codec::Codec>,
     slots: Mutex<Vec<Arc<EncSlot>>>,
     /// Pictures that came already compressed, by content id (the latest few).
     coded: Mutex<VecDeque<(u64, Arc<crate::codec::CodedPicture>)>>,

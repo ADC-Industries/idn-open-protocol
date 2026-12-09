@@ -27,23 +27,13 @@ impl SiteManager {
         self.0.users.password_hash(name)
     }
 
-    /// Adds or changes a user ([`crate::users::set_user`]: their tokens withdrawn first);
-    /// an existing user's sessions on the LAN API end. An empty password keeps theirs; no
-    /// role keeps theirs (a new user: a viewer).
+    /// Adds or changes a user ([`crate::site_api::user_set`], the one way both APIs do
+    /// it: their tokens withdrawn first, their LAN sessions ended). An empty password keeps
+    /// theirs; no role keeps theirs (a new user: a viewer).
     pub fn set_user(&self, name: &str, password: &str, role: Option<Role>) -> io::Result<()> {
-        let existed = crate::users::set_user(
-            &self.0.authority,
-            self.data_dir(),
-            &self.0.users,
-            name,
-            Some(password),
-            role,
-        )?;
-        if existed {
-            self.user_changed(name.trim());
-        }
-        self.files_changed();
-        Ok(())
+        crate::site_api::user_set(self, name, Some(password), role)
+            .map(|_| ())
+            .map_err(crate::site_api::ApiError::into_io)
     }
 
     /// Sets the site password ([`crate::users::set_site_password`]: the built-in
@@ -60,16 +50,14 @@ impl SiteManager {
         Ok(self.0.users.list())
     }
 
-    /// Removes a user ([`crate::users::remove_user`]: their tokens withdrawn first);
+    /// Removes a user ([`crate::site_api::user_remove`]: their tokens withdrawn first);
     /// `false` if there was none.
     pub fn remove_user(&self, name: &str) -> io::Result<bool> {
-        let gone =
-            crate::users::remove_user(&self.0.authority, self.data_dir(), &self.0.users, name)?;
-        if gone {
-            self.user_changed(name.trim());
-            self.files_changed();
+        match crate::site_api::user_remove(self, name) {
+            Ok(()) => Ok(true),
+            Err(crate::site_api::ApiError::NotFound(_)) => Ok(false),
+            Err(e) => Err(e.into_io()),
         }
-        Ok(gone)
     }
 
     /// The caller a token on the API is (§SM.3.5, §SM.11): a named API key or an access
@@ -108,7 +96,7 @@ impl SiteManager {
     }
 
     /// The user's sessions elsewhere (the LAN API's) told to end.
-    fn user_changed(&self, user: &str) {
+    pub(crate) fn user_changed(&self, user: &str) {
         let hook = self.0.user_changed.lock_ok().clone();
         if let Some(f) = hook {
             f(user);
@@ -279,19 +267,25 @@ impl idn_open_protocol::web::audit::Sink for TableAudit {
     }
 
     fn newest(&self, n: usize) -> Option<Vec<serde_json::Value>> {
-        let lines = table_read(&self.0, 0, n).ok()?;
-        Some(
-            lines
-                .into_iter()
-                .map(|(seq, mut rec)| {
-                    if let Some(o) = rec.as_object_mut() {
-                        o.insert("seq".into(), seq.into());
-                    }
-                    rec
-                })
-                .collect(),
-        )
+        table_read(&self.0, 0, n).ok().map(numbered)
     }
+
+    fn newest_after(&self, after: u64, n: usize) -> Option<Vec<serde_json::Value>> {
+        table_read(&self.0, after, n).ok().map(numbered)
+    }
+}
+
+/// Audit lines read from the table, each with its `seq` (what `?after=` takes).
+fn numbered(lines: Vec<(u64, serde_json::Value)>) -> Vec<serde_json::Value> {
+    lines
+        .into_iter()
+        .map(|(seq, mut rec)| {
+            if let Some(o) = rec.as_object_mut() {
+                o.insert("seq".into(), seq.into());
+            }
+            rec
+        })
+        .collect()
 }
 
 /// The users' audit's sink (`web::audit::Sink`): its lines into the store's `audit` table
@@ -309,17 +303,11 @@ impl idn_open_protocol::web::audit::Sink for StoreAudit {
 
     fn newest(&self, n: usize) -> Option<Vec<serde_json::Value>> {
         let sm = SiteManager(self.0.upgrade()?);
-        let lines = sm.audit_log(0, n).ok()?;
-        Some(
-            lines
-                .into_iter()
-                .map(|(seq, mut rec)| {
-                    if let Some(o) = rec.as_object_mut() {
-                        o.insert("seq".into(), seq.into());
-                    }
-                    rec
-                })
-                .collect(),
-        )
+        sm.audit_log(0, n).ok().map(numbered)
+    }
+
+    fn newest_after(&self, after: u64, n: usize) -> Option<Vec<serde_json::Value>> {
+        let sm = SiteManager(self.0.upgrade()?);
+        sm.audit_log(after, n).ok().map(numbered)
     }
 }

@@ -1,4 +1,4 @@
-//! RGBA → SHQ2/SHQ7 planes, then compact encode, at 1080p.
+//! RGBA → SHQ2/SHQ7/SHQ0/SHQ4 planes, then compact encode, at 1080p.
 use idn_open_protocol::color::{AlphaMode, ColorConfig, rgba_to_planes};
 use idn_open_protocol::shq::Fourcc;
 use idn_open_protocol::shq::encode::{EncodeInput, EncodeOptions, encode};
@@ -19,7 +19,7 @@ fn main() {
             }
         })
         .collect();
-    for fc in [Fourcc::Shq2, Fourcc::Shq7] {
+    for fc in [Fourcc::Shq2, Fourcc::Shq7, Fourcc::Shq0, Fourcc::Shq4] {
         let n = 30;
         let t = std::time::Instant::now();
         let mut planes = Vec::new();

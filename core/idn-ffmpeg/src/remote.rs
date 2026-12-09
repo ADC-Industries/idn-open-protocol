@@ -108,13 +108,18 @@ enum Feed {
         scaler: Option<Scaler>,
         scaled: Option<Frame>,
     },
-    /// A Wayland desktop's screen, as RGBA.
+    /// A Wayland desktop's screen, in memory as it gave it.
     #[cfg(target_os = "linux")]
     Desktop {
-        rx: std::sync::mpsc::Receiver<(usize, usize, Arc<[u8]>)>,
+        rx: std::sync::mpsc::Receiver<DesktopPicture>,
         _keep: Desktop,
     },
 }
+
+/// A Wayland screen's picture: width, height, its bytes (four a pixel), stride, and
+/// whether they are B, G, R rather than R, G, B.
+#[cfg(target_os = "linux")]
+type DesktopPicture = (usize, usize, Arc<[u8]>, usize, bool);
 
 /// What keeps a Wayland screen coming; stops when dropped.
 #[cfg(target_os = "linux")]
@@ -159,15 +164,19 @@ impl Feed {
             }
             #[cfg(target_os = "linux")]
             Feed::Desktop { rx, .. } => {
-                let (w, h, rgba) = rx.recv_timeout(NO_PICTURES).map_err(|_| {
+                let (w, h, data, stride, bgr) = rx.recv_timeout(NO_PICTURES).map_err(|_| {
                     io::Error::other("the desktop stopped giving pictures of the screen")
                 })?;
-                use idn_open_protocol::color::{AlphaMode, ColorConfig, rgba_to_planes};
-                let planes = rgba_to_planes(
-                    &rgba,
+                use idn_open_protocol::color::{
+                    AlphaMode, ColorConfig, bgra_to_planes, rgba_to_planes,
+                };
+                // In the desktop's own byte order (BGRx mostly), converted as it is.
+                let convert = if bgr { bgra_to_planes } else { rgba_to_planes };
+                let planes = convert(
+                    &data,
                     w,
                     h,
-                    w * 4,
+                    stride,
                     Fourcc::Shq2,
                     AlphaMode::Opaque,
                     &ColorConfig::default(),
@@ -190,18 +199,18 @@ impl Feed {
 fn desktop_feed(monitor: Option<u32>, fps: u32, pointer: bool) -> io::Result<(Feed, String)> {
     use crate::wayland;
     // Two pictures at most wait for the encoder; the stream repeats the last anyway.
-    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, usize, Arc<[u8]>)>(2);
-    let sink = |tx: std::sync::mpsc::SyncSender<(usize, usize, Arc<[u8]>)>| {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<DesktopPicture>(2);
+    let sink = |tx: std::sync::mpsc::SyncSender<DesktopPicture>| {
         move |w: usize, h: usize, shot: wayland::Shot| {
             // (No device is given, so pictures come in memory; the GPU's arm is never
             // taken.)
             #[cfg_attr(not(feature = "gpu"), allow(clippy::infallible_destructuring_match))]
-            let rgba = match shot {
-                wayland::Shot::Rgba(r) => r,
+            let (data, stride, bgr) = match shot {
+                wayland::Shot::Memory { data, stride, bgr } => (data, stride, bgr),
                 #[cfg(feature = "gpu")]
                 wayland::Shot::Gpu(_) => return,
             };
-            let _ = tx.try_send((w, h, rgba));
+            let _ = tx.try_send((w, h, data, stride, bgr));
         }
     };
     let period = Duration::from_secs_f64(1.0 / fps.max(1) as f64);

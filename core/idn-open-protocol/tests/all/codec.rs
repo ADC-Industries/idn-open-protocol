@@ -90,6 +90,28 @@ impl EncoderFactory for Enc {
     }
 }
 
+/// A machine with no hardware encoder whose CPU encodes H.264 (§E.18.1: for receivers
+/// that take compressed video only).
+struct CpuOnly(Arc<Mock>);
+impl EncoderFactory for CpuOnly {
+    fn codecs(&self) -> Vec<Codec> {
+        Vec::new()
+    }
+    fn open(&self, _: &EncoderConfig) -> io::Result<Box<dyn VideoEncoder>> {
+        Err(io::Error::other("no hardware encoder"))
+    }
+    fn cpu_codecs(&self) -> Vec<Codec> {
+        vec![Codec::H264]
+    }
+    fn open_cpu(&self, _: &EncoderConfig) -> io::Result<Box<dyn VideoEncoder>> {
+        self.0.opened.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(MockEncoder {
+            mock: self.0.clone(),
+            n: 0,
+        }))
+    }
+}
+
 struct Dec;
 struct MockDecoder {
     last: Option<u32>,
@@ -233,6 +255,16 @@ fn rig(policy: CodecPolicy) -> Rig {
 
 /// The same with pictures of `w` × `h`.
 fn rig_sized(policy: CodecPolicy, w: usize, h: usize) -> Rig {
+    rig_with(policy, w, h, |m| Arc::new(Enc(m)))
+}
+
+/// The same with the output's encoder factory made by `enc` around the rig's `Mock`.
+fn rig_with(
+    policy: CodecPolicy,
+    w: usize,
+    h: usize,
+    enc: impl FnOnce(Arc<Mock>) -> Arc<dyn EncoderFactory>,
+) -> Rig {
     let p = Publisher::new(PublisherConfig {
         mdns: Some(false),
         link: Some(LinkConfig::ephemeral()),
@@ -248,7 +280,7 @@ fn rig_sized(policy: CodecPolicy, w: usize, h: usize) -> Rig {
                 frame_rate: (25, 1),
                 codec: Some(CodecOutput {
                     policy,
-                    ..CodecOutput::new(Arc::new(Enc(mock.clone())))
+                    ..CodecOutput::new(enc(mock.clone()))
                 }),
                 ..OutputConfig::new("Remote")
             },
@@ -364,6 +396,35 @@ fn who_gets_compressed_video() {
     assert_eq!(inputs[0].stats().video_errors, 0);
     assert!(inputs[0].stats().extensions.iter().any(|e| e == "codec/1"));
     assert!(!inputs[2].stats().extensions.iter().any(|e| e == "codec/1"));
+}
+
+/// With no hardware encoder, the CPU encodes only once a receiver that takes compressed
+/// video only comes: the others keep SpeedHQ until then (no CPU spent on them; after,
+/// those that take compressed video may join the encoder running anyway, §E.18.9).
+#[test]
+fn the_cpu_encodes_only_for_receivers_that_take_nothing_else() {
+    let r = rig_with(CodecPolicy::Force, 320, 180, |m| Arc::new(CpuOnly(m)));
+    let others = [
+        input(r.port, Some(CodecUse::Prefer), None),
+        input(r.port, Some(CodecUse::Allow), None),
+    ];
+    for g in collect(&others, 2.0) {
+        assert!(g.len() > 25 && last_fourccs(&g).iter().all(|f| f == b"SHQ2"));
+    }
+    assert_eq!(
+        r.mock.opened.load(Ordering::Relaxed),
+        0,
+        "no CPU encoder yet"
+    );
+    let only = [input(r.port, Some(CodecUse::Only), None)];
+    let got = collect(&only, 2.0);
+    assert!(
+        got[0].len() > 20 && last_fourccs(&got[0]).iter().all(|f| f == b"H264"),
+        "{:?}",
+        last_fourccs(&got[0])
+    );
+    assert_eq!(r.mock.opened.load(Ordering::Relaxed), 1, "one CPU encoder");
+    assert_eq!(only[0].stats().video_errors, 0);
 }
 
 /// An input that allows compressed video joins an encoder already running for another

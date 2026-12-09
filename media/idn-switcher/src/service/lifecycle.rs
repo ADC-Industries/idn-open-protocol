@@ -224,18 +224,22 @@ impl Service {
         {
             let api = Arc::downgrade(&api);
             // (Each read checked: inside the allowed folders, §S.17a.)
-            sw.set_picture_loader(Arc::new(move |path: &str| {
-                let path = match api.upgrade() {
-                    Some(a) => a.media.resolve(path)?,
-                    None => return Err("the switcher service has stopped".into()),
-                };
-                load_picture(&path)
+            let resolve = move |path: &str| match api.upgrade() {
+                Some(a) => a.media.resolve(path),
+                None => Err("the switcher service has stopped".into()),
+            };
+            let r = resolve.clone();
+            sw.set_picture_loader(Arc::new(move |path: &str| load_picture(&r(path)?)));
+            // Titles' pictures as RGBA, drawn as they are (no trip through 4:2:2).
+            sw.set_title_picture_loader(Arc::new(move |path: &str| {
+                load_title_picture(&resolve(path)?)
             }));
         }
         // The titles, slideshows and scenes kept from the last run, once the inputs named on
         // the command line exist (titles and slideshows first: scenes show them).
         api.restore_timers();
         api.restore_monitor();
+        api.restore_chroma();
         api.restore_sources();
         api.restore_globals();
         api.restore_scenes();

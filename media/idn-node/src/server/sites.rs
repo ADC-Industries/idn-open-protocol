@@ -28,7 +28,13 @@ const MOVING: &str = "moving";
 /// The machine's own settings, without any site's pushed values.
 pub(super) const OWN: &str = OWN_SETTINGS_FILE;
 /// The attributes of a Site Manager's settings message that aren't settings to keep.
-const NOT_KEPT: [&str; 4] = ["id", "restart", "update_available", "identify"];
+pub(super) const NOT_KEPT: [&str; 5] = [
+    "id",
+    "restart",
+    "update_available",
+    "identify",
+    SITE_SETTINGS,
+];
 
 /// Whether `v` is a slot's name (`site-1` … `site-999`).
 pub(super) fn valid_slot(v: &str) -> bool {
@@ -1215,6 +1221,10 @@ impl crate::link::sites::SiteStore for NodeCore {
         *self.token_join.lock_ok() = Some(f);
     }
 
+    fn set_pushed_settings(&self, f: crate::link::sites::PushedSettings) {
+        *self.pushed_settings.lock_ok() = Some(f);
+    }
+
     fn node_status(&self) -> Option<serde_json::Value> {
         // (Made outside the lock: the status takes the Node's own.)
         let f = self.status_json.lock_ok().clone()?;
@@ -1226,24 +1236,54 @@ impl crate::link::sites::SiteStore for NodeCore {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
     }
 
-    fn set_remote_support(&self, r: std::sync::Weak<crate::link::remote::Remote>) {
+    fn set_remote_support(&self, r: std::sync::Weak<dyn std::any::Any + Send + Sync>) {
+        // (Handed over as `Any` by the shared link code: the Node's remote support.)
+        let Some(remote) = r
+            .upgrade()
+            .and_then(|a| a.downcast::<crate::link::remote::Remote>().ok())
+        else {
+            return;
+        };
         // The station's chat replies go up the membership current when they are sent
         // (a site left and joined again: the new one).
-        if let (Some(remote), Some(me)) = (r.upgrade(), self.me.get().cloned()) {
+        if let Some(me) = self.me.get().cloned() {
             remote.set_trust_source(Arc::new(move || me.upgrade()?.enrollment()));
         }
-        *self.remote_support.lock_ok() = Some(r);
+        *self.remote_support.lock_ok() = Some(Arc::downgrade(&remote));
     }
 
     fn set_node_settings(&self, part: &toml::Table) -> io::Result<bool> {
         self.set_from_document(part).map(|()| true)
+    }
+
+    fn run_command(&self, c: &idn_open_protocol::node::command::Command) -> io::Result<()> {
+        // The one handler the trust connection's commands take too (`do_command`).
+        let me = self
+            .me
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| io::Error::other("the Node is stopping"))?;
+        me.do_command(c).map(drop).map_err(io::Error::other)
     }
 }
 
 /// The pushed setting that gives a slot joined on the LAN its link addresses.
 pub(super) const LINK_URLS: &str = "link_urls";
 
+/// The Site Manager's message value carrying this machine's settings over the trust
+/// connection (§N.45): the link's `idn.config` less what the trust connection carries
+/// itself. Taken, not kept as a setting.
+pub(super) const SITE_SETTINGS: &str = "site_settings";
+
 impl NodeCore {
+    /// Hands settings the Site Manager pushed over the trust connection (or `{}`: the
+    /// site's are gone) to the link's modules, as the link's are; `false` while the
+    /// link's modules aren't running.
+    pub(super) fn take_site_settings(&self, cfg: serde_json::Value) -> bool {
+        let f = self.pushed_settings.lock_ok().clone();
+        f.map(|f| f(cfg)).is_some()
+    }
+
     /// Whether a token join may go ahead (asked before the token is used, and again
     /// before its result is kept): not on a machine its site locked (its Site Manager
     /// lets it go), nor on one that runs its site's Site Manager.

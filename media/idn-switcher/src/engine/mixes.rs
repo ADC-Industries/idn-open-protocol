@@ -66,14 +66,15 @@ impl Mixes {
                         tx.send(MixJob::Gpu(f, (m.width, m.height), stamps));
                         continue;
                     }
-                    Composed::Owned(f) => Arc::new(f.into_planes()),
+                    // (In 4:2:2 always: a mix goes to receivers, §S.2a.)
+                    Composed::Owned(f) => Arc::new(f.into_422().into_planes()),
                     // The same picture as last frame: the same planes.
                     Composed::Shared(f) => match self.planes.get(id) {
                         Some((last, p)) if last.upgrade().is_some_and(|l| Arc::ptr_eq(&l, &f)) => {
                             p.clone()
                         }
                         _ => {
-                            let p = Arc::new((*f).clone().into_planes());
+                            let p = Arc::new((*f).clone().into_422().into_planes());
                             self.planes.insert(*id, (Arc::downgrade(&f), p.clone()));
                             p
                         }

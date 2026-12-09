@@ -33,6 +33,90 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [v0.4.10-Beta51] — 2026-12-09 (pre-release)
+
+Crates 0.4.10. Built on v0.4.9-Beta50: the Android display library, HDR tone mapping on
+the GPU, an automatic 4:2:0 compositor in the switcher, and the Site Manager's one API,
+one event log, one update manager and one settings store. Not lab-run: lab 658–679, the
+Windows zip.
+
+### Changed (breaking)
+
+- **Site Manager events (one journal):** every reader (`/api/events`, `/api/stream`,
+  the LAN API's push channel and `/api/v1/events/recent`, the host's `Handle::events`,
+  MQTT `idn/site/events`) reads the same entries. Each carries `msg: "event"`, its own
+  `id` (an id the event came with is now `ref`, a string or a number), `time_ms`, and
+  `type: "event"`, `level`, `text`, `at`. A machine request's kind is `item_type` (it
+  was `type`). A caller below Operator gets a request's payload left out
+  (`payload_hidden: true`) on every reader, the LAN push channel included; an event's
+  `text` is kept. A push channel more than a page behind gets
+  `{"msg": "events_missed", "type": "events_missed"}` before the page.
+  `IDN_EVENTS_KEPT` (100 000) and `IDN_EVENTS_PAGE` (500).
+- **Site Manager API (one operation, both APIs):** `/api/v1` and `/api` answer the same
+  statuses and messages: a missing user, machine or release is 404 on `/api/v1` too;
+  revoke is a command (audited); `/api/v1/audit` takes `?after=&n=`; `/api/users`
+  `password` and `role` are optional; `/api/audit` returns up to `IDN_AUDIT_PAGE`
+  (5000). Rollback and release delete answer 503 (not reached), 504 (no answer in time)
+  and 500 (a failure here) as well as 400 and 404.
+- **Updates:** one manager over the LAN and the link. A machine reached both ways is
+  sent a release on the LAN and an offer held for its link is withdrawn (also after a
+  rollback); a tag-scoped offer reaches it by its link record's tags. The same release
+  offered again while it is being fetched is held anew. Release `platforms` is a list of
+  objects; an offer a machine refuses is listed in `refused`, not a 400.
+- **Settings (one store):** site options, module files and templates live in one
+  `settings` table of the site store (redb or Postgres), machine over tag over site.
+  `PUT/DELETE /api/modules/site/{name}` (new `site` scope); `GET /api/modules` is
+  ordered by scope, then name. Options can't be set at a tag. A template name with a
+  tab or line break is refused, as is an option at an output or input with no name.
+  Folders from before keep no options, module files or templates (no migration):
+  set them again.
+- **Machine commands:** `POST /api/machines/{fp}/identify {"seconds"?}` (operators,
+  1–60 s, default 10) and `POST /api/machines/{fp}/restart {"service"}` (admins), both
+  answer `{}`. `POST /api/machines/{fp}/logs` also reaches machines only on the LAN
+  (answer `via: "lan"|"link"`, `snapshot` on the LAN); a machine's refusal is 400 (was
+  502), not reached 503, no answer in time 504. `/api/v1`'s restart, identify and logs
+  reach machines on the link too. Waits: `IDN_COMMAND_WAIT_S` (5), `IDN_LOGS_WAIT_S`
+  (20).
+- **Library:** `trust::{OptionsStore, OptionsFile}`, `Authority::open_with_options`,
+  `keep_options_in`, `command_node`; `SiteOptions::{from_entries, name_devices}`;
+  `node::command::Command`; `node::report` (one `<idn_node_report>` type);
+  `TrustState::{NAMES, name, from_name}`; `paths::runtime_dir()`; ports
+  `NODE_LOOPBACK_API`, `NODE_LAN_API`, `SITE_MANAGER_HTTP`, `MQTT`,
+  `NODE_MQTT_LOOPBACK`, `MULTICAST`, `is_idn_multicast()`. Moved: the machine link
+  client to `idn_link::machine` (the Node re-exports it), direct links to
+  `idn_link::direct`, the display service's engine to the `idn-display-service` crate,
+  the screen protocol to `idn-display-proto`, the site.media layouts to
+  `idn_open_protocol::link::site_media`. `CompressedVideo` carries
+  `present_at`/`present_site_us` with sync/1.
+- **Codecs:** a receiver that can't take SpeedHQ says `x_idn_codec_use="only"`; where
+  the sender has no hardware encoder for its codecs, a CPU encoder encodes for it
+  (unless the machine is set to the GPU only). `EncoderFactory` gains `cpu_codecs` /
+  `open_cpu`.
+
+### Added
+
+- **Android display library** (`media/idn-android`, Android 14 / API 34 and up): the
+  site agent and the display service on the device, MediaCodec to the app's Surface,
+  AAudio timed to the picture, a Kotlin API (`org.idn.android.IdnDisplay`, AAR asset),
+  joining by code, token or approval, and off site: the site.media viewer through the
+  gateway and direct paths. The Site Manager forwards a machine's display API over the
+  link (`ANY /api/machines/{fp}/display/{*path}`, operators). Guide: docs/ANDROID.md.
+- **HDR on the GPU:** the desktop display tone-maps PQ and HLG pictures on the GPU
+  (1080p 7.3 → 1.6 ms, 2160p 25 → 4.0 ms on a Radeon 680M), CPU-decoded ones too; the
+  CPU's tables are finer. `IDN_DISPLAY_GPU_TONEMAP=0` keeps the CPU.
+- **Switcher 4:2:0 compositor** (§S.2a): with every live input 4:2:0, the compositor
+  works in 4:2:0 and converts up only where an output needs 4:2:2. Command
+  `compositor_chroma {setting: auto|422|420, graphics_422, hold_s}`; state `chroma`
+  `{mode, why, switches, program_out}` and each input's chroma.
+- **Site link:** NDI|HX sound crosses as AAC where the far end takes it.
+
+### Fixed
+
+- Fewer picture and sound conversions (4:2:0 inputs to 4:2:2 by whole rows, I420 in one
+  pass, sound encoded once per way, no filter on matching card rates).
+- Switcher: scenes after a GPU failure, odd-sized GPU pictures, a gone 4:2:2 input
+  holding the compositor in 4:2:2, one wrong-chroma frame when a receiver joins.
+
 ## [v0.4.9-Beta50] — 2026-12-08 (pre-release)
 
 Crates 0.4.9. Built on v0.4.9-Beta48: one internet port per site, direct links between
@@ -94,6 +178,54 @@ lab-run: lab 651–657, the Windows zip.
 - Voice's QUIC on the door honours `idle_timeout_s`.
 - Windows mDNS announces on every network card.
 - Remote-control consent reads the unattended setting once, not on every input.
+
+### Also in this release (left out of the first notes)
+
+- **IEM talkback moved to IDN Voice.** Wire `VERSION` 2: SUBSCRIBE without the mix byte,
+  no TALK packets (`Kind::Talk`, `wire::Talk`, `WANT_TALK`, `TALK_LAST`, `MAX_MIX_ID`
+  gone). `Receiver::talk_*`, `idn_iem_talk_*`, the `"talk"` key, `MAX_TALK_SAMPLES` and
+  `idn iem listen --talk` removed. New `idn_iem::talkback` (feature `talkback`, default)
+  and `idn_iem_talkback_*`. *(breaking)*
+- **the desk's 16 talkback inputs removed.** `IemMix.talkback`, `TALKBACK_INPUTS`, the
+  state's `iem.talkback_inputs`, the mixes' `talkback_input` / `talking`, `who[].talking`,
+  `talkback` in `GET /api/v1/iem` and `input_sources` kind `talkback` are gone. Phones
+  talk into a Voice talkback channel whose source the desk routes. *(breaking)*
+- Voice `talkback` channels. `voice-out`'s `<idn_talkers>` metadata (§E.30). The desk's
+  `input_sources[n].talkers`, with input names showing who is talking.
+  `RouterEvent::Metadata`.
+- Voice latency modes. Site `latency` (`standard` / `low` / `datagram`) and
+  `low_jitter_start_ms`, channel `latency`, `hello` / channel `latency` and `frame_ms`,
+  `talk` `n`, QUIC datagrams, a site-wide `settings` message, `datagrams_dropped`.
+- Voice sign-in with site tokens (`app:voice`, `aud.machine` `*`): `read` is a viewer,
+  `control` keeps the user's own role, and a host-issued name is at most an operator. Site
+  Manager `GET /api/v1/voice` (link `GET /api/voice`), link `POST /api/token`,
+  `host::Handle::voice_info()`.
+- token rules. Host token names are checked (no `key:` / `handset:` / `driver:` prefixes,
+  no Voice suffixes). A re-made user's old tokens are withdrawn. The link `/api/token`
+  never issues `app:site-manager` and caps `exp`. API-person and machine-bound tokens no
+  longer sign in to Voice.
+- Voice's QUIC presents Voice's HTTPS certificate (`link_cert_sha256` = `cert_sha256`).
+  `hello.slots`, `slot`, `rtc_*`, `webrtc` in settings, `IDN_VOICE_UDP` and
+  `IDN_VOICE_PUBLIC` are gone. *(breaking)*
+- idn-voice-client `listen`, `allow_plain`, `Config::from_voice_info`,
+  `Client::channel_id`, `idn_voice_channel_id`, `idn_voice_stats_json`, any microphone
+  rate, re-joined channels. New crate `idn-voice-audio`.
+- Node local API. `POST /enrol` is replaced by `POST /join {token|code}` and `POST
+  /leave`. `GET /status` is the one `NodeStatus` (with `link`, `tags`, `sql`; `version` is
+  now `node_version`). `NodeStatus.link` added. *(breaking)*
+- link stream classes. `open_stream(…, class)` and `serve_streams(name, class, …)` on the
+  Node and the Site Manager, `"class"` in `OP_STREAM`, `?class=` on the streams WebSocket,
+  the yamux priority writer. *(breaking)*
+- library. `library::scan` and `item_path` are removed. `read_catalog`,
+  `Library::set_info` (`idn.library.set`) and `Library::move_item` (`idn.library.move`)
+  are added. Items require `path`, and the catalog `version` is the index's place. IDN
+  Data's library uses the Node's index (lasting ids; `lib_delete` to the trash with
+  `confirm` / `reason`; `lib_move` answers `{id, path}`). *(breaking)*
+- remote-support monitors in the capture's order (Desktop Duplication / xrandr), every
+  monitor listed on Linux, `Monitor.id` added.
+- network video decoding GPU first, by measuring (`idn_open_protocol::choose`).
+  `IDN_GPU_IDCT` replaces `IDN_OBS_IDCT`, `IDN_SWITCHER_IDCT` and `IDN_DISPLAY_IDCT`.
+- `host::Handle::remote_access`, `set_remote_access` and `reach`.
 
 ## [v0.4.9-Beta48] — 2026-12-07 (pre-release)
 

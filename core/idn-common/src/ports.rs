@@ -14,10 +14,11 @@
 //! listing), taken only when free; AES67's (5004, SAP 9875); PTP's 319/320 (fixed by the
 //! standard); MQTT's 1883 for the brokers devices connect to.
 
-/// The IDN Node's panel on this machine (loopback).
-pub const NODE_PANEL: u16 = 29200;
-/// The IDN Node's panel on the network (HTTPS, with its LAN password).
-pub const NODE_LAN_PANEL: u16 = 29201;
+/// The IDN Node's own API on this machine (loopback, plain HTTP, a session from a one-time
+/// token; idn-node.md §N.12.1; no pages). Not the programs' API ([`NODE_API`]).
+pub const NODE_LOOPBACK_API: u16 = 29200;
+/// The same API on the network (HTTPS: its LAN password, or site tokens in a site).
+pub const NODE_LAN_API: u16 = 29201;
 /// The IDN Site Manager's panel (HTTPS).
 pub const SITE_MANAGER: u16 = 29202;
 /// The Site Manager's Voice (HTTPS, `IDN_VOICE_HTTPS`): the API's port plus one. Voice
@@ -27,8 +28,19 @@ pub const SITE_VOICE: u16 = 29203;
 pub const PAIR_LINK: u16 = 29204;
 /// The site's door (UDP): the machine link, Voice's link and site media (idn-nat.md §NAT.6).
 pub const SITE_MANAGER_QUIC: u16 = 29206;
-/// The Node's local API for programs (loopback).
+/// The Node's local API for programs on the machine, with `api.token` (loopback;
+/// idn-node.md §N.46).
 pub const NODE_API: u16 = 29208;
+/// The Site Manager's link component's HTTP port (`IDN_HTTP`, the `/api/…` API, the
+/// WebSocket link, `/voice`): outside IDN's block, where a tunnel or a proxy points
+/// (idn-site-manager.md §SM.11).
+pub const SITE_MANAGER_HTTP: u16 = 8080;
+/// MQTT's own port, the site broker's for devices that connect to it
+/// (idn-site-manager.md §SM.6).
+pub const MQTT: u16 = 1883;
+/// A machine's own MQTT broker, on its loopback only (its link's bridge,
+/// idn-site-manager.md §SM.6.4): beside a broker of the machine's own on 1883.
+pub const NODE_MQTT_LOOPBACK: u16 = 1885;
 /// The switcher's panel and API (loopback).
 pub const SWITCHER: u16 = 29210;
 /// The switcher's panel on the network (HTTPS).
@@ -73,14 +85,31 @@ pub const MCAST_AUDIO: u16 = 29252;
 /// Multicast, the desk's IEM flow for phones (Opus; idn-iem.md §I.5).
 pub const MCAST_IEM: u16 = 29253;
 
+/// The block kept for multicast, one port per kind of stream: the first and the last
+/// (idn-ports.md P.1). The kinds in use are [`MULTICAST`].
+pub const MCAST_FIRST: u16 = 29250;
+/// The last port of the multicast block.
+pub const MCAST_LAST: u16 = 29259;
+
+/// Every multicast port IDN sends on (one per kind of stream): what other multicast on
+/// the network (a network-audio flow) must never use.
+pub const MULTICAST: &[u16] = &[MCAST_PROXY, MCAST_VIDEO, MCAST_AUDIO, MCAST_IEM];
+
+/// Whether `port` is IDN's for multicast: in the block kept for it, or one an application
+/// chose ([`set_multicast_ports`]).
+pub fn is_idn_multicast(port: u16) -> bool {
+    let (proxy, video, audio) = multicast_ports();
+    (MCAST_FIRST..=MCAST_LAST).contains(&port) || [proxy, video, audio].contains(&port)
+}
+
 /// Media ports, one per connection: the first and the last.
 pub const MEDIA_FIRST: u16 = 29300;
 pub const MEDIA_LAST: u16 = 29499;
 
 /// Every service's port (one each).
 pub const SERVICES: &[u16] = &[
-    NODE_PANEL,
-    NODE_LAN_PANEL,
+    NODE_LOOPBACK_API,
+    NODE_LAN_API,
     SITE_MANAGER,
     SITE_VOICE,
     PAIR_LINK,
@@ -240,5 +269,34 @@ mod tests {
         assert_eq!(parse_range("30010 - 30000"), Some((30000, 30010)));
         assert_eq!(parse_range("off"), None);
         assert_eq!(parse_range("29300"), None);
+    }
+
+    /// [`MULTICAST`] names every `MCAST_*` kind (a new one added to it too), each in the
+    /// multicast block.
+    #[test]
+    fn every_multicast_port_is_listed_and_in_its_block() {
+        let src = include_str!("ports.rs");
+        let list = src
+            .split("pub const MULTICAST: &[u16] = &[")
+            .nth(1)
+            .and_then(|l| l.split("];").next())
+            .expect("MULTICAST");
+        let kinds: Vec<&str> = src
+            .lines()
+            .filter_map(|l| l.strip_prefix("pub const MCAST_")?.split(':').next())
+            .filter(|n| !matches!(*n, "FIRST" | "LAST"))
+            .collect();
+        assert!(kinds.len() >= 4, "{kinds:?}");
+        for k in kinds {
+            assert!(
+                list.contains(&format!("MCAST_{k}")),
+                "MCAST_{k} isn't in MULTICAST"
+            );
+        }
+        for p in MULTICAST {
+            assert!((MCAST_FIRST..=MCAST_LAST).contains(p), "{p}");
+            assert!(is_idn_multicast(*p), "{p}");
+        }
+        assert!(!is_idn_multicast(MEDIA_FIRST) && !is_idn_multicast(5004));
     }
 }

@@ -1,10 +1,23 @@
-//! Opening the authority and keeping its state on disk: the CA, the device list, the CRL.
+//! Opening the authority and keeping its state on disk: the CA, the device list, the CRL
+//! (the site's options where [`OptionsStore`](super::super::OptionsStore) keeps them).
 
 use super::*;
 
 impl Authority {
-    /// Opens the authority in `state_dir`, creating the site CA on first use.
+    /// Opens the authority in `state_dir`, creating the site CA on first use. Its
+    /// options are kept in `options.xml` there ([`OptionsFile`](super::super::OptionsFile)).
     pub fn open(cfg: AuthorityConfig) -> io::Result<Self> {
+        let file = super::super::options::OptionsFile(cfg.state_dir.join("options.xml"));
+        Self::open_with_options(cfg, Arc::new(file))
+    }
+
+    /// [`open`](Self::open), the site's options kept in `options` instead of a file of
+    /// its own (an application's store: the IDN Site Manager's one settings store).
+    pub fn open_with_options(
+        cfg: AuthorityConfig,
+        options: Arc<dyn super::super::options::OptionsStore>,
+    ) -> io::Result<Self> {
+        let options_store = options;
         let dir = cfg.state_dir;
         std::fs::create_dir_all(&dir)?;
         let ca = Ca::from_key(KeyFile::load_or_create(&dir.join("ca.key"))?)?;
@@ -41,21 +54,23 @@ impl Authority {
         let relays_text = read_list("relays.txt")?;
         // The site's options likewise: read as none, a revoked API key's "not before" was
         // gone (the key worked again) and the version started over below what machines
-        // hold, so they ignored every change (bug run 4).
-        let options = match read_list("options.xml")? {
-            None => Default::default(),
-            Some(t) => super::super::options::SiteOptions::from_xml(&t).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{}: can't be read", dir.join("options.xml").display()),
-                )
-            })?,
-        };
+        // hold, so they ignored every change (bug run 4). (The store says so: an error.)
+        let mut options = options_store.load()?.unwrap_or_default();
+        let devices = devices_text
+            .as_deref()
+            .map(parse_devices)
+            .unwrap_or_default();
+        // A device scope's name for the operator, from the device's certificate (a store
+        // keeps only the options).
+        options.name_devices(|fp| {
+            devices
+                .iter()
+                .rev()
+                .find(|r: &&Record| r.info.fingerprint == fp)
+                .map(|r| display_name(&r.info.name))
+        });
         let st = State {
-            devices: devices_text
-                .as_deref()
-                .map(parse_devices)
-                .unwrap_or_default(),
+            devices,
             denied: denied_text
                 .map(|t| t.lines().map(str::to_owned).collect())
                 .unwrap_or_default(),
@@ -92,6 +107,7 @@ impl Authority {
             admin_code: Some(new_admin_code()),
             admin_tries: 0,
             options,
+            options_store,
             node_reports: BTreeMap::new(),
             node_results: BTreeMap::new(),
             node_pending: BTreeMap::new(),

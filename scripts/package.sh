@@ -14,6 +14,9 @@
 #   scripts/package.sh --sidecar TAG   also the sidecar image and the napi tarball as
 #                                      release assets (Docker; slow; or IDN_PACKAGE_SIDECAR=1;
 #                                      0/off/false/no: off)
+#   scripts/package.sh --android TAG   also the Android display library (AAR) as a release
+#                                      asset, and its test app in the handoff
+#                                      (scripts/build-android.sh; build-kit/android)
 #
 # Out:
 #   ROOT/handoff/TAG/                  the lab's handoff: the Linux zip's programs (one build,
@@ -30,6 +33,9 @@
 #                                         of the sidecar image, and its image id
 #     adc-industries-idn-site-manager-VER.tgz   (--sidecar) the napi tarball
 #                                         (scripts/build-napi.sh, built for TAG)
+#     idn-android-VER-TAG.aar             (--android) the Android display library
+#                                         (docs/ANDROID.md); its test app
+#                                         idn-android-demo-VER-TAG.apk in the handoff only
 #   The five newest builds are kept in ROOT/Releases; older ones go.
 #   (scripts/release.sh checks them all and prints the upload command.)
 #
@@ -66,14 +72,18 @@ while :; do
     --lab) LAB=linux; shift ;;
     --lab-windows) LAB=windows; shift ;;
     --sidecar) SIDECAR=1; shift ;;
+    --android) ANDROID=1; shift ;;
     *) break ;;
   esac
 done
-TAG="${1:?usage: scripts/package.sh [--lab|--lab-windows] [--sidecar] TAG}"
+TAG="${1:?usage: scripts/package.sh [--lab|--lab-windows] [--sidecar] [--android] TAG}"
 # Letters and digits only: a '-' split the hash lists' names (bug round E, E7-10).
 case "$TAG" in *[!A-Za-z0-9]*|"") echo "TAG: letters and digits only (Alpha67)" >&2; exit 1 ;; esac
 IMPL="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT="$(cd "$IMPL/.." && pwd)"
+# The programs and crates (one list for this script, the Linux builder and prune-target).
+# shellcheck source=programs.sh
+source "$IMPL/scripts/programs.sh"
 VER="$(sed -n 's/^version = "\(.*\)"/\1/p' "$IMPL/core/idn-open-protocol/Cargo.toml" | head -1)"
 VT="$VER-$TAG"
 K="${IDN_KIT:-$ROOT/build-kit/windows}"
@@ -105,7 +115,7 @@ cd "$IMPL"
 # ---- Where an earlier run of this TAG got to
 # (A Windows lab build's own: the same TAG may have a Linux one beside it.)
 STATE="$ROOT/build-kit/package-state/$TAG"; [ "$LAB" = windows ] && STATE="$STATE-windows"
-SOURCE="$(git rev-parse HEAD) $( { git diff HEAD; git status --porcelain --untracked-files=all; } | sha256sum | cut -c1-16) lab=${LAB:-0} sidecar=${SIDECAR:-0}"
+SOURCE="$(git rev-parse HEAD) $( { git diff HEAD; git status --porcelain --untracked-files=all; } | sha256sum | cut -c1-16) lab=${LAB:-0} sidecar=${SIDECAR:-0} android=${ANDROID:-0}"
 if [ -z "${IDN_PACKAGE_FRESH:-}" ] && [ -f "$STATE/source" ] && [ "$(cat "$STATE/source")" = "$SOURCE" ]; then
   IDN_BUILD_DATE="$(cat "$STATE/date")"
   echo "package: taking up $TAG where it stopped (done: $(ls "$STATE/done" 2>/dev/null | tr '\n' ' '))"
@@ -129,10 +139,6 @@ quiet() {
   printf '%s\n' "$out" | sed -n '1,3p'
   grep -q "cargo exit 0" <<<"$out"
 }
-# The programs that draw on the GPU (the switcher, idn-display, idn-codec's capture) turn
-# on the library's `gpu` feature (§E.27), in a cargo run of their own: in one run, cargo
-# gives every program the library with it, and each grew by wgpu's 2 MB for nothing.
-GPU_PROGRAMS=(-p idn-switcher -p idn-display -p idn-ffmpeg --features idn-ffmpeg/gpu,idn-ffmpeg/sound)
 F8=$K/ffmpeg8-dl/ffmpeg-n8.1.3-9-g29e619e767-win64-lgpl-shared-8.1
 
 # ---- Builds
@@ -153,7 +159,7 @@ if [ "$LAB" != linux ] && todo b-windows; then
 # builds with it too (none of these loads FFmpeg).
 FFMPEG_DIR=$K/ffmpeg IDN_OBS_INCLUDE=$K/include IDN_OBS_LIB=$K/dll \
   $CAP pkg-win 12G 8 build --release --target x86_64-pc-windows-gnu \
-  -p idn-node -p idn-site-manager -p idn-obs -p idn-obs-loader -p idn-open-protocol -p idn-ffmpeg -p idn-audio -p idn-mixer -p idn-plugin-host -p idn-audio-plugins -p idn-cli -p idn-asio -p idn-camera-source -p idn-aoip -p idn-release --bins --lib \
+  "${WINDOWS_ARGS[@]}" --bins --lib \
   --features idn-site-manager/postgres 2>&1 \
   | quiet
 # The plugin again for OBS 33, which ships FFmpeg 8.1 (avcodec-62.dll): its headers and
@@ -195,7 +201,7 @@ H="$ROOT/handoff/$TAG"
 [ "$LAB" = windows ] && H="$ROOT/handoff/$TAG-windows"
 if [ "$LAB" != windows ] && todo handoff; then
 rm -rf "$H"; mkdir -p "$H"
-for b in idn idn-node idn-session idn-codec idn-switcher idn-plugin-host idn-display idn-aoip idn-site-manager idn-fake-machine idn-release; do
+for b in "${HANDOFF_PROGRAMS[@]}"; do
   [ -f "$LB/$b" ] && cp "$LB/$b" "$H/"
 done
 # FFmpeg's libraries beside them (the programs look in $ORIGIN/lib too).
@@ -221,8 +227,8 @@ for x in mqtt va_gpu_check mqtt_watch modbus_sim hosted_link; do
   [ -f "$LB/examples/$x" ] && cp "$LB/examples/$x" "$H/"
 done
 cp $K/h264/uhd.h264 $K/h264/uhd_1slice.h264 $K/h264/uhd.mp4 "$H/"
-for c in idn-node idn-site-manager idn-obs idn-audio idn-switcher idn-mixer; do
-  [ -f media/$c/README.md ] && cp media/$c/README.md "$H/$c-README.md"
+for c in "${README_CRATES[@]}"; do
+  [ -f "media/$c/README.md" ] && cp "media/$c/README.md" "$H/$c-README.md"
 done
 cp notes/LAB-TESTS.md docs/WINDOWS-COMPONENTS.md docs/LINUX-COMPONENTS.md "$H/"
 cp installer/linux/idn-site-manager.service installer/linux/idn-site-manager.env "$H/"
@@ -255,8 +261,8 @@ licences() { # DIR
   echo "$LINE" > "$1/BUILD.txt"
   mkdir -p "$1/docs"
   cp docs/WINDOWS-COMPONENTS.md docs/LINUX-COMPONENTS.md "$1/docs/"
-  for c in idn-node idn-site-manager idn-obs idn-audio idn-asio idn-switcher idn-mixer idn-display; do
-    [ -f media/$c/README.md ] && cp media/$c/README.md "$1/docs/$c-README.md"
+  for c in "${README_CRATES[@]}"; do
+    [ -f "media/$c/README.md" ] && cp "media/$c/README.md" "$1/docs/$c-README.md"
   done
 }
 # Debug symbols kept apart: each file's into SYMS as NAME.debug, the file stripped and
@@ -283,9 +289,14 @@ mkdir -p "$B"
 # The kit's third-party files (DXC, the virtual drivers) as pinned (F2-8).
 (cd "$K" && grep -v '^#' "$IMPL/scripts/windows-kit.sha256" | sha256sum -c --quiet) \
   || { echo "a kit file isn't the pinned one (scripts/windows-kit.sha256)" >&2; exit 1; }
-cp $W/idn-node.exe $W/idn.exe $W/idn-plugin-host.exe $W/idn-display.exe $W/idn-aoip.exe \
-  $W/idn-site-manager.exe $W/idn-release.exe $W/idn_asio.dll $W/idn_camera.dll "$B/"
-cp $W8/idn-session.exe $W8/idn-codec.exe $W8/idn-switcher.exe "$B/"
+# Each program from its build: FFmpeg 8.1's or the main one.
+for b in "${PROGRAMS[@]}"; do
+  case " ${WINDOWS_FFMPEG8_PROGRAMS[*]} " in
+    *" $b "*) cp "$W8/$b.exe" "$B/" ;;
+    *) cp "$W/$b.exe" "$B/" ;;
+  esac
+done
+cp $W/idn_asio.dll $W/idn_camera.dll "$B/"
 # Direct3D 12's shader compiler: Microsoft's DXC (LLVM/NCSA licence; release v1.9.2609 in
 # the kit), loaded by wgpu from beside the programs. Without it wgpu takes the old FXC,
 # which couldn't compile the SpeedHQ encoder. Not dxil.dll: wgpu's DXC doesn't need it.
@@ -347,7 +358,7 @@ LD="$STAGE/$LN"
 rm -rf "$LD" "$STAGE/$LN-symbols"
 mkdir -p "$LD/bin" "$LD/lib" "$LD/plugins/clap" "$LD/plugins/vst3/IDN.vst3/Contents/x86_64-linux" \
   "$LD/plugins/cwASIO" "$LD/share"
-for b in idn idn-node idn-session idn-codec idn-switcher idn-plugin-host idn-display idn-aoip idn-site-manager idn-release; do
+for b in "${PROGRAMS[@]}"; do
   install -m 755 "$LB/$b" "$LD/bin/$b"
 done
 # FFmpeg's libraries the programs load, under their sonames (the programs' run path is
@@ -399,6 +410,19 @@ if [ -n "$SIDECAR" ]; then
   [ "$(tar -xzOf "$NAPI" package/BUILD.txt 2>/dev/null)" = "$TAG" ] \
     || { echo "package: $NAPI isn't build $TAG" >&2; exit 1; }
   cp "$NAPI" "$OUT/"
+fi
+# The Android display library (AAR) and its test app (the lab's, in the handoff).
+if [ -n "${ANDROID:-}" ] && todo android; then
+  ANDROID_OUT="$STAGE/android" IDN_BUILD="$TAG" IDN_HEAVY_LOCK_HELD=1 scripts/build-android.sh \
+    | grep -E "^build-android: /|error" || true
+  AV="$(sed -n 's/^version = "\(.*\)"/\1/p' media/idn-android/Cargo.toml | head -1)"
+  [ -f "$STAGE/android/idn-android-$AV.aar" ] || { echo "package: no AAR built" >&2; exit 1; }
+  cp "$STAGE/android/idn-android-$AV.aar" "$OUT/idn-android-$VT.aar"
+  if [ -d "$H" ]; then
+    cp "$STAGE/android/idn-android-demo-$AV.apk" "$H/idn-android-demo-$VT.apk"
+    (cd "$H" && sha256sum idn-android-demo-$VT.apk >> SHA256SUMS)
+  fi
+  done_step android
 fi
 (cd "$OUT" && sha256sum -- * | grep -v ' SHA256SUMS$' > SHA256SUMS)
 rm -rf "$STAGE"

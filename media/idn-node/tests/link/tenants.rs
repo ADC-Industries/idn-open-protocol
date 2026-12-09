@@ -119,6 +119,8 @@ fn node(d: &Path, name: &str) -> LinkClient {
         name: name.into(),
         version: "test".into(),
         sites: None,
+        settings: None,
+        carrier: None,
     })
     .unwrap()
 }

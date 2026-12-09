@@ -47,6 +47,26 @@ impl<K: KeyCodec + ?Sized, V: Codec + ?Sized> AnyTable for Table<K, V> {
     }
 }
 
+/// A table a program no longer has, left in files from before (a redb file lists every
+/// table it ever made): known to [`copy_tables`] and [`move_from_redb`], so neither
+/// refuses the file, and never copied (its rows aren't the program's any more).
+#[derive(Debug, Clone, Copy)]
+pub struct Retired(pub &'static str);
+
+impl AnyTable for Retired {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    fn copy(&self, _: &Read<'_>, _: &Store, _: usize) -> io::Result<u64> {
+        Ok(0)
+    }
+
+    fn rows(&self, _: &Read<'_>) -> io::Result<u64> {
+        Ok(0)
+    }
+}
+
 /// Moves a redb file a program kept before into `to`, a Postgres store, at the program's
 /// start (idn-store.md §ST.4 "Moving in"): done when `to` has no rows in any of `tables`
 /// and was never moved into; every table copied as [`copy_tables`] copies them. Returns
@@ -57,7 +77,11 @@ impl<K: KeyCodec + ?Sized, V: Codec + ?Sized> AnyTable for Table<K, V> {
 /// (`site.redb.moved`), so a schema dropped and made again, or a backup from before the
 /// move put back, never takes in its old rows unseen; a rename that fails is logged (the
 /// mark still keeps the move from happening twice).
-pub fn move_from_redb(to: &Store, file: &Path, tables: &[&dyn AnyTable]) -> io::Result<Option<u64>> {
+pub fn move_from_redb(
+    to: &Store,
+    file: &Path,
+    tables: &[&dyn AnyTable],
+) -> io::Result<Option<u64>> {
     if !to.is_postgres() || !file.exists() {
         return Ok(None);
     }
@@ -138,7 +162,10 @@ pub fn copy_tables(
 /// is an error.
 fn known_tables(from: &Read<'_>, tables: &[&dyn AnyTable]) -> io::Result<Vec<String>> {
     let names = from.tables()?;
-    if let Some(other) = names.iter().find(|n| !tables.iter().any(|t| t.name() == *n)) {
+    if let Some(other) = names
+        .iter()
+        .find(|n| !tables.iter().any(|t| t.name() == *n))
+    {
         return Err(idn_common::err::other(format!(
             "the copy doesn't know the table {other:?}: add it to the list of tables"
         )));
@@ -321,6 +348,26 @@ mod tests {
         assert!(!made.iter().any(|n| n == "nums"), "{made:?}");
     }
 
+    /// A table the program retired, still in an old file: known, so the copy goes on,
+    /// and not copied.
+    #[test]
+    fn a_retired_table_is_left_out() {
+        let d = TempDir::new("store-snap-retired");
+        let a = Store::open_redb(&d.join("a.redb")).unwrap();
+        a.write(|w| {
+            w.insert(NUMS, &1, &[1u8][..])?;
+            w.insert(NAMES, "x", &1)
+        })
+        .unwrap();
+        let b = Store::open_redb(&d.join("b.redb")).unwrap();
+        let rows = a
+            .read(|r| copy_tables(r, &b, &[&NUMS, &Retired("names")], 10))
+            .unwrap();
+        assert_eq!(rows, 1);
+        let made = b.read(|r| r.tables()).unwrap();
+        assert!(!made.iter().any(|n| n == "names"), "{made:?}");
+    }
+
     #[test]
     fn an_open_database_is_not_closed() {
         let d = TempDir::new("store-snap-closed");
@@ -367,11 +414,10 @@ mod tests {
         let to = d.join("to");
         std::fs::create_dir(&to).unwrap();
         assert!(is_empty_dir(&to).unwrap());
-        let (files, bytes) =
-            copy_dir(&from, &to, &|n: &str, depth: usize| {
-                n == "skip.me" || (depth > 0 && n == "a")
-            })
-            .unwrap();
+        let (files, bytes) = copy_dir(&from, &to, &|n: &str, depth: usize| {
+            n == "skip.me" || (depth > 0 && n == "a")
+        })
+        .unwrap();
         assert_eq!((files, bytes), (2, 5));
         assert!(to.join("sub/b").exists() && !to.join("sub/a").exists());
         assert!(!is_empty_dir(&to).unwrap());

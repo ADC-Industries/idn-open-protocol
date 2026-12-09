@@ -115,6 +115,8 @@ fn node(d: &Path) -> LinkClient {
         name: "BATCH-PC".into(),
         version: "test".into(),
         sites: None,
+        settings: None,
+        carrier: None,
     })
     .unwrap()
 }

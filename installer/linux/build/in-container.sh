@@ -4,6 +4,9 @@
 # The programs look for FFmpeg beside them first ($ORIGIN/../lib).
 set -euo pipefail
 cd /src
+# The programs and crates (one list with scripts/package.sh).
+# shellcheck source=../../../scripts/programs.sh
+source /src/scripts/programs.sh
 export FFMPEG_DIR=/ffmpeg Vulkan_INCLUDE_DIR=/vulkan-include
 export CARGO_TARGET_DIR=/target IDN_BUILD="$IDN_BUILD" IDN_BUILD_DATE="$IDN_BUILD_DATE"
 # DT_RPATH, not RUNPATH (--disable-new-dtags): RUNPATH serves only a program's own
@@ -15,9 +18,8 @@ export RUSTFLAGS="-C link-arg=-Wl,-rpath,\$ORIGIN/../lib:\$ORIGIN/lib -C link-ar
 # Not here: the OBS plugin (it links each system's own OBS and FFmpeg).
 # The Site Manager (and the Node that runs one) with the Postgres store (idn-store.md
 # §ST.10): a site may keep it in an application's database.
-REST=(--workspace --exclude idn-switcher --exclude idn-display --exclude idn-ffmpeg
-  --exclude idn-obs --exclude idn-obs-loader --features idn-site-manager/postgres)
-GPU=(-p idn-switcher -p idn-display -p idn-ffmpeg --features idn-ffmpeg/gpu,idn-ffmpeg/sound)
+REST=(--workspace "${GPU_EXCLUDES[@]}" "${OBS_EXCLUDES[@]}" --features idn-site-manager/postgres)
+GPU=("${GPU_ARGS[@]}")
 cargo build --locked --release "${REST[@]}"
 cargo build --locked --release "${GPU[@]}"
 # The lab's tools (the handoff), with the same packages and features as above, so only
@@ -44,8 +46,7 @@ printf '%s\n' 'libavcodec 62 idn' 'libavformat 62 idn' 'libavutil 60 idn' \
   'libswscale 9 idn' 'libswresample 6 idn' > debian/shlibs.local
 R=/target/release
 # idn-release brings libpcsclite1 (its YubiKey over PC/SC).
-dpkg-shlibdeps -O -xidn -l/ffmpeg/lib $R/idn $R/idn-node $R/idn-session $R/idn-codec \
-  $R/idn-switcher $R/idn-plugin-host $R/idn-display $R/idn-aoip $R/idn-site-manager \
-  $R/idn-release $R/libidn_audio_plugins.so $R/libidn_asio.so 2>/target/work/shlibdeps.log \
+dpkg-shlibdeps -O -xidn -l/ffmpeg/lib "${PROGRAMS[@]/#/$R/}" \
+  $R/libidn_audio_plugins.so $R/libidn_asio.so 2>/target/work/shlibdeps.log \
   | sed 's/^shlibs:Depends=//' > $R/DEPENDS.txt || { cat /target/work/shlibdeps.log; exit 1; }
 echo "DEPENDS.txt: $(cat $R/DEPENDS.txt)"

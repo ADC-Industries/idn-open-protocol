@@ -896,7 +896,6 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
         .clone()
         .map(|c| crate::netaudio::NetAudio::new(c, bs, outputs));
     let mut net_scratch = vec![0f32; bs];
-    let mut interleaved = vec![0f32; bs * n];
     let mut planar = vec![vec![0f32; bs]; n];
     let mut out = vec![vec![0f32; bs]; outputs];
     // The outputs leave the clock thread: a block handed to the output thread, which feeds
@@ -1031,12 +1030,8 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
             }
             l.1 = l.1.max(late);
         }
-        input.fill(&mut interleaved);
-        for (i, frame) in interleaved.chunks_exact(n).enumerate() {
-            for (c, &v) in frame.iter().enumerate() {
-                planar[c][i] = v;
-            }
-        }
+        // Summed straight into the channels' buffers (not interleaved to be split).
+        input.fill_planar(&mut planar);
         // The network's block from the device's rings, onto its channels (and where this
         // block's outputs go, below).
         let net_tick = net.as_mut().and_then(|na| {

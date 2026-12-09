@@ -145,6 +145,12 @@ pub enum SlideAction {
 /// gives one (FFmpeg's picture decoders); the engine reads no files itself.
 pub type PictureLoader = Arc<dyn Fn(&str) -> Result<Frame, String> + Send + Sync>;
 
+/// Reads a picture file for titles (a logo) as RGBA, drawn with the title's other
+/// graphics as it is. Without one, titles' pictures come from the [`PictureLoader`] and
+/// are turned into RGBA once.
+pub type TitlePictureLoader =
+    Arc<dyn Fn(&str) -> Result<crate::title::Picture, String> + Send + Sync>;
+
 /// The stream's sound (§S.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioSource {

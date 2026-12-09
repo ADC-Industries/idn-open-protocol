@@ -5,19 +5,20 @@
 //! an address that answers, directly or by hole punching (idn-link.md §L.4.4), and falls back to the
 //! WebSocket when that QUIC link is lost.
 //!
-//! The site is the Node's active remembered site (§N.43, [`crate::link::sites`]): the link
+//! The site is the Node's active remembered site (§N.43, [`crate::machine::sites`]): the link
 //! uses the Node's one key and the slot's certificates, follows the active site as it
 //! changes (a switch, a join, a leave), and has one outbox for the machine, emptied when
 //! the active site changes to another (what waits was for the site it was queued under;
 //! what is queued while no site is active waits for the next one).
 
-use idn_link::punch::{self, LinkTimings, Offer, Retry};
-use idn_link::store::Outbox;
-use idn_link::transport::{self, Link};
-use idn_link::wire::{self, Item};
+use crate::machine::sites::{Joined, LinkSite, SiteStore};
+use crate::punch::{self, LinkTimings, Offer, Retry};
+use crate::store::Outbox;
+use crate::transport::{self, Link};
+use crate::wire::{self, Item};
 use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
-use crate::link::sites::{Joined, LinkSite, SiteStore};
+use idn_open_protocol::trust::SiteOptions;
 use idn_open_protocol::trust::pki::DeviceCreds;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -36,7 +37,7 @@ const BATCH_BYTES: usize = 4 << 20;
 /// was 30 s, under an action's own 60 s and SQL's 40 s (deep bug run 2026-11-09).
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(55);
 /// A screen session's start (`remote.screen.start`): the person at the machine may be
-/// asked first ([`crate::link::remote::ASK_WAIT`]), then the capture opens.
+/// asked first ((the Node's remote-support ask wait)), then the capture opens.
 pub const SCREEN_START_TIMEOUT: Duration = Duration::from_secs(80);
 /// How often the active site is looked at (a switch, join or leave made elsewhere).
 const SITE_LOOK: Duration = Duration::from_secs(2);
@@ -97,7 +98,7 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
 #[derive(Clone)]
 pub struct LinkConfig {
     /// The Node's state folder: the outbox is kept there (and, with no `sites`, the key
-    /// and the site's slot, [`crate::link::sites::Standalone`]).
+    /// and the site's slot, [`crate::machine::sites::Standalone`]).
     pub state_dir: PathBuf,
     /// The machine's own name: offered at joining and its name on the link (its record
     /// at the Site Manager takes it at each hello); a token's name is only the
@@ -108,6 +109,28 @@ pub struct LinkConfig {
     /// The Node's remembered sites (its core, in the service); `None`: a link client with
     /// no Node around it, its site kept in `state_dir`.
     pub sites: Option<Arc<dyn SiteStore>>,
+    /// The machine's own settings (`[outbox]`, `[files]`, `[mqtt]`: the Node's merged
+    /// files); `None`: `node.toml` in `state_dir`, if there is one.
+    pub settings: Option<crate::config::Settings>,
+    /// The product carrying this software (its update source), reported in each hello:
+    /// asked at each, as a carrier may be set or removed while the machine runs.
+    pub carrier: Option<Carrier>,
+}
+
+/// The carrying product, asked at each hello ([`LinkConfig::carrier`]).
+pub type Carrier = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// A standalone machine's settings: its `node.toml`, if any (unreadable: the defaults,
+/// logged).
+fn own_settings(state: &std::path::Path) -> crate::config::Settings {
+    let path = state.join("node.toml");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => toml::from_str(&text).unwrap_or_else(|e| {
+            idn_open_protocol::log::log(&format!("link: {}: {e}", path.display()));
+            Default::default()
+        }),
+        Err(_) => Default::default(),
+    }
 }
 
 impl std::fmt::Debug for LinkConfig {
@@ -124,7 +147,9 @@ impl std::fmt::Debug for LinkConfig {
 /// A request from the Site Manager (a command from the application server) for the
 /// machine's program; answer it with [`Command::answer`] within [`ANSWER_TIMEOUT`].
 pub struct Command {
+    /// The command's type (`display.feed`, `sql.query` …).
     pub kind: String,
+    /// Its payload, as the application sent it.
     pub payload: Vec<u8>,
     /// The item's id (hex), unique per command.
     pub id: String,
@@ -159,15 +184,18 @@ impl Command {
 }
 
 /// A value for [`LinkClient::send_values`] (idn-link.md §L.6.2), shared with the Site Manager.
-pub use idn_link::Value;
+pub use crate::Value;
 
 /// What the link is doing, for the local API.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Status {
+    /// The machine holds a site's certificate.
     pub enrolled: bool,
+    /// The machine's name on the link.
     pub name: String,
     /// The site CA's fingerprint.
     pub site: Option<String>,
+    /// The link is up.
     pub connected: bool,
     /// `quic` or `websocket`.
     pub transport: Option<&'static str>,
@@ -176,13 +204,17 @@ pub struct Status {
     /// Why the last attempt to move to QUIC failed, or why the QUIC link it moved to
     /// ended (`hole punching failed: symmetric NAT …`).
     pub quic_error: Option<String>,
+    /// The Site Manager's address the link is on.
     pub address: Option<String>,
     /// Items waiting in the outbox, and dropped over its limits.
     pub queued: u64,
+    /// Items dropped over the outbox's limit.
     pub dropped: u64,
     /// The outbox's size and its limit, in bytes (the only limit: never by age).
     pub queued_bytes: u64,
+    /// The outbox's limit, in bytes.
     pub limit_bytes: u64,
+    /// Why the last connection attempt failed, if it did.
     pub last_error: Option<String>,
 }
 
@@ -223,6 +255,9 @@ struct Shared {
     /// The Site Manager's latest settings for this machine (idn-node.md §N.44), and who wants them.
     config: Mutex<serde_json::Value>,
     on_config: Mutex<Option<OnConfig>>,
+    /// What the site's tokens are checked with, from its settings' `options`
+    /// (idn-link.md §L.4.8): for a machine with no trust connection to the site.
+    keys: Mutex<Option<idn_open_protocol::web::SiteKeys>>,
     /// Held while the settings are handed to `on_config` and while a site change clears
     /// them for `on_site`: one at a time, so a late hand-over of the last site's settings
     /// can't follow the change and put them back.
@@ -238,9 +273,9 @@ struct Shared {
     /// Held while a batch is on its way: a move to QUIC waits for its answer.
     sending: tokio::sync::Mutex<()>,
     /// Live streams over the link (idn-link.md §L.9.3).
-    streams: crate::link::streams::Streams,
+    streams: crate::machine::streams::Streams,
     /// Large files over the link (idn-link.md §L.9.2).
-    files: Arc<crate::link::files::NodeFiles>,
+    files: Arc<crate::machine::files::NodeFiles>,
     /// The address the link in use was reached at (a QUIC link a WebSocket link moved
     /// to: the WebSocket's); kept beside the Site Manager's new list (idn-link.md §L.4.5).
     url_now: Mutex<Option<String>>,
@@ -281,10 +316,13 @@ impl LinkClient {
         std::fs::create_dir_all(&cfg.state_dir)?;
         let sites: Arc<dyn SiteStore> = match &cfg.sites {
             Some(s) => s.clone(),
-            None => Arc::new(crate::link::sites::Standalone::open(&cfg.state_dir)?),
+            None => Arc::new(crate::machine::sites::Standalone::open(&cfg.state_dir)?),
         };
         let mut outbox = Outbox::open(&cfg.state_dir.join("outbox.redb"))?;
-        let settings = crate::link::modules::load(&cfg.state_dir).settings;
+        let settings = cfg
+            .settings
+            .clone()
+            .unwrap_or_else(|| own_settings(&cfg.state_dir));
         // The machine's own limit (`[outbox] max_mb` in node.toml), at least 16 MB.
         if let Some(mb) = settings.outbox.and_then(|o| o.max_mb) {
             outbox.max_bytes = mb.max(16) << 20;
@@ -295,7 +333,7 @@ impl LinkClient {
         let downlink_expected = settings.mqtt.is_some_and(|m| m.enabled);
         let site = linked(sites.active());
         let (tx, rx) = mpsc::channel(64);
-        let files = Arc::new(crate::link::files::NodeFiles::new(
+        let files = Arc::new(crate::machine::files::NodeFiles::new(
             &cfg.state_dir,
             settings.files.as_ref(),
         ));
@@ -327,6 +365,7 @@ impl LinkClient {
             running: Mutex::new(HashMap::new()),
             config: Mutex::new(serde_json::Value::Null),
             on_config: Mutex::new(None),
+            keys: Mutex::new(None),
             config_one: Mutex::new(()),
             on_site: Mutex::new(None),
             offer: tokio::sync::watch::channel(None).0,
@@ -343,15 +382,18 @@ impl LinkClient {
         // Copies in `files/out/` no offer in the outbox is for (the Node stopped between
         // keeping one and queueing its offer, or before deleting it once dropped).
         node.0.files.sweep_out(|| {
-            node.0
-                .outbox
-                .items_of(wire::OP_FILE)
-                .map(|v| v.iter().filter_map(crate::link::files::offer_id).collect())
+            node.0.outbox.items_of(wire::OP_FILE).map(|v| {
+                v.iter()
+                    .filter_map(crate::machine::files::offer_id)
+                    .collect()
+            })
         });
         // The Site Manager's file offers fetched while the client lives.
         {
             let weak = Arc::downgrade(&node.0);
-            runtime().spawn(crate::link::files::run(move || weak.upgrade().map(LinkClient)));
+            runtime().spawn(crate::machine::files::run(move || {
+                weak.upgrade().map(LinkClient)
+            }));
         }
         // Leaving the active site (however it is left): its Site Manager told first.
         {
@@ -369,7 +411,7 @@ impl LinkClient {
                 let shared = weak.upgrade()?;
                 let slot = shared.site.lock_ok().as_ref().map(|s| s.slot.clone())?;
                 let st = shared.status.lock_ok();
-                Some(crate::link::sites::LinkNow {
+                Some(crate::machine::sites::LinkNow {
                     slot,
                     connected: st.connected,
                     transport: st.transport,
@@ -420,7 +462,8 @@ impl LinkClient {
             // A newer revocation list or new addresses: kept for the next connections,
             // the link as it is.
             if changed
-                || cur.as_ref().map(|s| (&s.crl, &s.urls)) != now.as_ref().map(|s| (&s.crl, &s.urls))
+                || cur.as_ref().map(|s| (&s.crl, &s.urls))
+                    != now.as_ref().map(|s| (&s.crl, &s.urls))
             {
                 *cur = now.clone();
             }
@@ -440,7 +483,11 @@ impl LinkClient {
             st.last_error = None;
         }
         idn_open_protocol::log::log(&match &now {
-            Some(s) => format!("link: the active site is {} ({})", s.slot, s.urls.join(", ")),
+            Some(s) => format!(
+                "link: the active site is {} ({})",
+                s.slot,
+                s.urls.join(", ")
+            ),
             None => "link: no active site with link addresses: the link is off".to_owned(),
         });
         self.follow_outbox(now.as_ref());
@@ -450,6 +497,7 @@ impl LinkClient {
         {
             let _one = self.0.config_one.lock_ok();
             *self.0.config.lock_ok() = serde_json::Value::Null;
+            *self.0.keys.lock_ok() = None;
             let f = self.0.on_site.lock_ok().clone();
             if let Some(f) = f {
                 f();
@@ -461,7 +509,11 @@ impl LinkClient {
 
     /// Whether `site` is still the active site's link (a session started for it).
     fn still_site(&self, site: &LinkSite) -> bool {
-        self.0.site.lock_ok().as_ref().is_some_and(|s| s.same_link(site))
+        self.0
+            .site
+            .lock_ok()
+            .as_ref()
+            .is_some_and(|s| s.same_link(site))
     }
 
     /// The outbox is the active site's: when the site its items were queued under (noted
@@ -469,7 +521,7 @@ impl LinkClient {
     /// no site was active go to the next one.
     fn follow_outbox(&self, site: Option<&LinkSite>) {
         let id = site
-            .and_then(|s| crate::link::sites::ca_id(&s.ca))
+            .and_then(|s| crate::machine::sites::ca_id(&s.ca))
             .unwrap_or_default();
         let path = self.0.cfg.state_dir.join(OUTBOX_SITE);
         let was = std::fs::read_to_string(&path)
@@ -515,7 +567,7 @@ impl LinkClient {
     /// Joins the site a token names (idn-site-manager.md §SM.4.4): kept as a remembered site of the Node and made
     /// the active one (§N.43; the site active before stays remembered).
     pub fn enrol(&self, token_text: &str) -> io::Result<Status> {
-        let token = idn_link::token::Token::decode(token_text)?;
+        let token = crate::token::Token::decode(token_text)?;
         // Refused here, before the token is used (it is single use): a join the Node
         // would refuse after (a machine its site locked, one running its Site Manager, one
         // with no room for another site).
@@ -527,9 +579,9 @@ impl LinkClient {
         Ok(self.status())
     }
 
-    async fn join(&self, token: &idn_link::token::Token) -> io::Result<Joined> {
+    async fn join(&self, token: &crate::token::Token) -> io::Result<Joined> {
         let seen = Arc::new(Mutex::new(None));
-        let tls = idn_link::tls::join_config(token.ca_fingerprint, seen.clone())?;
+        let tls = crate::tls::join_config(token.ca_fingerprint, seen.clone())?;
         let link = connect_any(&token.urls, tls).await?;
         let (mut s, mut r) = link.open().await?;
         let spki = self.0.sites.key().spki();
@@ -562,7 +614,7 @@ impl LinkClient {
         let field = |k: &str| a.get(k).and_then(|v| v.as_str()).unwrap_or("").to_owned();
         // The Site Manager proves it knows the token too.
         let theirs = unb64(&field("mac"))?;
-        if !idn_link::token::same(&theirs, &token.mac("authority", &spki, &ca_spki)) {
+        if !crate::token::same(&theirs, &token.mac("authority", &spki, &ca_spki)) {
             return Err(err("the Site Manager's proof didn't match the token"));
         }
         let cert = unb64(&field("cert"))?;
@@ -622,7 +674,10 @@ impl LinkClient {
             Ok(Ok((wire::ST_OK, _))) => "told".to_owned(),
             Ok(Ok((st, p))) => format!(
                 "it answered {st} ({})",
-                String::from_utf8_lossy(&p).chars().take(200).collect::<String>()
+                String::from_utf8_lossy(&p)
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
             ),
             Ok(Err(e)) => format!("not told: {e}"),
             Err(_) => "no answer in time".to_owned(),
@@ -672,9 +727,51 @@ impl LinkClient {
         *self.0.on_config.lock_ok() = Some(f);
     }
 
+    /// Settings the active site's Site Manager pushed another way (the machine's LAN
+    /// trust connection: `site_settings`, idn-node.md §N.45): the same settings as its
+    /// link's (`modules`, `remote_unattended`; no revocation list, addresses or options:
+    /// the trust connection carries those itself), handed to whoever wants them on a
+    /// change, as the link's are. `{}`: the site's are gone (the machine left it).
+    pub fn take_settings(&self, settings: serde_json::Value) {
+        let changed = {
+            let mut c = self.0.config.lock_ok();
+            let changed = *c != settings;
+            *c = settings;
+            changed
+        };
+        if changed {
+            self.hand_over_config();
+        }
+    }
+
+    /// Hands the latest settings to `on_config`, if set.
+    fn hand_over_config(&self) {
+        let Some(f) = self.0.on_config.lock_ok().clone() else {
+            return;
+        };
+        // On a thread of its own, the latest settings, one at a time: a reload restarts
+        // modules and waits for the outbox's disk, and ran on one of the link's two
+        // runtime threads (bug run 2026-11-25).
+        let me = self.0.clone();
+        let _ = std::thread::Builder::new()
+            .name("idn-config".into())
+            .spawn(move || {
+                let _one = me.config_one.lock_ok();
+                let latest = me.config.lock_ok().clone();
+                f(&latest);
+            });
+    }
+
     /// The Site Manager's latest settings for this machine.
     pub fn site_config(&self) -> serde_json::Value {
         self.0.config.lock_ok().clone()
+    }
+
+    /// What the site's tokens are checked with, as its link last said (the CA, the site,
+    /// this machine, the site's options): for a machine with no trust connection to the
+    /// site, e.g. one joined by token from elsewhere. `None` until the first settings come.
+    pub fn site_keys(&self) -> Option<idn_open_protocol::web::SiteKeys> {
+        self.0.keys.lock_ok().clone()
     }
 
     /// The machine's name the link runs with (its hello's): its own, set at the start.
@@ -683,12 +780,12 @@ impl LinkClient {
     }
 
     /// The link's live streams: the cap, the services (idn-link.md §L.9.3).
-    pub fn streams(&self) -> &crate::link::streams::Streams {
+    pub fn streams(&self) -> &crate::machine::streams::Streams {
         &self.0.streams
     }
 
     /// Large files over the link (idn-link.md §L.9.2): offered, received, kept.
-    pub fn files(&self) -> &Arc<crate::link::files::NodeFiles> {
+    pub fn files(&self) -> &Arc<crate::machine::files::NodeFiles> {
         &self.0.files
     }
 
@@ -864,6 +961,7 @@ impl LinkClient {
         self.0.commands_rx.lock_ok().take()
     }
 
+    /// What the link is doing now.
     pub fn status(&self) -> Status {
         let mut s = self.0.status.lock_ok().clone();
         s.queued = self.0.outbox.len().unwrap_or(0);
@@ -925,7 +1023,7 @@ impl LinkClient {
                 }
                 None => {
                     let tls =
-                        idn_link::tls::client_config(&creds).unwrap_or_else(|_| unreachable_cfg());
+                        crate::tls::client_config(&creds).unwrap_or_else(|_| unreachable_cfg());
                     // Every address in turn can take minutes (a dead one costs 2 s for
                     // QUIC, 10 s for a WebSocket): a site change or a stop cuts it short.
                     let r = tokio::select! {
@@ -1003,7 +1101,7 @@ impl LinkClient {
     }
 
     fn creds(&self, site: &LinkSite) -> io::Result<Arc<DeviceCreds>> {
-        idn_link::tls::creds(
+        crate::tls::creds(
             self.0.sites.key().clone(),
             site.cert.clone(),
             site.ca.clone(),
@@ -1034,7 +1132,7 @@ impl LinkClient {
             "quic_error": self.0.status.lock_ok().quic_error.clone().filter(|_| on_ws),
             // The application carrying IDN here: the Site Manager offers its releases only
             // (idn-site-manager.md §SM.9; a change while linked follows as `node/carrier`).
-            "carrier": crate::update::managed_by(&self.0.cfg.state_dir).map(|m| m.product),
+            "carrier": self.0.cfg.carrier.as_ref().and_then(|f| f()),
         });
         let r = async {
             let (mut s, mut r) = link.open().await?;
@@ -1056,7 +1154,7 @@ impl LinkClient {
             return ("the active site changed".to_owned(), None);
         }
         match r {
-            Ok((wire::ST_OK, cfg)) => self.apply_config(&cfg, creds, site),
+            Ok((wire::ST_OK, cfg)) => self.apply_config(&cfg, creds, site, true),
             Ok((_, why)) => {
                 link.close("refused");
                 return (format!("refused: {}", String::from_utf8_lossy(&why)), None);
@@ -1116,7 +1214,7 @@ impl LinkClient {
                 let max = quic_retry_max();
                 for n in 0u32.. {
                     tokio::time::sleep(quic_recheck_wait(n, max)).await;
-                    let Ok(cfg) = idn_link::tls::client_config(&creds2) else { continue };
+                    let Ok(cfg) = crate::tls::client_config(&creds2) else { continue };
                     if let Ok(Ok(l)) = tokio::time::timeout(QUIC_FIRST, transport::connect_quic(&u[6..], cfg)).await {
                         l.close("probe");
                         return;
@@ -1184,15 +1282,12 @@ impl LinkClient {
                         "link: the link moved to QUIC ({via}, {})",
                         q.remote
                     ));
-                    let _ = tokio::time::timeout(Duration::from_secs(10), self.0.sending.lock())
-                        .await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(10), self.0.sending.lock()).await;
                     return (q, via);
                 }
                 Err(why) => {
-                    self.0
-                        .retry
-                        .lock_ok()
-                        .failed(std::time::Instant::now());
+                    self.0.retry.lock_ok().failed(std::time::Instant::now());
                     self.0.status.lock_ok().quic_error = Some(why.clone());
                     if said.as_ref() != Some(&why) {
                         idn_open_protocol::log::log(&format!(
@@ -1222,7 +1317,7 @@ impl LinkClient {
         let t = offer.timings.clamped();
         let mut whys = Vec::new();
         for a in &offer.quic {
-            let tls = idn_link::tls::client_config(creds).map_err(|e| e.to_string())?;
+            let tls = crate::tls::client_config(creds).map_err(|e| e.to_string())?;
             match tokio::time::timeout(t.quic_timeout(), transport::connect_quic(a, tls)).await {
                 Ok(Ok(l)) => return Ok((l, "direct")),
                 Ok(Err(e)) => whys.push(format!("QUIC at {a}: {e}")),
@@ -1286,7 +1381,7 @@ impl LinkClient {
         let sock = idn_nat::punch::open_towards(prepared, now, &idn_nat::PunchOptions::default())
             .await
             .map_err(|e| format!("hole punching failed: {e}"))?;
-        let tls = idn_link::tls::client_config(creds).map_err(|e| e.to_string())?;
+        let tls = crate::tls::client_config(creds).map_err(|e| e.to_string())?;
         transport::connect_quic_from(sock, now, tls, offer.timings.quic_timeout())
             .await
             .map_err(|e| {
@@ -1297,26 +1392,46 @@ impl LinkClient {
             })
     }
 
-    /// The settings `site` pushed (at its hello, or later on its link). Dropped when `site`
+    /// The settings `site` pushed (at its hello: `hello`, or later on its link). Dropped when `site`
     /// is no longer the active site's link: a stream task of the last site's link can end
     /// after a switch, and its settings and revocation list aren't the new site's. (The
     /// check and the write under the site's lock: a switch clears the settings after it
     /// changes the site, so settings written just before it are cleared.)
-    fn apply_config(&self, cfg: &[u8], creds: &Arc<DeviceCreds>, site: &LinkSite) {
+    fn apply_config(&self, cfg: &[u8], creds: &Arc<DeviceCreds>, site: &LinkSite, hello: bool) {
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(cfg) else {
             return;
         };
         // The settings (all but the revocation list and the addresses) to whoever wants
         // them, on a change.
         let mut settings = v.clone();
+        let mut options = None;
         if let Some(o) = settings.as_object_mut() {
             o.remove("crl");
             o.remove("urls");
+            options = o.remove("options");
         }
+        let keys = options
+            .as_ref()
+            .and_then(|o| o.as_str())
+            .and_then(SiteOptions::from_xml)
+            .and_then(|o| site_keys(creds, o));
         let changed = {
             let cur = self.0.site.lock_ok();
             if !cur.as_ref().is_some_and(|s| s.same_link(site)) {
                 return;
+            }
+            // The site's options: never back to an older version than held on one link
+            // (a late push); a hello's are the Site Manager's as it is now, whatever
+            // their version (one restored from a backup counts from where it was).
+            if let Some(k) = keys {
+                let mut held = self.0.keys.lock_ok();
+                if hello
+                    || held
+                        .as_ref()
+                        .is_none_or(|h| h.site != k.site || h.options.version <= k.options.version)
+                {
+                    *held = Some(k);
+                }
             }
             let mut c = self.0.config.lock_ok();
             let changed = *c != settings;
@@ -1324,20 +1439,7 @@ impl LinkClient {
             changed
         };
         if changed {
-            let f = self.0.on_config.lock_ok().clone();
-            if let Some(f) = f {
-                // On a thread of its own, the latest settings, one at a time: a reload
-                // restarts modules and waits for the outbox's disk, and ran on one of the
-                // link's two runtime threads (bug run 2026-11-25).
-                let me = self.0.clone();
-                let _ = std::thread::Builder::new()
-                    .name("idn-config".into())
-                    .spawn(move || {
-                        let _one = me.config_one.lock_ok();
-                        let latest = me.config.lock_ok().clone();
-                        f(&latest);
-                    });
-            }
+            self.hand_over_config();
         }
         // The Site Manager's addresses now (idn-link.md §L.4.5): kept in the site's slot
         // for the next connections (the 2 s look at the site takes them up), so a machine
@@ -1487,15 +1589,15 @@ impl LinkClient {
                 let (st, p) = match it.op {
                     wire::OP_PING => (wire::ST_OK, Vec::new()),
                     wire::OP_CONFIG => {
-                        me.apply_config(&it.payload, &creds, &site);
+                        me.apply_config(&it.payload, &creds, &site, false);
                         (wire::ST_OK, Vec::new())
                     }
                     wire::OP_LINK if it.kind == punch::OFFER => me.offered(&it.payload),
                     wire::OP_REQUEST => me.command(it).await,
-                    wire::OP_MESSAGE if it.kind == idn_link::files::OFFER => {
+                    wire::OP_MESSAGE if it.kind == crate::files::OFFER => {
                         me.0.files.offered(&it.payload)
                     }
-                    wire::OP_MESSAGE if it.kind == idn_link::files::TAKEN => {
+                    wire::OP_MESSAGE if it.kind == crate::files::TAKEN => {
                         me.0.files.taken(&it.payload)
                     }
                     wire::OP_MESSAGE => me.downlink(&it).await,
@@ -1520,10 +1622,7 @@ impl LinkClient {
                 return (wire::ST_DUPLICATE, Vec::new());
             }
             if !self.0.downlink_claims.lock_ok().insert(it.id) {
-                return (
-                    wire::ST_ERROR,
-                    b"this item is being taken already".to_vec(),
-                );
+                return (wire::ST_ERROR, b"this item is being taken already".to_vec());
             }
             DownlinkClaim(self, it.id)
         };
@@ -1550,7 +1649,10 @@ impl LinkClient {
                 idn_open_protocol::log::Throttle::new(Duration::from_secs(1)),
             );
             NONE.lock_ok().log(
-                &format!("link: down {id} ({}): nothing on this machine takes it", it.kind),
+                &format!(
+                    "link: down {id} ({}): nothing on this machine takes it",
+                    it.kind
+                ),
                 "not taken",
             );
             return (
@@ -1602,19 +1704,19 @@ impl LinkClient {
         // held plant command sent again would then run twice (deep bug run 2026-11-09).
         // Sent again, an input is at worst repeated.
         // (A direct link's offer alike: a path asked again is a new one.)
-        if it.kind.starts_with("remote.") || it.kind == idn_link::punch::DIRECT_OFFER {
+        if it.kind.starts_with("remote.") || it.kind == crate::punch::DIRECT_OFFER {
             return self.run_command(it).await;
         }
         match self.0.outbox.claim(&id) {
-            Ok(idn_link::store::Claim::Answered(st, p)) => return (st, p),
-            Ok(idn_link::store::Claim::CutShort) => {
+            Ok(crate::store::Claim::Answered(st, p)) => return (st, p),
+            Ok(crate::store::Claim::CutShort) => {
                 return (
                     wire::ST_ERROR,
                     b"this command started before the Node restarted and may have run; it isn't run again"
                         .to_vec(),
                 );
             }
-            Ok(idn_link::store::Claim::New) => {}
+            Ok(crate::store::Claim::New) => {}
             Err(e) => {
                 return (
                     wire::ST_ERROR,
@@ -1835,6 +1937,19 @@ pub(crate) fn merged_urls(mut urls: Vec<String>, now: Option<&str>) -> Vec<Strin
     urls
 }
 
+/// The keys a site's tokens are checked with here: the CA and site from the link's
+/// credentials, `options` as the site sent them.
+fn site_keys(
+    creds: &DeviceCreds,
+    options: SiteOptions,
+) -> Option<idn_open_protocol::web::SiteKeys> {
+    idn_open_protocol::web::SiteKeys::from_creds(
+        &creds.anchor,
+        creds.key.fingerprint(),
+        Arc::new(options),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1843,9 +1958,15 @@ mod tests {
     fn the_address_in_use_is_kept_beside_a_new_list() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(merged_urls(v(&["wss://new/l"]), None), v(&["wss://new/l"]));
-        assert_eq!(merged_urls(v(&["wss://new/l"]), Some("wss://new/l")), v(&["wss://new/l"]));
         assert_eq!(
-            merged_urls(v(&["idn://new:1", "wss://new/l"]), Some("ws://10.0.0.2:8080/l")),
+            merged_urls(v(&["wss://new/l"]), Some("wss://new/l")),
+            v(&["wss://new/l"])
+        );
+        assert_eq!(
+            merged_urls(
+                v(&["idn://new:1", "wss://new/l"]),
+                Some("ws://10.0.0.2:8080/l")
+            ),
             v(&["idn://new:1", "wss://new/l", "ws://10.0.0.2:8080/l"])
         );
         let full: Vec<String> = (0..MAX_URLS).map(|i| format!("wss://h{i}/l")).collect();
@@ -1859,7 +1980,9 @@ mod tests {
     fn quic_is_tried_again_soon_after_falling_back_then_less_often() {
         let max = quic_retry_from(None);
         assert_eq!(max, Duration::from_secs(300));
-        let waits: Vec<u64> = (0..7).map(|n| quic_recheck_wait(n, max).as_secs()).collect();
+        let waits: Vec<u64> = (0..7)
+            .map(|n| quic_recheck_wait(n, max).as_secs())
+            .collect();
         assert_eq!(waits, [10, 20, 40, 80, 160, 300, 300]);
         assert_eq!(quic_recheck_wait(u32::MAX, max), max);
         assert_eq!(quic_retry_from(Some("60")), Duration::from_secs(60));
@@ -1872,7 +1995,10 @@ mod tests {
     fn a_hellos_addresses_are_taken_only_when_usable() {
         use serde_json::json;
         assert_eq!(
-            link_urls(&json!(["idn://sm.example.org:29201", "wss://sm.example.org/link"])),
+            link_urls(&json!([
+                "idn://sm.example.org:29201",
+                "wss://sm.example.org/link"
+            ])),
             Some(vec![
                 "idn://sm.example.org:29201".to_owned(),
                 "wss://sm.example.org/link".to_owned()
@@ -1890,4 +2016,3 @@ mod tests {
         assert_eq!(link_urls(&json!([long])), None);
     }
 }
-

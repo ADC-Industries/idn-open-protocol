@@ -157,9 +157,11 @@ fn dispatch(f: &[i32; 64], out: &mut [u8; 64], hi: Option<&mut [u16; 64]>) {
 }
 
 /// A basis and its transpose in f32.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 type BasisF32 = ([[f32; 8]; 8], [[f32; 8]; 8]);
 
 /// The basis in f32, as [`basis`] and [`basis_t`].
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 fn basis_f32() -> &'static BasisF32 {
     static T: OnceLock<BasisF32> = OnceLock::new();
     T.get_or_init(|| {
@@ -618,4 +620,3 @@ mod bench {
         }
     }
 }
-

@@ -648,6 +648,66 @@ pub fn bgra_to_planes(
     to_planes(bgra, width, height, stride, fourcc, src_alpha, cfg, true)
 }
 
+/// Limited-range 4:2:2 planes from one colour matrix to another, in place: for pictures
+/// whose Y'CbCr came in another matrix (a BT.601 JPEG or SD source) going out as
+/// BT.709, with no trip through R'G'B' (which took two whole-picture conversions). One
+/// 3×3 matrix on the samples (offset by black and mid-grey chroma); a pixel pair's luma
+/// takes its shared chroma. Clamped to the limited range, as R'G'B' clipped to 0–255
+/// would be for colours inside both gamuts. `width` is the luma's; the chroma planes are
+/// `width.div_ceil(2)` wide, as many rows as the luma's.
+#[doc(hidden)]
+pub fn rematrix_422(
+    y: &mut [u8],
+    cb: &mut [u8],
+    cr: &mut [u8],
+    width: usize,
+    from: Matrix,
+    to: Matrix,
+) {
+    if from == to || width == 0 {
+        return;
+    }
+    let cw = width.div_ceil(2);
+    let rows = (y.len() / width).min(cb.len() / cw).min(cr.len() / cw);
+    // Y'PbPr to R'G'B' by `from`, then back by `to`: the columns for Pb and Pr (luma
+    // stays luma: grey is grey in every matrix).
+    let to_rgb = |(kr, kb): (f64, f64), [y, pb, pr]: [f64; 3]| {
+        let r = y + 2.0 * (1.0 - kr) * pr;
+        let b = y + 2.0 * (1.0 - kb) * pb;
+        [r, (y - kr * r - kb * b) / (1.0 - kr - kb), b]
+    };
+    let from_rgb = |(kr, kb): (f64, f64), [r, g, b]: [f64; 3]| {
+        let y = kr * r + (1.0 - kr - kb) * g + kb * b;
+        [y, (b - y) / (2.0 * (1.0 - kb)), (r - y) / (2.0 * (1.0 - kr))]
+    };
+    let col = |unit: [f64; 3]| from_rgb(to.kr_kb(), to_rgb(from.kr_kb(), unit));
+    let (pb, pr) = (col([0.0, 1.0, 0.0]), col([0.0, 0.0, 1.0]));
+    // In 16.16 fixed point, for 8-bit codes: luma's 219 steps against chroma's 224.
+    let f = |x: f64| (x * 65536.0).round() as i64;
+    let m = [
+        f(pb[0] * 219.0 / 224.0),
+        f(pr[0] * 219.0 / 224.0),
+        f(pb[1]),
+        f(pr[1]),
+        f(pb[2]),
+        f(pr[2]),
+    ];
+    let round16 = |x: i64| (x + (1 << 15)) >> 16;
+    for r in 0..rows {
+        let yr = &mut y[r * width..][..width];
+        let (cbr, crr) = (&mut cb[r * cw..][..cw], &mut cr[r * cw..][..cw]);
+        for i in 0..cw {
+            let (u, v) = (cbr[i] as i64 - 128, crr[i] as i64 - 128);
+            let dy = round16(u * m[0] + v * m[1]);
+            for s in &mut yr[2 * i..(2 * i + 2).min(width)] {
+                *s = (*s as i64 + dy).clamp(16, 235) as u8;
+            }
+            cbr[i] = (round16(u * m[2] + v * m[3]) + 128).clamp(16, 240) as u8;
+            crr[i] = (round16(u * m[4] + v * m[5]) + 128).clamp(16, 240) as u8;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn to_planes(
     rgba: &[u8],
@@ -660,20 +720,20 @@ fn to_planes(
     bgr: bool,
 ) -> Vec<Plane> {
     assert!(stride >= width * 4 && rgba.len() >= stride * (height - 1) + width * 4);
-    if let Some(as_422) = match fourcc {
-        Fourcc::Shq4 => Some(Fourcc::Shq2),
-        Fourcc::Shq9 => Some(Fourcc::Shq7),
-        _ => None,
-    } {
-        return to_444(rgba, width, height, stride, as_422, src_alpha, cfg, bgr);
-    }
     let mut k = coeffs(cfg);
     if bgr {
         for row in [&mut k.y, &mut k.cb, &mut k.cr] {
             row.swap(0, 2);
         }
     }
-    let cw = width.div_ceil(2);
+    // The chroma's sampling: 4:4:4 (SHQ4, SHQ9), 4:2:0 (SHQ0), else 4:2:2. The row
+    // converter makes 4:2:2 (each chroma sample a pixel pair's); 4:4:4 feeds it each row
+    // with every pixel doubled (a pair of one pixel is that pixel), 4:2:0 averages each
+    // pair of rows as it goes: no whole-picture copy or second pass either way.
+    let s444 = matches!(fourcc, Fourcc::Shq4 | Fourcc::Shq9);
+    let s420 = fourcc == Fourcc::Shq0;
+    let cw = if s444 { width } else { width.div_ceil(2) };
+    let ch = if s420 { height.div_ceil(2) } else { height };
     let with_alpha = fourcc.has_alpha();
     // Opaque outputs drop alpha and show premultiplied colour as is.
     let mode: u8 = match (with_alpha, src_alpha, cfg.wire_alpha) {
@@ -688,19 +748,21 @@ fn to_planes(
         (0, 255, 0, 255)
     };
     let mut y = vec![0u8; width * height];
-    let mut cb = vec![0u8; cw * height];
-    let mut cr = vec![0u8; cw * height];
+    let mut cb = vec![0u8; cw * ch];
+    let mut cr = vec![0u8; cw * ch];
     let mut a = if with_alpha {
         vec![0u8; width * height]
     } else {
         Vec::new()
     };
+    // (Even: a 4:2:0 chunk holds whole row pairs.)
     const ROWS: usize = 32;
+    let crows = if s420 { ROWS / 2 } else { ROWS };
     let mut a_chunks = a.chunks_mut(width * ROWS);
     let chunks: Vec<_> = y
         .chunks_mut(width * ROWS)
-        .zip(cb.chunks_mut(cw * ROWS))
-        .zip(cr.chunks_mut(cw * ROWS))
+        .zip(cb.chunks_mut(cw * crows))
+        .zip(cr.chunks_mut(cw * crows))
         .map(|((ych, cbch), crch)| {
             (
                 ych,
@@ -710,44 +772,79 @@ fn to_planes(
             )
         })
         .collect();
+    let convert = |line: &[u8],
+                   w: usize,
+                   yrow: &mut [u8],
+                   b: &mut [u8],
+                   r: &mut [u8],
+                   arow: Option<&mut [u8]>| match mode {
+        1 => convert_row::<1>(line, w, &k, lim, yrow, b, r, arow, keep_alpha),
+        2 => convert_row::<2>(line, w, &k, lim, yrow, b, r, arow, keep_alpha),
+        _ => convert_row::<0>(line, w, &k, lim, yrow, b, r, arow, keep_alpha),
+    };
     crate::pool::for_each(chunks, |ci, (ych, cbch, crch, mut ach)| {
+        // Per chunk: a doubled row (4:4:4), its luma and alpha; a row pair's chroma (4:2:0).
+        let (mut dbl, mut y2, mut a2) = (Vec::new(), Vec::new(), Vec::new());
+        let (cw2, mut pb, mut pr) = (width.div_ceil(2), Vec::new(), Vec::new());
         for (ry, yrow) in ych.chunks_mut(width).enumerate() {
             let row = ci * ROWS + ry;
             let line = &rgba[row * stride..row * stride + width * 4];
-            let (b, r) = (
-                &mut cbch[ry * cw..(ry + 1) * cw],
-                &mut crch[ry * cw..(ry + 1) * cw],
-            );
             let arow = ach
                 .as_deref_mut()
                 .map(|a| &mut a[ry * width..(ry + 1) * width]);
-            match mode {
-                1 => convert_row::<1>(line, width, &k, lim, yrow, b, r, arow, keep_alpha),
-                2 => convert_row::<2>(line, width, &k, lim, yrow, b, r, arow, keep_alpha),
-                _ => convert_row::<0>(line, width, &k, lim, yrow, b, r, arow, keep_alpha),
+            if s444 {
+                dbl.clear();
+                for px in line.as_chunks::<4>().0 {
+                    dbl.extend_from_slice(px);
+                    dbl.extend_from_slice(px);
+                }
+                y2.resize(2 * width, 0);
+                let a2row = arow.is_some().then(|| {
+                    a2.resize(2 * width, 0);
+                    &mut a2[..]
+                });
+                let (b, r) = (
+                    &mut cbch[ry * cw..(ry + 1) * cw],
+                    &mut crch[ry * cw..(ry + 1) * cw],
+                );
+                convert(&dbl, 2 * width, &mut y2, b, r, a2row);
+                for (o, v) in yrow.iter_mut().zip(y2.iter().step_by(2)) {
+                    *o = *v;
+                }
+                if let Some(arow) = arow {
+                    for (o, v) in arow.iter_mut().zip(a2.iter().step_by(2)) {
+                        *o = *v;
+                    }
+                }
+            } else if s420 {
+                // The pair's first row's chroma kept; the second averaged into it (a lone
+                // last row stands alone).
+                let (cbr, crr) = (
+                    &mut cbch[(ry / 2) * cw..(ry / 2 + 1) * cw],
+                    &mut crch[(ry / 2) * cw..(ry / 2 + 1) * cw],
+                );
+                if ry % 2 == 0 {
+                    convert(line, width, yrow, cbr, crr, arow);
+                } else {
+                    pb.resize(cw2, 0);
+                    pr.resize(cw2, 0);
+                    convert(line, width, yrow, &mut pb, &mut pr, arow);
+                    for (o, &v) in cbr.iter_mut().zip(&pb) {
+                        *o = (*o as u16 + v as u16).div_ceil(2) as u8;
+                    }
+                    for (o, &v) in crr.iter_mut().zip(&pr) {
+                        *o = (*o as u16 + v as u16).div_ceil(2) as u8;
+                    }
+                }
+            } else {
+                let (b, r) = (
+                    &mut cbch[ry * cw..(ry + 1) * cw],
+                    &mut crch[ry * cw..(ry + 1) * cw],
+                );
+                convert(line, width, yrow, b, r, arow);
             }
         }
     });
-    let (cb, cr, ch) = if fourcc == Fourcc::Shq0 {
-        // 4:2:0: average vertical pairs of 4:2:2 chroma rows.
-        let ch = height.div_ceil(2);
-        // Row pair by row pair (not a division and a remainder per sample), into memory
-        // pictures hand back.
-        let half = |c: &[u8]| -> Vec<u8> {
-            let mut out = Plane::buffer(ch * cw);
-            for (j, o) in out.chunks_exact_mut(cw).enumerate() {
-                let (r0, r1) = (2 * j, (2 * j + 1).min(height - 1));
-                let (a, b) = (&c[r0 * cw..][..cw], &c[r1 * cw..][..cw]);
-                for ((o, &a), &b) in o.iter_mut().zip(a).zip(b) {
-                    *o = (a as u16 + b as u16).div_ceil(2) as u8;
-                }
-            }
-            out
-        };
-        (half(&cb), half(&cr), ch)
-    } else {
-        (cb, cr, height)
-    };
     let mut planes = vec![
         Plane {
             width,
@@ -771,46 +868,6 @@ fn to_planes(
             height,
             data: a,
         });
-    }
-    planes
-}
-
-/// 4:4:4 through the 4:2:2 converter: with every pixel doubled horizontally, each chroma
-/// pair is one source pixel, so chroma is per pixel (the pair average of a pixel with
-/// itself is exactly its own value); every other luma and alpha sample is kept.
-#[allow(clippy::too_many_arguments)]
-fn to_444(
-    rgba: &[u8],
-    width: usize,
-    height: usize,
-    stride: usize,
-    as_422: Fourcc,
-    src_alpha: AlphaMode,
-    cfg: &ColorConfig,
-    bgr: bool,
-) -> Vec<Plane> {
-    let mut doubled = Vec::with_capacity(width * height * 8);
-    for y in 0..height {
-        for px in rgba[y * stride..y * stride + width * 4].as_chunks::<4>().0 {
-            doubled.extend_from_slice(px);
-            doubled.extend_from_slice(px);
-        }
-    }
-    let mut planes = to_planes(
-        &doubled,
-        2 * width,
-        height,
-        8 * width,
-        as_422,
-        src_alpha,
-        cfg,
-        bgr,
-    );
-    for i in [0, 3] {
-        if let Some(p) = planes.get_mut(i) {
-            p.data = p.data.iter().step_by(2).copied().collect();
-            p.width = width;
-        }
     }
     planes
 }
@@ -901,6 +958,7 @@ pub fn planes_to_rgba_into(
             let arow = alpha.map(|ap| &ap.data[y * ap.width..][..width]);
             // Eight pixels at a time with AVX2 (same results) where each has its own
             // chroma sample position (`x / sx` inside the chroma row), the rest one by one.
+            #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
             let mut done = 0;
             #[cfg(target_arch = "x86_64")]
             if avx2 && (sx == 1 || sx == 2) {
@@ -912,6 +970,7 @@ pub fn planes_to_rgba_into(
             }
             colour_row(yrow, cbrow, crrow, sx, done, &k, row);
             if let Some(arow) = arow {
+                #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
                 let mut done = 0;
                 #[cfg(target_arch = "x86_64")]
                 if avx2 {
@@ -1131,17 +1190,35 @@ mod to_rgba_avx2 {
     }
 }
 
-/// Tables for tone-mapping one HDR transfer at one SDR white level, in fixed point.
+/// Steps of the tone map's tables over 0–1 (12 bits); each table has one more entry, for
+/// 1.0 and above. R′ was looked up to 10 bits (and computed in 16.16): near black, where
+/// BT.2020 → BT.709 all but cancels a channel, up to 50 levels and 0.05 of white from the
+/// exact sums, 0.9% of channels more than a level off. At 12 bits, R′ in 8.24: 15 levels
+/// and 0.012 of white at most, 0.07% of channels more than a level off (the GPU test's
+/// pictures, 2026-12-08), for the same work a pixel.
+const TONE_STEPS: usize = 4096;
+
+/// A table entry's input: the middle of step `i` (what the values it stands for are
+/// closest to on average, the index being the input rounded down), 1.0 at most.
+fn tone_step_middle(i: usize) -> f64 {
+    ((i as f64 + 0.5) / TONE_STEPS as f64).min(1.0)
+}
+
+/// Tables for tone-mapping one HDR transfer at one SDR white level, in fixed point. Fixed
+/// arrays, their index clamped to their length: no bounds checks in the pixel loop. HLG
+/// reads 37 KB of them, PQ 20 KB (10-bit R′: 25 and 8 KB): in a core's L1 cache or next
+/// to it (L2), and a picture's neighbouring pixels look up neighbouring entries.
 struct ToneMap {
-    /// R′ (10-bit index) → linear light relative to SDR white, 16.16 (1.0 = 65536),
-    /// capped at 8.0 (anything brighter clips to white whatever the primaries do, bar
-    /// pixels far outside any display's gamut): PQ. For HLG: the inverse OETF,
-    /// scene-linear 0–1 in 16.16; the OOTF follows per pixel.
-    eotf: Vec<i32>,
-    /// HLG: Y_s (12-bit index over 0–1) → OOTF gain Y_s^(γ−1) × L_w / white, 8.8.
-    hlg_gain: Vec<i32>,
-    /// Linear 0–1 (12-bit index, 4097 entries) → sRGB-encoded 8-bit.
-    oetf: Vec<u8>,
+    /// R′ (in 8.24, shifted down 12: a 12-bit index) → linear light relative to SDR white,
+    /// 16.16 (1.0 = 65536), capped at 8.0 (anything brighter clips to white whatever the
+    /// primaries do, bar pixels far outside any display's gamut): PQ. For HLG: the inverse
+    /// OETF, scene-linear 0–1 in 16.16; the OOTF follows per pixel.
+    eotf: Box<[i32; TONE_STEPS + 1]>,
+    /// HLG: Y_s (16.16, shifted down 4: a 12-bit index over 0–1) → OOTF gain
+    /// Y_s^(γ−1) × L_w / white, 8.8.
+    hlg_gain: Box<[i32; TONE_STEPS + 1]>,
+    /// Linear 0–1 (16.16, shifted down 4: a 12-bit index) → sRGB-encoded 8-bit.
+    oetf: Box<[u8; TONE_STEPS + 1]>,
 }
 
 use transfer::{hlg_inverse_oetf, pq_eotf};
@@ -1150,30 +1227,26 @@ impl ToneMap {
     fn new(transfer: Transfer, white_nits: f32) -> Self {
         let white = white_nits.max(1.0) as f64;
         let fix = |x: f64| (x * 65536.0).round().min(8.0 * 65536.0) as i32;
-        let eotf = (0..1024)
-            .map(|i| {
-                let v = i as f64 / 1023.0;
-                match transfer {
-                    Transfer::Pq => fix(pq_eotf(v) / white),
-                    _ => fix(hlg_inverse_oetf(v)),
-                }
-            })
-            .collect();
+        let eotf = Box::new(std::array::from_fn(|i| {
+            let v = tone_step_middle(i);
+            match transfer {
+                Transfer::Pq => fix(pq_eotf(v) / white),
+                _ => fix(hlg_inverse_oetf(v)),
+            }
+        }));
         // HLG OOTF for a 1000 nit display (BT.2100: γ = 1.2): L = L_w · Y_s^(γ−1) · E.
-        let hlg_gain = (0..4096)
-            .map(|i| (1000.0 * (i as f64 / 4095.0).powf(0.2) / white * 256.0).round() as i32)
-            .collect();
-        let oetf = (0..=4096)
-            .map(|i| {
-                let l = i as f64 / 4096.0;
-                let v = if l <= 0.0031308 {
-                    12.92 * l
-                } else {
-                    1.055 * l.powf(1.0 / 2.4) - 0.055
-                };
-                (v * 255.0).round().clamp(0.0, 255.0) as u8
-            })
-            .collect();
+        let hlg_gain = Box::new(std::array::from_fn(|i| {
+            (1000.0 * tone_step_middle(i).powf(0.2) / white * 256.0).round() as i32
+        }));
+        let oetf = Box::new(std::array::from_fn(|i| {
+            let l = tone_step_middle(i);
+            let v = if l <= 0.0031308 {
+                12.92 * l
+            } else {
+                1.055 * l.powf(1.0 / 2.4) - 0.055
+            };
+            (v * 255.0).round().clamp(0.0, 255.0) as u8
+        }));
         ToneMap {
             eotf,
             hlg_gain,
@@ -1198,22 +1271,36 @@ impl ToneMap {
         t
     }
 
-    /// R′ in 16.16 (1.0 = 65536) → linear, 16.16.
+    /// A table's index for `v`, a 0–1 value in fixed point with `frac` fraction bits: its
+    /// top 12, clamped (below 0: 0; 1.0 and above: the last).
+    #[inline(always)]
+    fn index(v: i32, frac: u32) -> usize {
+        (v >> (frac - 12)).clamp(0, TONE_STEPS as i32) as usize
+    }
+
+    /// R′ in 8.24 (1.0 = 2^24) → linear, 16.16.
     #[inline(always)]
     fn linear(&self, v: i32) -> i32 {
-        self.eotf[(v >> 6).clamp(0, 1023) as usize]
+        self.eotf[Self::index(v, 24)]
+    }
+
+    /// HLG's OOTF gain for Y_s in 16.16, 8.8.
+    #[inline(always)]
+    fn gain(&self, ys: i32) -> i32 {
+        self.hlg_gain[Self::index(ys, 16)]
     }
 
     /// Linear 16.16 → sRGB 8-bit, clipping at 1.0.
     #[inline(always)]
     fn encode(&self, l: i32) -> u8 {
-        self.oetf[(l.clamp(0, 65536) >> 4) as usize]
+        self.oetf[Self::index(l, 16)]
     }
 }
 
 /// BT.2020 → BT.709 primaries in linear light (rows: R, G, B out), 2.11 fixed point
-/// (inputs up to 8.0 in 16.16 keep the products within i32).
-const BT2020_TO_709: [[i32; 3]; 3] = [[3401, -1204, -149], [-255, 2320, -17], [-37, -206, 2291]];
+/// (inputs up to 8.0 in 16.16 keep the products within i32). The GPU's tone mapping
+/// (`gpu::GpuToneMap`) takes the same matrix.
+pub(crate) const BT2020_TO_709: [[i32; 3]; 3] = [[3401, -1204, -149], [-255, 2320, -17], [-37, -206, 2291]];
 
 /// The HDR version of [`planes_to_rgba`]: Y′CbCr → R′G′B′ with the configured matrix,
 /// through the PQ or HLG transfer to linear light, scaled so `sdr_white_nits` is 1.0,
@@ -1229,13 +1316,14 @@ fn planes_to_rgba_hdr(
     let tm = ToneMap::get(cfg.transfer, cfg.sdr_white_nits);
     let (kr, kb) = cfg.matrix.kr_kb();
     let kg = 1.0 - kr - kb;
-    // R′G′B′ in 16.16 with 1.0 = 65536 (the SDR path's scale is 255.0 = 65536·255).
+    // R′G′B′ in 8.24 with 1.0 = 2^24: its terms rounded to 16.16 put R′ up to 1/1000 off,
+    // four of the tables' steps (the largest sum, ~3.7e7, well within i32).
     let (ys, cs, yo) = if cfg.limited {
         (1.0 / 219.0, 1.0 / 224.0, 16)
     } else {
         (1.0 / 255.0, 1.0 / 255.0, 0)
     };
-    let f = |v: f64| (v * 65536.0).round() as i32;
+    let f = |v: f64| (v * (1u32 << 24) as f64).round() as i32;
     let (ky, kcr_r, kcb_g, kcr_g, kcb_b) = (
         f(ys),
         f(2.0 * (1.0 - kr) * cs),
@@ -1291,8 +1379,7 @@ fn planes_to_rgba_hdr(
                     if hlg {
                         // Scene-linear → display: the OOTF on the BT.2020 luminance
                         // (0.2627, 0.6780, 0.0593 in 0.8), gain in 8.8; E ≤ 1.0 here.
-                        let ys = (67 * r + 174 * g + 15 * b) >> 8;
-                        let gain = tm.hlg_gain[(ys.clamp(0, 65535) >> 4) as usize];
+                        let gain = tm.gain((67 * r + 174 * g + 15 * b) >> 8);
                         r = ((r * gain) >> 8).min(8 << 16);
                         g = ((g * gain) >> 8).min(8 << 16);
                         b = ((b * gain) >> 8).min(8 << 16);
@@ -1337,5 +1424,6 @@ pub mod transfer;
 
 #[cfg(test)]
 mod hdr_bench;
+// (Its HDR reference is the GPU tone map's too: `pub(crate)`.)
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

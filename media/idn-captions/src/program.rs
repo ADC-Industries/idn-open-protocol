@@ -1,12 +1,12 @@
-//! `idn-captions`: live captions as a program (spec/extensions/idn-captions.md, G2): an
+//! `idn captions`: live captions as a program (spec/extensions/idn-captions.md, G2): an
 //! IDN sound source (a mixer's sermon mix) heard on this machine and sent as caption lines
 //! on the text-only source "HOST (Captions)". The IDN Node runs it (`captions.*`); `idn
 //! captions` is the same.
 //!
-//!   idn-captions SOURCE [--name NAME] [--model auto|NAME] [--words TEXT] [--lang en]
+//!   idn captions SOURCE [--name NAME] [--model auto|NAME] [--words TEXT] [--lang en]
 //!                [--channels 1,2] [--models-dir DIR] [--gpu auto|any|N|NAME]
 //!                [--cpu] [--keep-music] [--no-node]
-//!   idn-captions --list-gpus
+//!   idn captions --list-gpus
 
 use crate::{
     Engine, EngineConfig, GpuDevice, MODEL_LIST, auto_choose_stop, choose_gpu, ensure_model_stop,
@@ -22,10 +22,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
-usage: idn-captions SOURCE [--name NAME] [--model auto|NAME] [--words TEXT] [--lang en]
+usage: idn captions SOURCE [--name NAME] [--model auto|NAME] [--words TEXT] [--lang en]
                     [--channels 1,2] [--models-dir DIR] [--gpu auto|any|N|NAME]
                     [--cpu] [--keep-music] [--no-node]
-       idn-captions --list-gpus
+       idn captions --list-gpus
 
   Live captions on this machine: the IDN source SOURCE's sound (its first two channels
   mixed, or --channels, or SOURCE|ch=N for N and N+1) turned into text by whisper.cpp

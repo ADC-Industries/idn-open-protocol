@@ -384,10 +384,7 @@ impl Drop for Supervisor {
 /// open; `None` while another program holds it.
 #[cfg(unix)]
 pub fn session_lock() -> Option<std::fs::File> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    session_lock_in(&dir)
+    session_lock_in(&crate::paths::runtime_dir_or_temp())
 }
 
 /// [`session_lock`] with its file in `dir`.

@@ -40,9 +40,9 @@ pub(crate) const INBOX: Table<u64, [u8]> = Table::new("inbox");
 /// Items waiting for a machine (down the link), in order: fingerprint (64 bytes), then
 /// the sequence (u64 BE); the item (store::encode).
 pub(crate) const OUTBOUND: Table<[u8], [u8]> = Table::new("outbound");
-/// Module settings pushed to machines (idn-node.md §N.44): `machine:<fingerprint>:<name>` or
-/// `tag:<key>=<value>:<name>` → the file (TOML).
-pub(crate) const MODULES: Table<str, str> = Table::new("modules");
+/// The site's one settings store's table (options, module files, templates by scope;
+/// idn-site-manager.md §SM.5.4).
+pub(crate) use crate::site_settings::SETTINGS;
 
 /// Commands from applications held until answered or expired (idn-site-manager.md §SM.6.3), by the command
 /// item's id (hex) → JSON ([`broker_side::Held`]); taken up again after a restart.
@@ -148,6 +148,12 @@ pub struct Config {
     /// The site's users (§SM.3.1: `users.json` and the site password in `data_dir`),
     /// shared with the Site Manager it is part of; `None`: its own on `data_dir`.
     pub users: Option<Arc<crate::users::Users>>,
+    /// The site's one event log, on [`store`](Self::store), shared with the Site Manager
+    /// it is part of; `None`: opened here on the store.
+    pub journal: Option<crate::journal::Journal>,
+    /// The site's one update manager (§SM.9), shared with the Site Manager it is part of
+    /// (its API's LAN way beside this link's); `None`: made here.
+    pub updates: Option<Arc<crate::updates::Updates>>,
     /// The site's services machines may open over the link (idn-link.md §L.9.3,
     /// `IDN_LINK_SERVICES`); none by default.
     pub services: Vec<Service>,
@@ -191,6 +197,8 @@ impl Default for Config {
             store_schema: None,
             store: None,
             users: None,
+            journal: None,
+            updates: None,
             services: Vec::new(),
             stream_max: idn_link::stream::MAX_DEFAULT,
             stream_idle: idn_link::stream::IDLE_DEFAULT,
@@ -220,6 +228,11 @@ impl Config {
         self.files_from_env()?;
         self.ddns = crate::link::ddns::Settings::from_env()?;
         self.tunnel = crate::link::tunnel::Settings::from_env()?;
+        // A quick tunnel reaches the HTTP port as it finally is (§SM.17: `--http-port` over
+        // `IDN_HTTP`), not `IDN_HTTP` read again (drift audit A8).
+        if let (Some(t), Some(http)) = (self.tunnel.as_mut(), self.http) {
+            t.set_http(http);
+        }
         if let Some(v) = idn_common::switches::value("IDN_DOWNLINK_RETRY_S") {
             self.downlink_retry = match v.trim().parse::<u64>() {
                 Ok(n) if n >= 1 => Duration::from_secs(n),
@@ -405,24 +418,6 @@ pub struct Online {
     pub rtt_ms: Option<f64>,
 }
 
-/// Sends a release on the LAN trust connection to the machines reporting there (one
-/// rollout either way, lab N28): (the machines asked for, or none for every one on the
-/// LAN; machines skipped (pinned); product, version, when, by whom) → each machine it
-/// handled (reporting on the LAN): (fingerprint, name, sent or why not). The others are
-/// left to the link.
-pub type LanUpdate = Arc<
-    dyn Fn(
-            Option<&[String]>,
-            &[String],
-            &str,
-            &str,
-            &str,
-            &str,
-        ) -> Vec<(String, String, Result<(), String>)>
-        + Send
-        + Sync,
->;
-
 /// Something that happened, for the application's side.
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -448,6 +443,9 @@ struct Shared {
     store: Store,
     /// Where the store is kept, for its parts' stores beside it (Voice, the broker).
     backend: Backend,
+    /// The site's one settings store on [`Shared::store`] (§SM.5.4): the authority's
+    /// options, the module files, the templates.
+    settings: crate::site_settings::SiteSettings,
     /// The site's users and roles (§SM.3.1), shared with the rest of the Site Manager.
     users: Arc<crate::users::Users>,
     /// Told when a named API key is used on the API (the Site Manager's list keeps its
@@ -458,9 +456,6 @@ struct Shared {
     /// theirs end (§SM.3.1).
     #[allow(clippy::type_complexity)]
     user_changed: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
-    /// Sends a release to machines on the LAN that aren't on the link (one rollout for
-    /// both, lab N28): set by the API beside it.
-    lan_update: Mutex<Option<LanUpdate>>,
     /// The DDNS updater's state, while it runs (idn-site-manager.md §SM.17).
     ddns: Arc<Mutex<Option<crate::link::ddns::Status>>>,
     /// The tunnel's state, while it runs, and the link's address through it (one more
@@ -485,6 +480,10 @@ struct Shared {
     sides: Mutex<Option<(std::time::Instant, crate::machines::LinkSides)>>,
     events: broadcast::Sender<Event>,
     broker: Broker,
+    /// The site's one event log (`crate::journal`).
+    journal: crate::journal::Journal,
+    /// The site's one update manager (`crate::updates`); this link is its link way.
+    updates: Arc<crate::updates::Updates>,
     /// Machines' requests waiting for the application's answer, by item id (hex): one
     /// machine's at a time per id.
     answers: Mutex<HashMap<String, Waiting>>,
@@ -714,7 +713,6 @@ impl SiteManager {
             w.create_table(INBOX)?;
             w.create_table(COUNTS)?;
             w.create_table(OUTBOUND)?;
-            w.create_table(MODULES)?;
             w.create_table(AUDIT)?;
             w.create_table(COMMANDS)?;
             w.create_table(DEAD)?;
@@ -736,12 +734,22 @@ impl SiteManager {
         if opened_here {
             store.files_sync_every(cfg.data_dir.clone(), Duration::from_secs(30));
         }
+        // The site's one settings store (E6, §SM.5.4), and the authority's options in it:
+        // one opened here from its first moment; one given (the Site Manager's, already
+        // there) kept there from now on.
+        let settings = crate::site_settings::SiteSettings::open(&store)?;
         let authority = match &cfg.authority {
-            Some(a) => a.clone(),
-            None => Authority::open(AuthorityConfig {
-                state_dir: cfg.data_dir.join("authority"),
-                passphrase: None,
-            })?,
+            Some(a) => {
+                a.keep_options_in(Arc::new(settings.clone()))?;
+                a.clone()
+            }
+            None => Authority::open_with_options(
+                AuthorityConfig {
+                    state_dir: cfg.data_dir.join("authority"),
+                    passphrase: None,
+                },
+                Arc::new(settings.clone()),
+            )?,
         };
         // A site CA made at this start, sent at once.
         if let Err(e) = store.files_sync(&cfg.data_dir) {
@@ -767,6 +775,20 @@ impl SiteManager {
         idn_store::snapshot::move_from_redb(&mqtt_store, &mqtt_at_file, idn_mqtt::TABLES)?;
         let (broker, hooks) = Broker::open_store(mqtt_store)?;
         broker.set_commands(cfg.mqtt_commands);
+        // The site's one event log, published on this broker (§SM.6.2).
+        let journal = match &cfg.journal {
+            Some(j) => j.clone(),
+            None => crate::journal::Journal::open(&store)?,
+        };
+        journal.set_broker(broker.clone());
+        let updates = match &cfg.updates {
+            Some(u) => u.clone(),
+            None => crate::updates::Updates::new(
+                &cfg.data_dir,
+                authority.clone(),
+                Some(store.clone()),
+            ),
+        };
         let saved = load_settings(&cfg.data_dir);
         let reach = Reach {
             quic: cfg.quic.is_some(),
@@ -788,10 +810,10 @@ impl SiteManager {
             tls,
             store,
             backend,
+            settings,
             users,
             key_used: Mutex::new(None),
             user_changed: Mutex::new(None),
-            lan_update: Mutex::new(None),
             ddns: Arc::new(Mutex::new(None)),
             tunnel: Arc::new(Mutex::new(None)),
             tunnel_url: Mutex::new(None),
@@ -803,6 +825,8 @@ impl SiteManager {
             sides: Mutex::new(None),
             events,
             broker,
+            journal,
+            updates,
             answers: Mutex::new(HashMap::new()),
             rescan: tokio::sync::Notify::new(),
             store_waiting: Mutex::new(Vec::new()),
@@ -833,6 +857,17 @@ impl SiteManager {
         }));
         // The site's one audit is the store's from now on (§SM.3.3).
         sm.audit_into_store();
+        // The link's way for updates, and the update manager's audit the link's (its
+        // machine field).
+        sm.0.updates.set_link(Arc::new(updates::LinkWay(sm.downgrade())));
+        let w = sm.downgrade();
+        sm.0.updates.set_audit(Arc::new(
+            move |by: &str, fp: &str, action: &str, detail: serde_json::Value| {
+                if let Some(sm) = w.upgrade() {
+                    sm.audit(by, fp, action, detail);
+                }
+            },
+        ));
         // Remote support to machines on the LAN with no link (§SM.10.7).
         sm.take_node_traffic();
         if let Some(addr) = cfg.mqtt {
@@ -1101,13 +1136,6 @@ impl SiteManager {
     /// that user's sessions).
     pub(crate) fn on_user_changed(&self, f: Arc<dyn Fn(&str) + Send + Sync>) {
         *self.0.user_changed.lock_ok() = Some(f);
-    }
-
-    /// How a release goes to machines on the LAN only, from now on (the Site Manager's API
-    /// beside it sets it).
-    #[doc(hidden)]
-    pub fn set_lan_update(&self, f: LanUpdate) {
-        *self.0.lan_update.lock_ok() = Some(f);
     }
 
     pub(crate) fn tls(&self) -> Arc<rustls::ServerConfig> {

@@ -5,7 +5,7 @@ description = "OBS Studio plugin on the IDN Open Protocol: IDN sources and outpu
 # is GPL. The IDN Open Protocol library it uses stays MIT OR Apache-2.0.
 license = "GPL-2.0-or-later"
 authors = ["ADC Industries"]
-version = "0.4.9"
+version = "0.4.10"
 edition = "2024"
 # Never published to crates.io.
 publish = false

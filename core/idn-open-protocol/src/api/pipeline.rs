@@ -118,20 +118,30 @@ pub(super) fn process(
         return;
     }
     // Identical to the previous frame? Then reuse its planes and encoded payload.
-    let same = st.last.as_ref().is_some_and(|(buf, w, h, s, a, f, _)| {
-        *w == frame.width
-            && *h == frame.height
-            && *s == frame.stride
-            && *a == frame.alpha
-            && *f == fourcc
-            && (Arc::ptr_eq(buf, &frame.rgba) || **buf == *frame.rgba)
-    });
+    let same = st
+        .last
+        .as_ref()
+        .is_some_and(|(buf, w, h, s, a, f, bgr, _)| {
+            *w == frame.width
+                && *h == frame.height
+                && *s == frame.stride
+                && *a == frame.alpha
+                && *f == fourcc
+                && *bgr == frame.bgr
+                && (Arc::ptr_eq(buf, &frame.rgba) || **buf == *frame.rgba)
+        });
     let planes = if same {
         shared.repeated.fetch_add(1, Ordering::Relaxed);
-        st.last.as_ref().unwrap().6.clone()
+        st.last.as_ref().unwrap().7.clone()
     } else {
         st.content_id += 1;
-        let p = Arc::new(rgba_to_planes(
+        // (A screen's BGRx as it is: the converter's red and blue weights swapped.)
+        let convert = if frame.bgr {
+            crate::color::bgra_to_planes
+        } else {
+            rgba_to_planes
+        };
+        let p = Arc::new(convert(
             &frame.rgba,
             frame.width,
             frame.height,
@@ -147,6 +157,7 @@ pub(super) fn process(
             frame.stride,
             frame.alpha,
             fourcc,
+            frame.bgr,
             p.clone(),
         ));
         p

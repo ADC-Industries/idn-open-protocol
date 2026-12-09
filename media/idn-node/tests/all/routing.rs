@@ -143,7 +143,10 @@ fn routed_channels_reach_the_receiving_program() {
     let router = Router::start(
         rx_node.clone(),
         rx.clone(),
-        RouterConfig { lossless: true, ..Default::default() },
+        RouterConfig {
+            lossless: true,
+            ..Default::default()
+        },
         {
             let (block_latency, block_path) = (block_latency.clone(), block_path.clone());
             move |ev| {
@@ -410,7 +413,10 @@ fn routed_high_channels_play_through_a_mixer() {
     let _router = Router::start(
         rx_node.clone(),
         rx.clone(),
-        RouterConfig { lossless: true, ..Default::default() },
+        RouterConfig {
+            lossless: true,
+            ..Default::default()
+        },
         move |ev| {
             if let RouterEvent::Block(b) = ev {
                 lane.lock()
@@ -431,23 +437,41 @@ fn routed_high_channels_play_through_a_mixer() {
             )
             .unwrap();
     }
-    // Pull like a consumer for 3 s; the RMS of each output channel over the last second.
-    let mut sum = [0f64; 2];
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(3) {
+    // Pull like a consumer until both routed channels sound (a loaded machine may take a
+    // while to set the routes up), then the RMS of each output channel over a second of
+    // what was pulled.
+    let pull = || {
         let mut buf = vec![0f32; 480 * 2];
         mixer.fill(&mut buf);
-        if start.elapsed() > Duration::from_secs(2) {
-            for f in buf.chunks(2) {
-                sum[0] += (f[0] * f[0]) as f64;
-                sum[1] += (f[1] * f[1]) as f64;
-            }
-        }
         std::thread::sleep(Duration::from_millis(10));
+        buf
+    };
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        let buf = pull();
+        let peak = |c: usize| {
+            buf.iter()
+                .skip(c)
+                .step_by(2)
+                .fold(0f32, |m, v| m.max(v.abs()))
+        };
+        if peak(0) > 0.05 && peak(1) > 0.05 {
+            break;
+        }
+        assert!(Instant::now() < until, "no routed sound in 15 s");
+    }
+    let (mut sum, mut frames) = ([0f64; 2], 0usize);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        for f in pull().chunks(2) {
+            sum[0] += (f[0] * f[0]) as f64;
+            sum[1] += (f[1] * f[1]) as f64;
+            frames += 1;
+        }
     }
     stop.store(true, Ordering::Relaxed);
     feeder.join().unwrap();
-    let rms = sum.map(|s| (s / 48_000.0).sqrt());
+    let rms = sum.map(|s| (s / frames as f64).sqrt());
     // Channel 3's tone (0.15 peak, RMS ~0.106) and channel 8's (0.4, ~0.28).
     assert!(rms[0] > 0.08 && rms[1] > 0.2, "output RMS {rms:?}");
 }
@@ -908,7 +932,10 @@ fn a_routed_lane_starts_and_stops_without_a_step() {
     let _router = Router::start(
         rx_node.clone(),
         rx.clone(),
-        RouterConfig { lossless: true, ..Default::default() },
+        RouterConfig {
+            lossless: true,
+            ..Default::default()
+        },
         move |ev| match ev {
             RouterEvent::Block(b) => {
                 let mut l = lanes.lock_ok();

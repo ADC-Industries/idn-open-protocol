@@ -2,13 +2,13 @@
 //! and the display service have it: a command `POST /api/v1/<cmd>` (the change header,
 //! per-control sequence numbers, the caller's role checked and a refusal audited),
 //! `GET /api/v1/state` (the status; `?after=VERSION` waits up to 20 s for a newer one),
-//! `GET /api/v1/state_schema`, the commands' schema and the audit. The caller is the
+//! `GET /api/v1/state_schema` and the commands' schema. The caller is the
 //! session's user, their role looked up at each request (a user removed or changed has it
 //! at once).
 //!
 //! What is the Site Manager's own stays so ([`State::answer_as`]): logging in and out, the
 //! files (a backup, a restore, a release's pieces), its other pages (`status`, `matrix`,
-//! `levels`, …, the machines' packages, the metrics). The push channel is the shared one,
+//! `levels`, the audit, …, the machines' packages, the metrics). The push channel is the shared one,
 //! with the Site Manager's topics (events.rs).
 
 use super::*;
@@ -28,13 +28,9 @@ const OWN_POSTS: &[&str] = &[
     "/api/v1/release/piece",
 ];
 
-/// GETs the shared front answers in a session.
-const SHARED_GETS: &[&str] = &[
-    "/api/v1/state",
-    "/api/v1/state_schema",
-    "/api/v1/audit",
-    "/api/v1/events",
-];
+/// GETs the shared front answers in a session. (The audit is the Site Manager's own,
+/// [`crate::site_api::audit`], as the link's `GET /api/audit` reads it: `?after=` too.)
+const SHARED_GETS: &[&str] = &["/api/v1/state", "/api/v1/state_schema", "/api/v1/events"];
 
 impl State {
     /// A request: its session's user, then the shared front.
@@ -123,6 +119,7 @@ fn status_of(s: &str) -> &'static str {
         "429" => "429 Too Many Requests",
         "500" => "500 Internal Server Error",
         "503" => "503 Service Unavailable",
+        "504" => "504 Gateway Timeout",
         _ => "400 Bad Request",
     }
 }
@@ -166,12 +163,16 @@ impl Engine for State {
     }
 
     /// The site's typed events (§N.41) and the machines' as their Nodes pass them on.
-    fn pushed_events(&self, _who: &Who, seen: &mut u64) -> Vec<String> {
-        self.watch.events.pushed(seen)
+    /// A request's payload only to an operator (§SM.3.2; bug run 2026-12-08-2b-1).
+    fn pushed_events(&self, who: &Who, seen: &mut u64) -> Vec<String> {
+        let payloads = self
+            .role_of(who)
+            .is_some_and(|r| r >= users::Role::Operator);
+        self.watch.events.pushed(seen, payloads)
     }
 
     fn event_seq(&self) -> u64 {
-        self.watch.events.seq()
+        self.watch.events.last()
     }
 
     fn topic_every(&self, name: &str) -> Option<Duration> {

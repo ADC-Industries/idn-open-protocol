@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Fitted slides a slideshow keeps, at most (bytes of samples): about 30 at 1080p, 7 at
+/// 2160p.
+const SLIDE_CACHE_BYTES: usize = 128 << 20;
+
 /// A slideshow input's worker: shows the picture at its place, read ahead of time, cut or
 /// cross-faded; moves on by itself while playing. A picture that can't be read leaves the
 /// last one showing, its error in the state.
@@ -21,14 +25,38 @@ pub(super) fn slideshow_worker(
     }) else {
         return;
     };
+    // Slides already read and fitted to the program, the most recently shown last, up
+    // to SLIDE_CACHE_BYTES: a slideshow going round again (or back) decodes and scales
+    // nothing again. (Each file was decoded at full size and fitted at every change.)
+    // Kept by the slide's place in the list; a new list or program size is a new worker.
+    let kept: std::cell::RefCell<Vec<(usize, Arc<Frame>)>> = Default::default();
     let load = |place: usize, order: &[usize]| -> Result<Arc<Frame>, String> {
-        let path = &show.pictures[order[place]];
+        let n = order[place];
+        {
+            let mut k = kept.borrow_mut();
+            if let Some(at) = k.iter().position(|(i, _)| *i == n) {
+                let e = k.remove(at);
+                let f = e.1.clone();
+                k.push(e);
+                return Ok(f);
+            }
+        }
+        let path = &show.pictures[n];
         let loader = shared
             .upgrade()
             .and_then(|sh| sh.loader.lock_ok().clone())
             .ok_or("no picture loader")?;
         let f = loader(path).map_err(|e| format!("{path}: {e}"))?;
-        Ok(Arc::new(f.fitted(w, h)))
+        let f = Arc::new(f.fitted(w, h));
+        let mut k = kept.borrow_mut();
+        k.push((n, f.clone()));
+        let bytes =
+            |f: &Frame| f.y.len() + f.cb.len() + f.cr.len() + f.a.as_ref().map_or(0, Vec::len);
+        let mut total: usize = k.iter().map(|(_, f)| bytes(f)).sum();
+        while total > SLIDE_CACHE_BYTES && k.len() > 1 {
+            total -= bytes(&k.remove(0).1);
+        }
+        Ok(f)
     };
     let set = |f: Arc<Frame>| store(slot, f, None);
     let bump_state = || {

@@ -95,13 +95,13 @@ pub fn router_with(
         // the files the Site Manager sent, listed, read (with ranges) and deleted.
         .route(
             "/files",
-            post(crate::link::files::api_post)
-                .get(crate::link::files::api_list)
+            post(crate::link::files_api::api_post)
+                .get(crate::link::files_api::api_list)
                 .layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/files/{id}",
-            get(crate::link::files::api_get).delete(crate::link::files::api_delete),
+            get(crate::link::files_api::api_get).delete(crate::link::files_api::api_delete),
         )
         .route("/requests", post(request))
         .route("/commands", get(next_command))
@@ -944,7 +944,7 @@ async fn stream_ws(
     if !local(&h) || !authorised(&api, &h) {
         return denied(&h);
     }
-    crate::link::streams::websocket(api.node.clone(), service, ws).await
+    crate::link::streams_ws::websocket(api.node.clone(), service, ws).await
 }
 
 async fn carrier_get(State(api): State<Api>, h: HeaderMap) -> Response {

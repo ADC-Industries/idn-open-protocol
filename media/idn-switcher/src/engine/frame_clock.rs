@@ -21,8 +21,12 @@ struct Clock {
     preview: PreviewOut,
     /// The mixes (§S.15).
     mixes: Mixes,
-    /// The planes made from the program's last shared picture (reused while it is shown).
-    shared_planes: Option<(std::sync::Weak<Frame>, Arc<Vec<Plane>>)>,
+    /// The planes made from the program's last shared picture (reused while it is shown),
+    /// and their chroma.
+    shared_planes: SharedPlanes,
+    /// This frame's compositor chroma (§S.2a), and whether the program output takes it as
+    /// it is (4:2:0 with nothing on it needing 4:2:2).
+    chroma: (crate::frame::Sampling, bool),
     /// The program's planes as sent, used again once the library is done with them.
     pool: Vec<Arc<Vec<Plane>>>,
     /// When the inputs' picture rates were last worked out, and each input's picture count
@@ -38,6 +42,8 @@ struct Clock {
     held_audio: Option<(AudioBlock, i64, i64, i64)>,
     /// Shown for an empty bus (made once: 12 MB a frame at 2160p before, on the CPU path).
     black: Arc<Frame>,
+    /// The same in 4:2:0, for the CPU compositor composing so (§S.2a).
+    black_420: Arc<Frame>,
     /// The multiview's thread's jobs (see [`spawn_multiview_worker`]).
     mv_jobs: std::sync::mpsc::SyncSender<MultiviewJob>,
     /// Draws the mixes' scenes (see [`Clock::start`]).
@@ -118,6 +124,12 @@ impl Clock {
             crate::gpu_filter::install(g.filter_gpu());
         }
         let black = Arc::new(Frame::black(w, h));
+        let black_420 = Arc::new(Frame::solid_as(
+            w,
+            h,
+            Ycc::BLACK,
+            crate::frame::Sampling::S420,
+        ));
         #[cfg(feature = "gpu")]
         if let Some(g) = gpu.as_mut() {
             warm_up(g, w, h);
@@ -128,6 +140,7 @@ impl Clock {
         let (fps_at, fps_seq) = (Instant::now(), BTreeMap::<u32, u64>::new());
         let pool = Vec::new();
         let shared_planes = None;
+        let chroma = (crate::frame::Sampling::S422, false);
         let mixes = Mixes::default();
         let preview = PreviewOut::default();
         // The clock starts once the GPU is ready (its making counted as frames late).
@@ -149,6 +162,7 @@ impl Clock {
             scene_drawer,
             mv_jobs,
             black,
+            black_420,
             held_audio,
             #[cfg(feature = "gpu")]
             held_direct,
@@ -156,6 +170,7 @@ impl Clock {
             fps_seq,
             pool,
             shared_planes,
+            chroma,
             mixes,
             preview,
             start,
@@ -176,6 +191,10 @@ impl Clock {
         // (Scenes in use are drawn by their own thread: `scene_worker`; a mix's here.)
         let scene_defs = effective_scenes(sh);
         let rs = resolve_buses(&s, &scene_defs, &inputs);
+        // The compositor's chroma this frame (§S.2a), chosen before it is composed.
+        let mode = choose_chroma(sh, &rs, &inputs, &scene_defs);
+        self.chroma = (mode, feed_420(sh, mode));
+        let cpu_chroma = self.cpu_chroma(sh, mode);
         // On the GPU: this frame starts, the one before comes out.
         #[cfg(feature = "gpu")]
         let composed = self.compose_on_gpu(sh, &rs, &inputs, due);
@@ -190,7 +209,7 @@ impl Clock {
                 &inputs,
                 w,
                 h,
-                &picker(&inputs, &self.black, w, h),
+                &picker(&inputs, self.black_of(cpu_chroma), w, h, cpu_chroma),
             )),
         };
         let FrameSound {
@@ -231,6 +250,32 @@ impl Clock {
             panic!("IDN_CLOCK_CRASH_TEST: the frame clock stops, as asked");
         }
         self.k += 1;
+    }
+
+    /// The CPU compositor's chroma this frame (§S.2a): the mode's while there is no GPU
+    /// compositor (its 4:2:0 composed so, as the GPU's is), 4:2:2 beside one (its frames
+    /// too large for the GPU, the preview). Pictures are kept 4:2:0 where they come so
+    /// (decoded SpeedHQ) only then: composed in 4:2:0 on the CPU, none is made 4:2:2 first.
+    fn cpu_chroma(&self, sh: &Shared, mode: crate::frame::Sampling) -> crate::frame::Sampling {
+        #[cfg(feature = "gpu")]
+        let on_cpu = self.gpu.is_none();
+        #[cfg(not(feature = "gpu"))]
+        let on_cpu = true;
+        let s = if on_cpu {
+            mode
+        } else {
+            crate::frame::Sampling::S422
+        };
+        set_keep_420(sh, s == crate::frame::Sampling::S420);
+        s
+    }
+
+    /// Black for an empty bus in chroma `s`.
+    fn black_of(&self, s: crate::frame::Sampling) -> &Arc<Frame> {
+        match s {
+            crate::frame::Sampling::S420 => &self.black_420,
+            crate::frame::Sampling::S422 => &self.black,
+        }
     }
 
     /// Sleeps until frame `k` is due and returns when that is; `None` (frames skipped)
@@ -306,6 +351,7 @@ impl Clock {
             });
         }
         g.ring_only = ring_only;
+        g.out_chroma = out_chroma_of(self.chroma, ring_only);
         // The program's own picture, whole at its size and without alpha (a file, an
         // opaque scene), with nothing on it: sent as it is, a frame late as the
         // compositor's are, the compositor's last frame read out first. Composed, a
@@ -380,7 +426,7 @@ impl Clock {
                     inputs,
                     w,
                     h,
-                    &picker(inputs, &self.black, w, h),
+                    &picker(inputs, &self.black, w, h, crate::frame::Sampling::S422),
                 ));
                 Some(prev)
             }
@@ -470,7 +516,13 @@ impl Clock {
             let sound = s
                 .preview
                 .and_then(|p| sound_of(p, scene_defs, inputs).first().map(|h| h.0));
-            let pic = picker(inputs, &self.black, self.w, self.h);
+            let pic = picker(
+                inputs,
+                &self.black,
+                self.w,
+                self.h,
+                crate::frame::Sampling::S422,
+            );
             self.preview.frame(po, sh, rs, inputs, &pic, n, sound);
         }
     }
@@ -559,8 +611,28 @@ impl Clock {
             }
             _ => (None, None),
         };
-        let planes = program_planes(out, &mut self.pool, &mut self.shared_planes);
+        let want = if self.chroma.1 {
+            crate::frame::Sampling::S420
+        } else {
+            crate::frame::Sampling::S422
+        };
+        let (planes, sent) = program_planes(out, want, &mut self.pool, &mut self.shared_planes);
+        // 4:2:0 where 4:2:2 is wanted: composed on the GPU without its samples read back
+        // (none wanted them then), a receiver come since. That one frame isn't sent,
+        // rather than sent as written (bug run 2026-12-08-1 B3). (4:2:2 where 4:2:0 is
+        // wanted goes as it is: every receiver takes 4:2:2.)
+        if sent == crate::frame::Sampling::S420 && want == crate::frame::Sampling::S422 {
+            caption_next(sh, self.num, self.den);
+            return;
+        }
+        note_sent(sh, sent);
+        // The GPU's copy only where it is laid out as sent: a frame written in the other
+        // chroma the frame before (pipelined), or a direct picture uploaded 4:2:2 and sent
+        // 4:2:0, goes from memory.
+        #[cfg(feature = "gpu")]
+        let on_gpu = on_gpu.filter(|(_, at)| at[1].height as usize == sent.chroma_height(h));
         let mut f = planar(planes, w, h);
+        f.layout = sent.fourcc();
         (f.timecode, f.timestamp) = (Some(stamps.0), Some(stamps.1));
         caption_next(sh, self.num, self.den);
         #[cfg(feature = "gpu")]
@@ -675,16 +747,18 @@ fn warm_up(g: &mut crate::gpu::Gpu, w: usize, h: usize) {
     });
 }
 
-/// Each bus's picture: its input's newest, fitted to the program (`w` × `h`), or black.
+/// Each bus's picture: its input's newest, fitted to the program (`w` × `h`) in chroma
+/// `s` (§S.2a), or black (`black`, in that chroma).
 fn picker<'a>(
     inputs: &'a BTreeMap<u32, Arc<Slot>>,
     black: &'a Arc<Frame>,
     w: usize,
     h: usize,
+    s: crate::frame::Sampling,
 ) -> impl Fn(Option<u32>) -> Arc<Frame> + 'a {
     move |id: Option<u32>| -> Arc<Frame> {
         id.and_then(|i| inputs.get(&i))
-            .and_then(|slot| fitted(slot, w, h))
+            .and_then(|slot| fitted_as(slot, w, h, s))
             .unwrap_or_else(|| black.clone())
     }
 }
@@ -808,24 +882,76 @@ fn send_audio(
     }
 }
 
-/// The program's planes: a composed frame's moved into a set from `pool`; a shared
-/// picture's made once and kept in `shared_planes` while it is shown.
-fn program_planes(
+/// The planes made from the program's last shared picture, with their chroma.
+pub(super) type SharedPlanes = Option<(
+    std::sync::Weak<Frame>,
+    crate::frame::Sampling,
+    Arc<Vec<Plane>>,
+)>;
+
+/// The GPU compositor's output chroma for this frame (§S.2a), from the mode and whether
+/// the program output takes 4:2:0 as it is (`chroma`): 4:2:0 written as 4:2:0 then, else
+/// written as 4:2:2 (the one up-conversion, made in the same pass and shared by all that
+/// take the program). Never 4:2:0 while the program is read straight into shared memory:
+/// its receivers take 4:2:2.
+#[cfg(feature = "gpu")]
+pub(super) fn out_chroma_of(
+    chroma: (crate::frame::Sampling, bool),
+    ring_only: bool,
+) -> crate::gpu::OutChroma {
+    use crate::gpu::OutChroma;
+    match chroma {
+        (crate::frame::Sampling::S422, _) => OutChroma::S422,
+        (crate::frame::Sampling::S420, true) if !ring_only => OutChroma::S420,
+        (crate::frame::Sampling::S420, _) => OutChroma::S420As422,
+    }
+}
+
+/// The program's planes in chroma `want` (§S.2a), and the chroma they are in: a composed
+/// frame's moved into a set from `pool`; a shared picture's made once and kept in
+/// `shared_planes` while it is shown. A frame of the other chroma is converted (on the CPU
+/// path: a 4:2:2 composite averaged down to 4:2:0 once; on the GPU, a frame composed in
+/// 4:2:0 the frame before an output came to need 4:2:2: written twice up). A frame with
+/// no samples here (sizes only, read from the GPU later) goes in its own chroma.
+pub(super) fn program_planes(
     out: Composed,
+    want: crate::frame::Sampling,
     pool: &mut Vec<Arc<Vec<Plane>>>,
-    shared_planes: &mut Option<(std::sync::Weak<Frame>, Arc<Vec<Plane>>)>,
-) -> Arc<Vec<Plane>> {
+    shared_planes: &mut SharedPlanes,
+) -> (Arc<Vec<Plane>>, crate::frame::Sampling) {
     match out {
-        Composed::Owned(f) => to_planes(f, pool),
+        Composed::Owned(f) => {
+            let f = in_chroma(f, want);
+            let sampling = f.sampling;
+            (to_planes(f, pool), sampling)
+        }
         // The same picture as last frame: the same planes.
         Composed::Shared(f) => match &*shared_planes {
-            Some((last, p)) if last.upgrade().is_some_and(|l| Arc::ptr_eq(&l, &f)) => p.clone(),
+            Some((last, s, p))
+                if *s == want && last.upgrade().is_some_and(|l| Arc::ptr_eq(&l, &f)) =>
+            {
+                (p.clone(), *s)
+            }
             _ => {
-                let p = Arc::new((*f).clone().into_planes());
-                *shared_planes = Some((Arc::downgrade(&f), p.clone()));
-                p
+                let pic = in_chroma((*f).clone(), want);
+                let sampling = pic.sampling;
+                let p = Arc::new(pic.into_planes());
+                *shared_planes = Some((Arc::downgrade(&f), sampling, p.clone()));
+                (p, sampling)
             }
         },
+    }
+}
+
+/// `f` in chroma `want`, where it has samples to convert; else as it is.
+fn in_chroma(f: Frame, want: crate::frame::Sampling) -> Frame {
+    let f = if f.deferred() { f.pixels() } else { f };
+    if f.sampling == want || !f.has_samples() {
+        return f;
+    }
+    match want {
+        crate::frame::Sampling::S420 => f.into_420(),
+        crate::frame::Sampling::S422 => f.into_422(),
     }
 }
 
@@ -1133,6 +1259,7 @@ pub(super) fn recycled(pool: &mut Vec<Arc<Vec<Plane>>>) -> Frame {
         cb: Vec::new(),
         cr: Vec::new(),
         a: None,
+        sampling: crate::frame::Sampling::S422,
         coefs: None,
         gpu: None,
     };

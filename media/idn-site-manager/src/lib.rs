@@ -3,7 +3,7 @@
 //! authority, over HTTPS, opened with one site password.
 
 use idn_common::sync::LockOk as _;
-mod updates;
+pub mod updates;
 
 use idn_open_protocol::trust::{Authority, OptionScope};
 use idn_open_protocol::web::{self, Logins, Request, Response, Sessions};
@@ -18,13 +18,17 @@ use std::time::Duration;
 mod attention;
 mod backups;
 pub mod machines;
+mod machine_ops;
 mod matrix;
 pub mod mqtt_site;
 mod netaudio;
 mod netaudio_pool;
 mod requests;
+mod reach;
 mod saved;
 mod settings;
+mod site_api;
+pub mod site_settings;
 mod status;
 mod sync;
 mod tokens;
@@ -34,13 +38,12 @@ mod voice;
 /// checked, with its holder's role (`host::Handle::verify_token`).
 pub use tokens::{SITE_API, SiteToken, VOICE_APP};
 
-/// The site's templates (idn-site-manager.md §SM.5.1) in the Site Manager's folder.
-const TEMPLATES: &str = "templates.json";
 mod commands;
 pub mod config;
 pub mod discovery_server;
 mod events;
 mod files;
+pub mod journal;
 mod front;
 pub mod host;
 pub mod host_api;
@@ -326,15 +329,27 @@ impl Drop for SiteManagerPanel {
 impl SiteManagerPanel {
     /// Serves the panel for `authority` (whose files are in `dir`, and whose Discovery
     /// Server listens on `ds_port`) on all interfaces at `port`. (IDN Voice is the Site
-    /// Manager's, [`crate::host::start`]: not started here.)
+    /// Manager's, [`crate::host::start`]: not started here.) Its event log is the store's
+    /// in `dir` (`site.redb`).
     pub fn start(authority: Authority, dir: &Path, ds_port: u16, port: u16) -> io::Result<Self> {
-        Self::start_on(authority, dir, ds_port, port, None, None)
+        let store = idn_store::Store::open_redb(&dir.join("site.redb"))?;
+        // The site's options in the site's one settings store (E6, §SM.5.4).
+        let settings = site_settings::SiteSettings::open(&store)?;
+        authority.keep_options_in(Arc::new(settings.clone()))?;
+        let parts = SiteParts {
+            journal: journal::Journal::open(&store)?,
+            updates: updates::Updates::new(dir, authority.clone(), Some(store)),
+            settings,
+        };
+        Self::start_on(authority, dir, ds_port, port, None, None, parts)
     }
 
     /// [`start`](Self::start), the site's MQTT broker `broker` when given (the link
     /// component's, opened in the same folder: one broker per site, §SM.6), else its own;
     /// the site's users `users` when given (shared with the link component and Voice),
-    /// else its own on `dir`.
+    /// else its own on `dir`; the site's parts it shares with the link and the host
+    /// ([`SiteParts`]: the one event log and the one update manager, whose LAN way it
+    /// becomes).
     pub(crate) fn start_on(
         authority: Authority,
         dir: &Path,
@@ -342,12 +357,20 @@ impl SiteManagerPanel {
         port: u16,
         broker: Option<idn_mqtt::Broker>,
         users: Option<Arc<users::Users>>,
+        parts: SiteParts,
     ) -> io::Result<Self> {
+        let SiteParts {
+            journal,
+            updates,
+            settings,
+        } = parts;
         let (tls, fingerprint) = web::self_signed(dir, "IDN Site Manager")?;
         let l = TcpListener::bind(("0.0.0.0", port)).map_err(|e| {
             io::Error::new(e.kind(), format!("Site Manager panel port {port}: {e}"))
         })?;
         let port = l.local_addr()?.port();
+        // Machines reporting on the LAN take their releases from this API's port.
+        updates.set_lan(Arc::new(updates::LanWay::new(authority.clone(), port)));
         let state = Arc::new(State {
             authority,
             dir: dir.to_owned(),
@@ -357,25 +380,24 @@ impl SiteManagerPanel {
             logins: Arc::new(Logins::default()),
             log: Mutex::new(VecDeque::new()),
             sources: Mutex::new(None),
-            updates: updates::Updates::new(dir),
-            port,
-            watch: watch::Watch::start(ds_port),
+            updates,
+            settings,
+            watch: watch::Watch::start(ds_port, journal.clone()),
             users: users.unwrap_or_else(|| Arc::new(users::Users::new(dir))),
-            mqtt: mqtt_site::SiteMqtt::with_broker(dir, broker)
-                .map_err(|e| idn_open_protocol::log::log(&format!("site MQTT: {e}")))
-                .ok(),
+            mqtt: site_mqtt(dir, broker, &journal),
             http_seq: Mutex::default(),
             keys_lock: Mutex::default(),
             status_seen: Mutex::new((0, 0, serde_json::Value::Null, std::time::Instant::now())),
             status_cache: Mutex::new(None),
             voice: Mutex::new(None),
             revoker: Mutex::new(None),
+            link_side: Mutex::new(None),
         });
         // The Site Manager's own typed events (§N.41) into the site's log, with the
         // machines' alerts (a minute apart at most per event and subject).
         {
             let a = state.authority.clone();
-            state.watch.events.log.set_sink(move |l| {
+            state.watch.events.log().set_sink(move |l| {
                 let fp = l.detail["fingerprint"].as_str().unwrap_or("").to_owned();
                 let _ = a.add_event(&fp, "site manager", &l.level, &l.event, &l.text, &l.detail);
             });
@@ -426,7 +448,7 @@ impl SiteManagerPanel {
                     while !stop.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_secs(2));
                         let Some(s) = s3.upgrade() else { return };
-                        s.updates.tick(&s.authority, s.port, &s.watch.linked.now());
+                        s.updates.tick();
                     }
                 })?;
         }
@@ -522,10 +544,12 @@ struct State {
     /// The Discovery Server's source names, and when they were asked for (the routing
     /// matrix's transmitters not on a Node machine).
     sources: Mutex<Option<(std::time::Instant, Vec<String>)>>,
-    /// Releases and their rollout (idn-site-manager.md §SM.9).
-    updates: updates::Updates,
-    /// This panel's port (machines fetch their packages from it).
-    port: u16,
+    /// Releases and their rollout (idn-site-manager.md §SM.9): the site's one update
+    /// manager, shared with the link.
+    updates: Arc<updates::Updates>,
+    /// The site's one settings store (E6, idn-site-manager.md §SM.5.4): the options (the
+    /// authority keeps them there), module files and templates.
+    settings: site_settings::SiteSettings,
     /// Site monitoring (N5): clocks, links, streams, alerts, metrics.
     watch: Arc<watch::Watch>,
     /// Users, roles and the audit (N4, idn-site-manager.md §SM.3): the site's one list, shared with the link
@@ -546,10 +570,41 @@ struct State {
     /// With the link component: its revoke ([`machines::Revoker`]), the one rule every
     /// path takes; without it, [`machines::revoke_on_authority`].
     revoker: Mutex<Option<machines::Revoker>>,
+    /// With the link component: its side of the machines for the commands
+    /// ([`machine_ops`]: a machine reached only on the link is sent them there).
+    link_side: Mutex<Option<Arc<dyn machine_ops::LinkSide>>>,
 }
 
 fn ok() -> Response {
     Response::json(r#"{"ok":true}"#)
+}
+
+/// What the Site Manager's parts share, made once as it starts: the site's one event log,
+/// its one update manager and its one settings store.
+#[derive(Clone)]
+pub(crate) struct SiteParts {
+    pub(crate) journal: journal::Journal,
+    pub(crate) updates: Arc<updates::Updates>,
+    pub(crate) settings: site_settings::SiteSettings,
+}
+
+/// The site's broker (`broker`, the link component's, else its own in `dir`), its events
+/// into the site's journal; a broker of its own is where the journal publishes. `None`
+/// (said) when its store can't be opened.
+fn site_mqtt(
+    dir: &Path,
+    broker: Option<idn_mqtt::Broker>,
+    journal: &journal::Journal,
+) -> Option<mqtt_site::SiteMqtt> {
+    let own = broker.is_none();
+    let m = mqtt_site::SiteMqtt::with_broker(dir, broker)
+        .map_err(|e| idn_open_protocol::log::log(&format!("site MQTT: {e}")))
+        .ok()?;
+    m.set_journal(journal.clone());
+    if own {
+        journal.set_broker(m.broker().clone());
+    }
+    Some(m)
 }
 
 /// The JSON body's string field.

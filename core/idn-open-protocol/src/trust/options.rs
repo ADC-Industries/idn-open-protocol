@@ -8,6 +8,54 @@
 use crate::xml::Element;
 use std::collections::BTreeMap;
 use std::io;
+use std::path::PathBuf;
+
+/// Where the site authority keeps its options document (§E.20): a file of its own
+/// ([`OptionsFile`], `options.xml` in its folder: what [`Authority::open`] uses), or an
+/// application's store ([`Authority::open_with_options`]; the IDN Site Manager keeps the
+/// options in its one settings store, beside the settings it pushes to machines).
+///
+/// [`Authority::open`]: crate::trust::Authority::open
+/// [`Authority::open_with_options`]: crate::trust::Authority::open_with_options
+pub trait OptionsStore: Send + Sync {
+    /// The document as kept; `None`: none kept yet (a new site). A document there but
+    /// unreadable is an error, never `None` (read as none, its version started over below
+    /// what the devices hold, and they ignored every change).
+    fn load(&self) -> io::Result<Option<SiteOptions>>;
+    /// Keeps `doc` whole, in place of what was kept. Called with each change before the
+    /// change is pushed to the devices; an error leaves the change undone.
+    fn save(&self, doc: &SiteOptions) -> io::Result<()>;
+}
+
+/// The options kept in one file (`options.xml`), written whole (never cut off) and
+/// readable by the server's user alone.
+#[derive(Debug, Clone)]
+pub struct OptionsFile(pub PathBuf);
+
+impl OptionsStore for OptionsFile {
+    fn load(&self) -> io::Result<Option<SiteOptions>> {
+        let text = match std::fs::read_to_string(&self.0) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("{}: {e}", self.0.display()),
+                ));
+            }
+        };
+        SiteOptions::from_xml(&text).map(Some).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: can't be read", self.0.display()),
+            )
+        })
+    }
+
+    fn save(&self, doc: &SiteOptions) -> io::Result<()> {
+        super::pki::write_private(&self.0, doc.to_xml().as_bytes())
+    }
+}
 
 /// Where an option is set: the whole site, one device, one output or one input.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,10 +235,42 @@ impl SiteOptions {
         Some(s)
     }
 
+    /// A document from its entries (scope, key, value), at `version`: as an application's
+    /// store keeps it ([`OptionsStore`]). Values are taken as they are (they were checked
+    /// when they were set); a device scope's name is empty until
+    /// [`name_devices`](Self::name_devices).
+    pub fn from_entries(
+        version: u64,
+        entries: impl IntoIterator<Item = (OptionScope, String, String)>,
+    ) -> SiteOptions {
+        let mut s = SiteOptions {
+            version,
+            ..Default::default()
+        };
+        for (scope, key, value) in entries {
+            s.scope_mut(&scope, "").insert(key, value);
+        }
+        s
+    }
+
+    /// Gives each device scope with no name the one `name_of` knows for its fingerprint
+    /// (the operator's reading aid; nothing else uses it).
+    pub fn name_devices(&mut self, name_of: impl Fn(&str) -> Option<String>) {
+        for (fp, (name, _)) in self.devices.iter_mut() {
+            if name.is_empty()
+                && let Some(n) = name_of(fp)
+            {
+                *name = n;
+            }
+        }
+    }
+
+    /// The document as XML text (`<idn_options …>`).
     pub fn to_xml(&self) -> String {
         self.to_element().to_xml()
     }
 
+    /// A document from its XML text; `None` if it isn't one.
     pub fn from_xml(s: &str) -> Option<Self> {
         crate::xml::parse(s).and_then(|e| Self::from_element(&e))
     }

@@ -19,12 +19,8 @@ pub use snapshot::{
     backup_copy, move_redb_into, renew_after_restore, renew_after_restore_store, restore_snapshot,
 };
 
-/// The stream's journal of events (joins, revocations, dead letters, online, offline,
-/// recoveries): a sequence number → one JSON record, the newest [`JOURNAL_KEPT`] kept.
-const STREAM_EVENTS: idn_store::Table<u64, [u8]> = idn_store::Table::new("stream_events");
-/// The stream's own values: `stream_id` (a new one in every snapshot, so a restored
-/// Site Manager is told apart from the one before).
-const STREAM_META: idn_store::Table<str, str> = idn_store::Table::new("stream_meta");
+// The site's journal (`crate::journal`, the one event log) and its own values.
+use crate::journal::{STREAM_EVENTS, STREAM_META};
 /// Inbox items that are a dead letter sent again: their sequence → the retry's number.
 const STREAM_RETRIES: idn_store::Table<u64, u32> = idn_store::Table::new("stream_retries");
 /// Every fingerprint revoked here (from either API, or the console) or applied by the
@@ -33,8 +29,6 @@ const STREAM_RETRIES: idn_store::Table<u64, u32> = idn_store::Table::new("stream
 /// lets the machine join again (§SM.4.5).
 pub(super) const REVOKED: idn_store::Table<str, [u8]> = idn_store::Table::new("revoked");
 
-/// Journal events kept for a stream to catch up on.
-const JOURNAL_KEPT: u64 = 100_000;
 /// The most a stop waits for a store commit to finish, each of its two times.
 const SETTLE_WITHIN: Duration = Duration::from_millis(1500);
 /// The most a stop waits to give back the router's forward (beside the settling).
@@ -66,8 +60,6 @@ pub(crate) struct State {
     stopping: AtomicBool,
     /// The application has applied its revocations since this start.
     revocations_applied: AtomicBool,
-    /// The newest journal event's number, for the streams waiting on it.
-    journal: tokio::sync::watch::Sender<u64>,
     /// The stream connected now: told to end when another takes its place.
     stream: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Events for the journal ([`SiteManager::emit`]), on a channel of their own: the
@@ -84,7 +76,6 @@ impl State {
         State {
             stopping: AtomicBool::new(false),
             revocations_applied: AtomicBool::new(false),
-            journal: tokio::sync::watch::Sender::new(0),
             stream: Mutex::new(None),
             journal_tx,
             journal_rx: Mutex::new(Some(journal_rx)),
@@ -109,14 +100,11 @@ impl SiteManager {
     /// of events started (every Site Manager's: `GET /api/events` and `idn/site/events`,
     /// §SM.6.2; a sidecar's stream too, its inbox going there instead of the broker).
     pub(crate) fn sidecar_start(&self) -> io::Result<()> {
+        // (The journal's own tables are made as it opens.)
         self.0.store.write(|w| {
-            w.create_table(STREAM_EVENTS)?;
-            w.create_table(STREAM_META)?;
             w.create_table(STREAM_RETRIES)?;
             w.create_table(REVOKED)
         })?;
-        let n = self.journal_last().unwrap_or(0);
-        self.0.sidecar.journal.send_replace(n);
         if let Some(rx) = self.0.sidecar.journal_rx.lock_ok().take() {
             self.keep_task(tokio::spawn(self.clone().journal_events(rx)));
         }

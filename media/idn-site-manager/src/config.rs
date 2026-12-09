@@ -290,7 +290,7 @@ impl SmConfig {
     /// ([`crate::link::server::Config::link_from_env`]: `IDN_QUIC_PUBLIC`, `IDN_STUN`,
     /// `IDN_PORTMAP`, the tunnel …).
     pub fn link_component(&self) -> io::Result<crate::host::LinkComponent> {
-        let mut server = crate::link::server::Config {
+        let server = crate::link::server::Config {
             data_dir: self.dir.clone(),
             quic: self.quic.value,
             public_urls: self.public_urls.value.clone(),
@@ -300,10 +300,6 @@ impl SmConfig {
             ..crate::link::server::Config::default()
         }
         .link_from_env()?;
-        // A quick tunnel reaches the HTTP port as it finally is (§SM.17).
-        if let Some(t) = server.tunnel.as_mut() {
-            t.set_http(self.http.value);
-        }
         Ok(crate::host::LinkComponent {
             http: self.http.value,
             api_key: crate::link::api_key(&self.dir)?,

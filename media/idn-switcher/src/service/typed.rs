@@ -372,6 +372,19 @@ pub enum Command {
         /// Announced or not.
         on: bool,
     },
+    /// Sets the compositor's chroma (§S.2a); each part optional.
+    CompositorChroma {
+        /// `auto` (4:2:0 while every live video input is 4:2:0), `422` (always) or `420`
+        /// (always, but for a chroma or colour key in use and an HDR program).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setting: Option<String>,
+        /// Whether a graphic, title or still on air forces 4:2:2 (default off).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        graphics_422: Option<bool>,
+        /// Seconds 4:2:0 must be wanted before it is taken (0–60, default 2).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_s: Option<f64>,
+    },
     /// Removes an input.
     RemoveInput {
         /// The input.

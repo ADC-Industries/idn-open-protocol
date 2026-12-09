@@ -587,3 +587,243 @@ fn one_sample_converts_both_ways() {
         [255.0, 128.0, 128.0]
     );
 }
+
+/// BT.601 planes re-matrixed as BT.709 on the samples come out as the trip through
+/// R'G'B' made them (colours inside both gamuts; flat pixel pairs), greys untouched.
+#[test]
+fn rematrix_matches_the_trip_through_rgb() {
+    let pairs: [(u8, u8, u8); 6] = [
+        (16, 128, 128),
+        (235, 128, 128),
+        (126, 100, 160),
+        (110, 150, 100),
+        (170, 140, 120),
+        (60, 110, 150),
+    ];
+    let (w, h) = (pairs.len() * 2, 1);
+    let y: Vec<u8> = pairs.iter().flat_map(|p| [p.0; 2]).collect();
+    let cb: Vec<u8> = pairs.iter().map(|p| p.1).collect();
+    let cr: Vec<u8> = pairs.iter().map(|p| p.2).collect();
+    let plane = |data: &[u8], pw: usize| Plane {
+        width: pw,
+        height: h,
+        data: data.to_vec(),
+    };
+    let src = ColorConfig {
+        matrix: Matrix::Bt601,
+        ..ColorConfig::default()
+    };
+    let rgba = planes_to_rgba(
+        &[plane(&y, w), plane(&cb, w / 2), plane(&cr, w / 2)],
+        w,
+        h,
+        AlphaMode::Opaque,
+        &src,
+    );
+    let want = rgba_to_planes(
+        &rgba,
+        w,
+        h,
+        w * 4,
+        Fourcc::Shq2,
+        AlphaMode::Opaque,
+        &ColorConfig::default(),
+    );
+    let (mut y2, mut cb2, mut cr2) = (y.clone(), cb.clone(), cr.clone());
+    rematrix_422(&mut y2, &mut cb2, &mut cr2, w, Matrix::Bt601, Matrix::Bt709);
+    // (The trip through 8-bit R'G'B' rounds twice.)
+    let near = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 2);
+    assert!(near(&y2, &want[0].data), "{y2:?} vs {:?}", want[0].data);
+    assert!(near(&cb2, &want[1].data), "{cb2:?} vs {:?}", want[1].data);
+    assert!(near(&cr2, &want[2].data), "{cr2:?} vs {:?}", want[2].data);
+    assert_eq!((y2[0], cb2[0], cr2[0], y2[2]), (16, 128, 128, 235));
+    // The same matrix both sides: nothing changes.
+    rematrix_422(&mut y2, &mut cb2, &mut cr2, w, Matrix::Bt709, Matrix::Bt709);
+    assert!(near(&y2, &want[0].data));
+}
+
+/// A test picture of `w` × `h` for the HDR tone maps: Y swept across, Cb and Cr down and
+/// across (every level of each met), chroma `cw` × `ch`.
+pub(crate) fn hdr_test_picture(w: usize, h: usize, cw: usize, ch: usize) -> Vec<Plane> {
+    let y = (0..w * h)
+        .map(|i| ((i % w) * 255 / (w - 1).max(1)) as u8 ^ ((i / w) as u8 & 7))
+        .collect();
+    let cb = (0..cw * ch)
+        .map(|i| ((i / cw) * 255 / (ch - 1).max(1)) as u8)
+        .collect();
+    let cr = (0..cw * ch)
+        .map(|i| ((i % cw) * 255 / (cw - 1).max(1)) as u8 ^ ((i / cw) as u8).wrapping_mul(37))
+        .collect();
+    vec![
+        Plane {
+            width: w,
+            height: h,
+            data: y,
+        },
+        Plane {
+            width: cw,
+            height: ch,
+            data: cb,
+        },
+        Plane {
+            width: cw,
+            height: ch,
+            data: cr,
+        },
+    ]
+}
+
+/// One pixel tone-mapped in `f64` with the transfer functions themselves, no tables:
+/// what the CPU's and the GPU's tone maps approximate (`cfg` as the CPU path reads it).
+pub(crate) fn hdr_exact_pixel(y: u8, cb: u8, cr: u8, cfg: &ColorConfig) -> [u8; 3] {
+    use transfer::{KB_2020, KR_2020};
+    let (kr, kb) = cfg.matrix.kr_kb();
+    let kg = 1.0 - kr - kb;
+    let (ys, cs, yo) = if cfg.limited {
+        (1.0 / 219.0, 1.0 / 224.0, 16.0)
+    } else {
+        (1.0 / 255.0, 1.0 / 255.0, 0.0)
+    };
+    let (yv, b, r) = (
+        (y as f64 - yo) * ys,
+        (cb as f64 - 128.0) * cs,
+        (cr as f64 - 128.0) * cs,
+    );
+    let white = cfg.sdr_white_nits.max(1.0) as f64;
+    let rgb = [
+        yv + 2.0 * (1.0 - kr) * r,
+        yv - 2.0 * (1.0 - kb) * kb / kg * b - 2.0 * (1.0 - kr) * kr / kg * r,
+        yv + 2.0 * (1.0 - kb) * b,
+    ]
+    .map(|v| v.clamp(0.0, 1.0));
+    let mut l = match cfg.transfer {
+        Transfer::Hlg => rgb.map(hlg_inverse_oetf),
+        _ => rgb.map(|v| (pq_eotf(v) / white).min(8.0)),
+    };
+    if cfg.transfer == Transfer::Hlg {
+        let s =
+            (KR_2020 * l[0] + (1.0 - KR_2020 - KB_2020) * l[1] + KB_2020 * l[2]).clamp(0.0, 1.0);
+        let gain = 1000.0 * s.powf(0.2) / white;
+        l = l.map(|v| (v * gain).min(8.0));
+    }
+    if cfg.primaries == Primaries::Bt2020 {
+        let m = BT2020_TO_709.map(|r| r.map(|v| v as f64 / 2048.0));
+        l = [0, 1, 2].map(|k| m[k][0] * l[0] + m[k][1] * l[1] + m[k][2] * l[2]);
+    }
+    l.map(|v| {
+        let v = v.clamp(0.0, 1.0);
+        let e = if v <= 0.0031308 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        (e * 255.0).round() as u8
+    })
+}
+
+/// `planes` (3, 8-bit) tone-mapped pixel by pixel with [`hdr_exact_pixel`], chroma the
+/// nearest sample as the CPU takes it: opaque RGBA.
+pub(crate) fn hdr_exact_rgba(planes: &[Plane], cfg: &ColorConfig) -> Vec<u8> {
+    let (w, h) = (planes[0].width, planes[0].height);
+    let (c, cw, ch) = (&planes[1], planes[1].width, planes[1].height);
+    let (sx, sy) = (w.div_ceil(cw), h.div_ceil(ch));
+    let mut out = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let k = (y / sy).min(ch - 1) * cw + (x / sx).min(cw - 1);
+            let [r, g, b] =
+                hdr_exact_pixel(planes[0].data[y * w + x], c.data[k], planes[2].data[k], cfg);
+            out.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    out
+}
+
+/// sRGB-encoded 8 bits → linear light (1.0 white).
+fn srgb_linear(v: u8) -> f64 {
+    let e = v as f64 / 255.0;
+    if e <= 0.04045 {
+        e / 12.92
+    } else {
+        ((e + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// How far one RGBA picture is from another: the largest difference of any channel in
+/// levels and in linear light (of white), and the share of channels more than a level
+/// apart.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Apart {
+    pub levels: i32,
+    pub linear: f64,
+    pub share: f64,
+}
+
+/// [`Apart`] for `a` against `b` (RGBA, alpha left out).
+pub(crate) fn apart(a: &[u8], b: &[u8]) -> Apart {
+    let mut r = Apart::default();
+    let mut over = 0usize;
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        if i % 4 == 3 {
+            continue;
+        }
+        r.levels = r.levels.max((*x as i32 - *y as i32).abs());
+        r.linear = r.linear.max((srgb_linear(*x) - srgb_linear(*y)).abs());
+        over += usize::from(x.abs_diff(*y) > 1);
+    }
+    r.share = over as f64 / (a.len() / 4 * 3) as f64;
+    r
+}
+
+/// The configurations the tone-map tests go through: PQ and HLG, BT.2020 and BT.709
+/// primaries, limited and full range, three SDR whites.
+pub(crate) fn hdr_test_configs() -> Vec<ColorConfig> {
+    let mut all = Vec::new();
+    for transfer in [Transfer::Pq, Transfer::Hlg] {
+        for primaries in [Primaries::Bt2020, Primaries::Bt709] {
+            for limited in [true, false] {
+                for white in [80.0, 203.0, 1000.0] {
+                    all.push(ColorConfig {
+                        matrix: Matrix::Bt2020,
+                        limited,
+                        transfer,
+                        primaries,
+                        sdr_white_nits: white,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
+    all
+}
+
+/// The pictures they take: 4:2:2, 4:2:0 and 4:4:4 (an odd width: the last chroma sample
+/// covers the rest), as (width, height, chroma width, chroma height).
+pub(crate) const HDR_TEST_SHAPES: [(usize, usize, usize, usize); 3] =
+    [(257, 66, 129, 66), (320, 90, 160, 45), (64, 64, 64, 64)];
+
+/// The CPU's tone map against the exact sums: its tables (R′ to 12 bits, in 8.24) within
+/// 0.015 of white in linear light (0.0115 worked out: 2 levels in the mid-tones), under
+/// 0.1% of channels more than a level off. Where BT.2020 → BT.709 all but cancels a
+/// channel near black its levels may be further apart (15 worked out; 50 with 10-bit R′
+/// in 16.16, 0.05 of white, 0.9% of channels).
+#[test]
+fn the_cpu_tone_map_is_near_the_exact_sums() {
+    for cfg in hdr_test_configs() {
+        for (w, h, cw, ch) in HDR_TEST_SHAPES {
+            let planes = hdr_test_picture(w, h, cw, ch);
+            let mut cpu = Vec::new();
+            planes_to_rgba_into(&planes, w, h, AlphaMode::Opaque, &cfg, &mut cpu);
+            let d = apart(&cpu, &hdr_exact_rgba(&planes, &cfg));
+            let what = format!(
+                "{:?} {:?} limited {} white {} {w}×{h}",
+                cfg.transfer, cfg.primaries, cfg.limited, cfg.sdr_white_nits
+            );
+            assert!(
+                d.linear <= 0.015 && d.share < 0.001 && d.levels <= 18,
+                "{what}: {d:?} from the exact sums"
+            );
+        }
+    }
+}

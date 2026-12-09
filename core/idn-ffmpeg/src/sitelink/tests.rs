@@ -1,5 +1,32 @@
 use super::*;
 
+/// An AAC frame crosses as it came (`C`): config, frame and its counts back as sent; a
+/// message cut short is no frame.
+#[test]
+fn aac_crosses_as_it_came() {
+    let c = idn_open_protocol::codec::CodedAudio {
+        data: vec![0x21, 0x10, 0x05, 0xff],
+        config: vec![0x11, 0x90],
+        samples: 1024,
+        channels: 2,
+        sample_rate: 48_000,
+    };
+    let m = aac_message(&c);
+    let back = parse_aac(&m).unwrap();
+    assert_eq!(
+        (
+            back.data,
+            back.config,
+            back.samples,
+            back.channels,
+            back.sample_rate
+        ),
+        (c.data.clone(), c.config.clone(), 1024, 2, 48_000)
+    );
+    assert!(parse_aac(&m[..16]).is_none() || m.len() <= 16);
+    assert!(parse_aac(&m[..10]).is_none());
+}
+
 #[test]
 fn messages_round_trip() {
     let m = video_message(

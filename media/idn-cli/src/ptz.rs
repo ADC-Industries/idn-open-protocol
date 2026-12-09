@@ -1,7 +1,7 @@
 //! Sends camera control and recording commands to a source (spec §1.7), connecting as
 //! a metadata-only receiver.
 //!
-//! Options: `idn-ptz --help`.
+//! Options: `idn ptz --help`.
 
 use idn_open_protocol::control::{self, parse_element, ptz};
 use idn_open_protocol::frame::{Frame, Limits, TIMECODE_SYNTHESIZE, kind, read_frame};
@@ -12,7 +12,7 @@ use std::time::Duration;
 pub fn main() -> std::io::Result<()> {
     idn_open_protocol::log::set_logger(idn_open_protocol::log::print_logger);
     let mut args = idn_open_protocol::cli::Args::new(
-        "usage: idn-ptz <ip[:port] | \"HOST (source)\"> [--server HOST[:PORT]] [--name NAME] COMMAND...\n\
+        "usage: idn ptz <ip[:port] | \"HOST (source)\"> [--server HOST[:PORT]] [--name NAME] COMMAND...\n\
          commands: zoom=Z zoom-speed=V pan-tilt=P,T pan-tilt-speed=P,T store=N recall=N[,S] focus=auto|D\n\
          \x20         focus-speed=V wb=auto|indoor|outdoor|one_shot|R,B exposure=auto|E|I,G,S\n\
          \x20         record-start=HINT record-level=DB|-inf record-stop wait=SECONDS",

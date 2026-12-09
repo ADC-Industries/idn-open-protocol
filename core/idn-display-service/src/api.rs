@@ -27,32 +27,84 @@ const LOGIN: web::ui::Login = web::ui::Login {
     user: false,
 };
 
-/// Serves the API on 127.0.0.1:`port`, and on the network on `lan` once the machine is in
-/// a site (tokens can then be checked).
-pub fn serve(svc: &Arc<Service>, port: u16, lan: Option<u16>) -> std::io::Result<()> {
+/// Serves the API on 127.0.0.1:`port` (none: not on this machine), and on the network on
+/// `lan` once the machine is in a site (tokens can then be checked). The flag returned
+/// stops both when set (a program that ends with its process may ignore it).
+pub fn serve(
+    svc: &Arc<Service>,
+    port: Option<u16>,
+    lan: Option<u16>,
+) -> std::io::Result<Arc<AtomicBool>> {
+    let t = svc.tokens.clone();
+    serve_with(
+        svc,
+        port,
+        lan,
+        move || t.as_ref().is_some_and(|t| t.available()),
+        false,
+    )
+}
+
+/// As [`serve`], the network port running while `lan_when` says so, stopped when it no
+/// longer does (a device whose tokens can be checked from its link alone listens only on
+/// its site's network, not on one it was taken to).
+pub fn serve_when(
+    svc: &Arc<Service>,
+    port: Option<u16>,
+    lan: Option<u16>,
+    lan_when: impl Fn() -> bool + Send + 'static,
+) -> std::io::Result<Arc<AtomicBool>> {
+    serve_with(svc, port, lan, lan_when, true)
+}
+
+/// The two: the network port started once (`follow` false) or following `lan_when`.
+fn serve_with(
+    svc: &Arc<Service>,
+    port: Option<u16>,
+    lan: Option<u16>,
+    lan_when: impl Fn() -> bool + Send + 'static,
+    follow: bool,
+) -> std::io::Result<Arc<AtomicBool>> {
     let stop = Arc::new(AtomicBool::new(false));
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
-    let handler: web::Handler = {
-        let svc = svc.clone();
-        Arc::new(move |r: Request| svc.handle(r))
-    };
-    web::serve(listener, None, handler, stop.clone())?;
-    if let (Some(lan_port), Some(t)) = (lan, svc.tokens.clone()) {
+    // The open API on this machine; none where other programs mustn't have it (Android:
+    // every app on the device could reach a loopback port).
+    if let Some(port) = port {
+        let listener = TcpListener::bind(("127.0.0.1", port))?;
+        let handler: web::Handler = {
+            let svc = svc.clone();
+            Arc::new(move |r: Request| svc.handle(r))
+        };
+        web::serve(listener, None, handler, stop.clone())?;
+    }
+    if let (Some(lan_port), Some(_)) = (lan, svc.tokens.as_ref()) {
         let handler: web::Handler = {
             let svc = svc.clone();
             Arc::new(move |r: Request| svc.handle_lan(r))
         };
-        web::lan::start_when(
-            svc.dir(),
-            "IDN Display",
-            lan_port,
-            stop,
-            handler,
-            move || t.available(),
-            |m| println!("idn-display: {m}"),
-        );
+        let say = |m: &str| println!("idn-display: {m}");
+        if follow {
+            web::lan::start_while(
+                svc.dir(),
+                "IDN Display",
+                lan_port,
+                stop.clone(),
+                handler,
+                lan_when,
+                say,
+            );
+        } else {
+            web::lan::start_when(
+                svc.dir(),
+                "IDN Display",
+                lan_port,
+                stop.clone(),
+                handler,
+                lan_when,
+                say,
+            );
+        }
     }
-    Ok(())
+    Ok(stop)
 }
 
 impl Service {

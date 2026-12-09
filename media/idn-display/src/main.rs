@@ -9,17 +9,18 @@
 use idn_common::sync::LockOk as _;
 mod commands;
 mod control;
+#[cfg(test)]
 mod fallback;
 #[cfg(target_os = "linux")]
 mod kms;
 mod pads;
-mod proto;
+use idn_display_proto::proto;
 mod receive;
 mod render;
 mod service;
 mod still;
 mod vcam;
-mod view;
+use idn_display_proto::view;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -207,6 +208,7 @@ impl App {
             secure: base.secure.clone(),
             discovery_server: base.discovery_server.clone(),
             gpu: self.renderer.as_ref().map(|r| r.hand_in()),
+            gpu_software: self.renderer.as_ref().is_some_and(|r| r.software),
             game: self.game,
             sync: None,
         };
@@ -362,6 +364,7 @@ fn main() {
         secure: node.as_ref().map(|n| n.secure_config()),
         discovery_server: None,
         gpu: None,
+        gpu_software: false,
         game,
         sync: None,
     });
@@ -451,6 +454,7 @@ fn main() {
         secure: node.as_ref().map(|n| n.secure_config()),
         discovery_server: None,
         gpu: None,
+        gpu_software: false,
         game,
         sync: None,
     };

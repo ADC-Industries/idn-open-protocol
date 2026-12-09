@@ -126,8 +126,9 @@ impl SiteManager {
         // Voice writes it (a torn copy).
         let voice = crate::backups::voice_store_copy(&self.data_dir().join(VOICE_DIR))?;
         let voice_open = voice.is_some();
-        let (mut files, mut bytes) =
-            snap::copy_dir(data, out, &|n: &str, depth: usize| skipped(n, depth, voice_open))?;
+        let (mut files, mut bytes) = snap::copy_dir(data, out, &|n: &str, depth: usize| {
+            skipped(n, depth, voice_open)
+        })?;
         if let Some(v) = voice {
             let vdir = out.join(VOICE_DIR);
             std::fs::create_dir_all(&vdir)?;
@@ -135,7 +136,10 @@ impl SiteManager {
             files += 1;
             bytes += v.len() as u64;
         }
-        let (files, bytes) = (files + 1, bytes + std::fs::metadata(out.join("site.redb"))?.len());
+        let (files, bytes) = (
+            files + 1,
+            bytes + std::fs::metadata(out.join("site.redb"))?.len(),
+        );
         let summary = serde_json::json!({
             "ok": true,
             "created_ms": wire::now_ms(),
@@ -181,12 +185,14 @@ pub fn backup_copy(store: &Store, dir: &Path) -> io::Result<Vec<u8>> {
 /// (`snap::copy_tables`): one not listed here (added without being listed) fails the
 /// snapshot rather than being left out.
 const SNAPSHOT_TABLES: &[&dyn snap::AnyTable] = &[
+    // Module files before E6's one settings store (2026-12-08), left in older files.
+    &snap::Retired("modules"),
     &TOKENS,
     &MACHINES,
     &SEEN,
     &INBOX,
     &OUTBOUND,
-    &MODULES,
+    &SETTINGS,
     &COMMANDS,
     &DEAD,
     &RECENT,
@@ -228,7 +234,10 @@ pub fn restore_snapshot(from: &Path, data: &Path, replace: bool) -> io::Result<u
         if !replace {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                format!("{} isn't empty (restore-snapshot … --replace)", data.display()),
+                format!(
+                    "{} isn't empty (restore-snapshot … --replace)",
+                    data.display()
+                ),
             ));
         }
         snap::empty_dir(data)?;
@@ -237,7 +246,11 @@ pub fn restore_snapshot(from: &Path, data: &Path, replace: bool) -> io::Result<u
     // manifest; below, what a snapshot never copies.
     let (files, _) = snap::copy_dir(from, data, &|n: &str, depth: usize| {
         // (Voice's database in a snapshot is its consistent copy: put back.)
-        if depth == 0 { n == MANIFEST } else { skipped(n, depth, false) }
+        if depth == 0 {
+            n == MANIFEST
+        } else {
+            skipped(n, depth, false)
+        }
     })?;
     renew_after_restore(data)?;
     Ok(files)

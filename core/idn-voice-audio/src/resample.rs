@@ -8,35 +8,52 @@ pub struct Resampler {
     /// The next output's place in `hist`.
     pos: f64,
     hist: Vec<f32>,
-    /// The filter's cut-off (of the input's Nyquist).
-    cut: f64,
+    /// The filter at `PHASES + 1` evenly spaced fractional positions, 32 taps each: worked
+    /// out once (the kernel's sine and cosines per tap per output sample cost a phone's
+    /// core several per cent a channel); a position between two is interpolated.
+    table: Vec<[f32; 2 * HALF]>,
 }
 
 const HALF: usize = 16;
+/// Fractional positions in the table.
+const PHASES: usize = 256;
+
+/// The windowed sinc at `x` taps from the output's place, cut off at `cut` of the
+/// input's Nyquist.
+fn kernel(x: f64, cut: f64) -> f64 {
+    let a = x.abs();
+    if a >= HALF as f64 {
+        return 0.0;
+    }
+    let y = std::f64::consts::PI * x * cut;
+    let sinc = if y.abs() < 1e-9 { 1.0 } else { y.sin() / y };
+    // (Blackman over the taps.)
+    let t = (x / HALF as f64 + 1.0) * 0.5;
+    let w = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * t).cos()
+        + 0.08 * (4.0 * std::f64::consts::PI * t).cos();
+    cut * sinc * w
+}
 
 impl Resampler {
     pub fn new(from: u32, to: u32) -> Resampler {
         let step = f64::from(from.max(1)) / f64::from(to.max(1));
+        let cut = (1.0 / step).min(1.0) * 0.92;
+        let table = (0..=PHASES)
+            .map(|p| {
+                let frac = p as f64 / PHASES as f64;
+                let mut taps = [0f32; 2 * HALF];
+                for (j, t) in taps.iter_mut().enumerate() {
+                    *t = kernel(frac - (j as f64 + 1.0 - HALF as f64), cut) as f32;
+                }
+                taps
+            })
+            .collect();
         Resampler {
             step,
             pos: HALF as f64,
             hist: vec![0.0; HALF],
-            cut: (1.0 / step).min(1.0) * 0.92,
+            table,
         }
-    }
-
-    fn kernel(&self, x: f64) -> f64 {
-        let a = x.abs();
-        if a >= HALF as f64 {
-            return 0.0;
-        }
-        let y = std::f64::consts::PI * x * self.cut;
-        let sinc = if y.abs() < 1e-9 { 1.0 } else { y.sin() / y };
-        // (Blackman over the taps.)
-        let t = (x / HALF as f64 + 1.0) * 0.5;
-        let w = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * t).cos()
-            + 0.08 * (4.0 * std::f64::consts::PI * t).cos();
-        self.cut * sinc * w
     }
 
     /// `input` in, what it gives out appended to `out`.
@@ -44,13 +61,16 @@ impl Resampler {
         self.hist.extend_from_slice(input);
         while self.pos + (HALF as f64) < self.hist.len() as f64 {
             let base = self.pos.floor() as usize;
-            let frac = self.pos - base as f64;
-            let mut acc = 0.0f64;
+            let at = (self.pos - base as f64) * PHASES as f64;
+            let p = (at as usize).min(PHASES - 1);
+            let w = (at - p as f64) as f32;
+            let (t0, t1) = (&self.table[p], &self.table[p + 1]);
+            let src = &self.hist[base + 1 - HALF..base + 1 + HALF];
+            let mut acc = 0.0f32;
             for j in 0..2 * HALF {
-                let k = base + j + 1 - HALF;
-                acc += f64::from(self.hist[k]) * self.kernel(frac - (j as f64 + 1.0 - HALF as f64));
+                acc += src[j] * (t0[j] + (t1[j] - t0[j]) * w);
             }
-            out.push(acc as f32);
+            out.push(acc);
             self.pos += self.step;
         }
         let used = (self.pos.floor() as usize).saturating_sub(HALF);
@@ -100,6 +120,31 @@ mod tests {
             );
             let a = amp(&out[4800..43_200], 1000.0);
             assert!((a - 0.5).abs() < 0.02, "{rate}: {a}");
+        }
+    }
+
+    /// The table gives what the kernel worked out each time gave, to well under the
+    /// 16-bit step.
+    #[test]
+    fn the_table_matches_the_kernel() {
+        for (from, to) in [(44_100u32, 48_000u32), (16_000, 48_000), (48_000, 44_100)] {
+            let rs = Resampler::new(from, to);
+            let cut = (f64::from(to) / f64::from(from)).min(1.0) * 0.92;
+            for i in 0..1000 {
+                let frac = i as f64 / 1000.0;
+                let at = frac * PHASES as f64;
+                let p = (at as usize).min(PHASES - 1);
+                let w = (at - p as f64) as f32;
+                for j in 0..2 * HALF {
+                    let x = frac - (j as f64 + 1.0 - HALF as f64);
+                    let (t0, t1) = (rs.table[p][j], rs.table[p + 1][j]);
+                    let got = t0 + (t1 - t0) * w;
+                    assert!(
+                        (got as f64 - kernel(x, cut)).abs() < 2e-5,
+                        "{from}→{to} {frac} {j}"
+                    );
+                }
+            }
         }
     }
 }

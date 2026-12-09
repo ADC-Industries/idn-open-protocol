@@ -6,7 +6,7 @@
 //! scene's copy of a global layer (§S.5), which keeps its place and visibility per scene.
 
 use crate::compose;
-use crate::frame::{Frame, Ycc};
+use crate::frame::{Frame, Sampling, Ycc, mean_up};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -457,17 +457,14 @@ pub fn pass_through(items: &[Item]) -> Option<u32> {
 
 /// A transparent canvas: black, alpha 0.
 pub fn canvas(w: usize, h: usize) -> Frame {
-    let cw = Frame::chroma_width(w);
-    Frame {
-        width: w,
-        height: h,
-        y: vec![Ycc::BLACK.0; w * h],
-        cb: vec![128; cw * h],
-        cr: vec![128; cw * h],
-        a: Some(vec![0; w * h]),
-        coefs: None,
-        gpu: None,
-    }
+    canvas_as(w, h, Sampling::S422)
+}
+
+/// A transparent canvas, its chroma laid out as `s` (§S.2a).
+pub fn canvas_as(w: usize, h: usize, s: Sampling) -> Frame {
+    let mut c = Frame::solid_as(w, h, Ycc::BLACK, s);
+    c.a = Some(vec![0; w * h]);
+    c
 }
 
 /// Whether `items` cover the whole canvas: an item over all of it, upright, at full
@@ -500,7 +497,21 @@ pub fn render(
     items: &[Item],
     pic: &dyn Fn(u32) -> Option<Arc<Frame>>,
 ) -> Frame {
-    let mut c = canvas(w, h);
+    render_as(w, h, items, pic, Sampling::S422)
+}
+
+/// As [`render`], on a canvas whose chroma is laid out as `s`: a 4:2:0 canvas (§S.2a, the
+/// CPU compositor in 4:2:0) is [`Frame::into_420`] of the 4:2:2 one, each layer's chroma
+/// made for both rows a 4:2:0 row serves and averaged (a layer over a layer below that
+/// differs between those rows: within a step of it).
+pub fn render_as(
+    w: usize,
+    h: usize,
+    items: &[Item],
+    pic: &dyn Fn(u32) -> Option<Arc<Frame>>,
+    s: Sampling,
+) -> Frame {
+    let mut c = canvas_as(w, h, s);
     for it in items.iter().filter(|i| i.visible && i.opacity > 0.0) {
         let place = (
             it.rect.0 as f64 * w as f64,
@@ -676,59 +687,10 @@ fn cover(c: &mut Frame, src: &Frame, x: usize, y: usize, o: u32) {
 }
 
 /// Blends `src` (already at its rectangle's size) over the canvas at (`x`, `y`) (`x` even)
-/// by `blend` on luma, mixed by its coverage at opacity `o` (0–256); chroma mixes normally.
-/// Bands of rows in parallel; clipped at the right and bottom.
+/// by `blend` on luma, mixed by its coverage at opacity `o` (0–256); chroma mixes normally
+/// (as `compose::key_at`, on a 4:2:2 or 4:2:0 canvas). Clipped at the right and bottom.
 fn key_blend(c: &mut Frame, src: &Frame, x: usize, y: usize, o: u32, blend: Blend) {
-    let (w, h) = (c.width, c.height);
-    let (cw, scw) = (Frame::chroma_width(w), Frame::chroma_width(src.width));
-    let rows = src.height.min(h.saturating_sub(y));
-    let n = src.width.min(w.saturating_sub(x));
-    let cn = scw.min(cw.saturating_sub(x / 2));
-    if rows == 0 || n == 0 {
-        return;
-    }
-    let sa = src.a.as_deref();
-    let sw = src.width;
-    let bands = crate::par::threads();
-    let per = rows.div_ceil(bands).max(1);
-    let Frame { y: cy, cb, cr, .. } = c;
-    crate::par::scope(|s| {
-        for (k, band) in cy[y * w..(y + rows) * w].chunks_mut(per * w).enumerate() {
-            s.spawn(move || {
-                for (r, line) in band.chunks_mut(w).enumerate() {
-                    let sr = k * per + r;
-                    let sv = &src.y[sr * sw..sr * sw + n];
-                    for (i, (d, &v)) in line[x..x + n].iter_mut().zip(sv).enumerate() {
-                        let a = sa.map_or(255, |a| a[sr * sw + i] as u32);
-                        *d = lerp(*d, blend_y(*d, v, blend), weight(a, o));
-                    }
-                }
-            });
-        }
-        for (plane, sp) in [(cb, &src.cb), (cr, &src.cr)] {
-            for (k, band) in plane[y * cw..(y + rows) * cw]
-                .chunks_mut(per * cw)
-                .enumerate()
-            {
-                s.spawn(move || {
-                    for (r, line) in band.chunks_mut(cw).enumerate() {
-                        let sr = k * per + r;
-                        let sv = &sp[sr * scw..sr * scw + cn];
-                        for (i, (d, &v)) in line[x / 2..x / 2 + cn].iter_mut().zip(sv).enumerate() {
-                            // A chroma sample covers two pixels: their mean coverage.
-                            let a = sa.map_or(255, |a| {
-                                let l = a[sr * sw + 2 * i] as u32;
-                                let r = *a.get(sr * sw + 2 * i + 1).unwrap_or(&a[sr * sw + 2 * i])
-                                    as u32;
-                                (l + r).div_ceil(2)
-                            });
-                            *d = lerp(*d, v, weight(a, o));
-                        }
-                    }
-                });
-            }
-        }
-    });
+    compose::key_at_by(c, src, (x, y), o, &|d, s| blend_y(d, s, blend));
 }
 
 /// Draws `src`'s `crop` into `place` (x, y, width, height in canvas pixels) of the canvas,
@@ -798,8 +760,8 @@ fn draw(
         src
     };
     let (sw, sh) = (src.width, src.height);
-    let scw = Frame::chroma_width(sw);
-    let (w, h) = (c.width, c.height);
+    let (scw, sch) = (Frame::chroma_width(sw), src.chroma_height());
+    let (w, h, cs) = (c.width, c.height, c.sampling);
     let cw = Frame::chroma_width(w);
     let th = (degrees as f64).to_radians();
     let (cos, sin) = (th.cos(), th.sin());
@@ -875,31 +837,47 @@ fn draw(
                 }
             });
         }
-        // Each chroma plane: a sample covers two pixels, its centre between them.
+        // Each chroma plane: a sample covers two pixels, its centre between them. A 4:2:0
+        // canvas's sample is made for each of the two rows it serves, then averaged.
+        let crows_per = cs.chroma_height(h).div_ceil(bands).max(1);
         for (plane, sp) in [(cb, &src.cb), (cr, &src.cr)] {
-            for (k, band) in plane.chunks_mut(rows_per * cw).enumerate() {
+            if cw == 0 {
+                break;
+            }
+            for (k, band) in plane.chunks_mut(crows_per * cw).enumerate() {
                 let (map, alpha_at, rounded) = (&map, &alpha_at, &rounded);
                 s.spawn(move || {
-                    for (r, line) in band.chunks_mut(cw).enumerate() {
-                        let row = k * rows_per + r;
+                    // The item's chroma over `d` at column `ci` of picture row `row`.
+                    let one = |ci: usize, row: usize, d: u8| -> u8 {
                         if row < y0 || row >= y1 {
+                            return d;
+                        }
+                        let (px, py) = (2.0 * ci as f64 + 1.0, row as f64 + 0.5);
+                        let Some((sx, sy)) = map(px, py) else {
+                            return d;
+                        };
+                        let fy = sy * sh as f64 - 0.5;
+                        let al = cut(alpha_at(sx * sw as f64 - 0.5, fy), rounded(px, py));
+                        let kw = weight(al, o);
+                        if kw == 0 {
+                            return d;
+                        }
+                        let fyc = sy * sch as f64 - 0.5;
+                        lerp(d, bilinear(sp, scw, sch, sx * scw as f64 - 0.5, fyc), kw)
+                    };
+                    for (r, line) in band.chunks_mut(cw).enumerate() {
+                        let (k0, k1) = cs.rows_of(k * crows_per + r, h);
+                        if k1 < y0 || k0 >= y1 {
                             continue;
                         }
                         let (c0, c1) = (x0 / 2, x1.div_ceil(2).min(cw));
                         for (ci, d) in line.iter_mut().enumerate().take(c1).skip(c0) {
-                            let Some((sx, sy)) = map(2.0 * ci as f64 + 1.0, row as f64 + 0.5)
-                            else {
-                                continue;
+                            let first = one(ci, k0, *d);
+                            *d = if k1 == k0 {
+                                first
+                            } else {
+                                mean_up(first, one(ci, k1, *d))
                             };
-                            let fy = sy * sh as f64 - 0.5;
-                            let (px, py) = (2.0 * ci as f64 + 1.0, row as f64 + 0.5);
-                            let al = cut(alpha_at(sx * sw as f64 - 0.5, fy), rounded(px, py));
-                            let kw = weight(al, o);
-                            if kw == 0 {
-                                continue;
-                            }
-                            let v = bilinear(sp, scw, sh, sx * scw as f64 - 0.5, fy);
-                            *d = lerp(*d, v, kw);
                         }
                     }
                 });
@@ -1190,5 +1168,70 @@ mod tests {
         assert_eq!(pass_through(&[half]), None);
         let colour = item(ItemSource::Colour(Ycc::WHITE), (0.0, 0.0, 1.0, 1.0));
         assert_eq!(pass_through(&[colour]), None);
+    }
+
+    /// §S.2a: a scene drawn on a 4:2:0 canvas is the 4:2:2 one averaged down: a picture,
+    /// a smaller one with alpha (scaled, faded, multiplied), a turned colour and a border.
+    /// Luma and alpha to the bit; the chroma to the bit for one layer. Over more layers,
+    /// where a layer's coverage differs between the two rows of a pair and so does the
+    /// chroma under it, the 4:2:0 canvas blends over their mean: off by up to
+    /// |Δα·ΔC|/4 there (this test's alpha is noise: many such pixels), within a level
+    /// elsewhere.
+    #[test]
+    fn a_scene_in_420_is_the_422_one_averaged_down() {
+        use crate::frame::varied;
+        let p = Arc::new(varied(40, 20, 5, false));
+        let mut q = varied(W, H, 6, false);
+        q.a = Some((0..W * H).map(|i| ((i * 29) % 256) as u8).collect());
+        let q = Arc::new(q);
+        let items = [
+            item(ItemSource::Input(1), (0.0, 0.0, 1.0, 1.0)),
+            Item {
+                opacity: 0.6,
+                ..item(ItemSource::Input(2), (0.1, 0.13, 0.5, 0.5))
+            },
+            Item {
+                blend: Blend::Multiply,
+                border: 2,
+                ..item(ItemSource::Input(2), (0.55, 0.05, 0.4, 0.3))
+            },
+            Item {
+                rotation: 30.0,
+                ..item(
+                    ItemSource::Colour(Ycc::from_rgb(200, 40, 90)),
+                    (0.3, 0.3, 0.3, 0.2),
+                )
+            },
+        ];
+        let pic = |id: u32| match id {
+            1 => Some(p.clone()),
+            2 => Some(q.clone()),
+            _ => None,
+        };
+        // One layer: exact.
+        let one = render_as(W, H, &items[..1], &pic, Sampling::S420);
+        assert_eq!(one.sampling, Sampling::S420);
+        assert_eq!(one, render(W, H, &items[..1], &pic).into_420());
+        // All of them: luma and alpha exact, the chroma within a level.
+        let got = render_as(W, H, &items, &pic, Sampling::S420);
+        let want = render(W, H, &items, &pic).into_420();
+        assert_eq!((got.y == want.y, got.a == want.a), (true, true));
+        let d: Vec<u8> = got
+            .cb
+            .iter()
+            .chain(&got.cr)
+            .zip(want.cb.iter().chain(&want.cr))
+            .map(|(g, w)| g.abs_diff(*w))
+            .collect();
+        // At most a quarter of the widest chroma step (224 levels) where coverage goes
+        // from 0 to 1 between the rows; most samples within a level.
+        let worst = d.iter().copied().max().unwrap_or(0);
+        let within = d.iter().filter(|&&x| x <= 1).count() as f64 / d.len() as f64;
+        assert!(worst <= 56, "chroma off by {worst}");
+        assert!(
+            within > 0.8,
+            "{:.1}% of the chroma within a level",
+            within * 100.0
+        );
     }
 }

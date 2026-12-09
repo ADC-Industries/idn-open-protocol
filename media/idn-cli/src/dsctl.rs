@@ -1,6 +1,6 @@
 //! Discovery Server client tool (spec chapter 8).
 //!
-//! Options: `idn-dsctl --help`.
+//! Options: `idn dsctl --help`.
 
 use idn_open_protocol::discovery::ds::{self, Role, Session, SourceChange, SourceWatcher, Subject};
 use idn_open_protocol::xml::Element;
@@ -30,9 +30,9 @@ fn scope_text(s: &idn_open_protocol::trust::OptionScope) -> String {
 pub fn main() -> std::io::Result<()> {
     idn_open_protocol::log::set_logger(idn_open_protocol::log::print_logger);
     let mut args = idn_open_protocol::cli::Args::new(
-        "usage: idn-dsctl --server HOST[:PORT] (sources | watch-sources | receivers | connect RECEIVER_ID SOURCE\n\
+        "usage: idn dsctl --server HOST[:PORT] (sources | watch-sources | receivers | connect RECEIVER_ID SOURCE\n\
          \x20                                    | monitor RECEIVER_ID | status | properties) [--seconds N]\n\
-         \x20      idn-dsctl --server HOST[:PORT] --trust-dir DIR [--passphrase P | env IDN_PASSPHRASE] [--admin-code C]\n\
+         \x20      idn dsctl --server HOST[:PORT] --trust-dir DIR [--passphrase P | env IDN_PASSPHRASE] [--admin-code C]\n\
          \x20                                    (options | set KEY VALUE [device FP | output NAME | input NAME]\n\
          \x20                                    | unset KEY [same scope])      (remote administration, admin role)\n\
          status: a live table of every advertising source and receiver, refreshed each second\n\

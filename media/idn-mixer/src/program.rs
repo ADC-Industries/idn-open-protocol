@@ -1,8 +1,8 @@
-//! `idn-mixer`: the virtual mixing desk as a program (spec/extensions/idn-mixer.md §M.1),
+//! `idn mixer`: the virtual mixing desk as a program (spec/extensions/idn-mixer.md §M.1),
 //! with an HTTP/JSON API and push channel on this machine (and, with a password, on the
 //! network). No UI of its own: the UI is the client's.
 //!
-//!   idn-mixer [--name NAME] [--channels N] [--port N] [--latency MS] [--no-node]
+//!   idn mixer [--name NAME] [--channels N] [--port N] [--latency MS] [--no-node]
 //!             [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
 
 use crate::{Console, ConsoleConfig};
@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 const USAGE: &str = "\
-usage: idn-mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port N] [--latency MS] [--block 32|64|128|256] [--rate 44100|48000|96000] [--no-node]
+usage: idn mixer [--name NAME] [--channels N] [--inputs N] [--outputs N] [--port N] [--latency MS] [--block 32|64|128|256] [--rate 44100|48000|96000] [--no-node]
                  [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
                  [--card-in DEVICE [--card-in-channels N] [--card-in-first CH]]
                  [--card-out DEVICE] [--list-cards] [--surface MIDI-PORT] [--list-midi]
@@ -398,11 +398,13 @@ pub fn main() {
     // A password under the minimum is refused, but the program runs on (a service that
     // stopped would be restarted again and again; bug run 2026-12-02): the network then
     // takes only site tokens.
-    let password = lan_password.filter(|p| !p.is_empty() && !no_lan).filter(|p| {
-        web::check_password_rules(p)
-            .map_err(|e| eprintln!("idn-mixer: LAN password not taken: {e}"))
-            .is_ok()
-    });
+    let password = lan_password
+        .filter(|p| !p.is_empty() && !no_lan)
+        .filter(|p| {
+            web::check_password_rules(p)
+                .map_err(|e| eprintln!("idn-mixer: LAN password not taken: {e}"))
+                .is_ok()
+        });
     let has_password = password.is_some();
     let gate = match (password, tokens.clone()) {
         (Some(p), t) => {

@@ -8,6 +8,53 @@ use std::path::Path;
 /// scaled.
 pub const MAX_SIDE: usize = 8192;
 
+/// Pixel bytes of pictures read from files kept, at most (the newest is kept whatever
+/// its size).
+const KEPT_BYTES: usize = 256 << 20;
+
+/// Pictures read from files, kept: the slideshow's slides decoded once, not each time
+/// round, and the logo once, not each time the fallback comes back. The most recently
+/// shown last; the oldest let go past [`KEPT_BYTES`]. Cleared with new settings (a new
+/// logo comes with a new name in them: files replaced under the same name aren't
+/// watched, as before).
+#[derive(Default)]
+pub struct Kept {
+    pics: Vec<(std::path::PathBuf, Picture)>,
+}
+
+impl Kept {
+    /// The picture in `path`, read now unless kept from before.
+    pub fn get(&mut self, path: &Path) -> Result<&Picture, String> {
+        if let Some(i) = self.pics.iter().position(|(p, _)| p == path) {
+            let e = self.pics.remove(i);
+            self.pics.push(e);
+        } else {
+            let pic = load(path)?;
+            self.pics.push((path.to_path_buf(), pic));
+            let mut total: usize = self.pics.iter().map(|(_, p)| bytes(p)).sum();
+            while total > KEPT_BYTES && self.pics.len() > 1 {
+                total -= bytes(&self.pics.remove(0).1);
+            }
+        }
+        Ok(&self.pics.last().expect("one put there above").1)
+    }
+
+    /// Lets every kept picture go (new settings).
+    pub fn clear(&mut self) {
+        self.pics.clear();
+    }
+}
+
+/// A picture's sample bytes.
+fn bytes(p: &Picture) -> usize {
+    match &p.kind {
+        Kind::Rgba(v) => v.len(),
+        Kind::Planes { y, cb, cr, .. } => y.len() + cb.len() + cr.len(),
+        // (Not in this memory; never read from a file.)
+        Kind::Gpu { .. } | Kind::GpuRgba(_) => 0,
+    }
+}
+
 /// Whether `path` is a picture this reads (by its extension).
 pub fn is_picture(path: &Path) -> bool {
     path.extension()
@@ -55,23 +102,44 @@ fn png_rgba(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     let mut buf = vec![0u8; r.output_buffer_size().ok_or("too large")?];
     let info = r.next_frame(&mut buf).map_err(|e| e.to_string())?;
     let px = w * h;
-    let mut out = Vec::with_capacity(px * 4);
-    let src = &buf[..info.buffer_size()];
     let line = info.line_size;
-    let row = |y: usize| &src[y * line..(y + 1) * line];
+    // Already 8-bit RGBA in rows with nothing between them (EXPAND and STRIP_16 made it
+    // so): the decoder's buffer is the picture, kept as it is.
+    if info.color_type == png::ColorType::Rgba && line == w * 4 && info.buffer_size() >= px * 4 {
+        buf.truncate(px * 4);
+        return Ok((w, h, flatten(buf)));
+    }
+    // Else row by row, the layout chosen once (it was matched again at every pixel).
+    let expand: fn(&[u8], &mut Vec<u8>) = match info.color_type {
+        png::ColorType::Rgba => |r: &[u8], out: &mut Vec<u8>| out.extend_from_slice(r),
+        png::ColorType::Rgb => |r: &[u8], out: &mut Vec<u8>| {
+            for p in r.as_chunks::<3>().0 {
+                out.extend_from_slice(&[p[0], p[1], p[2], 255]);
+            }
+        },
+        png::ColorType::GrayscaleAlpha => |r: &[u8], out: &mut Vec<u8>| {
+            for p in r.as_chunks::<2>().0 {
+                out.extend_from_slice(&[p[0], p[0], p[0], p[1]]);
+            }
+        },
+        png::ColorType::Grayscale => |r: &[u8], out: &mut Vec<u8>| {
+            for &g in r {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+        },
+        // EXPAND turns palettes into RGB(A).
+        png::ColorType::Indexed => return Err("a palette PNG not expanded".into()),
+    };
+    let bytes_pp = match info.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        _ => 1,
+    };
+    let src = &buf[..info.buffer_size()];
+    let mut out = Vec::with_capacity(px * 4);
     for y in 0..h {
-        let r = row(y);
-        for x in 0..w {
-            let p = match info.color_type {
-                png::ColorType::Rgba => [r[x * 4], r[x * 4 + 1], r[x * 4 + 2], r[x * 4 + 3]],
-                png::ColorType::Rgb => [r[x * 3], r[x * 3 + 1], r[x * 3 + 2], 255],
-                png::ColorType::GrayscaleAlpha => [r[x * 2], r[x * 2], r[x * 2], r[x * 2 + 1]],
-                png::ColorType::Grayscale => [r[x], r[x], r[x], 255],
-                // EXPAND turns palettes into RGB(A).
-                png::ColorType::Indexed => return Err("a palette PNG not expanded".into()),
-            };
-            out.extend_from_slice(&p);
-        }
+        expand(&src[y * line..][..w * bytes_pp], &mut out);
     }
     Ok((w, h, flatten(out)))
 }
@@ -226,6 +294,36 @@ mod tests {
         assert_eq!((p.width, p.height), (3, 2));
         let Kind::Rgba(rgba) = &p.kind else { panic!() };
         assert_eq!(&rgba[..4], &[128, 0, 0, 255]);
+        // RGB and grey PNGs, row by row into RGBA.
+        let encode = |colour: png::ColorType, px: &[u8]| {
+            let mut bytes = Vec::new();
+            let mut e = png::Encoder::new(&mut bytes, 3, 2);
+            e.set_color(colour);
+            e.set_depth(png::BitDepth::Eight);
+            e.write_header().unwrap().write_image_data(px).unwrap();
+            bytes
+        };
+        for (colour, px, want) in [
+            (
+                png::ColorType::Rgb,
+                [10u8, 20, 30].repeat(6),
+                [10, 20, 30, 255],
+            ),
+            (png::ColorType::Grayscale, vec![77u8; 6], [77, 77, 77, 255]),
+            (
+                png::ColorType::GrayscaleAlpha,
+                [200u8, 255].repeat(6),
+                [200, 200, 200, 255],
+            ),
+        ] {
+            let p = decode(&encode(colour, &px)).unwrap();
+            let Kind::Rgba(rgba) = &p.kind else { panic!() };
+            assert_eq!(rgba.len(), 3 * 2 * 4);
+            assert!(
+                rgba.as_chunks::<4>().0.iter().all(|p| *p == want),
+                "{colour:?}"
+            );
+        }
         // A JPEG from the shared encoder.
         let rgba: Vec<u8> = (0..64 * 32).flat_map(|_| [0u8, 0, 255, 255]).collect();
         let j = idn_common::jpeg::encode_rgba(64, 32, &rgba, 90);
@@ -247,6 +345,17 @@ mod tests {
             ["a.JPG", "b.png"]
         );
         assert!(load(&s[0]).is_ok());
+        // Kept once read: shown again with the file gone (not read again), until the
+        // settings change.
+        let mut kept = Kept::default();
+        let b = dir.join("b.png");
+        let first = kept.get(&b).map(|p| p.width).unwrap();
+        std::fs::remove_file(&b).unwrap();
+        assert_eq!(kept.get(&b).map(|p| p.width), Ok(first));
+        assert!(kept.get(&s[0]).is_ok());
+        assert_eq!(kept.pics.len(), 2);
+        kept.clear();
+        assert!(kept.get(&b).is_err());
     }
 
     #[test]

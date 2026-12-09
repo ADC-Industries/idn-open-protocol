@@ -3,7 +3,7 @@ name = "idn-display"
 description = "Shows an IDN or NDI-Compatible source full screen on a display: projectors, confidence monitors (Wave 3, spec/extensions/idn-display.md)"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.9"
+version = "0.4.10"
 edition = "2024"
 # Never published to crates.io.
 publish = false
@@ -12,6 +12,10 @@ publish = false
 # With `gpu`: a source on this machine and this GPU hands its pictures over GPU to GPU
 # (§E.27).
 idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["gpu"] }
+# The screen protocol and settings, shared with idn-android (§D.8).
+idn-display-proto = { path = "../../core/idn-display-proto" }
+# The display service's engine, shared with idn-android (§D.8).
+idn-display-service = { path = "../../core/idn-display-service" }
 # SpeedHQ reconstructed on the GPU from its coefficients (efficiency #3, §E.27).
 idn-shq-gpu = { path = "../../core/idn-shq-gpu" }
 # The monitor's overlay text (the 5×7 font).

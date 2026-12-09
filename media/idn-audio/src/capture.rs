@@ -274,14 +274,22 @@ impl Capture {
                 ..Default::default()
             }),
         });
+        let mut rate = Rate::new(
+            dev_rate,
+            out_rate,
+            send_ch as usize,
+            chunk,
+            0.002 + cfg.max_correction_ppm * 1e-6,
+        )?;
+        // The card at the rate asked and no drift correction (the consumer corrects, or
+        // the card is its clock): its samples pass through, not through a filter that
+        // changes nothing but costs time and a 1.4 ms delay.
+        if dev_rate == out_rate && cfg.max_correction_ppm == 0.0 {
+            rate.allow_through(true);
+            rate.set_through(true);
+        }
         let work = Work::new(
-            Rate::new(
-                dev_rate,
-                out_rate,
-                send_ch as usize,
-                chunk,
-                0.002 + cfg.max_correction_ppm * 1e-6,
-            )?,
+            rate,
             Servo::new(cfg.max_correction_ppm),
             dev_ch as usize,
             send_ch as usize,

@@ -105,6 +105,17 @@ impl Worker {
                     received,
                 );
             }
+            let (present_at, present_site_us) = match &mut self.sync {
+                Some(s) => {
+                    let (at, wall) = s.when(
+                        vh.timestamp,
+                        Some((vh.frame_rate_n, vh.frame_rate_d)),
+                        received,
+                    );
+                    (Some(at), Some(wall))
+                }
+                None => (None, None),
+            };
             let ev = CompressedVideo {
                 codec,
                 keyframe: pkt.keyframe(),
@@ -114,6 +125,8 @@ impl Worker {
                 dts: pkt.dts,
                 header: vh,
                 received,
+                present_at,
+                present_site_us,
             };
             return self.emit(InputEvent::Compressed(ev));
         }

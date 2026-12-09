@@ -5,6 +5,10 @@
 //! And where IDN's programs are: [`programs_dir`] (next to this program, unless a program
 //! hosting IDN set it), and [`find_program`] for one of them, the one rule every program
 //! uses to find its helpers (`idn-codec`, `idn-display`, `idn`).
+//!
+//! And where a user's sockets and locks go: [`runtime_dir`] (`$XDG_RUNTIME_DIR`, else
+//! `/run/user/<uid>`), the one rule for the Node's user socket, the session lock and the
+//! LED locks.
 
 use std::path::PathBuf;
 
@@ -95,6 +99,38 @@ pub fn program_or_name(name: &str) -> PathBuf {
     find_program(name, true).unwrap_or_else(|| exe_name(name).into())
 }
 
+/// This user's runtime folder (sockets, locks): `$XDG_RUNTIME_DIR` when it names an
+/// absolute folder that is there, else `/run/user/<uid>` when that is there (Unix);
+/// `None` where neither is (Windows, a bare container).
+pub fn runtime_dir() -> Option<PathBuf> {
+    runtime_dir_from(std::env::var_os("XDG_RUNTIME_DIR"), user_run_dir())
+}
+
+/// [`runtime_dir`], else the temporary folder: always somewhere.
+pub fn runtime_dir_or_temp() -> PathBuf {
+    runtime_dir().unwrap_or_else(std::env::temp_dir)
+}
+
+/// [`runtime_dir`] with the variable and `/run/user/<uid>` given (the tests').
+fn runtime_dir_from(xdg: Option<std::ffi::OsString>, user_run: Option<PathBuf>) -> Option<PathBuf> {
+    xdg.map(PathBuf::from)
+        .filter(|d| d.is_absolute() && d.is_dir())
+        .or(user_run)
+}
+
+/// `/run/user/<uid>`, if there.
+#[cfg(unix)]
+fn user_run_dir() -> Option<PathBuf> {
+    // SAFETY: getuid takes nothing and can't fail.
+    let uid = unsafe { libc::getuid() };
+    Some(PathBuf::from(format!("/run/user/{uid}"))).filter(|d| d.is_dir())
+}
+
+#[cfg(not(unix))]
+fn user_run_dir() -> Option<PathBuf> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,5 +154,27 @@ mod tests {
             Some(a.join("tool"))
         );
         assert_eq!(find_in(None, None, "tool"), None);
+    }
+
+    #[test]
+    fn the_runtime_folder_is_the_variable_else_the_users_run_folder() {
+        let d = crate::testing::TempDir::new("paths-runtime");
+        let run = Some(PathBuf::from("/run/user/1000"));
+        let dir = d.join("rt");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            runtime_dir_from(Some(dir.clone().into()), run.clone()),
+            Some(dir.clone())
+        );
+        // Empty, relative or missing: the user's run folder, else none.
+        for bad in ["", "rt", "/nowhere/idn-runtime-test"] {
+            assert_eq!(
+                runtime_dir_from(Some(bad.into()), run.clone()),
+                run,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(runtime_dir_from(None, run.clone()), run);
+        assert_eq!(runtime_dir_from(None, None), None);
     }
 }

@@ -129,7 +129,10 @@ pub fn receiver(
     let router = Router::start(
         node.clone(),
         rx.clone(),
-        RouterConfig { lossless: true, ..Default::default() },
+        RouterConfig {
+            lossless: true,
+            ..Default::default()
+        },
         move |ev| match ev {
             RouterEvent::Block(b) => {
                 let floor_ms = floor.load(Ordering::Relaxed);
@@ -191,23 +194,17 @@ fn desks_channels(rings: &Rings, there: bool) -> Option<Claim> {
     if there { rings.claim() } else { None }
 }
 
-/// A block of the routes' sound (`buf`, `tx` channels interleaved) into the transmit rings
-/// at `w`, but for the channels the desk has (`taken`); the block half a ring behind
-/// silenced on the same channels. The loudest sample written.
-fn write_block(
-    rings: &Rings,
-    buf: &[f32],
-    tx: usize,
-    w: usize,
-    taken: Option<Claim>,
-    chan: &mut [f32],
-) -> f32 {
+/// A block of the routes' sound (`planes`, one buffer per transmit channel) into the
+/// transmit rings at `w`, but for the channels the desk has (`taken`); the block half a
+/// ring behind silenced on the same channels. The loudest sample written.
+fn write_block(rings: &Rings, planes: &[Vec<f32>], w: usize, taken: Option<Claim>) -> f32 {
     let mut peak = 0.0f32;
-    for c in (0..tx).filter(|&c| taken.is_none_or(|k| !k.has(c))) {
-        for (i, s) in chan.iter_mut().enumerate() {
-            *s = buf[i * tx + c];
-            peak = peak.max(s.abs());
-        }
+    for (c, chan) in planes
+        .iter()
+        .enumerate()
+        .filter(|&(c, _)| taken.is_none_or(|k| !k.has(c)))
+    {
+        peak = chan.iter().fold(peak, |p, s| p.max(s.abs()));
         rings.write(c, w, chan);
         rings.silence_channel(c, w.wrapping_sub(RING / 2), chan.len());
     }
@@ -290,8 +287,9 @@ pub fn spawn(
         .name("idn-aoip-out".into())
         .spawn(move || {
             idn_common::rt::audio_this_thread();
-            let mut buf = vec![0.0f32; block() * tx];
-            let mut chan = vec![0.0f32; block()];
+            // The routes' sound per transmit channel (summed straight into them, not
+            // interleaved to be split again).
+            let mut planes = vec![vec![0.0f32; block()]; tx];
             let mut written: Option<usize> = None;
             let mut lead_now = lead(0);
             let mut desk = DeskWatch::new(rings.desk_beats());
@@ -333,7 +331,7 @@ pub fn spawn(
                 }
                 let Some(now) = clock.now() else {
                     // No clock: the mixer still runs (its lanes don't pile up).
-                    mixer.fill(&mut buf);
+                    mixer.fill_planar(&mut planes);
                     continue;
                 };
                 if lead(fpp) > lead_now {
@@ -371,12 +369,12 @@ pub fn spawn(
                 // pile up).
                 let all = taken.is_some_and(|k| (0..tx).all(|c| k.has(c)));
                 for _ in 0..blocks {
-                    mixer.fill(&mut buf);
+                    mixer.fill_planar(&mut planes);
                     if all {
                         w = w.wrapping_add(block());
                         continue;
                     }
-                    let peak = write_block(rings, &buf, tx, w, taken, &mut chan);
+                    let peak = write_block(rings, &planes, w, taken);
                     counts.peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
                     counts.blocks.fetch_add(1, Ordering::Relaxed);
                     w = w.wrapping_add(block());
@@ -461,11 +459,10 @@ mod tests {
         }
         // A ring ago, on a route's channel.
         rings.write(0, w.wrapping_sub(RING / 2), &[0.3; 48]);
-        let routes = vec![0.25f32; n * tx];
-        let mut chan = vec![0f32; n];
+        let routes = vec![vec![0.25f32; n]; tx];
         let k = desks_channels(&rings, true);
         assert_eq!(k, Some(Claim { first: 3, count: 2 }));
-        let peak = write_block(&rings, &routes, tx, w, k, &mut chan);
+        let peak = write_block(&rings, &routes, w, k);
         assert!((peak - 0.25).abs() < 1e-6);
         for c in 0..tx {
             let want = if (3..5).contains(&c) { 0.7 } else { 0.25 };

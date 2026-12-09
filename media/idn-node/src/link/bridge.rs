@@ -4,9 +4,9 @@
 //! application publishes to `idn/<machine>/to/<topic>` comes down and is published here
 //! as `<topic>`. Up, it goes through the outbox: kept on disk while the link is down.
 
+use crate::link::client::LinkClient;
 use crate::link::modules::MqttConfig;
 use crate::link::mqtt::{Broker, Hook, Role, bridge_decode, bridge_encode};
-use crate::link::client::LinkClient;
 use std::io;
 use std::path::Path;
 
@@ -17,11 +17,16 @@ use std::path::Path;
 /// succeeds and takes the machine's own clients from the site broker.
 pub fn default_loopback(state: &Path) -> &'static str {
     if runs_site_manager(state) {
-        "127.0.0.1:1885"
+        BESIDE_SITE_MANAGER
     } else {
-        "127.0.0.1:1883"
+        ALONE
     }
 }
+
+/// The endpoint beside a Site Manager on the machine (`ports::NODE_MQTT_LOOPBACK`).
+const BESIDE_SITE_MANAGER: &str = "127.0.0.1:1885";
+/// The endpoint on a machine without one (`ports::MQTT`).
+const ALONE: &str = "127.0.0.1:1883";
 
 /// `[sitemanager] on` in `state/node.toml` (read only: the Node's own load of the file
 /// sets aside one it can't parse).
@@ -196,22 +201,27 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
     // done at the Site Manager (idn-site-manager.md §SM.6.4).
     node.set_downlink(move |it| {
         it.kind == "idn.mqtt"
-            && bridge_decode(&it.payload).is_some_and(|m| match blocking(|| broker.publish_or_hold(&m)) {
-                Ok(true) => {
-                    // (At most one line a second: a plant's setpoints to a device away.)
-                    static SAID: std::sync::Mutex<idn_open_protocol::log::Throttle> =
-                        std::sync::Mutex::new(idn_open_protocol::log::Throttle::new(
-                            std::time::Duration::from_secs(1),
-                        ));
-                    use idn_common::sync::LockOk as _;
-                    SAID.lock_ok().log(
-                        &format!("mqtt: {} held: no device has subscribed for it yet", m.topic),
-                        "held",
-                    );
-                    true
+            && bridge_decode(&it.payload).is_some_and(|m| {
+                match blocking(|| broker.publish_or_hold(&m)) {
+                    Ok(true) => {
+                        // (At most one line a second: a plant's setpoints to a device away.)
+                        static SAID: std::sync::Mutex<idn_open_protocol::log::Throttle> =
+                            std::sync::Mutex::new(idn_open_protocol::log::Throttle::new(
+                                std::time::Duration::from_secs(1),
+                            ));
+                        use idn_common::sync::LockOk as _;
+                        SAID.lock_ok().log(
+                            &format!(
+                                "mqtt: {} held: no device has subscribed for it yet",
+                                m.topic
+                            ),
+                            "held",
+                        );
+                        true
+                    }
+                    Ok(false) => true,
+                    Err(_) => false,
                 }
-                Ok(false) => true,
-                Err(_) => false,
             })
     });
     Ok(format!(
@@ -220,4 +230,23 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
             .as_ref()
             .map_or(String::new(), |l| format!(" and {l} (login)"))
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use idn_common::ports;
+
+    /// The two default endpoints are the ports the port list names (idn-ports.md P.5).
+    #[test]
+    fn the_defaults_are_the_named_ports() {
+        let dir = std::env::temp_dir().join(format!("idn-bridge-ports-{}", std::process::id()));
+        assert_eq!(
+            super::default_loopback(&dir),
+            format!("127.0.0.1:{}", ports::MQTT)
+        );
+        assert_eq!(
+            super::BESIDE_SITE_MANAGER,
+            format!("127.0.0.1:{}", ports::NODE_MQTT_LOOPBACK)
+        );
+    }
 }

@@ -1474,6 +1474,58 @@ fn with_link(name: &str) -> (idn_common::testing::TempDir, Handle) {
     (dir, site)
 }
 
+/// One event log (E8): an event the LAN side tells (site monitoring, the authority) and
+/// one the link tells are in the same journal, read the same by the link's `/api/events`,
+/// the host's typed events and the LAN API's recent list, under the same numbers.
+#[test]
+fn one_event_log_with_the_link_component() {
+    let (_dir, site) = with_link("idn-sm-one-journal");
+    let link = site.link().expect("the link component runs");
+    let lan = site.api.as_ref().unwrap().state.watch.events.clone();
+    let from = lan.last();
+    lan.emit(
+        "probe_lan",
+        "warning",
+        "told on the LAN side",
+        serde_json::json!({"machine": "Stage PC", "id": 9}),
+    );
+    link.journal(serde_json::json!({"event": "probe_link", "fingerprint": "ab12"}));
+    // (Only the probes: the site may tell events of its own meanwhile.)
+    let probe =
+        |e: &serde_json::Value| e["event"].as_str().is_some_and(|n| n.starts_with("probe_"));
+    // The link's reader.
+    let linked: Vec<_> = link
+        .journal_after(from, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|e| probe(e))
+        .collect();
+    let names: Vec<_> = linked.iter().map(|e| e["event"].clone()).collect();
+    assert_eq!(names, ["probe_lan", "probe_link"], "{linked:?}");
+    assert_eq!(linked[0]["ref"], 9, "an event's own id is its ref");
+    assert_eq!(
+        linked[1]["type"], "event",
+        "the link's events are typed too"
+    );
+    // The host's typed reader: the same events, the same numbers.
+    let hosted = site.events(from);
+    assert!(!hosted.missed);
+    let typed: Vec<_> = hosted
+        .events
+        .iter()
+        .filter(|e| matches!(&e.event, SiteEvent::Other { name, .. } if name.starts_with("probe_")))
+        .collect();
+    let seqs: Vec<u64> = typed.iter().map(|e| e.seq).collect();
+    let ns: Vec<u64> = linked.iter().filter_map(|e| e["n"].as_u64()).collect();
+    assert_eq!(seqs, ns);
+    assert_eq!(typed[0].level, "warning");
+    // The LAN API's recent list (`GET /api/v1/events/recent`), newest first.
+    let recent: Vec<_> = lan.newest(50).into_iter().filter(|e| probe(e)).collect();
+    assert_eq!(recent[0]["id"], linked[1]["id"]);
+    assert_eq!(recent[1]["id"], linked[0]["id"]);
+    site.stop();
+}
+
 /// A user changed on the link's API (`/api/users`): no role keeps theirs (a password
 /// reset doesn't demote), a new user is a viewer, and their `/api/v1` sessions end on a
 /// change and on removal, as a change on the LAN API ends them.
@@ -1714,4 +1766,180 @@ fn revoking_leaving_and_joining_again() {
     topics.dedup();
     assert_eq!(topics.len(), fps.len(), "{topics:?}");
     site.stop();
+}
+
+/// One request to the LAN API (`/api/v1/…`, a query after `?`) in this process, as
+/// `user` with a session: its status number and JSON body.
+fn lan_api(
+    site: &Handle,
+    method: &str,
+    path: &str,
+    user: &str,
+    body: &str,
+) -> (u16, serde_json::Value) {
+    let st = &site.api.as_ref().expect("the LAN API").state;
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let sid = st.sessions.create_for(user);
+    let headers: std::collections::HashMap<String, String> = [
+        ("cookie".to_owned(), format!("idn_site={sid}")),
+        ("x-idn-node".to_owned(), "1".to_owned()),
+    ]
+    .into();
+    let resp = st.serve(idn_open_protocol::web::Request {
+        method: method.into(),
+        path: path.into(),
+        query: query.into(),
+        headers,
+        body: body.as_bytes().to_vec(),
+        peer: std::net::IpAddr::from([127, 0, 0, 1]),
+        tls: true,
+    });
+    let status = resp
+        .status
+        .split(' ')
+        .next()
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    (
+        status,
+        serde_json::from_slice(&resp.body).unwrap_or_default(),
+    )
+}
+
+/// One operation per thing both APIs do (E5, idn-site-manager.md §SM.11.1): the LAN API
+/// (`/api/v1/…`) and the link's (`/api/…`) answer the same, with the same status for the
+/// same refusal: users, the audit, machines, revoke, rollback, a release removed, engine
+/// tokens.
+#[test]
+fn one_operation_on_both_apis() {
+    use crate::typed::TokenAud;
+    let (_dir, site) = with_link("idn-sm-one-api");
+    let at = site.link_http().expect("its HTTP port");
+    let key = "test-key-0123456789abcdef0123456789";
+    let link = |method: &str, path: &str, body: &str| link_http(at, method, path, Some(key), body);
+    let lan = |method: &str, path: &str, body: &str| lan_api(&site, method, path, "admin", body);
+    // Users: one made each way, then listed the same.
+    let viv =
+        r#"{"action": "set", "name": "viv", "password": "a-long-password", "role": "viewer"}"#;
+    assert_eq!(lan("POST", "/api/v1/user", viv).0, 200);
+    let ollie = r#"{"username": "ollie", "password": "a-long-password", "role": "operator"}"#;
+    assert_eq!(link("POST", "/api/users", ollie).0, 204);
+    let (s1, by_lan) = lan("GET", "/api/v1/users", "");
+    let (s2, by_link) = link("GET", "/api/users", "");
+    assert_eq!((s1, s2), (200, 200));
+    assert_eq!(by_lan, by_link);
+    assert_eq!(by_lan.as_array().map(Vec::len), Some(2), "{by_lan}");
+    // A wrong role, a user who isn't there: the same refusal.
+    let (s1, e1) = lan(
+        "POST",
+        "/api/v1/user",
+        r#"{"action": "set", "name": "x", "role": "boss"}"#,
+    );
+    let (s2, e2) = link("POST", "/api/users", r#"{"username": "x", "role": "boss"}"#);
+    assert_eq!((s1, s2), (400, 400), "{e1} {e2}");
+    assert_eq!(e1["error"], e2["error"]);
+    let (s1, e1) = lan(
+        "POST",
+        "/api/v1/user",
+        r#"{"action": "remove", "name": "nobody"}"#,
+    );
+    let (s2, e2) = link("DELETE", "/api/users/nobody", "");
+    assert_eq!((s1, s2), (404, 404), "{e1} {e2}");
+    assert_eq!(e1["error"], e2["error"]);
+    // The audit: the same lines, numbered; read after a number the same on both.
+    let (_, a1) = lan("GET", "/api/v1/audit?n=5", "");
+    let (_, a2) = link("GET", "/api/audit?n=5", "");
+    assert_eq!(a1, a2);
+    let lines = a1.as_array().expect("a list");
+    assert!(lines.len() >= 3, "{a1}");
+    let third = lines[2]["seq"].as_u64().expect("numbered");
+    let (_, b1) = lan("GET", &format!("/api/v1/audit?after={third}"), "");
+    let (_, b2) = link("GET", &format!("/api/audit?after={third}"), "");
+    assert_eq!(b1, b2);
+    assert_eq!(b1.as_array().map(Vec::len), Some(2), "{b1}");
+    // The machines: one list.
+    let (s1, m1) = lan("GET", "/api/v1/machines", "");
+    let (s2, m2) = link("GET", "/api/machines", "");
+    assert_eq!((s1, s2), (200, 200));
+    assert_eq!(m1, m2);
+    // A machine never enrolled: revoke and rollback refused the same.
+    let fp = "0f".repeat(32);
+    let (s1, e1) = lan(
+        "POST",
+        "/api/v1/revoke",
+        &format!(r#"{{"fingerprint": "{fp}"}}"#),
+    );
+    let (s2, e2) = link("POST", &format!("/api/machines/{fp}/revoke"), "");
+    assert_eq!((s1, s2), (404, 404), "{e1} {e2}");
+    assert_eq!(e1["error"], e2["error"]);
+    let (s1, e1) = lan(
+        "POST",
+        "/api/v1/rollback",
+        &format!(r#"{{"fingerprint": "{fp}"}}"#),
+    );
+    let (s2, e2) = link("POST", &format!("/api/machines/{fp}/rollback"), "");
+    assert_eq!((s1, s2), (404, 404), "{e1} {e2}");
+    assert_eq!(e1["error"], e2["error"]);
+    // A release that isn't kept.
+    let (s1, e1) = lan(
+        "POST",
+        "/api/v1/release/delete",
+        r#"{"product": "idn", "version": "9.9.9"}"#,
+    );
+    let (s2, e2) = link("DELETE", "/api/releases/idn/9.9.9", "");
+    assert_eq!(s1, s2, "{e1} {e2}");
+    assert_eq!(e1["error"], e2["error"]);
+    // Engine tokens: a viewer's session and her access token are refused the same, and
+    // given the same.
+    let aud = TokenAud {
+        engine: crate::tokens::SITE_API.into(),
+        machine: None,
+    };
+    let viv_api = site
+        .issue_token("viv", &aud, "read", Some(Duration::from_secs(600)))
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let token = |ask: &str| {
+        (
+            lan_api(&site, "POST", "/api/v1/token", "viv", ask),
+            link_http(at, "POST", "/api/token", Some(&viv_api), ask),
+        )
+    };
+    let ((s1, e1), (s2, e2)) = token(r#"{"aud": {"engine": "desk"}, "scope": "control"}"#);
+    assert_eq!((s1, s2), (403, 403), "{e1} {e2}");
+    assert_eq!(e1["error"], e2["error"]);
+    let ((s1, e1), (s2, e2)) = token(r#"{"aud": {"engine": "nothing"}, "scope": "read"}"#);
+    assert_eq!((s1, s2), (400, 400), "{e1} {e2}");
+    assert_eq!(e1["error"], e2["error"]);
+    let ((s1, t1), (s2, t2)) = token(r#"{"aud": {"engine": "desk"}, "scope": "read"}"#);
+    assert_eq!((s1, s2), (200, 200), "{t1} {t2}");
+    assert_eq!((&t1["aud"], &t1["scope"]), (&t2["aud"], &t2["scope"]));
+    site.stop();
+}
+
+/// A site whose keys a Node made first (a site made on a Node, §N.43) is still new to the
+/// Site Manager: it takes machines by code or approval; a mode set since is kept at the
+/// next start (bug run 2026-12-08-2a-2).
+#[test]
+fn a_site_a_node_made_takes_join_codes() {
+    use idn_open_protocol::trust::{AuthorityConfig, JoinMode};
+    let dir = idn_common::testing::TempDir::new("idn-sm-node-made");
+    drop(
+        Authority::open(AuthorityConfig {
+            state_dir: dir.to_path_buf(),
+            passphrase: None,
+        })
+        .unwrap(),
+    );
+    assert!(dir.join("ca.key").exists());
+    let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+    let settings = crate::site_settings::SiteSettings::open(&store).unwrap();
+    let a = open_authority(&dir, None, false, None, &settings, &|_| {}).unwrap();
+    assert_eq!(a.join_mode(), JoinMode::CodeOrApproval);
+    a.set_join_mode(JoinMode::Approval).unwrap();
+    drop(a);
+    let a = open_authority(&dir, None, false, None, &settings, &|_| {}).unwrap();
+    assert_eq!(a.join_mode(), JoinMode::Approval);
 }

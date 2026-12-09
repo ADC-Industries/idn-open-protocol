@@ -29,21 +29,18 @@ static RUNS: AtomicU64 = AtomicU64::new(0);
 /// (idn-node.md §N.11.2): `<health><value name value time_ms/>…</health>`, `value` the
 /// value's JSON; `None` while the health readings don't run or have sent nothing yet.
 pub fn report_element() -> Option<Element> {
-    let g = LATEST.lock_ok();
-    if g.1.is_empty() {
-        return None;
-    }
-    Some(
-        g.1.iter()
-            .fold(Element::new("health"), |e, (name, (v, at))| {
-                e.with_child(
-                    Element::new("value")
-                        .with_attr("name", name)
-                        .with_attr("value", &v.to_string())
-                        .with_attr("time_ms", &at.to_string()),
-                )
-            }),
-    )
+    use idn_open_protocol::node::report::{HealthValue, health_element};
+    let values: Vec<HealthValue> = LATEST
+        .lock_ok()
+        .1
+        .iter()
+        .map(|(name, (v, at))| HealthValue {
+            name: name.clone(),
+            value: v.clone(),
+            time_ms: *at,
+        })
+        .collect();
+    health_element(&values)
 }
 
 /// Notes the values `run` sent now (none once a newer run has started).
@@ -422,12 +419,12 @@ mod tests {
         };
         let run = RUNS.fetch_add(1, Ordering::SeqCst) + 1;
         *LATEST.lock_ok() = (run, BTreeMap::new());
-        note_sent(run, &[value("health/cpu_percent", json!(12.5))]);
+        note_sent(run, &[value("health/cpu/percent", json!(12.5))]);
         note_sent(run - 1, &[value("health/old", json!(1))]);
         let e = report_element().expect("the values sent");
         let v: Vec<&Element> = e.children_named("value").collect();
         assert_eq!(v.len(), 1);
-        assert_eq!(v[0].attr("name"), Some("health/cpu_percent"));
+        assert_eq!(v[0].attr("name"), Some("health/cpu/percent"));
         assert_eq!(v[0].attr("value"), Some("12.5"));
         assert!(
             v[0].attr("time_ms")

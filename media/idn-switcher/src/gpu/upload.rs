@@ -3,24 +3,32 @@
 use super::*;
 
 impl Gpu {
-    /// A picture's planes' offsets within its region, and the bytes it takes.
-    pub(super) fn layout_of(pic: &Frame) -> ([usize; 4], usize) {
+    /// A picture's planes' offsets within its region, and the bytes it takes; `half`: its
+    /// chroma kept at 4:2:0 there ([`kept_420`]).
+    pub(super) fn layout_of(pic: &Frame, half: bool) -> ([usize; 4], usize) {
         // (A picture as coefficients has no planes yet: its sizes from its dimensions.)
         let (w, h) = (pic.width, pic.height);
+        let ch = if half { h.div_ceil(2) } else { h };
         // (Nor one kept on the GPU.)
         let coefs = pic.deferred();
         let len = |v: &Vec<u8>, n: usize| if coefs { n } else { v.len() };
         let (ly, lc) = (
             round4(len(&pic.y, w * h)),
-            round4(len(&pic.cb, Frame::chroma_width(w) * h)),
+            round4(len(&pic.cb, Frame::chroma_width(w) * ch)),
         );
         let la = pic.a.as_ref().map_or(0, |a| round4(len(a, w * h)));
         ([0, ly, ly + lc, ly + 2 * lc], ly + 2 * lc + la)
     }
 
     /// Writes the scene's pictures for upload (each once, however many layers show it;
-    /// those already up stay); each picture's planes' offsets, in the scene's order.
-    pub(super) fn upload(&mut self, pics: &[&Arc<Frame>]) -> Result<Vec<[u32; 4]>, String> {
+    /// those already up stay); each picture's planes' offsets, in the scene's order. In a
+    /// frame composed in 4:2:0 (`s420`), 4:2:0 pictures on the GPU or as coefficients go
+    /// up with their chroma rows as they came ([`kept_420`]).
+    pub(super) fn upload(
+        &mut self,
+        pics: &[&Arc<Frame>],
+        s420: bool,
+    ) -> Result<Vec<[u32; 4]>, String> {
         // Coefficients past the GPU's buffers: refused before anything here changes (bug
         // run M7-1: refused at the submission, a staging buffer was left unmapped and the
         // next frame failed the GPU for good). (All of this frame's counted: at most more
@@ -42,7 +50,17 @@ impl Gpu {
             ));
         }
         // A region big enough for the largest picture; growing it starts afresh.
-        let need = pics.iter().map(|p| Gpu::layout_of(p).1).max().unwrap_or(4);
+        let need = pics
+            .iter()
+            .map(|p| Gpu::layout_of(p, kept_420(p, s420)).1)
+            .max()
+            .unwrap_or(4);
+        // Regions made for the other chroma: every picture up again (a 4:2:0 picture's
+        // region holds its chroma rows once or twice).
+        if s420 != self.held_420 {
+            self.held_420 = s420;
+            self.held = [vec![None; LAYERS], vec![None; LAYERS]];
+        }
         // An HDR pass that doesn't fit while the scene's pictures are smaller now (the 4K
         // camera gone): after 300 frames (5–10 s) the region shrinks to them, so the 16-bit
         // pictures may fit again (else the HDR program stayed on the CPU for good).
@@ -138,11 +156,13 @@ impl Gpu {
                         .find(|&r| !keep[r])
                         .expect("a region for each layer");
                     keep[r] = true;
-                    let (offs, size) = Gpu::layout_of(p);
+                    let half = kept_420(p, s420);
+                    let (offs, size) = Gpu::layout_of(p, half);
                     let base = r * self.region;
                     // Kept on the GPU (§E.27): copied into its region there, Y as it is,
-                    // Cb and Cr each row (4:2:2) or each row twice (4:2:0). Rows not whole
-                    // words can't be copied so: read back instead (below).
+                    // Cb and Cr each row (4:2:2) or each row twice (4:2:0; once in a
+                    // frame composed in 4:2:0). Rows not whole words can't be copied so:
+                    // read back instead (below).
                     let (w, cw) = (p.width, Frame::chroma_width(p.width));
                     let samples;
                     let p = match &p.gpu {
@@ -155,9 +175,13 @@ impl Gpu {
                                     offset: (base + offs[k]) as u64,
                                     row_bytes: width as u32,
                                     width: width as u32,
-                                    height: p.height as u32,
+                                    height: if half && k > 0 {
+                                        at[k].height
+                                    } else {
+                                        p.height as u32
+                                    },
                                 },
-                                double_rows: (at[k].height as usize) < p.height,
+                                double_rows: !half && (at[k].height as usize) < p.height,
                             };
                             self.gpu_jobs.push((
                                 g.picture.buffer.clone(),
@@ -183,8 +207,9 @@ impl Gpu {
                         // (Packed at the frame's submission, straight into staging.)
                         let dst = offs.map(|o| (base + o) as u32);
                         // 4:2:0 (NDI's pictures above 1080p): its chroma rows each
-                        // serve two of the region's 4:2:2 rows.
-                        let doubled = (c.fourcc == idn_open_protocol::shq::Fourcc::Shq0)
+                        // serve two of the region's 4:2:2 rows (once in a frame composed
+                        // in 4:2:0).
+                        let doubled = (c.fourcc == idn_open_protocol::shq::Fourcc::Shq0 && !half)
                             .then_some(p.height as u32);
                         self.coefs.add(c.clone(), dst, doubled);
                         self.clears.push((base as u64, round4(size) as u64));
@@ -217,7 +242,14 @@ impl Gpu {
                     r
                 }
             };
-            out.push(Gpu::layout_of(p).0.map(|o| (r * self.region + o) as u32));
+            // (A held region was laid out as now: regions are made again when the chroma
+            // changes.)
+            let half = kept_420(p, s420);
+            out.push(
+                Gpu::layout_of(p, half)
+                    .0
+                    .map(|o| (r * self.region + o) as u32),
+            );
         }
         drop(lift);
         for (h, was) in held.iter().zip(held_raw.iter_mut()) {
@@ -241,7 +273,12 @@ impl Gpu {
         use idn_open_protocol::gpu::PlaneAt;
         let (w, h) = (f.width, f.height);
         let cw = Frame::chroma_width(w);
-        if f.a.is_some() || f.deferred() || !w.is_multiple_of(4) || !cw.is_multiple_of(4) {
+        if f.a.is_some()
+            || f.deferred()
+            || f.sampling != Sampling::S422
+            || !w.is_multiple_of(4)
+            || !cw.is_multiple_of(4)
+        {
             return None;
         }
         if f.y.len() != w * h || f.cb.len() != cw * h || f.cr.len() != cw * h {
@@ -274,6 +311,6 @@ impl Gpu {
     /// Whether a picture fits the GPU's regions as it is (else give it fitted to the
     /// program: a picture over 2160p with alpha, or 8K, was refused).
     pub fn fits(pic: &Frame) -> bool {
-        Gpu::layout_of(pic).1 <= REGION_BYTES
+        Gpu::layout_of(pic, false).1 <= REGION_BYTES
     }
 }

@@ -1037,9 +1037,13 @@ mod tests {
                 make("blue.png", "0x0000FE", "rgb24").unwrap(),
                 (32, 240, 118),
             ),
-            // JPEG: BT.601 full range in the file.
+            // JPEG: BT.601 full range in the file (4:4:4, and 4:2:0 as most are).
             (
                 make("red.jpg", "0xFD0000", "yuvj444p").unwrap(),
+                (62, 103, 239),
+            ),
+            (
+                make("red420.jpg", "0xFD0000", "yuvj420p").unwrap(),
                 (62, 103, 239),
             ),
         ] {
@@ -1047,6 +1051,16 @@ mod tests {
             assert_eq!((p.layout, p.planes.len()), (Fourcc::Shq2, 3), "{file:?}");
             assert!(near(at(&p), want), "{file:?}: {:?}, want {want:?}", at(&p));
         }
+        // As RGBA (a title's logo): the colour back, alpha kept or opaque.
+        let near = |got: &[u8], want: [u8; 4], by: u8| {
+            got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= by)
+        };
+        let red = make("red420.jpg", "0xFD0000", "yuvj420p").unwrap();
+        let (w, h, px) = still_rgba(red).unwrap();
+        assert_eq!(px.len(), w * h * 4);
+        assert!(near(&px[..4], [253, 0, 0, 255], 3), "{:?}", &px[..4]);
+        let (_, _, px) = still_rgba(make("bar.png", "0x2040C0BF", "rgba").unwrap()).unwrap();
+        assert!(near(&px[..4], [0x20, 0x40, 0xC0, 0xBF], 2), "{:?}", &px[..4]);
         let p = still(make("bar.png", "0x2040C0BF", "rgba").unwrap()).unwrap();
         assert_eq!((p.layout, p.planes.len()), (Fourcc::Shq7, 4));
         assert!(

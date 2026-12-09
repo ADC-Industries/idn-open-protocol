@@ -11,10 +11,13 @@
 //! Node's state folder beside the Node's own (§N.2.1).
 
 pub mod actions;
+// The machine side of the link, shared with machines that run no Node (idn-link).
+pub use idn_link::machine::{client, files, sites, streams};
+// The local API's parts of the files and streams.
 pub mod bridge;
 pub mod chat;
-pub mod client;
-pub mod files;
+pub mod direct;
+pub mod files_api;
 pub mod handle;
 pub mod health;
 pub mod local_api;
@@ -28,19 +31,17 @@ pub mod screen;
 pub mod service;
 pub mod session;
 pub mod settings;
-pub mod direct;
 pub mod site_relay;
-pub mod sites;
 pub mod sql;
-pub mod streams;
+pub mod streams_ws;
 pub mod update;
 pub mod worker;
 
 /// Injecting keyboard and mouse (shared with IDN remote control, R.25: `idn-input`).
 pub use idn_input as input;
-/// The HTTP client, the library's (`web::httpc`).
-pub use idn_open_protocol::web::httpc;
-/// The MQTT 5 broker (shared: `idn-mqtt`).
-pub use idn_mqtt as mqtt;
 /// The machine link's pieces (shared: `idn-link`).
 pub use idn_link::{config, punch, store, tls, token, transport, wire};
+/// The MQTT 5 broker (shared: `idn-mqtt`).
+pub use idn_mqtt as mqtt;
+/// The HTTP client, the library's (`web::httpc`).
+pub use idn_open_protocol::web::httpc;

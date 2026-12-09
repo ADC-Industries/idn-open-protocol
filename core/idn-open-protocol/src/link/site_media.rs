@@ -1,0 +1,789 @@
+//! The site's media over the link (`site.media`, spec/extensions/idn-link.md §L.4.7): the
+//! messages both ends send, made and read, and a [`Viewer`], a receive-only end for a
+//! machine that only shows the site's sources (the Android display off-site,
+//! idn-display.md §D.9). The Site Manager's gateway and `idn link connect` run the full
+//! session (idn-ffmpeg's `sitelink`) on the same messages.
+//!
+//! ```no_run
+//! # fn run(conn: idn_open_protocol::link::SiteConn) -> std::io::Result<()> {
+//! use idn_open_protocol::link::site_media::{Viewer, ViewerEvent};
+//! let v = Viewer::start(conn, 40.0)?;
+//! v.want(Some("STUDIO (Camera 1)"));
+//! while let Some(ev) = v.next(std::time::Duration::from_secs(1)) {
+//!     if let ViewerEvent::Video(p) = ev {
+//!         println!("{} bytes of {:?}", p.data.len(), p.codec);
+//!     }
+//! }
+//! # Ok(()) }
+//! ```
+
+use super::{SiteConn, SiteRecv, SiteSend};
+use crate::api::AudioBlock;
+use crate::codec::{Codec, CodedAudio};
+use idn_common::sync::LockOk as _;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// A picture: `V`, then the codec's FourCC, keyframe, size, frame rate, pts, the
+/// parameter sets, the access unit.
+pub const MSG_VIDEO: u8 = b'V';
+/// Sound as 24-bit samples, one channel after another.
+pub const MSG_AUDIO: u8 = b'A';
+/// One Opus packet (20 ms, stereo, 48 kHz), to a side whose hello said `opus`.
+pub const MSG_OPUS: u8 = b'O';
+/// An AAC frame as the source sent it, to a side whose hello said `aac`.
+pub const MSG_AAC: u8 = b'C';
+/// Application metadata (XML) from the source; it rides the video stream.
+pub const MSG_META: u8 = b'M';
+/// The version a `hello` carries.
+pub const VERSION: u32 = 1;
+/// A refused subscription is asked for again after this.
+pub const REFUSED_WAIT: Duration = Duration::from_secs(30);
+
+/// A picture as it crossed (borrowed from its message).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoMsg<'a> {
+    /// H.264, HEVC or AV1.
+    pub codec: Codec,
+    /// A keyframe: decoding can start here.
+    pub keyframe: bool,
+    /// The picture's width in pixels.
+    pub width: u32,
+    /// The picture's height in pixels.
+    pub height: u32,
+    /// Frame rate, numerator and denominator.
+    pub fps: (u32, u32),
+    /// The sending end's time, 100 ns units.
+    pub pts: i64,
+    /// The parameter sets, as sent beside the access unit.
+    pub extra: &'a [u8],
+    /// The access unit, Annex B.
+    pub data: &'a [u8],
+}
+
+/// `V`, codec, keyframe, width, height, frame rate, pts, the parameter sets, the access unit.
+pub fn video_message(
+    codec: Codec,
+    key: bool,
+    size: (usize, usize),
+    fps: (u32, u32),
+    pts: i64,
+    extra: &[u8],
+    data: &[u8],
+) -> Vec<u8> {
+    let mut m = Vec::with_capacity(34 + extra.len() + data.len());
+    m.push(MSG_VIDEO);
+    m.extend_from_slice(&codec.fourcc());
+    m.push(key as u8);
+    for x in [size.0 as u32, size.1 as u32, fps.0, fps.1] {
+        m.extend_from_slice(&x.to_le_bytes());
+    }
+    m.extend_from_slice(&pts.to_le_bytes());
+    m.extend_from_slice(&(extra.len() as u32).to_le_bytes());
+    m.extend_from_slice(extra);
+    m.extend_from_slice(data);
+    m
+}
+
+/// A `V` message read; `None` if it is cut short or names no codec known here.
+pub fn parse_video(m: &[u8]) -> Option<VideoMsg<'_>> {
+    let u32_at = |i: usize| Some(u32::from_le_bytes(m.get(i..i + 4)?.try_into().ok()?));
+    let codec = Codec::from_fourcc(m.get(1..5)?.try_into().ok()?)?;
+    let keyframe = *m.get(5)? != 0;
+    let (width, height) = (u32_at(6)?, u32_at(10)?);
+    let fps = (u32_at(14)?, u32_at(18)?);
+    let pts = i64::from_le_bytes(m.get(22..30)?.try_into().ok()?);
+    // (Checked: a length from the wire must not overflow a 32-bit device's sizes.)
+    let end = 34usize.checked_add(u32_at(30)? as usize)?;
+    Some(VideoMsg {
+        codec,
+        keyframe,
+        width,
+        height,
+        fps,
+        pts,
+        extra: m.get(34..end)?,
+        data: m.get(end..)?,
+    })
+}
+
+/// `A`, sample rate, channels, samples a channel, then the samples: 24-bit, planar.
+pub fn audio_message(rate: u32, channels: &[Vec<f32>]) -> Vec<u8> {
+    let n = channels.first().map_or(0, |c| c.len());
+    let mut m = Vec::with_capacity(11 + channels.len() * n * 3);
+    m.push(MSG_AUDIO);
+    m.extend_from_slice(&rate.to_le_bytes());
+    m.extend_from_slice(&(channels.len() as u16).to_le_bytes());
+    m.extend_from_slice(&(n as u32).to_le_bytes());
+    for c in channels {
+        let c = &c[..n.min(c.len())];
+        idn_common::pcm::write(idn_common::pcm::Pcm::I24, false, c, &mut m);
+        // (A shorter channel padded, so the planes stay where the count says.)
+        m.resize(m.len() + (n - c.len()) * 3, 0);
+    }
+    m
+}
+
+/// An `A` message read; `None` if it is cut short.
+pub fn parse_audio(m: &[u8]) -> Option<AudioBlock> {
+    let rate = u32::from_le_bytes(m.get(1..5)?.try_into().ok()?);
+    let ch = u16::from_le_bytes(m.get(5..7)?.try_into().ok()?) as usize;
+    let n = u32::from_le_bytes(m.get(7..11)?.try_into().ok()?) as usize;
+    let plane = n.checked_mul(3)?;
+    let body = m.get(11..11usize.checked_add(ch.checked_mul(plane)?)?)?;
+    let channels = (0..ch)
+        .map(|c| {
+            let mut v = Vec::with_capacity(n);
+            idn_common::pcm::read(
+                idn_common::pcm::Pcm::I24,
+                false,
+                &body[c * plane..(c + 1) * plane],
+                &mut v,
+            );
+            v
+        })
+        .collect();
+    Some(AudioBlock {
+        sample_rate: rate,
+        channels,
+    })
+}
+
+/// `C`, sample rate, channels, samples a channel, the AudioSpecificConfig's length, the
+/// config, then one raw AAC frame: an NDI|HX source's sound as it came.
+pub fn aac_message(c: &CodedAudio) -> Vec<u8> {
+    let mut m = Vec::with_capacity(15 + c.config.len() + c.data.len());
+    m.push(MSG_AAC);
+    m.extend_from_slice(&c.sample_rate.to_le_bytes());
+    m.extend_from_slice(&(c.channels as u16).to_le_bytes());
+    m.extend_from_slice(&c.samples.to_le_bytes());
+    m.extend_from_slice(&(c.config.len() as u32).to_le_bytes());
+    m.extend_from_slice(&c.config);
+    m.extend_from_slice(&c.data);
+    m
+}
+
+/// A `C` message read; `None` if it is cut short.
+pub fn parse_aac(m: &[u8]) -> Option<CodedAudio> {
+    let u32_at = |i: usize| Some(u32::from_le_bytes(m.get(i..i + 4)?.try_into().ok()?));
+    let sample_rate = u32_at(1)?;
+    let channels = u16::from_le_bytes(m.get(5..7)?.try_into().ok()?) as u32;
+    let samples = u32_at(7)?;
+    let end = 15usize.checked_add(u32_at(11)? as usize)?;
+    Some(CodedAudio {
+        config: m.get(15..end)?.to_vec(),
+        data: m.get(end..)?.to_vec(),
+        samples,
+        channels,
+        sample_rate,
+    })
+}
+
+/// `O`, then one Opus packet.
+pub fn opus_message(packet: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(1 + packet.len());
+    m.push(MSG_OPUS);
+    m.extend_from_slice(packet);
+    m
+}
+
+/// `M`, then the source's metadata XML.
+pub fn meta_message(xml: &str) -> Vec<u8> {
+    let mut m = Vec::with_capacity(1 + xml.len());
+    m.push(MSG_META);
+    m.extend_from_slice(xml.as_bytes());
+    m
+}
+
+/// A source the far side offers, in its catalogue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogueEntry {
+    /// The full IDN name, `HOST (name)`.
+    pub name: String,
+    /// Its groups.
+    #[serde(default)]
+    pub groups: Vec<String>,
+    /// The source's own address at its site (`IP:port`, for a direct path, §L.4.6).
+    #[serde(default)]
+    pub addr: Option<String>,
+}
+
+/// A message on the control stream (JSON, `t` its type).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "lowercase")]
+pub enum Control {
+    /// First, each way: what this side takes.
+    Hello {
+        /// [`VERSION`].
+        #[serde(default)]
+        version: u32,
+        /// The link's bandwidth each way, Mbit/s.
+        #[serde(default)]
+        limit_mbps: f64,
+        /// It decodes Opus sound (`O`).
+        #[serde(default)]
+        opus: bool,
+        /// It takes AAC as it came (`C`).
+        #[serde(default)]
+        aac: bool,
+    },
+    /// The sources this side offers (every 2 s when it changes).
+    Catalogue {
+        /// The sources.
+        #[serde(default)]
+        sources: Vec<CatalogueEntry>,
+    },
+    /// A far source wanted.
+    Subscribe {
+        /// Its full name.
+        #[serde(default)]
+        source: String,
+    },
+    /// A far source no longer wanted.
+    Unsubscribe {
+        /// Its full name.
+        #[serde(default)]
+        source: String,
+    },
+    /// A keyframe wanted (a decoder lost its place).
+    Keyframe {
+        /// Its full name.
+        #[serde(default)]
+        source: String,
+    },
+    /// The far receivers' tally, for the real source.
+    Tally {
+        /// Its full name.
+        #[serde(default)]
+        source: String,
+        /// On program.
+        #[serde(default)]
+        program: bool,
+        /// On preview.
+        #[serde(default)]
+        preview: bool,
+    },
+    /// Metadata from the far receivers, for the real source.
+    Meta {
+        /// Its full name.
+        #[serde(default)]
+        source: String,
+        /// The XML.
+        #[serde(default)]
+        xml: String,
+    },
+    /// A subscription that can't be served (asked again after [`REFUSED_WAIT`]).
+    Refused {
+        /// Its full name.
+        #[serde(default)]
+        source: String,
+        /// Why.
+        #[serde(default)]
+        why: String,
+    },
+}
+
+/// What a one-way media stream carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamKind {
+    /// Pictures (and the source's metadata).
+    Video,
+    /// Sound.
+    Audio,
+}
+
+/// A media stream's first message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamHeader {
+    /// The source's full name.
+    pub source: String,
+    /// What follows.
+    pub kind: StreamKind,
+}
+
+// ---------------------------------------------------------------------------------------
+// The viewer: receive only.
+
+/// Pictures waiting for the reader at most: past it, pictures are dropped up to the next
+/// keyframe (one is asked for).
+const QUEUE_VIDEO: usize = 30;
+/// Blocks of sound waiting at most: past it, the oldest go.
+const QUEUE_AUDIO: usize = 50;
+/// Other events waiting at most (catalogues, refusals): past it, the oldest go.
+const QUEUE_OTHER: usize = 32;
+/// How often the viewer looks at the link and at refusals due again.
+const TICK: Duration = Duration::from_millis(250);
+
+/// A picture from the far side, owned.
+#[derive(Debug, Clone)]
+pub struct ViewerVideo {
+    /// The source's full name.
+    pub source: String,
+    /// H.264, HEVC or AV1.
+    pub codec: Codec,
+    /// A keyframe: decoding can start here.
+    pub keyframe: bool,
+    /// The picture's width in pixels.
+    pub width: u32,
+    /// The picture's height in pixels.
+    pub height: u32,
+    /// Frame rate, numerator and denominator.
+    pub fps: (u32, u32),
+    /// The sending end's time, 100 ns units (not this machine's clock, nor site time).
+    pub pts: i64,
+    /// The parameter sets as sent beside the access unit.
+    pub extra: Vec<u8>,
+    /// The access unit, Annex B; on a keyframe it carries the parameter sets in-band
+    /// (put in from `extra` where the sender left them out).
+    pub data: Vec<u8>,
+    /// When it arrived here.
+    pub received: Instant,
+}
+
+/// What a [`Viewer`] hands on, in order.
+#[derive(Debug, Clone)]
+pub enum ViewerEvent {
+    /// The far side's catalogue, as it changed.
+    Catalogue(Vec<CatalogueEntry>),
+    /// A picture of the wanted source.
+    Video(ViewerVideo),
+    /// A block of the wanted source's sound: every channel it has.
+    Audio {
+        /// The source's full name.
+        source: String,
+        /// The samples.
+        block: AudioBlock,
+    },
+    /// The wanted source's application metadata (XML).
+    Meta {
+        /// The source's full name.
+        source: String,
+        /// The XML.
+        xml: String,
+    },
+    /// The far side won't send a source (asked again after [`REFUSED_WAIT`]).
+    Refused {
+        /// The source's full name.
+        source: String,
+        /// Why.
+        why: String,
+    },
+    /// The link ended, and why: the last event.
+    Closed(String),
+}
+
+#[derive(Default)]
+struct Queue {
+    events: VecDeque<ViewerEvent>,
+    video: usize,
+    audio: usize,
+}
+
+#[derive(Default)]
+struct Wants {
+    catalogue: Vec<CatalogueEntry>,
+    /// The source wanted, and the one asked for (once it is in the catalogue).
+    wanted: Option<String>,
+    subscribed: Option<String>,
+    /// Refused sources: not asked for again before then.
+    retry: HashMap<String, Instant>,
+}
+
+impl Wants {
+    /// The subscription to send now, if one is due.
+    fn due(&mut self) -> Vec<Control> {
+        let Some(w) = self.wanted.clone() else {
+            return Vec::new();
+        };
+        if self.subscribed.is_some()
+            || !self.catalogue.iter().any(|e| e.name == w)
+            || self.retry.get(&w).is_some_and(|t| Instant::now() < *t)
+        {
+            return Vec::new();
+        }
+        self.retry.remove(&w);
+        self.subscribed = Some(w.clone());
+        // A keyframe asked at once: a gateway that sends this source to another end
+        // already is mid-GOP.
+        vec![
+            Control::Subscribe { source: w.clone() },
+            Control::Keyframe { source: w },
+        ]
+    }
+}
+
+struct Inner {
+    conn: SiteConn,
+    ctl: Mutex<Option<SiteSend>>,
+    wants: Mutex<Wants>,
+    queue: Mutex<Queue>,
+    ready: Condvar,
+    ended: AtomicBool,
+}
+
+/// A receive-only end of a site link: it offers nothing, asks for one far source at a
+/// time, and hands on its pictures as they came (no decoding) and its sound as samples.
+/// Its threads read the link at once whatever the reader does: a slow reader loses
+/// pictures up to the next keyframe, never holds the link up. Closed when dropped.
+pub struct Viewer {
+    inner: Arc<Inner>,
+}
+
+impl Viewer {
+    /// Starts on `conn` (this end dialled it): the control stream opened, the `hello`
+    /// sent (no Opus, no AAC: sound comes as samples). `limit_mbps`: the bandwidth this
+    /// end takes.
+    pub fn start(conn: SiteConn, limit_mbps: f64) -> io::Result<Viewer> {
+        let (send, mut recv) = conn.open_bi()?;
+        let inner = Arc::new(Inner {
+            conn,
+            ctl: Mutex::new(Some(send)),
+            wants: Default::default(),
+            queue: Default::default(),
+            ready: Condvar::new(),
+            ended: AtomicBool::new(false),
+        });
+        inner.send(&Control::Hello {
+            version: VERSION,
+            limit_mbps,
+            opus: false,
+            aac: false,
+        });
+        let viewer = Viewer {
+            inner: inner.clone(),
+        };
+        // (Dropped on an error below: the link closes, and threads already started end.)
+        let me = inner.clone();
+        std::thread::Builder::new()
+            .name("idn-site-view".into())
+            .spawn(move || {
+                while let Ok(Some(m)) = recv.recv() {
+                    if let Ok(c) = serde_json::from_slice::<Control>(&m) {
+                        me.control(c);
+                    }
+                }
+                me.end("the far end went away");
+            })?;
+        let me = inner.clone();
+        std::thread::Builder::new()
+            .name("idn-site-view".into())
+            .spawn(move || {
+                while let Ok(r) = me.conn.accept_uni() {
+                    let me = me.clone();
+                    let started = std::thread::Builder::new()
+                        .name("idn-site-view-rx".into())
+                        .spawn(move || me.receive(r));
+                    if started.is_err() {
+                        break;
+                    }
+                }
+                me.end("the link ended");
+            })?;
+        let me = inner;
+        std::thread::Builder::new()
+            .name("idn-site-view".into())
+            .spawn(move || {
+                while !me.ended.load(Ordering::Relaxed) {
+                    if let Some(why) = me.conn.closed() {
+                        me.end(&why);
+                        break;
+                    }
+                    let due = me.wants.lock_ok().due();
+                    for c in due {
+                        me.send(&c);
+                    }
+                    std::thread::sleep(TICK);
+                }
+            })?;
+        Ok(viewer)
+    }
+
+    /// The far source to receive (its full name), or none: the one before let go. Asked
+    /// for once the far catalogue has it, with a keyframe.
+    pub fn want(&self, source: Option<&str>) {
+        let mut w = self.inner.wants.lock_ok();
+        let new = source.map(str::to_owned);
+        if w.wanted == new {
+            return;
+        }
+        let mut msgs = Vec::new();
+        if let Some(old) = w.subscribed.take() {
+            msgs.push(Control::Unsubscribe { source: old });
+        }
+        w.wanted = new;
+        msgs.extend(w.due());
+        drop(w);
+        // What's queued of the old source goes now.
+        self.inner.keep_only(source);
+        for m in msgs {
+            self.inner.send(&m);
+        }
+    }
+
+    /// Tells the real source this end's tally for it.
+    pub fn tally(&self, source: &str, program: bool, preview: bool) {
+        self.inner.send(&Control::Tally {
+            source: source.to_owned(),
+            program,
+            preview,
+        });
+    }
+
+    /// Asks the far side for a keyframe of `source` (a decoder starting again).
+    pub fn keyframe(&self, source: &str) {
+        self.inner.send(&Control::Keyframe {
+            source: source.to_owned(),
+        });
+    }
+
+    /// The far side's catalogue as last sent.
+    pub fn catalogue(&self) -> Vec<CatalogueEntry> {
+        self.inner.wants.lock_ok().catalogue.clone()
+    }
+
+    /// The next event, waiting at most `wait`.
+    pub fn next(&self, wait: Duration) -> Option<ViewerEvent> {
+        let i = &self.inner;
+        let mut q = i.queue.lock_ok();
+        if q.events.is_empty() {
+            q = i
+                .ready
+                .wait_timeout(q, wait)
+                .map(|r| r.0)
+                .unwrap_or_else(|e| e.into_inner().0);
+        }
+        let ev = q.events.pop_front()?;
+        match &ev {
+            ViewerEvent::Video(_) => q.video -= 1,
+            ViewerEvent::Audio { .. } => q.audio -= 1,
+            _ => {}
+        }
+        Some(ev)
+    }
+
+    /// Why the link ended, once it has.
+    pub fn closed(&self) -> Option<String> {
+        self.inner.conn.closed()
+    }
+
+    /// Ends the link, telling the far side why.
+    pub fn close(&self, why: &str) {
+        self.inner.end(why);
+    }
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        self.inner.end("the viewer stopped");
+    }
+}
+
+impl Inner {
+    fn send(&self, c: &Control) {
+        let Ok(b) = serde_json::to_vec(c) else { return };
+        let failed = self
+            .ctl
+            .lock_ok()
+            .as_mut()
+            .is_some_and(|s| s.send(&b).is_err());
+        if failed {
+            self.end("the control stream failed");
+        }
+    }
+
+    /// The link ends (once): closed, and the reader told.
+    fn end(&self, why: &str) {
+        if self.ended.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.conn.close(why);
+        self.push(ViewerEvent::Closed(why.to_owned()));
+    }
+
+    fn control(&self, c: Control) {
+        match c {
+            Control::Catalogue { sources } => {
+                let mut msgs = Vec::new();
+                {
+                    let mut w = self.wants.lock_ok();
+                    w.catalogue = sources.clone();
+                    // Gone from the catalogue: let go (asked again if it comes back).
+                    if let Some(s) = w.subscribed.clone()
+                        && !sources.iter().any(|e| e.name == s)
+                    {
+                        w.subscribed = None;
+                        msgs.push(Control::Unsubscribe { source: s });
+                    }
+                    msgs.extend(w.due());
+                }
+                self.push(ViewerEvent::Catalogue(sources));
+                for m in msgs {
+                    self.send(&m);
+                }
+            }
+            Control::Refused { source, why } => {
+                {
+                    let mut w = self.wants.lock_ok();
+                    if w.subscribed.as_deref() == Some(source.as_str()) {
+                        w.subscribed = None;
+                    }
+                    w.retry
+                        .insert(source.clone(), Instant::now() + REFUSED_WAIT);
+                }
+                crate::log::log(&format!(
+                    "site media: {} won't send {source}: {why}",
+                    self.conn.peer_name
+                ));
+                self.push(ViewerEvent::Refused { source, why });
+            }
+            // This end offers nothing.
+            Control::Subscribe { source } => self.send(&Control::Refused {
+                source,
+                why: "this end sends nothing".into(),
+            }),
+            _ => {}
+        }
+    }
+
+    fn wanted_is(&self, source: &str) -> bool {
+        self.wants.lock_ok().wanted.as_deref() == Some(source)
+    }
+
+    /// One source's pictures or sound, as they come.
+    fn receive(&self, mut r: SiteRecv) {
+        let Ok(Some(h)) = r.recv() else { return };
+        let Ok(h) = serde_json::from_slice::<StreamHeader>(&h) else {
+            return;
+        };
+        let source = h.source;
+        // Dropping pictures until a keyframe (the reader fell behind).
+        let mut skipping = false;
+        while let Ok(Some(m)) = r.recv() {
+            if !self.wanted_is(&source) {
+                continue;
+            }
+            match m.first().copied() {
+                Some(MSG_VIDEO) => {
+                    let Some(v) = parse_video(&m) else { continue };
+                    if skipping && !v.keyframe {
+                        continue;
+                    }
+                    if self.push(ViewerEvent::Video(owned(&source, &v))) {
+                        skipping = false;
+                    } else if !skipping {
+                        skipping = true;
+                        self.send(&Control::Keyframe {
+                            source: source.clone(),
+                        });
+                    }
+                }
+                Some(MSG_AUDIO) => {
+                    if let Some(block) = parse_audio(&m) {
+                        self.push(ViewerEvent::Audio {
+                            source: source.clone(),
+                            block,
+                        });
+                    }
+                }
+                Some(MSG_META) => {
+                    self.push(ViewerEvent::Meta {
+                        source: source.clone(),
+                        xml: String::from_utf8_lossy(&m[1..]).into_owned(),
+                    });
+                }
+                // `O` and `C` only go to an end whose hello asked for them.
+                _ => {}
+            }
+        }
+    }
+
+    /// Queued for the reader; `false`: a picture with no room (dropped).
+    fn push(&self, ev: ViewerEvent) -> bool {
+        let mut q = self.queue.lock_ok();
+        match &ev {
+            ViewerEvent::Video(_) => {
+                if q.video >= QUEUE_VIDEO {
+                    return false;
+                }
+                q.video += 1;
+            }
+            ViewerEvent::Audio { .. } => {
+                if q.audio >= QUEUE_AUDIO
+                    && let Some(i) = q
+                        .events
+                        .iter()
+                        .position(|e| matches!(e, ViewerEvent::Audio { .. }))
+                {
+                    q.events.remove(i);
+                    q.audio -= 1;
+                }
+                q.audio += 1;
+            }
+            _ => {
+                if q.events.len() - q.video - q.audio >= QUEUE_OTHER
+                    && let Some(i) = q.events.iter().position(|e| {
+                        !matches!(e, ViewerEvent::Video(_) | ViewerEvent::Audio { .. })
+                    })
+                {
+                    q.events.remove(i);
+                }
+            }
+        }
+        q.events.push_back(ev);
+        self.ready.notify_one();
+        true
+    }
+
+    /// Media of sources other than `source` taken out of the queue.
+    fn keep_only(&self, source: Option<&str>) {
+        let mut q = self.queue.lock_ok();
+        q.events.retain(|e| match e {
+            ViewerEvent::Video(v) => Some(v.source.as_str()) == source,
+            ViewerEvent::Audio { source: s, .. } | ViewerEvent::Meta { source: s, .. } => {
+                Some(s.as_str()) == source
+            }
+            _ => true,
+        });
+        q.video = q
+            .events
+            .iter()
+            .filter(|e| matches!(e, ViewerEvent::Video(_)))
+            .count();
+        q.audio = q
+            .events
+            .iter()
+            .filter(|e| matches!(e, ViewerEvent::Audio { .. }))
+            .count();
+    }
+}
+
+/// A picture as handed on: its parameter sets in-band on a keyframe (the gateway's
+/// encoder is expected to put them there; `extra` covers one that doesn't).
+fn owned(source: &str, v: &VideoMsg<'_>) -> ViewerVideo {
+    let data = match v.codec {
+        Codec::H264 | Codec::Hevc if v.keyframe => {
+            crate::hx::with_parameter_sets(v.data, v.extra, v.codec == Codec::Hevc)
+        }
+        _ => v.data.to_vec(),
+    };
+    ViewerVideo {
+        source: source.to_owned(),
+        codec: v.codec,
+        keyframe: v.keyframe,
+        width: v.width,
+        height: v.height,
+        fps: v.fps,
+        pts: v.pts,
+        extra: v.extra.to_vec(),
+        data,
+        received: Instant::now(),
+    }
+}
+
+#[cfg(test)]
+mod tests;

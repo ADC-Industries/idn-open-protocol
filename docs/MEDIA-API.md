@@ -320,8 +320,11 @@ certificate their IDN Node holds. A machine not in a site keeps its LAN password
   `Service::audit()`, `Console::audit()`, `web::audit::Audit`.
 - **The Site Manager's audit** is the site's one (idn-site-manager.md §SM.3.3): with its
   link component (how it runs by default) the store's `audit` table, the same records on
-  `GET /api/v1/audit` and `GET /api/audit`, each with `seq`, `time_ms` and `machine`
-  besides the fields above; with `--no-link`, `audit.jsonl` as the engines'. A program
+  `GET /api/v1/audit?after=&n=` and `GET /api/audit?after=&n=` (one read: newest first,
+  after `seq` `after`, default 200, up to `IDN_AUDIT_PAGE`, 5000), each with `seq`,
+  `time_ms` and `machine` besides the fields above; with `--no-link`, `audit.jsonl` as
+  the engines'. Every operation both Site Manager APIs offer answers the same, with the
+  same status for the same refusal (idn-site-manager.md §SM.11.1). A program
   keeping its own store gives its `web::audit::Audit` a `web::audit::Sink`
   (`Audit::set_sink`).
 - **Embedding:** the switcher's `Service::handle_as(request, who)`, `command_as(who, …)`,

@@ -211,6 +211,8 @@ fn node(d: &Path, hub: &Hub) -> LinkClient {
         name: "BATCH".into(),
         version: "test".into(),
         sites: None,
+        settings: None,
+        carrier: None,
     })
     .unwrap();
     let mut tags = BTreeMap::new();
@@ -390,7 +392,8 @@ fn with_commands_off_nothing_acts_on_what_is_published() {
         b"customers"
     );
     assert_eq!(
-        &app.next_on("idn/plant-1-batch/to/setpoint/silo3", 10).payload[..],
+        &app.next_on("idn/plant-1-batch/to/setpoint/silo3", 10)
+            .payload[..],
         b"42"
     );
     app.next_on(&format!("idn/plant-1-batch/nack/{id}"), 10);
@@ -439,14 +442,19 @@ fn a_machines_request_is_answered_over_the_api() {
     let n = node(&d, &hub);
     let n2 = n.clone();
     let asking = std::thread::spawn(move || {
-        n2.request("customers.lookup", b"C100".to_vec(), Duration::from_secs(20))
+        n2.request(
+            "customers.lookup",
+            b"C100".to_vec(),
+            Duration::from_secs(20),
+        )
     });
     let mut id = String::new();
     wait("the request in the journal", 10, || {
         let events = hub.sm.journal_after(0, 100).unwrap();
         match events.iter().find(|e| e["event"] == "request") {
             Some(e) => {
-                assert_eq!(e["type"], "customers.lookup");
+                assert_eq!(e["item_type"], "customers.lookup");
+                assert_eq!(e["type"], "event");
                 id = e["request"].as_str().unwrap().to_owned();
                 true
             }

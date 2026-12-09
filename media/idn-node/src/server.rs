@@ -73,7 +73,7 @@ use setting::{Prepared, apply_to};
 pub use sites::{LinkConn, RememberedSite, SiteRole, SiteVia};
 
 /// The default panel port (§N.6).
-pub const PANEL_PORT: u16 = idn_common::ports::NODE_PANEL;
+pub const PANEL_PORT: u16 = idn_common::ports::NODE_LOOPBACK_API;
 
 /// The machine's rate as last worked out ([`NodeCore::audio_rate`]: every identity, every
 /// status): the services' commands carry it (§N.40).
@@ -375,6 +375,9 @@ pub struct NodeCore {
     link_status: Mutex<Option<crate::link::sites::LinkStatus>>,
     /// Joins a site by token through the link, once the link started.
     token_join: Mutex<Option<crate::link::sites::TokenJoin>>,
+    /// Takes the settings the Site Manager pushes over the trust connection
+    /// (`site_settings`, §N.45) to the link's modules, once the link started.
+    pushed_settings: Mutex<Option<crate::link::sites::PushedSettings>>,
     /// Makes the status as the panel gives it (`NodeStatus` as JSON), once the panel runs:
     /// the local API's `GET /status` answers it (§N.46).
     status_json: Mutex<Option<StatusJson>>,
@@ -440,22 +443,9 @@ impl std::fmt::Debug for NodeCore {
     }
 }
 
+/// A trust state's wire name: [`TrustState::name`], the one mapping (§N.11).
 fn state_name(s: &TrustState) -> &'static str {
-    match s {
-        TrustState::Starting => "starting",
-        TrustState::NoAuthority => "no_authority",
-        TrustState::WaitingForPairing => "waiting",
-        TrustState::Pending { .. } => "pending",
-        TrustState::ConfirmCode { .. } => "confirm",
-        TrustState::CodeNeeded => "code_needed",
-        TrustState::CodeAccepted => "code_accepted",
-        TrustState::WrongCode { .. } => "wrong_code",
-        TrustState::CodeExpired => "code_expired",
-        TrustState::Enrolled { .. } => "enrolled",
-        TrustState::Denied => "denied",
-        TrustState::Revoked => "revoked",
-        TrustState::Error(_) => "error",
-    }
+    s.name()
 }
 
 #[cfg(test)]

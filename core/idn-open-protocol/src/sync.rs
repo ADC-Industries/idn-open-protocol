@@ -105,8 +105,18 @@ pub struct SyncConfig {
     /// [`VideoIn::present_at`](crate::input::VideoIn::present_at); late pictures are still
     /// judged by the real presentation instant, not the early hand-over. Pictures only:
     /// audio blocks are handed over at their instant (still carrying it), so sound played
-    /// on arrival doesn't run the lead ahead of the picture.
+    /// on arrival doesn't run the lead ahead of the picture (see
+    /// [`audio_lead`](Self::audio_lead)).
     pub lead: Duration,
+    /// How long before its instant an audio block is handed over (default zero): for an
+    /// output that schedules sound itself against the instant it carries (Android's
+    /// AAudio, idn-display.md §D.9.3), at least the output's own latency, else every
+    /// block would arrive too late to be heard on time.
+    pub audio_lead: Duration,
+    /// How long a compressed picture takes from here to the screen (a hardware decoder
+    /// fed ahead of the moment, idn-display.md §D.9.2): counted in this display's need
+    /// for the group's automatic delay, so the delay leaves it that time.
+    pub decode_allowance: Duration,
 }
 
 impl SyncConfig {
@@ -117,6 +127,8 @@ impl SyncConfig {
             delay,
             clock: SyncClock::Measured,
             lead: Duration::ZERO,
+            audio_lead: Duration::ZERO,
+            decode_allowance: Duration::ZERO,
         }
     }
 
@@ -124,6 +136,20 @@ impl SyncConfig {
     /// (see [`lead`](Self::lead)).
     pub fn with_lead(mut self, lead: Duration) -> Self {
         self.lead = lead;
+        self
+    }
+
+    /// The same, with audio blocks handed over `lead` before their instant (see
+    /// [`audio_lead`](Self::audio_lead)).
+    pub fn with_audio_lead(mut self, lead: Duration) -> Self {
+        self.audio_lead = lead;
+        self
+    }
+
+    /// The same, with compressed pictures' time to the screen counted in the need (see
+    /// [`decode_allowance`](Self::decode_allowance)).
+    pub fn with_decode_allowance(mut self, d: Duration) -> Self {
+        self.decode_allowance = d;
         self
     }
 }
@@ -373,6 +399,67 @@ impl Receiver {
         }
     }
 
+    /// When a compressed picture should be on screen (§E.14.5 for hardware decoders):
+    /// the instant on this machine's monotonic clock and on the frames' clock, worked out
+    /// as [`schedule`](Self::schedule) does, but nothing is held or dropped. A moment
+    /// already past is the decoder's to skip; it counts as late here.
+    pub(crate) fn when(
+        &mut self,
+        timestamp: i64,
+        frame_rate: Option<(u32, u32)>,
+        received: Instant,
+    ) -> (Instant, i64) {
+        if let Some((n, d)) = frame_rate.filter(|(n, d)| *n > 0 && *d > 0) {
+            self.frame_ms = frame_period_ms(n, d);
+        }
+        let now = Instant::now();
+        let now_wall = wall_us();
+        let delay_us = (self.delay_ms() * 1000.0) as i64;
+        match self.offset().filter(|_| self.clocked()) {
+            Some((offset, _)) => {
+                let local_ts = (timestamp / 10).saturating_sub(offset);
+                // (Plus the time it takes to the screen: the need is the delay that
+                // leaves it that.)
+                let allowance = self.cfg.decode_allowance.as_secs_f64() * 1000.0;
+                self.lateness.push_back((
+                    now,
+                    now_wall.saturating_sub(local_ts) as f64 / 1000.0 + allowance,
+                ));
+                while self
+                    .lateness
+                    .front()
+                    .is_some_and(|(t, _)| now.duration_since(*t) > NEED_WINDOW)
+                {
+                    self.lateness.pop_front();
+                }
+                let present_wall = local_ts.saturating_add(delay_us);
+                let wait = present_wall.saturating_sub(now_wall);
+                if wait.unsigned_abs() > (STEP_US + delay_us).unsigned_abs() {
+                    // A clock step: at once, and measure again.
+                    self.samples.clear();
+                    self.lateness.clear();
+                    return (now, now_wall);
+                }
+                let at = if wait >= 0 {
+                    now + Duration::from_micros(wait as u64)
+                } else {
+                    self.late += 1;
+                    now.checked_sub(Duration::from_micros(wait.unsigned_abs()))
+                        .unwrap_or(now)
+                };
+                (at, present_wall)
+            }
+            None => {
+                let at = received + Duration::from_micros(delay_us.max(0) as u64);
+                let wall = match at.checked_duration_since(now) {
+                    Some(ahead) => now_wall.saturating_add(ahead.as_micros() as i64),
+                    None => now_wall.saturating_sub(now.duration_since(at).as_micros() as i64),
+                };
+                (at, wall)
+            }
+        }
+    }
+
     /// Decides when a decoded frame or audio block is shown: `Some(event)` to hand over
     /// now, `None` if it is held (released by [`Receiver::due`]) or dropped as late.
     /// `video`: a picture (late ones are dropped); otherwise audio (late is shown).
@@ -466,7 +553,11 @@ impl Receiver {
         // queues it for the right refresh), audio at it; at once if that is now or past,
         // after the held ones already due (bug run 2026-11-28: with a lead, a picture
         // whose hand-over passed while it was decoded overtook them).
-        let lead = if video { self.cfg.lead } else { Duration::ZERO };
+        let lead = if video {
+            self.cfg.lead
+        } else {
+            self.cfg.audio_lead
+        };
         let hand_over = at.checked_sub(lead).unwrap_or(now);
         if hand_over <= now {
             self.flush_due(now);
@@ -822,6 +913,74 @@ mod tests {
         );
         // On the stamping clock: the timestamp plus the delay.
         assert_eq!(site, Some(now_ts / 10 + 100_000));
+    }
+
+    #[test]
+    fn a_compressed_picture_is_timed_but_never_held_or_dropped() {
+        let mut r = system_clocked(SyncDelay::Millis(100), Duration::ZERO);
+        let now_ts = wall_us() * 10;
+        let before = Instant::now();
+        let (at, site) = r.when(now_ts, Some((30, 1)), before);
+        assert_eq!(site, now_ts / 10 + 100_000, "the timestamp plus the delay");
+        let ahead = at.saturating_duration_since(before);
+        assert!(ahead > Duration::from_millis(80) && ahead <= Duration::from_millis(110));
+        assert!(r.next_due().is_none(), "nothing held");
+        // A second late: timed in the past and counted late, still handed back.
+        let late_ts = (wall_us() - 1_000_000) * 10;
+        let (at, _) = r.when(late_ts, Some((30, 1)), Instant::now());
+        assert!(at < Instant::now());
+        assert_eq!(r.stats().late, 1);
+    }
+
+    #[test]
+    fn a_decode_allowance_counts_in_the_need() {
+        let need = |allow: u64| {
+            let mut r = Receiver::new(SyncConfig {
+                clock: SyncClock::System,
+                ..SyncConfig::new("g", SyncDelay::Auto)
+                    .with_decode_allowance(Duration::from_millis(allow))
+            });
+            r.set_peer(true);
+            for _ in 0..10 {
+                r.when(wall_us() * 10, Some((30, 1)), Instant::now());
+            }
+            r.need_ms().unwrap_or(0.0)
+        };
+        let (plain, allowed) = (need(0), need(100));
+        assert!(allowed - plain > 90.0, "{plain} {allowed}");
+    }
+
+    #[test]
+    fn an_audio_lead_hands_sound_over_early_with_its_instant() {
+        let mut r = Receiver::new(SyncConfig {
+            clock: SyncClock::System,
+            ..SyncConfig::new("g", SyncDelay::Millis(300))
+                .with_audio_lead(Duration::from_millis(200))
+        });
+        r.set_peer(true);
+        let now_ts = wall_us() * 10;
+        let before = Instant::now();
+        assert!(
+            r.schedule(media(), false, now_ts, None, 0, before)
+                .is_none()
+        );
+        let due = r.next_due().unwrap();
+        // Handed over about 100 ms from now (300 − 200), carrying the real instant.
+        let ahead = due.saturating_duration_since(before);
+        assert!(
+            ahead > Duration::from_millis(60) && ahead < Duration::from_millis(130),
+            "{ahead:?}"
+        );
+        std::thread::sleep(
+            due.saturating_duration_since(Instant::now()) + Duration::from_millis(2),
+        );
+        let out = r.due();
+        let (at, _) = presented(&out[0]);
+        let at = at.unwrap().saturating_duration_since(before);
+        assert!(
+            at > Duration::from_millis(260) && at < Duration::from_millis(330),
+            "{at:?}"
+        );
     }
 
     #[test]

@@ -524,6 +524,42 @@ impl Switcher {
         s.version
     }
 
+    /// The compositor's chroma setting (§S.2a): `auto` (4:2:0 while every live video input
+    /// is 4:2:0), 4:2:2 always or 4:2:0 always (a chroma or colour key in use and an HDR
+    /// program still take 4:2:2); `graphics_422` makes a graphic, title or still on air
+    /// take 4:2:2 too; `hold_s` (0–60) is how long 4:2:0 must be wanted before it is
+    /// taken. Changes only what is given.
+    pub fn set_compositor_chroma(
+        &self,
+        setting: Option<crate::chroma::ChromaSetting>,
+        graphics_422: Option<bool>,
+        hold_s: Option<f32>,
+    ) -> Result<(), String> {
+        if let Some(h) = hold_s
+            && !(0.0..=60.0).contains(&h)
+        {
+            return Err(format!("hold_s: 0 to 60 seconds, not {h}"));
+        }
+        self.edit(|s| {
+            let c = &mut s.chroma;
+            if let Some(v) = setting {
+                c.setting = v;
+            }
+            if let Some(v) = graphics_422 {
+                c.graphics_422 = v;
+            }
+            if let Some(v) = hold_s {
+                c.hold_s = v;
+            }
+            Ok(())
+        })
+    }
+
+    /// The compositor's chroma setting as set (§S.2a), for saving.
+    pub fn compositor_chroma(&self) -> crate::chroma::ChromaPrefs {
+        self.shared.state.lock_ok().chroma
+    }
+
     pub(super) fn edit(
         &self,
         f: impl FnOnce(&mut State) -> Result<(), String>,

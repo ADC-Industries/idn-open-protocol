@@ -226,6 +226,10 @@ impl Worker {
             session_media: false,
             delivered: None,
             quick_drops: 0,
+            refused_backoff: idn_common::backoff::Backoff::new(
+                Duration::from_secs(2),
+                Duration::from_secs(30),
+            ),
             full_name,
             quality,
             conns: BTreeMap::new(),
@@ -575,10 +579,10 @@ impl Worker {
             self.quick_drops += 1;
         } else {
             self.quick_drops = 0;
+            self.refused_backoff.reset();
         }
         if self.quick_drops >= 3 {
-            let wait = Duration::from_secs(2u64 << (self.quick_drops - 3).min(4))
-                .min(Duration::from_secs(30));
+            let wait = self.refused_backoff.next();
             self.log(format!(
                 "the source closes the connection at once (refused?); retrying in {} s",
                 wait.as_secs()

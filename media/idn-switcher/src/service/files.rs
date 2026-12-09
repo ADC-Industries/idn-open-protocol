@@ -158,17 +158,34 @@ pub(super) fn recording_dir(target: &str) -> Option<std::path::PathBuf> {
 #[cfg(feature = "ffmpeg")]
 pub(super) fn load_picture(path: &str) -> Result<Frame, String> {
     let p = idn_ffmpeg::player::still(path).map_err(|e| e.to_string())?;
+    // The decoder's planes moved in, not copied (nobody else holds them).
+    let planes = std::sync::Arc::try_unwrap(p.planes).unwrap_or_else(|a| (*a).clone());
+    let mut planes = planes.into_iter().map(|p| p.data);
+    let (y, cb, cr) = (
+        planes.next().unwrap_or_default(),
+        planes.next().unwrap_or_default(),
+        planes.next().unwrap_or_default(),
+    );
     Ok(Frame {
         width: p.width,
         height: p.height,
-        y: p.planes[0].data.clone(),
-        cb: p.planes[1].data.clone(),
-        cr: p.planes[2].data.clone(),
+        y,
+        cb,
+        cr,
         // Its alpha, for a layer keyed over the whole picture.
-        a: p.planes.get(3).map(|a| a.data.clone()),
+        a: planes.next(),
+        sampling: crate::frame::Sampling::S422,
         coefs: None,
         gpu: None,
     })
+}
+
+/// A picture file for a title (a logo): RGBA from the decoder, drawn with the title's
+/// other graphics as it is.
+#[cfg(feature = "ffmpeg")]
+pub(super) fn load_title_picture(path: &str) -> Result<crate::title::Picture, String> {
+    let (w, h, rgba) = idn_ffmpeg::player::still_rgba(path).map_err(|e| e.to_string())?;
+    Ok(crate::title::Picture::from_rgba(w, h, &rgba, false))
 }
 
 /// A list's items from the API's JSON: `items` (paths, or `{"path", "seconds"}`) and

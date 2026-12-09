@@ -1,8 +1,15 @@
 //! The compositor on the CPU (spec/extensions/idn-switcher.md §S.4, §S.5, §S.9): the
 //! program bus with its transition, then each overlay on air, then fade to black. Every
 //! operation works plane by plane in bands of rows on scoped threads.
+//!
+//! The picture composed into (the program bus's) may be 4:2:0 (§S.2a), and so may the
+//! pictures taken from: each operation is written for one 4:2:2 row at a time (picture
+//! row `k`, each source's chroma row for it), and a 4:2:0 chroma row, which serves two
+//! picture rows, is made from both and averaged, rounded up, as `Frame::into_420` and the
+//! GPU's 4:2:0 compositor do; once when both come out the same (a mix of 4:2:0 pictures,
+//! a fade, a wipe across).
 
-use crate::frame::{Frame, Ycc};
+use crate::frame::{Frame, Sampling, Ycc, mean_up};
 
 /// A transition's kind (§S.4).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -134,28 +141,99 @@ fn threads(samples: usize) -> usize {
     }
 }
 
-/// Runs `f(plane, first row, rows)` over each plane of `out` in bands of rows, in
-/// parallel; `rows` is that band of the plane, row after row.
-fn each_plane(out: &mut Frame, f: &(dyn Fn(P, usize, &mut [u8]) + Sync)) {
-    let (w, h) = (out.width, out.height);
-    let cw = Frame::chroma_width(w);
+/// An operation on one row: `(plane, picture row k, the row)`. For chroma, the row as it
+/// would be at 4:2:2 for picture row `k`.
+type RowOp<'a> = dyn Fn(P, usize, &mut [u8]) + Sync + 'a;
+
+/// Whether an operation makes the same chroma for picture rows `k0` and `k1`, given the
+/// same row to start from (then a 4:2:0 row is made once, not twice and averaged).
+type SameRows<'a> = dyn Fn(usize, usize) -> bool + Sync + 'a;
+
+/// Runs `op` over every row of `out`'s planes, in bands of rows in parallel. A 4:2:2
+/// chroma row is picture row `k`'s; a 4:2:0 one serves two ([`pair`]).
+fn each_row(out: &mut Frame, op: &RowOp<'_>, same: &SameRows<'_>) {
+    let (w, h, s) = (out.width, out.height, out.sampling);
+    let (cw, ch) = (Frame::chroma_width(w), out.chroma_height());
     let bands = if w * h >= 320 * 180 {
         threads(w * h)
     } else {
         1
     };
-    let rows_per = h.div_ceil(bands).max(1);
-    crate::par::scope(|s| {
-        for (p, data, pw) in [
-            (P::Y, &mut out.y, w),
-            (P::Cb, &mut out.cb, cw),
-            (P::Cr, &mut out.cr, cw),
+    crate::par::scope(|sc| {
+        for (p, data, pw, rows) in [
+            (P::Y, &mut out.y, w, h),
+            (P::Cb, &mut out.cb, cw, ch),
+            (P::Cr, &mut out.cr, cw, ch),
         ] {
-            for (i, band) in data.chunks_mut(rows_per * pw).enumerate() {
-                s.spawn(move || f(p, i * rows_per, band));
+            if pw == 0 || rows == 0 {
+                continue;
+            }
+            let per = rows.div_ceil(bands).max(1);
+            for (i, band) in data.chunks_mut(per * pw).enumerate() {
+                sc.spawn(move || {
+                    for (r, line) in band.chunks_mut(pw).enumerate() {
+                        let j = i * per + r;
+                        if p == P::Y {
+                            op(p, j, line);
+                        } else {
+                            let (k0, k1) = s.rows_of(j, h);
+                            pair(line, (k0, k1), same, &|k: usize, l: &mut [u8]| op(p, k, l));
+                        }
+                    }
+                });
             }
         }
     });
+}
+
+/// One chroma row made by `run` for picture rows `k0` and `k1` (the same row for 4:2:2),
+/// each from the row as it was, the two averaged rounded up; once when they are one row or
+/// `same` says they come out alike.
+fn pair(
+    line: &mut [u8],
+    (k0, k1): (usize, usize),
+    same: &SameRows<'_>,
+    run: &dyn Fn(usize, &mut [u8]),
+) {
+    if k0 == k1 || same(k0, k1) {
+        return run(k0, line);
+    }
+    let mut second = line.to_vec();
+    run(k0, line);
+    run(k1, &mut second);
+    for (a, &b) in line.iter_mut().zip(&second) {
+        *a = mean_up(*a, b);
+    }
+}
+
+/// `f`'s row of plane `p` serving picture row `k` (its own chroma row for it).
+fn row_of(f: &Frame, p: P, k: usize) -> &[u8] {
+    let width = pw(f.width, p);
+    let r = if p == P::Y {
+        k
+    } else {
+        f.sampling.chroma_row(k)
+    };
+    &plane(f, p)[r * width..(r + 1) * width]
+}
+
+/// Whether `f`'s chroma is the same for picture rows `k0` and `k1`: one 4:2:0 row, or two
+/// equal 4:2:2 rows (a 4:2:0 source's, written twice).
+fn chroma_same(f: &Frame, k0: usize, k1: usize) -> bool {
+    let (a, b) = (f.sampling.chroma_row(k0), f.sampling.chroma_row(k1));
+    a == b
+        || (row_of(f, P::Cb, k0) == row_of(f, P::Cb, k1)
+            && row_of(f, P::Cr, k0) == row_of(f, P::Cr, k1))
+}
+
+/// Any picture row's operation the same (no position in it, nothing read per row).
+fn always(_: usize, _: usize) -> bool {
+    true
+}
+
+/// `f` (a copy) with its chroma as `s`.
+fn copy_as(f: &Frame, s: Sampling) -> Frame {
+    f.clone().into_sampling(s)
 }
 
 /// `a` + (`b` − `a`) × `w` / 256.
@@ -174,7 +252,7 @@ pub fn luma(a: &Frame, b: &Frame, pattern: &Frame, soft: f32, invert: bool, t: f
         return a.clone();
     }
     if t >= 1.0 {
-        return b.clone();
+        return copy_as(b, a.sampling);
     }
     let soft = soft.clamp(0.0, 1.0);
     // The pattern's level (0..=255 of 16..235) to the new picture's weight, once.
@@ -185,30 +263,27 @@ pub fn luma(a: &Frame, b: &Frame, pattern: &Frame, soft: f32, invert: bool, t: f
         }
         wipe_weight(s, t, soft)
     });
-    let pw_ = pattern.width;
     let mut out = a.clone();
     out.a = None;
-    each_plane(&mut out, &|p, row0, rows| {
-        let width = pw(a.width, p);
-        let src = plane(b, p);
-        for (r, line) in rows.chunks_mut(width).enumerate() {
-            let row = row0 + r;
-            let pat = &pattern.y[row * pw_..row * pw_ + pw_];
-            let s = &src[row * width..(row + 1) * width];
-            for (i, (v, &n)) in line.iter_mut().zip(s).enumerate() {
+    each_row(
+        &mut out,
+        &|p, k, line| {
+            let pat = row_of(pattern, P::Y, k);
+            for (i, (v, &n)) in line.iter_mut().zip(row_of(b, p, k)).enumerate() {
                 let level = if p == P::Y {
                     pat[i] as u32
                 } else {
                     let l = pat[2 * i] as u32;
                     (l + *pat.get(2 * i + 1).unwrap_or(&pat[2 * i]) as u32).div_ceil(2)
                 };
-                let k = table[level as usize];
-                if k != 0 {
-                    *v = lerp(*v, n, k);
+                let wt = table[level as usize];
+                if wt != 0 {
+                    *v = lerp(*v, n, wt);
                 }
             }
-        }
-    });
+        },
+        &|k0, k1| chroma_same(b, k0, k1) && row_of(pattern, P::Y, k0) == row_of(pattern, P::Y, k1),
+    );
     out
 }
 
@@ -225,7 +300,8 @@ fn wipe_weight(s: f32, t: f32, soft: f32) -> u32 {
 }
 
 /// The program bus during a transition from `a` (program) to `b` (preview) at `t`
-/// (0.0–1.0); both at the same size.
+/// (0.0–1.0); both at the same size, either 4:2:2 or 4:2:0. The result's chroma is laid
+/// out as `a`'s (§S.2a).
 pub fn transition(a: &Frame, b: &Frame, kind: Kind, t: f32) -> Frame {
     let t = t.clamp(0.0, 1.0);
     match kind {
@@ -233,25 +309,27 @@ pub fn transition(a: &Frame, b: &Frame, kind: Kind, t: f32) -> Frame {
             if t < 1.0 {
                 a.clone()
             } else {
-                b.clone()
+                copy_as(b, a.sampling)
             }
         }
         // A stinger's bus is the program; the swap and its clip are the caller's.
         Kind::Stinger(_) => a.clone(),
         _ if t <= 0.0 => a.clone(),
-        _ if t >= 1.0 => b.clone(),
+        _ if t >= 1.0 => copy_as(b, a.sampling),
         // Without its pattern (see `luma`): a mix.
         Kind::Mix | Kind::Luma { .. } => {
             let w = (t * 256.0).round() as u32;
             let mut out = a.clone();
             out.a = None;
-            each_plane(&mut out, &|p, row0, rows| {
-                let src = plane(b, p);
-                let start = row0 * pw(a.width, p);
-                for (i, v) in rows.iter_mut().enumerate() {
-                    *v = lerp(*v, src[start + i], w);
-                }
-            });
+            each_row(
+                &mut out,
+                &|p, k, line| {
+                    for (v, &n) in line.iter_mut().zip(row_of(b, p, k)) {
+                        *v = lerp(*v, n, w);
+                    }
+                },
+                &|k0, k1| chroma_same(b, k0, k1),
+            );
             out
         }
         Kind::Zoom => {
@@ -259,6 +337,7 @@ pub fn transition(a: &Frame, b: &Frame, kind: Kind, t: f32) -> Frame {
             let mut out = a.clone();
             out.a = None;
             if zw >= 2 && zh >= 1 {
+                // (Scaled at 4:2:2, as the GPU samples a layer for each picture row.)
                 let small = b.scaled((0.0, 0.0, 1.0, 1.0), zw, zh);
                 key_at(&mut out, &small, x, y, 1.0);
             }
@@ -266,110 +345,137 @@ pub fn transition(a: &Frame, b: &Frame, kind: Kind, t: f32) -> Frame {
         }
         Kind::Fade => {
             // First half: the program to black; second: black to the preview.
-            let (src, w) = if t < 0.5 {
-                (a, (t * 512.0).round() as u32)
+            let (mut out, w) = if t < 0.5 {
+                (a.clone(), (t * 512.0).round() as u32)
             } else {
-                (b, ((1.0 - t) * 512.0).round() as u32)
+                (copy_as(b, a.sampling), ((1.0 - t) * 512.0).round() as u32)
             };
-            let mut out = src.clone();
             out.a = None;
-            each_plane(&mut out, &|p, _, rows| {
-                let k = black(p);
-                for v in rows.iter_mut() {
-                    *v = lerp(*v, k, w.min(256));
-                }
-            });
+            towards_black(&mut out, w.min(256));
             out
         }
-        Kind::Wipe(dir, soft) => {
-            let (fw, fh) = (a.width as f32, a.height as f32);
-            let mut out = a.clone();
-            out.a = None;
-            // The new picture's weight (0..=256) at a position s (0..1 along the wipe).
-            let weight = move |s: f32| -> u32 {
-                let m = if soft > 0.0 {
-                    ((t * (1.0 + soft) - s) / soft).clamp(0.0, 1.0)
-                } else if s < t {
-                    1.0
-                } else {
-                    0.0
-                };
-                (m * 256.0).round() as u32
+        Kind::Wipe(dir, soft) => wipe(a, b, dir, soft, t),
+    }
+}
+
+/// Every sample of `f` `w` (0..=256) of the way to black.
+fn towards_black(f: &mut Frame, w: u32) {
+    each_row(
+        f,
+        &|p, _, line| {
+            let k = black(p);
+            for v in line.iter_mut() {
+                *v = lerp(*v, k, w);
+            }
+        },
+        &always,
+    );
+}
+
+/// A wipe (§S.4) from `a` to `b` at `t`, from `dir`, its edge `soft`.
+fn wipe(a: &Frame, b: &Frame, dir: Direction, soft: f32, t: f32) -> Frame {
+    let (fw, fh) = (a.width as f32, a.height as f32);
+    let mut out = a.clone();
+    out.a = None;
+    // The new picture's weight (0..=256) at a position s (0..1 along the wipe).
+    let weight = move |s: f32| -> u32 {
+        let m = if soft > 0.0 {
+            ((t * (1.0 + soft) - s) / soft).clamp(0.0, 1.0)
+        } else if s < t {
+            1.0
+        } else {
+            0.0
+        };
+        (m * 256.0).round() as u32
+    };
+    // Chroma samples sit between two luma columns.
+    let x_of = |p: P, i: usize| {
+        let xscale = if p == P::Y { 1.0 } else { 2.0 };
+        i as f32 * xscale + xscale / 2.0
+    };
+    // `b`'s row `s` keyed over `line` by `k(i)`, sample by sample.
+    let blend = |line: &mut [u8], s: &[u8], k: &dyn Fn(usize) -> u32| {
+        for (i, (v, &n)) in line.iter_mut().zip(s).enumerate() {
+            let k = k(i);
+            if k != 0 {
+                *v = lerp(*v, n, k);
+            }
+        }
+    };
+    match dir {
+        // A straight wipe: the weight depends on the column only, so it is worked out once
+        // per plane, not per sample (a wipe held near its start took up to 43 ms a frame).
+        Direction::Left | Direction::Right => {
+            let across = |p: P| -> Vec<u32> {
+                (0..pw(a.width, p))
+                    .map(|i| {
+                        let s = x_of(p, i) / fw;
+                        weight(if dir == Direction::Left { s } else { 1.0 - s })
+                    })
+                    .collect()
             };
-            each_plane(&mut out, &|p, row0, rows| {
-                let width = pw(a.width, p);
-                let src = plane(b, p);
-                // Chroma samples sit between two luma columns.
-                let xscale = if p == P::Y { 1.0 } else { 2.0 };
-                let x_of = |i: usize| i as f32 * xscale + xscale / 2.0;
-                match dir {
-                    // A straight wipe: the weight depends on the column (or the row) only,
-                    // so it is worked out once, not per sample (a wipe held
-                    // near its start took up to 43 ms a frame).
-                    Direction::Left | Direction::Right => {
-                        let w: Vec<u32> = (0..width)
-                            .map(|i| {
-                                weight(if dir == Direction::Left {
-                                    x_of(i) / fw
-                                } else {
-                                    1.0 - x_of(i) / fw
-                                })
-                            })
-                            .collect();
-                        for (r, line) in rows.chunks_mut(width).enumerate() {
-                            let s = &src[(row0 + r) * width..(row0 + r + 1) * width];
-                            for ((v, &n), &k) in line.iter_mut().zip(s).zip(&w) {
-                                if k != 0 {
-                                    *v = lerp(*v, n, k);
-                                }
-                            }
+            let (wy, wc) = (across(P::Y), across(P::Cb));
+            each_row(
+                &mut out,
+                &|p, k, line| {
+                    let w = if p == P::Y { &wy } else { &wc };
+                    blend(line, row_of(b, p, k), &|i| w[i]);
+                },
+                &|k0, k1| chroma_same(b, k0, k1),
+            );
+        }
+        // The weight depends on the row only.
+        Direction::Down | Direction::Up => {
+            let down = |k: usize| {
+                let y = k as f32 + 0.5;
+                weight(if dir == Direction::Down {
+                    y / fh
+                } else {
+                    1.0 - y / fh
+                })
+            };
+            each_row(
+                &mut out,
+                &|p, k, line| {
+                    let w = down(k);
+                    if w != 0 {
+                        blend(line, row_of(b, p, k), &|_| w);
+                    }
+                },
+                &|k0, k1| down(k0) == down(k1) && chroma_same(b, k0, k1),
+            );
+        }
+        // A circle: squared distances against the edge's two radii; a square root only
+        // within the soft edge.
+        Direction::Circle => {
+            let half_diag = (fw * fw + fh * fh).sqrt() / 2.0;
+            let edge = t * (1.0 + soft);
+            let (r_in, r_out) = ((edge - soft).max(0.0) * half_diag, edge * half_diag);
+            let (in2, out2) = (r_in * r_in, r_out * r_out);
+            let dy_of = |k: usize| k as f32 + 0.5 - fh / 2.0;
+            let outside = |k: usize| dy_of(k) * dy_of(k) >= out2;
+            each_row(
+                &mut out,
+                &|p, k, line| {
+                    let dy = dy_of(k);
+                    if dy * dy >= out2 {
+                        return; // the whole row is outside
+                    }
+                    for (i, (v, &n)) in line.iter_mut().zip(row_of(b, p, k)).enumerate() {
+                        let dx = x_of(p, i) - fw / 2.0;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 <= in2 {
+                            *v = n;
+                        } else if d2 < out2 {
+                            *v = lerp(*v, n, weight(d2.sqrt() / half_diag));
                         }
                     }
-                    Direction::Down | Direction::Up => {
-                        for (r, line) in rows.chunks_mut(width).enumerate() {
-                            let y = (row0 + r) as f32 + 0.5;
-                            let k = weight(if dir == Direction::Down {
-                                y / fh
-                            } else {
-                                1.0 - y / fh
-                            });
-                            if k != 0 {
-                                let s = &src[(row0 + r) * width..(row0 + r + 1) * width];
-                                line.iter_mut()
-                                    .zip(s)
-                                    .for_each(|(v, &n)| *v = lerp(*v, n, k));
-                            }
-                        }
-                    }
-                    // A circle: squared distances against the edge's two radii; a square
-                    // root only within the soft edge.
-                    Direction::Circle => {
-                        let half_diag = (fw * fw + fh * fh).sqrt() / 2.0;
-                        let edge = t * (1.0 + soft);
-                        let (r_in, r_out) = ((edge - soft).max(0.0) * half_diag, edge * half_diag);
-                        let (in2, out2) = (r_in * r_in, r_out * r_out);
-                        for (r, line) in rows.chunks_mut(width).enumerate() {
-                            let dy = (row0 + r) as f32 + 0.5 - fh / 2.0;
-                            if dy * dy >= out2 {
-                                continue; // the whole row is outside
-                            }
-                            let s = &src[(row0 + r) * width..(row0 + r + 1) * width];
-                            for (i, (v, &n)) in line.iter_mut().zip(s).enumerate() {
-                                let dx = x_of(i) - fw / 2.0;
-                                let d2 = dx * dx + dy * dy;
-                                if d2 <= in2 {
-                                    *v = n;
-                                } else if d2 < out2 {
-                                    *v = lerp(*v, n, weight(d2.sqrt() / half_diag));
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-            out
+                },
+                &|k0, k1| outside(k0) && outside(k1),
+            );
         }
     }
+    out
 }
 
 fn pw(width: usize, p: P) -> usize {
@@ -387,10 +493,26 @@ pub fn key(dst: &mut Frame, src: &Frame, opacity: f32) {
 }
 
 /// Keys `src` over the part of `dst` with its top left at (`x`, `y`) (`x` even), clipped.
+/// Either may be 4:2:0 (§S.2a).
 pub fn key_at(dst: &mut Frame, src: &Frame, x: usize, y: usize, opacity: f32) {
     let o = (opacity.clamp(0.0, 1.0) * 256.0).round() as u32;
+    key_at_by(dst, src, (x, y), o, &|_, v| v);
+}
+
+/// As [`key_at`], at opacity `o` (0–256), each luma sample `luma(under, over)` before the
+/// mix by coverage (a scene item's blend, `scene.rs`); chroma mixes as it is.
+pub(crate) fn key_at_by(
+    dst: &mut Frame,
+    src: &Frame,
+    (x, y): (usize, usize),
+    o: u32,
+    luma: &(dyn Fn(u8, u8) -> u8 + Sync),
+) {
     if o == 0 || x >= dst.width || y >= dst.height {
         return;
+    }
+    if src.deferred() {
+        return key_at_by(dst, &src.pixels(), (x, y), o, luma);
     }
     let (dw, sw) = (dst.width, src.width);
     let (dcw, scw) = (Frame::chroma_width(dw), Frame::chroma_width(sw));
@@ -401,43 +523,41 @@ pub fn key_at(dst: &mut Frame, src: &Frame, x: usize, y: usize, opacity: f32) {
     // The weight 0..=256 of each coverage, worked out once rather than per sample.
     let table: [u32; 256] = std::array::from_fn(|a| (a as u32 * o + 127) / 255);
     let weight = |a: u8| table[a as usize];
-    each_plane(dst, &|p, row0, band| {
-        let width = pw(dw, p);
-        let s = plane(src, p);
-        for (r, line) in band.chunks_mut(width).enumerate() {
-            let row = row0 + r;
-            if row < y || row >= y + rows {
-                continue;
+    let inside = |k: usize| k >= y && k < y + rows;
+    let alpha_row = |sr: usize| alpha.map(|a| &a[sr * sw..sr * sw + sw]);
+    each_row(
+        dst,
+        &|p, k, line| {
+            if !inside(k) {
+                return;
             }
-            let sr = row - y;
+            let sr = k - y;
             match p {
                 P::Y => {
                     let d = &mut line[x..x + n];
-                    let sv = &s[sr * sw..sr * sw + n];
-                    match alpha {
+                    let sv = &row_of(src, p, sr)[..n];
+                    match alpha_row(sr) {
                         None => d
                             .iter_mut()
                             .zip(sv)
-                            .for_each(|(d, &v)| *d = lerp(*d, v, o.min(256))),
-                        Some(a) => {
-                            let av = &a[sr * sw..sr * sw + n];
-                            for ((d, &v), &a) in d.iter_mut().zip(sv).zip(av) {
-                                *d = lerp(*d, v, weight(a));
+                            .for_each(|(d, &v)| *d = lerp(*d, luma(*d, v), o.min(256))),
+                        Some(av) => {
+                            for ((d, &v), &a) in d.iter_mut().zip(sv).zip(&av[..n]) {
+                                *d = lerp(*d, luma(*d, v), weight(a));
                             }
                         }
                     }
                 }
                 _ => {
                     let d = &mut line[x / 2..x / 2 + cn];
-                    let sv = &s[sr * scw..sr * scw + cn];
-                    match alpha {
+                    let sv = &row_of(src, p, sr)[..cn];
+                    match alpha_row(sr) {
                         None => d
                             .iter_mut()
                             .zip(sv)
                             .for_each(|(d, &v)| *d = lerp(*d, v, o.min(256))),
-                        Some(a) => {
+                        Some(ar) => {
                             // A chroma sample covers two pixels: their mean coverage.
-                            let ar = &a[sr * sw..sr * sw + sw];
                             for (i, (d, &v)) in d.iter_mut().zip(sv).enumerate() {
                                 let l = ar[2 * i] as u32;
                                 let r = *ar.get(2 * i + 1).unwrap_or(&ar[2 * i]) as u32;
@@ -447,8 +567,17 @@ pub fn key_at(dst: &mut Frame, src: &Frame, x: usize, y: usize, opacity: f32) {
                     }
                 }
             }
-        }
-    });
+        },
+        // Both rows alike: both outside, or both inside with the same chroma and
+        // coverage.
+        &|k0, k1| match (inside(k0), inside(k1)) {
+            (false, false) => true,
+            (true, true) => {
+                chroma_same(src, k0 - y, k1 - y) && alpha_row(k0 - y) == alpha_row(k1 - y)
+            }
+            _ => false,
+        },
+    );
 }
 
 /// A picture-in-picture (§S.5): `src` (already scaled to the rectangle's size) at
@@ -489,12 +618,7 @@ pub fn to_black(f: &mut Frame, t: f32) {
     if w == 0 {
         return;
     }
-    each_plane(f, &|p, _, rows| {
-        let k = black(p);
-        for v in rows.iter_mut() {
-            *v = lerp(*v, k, w);
-        }
-    });
+    towards_black(f, w);
 }
 
 #[cfg(test)]
@@ -636,5 +760,94 @@ mod luma_tests {
         assert_eq!(Kind::parse("stinger-3", 0.0), Some(Kind::Stinger(3)));
         assert_eq!(Kind::parse("stinger-9", 0.0), None);
         assert_eq!(Kind::Stinger(3).name(), "stinger-3");
+    }
+
+    /// §S.2a: composed in 4:2:0, each transition (and a luma wipe by its pattern) is the
+    /// 4:2:2 one averaged down by `into_420`, to the bit, at an even and an odd height.
+    /// (The zoom's preview is scaled from its own chroma rows: pictures alike all the way
+    /// down there, so its 4:2:0 half scales the same.)
+    #[test]
+    fn transitions_in_420_are_the_422_ones_averaged_down() {
+        use crate::frame::varied;
+        let kinds = [
+            Kind::Cut,
+            Kind::Mix,
+            Kind::Fade,
+            Kind::Zoom,
+            Kind::Stinger(1),
+            Kind::Wipe(Direction::Left, 0.0),
+            Kind::Wipe(Direction::Right, 0.2),
+            Kind::Wipe(Direction::Down, 0.1),
+            Kind::Wipe(Direction::Up, 0.0),
+            Kind::Wipe(Direction::Circle, 0.15),
+        ];
+        for (w, h) in [(64, 36), (66, 35)] {
+            for kind in kinds {
+                let flat = kind == Kind::Zoom;
+                let (a, b) = (varied(w, h, 1, flat), varied(w, h, 2, flat));
+                let (a4, b4) = (a.clone().into_420(), b.clone().into_420());
+                for t in [0.0, 0.3, 0.5, 0.77, 1.0] {
+                    let got = transition(&a4, &b4, kind, t);
+                    assert_eq!(got.sampling, Sampling::S420, "{kind:?}");
+                    let want = transition(&a, &b, kind, t).into_420();
+                    assert_eq!(got, want, "{kind:?} at {t}, {w}x{h}");
+                }
+            }
+            // A luma wipe: the pattern's own rows (4:2:2, every row different).
+            let (a, b) = (varied(w, h, 3, false), varied(w, h, 4, false));
+            let pattern = varied(w, h, 5, false);
+            for (soft, invert, t) in [(0.0, false, 0.4), (0.2, true, 0.6)] {
+                let got = luma(
+                    &a.clone().into_420(),
+                    &b.clone().into_420(),
+                    &pattern,
+                    soft,
+                    invert,
+                    t,
+                );
+                let want = luma(&a, &b, &pattern, soft, invert, t).into_420();
+                assert_eq!(got, want, "luma wipe {soft} {invert} {t}, {w}x{h}");
+            }
+            // Fade to black on a 4:2:0 program.
+            let mut got = a.clone().into_420();
+            to_black(&mut got, 0.35);
+            let mut want = a.clone();
+            to_black(&mut want, 0.35);
+            assert_eq!(got, want.into_420(), "fade to black, {w}x{h}");
+        }
+    }
+
+    /// §S.2a: keyed onto a 4:2:0 picture (a 4:2:2 overlay with alpha and chroma differing
+    /// row by row, at odd rows and clipped, faded too), the 4:2:2 key averaged down, to the
+    /// bit; a 4:2:0 overlay keyed onto a 4:2:2 picture as its 4:2:2 form is.
+    #[test]
+    fn keys_in_420_are_the_422_ones_averaged_down() {
+        use crate::frame::varied;
+        let (w, h) = (64, 35);
+        let dst = varied(w, h, 1, false);
+        let mut src = varied(30, 15, 2, false);
+        let scw = Frame::chroma_width(30);
+        for r in (1..15).step_by(2) {
+            src.cr[r * scw..(r + 1) * scw]
+                .iter_mut()
+                .for_each(|v| *v = v.wrapping_add(7));
+        }
+        src.a = Some((0..30 * 15).map(|i| ((i * 37) % 256) as u8).collect());
+        for (x, y) in [(0, 0), (10, 7), (40, 30), (2, 1)] {
+            for o in [1.0, 0.6] {
+                let mut want = dst.clone();
+                key_at(&mut want, &src, x, y, o);
+                let mut got = dst.clone().into_420();
+                key_at(&mut got, &src, x, y, o);
+                assert_eq!(got, want.into_420(), "at ({x}, {y}), {o}");
+            }
+        }
+        let mut small = varied(30, 15, 3, false).into_420();
+        small.a = src.a.clone();
+        let mut want = dst.clone();
+        key_at(&mut want, &small.clone().into_422(), 10, 7, 0.8);
+        let mut got = dst.clone();
+        key_at(&mut got, &small, 10, 7, 0.8);
+        assert_eq!(got, want, "a 4:2:0 overlay");
     }
 }

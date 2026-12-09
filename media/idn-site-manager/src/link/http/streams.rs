@@ -27,20 +27,124 @@ pub(super) async fn machine_stream(
     let user = who(&app, &h);
     let mut st = match app.sm.open_stream_by(&fp, &service, &user, class).await {
         Ok(s) => s,
-        Err(e) => {
-            let code = match e.kind() {
-                std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
-                std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
-                std::io::ErrorKind::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
-                std::io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
-                std::io::ErrorKind::TimedOut => StatusCode::GATEWAY_TIMEOUT,
-                _ => StatusCode::BAD_GATEWAY,
-            };
-            return err(code, e);
-        }
+        Err(e) => return err(stream_refused(&e), e),
     };
     ws.on_upgrade(move |socket| async move {
         let mut io = idn_link::transport::axum_bytes(socket);
         let _ = idn_link::stream::splice(&mut st, &mut io).await;
     })
+}
+
+/// The headers a forwarded display request takes from the caller's (the Site Manager's
+/// own `Authorization` and cookies stay here).
+/// (`X-IDN-Display: 1` too: the display takes a change only with it, as on its own port.)
+const DISPLAY_HEADERS: &[&str] = &["content-type", "accept", "x-idn-client", "x-idn-display"];
+
+/// A machine's display API through the Site Manager (idn-link.md §L.9.5): `ANY
+/// /api/machines/{fp}/display/{path}` goes to the machine's `display.api` over its link
+/// as `/{path}`, with the display's own token from `X-IDN-Display-Token` as its bearer
+/// token (the machine checks it, as on its network port). An Operator's: it reaches into
+/// the machine. A change (not GET) is audited here as well as there.
+pub(super) async fn machine_display(
+    State(app): State<App>,
+    method: axum::http::Method,
+    h: HeaderMap,
+    Path((fp, path)): Path<(String, String)>,
+    uri: axum::http::Uri,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(e) = require(&app, &h, Role::Operator) {
+        return e;
+    }
+    // A WebSocket can't cross this way (one request, one answer).
+    if h.contains_key(axum::http::header::UPGRADE) {
+        return err(
+            StatusCode::NOT_IMPLEMENTED,
+            "a WebSocket can't be forwarded by the Site Manager",
+        );
+    }
+    let mut headers: Vec<(String, String)> = DISPLAY_HEADERS
+        .iter()
+        .filter_map(|k| Some((k.to_string(), h.get(*k)?.to_str().ok()?.to_owned())))
+        .collect();
+    if let Some(t) = h.get("x-idn-display-token").and_then(|v| v.to_str().ok()) {
+        headers.push(("authorization".into(), format!("Bearer {t}")));
+    }
+    let head = idn_link::http::RequestHead {
+        method: method.as_str().to_owned(),
+        path: format!("/{path}"),
+        query: uri.query().unwrap_or("").to_owned(),
+        headers,
+        peer: request_from().0,
+    };
+    let user = who(&app, &h);
+    let mut st = match app
+        .sm
+        .open_stream_by(&fp, "display.api", &user, idn_link::stream::Class::Normal)
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => return err(stream_refused(&e), e),
+    };
+    let got = idn_link::http::ask(&mut st, &head, &body).await;
+    if method != axum::http::Method::GET {
+        app.sm.audit(
+            &user,
+            &fp,
+            "machine.display",
+            serde_json::json!({
+                "method": head.method,
+                "path": head.path,
+                "status": got.as_ref().ok().map(|(r, _)| r.status),
+                "error": got.as_ref().err().map(|e| e.to_string()),
+            }),
+        );
+    }
+    match got {
+        Ok((r, body)) => {
+            // (A final status only: a machine can't make this an upgrade or anything odd.)
+            let status = StatusCode::from_u16(r.status)
+                .ok()
+                .filter(|s| (200..600).contains(&s.as_u16()))
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut resp = (status, body).into_response();
+            let hm = resp.headers_mut();
+            hm.insert(
+                axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                axum::http::HeaderValue::from_static("nosniff"),
+            );
+            if let Ok(v) = axum::http::HeaderValue::from_str(&r.ctype)
+                && !r.ctype.is_empty()
+            {
+                hm.insert(axum::http::header::CONTENT_TYPE, v);
+            }
+            for (k, v) in &r.headers {
+                // Only the machine's own headers a caller can use; never one setting
+                // cookies or the connection's for the Site Manager's address.
+                let k = k.to_ascii_lowercase();
+                if (k.starts_with("x-idn-") || k == "cache-control" || k == "etag")
+                    && let (Ok(n), Ok(v)) = (
+                        axum::http::HeaderName::from_bytes(k.as_bytes()),
+                        axum::http::HeaderValue::from_str(v),
+                    )
+                {
+                    hm.append(n, v);
+                }
+            }
+            resp
+        }
+        Err(e) => err(stream_refused(&e), e),
+    }
+}
+
+/// The answer for a stream that couldn't be opened or answered.
+fn stream_refused(e: &std::io::Error) -> StatusCode {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+        std::io::ErrorKind::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
+        std::io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+        std::io::ErrorKind::TimedOut => StatusCode::GATEWAY_TIMEOUT,
+        _ => StatusCode::BAD_GATEWAY,
+    }
 }

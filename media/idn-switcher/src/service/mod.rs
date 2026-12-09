@@ -307,6 +307,8 @@ const TEMPLATES_FILE: &str = "templates.json";
 const TIMERS_FILE: &str = "timers.json";
 /// The monitor's volume, mute, preview and sound card (§S.24).
 const MONITOR_FILE: &str = "monitor.json";
+/// The compositor's chroma setting, "4:2:2 for graphics" and hold (§S.2a).
+const CHROMA_FILE: &str = "chroma.json";
 /// What each screen shows (idn-display §D.3).
 const SCREENS_FILE: &str = "screens.json";
 /// The show loaded, and the shows saved by name (§S.27).

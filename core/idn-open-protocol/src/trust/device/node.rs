@@ -240,9 +240,9 @@ impl Enrollment {
                 "a membership held through the IDN Node opens no streams",
             ));
         }
-        let creds = self.creds().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotConnected, "not enrolled in a site")
-        })?;
+        let creds = self
+            .creds()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "not enrolled in a site"))?;
         if !matches!(self.state(), TrustState::Enrolled { connected: true }) {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -256,7 +256,9 @@ impl Enrollment {
         if crate::trust::pki::fingerprint(&Anchor::new(ca_der)?.ca_der_spki()?)
             != creds.anchor.ca_fp
         {
-            return Err(err("this Discovery Server hosts a different site authority"));
+            return Err(err(
+                "this Discovery Server hosts a different site authority",
+            ));
         }
         proto::send(&mut s, r#"<idn_starttls stream="true"/>"#)?;
         s.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -383,30 +385,18 @@ impl Enrollment {
                 }
             }
         }
-        let connected = id.attr("connected") == Some("true");
-        let st = match id.attr("state").unwrap_or("") {
-            "enrolled" if self.creds().is_some() => TrustState::Enrolled { connected },
-            "pending" => TrustState::Pending {
-                code: id.attr("code").unwrap_or("").to_owned(),
-            },
-            "confirm" => TrustState::ConfirmCode {
-                code: id.attr("code").unwrap_or("").to_owned(),
-            },
-            "waiting" => TrustState::WaitingForPairing,
-            "code_needed" => TrustState::CodeNeeded,
-            "code_accepted" => TrustState::CodeAccepted,
-            "wrong_code" => TrustState::WrongCode {
-                left: id
-                    .attr("code_left")
-                    .and_then(|l| l.parse().ok())
-                    .unwrap_or(0),
-            },
-            "code_expired" => TrustState::CodeExpired,
-            "denied" => TrustState::Denied,
-            "revoked" => TrustState::Revoked,
-            "no_authority" | "none" => TrustState::NoAuthority,
-            "error" => TrustState::Error(id.attr("error").unwrap_or("error").to_owned()),
-            _ => TrustState::Starting,
+        // The Node says `none` when it holds no membership at all; the tries left come as
+        // `code_left`.
+        let name = match id.attr("state").unwrap_or("") {
+            "none" => "no_authority",
+            n => n,
+        };
+        let value = |k: &str| id.attr(if k == "left" { "code_left" } else { k });
+        let st = match TrustState::from_name(name, value) {
+            // Enrolled only once the credentials above are held.
+            Some(TrustState::Enrolled { .. }) if self.creds().is_none() => TrustState::Starting,
+            Some(st) => st,
+            None => TrustState::Starting,
         };
         self.set(st);
     }

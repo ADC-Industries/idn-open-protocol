@@ -1,9 +1,9 @@
-//! `idn-data`: IDN Data as a program (spec/extensions/idn-data.md, roadmap R.22): data
+//! `idn data`: IDN Data as a program (spec/extensions/idn-data.md, roadmap R.22): data
 //! feeds as text-only sources and video downloads, with an HTTP/JSON API on this machine
 //! (no UI of its own: the UI is the client's). The IDN Node runs it as a service
 //! (`data.on`); `idn data` is the same.
 //!
-//!   idn-data [--port N] [--lan-port N] [--no-lan] [--local-feeds] [--state-dir DIR] [--media DIR]
+//!   idn data [--port N] [--lan-port N] [--no-lan] [--local-feeds] [--state-dir DIR] [--media DIR]
 //!            [--yt-dlp PROGRAM] [--no-node]
 
 use crate::downloads::Downloads;
@@ -20,7 +20,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 const USAGE: &str = "\
-usage: idn-data [--port N] [--lan-port N] [--no-lan] [--local-feeds] [--state-dir DIR] [--media DIR]
+usage: idn data [--port N] [--lan-port N] [--no-lan] [--local-feeds] [--state-dir DIR] [--media DIR]
                 [--yt-dlp PROGRAM] [--no-node]
 
   IDN Data: each data feed (a Google Sheet, a CSV, TSV, JSON or XML file or address, an

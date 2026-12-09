@@ -8,9 +8,9 @@ use common::{dir, free_tcp, free_udp, wait};
 use idn_common::sync::LockOk as _;
 
 use bytes::Bytes;
+use idn_node::link::client::{LinkClient, LinkConfig};
 use idn_node::link::modbus::sim;
 use idn_node::link::modules::{MqttConfig, Supervisor};
-use idn_node::link::client::{LinkClient, LinkConfig};
 use idn_site_manager::link::server::{Config, SiteManager};
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::mqttbytes::v5::{Packet, Publish, PublishProperties};
@@ -203,6 +203,8 @@ fn node(d: &Path, h: &Hub, name: &str) -> LinkClient {
         name: name.into(),
         version: "test".into(),
         sites: None,
+        settings: None,
+        carrier: None,
     })
     .unwrap();
     let mut tags = std::collections::BTreeMap::new();
@@ -266,14 +268,16 @@ fn the_api_publishes_to_a_machines_own_broker() {
     let h = hub_with(&d, false);
     let http = free_tcp();
     let router = h.sm.router(KEY.into());
-    let l = h
-        .rt
-        .block_on(tokio::net::TcpListener::bind(("127.0.0.1", http)))
-        .unwrap();
-    h.rt.spawn(async move {
-        axum::serve(l, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
-            .await
+    let l =
+        h.rt.block_on(tokio::net::TcpListener::bind(("127.0.0.1", http)))
             .unwrap();
+    h.rt.spawn(async move {
+        axum::serve(
+            l,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     let n = node(&d, &h, "Batch");
     let port = free_tcp();
@@ -309,14 +313,13 @@ fn the_api_publishes_to_a_machines_own_broker() {
         "an MQTT publish reached the machine with commands off"
     );
     // Over the API: it does.
-    let fp = h
-        .sm
-        .machines()
-        .unwrap()
-        .into_iter()
-        .find(|m| m.name == "Batch")
-        .unwrap()
-        .fingerprint;
+    let fp =
+        h.sm.machines()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.name == "Batch")
+            .unwrap()
+            .fingerprint;
     let body = serde_json::json!({"topic": "setpoint/silo3", "payload": "80"})
         .to_string()
         .into_bytes();
@@ -334,7 +337,11 @@ fn the_api_publishes_to_a_machines_own_broker() {
     .unwrap();
     assert_eq!(st, 200, "{}", String::from_utf8_lossy(&out));
     let down = dev.next_on("setpoint/silo3", 15);
-    assert_eq!(&down.payload[..], b"80", "the API's message, not the MQTT one");
+    assert_eq!(
+        &down.payload[..],
+        b"80",
+        "the API's message, not the MQTT one"
+    );
     n.stop();
     h.rt.shutdown_timeout(Duration::from_secs(2));
 }
@@ -447,9 +454,12 @@ fn actions_polls_and_webhooks() {
         let l = tokio::net::TcpListener::bind(("127.0.0.1", web))
             .await
             .unwrap();
-        axum::serve(l, r.into_make_service_with_connect_info::<std::net::SocketAddr>())
-            .await
-            .unwrap();
+        axum::serve(
+            l,
+            r.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     std::fs::create_dir_all(d.join("node/modules")).unwrap();
     std::fs::write(
@@ -560,6 +570,66 @@ fn the_hold_is_a_site_setting() {
     drop(h);
 }
 
+/// A stand-in for the LAN way of the one update manager: its machines (fingerprint, name;
+/// all carried by example-player), what it was sent, or one refusal for all.
+struct FakeLan {
+    machines: std::sync::Mutex<Vec<(String, String)>>,
+    sent: std::sync::Mutex<Vec<String>>,
+    refuse: Option<String>,
+}
+
+impl FakeLan {
+    fn new(machines: &[(&str, &str)], refuse: Option<&str>) -> FakeLan {
+        FakeLan {
+            machines: std::sync::Mutex::new(
+                machines
+                    .iter()
+                    .map(|(fp, n)| (fp.to_string(), n.to_string()))
+                    .collect(),
+            ),
+            sent: Default::default(),
+            refuse: refuse.map(str::to_owned),
+        }
+    }
+}
+
+impl idn_site_manager::updates::UpdateWay for FakeLan {
+    fn name(&self) -> &'static str {
+        "lan"
+    }
+    fn machines(&self) -> Vec<(String, idn_site_manager::updates::UpdateFacts)> {
+        self.machines
+            .lock_ok()
+            .iter()
+            .map(|(fp, n)| {
+                let facts = idn_site_manager::updates::UpdateFacts {
+                    name: n.clone(),
+                    carrier: "example-player".into(),
+                    ..Default::default()
+                };
+                (fp.clone(), facts)
+            })
+            .collect()
+    }
+    fn send(
+        &self,
+        fp: &str,
+        _: &idn_open_protocol::release::Release,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<(), String> {
+        if let Some(why) = &self.refuse {
+            return Err(why.clone());
+        }
+        self.sent.lock_ok().push(fp.to_owned());
+        Ok(())
+    }
+    fn rollback(&self, _: &str, _: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// An update end to end up to installing (idn-site-manager.md §SM.9): a release of the
 /// application carrying the machine (registered with its key: no test key trusted), kept
 /// by the Site Manager once it trusts that key, offered to the machine for its next start;
@@ -614,28 +684,33 @@ fn an_update_reaches_the_machine_and_is_staged() {
     // The carrier's key not trusted by the Site Manager yet: refused.
     let up = d.join("upload.part");
     std::fs::copy(&good, &up).unwrap();
-    assert!(h.sm.add_release(&up, "test").is_err());
+    // (Releases, keys, offers and pins: the site's one update manager, E7.)
+    let u = h.sm.updates().clone();
+    assert!(u.add_release(&up, "test").is_err());
     let hex = idn_common::hex::hex(&public);
     assert!(
-        h.sm.set_release_keys(&[("example-player".into(), "abcd".into())], "test")
+        u.set_release_keys(&[("example-player".into(), "abcd".into())], "test")
             .is_err()
     );
-    assert!(h.sm.set_release_keys(&[("Bad Name".into(), hex.clone())], "test").is_err());
-    h.sm.set_release_keys(&[("example-player".into(), hex.clone())], "test")
+    assert!(
+        u.set_release_keys(&[("Bad Name".into(), hex.clone())], "test")
+            .is_err()
+    );
+    u.set_release_keys(&[("example-player".into(), hex.clone())], "test")
         .unwrap();
     assert_eq!(
-        h.sm.release_keys().unwrap(),
+        u.release_keys().unwrap(),
         [("example-player".to_owned(), hex.clone())]
     );
     std::fs::copy(&good, &up).unwrap();
-    h.sm.add_release(&up, "test").unwrap();
+    u.add_release(&up, "test").unwrap();
     std::fs::copy(&beta, &up).unwrap();
-    h.sm.add_release(&up, "test").unwrap();
+    u.add_release(&up, "test").unwrap();
     // The key is example-player's only: another product's release signed with it refused.
     std::fs::copy(&other, &up).unwrap();
-    let e = h.sm.add_release(&up, "test").unwrap_err();
+    let e = u.add_release(&up, "test").unwrap_err();
     assert!(e.to_string().contains("another product's key"), "{e}");
-    h.sm.set_release_keys(
+    u.set_release_keys(
         &[
             ("example-player".into(), hex.clone()),
             ("other-app".into(), hex.clone()),
@@ -644,140 +719,87 @@ fn an_update_reaches_the_machine_and_is_staged() {
     )
     .unwrap();
     std::fs::copy(&other, &up).unwrap();
-    h.sm.add_release(&up, "test").unwrap();
-    assert_eq!(h.sm.releases().len(), 3);
+    u.add_release(&up, "test").unwrap();
+    assert_eq!(u.releases().len(), 3);
     let fp = h.sm.machines().unwrap()[0].fingerprint.clone();
     wait("the carrier on the machine's record", 10, || {
         h.sm.machines().unwrap()[0].carrier == "example-player"
     });
     let _g = h.rt.enter();
+    let offer = |product: &str, version: &str, scope: &str| {
+        u.offer(product, version, scope, "restart", "test")
+    };
     // Another application's release: not for this machine (named, refused with why).
-    assert!(
-        h.sm.offer_update("other-app", "3.0.0-TestM", "all", "restart", "test")
-            .unwrap()
-            .is_empty()
-    );
-    let e = h
-        .sm
-        .offer_update("other-app", "3.0.0-TestM", &format!("machine:{fp}"), "restart", "test")
-        .unwrap_err();
+    let o = offer("other-app", "3.0.0-TestM", "all").unwrap();
+    assert!(o.machines.is_empty() && o.refused.len() == 1, "{o:?}");
+    let e = offer("other-app", "3.0.0-TestM", &format!("machine:{fp}")).unwrap_err();
     assert!(e.to_string().contains("carried by example-player"), "{e}");
     // A beta release: not to a machine on the stable track (its update.track unset).
     assert!(
-        h.sm.offer_update("example-player", "2.1.0-Beta1", "all", "restart", "test")
+        offer("example-player", "2.1.0-Beta1", "all")
             .unwrap()
+            .machines
             .is_empty()
     );
-    let e = h
-        .sm
-        .offer_update(
-            "example-player",
-            "2.1.0-Beta1",
-            &format!("machine:{fp}"),
-            "restart",
-            "test",
-        )
-        .unwrap_err();
+    let e = offer("example-player", "2.1.0-Beta1", &format!("machine:{fp}")).unwrap_err();
     assert!(e.to_string().contains("stable track"), "{e}");
     // Pinned: not offered to every machine; named, it is.
-    h.sm.set_pin(&fp, true, "test").unwrap();
+    u.set_pin(&fp, true, "test").unwrap();
     assert!(
-        h.sm.offer_update("example-player", "2.0.0-Test9", "all", "restart", "test")
+        offer("example-player", "2.0.0-Test9", "all")
             .unwrap()
+            .machines
             .is_empty()
     );
-    let to = h
-        .sm
-        .offer_update(
+    let to = offer("example-player", "2.0.0-Test9", &format!("machine:{fp}")).unwrap();
+    assert_eq!(to.machines, ["Update test"]);
+    // One rollout either way (lab N28): machines reporting on the LAN are sent it there
+    // (here a stand-in for the LAN way), the rest held for the link.
+    let lan = Arc::new(FakeLan::new(&[("ffff", "LAN-ffff")], None));
+    u.set_lan(lan.clone());
+    // A machine only on the LAN, named: there.
+    let to = offer("example-player", "2.0.0-Test9", "machine:ffff").unwrap();
+    assert_eq!(to.machines, ["LAN-ffff"]);
+    // Neither way: nothing.
+    assert_eq!(
+        offer("example-player", "2.0.0-Test9", "machine:eeee").unwrap(),
+        idn_site_manager::updates::Offered::default()
+    );
+    // `all` (the linked machine pinned): the LAN's only.
+    let to = offer("example-player", "2.0.0-Test9", "all").unwrap();
+    assert_eq!(to.machines, ["LAN-ffff"]);
+    assert_eq!(*lan.sent.lock_ok(), ["ffff", "ffff"]);
+    // The linked machine reporting on the LAN too (lab F11: a link record it doesn't
+    // use): named, sent there, under its name on the LAN (lab N36); nothing held for the
+    // link.
+    lan.machines
+        .lock_ok()
+        .push((fp.clone(), format!("LAN-{fp}")));
+    let to = offer("example-player", "2.0.0-Test9", &format!("machine:{fp}")).unwrap();
+    assert_eq!(to.machines, [format!("LAN-{fp}")]);
+    assert_eq!(lan.sent.lock_ok().last(), Some(&fp));
+    // A machine of the scope refused on the LAN: in the answer's `refused` (lab N37).
+    let busy = "the carrier is installing one: wait until it is done";
+    u.set_lan(Arc::new(FakeLan::new(&[("abcd", "PC-9")], Some(busy))));
+    let o = offer("example-player", "2.0.0-Test9", "all").unwrap();
+    assert!(o.machines.is_empty(), "{o:?}");
+    assert_eq!(o.refused, [("PC-9".to_owned(), busy.to_owned())]);
+    // Offered from a thread with no runtime (the panel's rollout, lab F10): held for the
+    // link as from the API.
+    let (u2, fp2) = (u.clone(), fp.clone());
+    let to = std::thread::spawn(move || {
+        u2.offer(
             "example-player",
             "2.0.0-Test9",
-            &format!("machine:{fp}"),
+            &format!("machine:{fp2}"),
             "restart",
             "test",
         )
-        .unwrap();
-    assert_eq!(to, ["Update test"]);
-    // One rollout either way (lab N28): machines reporting on the LAN are sent it there
-    // (here a stand-in), the rest held for the link.
-    type Asked = (Option<Vec<String>>, Vec<String>);
-    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Asked>::new()));
-    let a2 = asked.clone();
-    let lan_now = std::sync::Arc::new(std::sync::Mutex::new(vec!["ffff".to_owned()]));
-    let l2 = lan_now.clone();
-    h.sm.set_lan_update(std::sync::Arc::new(
-        move |want: Option<&[String]>, skip: &[String], product: &str, _v: &str, _w: &str, _b: &str| {
-            a2.lock().unwrap().push((want.map(<[String]>::to_vec), skip.to_vec()));
-            assert_eq!(product, "example-player");
-            l2.lock()
-                .unwrap()
-                .iter()
-                .filter(|fp| want.is_none_or(|w| w.contains(fp)) && !skip.contains(fp))
-                .map(|fp| (fp.clone(), format!("LAN-{fp}"), Ok(())))
-                .collect()
-        },
-    ));
-    // A machine only on the LAN, named: there.
-    let to = h
-        .sm
-        .offer_update("example-player", "2.0.0-Test9", "machine:ffff", "restart", "test")
-        .unwrap();
-    assert_eq!(to, ["LAN-ffff"]);
-    // Neither: nothing.
-    assert!(
-        h.sm.offer_update("example-player", "2.0.0-Test9", "machine:eeee", "restart", "test")
-            .unwrap()
-            .is_empty()
-    );
-    // `all` (the linked machine pinned): the LAN's, the pinned passed on to be skipped.
-    let to = h
-        .sm
-        .offer_update("example-player", "2.0.0-Test9", "all", "restart", "test")
-        .unwrap();
-    assert_eq!(to, ["LAN-ffff"]);
-    assert_eq!(asked.lock().unwrap()[2], (None, vec![fp.clone()]));
-    // The linked machine reporting on the LAN too (lab F11: a link record it doesn't
-    // use): named, sent there, under the link's name for it; nothing held for the link.
-    lan_now.lock().unwrap().push(fp.clone());
-    let to = h
-        .sm
-        .offer_update("example-player", "2.0.0-Test9", &format!("machine:{fp}"), "restart", "test")
-        .unwrap();
-    // (Its name on the LAN first, as the machine list has it: lab N36.)
-    assert_eq!(to, [format!("LAN-{fp}")]);
-    assert_eq!(asked.lock().unwrap().len(), 4);
-    lan_now.lock().unwrap().pop();
-    // A machine of the scope refused on the LAN: in the answer's `refused` (lab N37).
-    h.sm.set_lan_update(std::sync::Arc::new(
-        |_: Option<&[String]>, _: &[String], _: &str, _: &str, _: &str, _: &str| {
-            vec![(
-                "abcd".to_owned(),
-                "PC-9".to_owned(),
-                Err("the carrier is installing one: wait until it is done".to_owned()),
-            )]
-        },
-    ));
-    let o = h
-        .sm
-        .offer_update_to("example-player", "2.0.0-Test9", "all", "restart", "test")
-        .unwrap();
-    assert!(o.machines.is_empty(), "{o:?}");
-    assert_eq!(
-        o.refused,
-        [(
-            "PC-9".to_owned(),
-            "the carrier is installing one: wait until it is done".to_owned()
-        )]
-    );
-    // Offered from a thread with no runtime (the panel's rollout, lab F10): held for the
-    // link as from the API.
-    let (sm, fp2) = (h.sm.clone(), fp.clone());
-    let to = std::thread::spawn(move || {
-        sm.offer_update("example-player", "2.0.0-Test9", &format!("machine:{fp2}"), "restart", "test")
     })
     .join()
     .expect("no panic")
     .unwrap();
-    assert_eq!(to, ["Update test"]);
+    assert_eq!(to.machines, ["Update test"]);
     // The machine fetches it, checks it, and keeps it for its next start.
     let staged = d.join("node").join("updates").join("staged.json");
     wait("staged", 60, || staged.exists());
@@ -810,9 +832,15 @@ fn an_update_reaches_the_machine_and_is_staged() {
         .unwrap()
     };
     let (ok, b) = piece("example-player", "2.1.0-Beta1");
-    assert!(!ok && String::from_utf8_lossy(&b).contains("isn't offered"), "{b:?}");
+    assert!(
+        !ok && String::from_utf8_lossy(&b).contains("isn't offered"),
+        "{b:?}"
+    );
     let (ok, b) = piece("other-app", "3.0.0-TestM");
-    assert!(!ok && String::from_utf8_lossy(&b).contains("carried by"), "{b:?}");
+    assert!(
+        !ok && String::from_utf8_lossy(&b).contains("carried by"),
+        "{b:?}"
+    );
     let (ok, b) = piece("example-player", "2.0.0-Test9");
     assert!(ok && b == body[..16], "the offered release's piece");
     // "Send me the logs": the Node's logs come back, the carrier's install log among them
@@ -837,14 +865,13 @@ fn a_message_sent_down_before_the_local_endpoint_starts_waits_for_it() {
     std::fs::create_dir_all(d.join("node")).unwrap();
     std::fs::write(d.join("node").join("node.toml"), "[mqtt]\nenabled = true\n").unwrap();
     let n = node(&d, &h, "Batch");
-    let fp = h
-        .sm
-        .machines()
-        .unwrap()
-        .into_iter()
-        .find(|m| m.name == "Batch")
-        .unwrap()
-        .fingerprint;
+    let fp =
+        h.sm.machines()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.name == "Batch")
+            .unwrap()
+            .fingerprint;
     // Retained: the device subscribing once the endpoint is up still gets it.
     let msg = idn_node::link::mqtt::Msg::new("setpoint/silo3", b"80".to_vec(), 1, true);
     let it = idn_link::wire::Item::new(
@@ -890,14 +917,13 @@ fn a_message_nothing_took_goes_again_once_the_endpoint_starts_after_the_link() {
     let h = hub_changed(&d, false, |c| c.downlink_retry = Duration::from_secs(1));
     // No node.toml: the endpoint is off as the Node starts, nothing is waited for.
     let n = node(&d, &h, "Batch");
-    let fp = h
-        .sm
-        .machines()
-        .unwrap()
-        .into_iter()
-        .find(|m| m.name == "Batch")
-        .unwrap()
-        .fingerprint;
+    let fp =
+        h.sm.machines()
+            .unwrap()
+            .into_iter()
+            .find(|m| m.name == "Batch")
+            .unwrap()
+            .fingerprint;
     let msg = idn_node::link::mqtt::Msg::new("setpoint/silo4", b"55".to_vec(), 1, true);
     let it = idn_link::wire::Item::new(
         idn_link::wire::OP_MESSAGE,

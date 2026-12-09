@@ -38,22 +38,28 @@ impl CardIn {
             std::thread::Builder::new()
                 .name("idn-switcher-card".into())
                 .spawn(move || {
-                    let cfg = CaptureConfig { device: dev, channels: None, sample_rate: 48_000, block_ms: 10, ..Default::default() };
+                    // The card's channels up to the two it uses, not all of them (a
+                    // 32-input interface was captured and resampled whole for two).
+                    let cfg = CaptureConfig { device: dev, channels: Some(first.saturating_add(2)), sample_rate: 48_000, block_ms: 10, ..Default::default() };
+                    // How many inputs the card really has (0: not known yet): a card
+                    // with fewer than asked gives silence for the rest.
+                    let real = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                     // Opened (and again when lost: the same lane).
                     let open = || {
-                        let lane = lane.clone();
-                        let mut map: Vec<(usize, u16)> = Vec::new();
+                        let (lane, seen) = (lane.clone(), real.clone());
                         Capture::start(&cfg, move |block, _timecode| {
-                            if map.is_empty() {
-                                // Inputs `first` and the next; the last one alone on both
-                                // sides (it took the card's first instead).
-                                let n = block.channels.len().max(1);
-                                let l = (first as usize).min(n - 1);
-                                let r = if l + 1 < n { l + 1 } else { l };
-                                map = vec![(l, 0), (r, 1)];
+                            // Inputs `first` and the next; the last one alone on both
+                            // sides (it took the card's first instead).
+                            let n = match seen.load(Ordering::Relaxed) {
+                                0 => block.channels.len(),
+                                d => d.min(block.channels.len()),
                             }
-                            lane.push(block.sample_rate, &block.channels, &map);
+                            .max(1);
+                            let l = (first as usize).min(n - 1);
+                            let r = if l + 1 < n { l + 1 } else { l };
+                            lane.push(block.sample_rate, &block.channels, &[(l, 0), (r, 1)]);
                         })
+                        .inspect(|c| real.store(c.stats().device_channels as usize, Ordering::Relaxed))
                     };
                     let r = open();
                     let mut cap = match r {

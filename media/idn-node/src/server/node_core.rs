@@ -86,6 +86,7 @@ impl NodeCore {
             link_state: Mutex::default(),
             link_status: Mutex::default(),
             token_join: Mutex::default(),
+            pushed_settings: Mutex::default(),
             status_json: Mutex::default(),
             remote_support: Mutex::default(),
             media: crate::media::Media::new(crate::media::media_dir(dir, false)),
@@ -502,6 +503,9 @@ impl NodeCore {
         {
             tell();
         }
+        // The site's pushed settings go with it (its module files, its unattended remote
+        // support), however they came.
+        self.take_site_settings(serde_json::json!({}));
         let trial = self.trial_site.lock_ok().take();
         let mut s = self.compose(&before, None);
         s.auto_site = false;

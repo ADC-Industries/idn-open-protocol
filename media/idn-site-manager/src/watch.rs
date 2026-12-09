@@ -34,9 +34,9 @@ pub struct Watch {
     /// after a restart; none is "offline" for that).
     started: Instant,
     state: Mutex<WatchState>,
-    /// The site's typed events (§N.41): the Site Manager's own and the machines' (passed
-    /// on by their Nodes), for its push channel; its own go to its log.
-    pub events: Arc<idn_open_protocol::web::problems::Events>,
+    /// The site's one event log (`crate::journal`): the Site Manager's typed events
+    /// (§N.41) and the machines' (passed on by their Nodes); its own go to its log too.
+    pub events: crate::journal::Journal,
     /// What the link knows of the machines (the roll-up's and the machine list's: one
     /// connected there is never `offline`).
     pub(crate) linked: crate::machines::Linked,
@@ -64,8 +64,9 @@ struct WatchState {
 }
 
 impl Watch {
-    /// Watches the Discovery Server at `ds_port` on this machine (the Site Manager's own).
-    pub fn start(ds_port: u16) -> Arc<Watch> {
+    /// Watches the Discovery Server at `ds_port` on this machine (the Site Manager's own);
+    /// what it tells goes into `events`, the site's journal.
+    pub fn start(ds_port: u16, events: crate::journal::Journal) -> Arc<Watch> {
         let monitor = match Monitor::start(&format!("127.0.0.1:{ds_port}")) {
             Ok(m) => Some(m),
             Err(e) => {
@@ -77,7 +78,7 @@ impl Watch {
             monitor,
             started: Instant::now(),
             state: Mutex::default(),
-            events: idn_open_protocol::web::problems::Events::new(),
+            events,
             linked: Default::default(),
         })
     }

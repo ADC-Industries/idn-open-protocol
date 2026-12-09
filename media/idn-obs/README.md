@@ -2,8 +2,8 @@
 
 Status: **first version, 2026-10-23**, built against OBS Studio 32.1 (Ubuntu's
 `libobs-dev`) and checked in a headless OBS on the build machine: the IDN Source
-receives from `idn-send` (listed as the sender's receiver, no skips), the IDN Output is
-found by `idn-find` and received by `idn-recv` at 30 fps with sound, 0 errors. Linux
+receives from `idn send` (listed as the sender's receiver, no skips), the IDN Output is
+found by `idn find` and received by `idn recv` at 30 fps with sound, 0 errors. Linux
 first. Awaits the lab (items 66–68).
 
 ## What it does

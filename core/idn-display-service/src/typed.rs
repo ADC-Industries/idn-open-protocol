@@ -3,8 +3,8 @@
 //! switcher's and the desk's. [`super::Service::command`] parses the JSON into one, so the
 //! JSON API and the typed one cannot drift apart.
 
-use crate::proto::{Audio, Fallback, Idle, ScreenMode};
-use crate::view::{Fit, Wall};
+use idn_display_proto::proto::{Audio, Fallback, Idle, ScreenMode};
+use idn_display_proto::view::{Fit, Wall};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 

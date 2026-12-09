@@ -918,8 +918,9 @@ impl Authority {
             }
             // The directory of channel endpoints (§E.12.2).
             "idn_endpoint" => self.on_endpoint(e, m),
-            // An IDN Node's report (idn-node.md §N.11.2).
-            "idn_node_report" => {
+            // An IDN Node's report (idn-node.md §N.11.2): the shared report type's element
+            // (`node::report`, what the Node and Android write and the Site Manager reads).
+            crate::node::report::ELEMENT => {
                 e.gate.node = true;
                 self.0.state.lock_ok().node_reports.insert(
                     e.conn_id,
@@ -1272,7 +1273,8 @@ fn site_transmitters(reports: &[super::NodeReport]) -> Element {
     let mut out = Element::new("idn_site_transmitters");
     let mut size = 0usize;
     for r in reports {
-        let machine = cut(r.report.attr("name").unwrap_or(""), 256);
+        let name = crate::node::report::Head::read(&r.report).map(|h| h.name);
+        let machine = cut(name.as_deref().unwrap_or(""), 256);
         for t in r.report.children_named("audio_tx").take(1024) {
             if out.children.len() >= 1024 || size >= MAX_REPLY {
                 return out;
@@ -1303,7 +1305,7 @@ mod site_tx_tests {
         let report = |machine: &str, txs: &[(&str, &str)]| super::super::NodeReport {
             fingerprint: machine.into(),
             report: txs.iter().fold(
-                Element::new("idn_node_report").with_attr("name", machine),
+                Element::new(crate::node::report::ELEMENT).with_attr("name", machine),
                 |e, (n, ch)| {
                     e.with_child(
                         Element::new("audio_tx")

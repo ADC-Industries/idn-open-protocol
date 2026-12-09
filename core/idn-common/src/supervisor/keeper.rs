@@ -147,7 +147,12 @@ struct Now {
     since: Instant,
     restarts: u32,
     gave_up: bool,
+    /// Its last line: of its error output once this run has written there (its output and
+    /// error output are read on two threads, so "last" across them is a race; the error
+    /// says why it ended).
     line: String,
+    /// `line` is from this run's error output.
+    line_err: bool,
     /// Not running: when it is started again.
     next: Option<Instant>,
 }
@@ -209,6 +214,7 @@ impl Keeper {
                 restarts: 0,
                 gave_up: false,
                 line: String::new(),
+                line_err: false,
                 next: None,
             }),
             well: AtomicBool::new(false),
@@ -304,6 +310,7 @@ fn keep(spec: &ChildSpec, kept: &Arc<Kept>) {
             n.since = started;
             n.next = None;
             n.gave_up = false;
+            n.line_err = false;
         }
         tell(Event::Started);
         let (done_tx, done) = std::sync::mpsc::channel::<()>();
@@ -331,7 +338,13 @@ fn keep(spec: &ChildSpec, kept: &Arc<Kept>) {
                 done_tx.clone(),
             );
             read_lines(out, move |l| {
-                k.st.lock_ok().line = last_line(l);
+                {
+                    let mut n = k.st.lock_ok();
+                    if error_output || !n.line_err {
+                        n.line = last_line(l);
+                        n.line_err |= error_output;
+                    }
+                }
                 if let Some(p) = &prefix {
                     crate::log::log(&format!("{p}: {l}"));
                 }
@@ -437,8 +450,14 @@ mod tests {
                     })
                 }),
         );
-        std::thread::sleep(Duration::from_millis(800));
-        let st = k.state();
+        // Ended once and waiting to start again (a loaded machine may take a while to run
+        // the shell).
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut st = k.state();
+        while !(!st.up && st.restarts == 1) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+            st = k.state();
+        }
         assert!(!st.up && st.restarts == 1, "{st:?}");
         assert!(st.again_in_s.is_some_and(|s| s <= 5), "{st:?}");
         let got = seen.lock_ok().clone();

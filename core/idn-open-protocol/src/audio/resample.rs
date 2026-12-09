@@ -433,19 +433,24 @@ pub fn deinterleave(data: &[f32], channels: usize, out: &mut [Vec<f32>]) {
 /// Source channels onto `n` device channels: channel for channel; a mono source goes to
 /// the first two; the rest are silent.
 pub fn map_channels(src: &[Vec<f32>], frames: usize, n: usize) -> Vec<Vec<f32>> {
-    (0..n)
-        .map(|c| {
-            let from = if src.len() == 1 && c < 2 { 0 } else { c };
-            match src.get(from) {
-                Some(s) => {
-                    let mut v = s[..frames.min(s.len())].to_vec();
-                    v.resize(frames, 0.0);
-                    v
-                }
-                None => vec![0.0; frames],
-            }
-        })
-        .collect()
+    let mut out = Vec::new();
+    map_channels_into(src, frames, n, &mut out);
+    out
+}
+
+/// As [`map_channels`], into `out`'s buffers (kept between blocks: none allocated once
+/// they have grown to a block).
+pub fn map_channels_into(src: &[Vec<f32>], frames: usize, n: usize, out: &mut Vec<Vec<f32>>) {
+    out.resize_with(n, Vec::new);
+    out.truncate(n);
+    for (c, o) in out.iter_mut().enumerate() {
+        o.clear();
+        let from = if src.len() == 1 && c < 2 { 0 } else { c };
+        if let Some(s) = src.get(from) {
+            o.extend_from_slice(&s[..frames.min(s.len())]);
+        }
+        o.resize(frames, 0.0);
+    }
 }
 
 #[cfg(test)]

@@ -599,7 +599,7 @@ impl Capture {
 
 /// What takes a Wayland screen's pictures (direct or the screen share's) to `o`: kept
 /// on the capture's GPU where the desktop's buffers import there (DMA-BUF: planar
-/// there, SpeedHQ and the GPU's encoder from there), else made planar from RGBA. The
+/// there, SpeedHQ and the GPU's encoder from there), else made planar from memory. The
 /// device the pictures may stay on, and the sink.
 #[cfg(target_os = "linux")]
 #[allow(clippy::type_complexity)]
@@ -619,10 +619,12 @@ fn share_sink(
     #[cfg(not(feature = "gpu"))]
     let share_dev: Option<wayland::ShareDevice> = None;
     let sink = move |w: usize, h: usize, shot: wayland::Shot| {
-        // (Without `gpu` a shot is only ever RGBA: the match is kept for the GPU's arm.)
+        // In memory as the desktop gave it (BGRx mostly, its stride kept): converted as
+        // it is, here or on the GPU, with no reordered copy first. (Without `gpu` a shot
+        // is only ever in memory: the match is kept for the GPU's arm.)
         #[cfg_attr(not(feature = "gpu"), allow(clippy::infallible_destructuring_match))]
-        let rgba = match shot {
-            wayland::Shot::Rgba(rgba) => rgba,
+        let (data, stride, bgr) = match shot {
+            wayland::Shot::Memory { data, stride, bgr } => (data, stride, bgr),
             #[cfg(feature = "gpu")]
             wayland::Shot::Gpu(pic) => {
                 if let Some(g) = gpu.as_ref() {
@@ -635,19 +637,22 @@ fn share_sink(
         #[cfg(feature = "gpu")]
         if let Some(g) = gpu.as_mut() {
             let cpu = || {
-                use idn_open_protocol::color::{AlphaMode, ColorConfig, rgba_to_planes};
-                let planes = rgba_to_planes(
-                    &rgba,
+                use idn_open_protocol::color::{
+                    AlphaMode, ColorConfig, bgra_to_planes, rgba_to_planes,
+                };
+                let convert = if bgr { bgra_to_planes } else { rgba_to_planes };
+                let planes = convert(
+                    &data,
                     w,
                     h,
-                    w * 4,
+                    stride,
                     idn_open_protocol::shq::Fourcc::Shq2,
                     AlphaMode::Opaque,
                     &ColorConfig::default(),
                 );
                 Ok(OnGpu::planar(w, h, planes))
             };
-            match g.send(&o, &rgba, w, h, w * 4, false, cpu) {
+            match g.send(&o, &data, w, h, stride, bgr, cpu) {
                 Ok(true) => {
                     n.fetch_add(1, Ordering::Relaxed);
                     return;
@@ -662,12 +667,13 @@ fn share_sink(
                 }
             }
         }
-        let _ = o.send(idn_open_protocol::api::VideoFrame::rgba(
-            w,
-            h,
-            rgba,
-            idn_open_protocol::color::AlphaMode::Opaque,
-        ));
+        let alpha = idn_open_protocol::color::AlphaMode::Opaque;
+        let frame = if bgr {
+            idn_open_protocol::api::VideoFrame::bgra(w, h, data, alpha)
+        } else {
+            idn_open_protocol::api::VideoFrame::rgba(w, h, data, alpha)
+        };
+        let _ = o.send(idn_open_protocol::api::VideoFrame { stride, ..frame });
         n.fetch_add(1, Ordering::Relaxed);
     };
     (share_dev, Box::new(sink))

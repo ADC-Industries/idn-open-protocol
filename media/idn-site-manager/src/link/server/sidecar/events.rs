@@ -6,96 +6,38 @@
 use super::*;
 
 impl SiteManager {
-    /// This volume's stream id: a stream's event numbers belong to it. A snapshot gets a
-    /// new one, and every restore another ([`renew_after_restore`](super::renew_after_restore)),
-    /// so after a restore the application sees another id and reads the journal from its
-    /// start (the events' `id`s tell repeats).
+    /// This volume's stream id: a stream's event numbers belong to it
+    /// ([`Journal::stream_id`](crate::journal::Journal::stream_id)).
     pub fn stream_id(&self) -> io::Result<String> {
-        if let Some(id) = self.0.store.read(|r| r.get(STREAM_META, "stream_id"))? {
-            return Ok(id);
-        }
-        // Made in a write that looks again: two callers at once agree on one.
-        self.0.store.write(|w| {
-            if let Some(id) = w.get(STREAM_META, "stream_id")? {
-                return Ok(id);
-            }
-            let id = idn_open_protocol::random::token_hex(16);
-            w.insert(STREAM_META, "stream_id", id.as_str())?;
-            Ok(id)
-        })
+        self.0.journal.stream_id()
     }
 
-    /// Adds an event to the journal (`event` names it); its number and id are added, and
-    /// it is published on `idn/site/events` as it was kept (one schema for both,
-    /// §SM.6.2). Failures are logged: an event is never worth stopping for.
-    pub fn journal(&self, mut ev: serde_json::Value) {
-        let r = self.0.store.write(|w| {
-            let n = w.get(COUNTS, "stream_events")?.unwrap_or(0) + 1;
-            w.insert(COUNTS, "stream_events", &n)?;
-            ev["msg"] = "event".into();
-            ev["n"] = n.into();
-            ev["id"] = idn_open_protocol::random::token_hex(16).into();
-            if ev.get("time_ms").is_none() {
-                ev["time_ms"] = wire::now_ms().into();
-            }
-            w.insert(
-                STREAM_EVENTS,
-                &n,
-                serde_json::to_vec(&ev).map_err(err)?.as_slice(),
-            )?;
-            if n % 1000 == 0 && n > JOURNAL_KEPT {
-                // Only the newest JOURNAL_KEPT stay.
-                w.remove_range(STREAM_EVENTS, ..=(n - JOURNAL_KEPT))?;
-            }
-            Ok(n)
-        });
-        match r {
-            Ok(n) => {
-                self.0.sidecar.journal.send_replace(n);
-            }
-            Err(e) => {
-                idn_open_protocol::log::log(&format!("site manager: event journal: {e}"));
-                // (Still said on the broker, with an id of its own.)
-                if ev.get("id").is_none() {
-                    ev["id"] = idn_open_protocol::random::token_hex(16).into();
-                }
-                if ev.get("time_ms").is_none() {
-                    ev["time_ms"] = wire::now_ms().into();
-                }
-            }
-        }
-        let _ = self.0.broker.publish(&Msg::new(
-            "idn/site/events",
-            serde_json::to_vec(&ev).unwrap_or_default(),
-            1,
-            false,
-        ));
+    /// Adds an event to the site's journal (`event` names it,
+    /// [`Journal::add`](crate::journal::Journal::add)): numbered, kept and published on
+    /// `idn/site/events` (one schema for both, §SM.6.2).
+    pub fn journal(&self, ev: serde_json::Value) {
+        self.0.journal.add(ev);
+    }
+
+    /// The site's journal itself (the one event log: the LAN API's and the host's
+    /// readers too).
+    pub fn site_journal(&self) -> &crate::journal::Journal {
+        &self.0.journal
     }
 
     /// The newest journal event's number (0: none yet).
     pub fn journal_last(&self) -> io::Result<u64> {
-        self.0
-            .store
-            .read(|r| Ok(r.get(COUNTS, "stream_events")?.unwrap_or(0)))
+        Ok(self.0.journal.last())
     }
 
     /// Journal events after `after`, at most `n`, oldest first.
     pub fn journal_after(&self, after: u64, n: usize) -> io::Result<Vec<serde_json::Value>> {
-        let mut out: Vec<serde_json::Value> = Vec::new();
-        self.0.store.read(|r| {
-            r.scan(STREAM_EVENTS, after.saturating_add(1).., false, |_, v| {
-                if let Ok(j) = serde_json::from_slice(&v) {
-                    out.push(j);
-                }
-                Ok(out.len() < n)
-            })
-        })?;
-        Ok(out)
+        self.0.journal.after(after, n)
     }
 
     /// Changes as journal events are added (the newest number).
     pub fn journal_watch(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.0.sidecar.journal.subscribe()
+        self.0.journal.watch()
     }
 
     /// A stream begins: the one before (if any) is told to end. `None` while stopping.
@@ -332,10 +274,7 @@ impl SiteManager {
 
     /// The Site Manager's events into the journal as they happen (a sidecar's task), from
     /// [`emit`](SiteManager::emit)'s own channel: none is lost however many items arrive.
-    pub(super) async fn journal_events(
-        self,
-        mut rx: tokio::sync::mpsc::UnboundedReceiver<Event>,
-    ) {
+    pub(super) async fn journal_events(self, mut rx: tokio::sync::mpsc::UnboundedReceiver<Event>) {
         while let Some(e) = rx.recv().await {
             let me = self.clone();
             let _ = tokio::task::spawn_blocking(move || {

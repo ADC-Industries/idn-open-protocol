@@ -225,15 +225,24 @@ pub(super) fn draw_title(
         if sh.title_pictures.lock_ok().contains_key(file) {
             continue;
         }
-        let loader = sh
-            .loader
-            .lock_ok()
-            .clone()
-            .ok_or("no picture loader for the title's pictures")?;
-        let f = loader(file).map_err(|e| format!("{file}: {e}"))?;
+        // As RGBA from the decoder where the program reads them so; else through the
+        // picture loader's 4:2:2, turned into RGBA once here (not at every drawing).
+        let rgba = sh.title_loader.lock_ok().clone();
+        let p = match rgba {
+            Some(load) => load(file).map_err(|e| format!("{file}: {e}"))?,
+            None => {
+                let loader = sh
+                    .loader
+                    .lock_ok()
+                    .clone()
+                    .ok_or("no picture loader for the title's pictures")?;
+                let f = loader(file).map_err(|e| format!("{file}: {e}"))?;
+                crate::title::Picture::from_frame(&f)
+            }
+        };
         sh.title_pictures
             .lock_ok()
-            .insert(file.to_owned(), Arc::new(f.pixels()));
+            .insert(file.to_owned(), Arc::new(p));
     }
     let now = crate::clock::local_now();
     let row = data_row(sh, slot.id);

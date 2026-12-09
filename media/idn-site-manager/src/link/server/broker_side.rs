@@ -90,8 +90,7 @@ impl SiteManager {
         };
         match it.op {
             wire::OP_VALUES => {
-                let Ok(vals) = serde_json::from_slice::<Vec<idn_link::Value>>(&it.payload)
-                else {
+                let Ok(vals) = serde_json::from_slice::<Vec<idn_link::Value>>(&it.payload) else {
                     return Vec::new();
                 };
                 vals.into_iter()
@@ -127,7 +126,9 @@ impl SiteManager {
                 // would go wherever the machine said on the site's broker).
                 let mut tmp = Msg::new("", Vec::new(), 0, false);
                 props(&mut tmp);
-                msg.props.user.retain(|(k, _)| !tmp.props.user.iter().any(|(t, _)| t == k));
+                msg.props
+                    .user
+                    .retain(|(k, _)| !tmp.props.user.iter().any(|(t, _)| t == k));
                 msg.props.user.extend(tmp.props.user);
                 msg.props.response_topic = None;
                 msg.props.correlation = None;
@@ -276,11 +277,7 @@ impl SiteManager {
                         continue;
                     }
                     msg.topic = topic;
-                    let it = Item::new(
-                        wire::OP_MESSAGE,
-                        "idn.mqtt",
-                        idn_mqtt::bridge_encode(&msg),
-                    );
+                    let it = Item::new(wire::OP_MESSAGE, "idn.mqtt", idn_mqtt::bridge_encode(&msg));
                     if let Err(e) = self.send_down(&m.fingerprint, &it) {
                         idn_open_protocol::log::log(&format!(
                             "site manager: down to {machine}: {e}"
@@ -659,7 +656,7 @@ impl SiteManager {
             "machine": m.topic,
             "fingerprint": m.fingerprint,
             "name": m.name,
-            "type": it.kind,
+            "item_type": it.kind,
             "expires_ms": expires_ms,
         });
         match serde_json::from_slice::<serde_json::Value>(&it.payload) {
@@ -861,7 +858,11 @@ mod bridge_tests {
         ];
         local.props.response_topic = Some("idn/site/events".into());
         local.props.correlation = Some(b"x".to_vec());
-        let it = Item::new(wire::OP_MESSAGE, "idn.mqtt", idn_mqtt::bridge_encode(&local));
+        let it = Item::new(
+            wire::OP_MESSAGE,
+            "idn.mqtt",
+            idn_mqtt::bridge_encode(&local),
+        );
         let out = SiteManager::to_mqtt(&m, 5, &it, "plant=PD");
         assert_eq!(out.len(), 1);
         let msg = &out[0];
@@ -870,7 +871,11 @@ mod bridge_tests {
         assert!(msg.props.correlation.is_none());
         let user = &msg.props.user;
         let one = |k: &str| {
-            let v: Vec<&String> = user.iter().filter(|(n, _)| n == k).map(|(_, v)| v).collect();
+            let v: Vec<&String> = user
+                .iter()
+                .filter(|(n, _)| n == k)
+                .map(|(_, v)| v)
+                .collect();
             assert_eq!(v.len(), 1, "{k}: {user:?}");
             v[0].clone()
         };

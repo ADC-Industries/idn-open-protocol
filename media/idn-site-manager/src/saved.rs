@@ -140,9 +140,29 @@ impl State {
         Ok(serde_json::json!({"ok": true, "changes": total, "results": results}))
     }
 
-    /// The site's templates (idn-site-manager.md §SM.5.1): `[{name, settings}]`, from `templates.json`.
+    /// The site's templates (idn-site-manager.md §SM.5.1): `[{name, settings}]` by name,
+    /// from the site's one settings store (§SM.5.4; a template whose JSON can't be read is
+    /// said and left out).
     pub(super) fn templates(&self) -> Vec<serde_json::Value> {
-        read_list(&self.dir.join(TEMPLATES), "templates")
+        let kept = self
+            .settings
+            .of_kind(crate::site_settings::Kind::Template)
+            .unwrap_or_else(|e| {
+                idn_open_protocol::log::log(&format!("site manager: templates: {e}"));
+                Vec::new()
+            });
+        kept.into_iter()
+            .filter_map(|e| match serde_json::from_str::<serde_json::Value>(&e.value) {
+                Ok(settings) => Some(serde_json::json!({"name": e.name, "settings": settings})),
+                Err(err) => {
+                    idn_open_protocol::log::log(&format!(
+                        "site manager: template {:?}: {err}",
+                        e.name
+                    ));
+                    None
+                }
+            })
+            .collect()
     }
 
     /// Saves (or, with no settings, deletes) the template `name` (a machine's own keys,
@@ -154,17 +174,17 @@ impl State {
     ) -> Result<(), String> {
         let _turn = SAVING.lock_ok();
         let name = name.trim();
-        if name.is_empty() || name.chars().count() > 60 {
+        if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
             return Err("a template's name: 1 to 60 characters".into());
         }
-        let mut list = self.templates();
+        use crate::site_settings::{Kind, Scope};
         // Its PIN kept (a hash) when a save of its Simple mode group gives no new one.
-        let kept_pin = list
+        let kept_pin = self
+            .templates()
             .iter()
             .find(|t| t["name"].as_str() == Some(name))
             .and_then(|t| t["settings"]["panel_pin"].as_str())
             .map(str::to_owned);
-        list.retain(|t| t["name"].as_str() != Some(name));
         if let Some(mut s) = settings {
             // (The status shows a template's PIN as `pin_set`, never its hash: a template
             // read from it and saved back carries that, not a setting; bug run 2026-11-25.)
@@ -187,13 +207,15 @@ impl State {
             {
                 s.insert("panel_pin".into(), h.into());
             }
-            list.push(serde_json::json!({"name": name, "settings": s}));
-            list.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+            let text = serde_json::Value::Object(s).to_string();
+            self.settings
+                .put(Kind::Template, &Scope::Site, name, &text)
+                .map_err(|e| e.to_string())?;
+        } else {
+            self.settings
+                .remove(Kind::Template, &Scope::Site, name)
+                .map_err(|e| e.to_string())?;
         }
-        let body = serde_json::json!({ "templates": list }).to_string();
-        idn_open_protocol::trust::pki::write_private(&self.dir.join(TEMPLATES), body.as_bytes())
-            .map_err(|e| e.to_string())?;
-        crate::files::changed(&self.dir);
         Ok(())
     }
 

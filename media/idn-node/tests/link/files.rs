@@ -82,6 +82,8 @@ fn start_node(state: &Path, name: &str) -> LinkClient {
         name: name.into(),
         version: "test".into(),
         sites: None,
+        settings: None,
+        carrier: None,
     })
     .unwrap()
 }
@@ -164,6 +166,8 @@ fn a_large_file_each_way_and_a_resumed_fetch() {
             name: "press".into(),
             version: "test".into(),
             sites: None,
+            settings: None,
+            carrier: None,
         })
         .ok();
         again.is_some()

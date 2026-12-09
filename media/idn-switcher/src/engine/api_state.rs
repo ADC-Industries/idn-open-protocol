@@ -159,6 +159,11 @@ impl Switcher {
                     // Tally: shown on program (on air) or on preview, itself or in a scene.
                     program: on_air.contains(&i.id),
                     preview: on_preview.contains(&i.id),
+                    chroma: crate::chroma::Native::from_code(
+                        i.chroma_in.load(Ordering::Relaxed),
+                    )
+                    .name()
+                    .to_owned(),
                     summary: None,
                 })
                 .unwrap_or_default()
@@ -293,7 +298,7 @@ impl Switcher {
             "global_layers": global_layers,
             "ftb": t::Ftb { on: s.ftb, level: s.ftb_level as f64 },
             "audio": {
-                "source": match s.audio {
+                "source": match &s.audio {
                     AudioSource::None => json!("none"),
                     AudioSource::FollowProgram => json!("program"),
                     AudioSource::Input(id) => json!({"input": id}),
@@ -336,6 +341,7 @@ impl Switcher {
                 2 => "cpu",
                 _ => "",
             },
+            "chroma": self.chroma_status(&s),
             "triggers": s.triggers.iter().map(|t| json!({
                 "on": match &t.on {
                     TriggerEvent::OnAir(id) => json!({"on_air": id}),
@@ -386,5 +392,20 @@ impl Switcher {
             "clock_alive": !sh.frame_beat.started() || sh.frame_beat.alive(std::time::Duration::from_secs(2)),
             "clock_restarts": sh.frame_beat.restarts(),
         })
+    }
+
+    /// The compositor's chroma for the state (§S.2a): the setting in `s`, the mode in use
+    /// and why, and the program output's pictures as last sent.
+    fn chroma_status(&self, s: &State) -> t::Chroma {
+        let run = self.shared.chroma.lock_ok();
+        t::Chroma {
+            setting: s.chroma.setting.name().to_owned(),
+            graphics_422: s.chroma.graphics_422,
+            hold_s: s.chroma.hold_s as f64,
+            mode: run.chooser.mode().name().to_owned(),
+            why: run.chooser.why(),
+            switches: run.chooser.switches(),
+            program_out: run.sent.name().to_owned(),
+        }
     }
 }

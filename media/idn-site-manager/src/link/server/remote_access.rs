@@ -269,7 +269,7 @@ impl SiteManager {
             .0
             .cfg
             .http
-            .unwrap_or_else(|| ([127, 0, 0, 1], 8080).into());
+            .unwrap_or_else(|| ([127, 0, 0, 1], idn_common::ports::SITE_MANAGER_HTTP).into());
         let tunnel = ra.tunnel.as_ref().map(|t| t.settings(http)).transpose()?;
         ra.site_media.check()?;
         if let Some(p) = ra
@@ -336,7 +336,7 @@ impl SiteManager {
             .0
             .cfg
             .http
-            .unwrap_or_else(|| ([127, 0, 0, 1], 8080).into());
+            .unwrap_or_else(|| ([127, 0, 0, 1], idn_common::ports::SITE_MANAGER_HTTP).into());
         let d = r.ddns.as_ref().and_then(|d| {
             d.settings()
                 .inspect_err(|e| idn_open_protocol::log::log(&format!("ddns: {e}")))

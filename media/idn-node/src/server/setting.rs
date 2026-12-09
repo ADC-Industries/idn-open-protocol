@@ -535,6 +535,61 @@ impl NodeCore {
         Ok(())
     }
 
+    /// The site's commands (`idn_open_protocol::node::command`), one handler whichever way
+    /// they come (the trust connection's `idn_node_set`, the link's items through
+    /// `idn_link`'s `SiteStore::run_command`): its name on
+    /// every screen the display service drives for the seconds asked, a service restarted,
+    /// or (asked on the trust connection) its logs as `<log>` elements (§N.16).
+    pub(crate) fn do_command(
+        self: &Arc<Self>,
+        c: &idn_open_protocol::node::command::Command,
+    ) -> Result<Vec<Element>, String> {
+        use idn_open_protocol::node::command::Command;
+        match c {
+            Command::Identify { seconds } => {
+                let secs = *seconds;
+                std::thread::spawn(move || idn_common::screens::identify(secs));
+                Ok(Vec::new())
+            }
+            Command::Restart { service } => self.restart_service(service).map(|()| Vec::new()),
+            Command::Logs => Ok(self.log_snapshot()),
+        }
+    }
+
+    /// A service restarted from the site: off, then on, a second later.
+    fn restart_service(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let id = id.to_owned();
+        // Only one that runs (a restart switched on a service that was off; bug run P).
+        match self.settings().services().into_iter().find(|x| x.id == id) {
+            None => return Err(format!("no service {id:?}")),
+            Some(x) if !x.on => return Err(format!("{id} isn't on: nothing to restart")),
+            Some(_) => {}
+        }
+        // (From the site: a machine the site locked takes it too; bug run 2026-11-24.)
+        self.set(super::Change {
+            service_now: Some((id.clone(), false)),
+            from_site: true,
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+        // (On again unless something else switched services meanwhile: someone
+        // switched it off, or the Node stopped.)
+        let at = self.service_changes.load(Ordering::Relaxed);
+        let me = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if me.service_changes.load(Ordering::Relaxed) != at {
+                return;
+            }
+            let _ = me.set(super::Change {
+                service_now: Some((id, true)),
+                from_site: true,
+                ..Default::default()
+            });
+        });
+        Ok(())
+    }
+
     /// Settings from the Site Manager (§N.11.2), applied as if set here.
     /// A Site Manager's message (§N.12), as it came on `from`'s connection.
     pub(super) fn apply_node_set(
@@ -560,61 +615,44 @@ impl NodeCore {
                 "audio_rate: 44100, 48000 or 96000 (empty: the site's)",
             );
         }
-        // A service restarted from the site (a client's Site page): off, then on.
-        if let Some(id) = m.attr("restart").filter(|i| !i.is_empty()) {
-            let id = id.to_owned();
-            // Only one that runs (a restart switched on a service that was off; bug run P).
-            match self.settings().services().into_iter().find(|x| x.id == id) {
-                None => {
-                    return reply
-                        .with_attr("ok", "false")
-                        .with_attr("error", &format!("no service {id:?}"));
-                }
-                Some(x) if !x.on => {
-                    return reply
-                        .with_attr("ok", "false")
-                        .with_attr("error", &format!("{id} isn't on: nothing to restart"));
-                }
-                Some(_) => {}
-            }
-            // (From the site: a machine the site locked takes it too; bug run 2026-11-24.)
-            if let Err(e) = self.set(super::Change {
-                service_now: Some((id.clone(), false)),
-                from_site: true,
-                ..Default::default()
-            }) {
-                return reply
-                    .with_attr("ok", "false")
-                    .with_attr("error", &e.to_string());
-            }
-            // (On again unless something else switched services meanwhile: someone
-            // switched it off, or the Node stopped.)
-            let at = self.service_changes.load(Ordering::Relaxed);
-            let me = self.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                if me.service_changes.load(Ordering::Relaxed) != at {
-                    return;
-                }
-                let _ = me.set(super::Change {
-                    service_now: Some((id, true)),
-                    from_site: true,
-                    ..Default::default()
-                });
-            });
-            return reply.with_attr("ok", "true");
+        // A command from the site (a client's Site page: identify, restart a service, the
+        // logs; `idn_open_protocol::node::command`): the one handler, as over the link.
+        if let Some(c) = idn_open_protocol::node::command::Command::from_node_set(m) {
+            return match self.do_command(&c) {
+                Ok(logs) => logs
+                    .into_iter()
+                    .fold(reply.with_attr("ok", "true"), Element::with_child),
+                Err(e) => reply.with_attr("ok", "false").with_attr("error", &e),
+            };
         }
         // The site's newest release for this machine, asked for (§N.42; empty: none).
         if let Some(v) = m.attr("update_available") {
             self.take_update_available(v);
             return reply.with_attr("ok", "true");
         }
-        // Identify this machine (a client's Site page): its name on every screen the display
-        // service drives, for the seconds asked.
-        if let Some(secs) = m.attr("identify").and_then(|s| s.parse::<u64>().ok()) {
-            let secs = secs.clamp(1, 60);
-            std::thread::spawn(move || idn_common::screens::identify(secs));
-            return reply.with_attr("ok", "true");
+        // The site's settings for this machine over the trust connection (§N.45): taken
+        // as the link's are (one push, two ways: idn-site-manager.md §SM.5.3).
+        if let Some(v) = m.attr(super::sites::SITE_SETTINGS) {
+            // (Only the active site's: one switched away from has no say here.)
+            if self.enrollment().is_none_or(|e| !Arc::ptr_eq(&e, from)) {
+                return reply
+                    .with_attr("ok", "false")
+                    .with_attr("error", "this machine's active site changed: not applied");
+            }
+            return match serde_json::from_str::<serde_json::Value>(v) {
+                Ok(cfg) if cfg.is_object() => {
+                    if self.take_site_settings(cfg) {
+                        reply.with_attr("ok", "true")
+                    } else {
+                        reply
+                            .with_attr("ok", "false")
+                            .with_attr("error", "the Node's modules aren't running here")
+                    }
+                }
+                _ => reply
+                    .with_attr("ok", "false")
+                    .with_attr("error", "site_settings: a JSON object"),
+            };
         }
         // An update, or back to the programs before it (idn-site-manager.md §SM.9).
         if let Some(u) = m.children_named("update").next() {
@@ -684,14 +722,6 @@ impl NodeCore {
             return reply
                 .with_attr("ok", "true")
                 .with_child(self.levels_element());
-        }
-        // The Site Manager asks for this machine's logs (§N.16).
-        if m.children_named("logs").next().is_some() {
-            reply = reply.with_attr("ok", "true");
-            for l in self.log_snapshot() {
-                reply = reply.with_child(l);
-            }
-            return reply;
         }
         // Route changes ride in the same message (idn-routing.md §A.4), all or none: the
         // whole message read and checked first, the settings (what a Node may refuse) put
@@ -910,9 +940,13 @@ pub(crate) fn changes_from_document(now: &Settings, part: &toml::Table) -> io::R
     for k in ["lan_password", "panel_pin"] {
         let Some(v) = part.remove(k) else { continue };
         // (Taken as given, as the panels take them: a space is part of a password.)
-        let v = text_of(&v)
-            .ok_or_else(|| idn_common::err::invalid_input(format!("{k}: a text")))?;
-        let kept = if k == "lan_password" { &now.lan_password } else { &now.panel_pin };
+        let v =
+            text_of(&v).ok_or_else(|| idn_common::err::invalid_input(format!("{k}: a text")))?;
+        let kept = if k == "lan_password" {
+            &now.lan_password
+        } else {
+            &now.panel_pin
+        };
         if Some(v.as_str()) == kept.as_deref() || (v.is_empty() && kept.is_none()) {
             continue;
         }
@@ -929,7 +963,8 @@ pub(crate) fn changes_from_document(now: &Settings, part: &toml::Table) -> io::R
             (c.panel_pin, c.panel_pin_hash) = (clear, hash);
         }
     }
-    let want = Settings::read_over(now.clone(), &part, true).map_err(idn_common::err::invalid_input)?;
+    let want =
+        Settings::read_over(now.clone(), &part, true).map_err(idn_common::err::invalid_input)?;
     if want.name != now.name {
         c.name = Some(want.name.clone());
     }
@@ -963,17 +998,23 @@ pub(crate) fn changes_from_document(now: &Settings, part: &toml::Table) -> io::R
     }
     let on_off = |b: bool| if b { "on" } else { "off" }.to_owned();
     if want.sites.auto_switch != now.sites.auto_switch {
-        c.sites.push(("auto_switch".into(), on_off(want.sites.auto_switch)));
+        c.sites
+            .push(("auto_switch".into(), on_off(want.sites.auto_switch)));
     }
     if want.sites.switch_after != now.sites.switch_after {
-        c.sites.push(("switch_after".into(), want.sites.switch_after.to_string()));
+        c.sites
+            .push(("switch_after".into(), want.sites.switch_after.to_string()));
     }
     if want.sites.max != now.sites.max {
         c.sites.push(("max".into(), want.sites.max.to_string()));
     }
     {
         use idn_open_protocol::node::bridges as br;
-        c.video = table_edits(&now.video, &want.video, &idn_open_protocol::node::video::KEYS);
+        c.video = table_edits(
+            &now.video,
+            &want.video,
+            &idn_open_protocol::node::video::KEYS,
+        );
         c.audio = table_edits(&now.audio, &want.audio, &br::AUDIO_KEYS);
         c.capture = table_edits(&now.capture, &want.capture, &["screens", "webcams"]);
         c.sitelink = table_edits(&now.sitelink, &want.sitelink, &br::SITELINK_KEYS);

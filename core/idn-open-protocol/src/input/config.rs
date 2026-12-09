@@ -233,7 +233,12 @@ impl InputConfig {
             self.regions = v;
         }
         if let Some(c) = self.codec.as_mut() {
-            if let Some(u) = site.get("codec.use") {
+            // (A receiver that takes compressed video only keeps saying so: SpeedHQ is
+            // beyond it whatever the site prefers.)
+            if let Some(u) = site
+                .get("codec.use")
+                .filter(|_| c.use_ != crate::codec::CodecUse::Only)
+            {
                 c.use_ = match u {
                     "never" => crate::codec::CodecUse::Never,
                     "prefer" => crate::codec::CodecUse::Prefer,

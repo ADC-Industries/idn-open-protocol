@@ -174,6 +174,74 @@ pub enum TrustState {
     Error(String),
 }
 
+impl TrustState {
+    /// The name of every state, as [`name`](Self::name) gives them.
+    pub const NAMES: [&'static str; 13] = [
+        "starting",
+        "no_authority",
+        "waiting",
+        "pending",
+        "confirm",
+        "code_needed",
+        "code_accepted",
+        "wrong_code",
+        "code_expired",
+        "enrolled",
+        "denied",
+        "revoked",
+        "error",
+    ];
+
+    /// The state's wire name: the IDN Node's `<identity state>` and status (idn-node.md
+    /// §N.11), and the Android display's trust events. The one mapping: read back with
+    /// [`from_name`](Self::from_name).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::NoAuthority => "no_authority",
+            Self::WaitingForPairing => "waiting",
+            Self::Pending { .. } => "pending",
+            Self::ConfirmCode { .. } => "confirm",
+            Self::CodeNeeded => "code_needed",
+            Self::CodeAccepted => "code_accepted",
+            Self::WrongCode { .. } => "wrong_code",
+            Self::CodeExpired => "code_expired",
+            Self::Enrolled { .. } => "enrolled",
+            Self::Denied => "denied",
+            Self::Revoked => "revoked",
+            Self::Error(_) => "error",
+        }
+    }
+
+    /// The state named `name` (see [`name`](Self::name)), with its values read through
+    /// `value` by key: `code` (pending, confirm), `connected` (enrolled, `"true"`), `left`
+    /// (wrong_code) and `error` (error). A value that is missing reads as empty, false or
+    /// 0 (`error` as "error"). `None` for a name no state has.
+    pub fn from_name<'a>(name: &str, value: impl Fn(&str) -> Option<&'a str>) -> Option<Self> {
+        let code = || value("code").unwrap_or("").to_owned();
+        Some(match name {
+            "starting" => Self::Starting,
+            "no_authority" => Self::NoAuthority,
+            "waiting" => Self::WaitingForPairing,
+            "pending" => Self::Pending { code: code() },
+            "confirm" => Self::ConfirmCode { code: code() },
+            "code_needed" => Self::CodeNeeded,
+            "code_accepted" => Self::CodeAccepted,
+            "wrong_code" => Self::WrongCode {
+                left: value("left").and_then(|l| l.parse().ok()).unwrap_or(0),
+            },
+            "code_expired" => Self::CodeExpired,
+            "enrolled" => Self::Enrolled {
+                connected: value("connected") == Some("true"),
+            },
+            "denied" => Self::Denied,
+            "revoked" => Self::Revoked,
+            "error" => Self::Error(value("error").unwrap_or("error").to_owned()),
+            _ => return None,
+        })
+    }
+}
+
 /// Live sessions with enrolled peers, by certificate serial, closed when revoked.
 type Sessions = Mutex<Vec<(Vec<u8>, TcpStream)>>;
 

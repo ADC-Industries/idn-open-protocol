@@ -12,6 +12,7 @@ pub const TOO_LARGE: &str = "too large for the GPU: ";
 
 #[cfg(feature = "card")]
 pub mod card;
+pub mod chroma;
 pub mod clock;
 pub mod compose;
 pub mod data;
@@ -45,7 +46,7 @@ pub use compose::{Direction, Kind};
 pub use engine::{
     AudioSource, InputTap, MAX_GLOBAL_LAYERS, MAX_SLIDES, MIXES, PictureLoader, STINGERS,
     SlideAction, Slideshow, Source, Stinger, Switcher, SwitcherConfig, TimerAction, TimerMode,
-    TracksTap, Trigger, TriggerAction, TriggerEvent, View,
+    TitlePictureLoader, TracksTap, Trigger, TriggerAction, TriggerEvent, View,
 };
 pub use frame::{Frame, Ycc};
 

@@ -519,6 +519,36 @@ impl Service {
         }
     }
 
+    /// Keeps the compositor's chroma setting in the state directory (`chroma.json`).
+    pub(super) fn save_chroma(&self) {
+        let p = self.sw.compositor_chroma();
+        let v = json!({
+            "setting": p.setting.name(),
+            "graphics_422": p.graphics_422,
+            "hold_s": p.hold_s,
+        });
+        let _ = std::fs::create_dir_all(state_dir())
+            .and_then(|()| idn_common::fsutil::write(state_dir().join(CHROMA_FILE), v.to_string()));
+    }
+
+    /// Brings the compositor's chroma setting back (§S.2a).
+    pub(super) fn restore_chroma(&self) {
+        let Some(v) = load_saved_value(CHROMA_FILE) else {
+            return;
+        };
+        let setting = v["setting"]
+            .as_str()
+            .and_then(|s| crate::chroma::ChromaSetting::parse(s).ok());
+        let r = self.sw.set_compositor_chroma(
+            setting,
+            v["graphics_422"].as_bool(),
+            v["hold_s"].as_f64().map(|h| h as f32),
+        );
+        if let Err(e) = r {
+            idn_open_protocol::log::log(&format!("switcher: the compositor's chroma: {e}"));
+        }
+    }
+
     /// Keeps the timers' names and modes in the state directory (`timers.json`).
     pub(super) fn save_timers(&self) {
         let timers: Vec<Value> = self.sw.state()["timers"]

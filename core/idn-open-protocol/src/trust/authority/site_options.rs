@@ -1,5 +1,6 @@
-//! The site's options document (§E.20): set, removed, saved and pushed to every
-//! connected device.
+//! The site's options document (§E.20): set, removed, kept (where the authority's
+//! [`OptionsStore`](crate::trust::OptionsStore) keeps it) and pushed to every connected
+//! device.
 
 use super::*;
 
@@ -29,6 +30,47 @@ impl Authority {
         self.change_options(scope, |o, _| Ok(o.unset(scope, key)))
     }
 
+    /// Keeps the site's options in `store` from now on (an application's store, opened
+    /// after the authority was). The document there is taken when it is at least as new
+    /// as the one held (by version); else, the store having none or an older one, the one
+    /// held is saved there. Then pushed to the connected devices when it changed.
+    pub fn keep_options_in(
+        &self,
+        store: Arc<dyn crate::trust::options::OptionsStore>,
+    ) -> io::Result<()> {
+        let pushed = {
+            let mut st = self.0.state.lock_ok();
+            let kept = store.load()?;
+            let changed = match kept {
+                Some(mut doc) if doc.version >= st.options.version => {
+                    let devices = &st.devices;
+                    doc.name_devices(|fp| {
+                        devices
+                            .iter()
+                            .rev()
+                            .find(|r| r.info.fingerprint == fp)
+                            .map(|r| display_name(&r.info.name))
+                    });
+                    let changed = doc != st.options;
+                    st.options = doc;
+                    changed
+                }
+                _ => {
+                    store.save(&st.options)?;
+                    false
+                }
+            };
+            st.options_store = store;
+            changed.then(|| (st.options.to_xml(), st.online.clone()))
+        };
+        if let Some((xml, online)) = pushed {
+            for (_, _, w) in &online {
+                let _ = proto::send(&mut *w.lock_ok(), &xml);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn change_options(
         &self,
         scope: &crate::trust::options::OptionScope,
@@ -48,11 +90,9 @@ impl Authority {
             };
             let mut o = st.options.clone();
             let version = f(&mut o, &name)?;
-            // (Whole or not at all: a cut-off file stopped the authority's next start.)
-            super::super::pki::write_private(
-                &self.0.dir.join("options.xml"),
-                o.to_xml().as_bytes(),
-            )?;
+            // Kept first (whole or not at all: a cut-off file stopped the authority's next
+            // start), then taken and pushed: a change the store refused is no change.
+            st.options_store.save(&o)?;
             st.options = o;
             (version, st.options.to_xml(), st.online.clone())
         };

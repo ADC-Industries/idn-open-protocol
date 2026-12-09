@@ -282,17 +282,28 @@ pub struct SiteKeys {
 }
 
 impl SiteKeys {
+    /// The keys from the site CA a machine trusts (`anchor`), its own `fingerprint` and
+    /// the site's `options`: the one way they are made, for a membership ([`of`](Self::of))
+    /// and for the link's credentials (idn-link). `None` when the CA's key can't be read.
+    pub fn from_creds(
+        anchor: &crate::trust::pki::Anchor,
+        fingerprint: String,
+        options: Arc<crate::trust::SiteOptions>,
+    ) -> Option<SiteKeys> {
+        let spki = anchor.ca_der_spki().ok()?;
+        Some(SiteKeys {
+            ca_public: crate::trust::pki::public_from_spki(&spki)?,
+            site: anchor.ca_id().to_owned(),
+            machine: fingerprint,
+            options,
+        })
+    }
+
     /// A site membership's, as it holds now: the CA from its certificate, the options as
     /// the authority last sent them. `None` while it isn't enrolled.
     pub fn of(e: &crate::trust::Enrollment) -> Option<SiteKeys> {
         let c = e.creds()?;
-        let spki = c.anchor.ca_der_spki().ok()?;
-        Some(SiteKeys {
-            ca_public: crate::trust::pki::public_from_spki(&spki)?,
-            site: c.anchor.ca_id().to_owned(),
-            machine: e.fingerprint(),
-            options: e.options(),
-        })
+        SiteKeys::from_creds(&c.anchor, e.fingerprint(), e.options())
     }
 }
 
@@ -379,6 +390,48 @@ impl TokenCheck {
         Arc::new(TokenCheck {
             engine: engine.to_owned(),
             keys: Box::new(move || keys().and_then(|e| SiteKeys::of(&e))),
+            uses: Some(membership),
+            told: Default::default(),
+            pinned: false,
+        })
+    }
+
+    /// As [`TokenCheck::following`], with the keys `otherwise` gives while there is no
+    /// membership: for a machine in a site by its link alone (joined by token from
+    /// elsewhere), which has the site's options from the link's settings. With both for
+    /// the same site: the newer options while the trust connection is up, else the link's.
+    pub fn following_or(
+        engine: &str,
+        membership: impl Fn() -> Option<Arc<crate::trust::Enrollment>> + Send + Sync + 'static,
+        otherwise: impl Fn() -> Option<SiteKeys> + Send + Sync + 'static,
+    ) -> Arc<TokenCheck> {
+        let membership: Arc<MembershipFn> = Arc::new(membership);
+        let keys = membership.clone();
+        Arc::new(TokenCheck {
+            engine: engine.to_owned(),
+            // (Both for the same site: with the trust connection up, the newer options; with
+            // it away, e.g. the device taken off site, the link's, which its Site Manager
+            // sent last whatever their version: one restored from a backup counts from
+            // there.)
+            keys: Box::new(move || {
+                let e = keys();
+                let connected = e.as_ref().is_some_and(|e| {
+                    matches!(
+                        e.state(),
+                        crate::trust::TrustState::Enrolled { connected: true }
+                    )
+                });
+                match (e.and_then(|e| SiteKeys::of(&e)), otherwise()) {
+                    (Some(m), Some(l))
+                        if m.site == l.site
+                            && (!connected || l.options.version > m.options.version) =>
+                    {
+                        Some(l)
+                    }
+                    (Some(m), _) => Some(m),
+                    (None, l) => l,
+                }
+            }),
             uses: Some(membership),
             told: Default::default(),
             pinned: false,
