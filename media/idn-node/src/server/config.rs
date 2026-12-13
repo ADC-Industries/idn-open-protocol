@@ -212,9 +212,10 @@ pub struct ClockSettings {
     /// priority1, when set; else 200 on the machine hosting the site's server (its Site
     /// Manager), 248 elsewhere.
     pub priority1: Option<u8>,
-    /// PTP v2 (default), v1 (the clock of Dante-compatible equipment without AES67:
-    /// follows its leader, or leads where none is), or both as a bridge (idn-clock.md
-    /// §C.7, roadmap R.31).
+    /// Automatic (default: v2, and a bridge by itself on the machine that should join the
+    /// two while Dante-compatible equipment keeps time in v1, idn-clock.md §C.8), v2, v1
+    /// (the clock of Dante-compatible equipment without AES67: follows its leader, or
+    /// leads where none is), or both as a bridge (§C.7, roadmap R.31).
     pub protocol: idn_open_protocol::ptp::Protocol,
 }
 
@@ -224,7 +225,7 @@ impl Default for ClockSettings {
             on: true,
             domain: 0,
             priority1: None,
-            protocol: idn_open_protocol::ptp::Protocol::V2,
+            protocol: idn_open_protocol::ptp::Protocol::Auto,
         }
     }
 }
@@ -248,8 +249,6 @@ pub struct Change {
     /// The passphrase in clear (stretched before it is kept).
     pub passphrase: Option<Option<String>>,
     pub require: Option<bool>,
-    /// The authority's one-time administrator code (not kept).
-    pub admin_code: Option<String>,
     /// The LAN panel's password in clear (hashed before it is kept).
     pub lan_password: Option<Option<String>>,
     /// The LAN panel's password already hashed (from the Site Manager).
@@ -312,7 +311,7 @@ pub struct Change {
     /// The site clock on or off.
     pub clock: Option<bool>,
     pub clock_domain: Option<u8>,
-    /// PTP v2, v1 or both (a bridge).
+    /// PTP automatic, v2, v1 or both (a bridge).
     pub clock_protocol: Option<idn_open_protocol::ptp::Protocol>,
     /// priority1; `Some(None)`: automatic.
     pub clock_priority: Option<Option<u8>>,

@@ -101,6 +101,8 @@ impl Broker {
             .receive_maximum
             .unwrap_or(u16::MAX)
             .clamp(1, IN_FLIGHT);
+        // The largest packet the client takes (MQTT 5; 0 isn't a size, so taken as unset).
+        let max_packet = props.max_packet_size.filter(|&n| n > 0);
         let keep_alive = c.keep_alive;
         let (tx, mut rx) = mpsc::unbounded_channel();
         let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -204,10 +206,12 @@ impl Broker {
         let persistent = expiry_s > 0 || keep_while_on;
         let mut conn_state = Conn {
             client_id: &client_id,
+            conn,
             v4,
             tx: &tx,
             queued: &queued,
             recv_max,
+            max_packet,
             persistent,
             inflight: BTreeMap::new(),
             next_pkid: 1,
@@ -300,11 +304,14 @@ impl Broker {
         if let Some(w) = will.filter(|_| !matches!(result, Ok(true))) {
             let topic = String::from_utf8_lossy(&w.topic).into_owned();
             if mb::valid_topic(&topic) && !self.0.role.reserves(&topic) {
-                let _ = self.route(
-                    &Msg::new(&topic, w.message.clone(), (w.qos as u8).min(1), w.retain),
-                    Some(&client_id),
-                    false,
-                );
+                let m = Msg::new(&topic, w.message.clone(), (w.qos as u8).min(1), w.retain);
+                // On a Node's local broker the will goes up the link as any publish does
+                // (it reached local subscribers only; bug run 2026-12). Not on the site's:
+                // a will isn't a command.
+                if self.0.role == Role::Local {
+                    let _ = self.hook(&m);
+                }
+                let _ = self.route(&m, Some(&client_id), false);
             }
         }
         {
@@ -333,6 +340,8 @@ impl Broker {
 /// One connection's delivery state, kept across its packets.
 struct Conn<'c> {
     client_id: &'c str,
+    /// Its number ([`Live::conn`]): the session is its own while the live entry is this.
+    conn: u64,
     v4: bool,
     /// The connection's own channel (retained messages after a SUBSCRIBE go through it).
     tx: &'c mpsc::UnboundedSender<Out>,
@@ -340,6 +349,8 @@ struct Conn<'c> {
     queued: &'c AtomicUsize,
     /// The client's window: QoS 1 messages in flight at once.
     recv_max: u16,
+    /// The largest packet the client takes (its Maximum Packet Size), if it said.
+    max_packet: Option<u32>,
     /// Whether the session outlives the connection (its messages stored).
     persistent: bool,
     /// In flight to the client: packet id → the stored message's sequence (0: not
@@ -356,13 +367,30 @@ impl Conn<'_> {
     /// Takes a message's bytes off the count of those not yet written.
     fn done(&self, m: &Msg) {
         self.queued
-            .fetch_sub(m.payload.len().min(self.queued.load(Relaxed)), Relaxed);
+            .fetch_sub(m.cost().min(self.queued.load(Relaxed)), Relaxed);
+    }
+
+    /// Whether `m` as a PUBLISH is larger than the client takes: MQTT 5 has the server
+    /// drop it unsent, as if it had been sent (MQTT-3.1.2-25). Sent anyway, the client
+    /// disconnected, and a stored one went first again at each reconnect (bug run 2026-12).
+    fn too_large(&self, m: &Msg) -> bool {
+        self.max_packet.is_some_and(|max| {
+            let pkid = if m.qos >= 1 { 1 } else { 0 };
+            Packet::Publish(m.to_publish(pkid, false)).size() > max as usize
+        })
     }
 }
 
 /// A step's result: `None` to go on, `Some` to end the connection with it (`Ok(true)`:
 /// ended without the will).
 type End = Option<io::Result<bool>>;
+
+/// The connection's session taken over by another before its kick was read: ended as the
+/// kick ends it, without the will.
+async fn taken_over(v4: bool, wr: &mut (impl AsyncWrite + Unpin)) -> End {
+    let _ = write_packet(wr, v4, &disconnect(DisconnectReasonCode::SessionTakenOver)).await;
+    Some(Ok(true))
+}
 
 impl Broker {
     /// A PUBLISH from the client: checked, handed on, and (QoS 1) acknowledged.
@@ -413,6 +441,15 @@ impl Broker {
                 PubAckReason::UnspecifiedError
             }
         };
+        // 3.1.1 has no failure PUBACK: its plain one told the client a message not kept
+        // was delivered, and the client dropped it. The connection is closed instead,
+        // unacknowledged, so the client sends it again (bug run 2026-12). No will: the
+        // client hasn't gone. A topic the client may not publish to is still acknowledged
+        // (MQTT-3.3.5-2 allows either): it is refused every time, so closing would have
+        // the client reconnect and resend it for ever.
+        if p.qos == QoS::AtLeastOnce && c.v4 && reason == PubAckReason::UnspecifiedError {
+            return Some(Ok(true));
+        }
         if p.qos == QoS::AtLeastOnce
             && let Err(e) = write_packet(
                 wr,
@@ -440,8 +477,15 @@ impl Broker {
     ) -> End {
         let mut codes = Vec::new();
         let mut send_retained = Vec::new();
-        {
+        let mut gone = false;
+        'mine: {
             let mut st = self.0.state.lock_ok();
+            // Taken over, its kick not read yet: the session is the new connection's (or
+            // gone with it), not changed nor made again from here (bug run 2026-12).
+            if !st.live.get(c.client_id).is_some_and(|l| l.conn == c.conn) {
+                gone = true;
+                break 'mine;
+            }
             let sess = st.sessions.entry(c.client_id.to_owned()).or_default();
             for f in &s.filters {
                 if !mb::valid_filter(&f.path) {
@@ -454,6 +498,10 @@ impl Broker {
                 }
                 let qos = (f.qos as u8).min(1);
                 let new = !sess.subs.iter().any(|x| x.filter == f.path);
+                if new && sess.subs.len() >= MAX_SUBS {
+                    codes.push(SubscribeReasonCode::QuotaExceeded);
+                    continue;
+                }
                 sess.subs.retain(|x| x.filter != f.path);
                 sess.subs.push(Sub {
                     filter: f.path.clone(),
@@ -475,6 +523,9 @@ impl Broker {
                     send_retained.push((f.path.clone(), qos));
                 }
             }
+        }
+        if gone {
+            return taken_over(c.v4, wr).await;
         }
         let _ = self.save_session(c.client_id, false);
         if let Err(e) = write_packet(
@@ -499,10 +550,10 @@ impl Broker {
             if !seen.insert(filter.clone()) {
                 continue;
             }
-            for mut m in self.retained(&filter) {
+            for mut m in self.retained(&filter, MAX_BEHIND) {
                 m.qos = m.qos.min(qos);
                 m.retain = true;
-                let n = m.payload.len();
+                let n = m.cost();
                 if c.queued.fetch_add(n, Relaxed) + n > MAX_BEHIND {
                     behind = true;
                     break 'filters;
@@ -526,8 +577,14 @@ impl Broker {
         u: Unsubscribe,
     ) -> End {
         let mut reasons = Vec::new();
-        {
+        let mut gone = false;
+        'mine: {
             let mut st = self.0.state.lock_ok();
+            // (Taken over: as for a SUBSCRIBE.)
+            if !st.live.get(c.client_id).is_some_and(|l| l.conn == c.conn) {
+                gone = true;
+                break 'mine;
+            }
             let sess = st.sessions.entry(c.client_id.to_owned()).or_default();
             for f in &u.filters {
                 let had = sess.subs.iter().any(|x| &x.filter == f);
@@ -538,6 +595,9 @@ impl Broker {
                     UnsubAckReason::NoSubscriptionExisted
                 });
             }
+        }
+        if gone {
+            return taken_over(c.v4, wr).await;
         }
         let _ = self.save_session(c.client_id, false);
         if let Err(e) = write_packet(
@@ -576,7 +636,7 @@ impl Broker {
                 break;
             };
             c.done(&m);
-            if m.expired() {
+            if m.expired() || c.too_large(&m) {
                 continue;
             }
             let id = take_pkid(&mut c.next_pkid, &c.inflight);
@@ -606,33 +666,40 @@ impl Broker {
         normal
     }
 
-    /// The next stored messages, as many as the client's window has room for.
+    /// The next stored messages, as many as the client's window has room for. Read until
+    /// the window is full or the queue is at its end: a batch that had all expired put
+    /// nothing in flight, so no PUBACK asked for the rest (bug run 2026-12).
     async fn send_queued<W: AsyncWrite + Unpin>(&self, c: &mut Conn<'_>, wr: &mut W) -> End {
         if !c.persistent {
             return None;
         }
-        let room = (c.recv_max as usize).saturating_sub(c.inflight.len());
-        if room == 0 {
-            return None;
-        }
-        let batch = match self.queued(c.client_id, c.sent_upto, room) {
-            Ok(b) => b,
-            Err(e) => return Some(Err(e)),
-        };
-        for (seq, m) in batch {
-            c.sent_upto = seq;
-            if m.expired() {
-                let _ = self.unqueue(c.client_id, seq);
-                continue;
+        loop {
+            let room = (c.recv_max as usize).saturating_sub(c.inflight.len());
+            if room == 0 {
+                return None;
             }
-            let id = take_pkid(&mut c.next_pkid, &c.inflight);
-            c.inflight.insert(id, seq);
-            if let Err(e) = write_packet(wr, c.v4, &Packet::Publish(m.to_publish(id, false))).await
-            {
-                return Some(Err(e));
+            let batch = match self.queued(c.client_id, c.sent_upto, room) {
+                Ok(b) => b,
+                Err(e) => return Some(Err(e)),
+            };
+            let at_end = batch.len() < room;
+            for (seq, m) in batch {
+                c.sent_upto = seq;
+                if m.expired() || c.too_large(&m) {
+                    let _ = self.unqueue(c.client_id, seq);
+                    continue;
+                }
+                let id = take_pkid(&mut c.next_pkid, &c.inflight);
+                c.inflight.insert(id, seq);
+                let p = Packet::Publish(m.to_publish(id, false));
+                if let Err(e) = write_packet(wr, c.v4, &p).await {
+                    return Some(Err(e));
+                }
+            }
+            if at_end {
+                return None;
             }
         }
-        None
     }
 }
 
@@ -642,7 +709,7 @@ async fn deliver<W: AsyncWrite + Unpin>(c: &mut Conn<'_>, wr: &mut W, m: Msg) ->
     // (Its bytes stay counted while it waits for room in the client's window: a client
     // that never acknowledged held up to 10 000 messages of any size past MAX_BEHIND; bug
     // review 3.)
-    if m.expired() {
+    if m.expired() || c.too_large(&m) {
         c.done(&m);
         return None;
     }

@@ -12,41 +12,21 @@ pub(super) struct MintBody {
     hours: Option<f64>,
 }
 
-pub(super) async fn mint(
-    State(app): State<App>,
-    h: HeaderMap,
-    Json(b): Json<MintBody>,
-) -> Response {
+/// `POST /api/tokens {name?, tags?, hours?}` (admins):
+/// [`crate::site_api::site_admin::token_mint`].
+pub(super) async fn mint(State(app): State<App>, c: Caller, Json(b): Json<MintBody>) -> Response {
     // Changes the site: the role for it (the API key has every role).
-    if let Err(e) = require(&app, &h, Role::Admin) {
+    if let Err(e) = c.need(&app, Role::Admin) {
         return e;
     }
-    let hours = b.hours.unwrap_or(24.0).clamp(0.01, 24.0 * 366.0);
-    match app
-        .sm
-        .mint_token(b.name, b.tags, Duration::from_secs_f64(hours * 3600.0))
-    {
-        Ok((text, rec)) => {
-            app.sm.audit(
-                &who(&app, &h),
-                "",
-                "token.mint",
-                serde_json::json!({ "id": rec.id, "name": rec.name, "tags": rec.tags,
-                    "expires_ms": rec.expires_ms }),
-            );
-            Json(serde_json::json!({
-                "token": text,
-                "id": rec.id,
-                "name": rec.name,
-                "tags": rec.tags,
-                "expires_ms": rec.expires_ms,
-            }))
-            .into_response()
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-            err(StatusCode::BAD_REQUEST, e.to_string())
-        }
-        Err(e) => fail(e),
+    let ask = crate::site_api::site_admin::MintAsk {
+        name: b.name,
+        tags: b.tags,
+        hours: b.hours,
+    };
+    match crate::site_api::site_admin::token_mint(&app.sm, ask, &c.name).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
@@ -61,17 +41,18 @@ pub(super) async fn mint(
 /// refusals of a site user too.
 pub(super) async fn engine_token(
     State(app): State<App>,
+    c: Caller,
     h: HeaderMap,
     parts: axum::http::request::Parts,
     body: axum::body::Bytes,
 ) -> Response {
-    // (The token's and the users' checks read the users file: off the runtime's workers.)
+    // (The users' checks read the users file: off the runtime's workers.)
     let peer = remote(&h, &parts);
-    let r = tokio::task::spawn_blocking(move || engine_token_for(&app, &h, &peer, &body)).await;
+    let r = tokio::task::spawn_blocking(move || engine_token_for(&app, c, &h, &peer, &body)).await;
     r.unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "the token wasn't made"))
 }
 
-fn engine_token_for(app: &App, h: &HeaderMap, peer: &str, body: &[u8]) -> Response {
+fn engine_token_for(app: &App, c: Caller, h: &HeaderMap, peer: &str, body: &[u8]) -> Response {
     let not_a_person = || {
         err(
             StatusCode::FORBIDDEN,
@@ -81,9 +62,7 @@ fn engine_token_for(app: &App, h: &HeaderMap, peer: &str, body: &[u8]) -> Respon
     if api_key_given(app, h) {
         return not_a_person();
     }
-    let Some((role, sub)) = caller(&app.sm, &app.key, h) else {
-        return refused(h);
-    };
+    let Caller { role, name: sub } = c;
     if sub.starts_with("key:") {
         return not_a_person();
     }
@@ -105,7 +84,7 @@ fn engine_token_for(app: &App, h: &HeaderMap, peer: &str, body: &[u8]) -> Respon
         role,
         token_left: Some(left),
     };
-    let answer = crate::site_api::engine_token(app.sm.authority(), &who, &ask);
+    let answer = crate::site_api::engine_token(app.sm.authority(), app.sm.site_store(), &who, &ask);
     app.sm.site_users().audit_store().write(
         &sub,
         peer,
@@ -120,49 +99,32 @@ fn engine_token_for(app: &App, h: &HeaderMap, peer: &str, body: &[u8]) -> Respon
     }
 }
 
+/// `GET /api/tokens` (admins): [`crate::site_api::site_admin::tokens_list`].
 pub(super) async fn tokens(State(app): State<App>, h: HeaderMap) -> Response {
     // Tokens are admin's (Was any signed-in user, a viewer too: deep bug run 2026-11-09.)
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
     }
-    match app.sm.tokens() {
-        // Never the secret.
-        Ok(v) => Json(
-            v.into_iter()
-                .map(|t| {
-                    serde_json::json!({
-                        "id": t.id, "name": t.name, "tags": t.tags, "created_ms": t.created_ms,
-                        "expires_ms": t.expires_ms, "used_by": t.used_by,
-                    })
-                })
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
-        Err(e) => fail(e),
+    match crate::site_api::site_admin::tokens_list(&app.sm) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
+/// `DELETE /api/tokens/{id}` (admins): [`crate::site_api::site_admin::token_withdraw`].
 pub(super) async fn withdraw(
     State(app): State<App>,
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
     // Changes the site: the role for it (the API key has every role).
-    if let Err(e) = require(&app, &h, Role::Admin) {
-        return e;
-    }
-    match app.sm.revoke_token(&id) {
-        Ok(true) => {
-            app.sm.audit(
-                &who(&app, &h),
-                "",
-                "token.withdraw",
-                serde_json::json!({ "id": id }),
-            );
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Ok(false) => err(StatusCode::NOT_FOUND, "no such token"),
-        Err(e) => fail(e),
+    let c = match require(&app, &h, Role::Admin) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    match crate::site_api::site_admin::token_withdraw(&app.sm, &id, &c.name).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
@@ -181,7 +143,8 @@ pub(super) async fn machines(State(app): State<App>, h: HeaderMap) -> Response {
         crate::site_api::machines(
             sm.authority(),
             &sm.link_sides(),
-            &sm.updates().state()["job"],
+            &sm.lan_tags(),
+            &sm.updates().job(),
         )
     })
     .await;
@@ -197,15 +160,21 @@ pub(super) async fn revoke(
     Path(fp): Path<String>,
 ) -> Response {
     // Changes the site: the role for it (the API key has every role).
-    if let Err(e) = require(&app, &h, Role::Admin) {
-        return e;
-    }
+    let c = match require(&app, &h, Role::Admin) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     // The one rule (crate::site_api::revoke): listed for good too (so a restore and the
     // revocations the application applies keep it revoked), and a machine recovered after
     // a restore, which the site CA's own list doesn't hold, is revoked as well (sidecar
     // §SC.5). A revoke done is audited where it is done; one refused here.
-    let by = who(&app, &h);
-    match crate::site_api::revoke(&app.sm, &fp, &by) {
+    let by = c.name;
+    // (Its commits off the runtime's workers: code review 2026-12.)
+    let (sm, f2, b2) = (app.sm.clone(), fp.clone(), by.clone());
+    let revoked = tokio::task::spawn_blocking(move || crate::site_api::revoke(&sm, &f2, &b2))
+        .await
+        .unwrap_or_else(|e| Err(crate::site_api::ApiError::Internal(e.to_string())));
+    match revoked {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {
             app.sm.audit_result(
@@ -232,52 +201,26 @@ pub(super) struct CommandBody {
 
 pub(super) async fn command(
     State(app): State<App>,
-    h: HeaderMap,
+    c: Caller,
     Path(fp): Path<String>,
     Json(b): Json<CommandBody>,
 ) -> Response {
     // Changes the site: the role for it (the API key has every role).
-    if let Err(e) = require(&app, &h, Role::Operator) {
+    if let Err(e) = c.need(&app, Role::Operator) {
         return e;
     }
-    if !idn_link::wire::valid_kind(&b.kind) {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "type: lower-case letters, digits, '.', '-', '_'",
-        );
-    }
-    if idn_link::wire::reserved_kind(&b.kind) {
-        return err(
-            StatusCode::FORBIDDEN,
-            "types starting idn. or remote. are the Site Manager's own",
-        );
-    }
-    let payload = match b.payload {
-        serde_json::Value::String(s) => s.into_bytes(),
-        serde_json::Value::Null => Vec::new(),
-        v => serde_json::to_vec(&v).unwrap_or_default(),
-    };
-    let timeout = Duration::from_secs_f64(b.timeout_s.unwrap_or(30.0).clamp(1.0, 300.0));
-    let sent = app.sm.command(&fp, &b.kind, payload, timeout).await;
-    // An operator acting on a machine: recorded whatever its answer.
-    app.sm.audit(
-        &who(&app, &h),
+    match crate::site_api::messages::command_send(
+        &app.sm,
         &fp,
-        "machine.command",
-        serde_json::json!({
-            "type": b.kind,
-            "status": sent.as_ref().ok().map(|(st, _)| *st),
-            "error": sent.as_ref().err().map(|e| e.to_string()),
-        }),
-    );
-    match sent {
-        Ok((st, p)) => Json(serde_json::json!({
-            "status": st,
-            "ok": st == idn_link::wire::ST_OK,
-            "payload": String::from_utf8_lossy(&p),
-        }))
-        .into_response(),
-        Err(e) => fail(e),
+        &b.kind,
+        b.payload,
+        b.timeout_s,
+        &c.name,
+    )
+    .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
@@ -295,69 +238,61 @@ pub(super) struct DownBody {
 
 /// `POST /api/machines/{fp}/to`: published on the machine's own MQTT broker (idn-site-manager.md §SM.6.4),
 /// what `idn/<machine>/to/<topic>` does on the site's broker. It waits in the machine's
-/// queue while the machine is away and is delivered in order when its link is back.
+/// queue while the machine is away and is delivered in order when its link is back
+/// ([`crate::site_api::messages::down_send`]).
 pub(super) async fn send_to(
     State(app): State<App>,
-    h: HeaderMap,
+    c: Caller,
     Path(fp): Path<String>,
     Json(b): Json<DownBody>,
 ) -> Response {
     // Writes to the plant: an operator's role, as a command is.
+    if let Err(e) = c.need(&app, Role::Operator) {
+        return e;
+    }
+    let d = crate::site_api::messages::DownMessage {
+        topic: b.topic,
+        payload: b.payload,
+        retain: b.retain,
+        qos: b.qos,
+    };
+    match crate::site_api::messages::down_send(&app.sm, &fp, d, &c.name).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(&e),
+    }
+}
+
+/// `GET /api/machines/{fp}/to` (operators): what waits to go down to the machine, oldest
+/// first, the first 1000: `[{id, type, time_ms, tries}]`.
+pub(super) async fn down_list(
+    State(app): State<App>,
+    h: HeaderMap,
+    Path(fp): Path<String>,
+) -> Response {
     if let Err(e) = require(&app, &h, Role::Operator) {
         return e;
     }
-    // A machine known and not revoked, its queue not full (the same checks as MQTT's
-    // `to/` topic).
-    let m = match app.sm.down_open(&fp) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return err(StatusCode::NOT_FOUND, "no such machine");
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-            return err(StatusCode::SERVICE_UNAVAILABLE, e.to_string());
-        }
-        Err(e) => return fail(e),
-    };
-    // MQTT's own limits, which the wire kept for the `to/` topic and a JSON body doesn't:
-    // a topic is 1 to 65535 bytes with no NUL and no wildcard.
-    if b.topic.is_empty()
-        || b.topic.len() > u16::MAX as usize
-        || b.topic.contains('\0')
-        || !rumqttc::v5::mqttbytes::valid_topic(&b.topic)
-    {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "topic: a topic to publish on the machine's broker: 1 to 65535 bytes, no \
-             wildcard, no NUL",
-        );
+    match crate::site_api::messages::down_list(&app.sm, fp).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(&e),
     }
-    let qos = b.qos.unwrap_or(1);
-    if qos > 1 {
-        return err(StatusCode::BAD_REQUEST, "qos: 0 or 1");
-    }
-    let payload = match b.payload {
-        serde_json::Value::String(s) => s.into_bytes(),
-        serde_json::Value::Null => Vec::new(),
-        v => serde_json::to_vec(&v).unwrap_or_default(),
+}
+
+/// `DELETE /api/machines/{fp}/to/{id}` (admins, as cancelling a held command is): one item
+/// waiting to go down dropped (one the machine won't take, before its tries run out;
+/// code review 2026-12). 204, or 404 when it isn't waiting. Audited.
+pub(super) async fn down_drop(
+    State(app): State<App>,
+    h: HeaderMap,
+    Path((fp, id)): Path<(String, String)>,
+) -> Response {
+    let c = match require(&app, &h, Role::Admin) {
+        Ok(c) => c,
+        Err(e) => return e,
     };
-    let msg = idn_mqtt::Msg::new(&b.topic, payload, qos, b.retain);
-    let it = idn_link::wire::Item::new(
-        idn_link::wire::OP_MESSAGE,
-        "idn.mqtt",
-        idn_mqtt::bridge_encode(&msg),
-    );
-    let sent = app.sm.send_down(&fp, &it);
-    // Writing to the plant: recorded whether or not it was queued, as a command is.
-    app.sm.audit(
-        &who(&app, &h),
-        &fp,
-        "machine.publish",
-        serde_json::json!({ "machine": m.topic, "topic": b.topic, "retain": b.retain,
-            "id": it.id_hex(), "error": sent.as_ref().err().map(|e| e.to_string()) }),
-    );
-    match sent {
-        Ok(()) => Json(serde_json::json!({ "id": it.id_hex() })).into_response(),
-        Err(e) => fail(e),
+    match crate::site_api::messages::down_drop(&app.sm, &fp, &id, &c.name).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
@@ -368,6 +303,7 @@ pub(super) struct InboxQuery {
     limit: Option<usize>,
 }
 
+/// `GET /api/inbox?after=&limit=` (operators): [`crate::site_api::messages::inbox_list`].
 pub(super) async fn inbox(
     State(app): State<App>,
     h: HeaderMap,
@@ -377,49 +313,26 @@ pub(super) async fn inbox(
     if let Err(e) = require(&app, &h, Role::Operator) {
         return e;
     }
-    // Nothing after the last number there can be, and none asked for: none (the inbox's
-    // `after + 1` overflowed, and a limit of 0 still gave one).
-    let limit = q.limit.unwrap_or(100).min(1000);
-    if limit == 0 || q.after == u64::MAX {
-        return Json(Vec::<serde_json::Value>::new()).into_response();
-    }
-    match app.sm.inbox(q.after, limit) {
-        Ok(v) => Json(
-            v.into_iter()
-                .map(|(seq, fp, at, it)| {
-                    serde_json::json!({
-                        "seq": seq, "machine": fp, "arrived_ms": at, "op": it.op,
-                        "id": it.id_hex(), "time_ms": it.time_ms, "type": it.kind,
-                        "payload": String::from_utf8_lossy(&it.payload),
-                    })
-                })
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
-        Err(e) => fail(e),
+    match crate::site_api::messages::inbox_list(&app.sm, q.after, q.limit).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
+/// `POST /api/inbox/{seq}/done` (admins): [`crate::site_api::messages::inbox_done`].
 pub(super) async fn inbox_done(
     State(app): State<App>,
     h: HeaderMap,
     Path(seq): Path<u64>,
 ) -> Response {
     // Changes the site: the role for it (the API key has every role).
-    if let Err(e) = require(&app, &h, Role::Admin) {
-        return e;
-    }
-    match app.sm.inbox_done(seq) {
-        Ok(()) => {
-            app.sm.audit(
-                &who(&app, &h),
-                "",
-                "inbox.done",
-                serde_json::json!({ "seq": seq }),
-            );
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(e) => fail(e),
+    let c = match require(&app, &h, Role::Admin) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    match crate::site_api::messages::inbox_done(&app.sm, seq, &c.name).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
@@ -440,33 +353,20 @@ pub(super) struct RequestAnswer {
 /// waiting (answered already, timed out or unknown). Audited.
 pub(super) async fn request_answer(
     State(app): State<App>,
-    h: HeaderMap,
+    c: Caller,
     Path(id): Path<String>,
     Json(b): Json<RequestAnswer>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Operator) {
+    if let Err(e) = c.need(&app, Role::Operator) {
         return e;
     }
-    let payload = match (b.payload_b64, b.payload) {
-        (Some(t), _) => match idn_common::text::unbase64(t.trim().as_bytes()) {
-            Some(v) => v,
-            None => return err(StatusCode::BAD_REQUEST, "payload_b64 isn't base64"),
-        },
-        (None, Some(serde_json::Value::String(t))) => t.into_bytes(),
-        (None, Some(v)) => v.to_string().into_bytes(),
-        (None, None) => Vec::new(),
-    };
-    let bytes = payload.len();
-    if !app.sm.answer_request(&id, b.status, payload) {
-        return err(StatusCode::NOT_FOUND, "no such request waiting");
+    let r = crate::site_api::messages::answer_payload(b.payload_b64, b.payload).and_then(|p| {
+        crate::site_api::messages::request_answer(&app.sm, &id, b.status, p, &c.name)
+    });
+    match r {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => api_err(&e),
     }
-    app.sm.audit(
-        &who(&app, &h),
-        "",
-        "request.answer",
-        serde_json::json!({ "request": id, "status": b.status, "bytes": bytes }),
-    );
-    StatusCode::NO_CONTENT.into_response()
 }
 
 /// MQTT over a WebSocket (subprotocol `mqtt`), through the same tunnel as the link.

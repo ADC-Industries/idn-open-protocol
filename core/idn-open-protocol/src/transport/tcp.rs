@@ -4,7 +4,8 @@
 use super::udp::parse_owned;
 use crate::frame::{Frame, FrameError, Limits};
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io::{self, IoSlice, Read, Write};
+use std::ops::Range;
 
 pub const CHUNK_HEADER: usize = 6;
 pub const FLAG_FIRST: u8 = 0x01;
@@ -25,11 +26,20 @@ pub struct Chunk {
 
 /// Splits a media message into chunks of at most `MAX_CHUNK` bytes, advancing `seq`.
 pub fn chunkify(msg: &[u8], seq: &mut u32) -> Vec<Vec<u8>> {
+    chunk_heads(msg.len(), seq)
+        .into_iter()
+        .map(|(h, part)| [&h[..], &msg[part]].concat())
+        .collect()
+}
+
+/// The header of each chunk of a `len`-byte message and the part of the message it
+/// carries, as [`chunkify`] cuts it; advances `seq`.
+pub fn chunk_heads(len: usize, seq: &mut u32) -> Vec<([u8; CHUNK_HEADER], Range<usize>)> {
     let per = MAX_CHUNK - CHUNK_HEADER;
-    let n = msg.len().div_ceil(per).max(1);
+    let n = len.div_ceil(per).max(1);
     (0..n)
         .map(|i| {
-            let data = &msg[i * per..((i + 1) * per).min(msg.len())];
+            let part = i * per..((i + 1) * per).min(len);
             let mut flags = 0;
             if i == 0 {
                 flags |= FLAG_FIRST;
@@ -37,45 +47,59 @@ pub fn chunkify(msg: &[u8], seq: &mut u32) -> Vec<Vec<u8>> {
             if i == n - 1 {
                 flags |= FLAG_LAST;
             }
-            let mut c = Vec::with_capacity(CHUNK_HEADER + data.len());
-            c.extend_from_slice(&((CHUNK_HEADER + data.len()) as u16).to_le_bytes());
-            c.extend_from_slice(&seq.to_le_bytes()[..3]);
-            c.push(flags);
-            c.extend_from_slice(data);
+            let mut h = [0u8; CHUNK_HEADER];
+            h[..2].copy_from_slice(&((CHUNK_HEADER + part.len()) as u16).to_le_bytes());
+            h[2..5].copy_from_slice(&seq.to_le_bytes()[..3]);
+            h[5] = flags;
             *seq = (*seq + 1) % SEQ_MOD as u32;
-            c
+            (h, part)
         })
         .collect()
 }
 
-/// Reads one chunk. `Ok(None)` at a clean end of stream. A `chunk_len` below 6 is a
-/// protocol error (§6.5).
-pub fn read_chunk<R: Read>(r: &mut R) -> io::Result<Option<Chunk>> {
-    let mut h = [0u8; CHUNK_HEADER];
-    match r.read_exact(&mut h) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+/// Writes one media message over a pair of connections (§6.2): its chunks go to the
+/// two in turn by running chunk number, so single-chunk messages alternate too, and
+/// each connection then gets a tick (§6.2.2). Each chunk is one vectored write of its
+/// header and its part of the message, the tick added to the last write on each
+/// connection: the message is not copied.
+pub fn write_striped<W: Write>(conns: &mut [W; 2], msg: &[u8], seq: &mut u32) -> io::Result<()> {
+    let first = *seq as usize;
+    let heads = chunk_heads(msg.len(), seq);
+    let n = heads.len();
+    for (i, (h, part)) in heads.iter().enumerate() {
+        let mut parts = [
+            IoSlice::new(h),
+            IoSlice::new(&msg[part.clone()]),
+            IoSlice::new(&TICK),
+        ];
+        // The last two chunks are the last on their connections.
+        let k = if i + 2 >= n { 3 } else { 2 };
+        write_all_vectored(&mut conns[(first + i) % 2], &mut parts[..k])?;
     }
-    let len = u16::from_le_bytes([h[0], h[1]]) as usize;
-    if len < CHUNK_HEADER {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("chunk_len {len} < 6"),
-        ));
+    // A message of one chunk: the other connection gets its tick alone.
+    if n == 1 {
+        conns[(first + 1) % 2].write_all(&TICK)?;
     }
-    let mut data = vec![0u8; len - CHUNK_HEADER];
-    r.read_exact(&mut data)?;
-    Ok(Some(Chunk {
-        seq: u32::from_le_bytes([h[2], h[3], h[4], 0]),
-        flags: h[5],
-        data,
-    }))
+    Ok(())
+}
+
+/// `write_all` for a list of slices (the standard library's is not stable yet).
+fn write_all_vectored<W: Write>(w: &mut W, mut parts: &mut [IoSlice<'_>]) -> io::Result<()> {
+    while !parts.is_empty() {
+        match w.write_vectored(parts) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => IoSlice::advance_slices(&mut parts, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Reads chunks across read timeouts: a timeout part-way through a header or its data
-/// keeps what was read, and the next call continues there. (`read_chunk` on a stream with
-/// a timeout lost those bytes and the stream lost sync.)
+/// keeps what was read, and the next call continues there. (Reading each header and its
+/// data whole lost those bytes on a timeout, and the stream lost sync.) A `chunk_len`
+/// below 6 is a protocol error (§6.5).
 pub struct ChunkReader<R> {
     r: R,
     head: [u8; CHUNK_HEADER],
@@ -176,15 +200,7 @@ impl TcpReassembler {
     }
 
     fn unwrap_seq(&self, seq: u32) -> u64 {
-        let base = self.highest;
-        let cand = (base & !(SEQ_MOD - 1)) | seq as u64;
-        if cand + SEQ_MOD / 2 < base {
-            cand + SEQ_MOD
-        } else if cand > base + SEQ_MOD / 2 && cand >= SEQ_MOD {
-            cand - SEQ_MOD
-        } else {
-            cand
-        }
+        super::unwrap_seq(self.highest, seq as u64, SEQ_MOD)
     }
 
     /// Feeds a chunk from either connection; complete frames are appended to `out`.
@@ -274,6 +290,50 @@ mod tests {
     use super::*;
     use crate::frame::kind;
 
+    /// One chunk read from `bytes`.
+    fn chunk(bytes: &[u8]) -> io::Result<Option<Chunk>> {
+        ChunkReader::new(bytes).read_chunk()
+    }
+
+    /// Takes at most 5 bytes per write, to cut writes anywhere.
+    struct Slow(Vec<u8>);
+
+    impl Write for Slow {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            let n = b.len().min(5);
+            self.0.extend_from_slice(&b[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn striped_writes_match_the_chunks() {
+        let per = MAX_CHUNK - CHUNK_HEADER;
+        for len in [0, 1, per, per + 1, 2 * per, 3 * per + 7] {
+            let msg: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            for start in [0, 1, SEQ_MOD as u32 - 1] {
+                // As each chunk written whole in turn, then a tick on each connection.
+                let mut seq = start;
+                let mut want = [Vec::new(), Vec::new()];
+                for (i, c) in chunkify(&msg, &mut seq).iter().enumerate() {
+                    want[(start as usize + i) % 2].extend_from_slice(c);
+                }
+                for w in &mut want {
+                    w.extend_from_slice(&TICK);
+                }
+                let mut got_seq = start;
+                let mut got = [Slow(Vec::new()), Slow(Vec::new())];
+                write_striped(&mut got, &msg, &mut got_seq).unwrap();
+                assert_eq!(got_seq, seq);
+                assert_eq!([&got[0].0, &got[1].0], [&want[0], &want[1]], "len {len}");
+            }
+        }
+    }
+
     #[test]
     fn the_first_message_survives_its_second_chunk_arriving_first() {
         let f = Frame {
@@ -292,7 +352,7 @@ mod tests {
         let mut order = vec![chunks[1].clone(), chunks[0].clone()];
         order.extend(chunks[2..].iter().cloned());
         for c in &order {
-            r.push(read_chunk(&mut &c[..]).unwrap().unwrap(), &mut out)
+            r.push(chunk(&c[..]).unwrap().unwrap(), &mut out)
                 .unwrap();
         }
         assert_eq!(out.len(), 1);
@@ -333,10 +393,10 @@ mod tests {
         }
         let mut r = TcpReassembler::new(Limits::default());
         let mut out = Vec::new();
-        r.push(read_chunk(&mut &TICK[..]).unwrap().unwrap(), &mut out)
+        r.push(chunk(&TICK[..]).unwrap().unwrap(), &mut out)
             .unwrap();
         for c in &order {
-            r.push(read_chunk(&mut &c[..]).unwrap().unwrap(), &mut out)
+            r.push(chunk(&c[..]).unwrap().unwrap(), &mut out)
                 .unwrap();
         }
         let got: Vec<Frame> = out.into_iter().map(Result::unwrap).collect();
@@ -345,7 +405,7 @@ mod tests {
 
     #[test]
     fn short_chunk_is_error() {
-        assert!(read_chunk(&mut &[5u8, 0, 0, 0, 0, 0][..]).is_err());
+        assert!(chunk(&[5u8, 0, 0, 0, 0, 0][..]).is_err());
     }
 
     #[test]

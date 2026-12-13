@@ -62,6 +62,9 @@ impl Service {
         if !body.is_object() || target.trim().is_empty() {
             return Err("body: as stream_add takes it (with its url or file)".into());
         }
+        // Checked as stream_add checks it: a key it would refuse isn't saved for later.
+        known_fields("stream_add", &body, STREAM_ADD_FIELDS, STREAM_ADD_HINTS)
+            .map_err(|e| format!("body: {e}"))?;
         let _changing = CHANGING.lock_ok();
         let mut list = load_checked()?;
         let id = match v["id"].as_str().filter(|i| !i.is_empty()) {
@@ -115,12 +118,15 @@ impl Service {
     /// `go_live {ids: [..]}`: each saved destination started as `stream_add` starts it;
     /// answers `{started: {id: stream id}, errors: {id: why}}`.
     pub(super) fn go_live(&self, v: &Value) -> Result<Value, String> {
-        let ids: Vec<&str> = v["ids"]
+        let mut ids: Vec<&str> = v["ids"]
             .as_array()
             .ok_or("ids: the destinations to start")?
             .iter()
             .filter_map(Value::as_str)
             .collect();
+        // Each once: a repeat started the same key or file again (bug run 2026-12).
+        let mut seen = std::collections::BTreeSet::new();
+        ids.retain(|id| seen.insert(*id));
         let list = load();
         let (mut started, mut errors) = (serde_json::Map::new(), serde_json::Map::new());
         for id in ids {

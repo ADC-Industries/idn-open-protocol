@@ -3,7 +3,7 @@ name = "idn-site-manager"
 description = "IDN Site Manager: the site's authority, its API, its machines on the LAN and over the link, its updates (spec/extensions/idn-site-manager.md)"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.10"
+version.workspace = true
 edition = "2024"
 # Never published to crates.io.
 publish = false
@@ -21,11 +21,14 @@ test = false
 postgres = ["idn-store/postgres"]
 
 [dependencies]
+idn-authority = { path = "../../core/idn-authority" }
 serde = { version = "1", features = ["derive"] }
 # The typed commands' JSON schema (GET /api/v1/schema).
 schemars = "1"
 # The DDNS updater's requests (link/ddns.rs).
-idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["http-client", "axum"] }
+idn-open-protocol = { path = "../../core/idn-open-protocol" }
+idn-library = { path = "../../core/idn-library" }
+idn-web = { path = "../../core/idn-web", features = ["http-client", "axum"] }
 idn-common = { path = "../../core/idn-common", features = ["tokio"] }
 # The site's MQTT broker (§N.33).
 idn-mqtt = { path = "../../core/idn-mqtt" }
@@ -47,7 +50,12 @@ rumqttc = { version = "0.25", default-features = false }
 # Voice's HTTPS on both IPv6 and IPv4 at one wildcard (Windows binds IPv6 only otherwise).
 socket2 = "0.6.5"
 
+# The file store's folder watched (inotify; link/server/files_watch.rs).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.191"
+
 [dev-dependencies]
 # The push channel's test: a WebSocket over TLS, logged in.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
-idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["http-client", "axum"] }
+idn-open-protocol = { path = "../../core/idn-open-protocol" }
+idn-web = { path = "../../core/idn-web", features = ["http-client", "axum"] }

@@ -3,7 +3,7 @@ name = "idn-mixer"
 description = "IDN virtual mixing desk (roadmap R.16): channel strips, buses, meters and scenes on the routing matrix, as an embeddable engine"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.10"
+version.workspace = true
 edition = "2024"
 # Never published to crates.io.
 publish = false
@@ -12,6 +12,7 @@ publish = false
 idn-dsp = { path = "../../core/idn-dsp" }
 idn-common = { path = "../../core/idn-common" }
 idn-open-protocol = { path = "../../core/idn-open-protocol" }
+idn-web = { path = "../../core/idn-web" }
 # Plugins run in a helper process (§M.6).
 idn-plugin-host = { path = "../idn-plugin-host" }
 # The IEM flow's wire format and Opus coding (§M.26, idn-iem.md), shared with the phones.

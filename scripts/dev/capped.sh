@@ -3,6 +3,10 @@
 # once a second. An overrun kills the build inside the scope instead of freezing the machine.
 #   capped.sh NAME MAXMEM JOBS cargo-args...
 # Logs: build-kit/logs/NAME.mem (on disk: /tmp is RAM on this host and is wiped at boot).
+# Stopping it stops the build: a TERM, INT or HUP to this script stops the scope (cargo
+# and everything it started). IDN_CAP_OWNER: PIDs (space-separated) of the scripts that
+# run this one (package.sh, test-all.sh, build-android.sh add their own); when one of them
+# is gone, killed by any signal, the scope is stopped within a second too.
 S=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); source "$S/common.sh"
 set -u
 name=$1 max=$2 jobs=$3
@@ -23,6 +27,10 @@ parent=$$
   exec 9>&-
   while sleep 1; do
     kill -0 "$parent" 2>/dev/null || exit 0
+    # A caller that is gone (killed, even by SIGKILL) takes its build with it.
+    for o in ${IDN_CAP_OWNER:-}; do
+      [ -e "/proc/$o" ] || systemctl --user stop "$name-$parent.scope" 2>/dev/null
+    done
     cg=$(systemctl --user show -p ControlGroup --value "$name-$$.scope" 2>/dev/null)
     [ -n "$cg" ] && [ -d "/sys/fs/cgroup$cg" ] || continue
     d=/sys/fs/cgroup$cg
@@ -31,12 +39,28 @@ parent=$$
 ) &
 sampler=$!
 trap 'kill $sampler 2>/dev/null' EXIT
-trap 'exit 143' TERM INT HUP
+# The build runs in the background and is waited for: bash runs a trap only once the
+# foreground command has ended, so with cargo in the foreground a kill of this script
+# left the build running (code review 2026-12). The trap stops the scope; before the
+# scope exists, the process that is starting it.
+cargo_pid=
+stop_build() {
+  systemctl --user stop "$name-$$.scope" 2>/dev/null \
+    || { [ -n "$cargo_pid" ] && kill "$cargo_pid" 2>/dev/null; }
+}
+trap 'stop_build; exit 143' TERM INT HUP
 # A hard CPU ceiling for everything in the scope (compilers, their threads, linkers):
 # CAP_CPU, default 400% (four cores of the host's 16; builds at 4 jobs still
 # drove the load to 65, each compile and link running threads of its own).
-CARGO_BUILD_JOBS=$jobs systemd-run --user --scope --unit="$name-$$" --collect -q \
-  -p MemoryMax="$max" -p MemorySwapMax=0 -p CPUQuota="${CAP_CPU:-400%}" cargo "$@"
+# (In the background bash would ignore INT and QUIT in it and give it /dev/null as its
+# input: the build and its tests get both as in the foreground.)
+(
+  trap - INT QUIT
+  CARGO_BUILD_JOBS=$jobs exec systemd-run --user --scope --unit="$name-$$" --collect -q \
+    -p MemoryMax="$max" -p MemorySwapMax=0 -p CPUQuota="${CAP_CPU:-400%}" cargo "$@"
+) <&0 &
+cargo_pid=$!
+wait "$cargo_pid"
 rc=$?
 kill $sampler 2>/dev/null
 echo "cargo exit $rc"

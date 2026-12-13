@@ -33,7 +33,7 @@ impl Sender {
     /// The application's GPU ([`use_gpu`](Self::use_gpu)).
     #[cfg(feature = "gpu")]
     pub fn gpu_hand(&self) -> Option<crate::gpu::GpuHandIn> {
-        self.cache.gpu.lock_ok().clone()
+        self.cache.gpu.hand()
     }
 
     /// `src`'s planes copied on the GPU into a buffer of the taps' own (kept for the next
@@ -45,7 +45,7 @@ impl Sender {
         src: &wgpu::Buffer,
         from: &[crate::gpu::PlaneAt],
     ) -> Option<crate::gpu::GpuPicture> {
-        let hand = self.cache.gpu.lock_ok().clone()?;
+        let hand = self.cache.gpu.hand()?;
         // Repacked by the compute pass gpu/1's rings use: the application's buffer may be
         // one the shader reads and nothing copies from (an integrated GPU's).
         let sizes: Vec<(u32, u32)> = from.iter().map(|p| (p.width, p.height)).collect();
@@ -115,7 +115,7 @@ impl Sender {
     /// The application's GPU, for pictures it sends on the GPU too ([`send_gpu`](Self::send_gpu)).
     #[cfg(feature = "gpu")]
     pub fn use_gpu(&self, hand: Option<crate::gpu::GpuHandIn>) {
-        *self.cache.gpu.lock_ok() = hand.clone();
+        *self.cache.gpu.hand.lock_ok() = hand.clone();
         if let Some(h) = &self.codec_hub {
             *h.gpu.lock_ok() = hand.clone();
         }
@@ -125,10 +125,10 @@ impl Sender {
         if let Some(hand) = hand
             && crate::node::video::shq_on_gpu_allowed()
         {
-            let cache = self.cache.clone();
+            let gpu = self.cache.gpu.clone();
             let _ = std::thread::Builder::new()
                 .name("idn-gpu-shq-warm".into())
-                .spawn(move || cache.warm_gpu_shq(&hand));
+                .spawn(move || gpu.warm(&hand));
         }
     }
 
@@ -148,7 +148,9 @@ impl Sender {
             f.gpu = self.gpu_copy(src, from);
         }
         let f = self.numbered(f);
-        self.cache.gpu_picture(&f, src, from);
+        self.cache
+            .machine
+            .gpu_picture(&self.cache.gpu, &f, src, from);
         self.dispatch(f);
     }
 
@@ -156,7 +158,7 @@ impl Sender {
     /// (`machine/1`, §E.26): a sender with its pictures on the GPU need only keep them
     /// there for sharing (§E.27) while this holds.
     pub fn on_this_machine(&self) -> bool {
-        self.cache.machine_live.load(Ordering::Relaxed)
+        self.cache.machine.is_live()
     }
 
     /// Whether a picture sent with [`send_gpu`](Self::send_gpu) is of use now: a tap of
@@ -166,7 +168,7 @@ impl Sender {
     /// there.
     #[cfg(feature = "gpu")]
     pub fn wants_gpu_pictures(&self) -> bool {
-        if self.cache.gpu.lock_ok().is_none() {
+        if self.cache.gpu.hand.lock_ok().is_none() {
             return false;
         }
         // (Receivers whose SpeedHQ this output encodes: encoded there, §E.27.)
@@ -179,7 +181,7 @@ impl Sender {
         if !self.on_this_machine() {
             return false;
         }
-        let m = self.cache.machine.lock_ok();
+        let m = self.cache.machine.rings.lock_ok();
         !m.gpu_failed && (m.gpu.is_none() || m.gpu_takers > 0)
     }
 
@@ -203,7 +205,9 @@ impl Sender {
         }
         let f = self.numbered(f);
         // The GPU ring first: the picture ring's header says where it is there.
-        self.cache.gpu_picture(&f, src, from);
+        self.cache
+            .machine
+            .gpu_picture(&self.cache.gpu, &f, src, from);
         self.ring_filled(&f, fill);
         self.dispatch(f);
     }

@@ -22,7 +22,7 @@ use crate::Ffmpeg;
 use crate::ffi::{self, Frame, Params, Scaler};
 use crate::mux::{AacEncoder, Muxer, StreamSpec, redact};
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::api::{Output, Tap, TappedFrame};
+use idn_open_protocol::api::{Output, Samples, Tap, TappedFrame};
 use idn_open_protocol::codec::{Codec, EncoderConfig, VideoEncoder};
 use std::collections::VecDeque;
 use std::io;
@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 mod adapt;
 mod dest;
 mod group;
+mod part;
 
 /// Where a gateway sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +124,12 @@ pub struct StreamSettings {
     /// as always. More: channels 1–2, 3–4, … each its own track (a missing channel is
     /// silence) — a recording's stems for editing. Streams take only the first track.
     pub audio_tracks: u8,
+    /// A stop of the output (neither pictures nor sound for over half a second, where
+    /// its sound was coming until then) taken out of the time line: the recording or
+    /// stream carries on a picture after the last, shorter than the event by the stop
+    /// (default on; `gateway.cut_stops`). Off: the stop stays, as a
+    /// stretch with nothing in it. A jump of the clock alone is taken out either way.
+    pub cut_stops: bool,
 }
 
 impl StreamSettings {
@@ -146,6 +153,9 @@ impl StreamSettings {
         {
             self.keyframe_interval = d;
         }
+        if let Some(c) = site.bool("gateway.cut_stops") {
+            self.cut_stops = c;
+        }
     }
 }
 
@@ -158,6 +168,7 @@ impl Default for StreamSettings {
             audio_kbps: 160,
             keyframe_interval: Duration::from_secs(2),
             audio_tracks: 1,
+            cut_stops: true,
         }
     }
 }
@@ -464,8 +475,9 @@ impl Gateway {
 
     /// Auto-split a file destination into parts: a new file (`name-2.mp4`, `name-3.mp4`, …)
     /// every `every_s` seconds and/or every `every_mb` megabytes (0 = off for that limit).
-    /// Each part starts at the next keyframe, so a part can run a little past the limit and
-    /// the boundary is at a keyframe. Streams (RTMP/SRT) ignore this.
+    /// A part ends at the first keyframe past the limit, so it can run a little past it;
+    /// the next part starts on that keyframe, with the sound packet it falls in, and
+    /// nothing is lost between parts. Streams (RTMP/SRT) ignore this.
     pub fn set_split(&self, id: u64, every_s: u64, every_mb: u64) {
         for g in self.groups.lock_ok().iter() {
             for d in g.dests.lock_ok().iter() {
@@ -550,7 +562,14 @@ impl Gateway {
         if !f.audio.is_empty() && f.sample_rate >= 8000 {
             self.rate.store(f.sample_rate, Ordering::Relaxed);
         }
-        for g in self.groups.lock_ok().iter() {
+        let groups = self.groups.lock_ok();
+        if groups.is_empty() {
+            return;
+        }
+        // One copy, shared by every encode: its sound and captions copied once, not once
+        // per group (code review).
+        let f = Arc::new(f.clone());
+        for g in groups.iter() {
             g.push(f.clone());
         }
     }
@@ -668,7 +687,8 @@ struct Group {
     /// The video bit rate to encode at, bit/s: the settings', or lower while an adaptive
     /// stream's connection can't keep up.
     bitrate: AtomicU64,
-    input: Mutex<VecDeque<TappedFrame>>,
+    /// Frames waiting to be encoded, each shared with the gateway's other groups.
+    input: Mutex<VecDeque<Arc<TappedFrame>>>,
     ready: Condvar,
     dests: Mutex<Vec<Arc<Dest>>>,
     params: Mutex<Option<Arc<Streams>>>,
@@ -722,13 +742,14 @@ pub(crate) fn fit(w: usize, h: usize, max: Option<(usize, usize)>) -> (usize, us
     )
 }
 
-/// `f` with the samples of `pic`, its picture on the GPU, read back.
+/// `f`'s planes (sizes without samples) with the samples of `pic`, its picture on the
+/// GPU, read back. Only the planes: the frame's sound and captions aren't copied.
 #[cfg(feature = "gpu")]
 fn read_back(
     f: &TappedFrame,
     pic: &idn_open_protocol::gpu::GpuPicture,
     hand: &idn_open_protocol::gpu::GpuHandIn,
-) -> io::Result<TappedFrame> {
+) -> io::Result<Vec<idn_open_protocol::shq::Plane>> {
     let data = pic.read_planes(hand).map_err(io::Error::other)?;
     let planes: Vec<idn_open_protocol::shq::Plane> = f
         .planes
@@ -740,20 +761,7 @@ fn read_back(
             data,
         })
         .collect();
-    let mut out = f.clone();
-    out.planes = Arc::new(planes);
-    Ok(out)
-}
-
-/// Scales a picture's planes (swscale), keeping the layout.
-fn scale(
-    f: &TappedFrame,
-    w: usize,
-    h: usize,
-    scaler: &mut Option<Scaler>,
-    scaled: &mut Option<Frame>,
-) -> io::Result<Vec<idn_open_protocol::shq::Plane>> {
-    scale_planes(&f.planes, f.layout, w, h, scaler, scaled)
+    Ok(planes)
 }
 
 /// Scales `planes` (laid out as `layout`) to `w` × `h` (swscale), keeping the layout;
@@ -778,11 +786,7 @@ pub(crate) fn scale_planes(
     }
     let dst = scaled.as_ref().unwrap();
     Scaler::run(scaler, src.as_ref(), dst)?;
-    let (cw, ch) = match layout {
-        idn_open_protocol::shq::Fourcc::Shq0 => (w.div_ceil(2), h.div_ceil(2)),
-        idn_open_protocol::shq::Fourcc::Shq4 | idn_open_protocol::shq::Fourcc::Shq9 => (w, h),
-        _ => (w.div_ceil(2), h),
-    };
+    let (cw, ch) = layout.plane_sizes(w, h)[1];
     Ok(vec![
         dst.to_plane(0, w, h),
         dst.to_plane(1, cw, ch),
@@ -808,7 +812,7 @@ struct Dest {
     /// Recordings: the part number (a new file per encoder change, R12 review).
     part: AtomicU64,
     /// Auto-split a recording into parts: a new part every `split_s` seconds and/or every
-    /// `split_mb` megabytes (0 = off). The new part starts at the next keyframe.
+    /// `split_mb` megabytes (0 = off). The new part starts on the keyframe past the limit.
     split_s: AtomicU64,
     split_mb: AtomicU64,
     /// A recording paused: packets dropped until resumed, then one file goes on.

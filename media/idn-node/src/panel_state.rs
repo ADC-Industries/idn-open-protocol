@@ -297,6 +297,9 @@ pub struct ClockState {
     pub gm: String,
     pub offset_ns: Option<f64>,
     pub delay_ns: Option<f64>,
+    /// The rate of this machine's map from its monotonic clock to site time, as parts per
+    /// million off 1.0 (positive: site time runs faster); null without a map.
+    pub rate_ppm: Option<f64>,
     pub domain: String,
     pub ports: String,
     pub error: String,

@@ -316,6 +316,23 @@ pub fn uninstall() -> io::Result<()> {
 #[cfg(windows)]
 const NAME: &str = "idn-node";
 
+/// One of Windows' own programs (`icacls.exe`, `WindowsPowerShell\v1.0\powershell.exe`)
+/// by its full path in `%SystemRoot%\System32`. The service runs them as SYSTEM: by bare
+/// name, the first one found on the search path would run (code review).
+#[cfg(windows)]
+pub(crate) fn system_tool(name: &str) -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+        .join("System32")
+        .join(name)
+}
+
+/// Windows PowerShell's program ([`system_tool`]).
+#[cfg(windows)]
+pub(crate) fn powershell() -> PathBuf {
+    system_tool(r"WindowsPowerShell\v1.0\powershell.exe")
+}
+
 #[cfg(windows)]
 pub fn install() -> io::Result<()> {
     use std::ffi::OsString;

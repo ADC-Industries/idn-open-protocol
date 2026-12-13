@@ -2,6 +2,21 @@
 
 use super::*;
 
+impl ClientSlot {
+    /// A receiver [`Sender::receivers`] counts: it asked for streams (not a probe, nor a
+    /// connection still negotiating) and its connection is up.
+    fn counted(&self) -> bool {
+        self.shared.active.load(Ordering::Relaxed) && self.shared.writer.lock_ok().is_some()
+    }
+
+    /// A receiver taking pictures: its session runs, it asked for streams, video among them.
+    fn takes_video(&self) -> bool {
+        !self.tx.is_closed()
+            && self.shared.active.load(Ordering::Relaxed)
+            && self.shared.video.load(Ordering::Relaxed)
+    }
+}
+
 impl Sender {
     /// Calls `f` with every frame sent from now on (pictures and audio), until
     /// [`untap`](Self::untap). `f` must return at once (queue the work elsewhere).
@@ -21,10 +36,17 @@ impl Sender {
         id
     }
 
+    /// Counts tap `id` as one that takes pictures but not 4:2:0 ones (an input of this
+    /// process with `accept_420` off, §E.16.4), until [`untap`](Self::untap).
+    pub(crate) fn tap_needs_422(&self, id: u64) {
+        self.taps_422.lock_ok().insert(id);
+    }
+
     /// Stops a [`tap`](Self::tap).
     pub fn untap(&self, id: u64) {
         self.taps.lock_ok().retain(|t| t.0 != id);
         self.tap_wanted.lock_ok().remove(&id);
+        self.taps_422.lock_ok().remove(&id);
         #[cfg(feature = "gpu")]
         self.gpu_taps.lock_ok().remove(&id);
     }
@@ -76,17 +98,14 @@ impl Sender {
         }
         // (Receivers whose SpeedHQ the GPU encodes take pictures only there, §E.27.)
         #[cfg(feature = "gpu")]
-        let (gpu_shq, gpu_made) = (self.cache.gpu_shq_ready(), self.cache.gpu_shq_made());
+        let (gpu_shq, gpu_made) = (self.cache.gpu.ready(), self.cache.gpu.made());
         #[cfg(not(feature = "gpu"))]
         let (gpu_shq, gpu_made) = (false, false);
         #[cfg(feature = "gpu")]
         let codec_gpu = self.codec_hub.as_ref().is_some_and(|h| h.gpu_ready());
         self.clients.lock_ok().iter().any(|c| {
             let sh = &c.shared;
-            if c.tx.is_closed()
-                || !sh.active.load(Ordering::Relaxed)
-                || !sh.video.load(Ordering::Relaxed)
-            {
+            if !c.takes_video() {
                 return false;
             }
             if sh.machine_ok.lock_ok().is_some() {
@@ -110,8 +129,6 @@ impl Sender {
         })
     }
 
-    /// Latest health reports from receivers with `stats/1` active: (receiver name, report).
-    /// Monitoring snapshot: receivers, encryption, skips, tally and totals.
     /// Whether anything needs this output's decoded pictures: a tap (recorder, gateway),
     /// or a receiver that wants video and isn't on a shared encoder passing compressed
     /// pictures through (SpeedHQ, an encode, one still being set up). A source of
@@ -129,16 +146,15 @@ impl Sender {
         why.is_some()
     }
 
+    /// What needs the decoded pictures now ([`needs_pictures`](Self::needs_pictures)), if
+    /// anything.
     pub(super) fn needs_why(&self) -> Option<String> {
         if !self.taps.lock_ok().is_empty() {
             return Some("a tap (recording or stream)".into());
         }
         self.clients.lock_ok().iter().find_map(|c| {
             let sh = &c.shared;
-            if c.tx.is_closed()
-                || !sh.active.load(Ordering::Relaxed)
-                || !sh.video.load(Ordering::Relaxed)
-            {
+            if !c.takes_video() {
                 return None;
             }
             let name = sh.name.lock_ok().clone();
@@ -153,11 +169,10 @@ impl Sender {
         })
     }
 
+    /// Monitoring snapshot: receivers, encryption, skips, tally and totals.
     pub fn status(&self) -> SenderStatus {
         let mut st = SenderStatus::default();
-        for c in self.clients.lock_ok().iter().filter(|c| {
-            c.shared.active.load(Ordering::Relaxed) && c.shared.writer.lock_ok().is_some()
-        }) {
+        for c in self.clients.lock_ok().iter().filter(|c| c.counted()) {
             st.receivers += 1;
             let on_ring = c.shared.machine_ok.lock_ok().is_some();
             st.machine_readers += usize::from(on_ring);
@@ -173,6 +188,8 @@ impl Sender {
                 c.shared.skipped.load(Ordering::Relaxed),
                 c.shared.audio_dropped.load(Ordering::Relaxed),
             ));
+            st.per_receiver_group_q
+                .push(Some(c.shared.group_quality.load(Ordering::Relaxed)).filter(|&q| q > 0));
         }
         let t = &self.totals;
         st.sent = (
@@ -185,7 +202,7 @@ impl Sender {
             t.metadata_frames.load(Ordering::Relaxed),
             t.metadata_bytes.load(Ordering::Relaxed),
         );
-        st.shq_encodes = self.cache.shq_encodes.load(Ordering::Relaxed);
+        st.shq_encodes = self.cache.shq.encodes();
         if let Some(hub) = self.cache.codec.get() {
             st.codec_encoders = hub
                 .slots
@@ -198,6 +215,7 @@ impl Sender {
         st
     }
 
+    /// Latest health reports from receivers with `stats/1` active: (receiver name, report).
     pub fn receiver_reports(&self) -> Vec<(String, crate::ext::ReceiverReport)> {
         self.clients
             .lock_ok()
@@ -218,9 +236,7 @@ impl Sender {
         self.clients
             .lock_ok()
             .iter()
-            .filter(|c| {
-                c.shared.active.load(Ordering::Relaxed) && c.shared.writer.lock_ok().is_some()
-            })
+            .filter(|c| c.counted())
             .map(|c| {
                 (
                     c.shared.name.lock_ok().clone(),
@@ -234,8 +250,26 @@ impl Sender {
         self.clients
             .lock_ok()
             .iter()
+            .filter(|c| c.counted())
+            .count()
+    }
+
+    /// The receivers of SpeedHQ pictures that didn't say they take 4:2:0 ones (`x_idn_420`,
+    /// §E.16.4): NDI receivers, and IDN ones that turned it off; and this process's inputs
+    /// of this output that turned it off (taking its frames in-process, `InputConfig::local`).
+    pub fn receivers_needing_422(&self) -> usize {
+        let taps = self.taps_422.lock_ok().len();
+        taps + self
+            .clients
+            .lock_ok()
+            .iter()
             .filter(|c| {
-                c.shared.active.load(Ordering::Relaxed) && c.shared.writer.lock_ok().is_some()
+                c.counted()
+                    // (One that takes no pictures, or takes them from a shared H.264/
+                    // HEVC/AV1 encoder, 4:2:0 anyway, has no say.)
+                    && c.shared.asked_video.load(Ordering::Relaxed)
+                    && !c.shared.coded.load(Ordering::Relaxed)
+                    && !c.shared.takes_420.load(Ordering::Relaxed)
             })
             .count()
     }
@@ -256,13 +290,11 @@ impl Sender {
     #[cfg(feature = "gpu")]
     pub(super) fn codec_gpu_sessions(&self) -> bool {
         self.codec_hub.as_ref().is_some_and(|h| h.gpu_try())
-            && self.clients.lock_ok().iter().any(|c| {
-                let sh = &c.shared;
-                !c.tx.is_closed()
-                    && sh.active.load(Ordering::Relaxed)
-                    && sh.video.load(Ordering::Relaxed)
-                    && sh.coded.load(Ordering::Relaxed)
-            })
+            && self
+                .clients
+                .lock_ok()
+                .iter()
+                .any(|c| c.takes_video() && c.shared.coded.load(Ordering::Relaxed))
     }
 
     /// A receiver gets SpeedHQ from this output's own encode (not a shared hardware
@@ -270,12 +302,9 @@ impl Sender {
     #[cfg(feature = "gpu")]
     pub(super) fn shq_sessions(&self) -> bool {
         self.clients.lock_ok().iter().any(|c| {
-            let sh = &c.shared;
-            !c.tx.is_closed()
-                && sh.active.load(Ordering::Relaxed)
-                && sh.video.load(Ordering::Relaxed)
-                && !sh.coded.load(Ordering::Relaxed)
-                && sh.machine_ok.lock_ok().is_none()
+            c.takes_video()
+                && !c.shared.coded.load(Ordering::Relaxed)
+                && c.shared.machine_ok.lock_ok().is_none()
         })
     }
 }

@@ -67,7 +67,7 @@ pub enum Asked {
     ClearConfig,
     /// The sample-rate status (D6 §2.2; §3.12a).
     SampleRate,
-    /// The encoding status (D6 §4.1; lab 529(b): flow apply waits for it too).
+    /// The encoding status (D6 §4.1; a lab check: flow apply waits for it too).
     Encoding,
 }
 

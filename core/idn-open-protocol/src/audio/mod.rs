@@ -12,4 +12,7 @@ pub mod resample;
 #[doc(hidden)]
 pub mod servo;
 
-pub use mixer::{Lane, LaneConfig, LaneStats, Mixer, site_time};
+pub use mixer::{
+    block_due, block_due_said,
+    Lane, LaneConfig, LaneCost, LaneLock, LaneStats, Mixer, site_paced, site_stamp, site_time,
+};

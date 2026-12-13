@@ -8,12 +8,12 @@
 //! With the library on (`data.library`, §N.26, R.23), the media folder is the site's
 //! media library: the site's programs read its catalog, fetch its items, play them
 //! through short-lived links ([`LINK_PORT`]) and ask for downloads
-//! (`idn_open_protocol::library`).
+//! (`idn_library`).
 
 use idn_common::sync::LockOk as _;
+use idn_library::{self as lib, kinds};
 use idn_open_protocol::channel::{FileInfo, FileSink, Handler, PathSink, Peer, Reply, Served};
-use idn_open_protocol::library::{self as lib, kinds};
-use idn_open_protocol::web::{Request, Response};
+use idn_web::{Request, Response};
 use serde_json::json;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -95,6 +95,12 @@ pub fn make_dir(dir: &Path) -> io::Result<()> {
 /// Where a file named `name` goes in `dir`: its name, or "NAME (2).EXT" … when a
 /// finished file has it (a partial one is the same transfer resuming).
 pub fn place(dir: &Path, name: &str) -> PathBuf {
+    place_with(dir, name, &|_| false)
+}
+
+/// As [`place`], passing over the paths `busy` says are taken (by another transfer coming
+/// in under that name).
+fn place_with(dir: &Path, name: &str, busy: &dyn Fn(&Path) -> bool) -> PathBuf {
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),
@@ -106,7 +112,7 @@ pub fn place(dir: &Path, name: &str) -> PathBuf {
         } else {
             dir.join(format!("{stem} ({k}){ext}"))
         };
-        if !candidate.exists() {
+        if !candidate.exists() && !busy(&candidate) {
             return candidate;
         }
         k += 1;
@@ -118,11 +124,19 @@ pub fn place(dir: &Path, name: &str) -> PathBuf {
 /// kept until then); anything else of the name (a folder, a link) is left alone and the
 /// file goes beside it as [`place`] does.
 pub fn target(dir: &Path, name: &str, replace: bool) -> PathBuf {
+    target_with(dir, name, replace, &|_| false)
+}
+
+/// As [`target`], passing over the paths `busy` says are taken ([`place_with`]).
+fn target_with(dir: &Path, name: &str, replace: bool, busy: &dyn Fn(&Path) -> bool) -> PathBuf {
     let at = dir.join(name);
-    if replace && std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_file()) {
+    if replace
+        && !busy(&at)
+        && std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_file())
+    {
         return at;
     }
-    place(dir, name)
+    place_with(dir, name, busy)
 }
 
 /// Whether `path` is a file inside `dir` (after resolving links and `..`; a relative
@@ -152,6 +166,61 @@ pub struct Transfer {
     pub at: u64,
 }
 
+/// The media folder and its transfers at one moment ([`Media::now`]): what the status's
+/// `<media>` and the panel's `media` are both made from.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MediaNow {
+    /// The folder.
+    pub(crate) dir: String,
+    /// The folder is the site's library (§N.26).
+    pub(crate) library: bool,
+    /// The transfers, the newest first.
+    pub(crate) transfers: Vec<TransferNow>,
+}
+
+/// A [`Transfer`] at one moment.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TransferNow {
+    /// "in" or "out".
+    pub(crate) way: &'static str,
+    /// The offer's id.
+    pub(crate) offer: String,
+    /// The other machine's name.
+    pub(crate) peer: String,
+    /// The file's name and size.
+    pub(crate) file: String,
+    pub(crate) size: u64,
+    /// Bytes moved so far.
+    pub(crate) done: u64,
+    /// As [`Transfer::state`].
+    pub(crate) state: String,
+    /// Unix seconds.
+    pub(crate) at: u64,
+}
+
+impl MediaNow {
+    /// `<media dir library><transfer way offer peer file size done state at/>…</media>`.
+    pub(crate) fn element(&self) -> idn_open_protocol::xml::Element {
+        let mut e = idn_open_protocol::xml::Element::new("media")
+            .with_attr("dir", &self.dir)
+            .with_attr("library", if self.library { "true" } else { "false" });
+        for t in &self.transfers {
+            e = e.with_child(
+                idn_open_protocol::xml::Element::new("transfer")
+                    .with_attr("way", t.way)
+                    .with_attr("offer", &t.offer)
+                    .with_attr("peer", &t.peer)
+                    .with_attr("file", &t.file)
+                    .with_attr("size", &t.size.to_string())
+                    .with_attr("done", &t.done.to_string())
+                    .with_attr("state", &t.state)
+                    .with_attr("at", &t.at.to_string()),
+            );
+        }
+        e
+    }
+}
+
 /// The channel's application: takes media files pushed by the site's machines.
 pub struct Media {
     me: Weak<Media>,
@@ -171,6 +240,9 @@ pub struct Media {
     link_stop: Arc<AtomicBool>,
     /// The library's index and requests (media library v2) while the library is on.
     server: Mutex<Option<Arc<lib::server::LibraryServer>>>,
+    /// Checks an administrator's site token for the library's folder and settings changes
+    /// (§N.26), given to each index opened.
+    admins: Mutex<Option<Arc<idn_web::TokenCheck>>>,
 }
 
 impl Media {
@@ -186,6 +258,7 @@ impl Media {
             link_port: Mutex::new(None),
             link_stop: Arc::new(AtomicBool::new(false)),
             server: Mutex::new(None),
+            admins: Mutex::new(None),
         })
     }
 
@@ -209,13 +282,27 @@ impl Media {
         }
         if s.is_none() {
             match lib::server::LibraryServer::open(&dir, &self.name.lock_ok()) {
-                Ok(x) => *s = Some(x),
+                Ok(x) => {
+                    if let Some(c) = self.admins.lock_ok().clone() {
+                        x.set_admin_check(c);
+                    }
+                    *s = Some(x)
+                }
                 Err(e) => {
                     idn_open_protocol::log::log(&format!("library: opening {}: {e}", dir.display()))
                 }
             }
         }
         s.clone()
+    }
+
+    /// What checks an administrator's site token for the library's folder and settings
+    /// changes over the site (the Node's own: a `node` token with `control`).
+    pub fn set_admin_check(&self, check: Arc<idn_web::TokenCheck>) {
+        if let Some(s) = self.server.lock_ok().as_ref() {
+            s.set_admin_check(check.clone());
+        }
+        *self.admins.lock_ok() = Some(check);
     }
 
     /// The library on or off, the machine's name and the address links name (§N.26).
@@ -287,7 +374,7 @@ impl Media {
             .map_err(|e| format!("the links' port: {e}"))?;
         let port = l.local_addr().map_err(|e| e.to_string())?.port();
         let me = self.me.clone();
-        idn_open_protocol::web::serve(
+        idn_web::serve(
             l,
             None,
             Arc::new(move |r: Request| match me.upgrade() {
@@ -338,9 +425,10 @@ impl Media {
             None => (0, size.saturating_sub(1)),
         };
         let end = end.min(start + LINK_CHUNK - 1);
+        // (A HEAD answers without the bytes: no room made for them; bug run 2026-12.)
         let mut body = vec![
             0u8;
-            if size == 0 {
+            if size == 0 || r.method == "HEAD" {
                 0
             } else {
                 (end - start + 1) as usize
@@ -350,9 +438,6 @@ impl Media {
             && (f.seek(SeekFrom::Start(start)).is_err() || f.read_exact(&mut body).is_err())
         {
             return Response::json_err("500 Internal Server Error", "read");
-        }
-        if r.method == "HEAD" {
-            body.clear();
         }
         let ctype = match lib::kind_of(&path.to_string_lossy()) {
             Some("picture") => "image/jpeg",
@@ -420,23 +505,30 @@ impl Media {
     /// `<media dir><transfer way offer peer file size done state at/>…</media>`, the
     /// newest first.
     pub fn element(&self) -> idn_open_protocol::xml::Element {
-        let mut e = idn_open_protocol::xml::Element::new("media")
-            .with_attr("dir", &self.dir().to_string_lossy())
-            .with_attr("library", if self.library() { "true" } else { "false" });
-        for t in self.transfers() {
-            e = e.with_child(
-                idn_open_protocol::xml::Element::new("transfer")
-                    .with_attr("way", t.way)
-                    .with_attr("offer", &t.id)
-                    .with_attr("peer", &t.peer)
-                    .with_attr("file", &t.file)
-                    .with_attr("size", &t.size.to_string())
-                    .with_attr("done", &t.done.load(Ordering::Relaxed).to_string())
-                    .with_attr("state", &t.state)
-                    .with_attr("at", &t.at.to_string()),
-            );
+        self.now().element()
+    }
+
+    /// The folder and the transfers as they are now (each transfer's bytes read once),
+    /// for the status and the panel's JSON.
+    pub(crate) fn now(&self) -> MediaNow {
+        MediaNow {
+            dir: self.dir().to_string_lossy().into_owned(),
+            library: self.library(),
+            transfers: self
+                .transfers()
+                .into_iter()
+                .map(|t| TransferNow {
+                    way: t.way,
+                    done: t.done.load(Ordering::Relaxed),
+                    offer: t.id,
+                    peer: t.peer,
+                    file: t.file,
+                    size: t.size,
+                    state: t.state,
+                    at: t.at,
+                })
+                .collect(),
         }
-        e
     }
 
     /// The transfers, newest first.
@@ -465,14 +557,15 @@ impl Media {
         }
     }
 
-    /// As [`Self::set_state`], only while it still says "receiving".
-    fn set_state_if_receiving(&self, peer: &str, id: &str, state: String) {
+    /// Sets the state of the transfer whose count is `done` (that one, not a newer one of
+    /// the same offer: a resumed transfer was marked by the old attempt's end; bug run
+    /// 2026-12), only while it still says "receiving".
+    fn set_state_if_receiving(&self, done: &Arc<AtomicU64>, state: String) {
         if let Some(t) = self
             .transfers
             .lock_ok()
             .iter_mut()
-            .rev()
-            .find(|t| t.way == "in" && t.peer == peer && t.id == id)
+            .find(|t| t.way == "in" && Arc::ptr_eq(&t.done, done))
             && t.state == "receiving"
         {
             t.state = state;
@@ -522,11 +615,10 @@ impl Media {
 /// A [`PathSink`] that counts what arrived.
 struct Counting {
     inner: PathSink,
+    /// Its transfer's count: also how its transfer is found (below).
     done: Arc<AtomicU64>,
     /// To mark the transfer failed if it ends without a result (below).
     media: Weak<Media>,
-    peer: String,
-    id: String,
     /// The file was finished (checked and in place).
     finished: bool,
 }
@@ -540,7 +632,7 @@ impl Drop for Counting {
             return;
         }
         if let Some(m) = self.media.upgrade() {
-            m.set_state_if_receiving(&self.peer, &self.id, "failed: interrupted".into());
+            m.set_state_if_receiving(&self.done, "failed: interrupted".into());
         }
     }
 }
@@ -669,26 +761,43 @@ impl Handler for Media {
         }
         // (Replacing: the new file comes in as NAME.part and is renamed over the old one
         // only once complete and its SHA-256 checked; a failed transfer leaves it.)
-        let path = target(&dir, &name, replace);
-        let file = path.file_name()?.to_string_lossy().into_owned();
+        // The name picked and noted under one hold of the transfers: not one another
+        // transfer is still coming in under (two machines' files of one name wrote into
+        // one .part; bug run 2026-12). The same offer resumed keeps its own.
         let done = Arc::new(AtomicU64::new(0));
-        self.note(Transfer {
-            way: "in",
-            id: offer.id.clone(),
-            peer: from.name.clone(),
-            peer_fp: from.fingerprint.clone(),
-            file,
-            size: offer.size,
-            done: done.clone(),
-            state: "receiving".into(),
-            at: idn_common::epoch::secs(),
-        });
+        let path = {
+            let mut l = self.transfers.lock_ok();
+            let busy = |p: &Path| {
+                let f = p.file_name().map(|f| f.to_string_lossy());
+                l.iter().any(|t| {
+                    t.way == "in"
+                        && t.state == "receiving"
+                        && !(t.peer_fp == from.fingerprint && t.id == offer.id)
+                        && f.as_deref() == Some(t.file.as_str())
+                })
+            };
+            let path = target_with(&dir, &name, replace, &busy);
+            let file = path.file_name()?.to_string_lossy().into_owned();
+            l.push_back(Transfer {
+                way: "in",
+                id: offer.id.clone(),
+                peer: from.name.clone(),
+                peer_fp: from.fingerprint.clone(),
+                file,
+                size: offer.size,
+                done: done.clone(),
+                state: "receiving".into(),
+                at: idn_common::epoch::secs(),
+            });
+            while l.len() > KEPT {
+                l.pop_front();
+            }
+            path
+        };
         Some(Box::new(Counting {
             inner: PathSink::new(path),
             done,
             media: self.me.clone(),
-            peer: from.name.clone(),
-            id: offer.id.clone(),
             finished: false,
         }))
     }
@@ -726,7 +835,7 @@ fn public_host(url: &str) -> bool {
     public_host_with(
         url,
         idn_common::net::resolve_with_default,
-        idn_open_protocol::web::httpc::not_this_machine,
+        idn_web::httpc::not_this_machine,
     )
 }
 
@@ -738,10 +847,8 @@ fn public_host_with(
     let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
     let auth = rest.split(['/', '?', '#']).next().unwrap_or("");
     let auth = auth.rsplit_once('@').map_or(auth, |x| x.1);
-    let host = idn_open_protocol::web::split_host(auth)
-        .0
-        .trim_end_matches('.');
-    if host.is_empty() || idn_open_protocol::web::is_loopback_name(host) {
+    let host = idn_web::split_host(auth).0.trim_end_matches('.');
+    if host.is_empty() || idn_web::is_loopback_name(host) {
         return false;
     }
     // A port that isn't one (`host:x`): not read as public (fail closed; an empty port,
@@ -902,5 +1009,36 @@ mod tests {
         assert!(!inside(dir, dir));
         assert!(!inside(dir, Path::new("/etc/hostname")));
         assert!(!inside(dir, Path::new("v.mp4")), "relative: refused");
+    }
+
+    /// Two machines' files of one name coming in at once go to two files; an offer
+    /// resumed keeps its own, and the old attempt's end marks only itself (bug run
+    /// 2026-12).
+    #[test]
+    fn transfers_in_flight_keep_their_own_names_and_states() {
+        let tmp = idn_common::testing::TempDir::new("idn-media-inflight");
+        let m = Media::new(tmp.path().to_path_buf());
+        let peer = |n: &str| Peer {
+            fingerprint: format!("fp-{n}"),
+            name: n.into(),
+            kind: "app".into(),
+        };
+        let offer = |id: &str| FileInfo {
+            id: format!("{ID_PREFIX}{id}"),
+            name: "intro.mp4".into(),
+            size: 10,
+            version: "ab".repeat(32),
+        };
+        let a = m.on_push(&peer("a"), &offer("1-intro.mp4")).unwrap();
+        let b = m.on_push(&peer("b"), &offer("2-intro.mp4")).unwrap();
+        let files: Vec<String> = m.transfers().iter().map(|t| t.file.clone()).collect();
+        assert_eq!(files, ["intro (2).mp4", "intro.mp4"]);
+        // A's offer again (its link dropped and came back): its own name.
+        let a2 = m.on_push(&peer("a"), &offer("1-intro.mp4")).unwrap();
+        drop(a);
+        let t = m.transfers();
+        assert_eq!((t[0].file.as_str(), t[0].state.as_str()), ("intro.mp4", "receiving"));
+        assert_eq!(t[2].state, "failed: interrupted");
+        drop((a2, b));
     }
 }

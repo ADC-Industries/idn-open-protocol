@@ -25,6 +25,18 @@ impl Console {
             }
             (_, name, _) => name.unwrap_or("").to_owned(),
         };
+        // The strip's load error before the change: one it had already (another plugin's,
+        // or the strip stuck) isn't the added plugin's (bug run 2026-12: a plugin that
+        // loaded was taken out for it, with the other's error).
+        let mut now = self.settings();
+        let had = plugins::strip(&mut now, v).ok().and_then(|(_, chain)| {
+            self.shared
+                .plugins
+                .load_errors()
+                .into_iter()
+                .find(|e| e["strip"] == plugins::strip_name(chain))
+                .map(|e| e["error"].clone())
+        });
         let mut added = None;
         self.edit(false, |s| {
             let (list, chain) = plugins::strip(s, v)?;
@@ -72,14 +84,20 @@ impl Console {
             }
             Ok(())
         })?;
-        // Added but not loaded (not a plugin, or it failed): taken out again.
+        // Added but not loaded (not a plugin, or it failed): taken out again. (Not for a
+        // plugin of the strip set aside after a crash: that one is said with the errors,
+        // and the strip's others, this one too, still run; code review.)
         if let Some((chain, at, key)) = added
             && let Some(e) = self
                 .shared
                 .plugins
-                .errors()
+                .load_errors()
                 .iter()
-                .find(|e| e["strip"] == plugins::strip_name(chain) || e["strip"] == "host")
+                .find(|e| {
+                    e["strip"] == "host"
+                        || e["strip"] == plugins::strip_name(chain)
+                            && had.as_ref() != Some(&e["error"])
+                })
         {
             let e = e["error"].as_str().unwrap_or("").to_owned();
             // Only if it is still there (the chain may have changed in the seconds the

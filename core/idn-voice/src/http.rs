@@ -1,4 +1,4 @@
-//! The HTTP side: the page and its files, the WebSocket, logins, the administrators' API
+//! The HTTP side: the WebSocket, logins, the administrators' API
 //! (channels, settings, recordings) and the programs' (a dispatch system's, §V.10:
 //! presence, a message into a channel, a link that signs a user into the embedded
 //! console).
@@ -11,12 +11,12 @@ use crate::model::{
 use crate::{User, Voice};
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::web::{PasswordChecks, SameSite, Sessions, cookie, set_cookie};
+use idn_web::{PasswordChecks, SameSite, Sessions, cookie, set_cookie};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -30,7 +30,7 @@ mod handsets;
 const LOGIN_FOR: Duration = Duration::from_secs(12 * 3600);
 /// A console link (§V.10) works once, within this long.
 const LINK_FOR: Duration = Duration::from_secs(300);
-const COOKIE: &str = "idn_voice";
+const COOKIE: &str = idn_web::guard::VOICE.session();
 
 /// Voice's own logins (its page's sign-in) and console links.
 pub struct Logins {
@@ -41,7 +41,7 @@ pub struct Logins {
     links: Mutex<HashMap<String, (String, Instant)>>,
     /// Wrong passwords by address in the last minute (the Site Managers' own count: the
     /// check and the count in one step, deep bug run 2026-11-09).
-    pub(crate) fails: idn_open_protocol::web::Logins,
+    pub(crate) fails: idn_web::Logins,
 }
 
 impl Default for Logins {
@@ -84,7 +84,7 @@ impl Logins {
 
 /// A handset's credential given as `Authorization: Bearer idnv1.…` (§V.13).
 pub(crate) fn handset_bearer(headers: &HeaderMap) -> Option<&str> {
-    idn_open_protocol::web::bearer(headers).filter(|t| t.starts_with(crate::hub::CREDENTIAL_PREFIX))
+    idn_web::bearer(headers).filter(|t| t.starts_with(crate::hub::CREDENTIAL_PREFIX))
 }
 
 /// Whether a handset's secrets (its credential, an enrolment, a provisioned credential)
@@ -100,7 +100,7 @@ pub(crate) fn safe_for_handsets(v: &Voice, headers: &HeaderMap, peer: IpAddr, tl
 /// 2026-12-02: some answers believed `X-Forwarded-Proto` from anyone).
 pub(crate) fn came_by_https(v: &Voice, headers: &HeaderMap, peer: IpAddr, tls: bool) -> bool {
     let host = &v.hub.host;
-    idn_open_protocol::web::Headers::came_by_https(headers, peer, tls, |p| host.trusted_proxy(p))
+    idn_web::Headers::came_by_https(headers, peer, tls, |p| host.trusted_proxy(p))
 }
 
 /// Whether the request says it came by HTTPS, from anyone: only for what a "yes" can
@@ -109,7 +109,7 @@ pub(crate) fn came_by_https(v: &Voice, headers: &HeaderMap, peer: IpAddr, tls: b
 /// tunnel that isn't a trusted proxy (a Docker setup) the links said
 /// `http` and cookies lost `Secure` (bug run 2026-12-02).
 pub(crate) fn says_https(headers: &HeaderMap, peer: IpAddr, tls: bool) -> bool {
-    idn_open_protocol::web::Headers::came_by_https(headers, peer, tls, |_| true)
+    idn_web::Headers::came_by_https(headers, peer, tls, |_| true)
 }
 
 pub(crate) fn needs_https(v: &Voice) -> Response {
@@ -151,15 +151,6 @@ fn user_of(v: &Voice, headers: &HeaderMap) -> Option<User> {
     own.or_else(|| v.hub.host.session_user(headers))
 }
 
-/// The site user a request's `Authorization: Bearer` site token for Voice signs in
-/// ([`crate::Host::site_token`]), with the token. Another bearer (a handset's
-/// credential, the Site Manager's own API key, also an `idn1.` token) is not one.
-pub(crate) fn site_token_user(v: &Voice, headers: &HeaderMap) -> Option<(String, User)> {
-    let t = idn_open_protocol::web::bearer(headers).filter(|t| crate::is_site_token(t))?;
-    let u = v.hub.host.site_token(t)?;
-    Some((t.to_owned(), u))
-}
-
 /// A change asked for by the page itself or a program: the page's own header (another
 /// site's page can't send it without asking first, and isn't allowed to), or a bearer
 /// token. Voice's cookie is enough for nothing that changes something.
@@ -169,6 +160,88 @@ fn asked_here(h: &HeaderMap) -> bool {
 
 fn not_here() -> Response {
     denied("send the X-IDN-Voice header (the page does)")
+}
+
+/// Why a credential that is none of this site's is refused (the WebSocket's and the
+/// link's word).
+pub(crate) const NOT_OURS: &str = "not a credential of this site";
+
+/// What a credential turned out to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Credential {
+    /// A handset's (`idnv1.…`, §V.13.3).
+    Handset,
+    /// A Site Manager site token for Voice (an app's, `app:voice`).
+    SiteToken,
+    /// The site program's (the Site Manager's API key) or a person's, as the host takes a
+    /// Bearer.
+    Bearer,
+}
+
+impl Credential {
+    /// Whether it crosses HTTPS only (a handset's credential, a site token: secrets that
+    /// can be replayed, §V.13.2).
+    pub(crate) fn needs_https(self) -> bool {
+        self != Credential::Bearer
+    }
+}
+
+/// Who `credential` is, one rule for the WebSocket's Bearer and the link's `auth` (§V.13.3,
+/// §V.14): a handset's session; a site token's site user, checked again while the session
+/// lasts; else the site program or a person, as the host takes the Bearer. `Err`: why it
+/// is refused.
+pub(crate) fn identify(v: &Voice, credential: &str) -> Result<(Credential, Who), &'static str> {
+    if credential.starts_with(crate::hub::CREDENTIAL_PREFIX) {
+        return v
+            .hub
+            .handset_by_credential(credential)
+            .map(|h| (Credential::Handset, v.hub.handset_who(&h)))
+            .ok_or("not an enrolled handset (revoked, or enrolled again)");
+    }
+    // (The Site Manager's API key has a site token's form too: a Bearer, below.)
+    if crate::is_site_token(credential)
+        && let Some(u) = v.hub.host.site_token(credential)
+    {
+        let who = Who {
+            site_token: Some(crate::hub::SiteToken(credential.to_owned())),
+            ..who_of(&u)
+        };
+        return Ok((Credential::SiteToken, who));
+    }
+    let bearer = HeaderValue::from_str(&format!("Bearer {credential}"))
+        .ok()
+        .filter(|_| !credential.is_empty())
+        .ok_or(NOT_OURS)?;
+    let mut h = HeaderMap::new();
+    h.insert(header::AUTHORIZATION, bearer);
+    let u = v.hub.host.session_user(&h).ok_or(NOT_OURS)?;
+    Ok((Credential::Bearer, signed_in(v, &u, &h)))
+}
+
+/// A signed-in browser's user ([`user_of`]) as [`signed_in`] makes it, asked off the
+/// runtime that carries everyone's sound (the store, the host's users: a round trip on
+/// Postgres), as a Bearer's is (bug run 2026-12).
+async fn signed_in_off_runtime(v: &Voice, headers: &HeaderMap) -> Option<Who> {
+    let (v, h) = (v.clone(), headers.clone());
+    tokio::task::spawn_blocking(move || user_of(&v, &h).map(|u| signed_in(&v, &u, &h)))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// A person or the site program signed in, as `headers` say: the program by its
+/// credential is not followed as a site account (`api`), its key is asked about again
+/// instead; a person's password stamp now, so the session ends when the password changes.
+pub(crate) fn signed_in(v: &Voice, u: &User, headers: &HeaderMap) -> Who {
+    let api = v.hub.host.is_program(headers);
+    Who {
+        api,
+        program_key: idn_web::bearer(headers)
+            .filter(|_| api)
+            .map(|k| crate::hub::SiteToken(k.to_owned())),
+        password_stamp: v.hub.host.password_stamp(&u.name),
+        ..who_of(u)
+    }
 }
 
 pub(crate) fn who_of(u: &User) -> Who {
@@ -184,8 +257,8 @@ pub(crate) fn who_of(u: &User) -> Who {
 
 // The one error format and the refusals layer: idn-open-protocol's, shared by every
 // axum server.
-pub(crate) use idn_open_protocol::web::axum::err;
-pub use idn_open_protocol::web::axum::json_errors;
+pub(crate) use idn_web::axum::err;
+pub use idn_web::axum::json_errors;
 
 fn denied(why: &str) -> Response {
     err(StatusCode::FORBIDDEN, why)
@@ -244,6 +317,20 @@ async fn ws(
     up: WebSocketUpgrade,
 ) -> Response {
     let peer_ip = peer.ip();
+    let bearer = idn_web::bearer(&headers);
+    // Who a Bearer is, asked off the runtime that carries everyone's sound (the store, the
+    // host's users: a round trip on Postgres), as the link asks it (bug run 2026-12).
+    let identified = match bearer {
+        Some(t) if q.feed.is_none() => {
+            let (v, t) = (v.clone(), t.to_owned());
+            Some(
+                tokio::task::spawn_blocking(move || identify(&v, &t))
+                    .await
+                    .unwrap_or(Err(NOT_OURS)),
+            )
+        }
+        _ => None,
+    };
     let who = if let Some(t) = q.feed.as_deref() {
         match v.feeds.channel_of(t) {
             Some((c, name, program)) => Who {
@@ -257,51 +344,34 @@ async fn ws(
             },
             None => return denied("not a feed of this server"),
         }
-    } else if let Some(t) = handset_bearer(&headers) {
-        // A handset (§V.13): an app, not a page, so no Origin to check; never over plain
-        // HTTP on the network (its credential in the clear).
+    } else if let Some(Ok((_, who))) =
+        identified.filter(|r| r.as_ref().is_ok_and(|(kind, _)| kind.needs_https()))
+    {
+        // A handset (§V.13), or a Site Manager site token for Voice (an app's,
+        // `app:voice`), who it is as the link takes it: an app, not a page (a browser
+        // can't set this header on a WebSocket), so no Origin to check; never over plain
+        // HTTP on the network (a secret in the clear, replayable).
         if !safe_for_handsets(&v, &headers, peer_ip, tls.is_some()) {
             return needs_https(&v);
         }
-        match v.hub.handset_by_credential(t) {
-            Some(h) => v.hub.handset_who(&h),
-            None => {
-                return err(
-                    StatusCode::UNAUTHORIZED,
-                    "not an enrolled handset (revoked, or enrolled again)",
-                );
-            }
-        }
-    } else if let Some((t, u)) = site_token_user(&v, &headers) {
-        // A Site Manager site token for Voice (an app's, `app:voice`): that site user,
-        // checked again while the session lasts. An app, not a page: a browser can't set
-        // this header on a WebSocket, so no Origin to check. As a handset's credential:
-        // never over plain HTTP on the network (a token in the clear, replayable).
-        if !safe_for_handsets(&v, &headers, peer_ip, tls.is_some()) {
-            return needs_https(&v);
-        }
-        Who {
-            site_token: Some(crate::hub::SiteToken(t)),
-            ..who_of(&u)
-        }
-    } else if let Some(u) = user_of(&v, &headers) {
+        who
+    } else if bearer.is_some_and(|t| t.starts_with(crate::hub::CREDENTIAL_PREFIX)) {
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "not an enrolled handset (revoked, or enrolled again)",
+        );
+    } else if let Some(who) = signed_in_off_runtime(&v, &headers).await {
         // A signed-in browser's socket only from this server's own page (another site's
         // page would otherwise talk and listen as the user).
-        if !idn_open_protocol::web::same_origin(&headers) {
+        if !idn_web::same_origin(&headers) {
             return denied("a page of another site");
         }
-        // (The site's program by its credential: not followed as a site account.) Its
-        // password's stamp now, so the session ends when the password changes.
-        Who {
-            api: v.hub.host.is_program(&headers),
-            password_stamp: v.hub.host.password_stamp(&u.name),
-            ..who_of(&u)
-        }
+        who
     } else if let Some(g) = q.guest.as_deref().map(str::trim).filter(|g| valid_name(g)) {
         // Counted by the client's own address (behind the Site Manager's tunnel every
         // client is the tunnel's), against the site's guest limits.
         let host = v.hub.host.clone();
-        let from = idn_open_protocol::web::client_ip(&headers, peer_ip, |p| host.trusted_proxy(p));
+        let from = idn_web::client_ip(&headers, peer_ip, |p| host.trusted_proxy(p));
         Who {
             name: format!("{g} (guest)"),
             user: false,
@@ -319,7 +389,7 @@ async fn ws(
     // everyone's joins back (bug run S).
     let mut who = who;
     let host = v.hub.host.clone();
-    who.client = Some(idn_open_protocol::web::client_ip(&headers, peer_ip, |p| {
+    who.client = Some(idn_web::client_ip(&headers, peer_ip, |p| {
         host.trusted_proxy(p)
     }));
     let resume = q.resume.filter(|_| who.handset.is_some());
@@ -340,6 +410,7 @@ async fn login(
     State(v): State<Voice>,
     headers: HeaderMap,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    tls: Option<axum::Extension<OverTls>>,
     Json(b): Json<LoginBody>,
 ) -> Response {
     if !asked_here(&headers) {
@@ -348,7 +419,7 @@ async fn login(
     // The client's own address (behind the Site Manager's tunnel every client is the
     // tunnel's: one wrong password then locked everyone out).
     let host = v.hub.host.clone();
-    let ip = idn_open_protocol::web::client_ip(&headers, peer.ip(), |p| host.trusted_proxy(p));
+    let ip = idn_web::client_ip(&headers, peer.ip(), |p| host.trusted_proxy(p));
     // Counted here per address, and by the host's own limits (per name too).
     let (name, pw) = (b.user.clone(), b.password.clone());
     let check = async move {
@@ -374,10 +445,16 @@ async fn login(
     v.hub
         .host
         .audit(&u.name, "voice.login", json!({"address": ip.to_string()}));
+    // Secure over HTTPS: else the browser sent it over plain HTTP to the same host too
+    // (any port). Over plain HTTP (a plant's network) it stays as it was (bug run 2026-12).
+    let https = says_https(&headers, peer.ip(), tls.is_some());
     (
         [(
             header::SET_COOKIE,
-            set_cookie(COOKIE, &t).max_age(LOGIN_FOR).to_string(),
+            set_cookie(COOKIE, &t)
+                .max_age(LOGIN_FOR)
+                .secure(https)
+                .to_string(),
         )],
         Json(json!({"name": u.name, "admin": u.admin})),
     )
@@ -540,6 +617,17 @@ async fn channel_put(
     if let Some(why) = channel_name_error(&name) {
         return bad(why);
     }
+    // A new password hashed first (it takes a while), then the channels read and the
+    // channel written as one edit: two at once lost one (bug run 2026-12).
+    let new_hash = if b.access == "password" && !b.password.is_empty() {
+        match idn_web::hash_password(&b.password) {
+            Ok(h) => Some(h),
+            Err(e) => return bad(e),
+        }
+    } else {
+        None
+    };
+    let _edit = v.hub.edits.lock_ok();
     let existing = v.hub.channels();
     if existing
         .iter()
@@ -578,16 +666,9 @@ async fn channel_put(
                 Access::Password { hash } => Some(hash.clone()),
                 _ => None,
             });
-            let hash = if b.password.is_empty() {
-                match keep {
-                    Some(h) => h,
-                    None => return bad("a password channel needs a password"),
-                }
-            } else {
-                match idn_open_protocol::web::hash_password(&b.password) {
-                    Ok(h) => h,
-                    Err(e) => return bad(e),
-                }
+            let hash = match new_hash.or(keep) {
+                Some(h) => h,
+                None => return bad("a password channel needs a password"),
             };
             Access::Password { hash }
         }
@@ -655,7 +736,7 @@ async fn channel_put(
                 },
                 c.public(),
             );
-            v.feeds.sync(&v.hub.channels());
+            v.feeds.sync(|| v.hub.channels());
             Json(c.public()).into_response()
         }
         Err(e) => bad(e),
@@ -679,7 +760,7 @@ async fn channel_remove(
             v.hub
                 .host
                 .audit(&who.name, "voice.channel.remove", json!({"id": id}));
-            v.feeds.sync(&v.hub.channels());
+            v.feeds.sync(|| v.hub.channels());
             Json(json!({})).into_response()
         }
         Ok(false) => err(StatusCode::NOT_FOUND, "no such channel"),
@@ -722,6 +803,8 @@ async fn settings_put(
     let Some(given) = body.as_object() else {
         return bad("the settings: an object");
     };
+    // Read, changed and written as one edit: two at once lost one (bug run 2026-12).
+    let _edit = v.hub.edits.lock_ok();
     let mut now = json!(v.hub.settings());
     for (k, x) in given {
         // (A misspelt setting was taken without a word, and nothing changed.)
@@ -920,7 +1003,7 @@ mod error_format_tests {
     use super::*;
 
     /// The framework's plain-text refusals become the one JSON error format; JSON
-    /// answers, successes and other headers are left as they are (lab 609(e)).
+    /// answers, successes and other headers are left as they are (a lab check).
     #[test]
     fn framework_refusals_are_json() {
         let rt = tokio::runtime::Builder::new_current_thread()

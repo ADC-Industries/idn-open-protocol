@@ -2,6 +2,7 @@
 
 use super::*;
 
+mod cost;
 mod latency;
 mod play;
 mod ring;
@@ -32,11 +33,13 @@ fn rig(latency_ms: u32) -> (Shared, Inner, LaneConfig, Mutex<LaneStats>) {
         cb_mono: Arc::new(AtomicI64::new(0)),
         out_delay_ns: Arc::new(AtomicI64::new(0)),
         through: false,
+        site_paced: Arc::new(AtomicBool::new(false)),
         ending: AtomicBool::new(false),
         sync: Arc::default(),
         sync_id: 1,
         start_ns: AtomicI64::new(0),
         pushed_mono: AtomicI64::new(0),
+        cost: CostMeter::default(),
     };
     let inner = Inner {
         rate: None,
@@ -52,6 +55,7 @@ fn rig(latency_ms: u32) -> (Shared, Inner, LaneConfig, Mutex<LaneStats>) {
         margin_at: None,
         margin_floor: 0.0,
         timed: false,
+        paced: false,
         too_old: None,
         age_floor: 0.0,
         late_sum: 0.0,
@@ -64,6 +68,7 @@ fn rig(latency_ms: u32) -> (Shared, Inner, LaneConfig, Mutex<LaneStats>) {
         quiet_looked: None,
         fresh_buf: Vec::new(),
         mapped: Vec::new(),
+        scratch: PushScratch::default(),
         cut_asked: false,
         watch: Watch::new(),
         fade_left: None,
@@ -82,6 +87,7 @@ fn rig(latency_ms: u32) -> (Shared, Inner, LaneConfig, Mutex<LaneStats>) {
         settled_from: None,
         published: (None, 0.0),
         group_ms: 0.0,
+        cost_window: CostWindow::default(),
     };
     (shared, inner, cfg, Mutex::new(LaneStats::default()))
 }
@@ -97,6 +103,8 @@ fn play_steadily(
     jitter_100us: u64,
     dev_block: usize,
 ) -> (u64, f64, f64, f64) {
+    // (A lane playing in real time: one such test at a time; bug run 2026-12.)
+    let _turn = REAL_TIME.lock_ok();
     let (shared, mut inner, cfg, stats) = rig(target_ms);
     let start = Instant::now();
     let (mut next_push, mut next_pull) = (start, start);
@@ -199,4 +207,57 @@ fn planar_mixing_matches_interleaved() {
             }
         }
     }
+}
+
+/// A lane's lock in words (`LaneStats::lock_state`): locked with what was adjusted, else the
+/// drift corrected (the calm drift when measured, else the correction in use), and why
+/// passing through last stopped.
+#[test]
+fn a_lanes_lock_in_plain_words() {
+    let through = LaneStats {
+        through: true,
+        through_fixed_ms: 2.6,
+        calm_drift_ppm: 3.2,
+        through_ended: "pause",
+        ..Default::default()
+    };
+    let l = through.lock_state();
+    assert_eq!(l.state(), "locked");
+    assert_eq!(l.detail(), "passing through untouched; 3 ms adjusted");
+    assert_eq!(l.why_stopped(), "the source paused");
+    let calm = LaneStats {
+        calm_drift_ppm: -12.4,
+        correction_ppm: 40.0,
+        through_ended: "drift",
+        ..Default::default()
+    };
+    assert_eq!(calm.lock_state().state(), "correcting -12 ppm");
+    assert_eq!(calm.lock_state().why_stopped(), "the clocks drifted");
+    let now = LaneStats {
+        correction_ppm: 4.26,
+        ..Default::default()
+    };
+    assert_eq!(now.lock_state().state(), "correcting 4.3 ppm");
+    assert_eq!(now.lock_state().why_stopped(), "");
+    assert_eq!(LaneStats::default().lock_state().state(), "correcting 0.0 ppm");
+    let tiny = LaneStats {
+        correction_ppm: -0.01,
+        ..Default::default()
+    };
+    assert_eq!(tiny.lock_state().state(), "correcting 0.0 ppm");
+    for (name, words) in [
+        ("jump", "a jump in time"),
+        ("measure", "the site clock came or went"),
+        ("other", ""),
+    ] {
+        let l = LaneLock {
+            ended: LaneLock::ended_name(name),
+            ..Default::default()
+        };
+        assert_eq!(l.why_stopped(), words);
+    }
+    let j = through.lock_state().json();
+    assert_eq!(j["state"], "locked");
+    assert_eq!(j["why_stopped"], "the source paused");
+    assert!(LaneStats::default().lock_state().json()["why_stopped"].is_null());
 }

@@ -18,7 +18,7 @@
 //! request's, a join code's) is its `ref`: `id` is always the journal's.
 
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::web::problems::LogForward;
+use idn_web::problems::LogForward;
 use serde_json::Value;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
@@ -30,8 +30,13 @@ pub(crate) const STREAM_EVENTS: idn_store::Table<u64, [u8]> =
 /// The journal's own values: `stream_id` (a new one in every snapshot and restore, so a
 /// restored Site Manager is told apart from the one before).
 pub(crate) const STREAM_META: idn_store::Table<str, str> = idn_store::Table::new("stream_meta");
-/// Counters; the journal's newest number is `stream_events`.
-const COUNTS: idn_store::Table<str, u64> = idn_store::Table::new("counts");
+/// The site store's counters (the one declaration: the link's inbox, queue and dead
+/// letters count here too); the journal's newest number is [`EVENTS_COUNT`].
+pub(crate) const COUNTS: idn_store::Table<str, u64> = idn_store::Table::new("counts");
+/// The journal's counter in [`COUNTS`]: its newest event's number.
+pub(crate) const EVENTS_COUNT: &str = "stream_events";
+/// The broker topic each event is published on as it is kept (§SM.6.2).
+pub(crate) const EVENTS_TOPIC: &str = idn_mqtt::topic::SITE_EVENTS;
 
 /// Journal events kept by default (`IDN_EVENTS_KEPT`).
 pub const KEPT_DEFAULT: u64 = 100_000;
@@ -102,7 +107,7 @@ impl Journal {
             w.create_table(STREAM_META)?;
             w.create_table(COUNTS)
         })?;
-        let last = store.read(|r| Ok(r.get(COUNTS, "stream_events")?.unwrap_or(0)))?;
+        let last = store.read(|r| Ok(r.get(COUNTS, EVENTS_COUNT)?.unwrap_or(0)))?;
         Ok(Journal(Arc::new(Inner {
             store: store.clone(),
             newest: tokio::sync::watch::Sender::new(last),
@@ -146,7 +151,7 @@ impl Journal {
     /// A typed event (`event`, `level`, `text` and its fields): into the journal, and
     /// offered to the site's log (rate-limited, [`LogForward`]). The event as kept.
     pub fn emit(&self, name: &str, level: &str, text: &str, fields: Value) -> Value {
-        let ev = idn_open_protocol::web::problems::event(name, level, text, fields);
+        let ev = idn_web::problems::event(name, level, text, fields);
         self.0.log.offer(&ev);
         self.add(ev)
     }
@@ -164,8 +169,8 @@ impl Journal {
         let mut ev = complete(ev);
         let kept = self.0.kept;
         let r = self.0.store.write(|w| {
-            let n = w.get(COUNTS, "stream_events")?.unwrap_or(0) + 1;
-            w.insert(COUNTS, "stream_events", &n)?;
+            let n = w.get(COUNTS, EVENTS_COUNT)?.unwrap_or(0) + 1;
+            w.insert(COUNTS, EVENTS_COUNT, &n)?;
             ev["n"] = n.into();
             let bytes = serde_json::to_vec(&ev).map_err(idn_common::err::other)?;
             w.insert(STREAM_EVENTS, &n, bytes.as_slice())?;
@@ -181,7 +186,7 @@ impl Journal {
         }
         if let Some(b) = self.0.broker.lock_ok().as_ref() {
             let _ = b.publish(&idn_mqtt::Msg::new(
-                "idn/site/events",
+                EVENTS_TOPIC,
                 serde_json::to_vec(&ev).unwrap_or_default(),
                 1,
                 false,

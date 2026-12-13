@@ -61,6 +61,13 @@ test-group = 'real-time'
 filter = '(package(idn-cli) & binary(all) & test(/^(api_output|send_recv|hx_loopback)::/)) | (package(idn-asio) & binary(driver))'
 test-group = 'net-timing'
 
+# A file transfer resumed over two channels, each waiting 10 s to see the other in its
+# directory: under the full release run that wait ran out once (2026-12-09), passing alone
+# in 1 s (6 of 6).
+[[profile.default.overrides]]
+filter = 'package(idn-open-protocol) & binary(all) & test(/^channel::files_resume_after_an_interruption/)'
+test-group = 'net-timing'
+
 # The Node's routed-lane test plays 7 s in real time (2 ms blocks): beside a heavy build or
 # tests it heard a start missing (2026-11-19), passing alone. With the real-time ones.
 [[profile.default.overrides]]

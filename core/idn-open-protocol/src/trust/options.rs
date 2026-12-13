@@ -53,7 +53,7 @@ impl OptionsStore for OptionsFile {
     }
 
     fn save(&self, doc: &SiteOptions) -> io::Result<()> {
-        super::pki::write_private(&self.0, doc.to_xml().as_bytes())
+        idn_common::fsutil::write_private(&self.0, doc.to_xml().as_bytes())
     }
 }
 
@@ -108,6 +108,7 @@ const KEYS: &[(&str, &str)] = &[
     ("gateway.video_mbps", "number"),
     ("gateway.audio_kbps", "number"),
     ("gateway.keyframe_s", "number"),
+    ("gateway.cut_stops", "bool"),
     ("listing.enabled", "bool"),
     // The site's sample rate (node::rate; a machine's own setting wins).
     ("audio.rate", "44100|48000|96000"),

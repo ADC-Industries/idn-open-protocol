@@ -178,6 +178,43 @@ fn inserts_before_or_after_the_processing() {
     assert!((pre - -12.0).abs() < 1.0, "before: {pre}");
 }
 
+/// The insert point switched (§M.28): no block goes through the processing twice or
+/// without it. A plugin doubling the level and a compressor's 6 dB of makeup (under its
+/// threshold) come out at one level every block, before or after (bug run 2026-12: the
+/// block after a switch came out 6 dB over, or 6 dB under).
+#[test]
+fn switching_the_insert_point_processes_every_block_once() {
+    let mut d = Desk::new(1);
+    let mut s = plain(&d);
+    let c = &mut s.channels[0];
+    c.comp.on = true;
+    (c.comp.threshold, c.comp.makeup) = (0.0, 6.0);
+    d.set(s.clone(), false);
+    let _ = d.set_plugins(
+        Some(Arc::new(Fake::default())),
+        BTreeMap::from([(channel_chain(0), 0)]),
+    );
+    let tone = |b: usize| vec![sine(500.0, 0.1, b * BLOCK)];
+    let mut out = vec![vec![0.0; BLOCK]; OUTPUTS];
+    let mut b = 0;
+    for _ in 0..100 {
+        d.process(&tone(b), &mut out);
+        b += 1;
+    }
+    let steady = peak(&out[0]);
+    assert!((steady - 0.4).abs() < 0.03, "{steady}");
+    for point in [InsertPoint::Pre, InsertPoint::Post] {
+        s.channels[0].insert_point = point;
+        d.set(s.clone(), false);
+        for k in 0..10 {
+            d.process(&tone(b), &mut out);
+            b += 1;
+            let p = peak(&out[0]);
+            assert!((p - steady).abs() < 0.03, "{point:?}, block {k}: {p}");
+        }
+    }
+}
+
 /// The round trip (§M.28.2): output 1 looped back to input 2 through 500 samples of
 /// delay (and a block, as the loop runs) measures that; with nothing coming back, it gives up; a noisy input, too.
 #[test]
@@ -225,4 +262,244 @@ fn the_round_trip_is_measured_through_a_loop() {
     let mut d = Desk::new(2);
     assert!(d.start_round_trip(0, 1).is_err());
     assert!(d.start_round_trip(1, 999).is_err());
+}
+
+/// A second round trip asked for while one runs is refused (bug run 2026-12: it took the
+/// first's place, and both callers got its result); once the first ends, it may start.
+#[test]
+fn a_second_round_trip_waits_for_the_first() {
+    let mut d = Desk::new(2);
+    d.start_round_trip(1, 2).unwrap();
+    assert!(d.start_round_trip(2, 1).is_err());
+    assert!(matches!(
+        d.round_trip(),
+        RoundTrip::Asked {
+            output: 0,
+            input: 1,
+            ..
+        }
+    ));
+    let mut out = vec![vec![0.0; BLOCK]; OUTPUTS];
+    for _ in 0..(3.0 * rate()) as usize / BLOCK {
+        d.process(&[vec![0.0; BLOCK], vec![0.0; BLOCK]], &mut out);
+        if !d.round_trip_active() {
+            break;
+        }
+    }
+    assert!(matches!(d.round_trip(), RoundTrip::Failed(_)));
+    assert!(d.start_round_trip(2, 1).is_ok());
+}
+
+/// The last block's plugin results waited for with the desk let go (code review): the same
+/// sound, sample for sample, as a block that waits for them itself.
+#[test]
+fn results_waited_for_with_the_desk_let_go_sound_the_same() {
+    let make = || {
+        let mut d = Desk::new(2);
+        let s = plain(&d);
+        d.set(s, false);
+        let fake = Arc::new(Fake {
+            latency: 10,
+            ..Default::default()
+        });
+        let _ = d.set_plugins(Some(fake), BTreeMap::from([(channel_chain(0), 10)]));
+        d
+    };
+    let (mut here, mut ahead) = (make(), make());
+    let mut o1 = vec![vec![0.0; BLOCK]; OUTPUTS];
+    let mut o2 = vec![vec![0.0; BLOCK]; OUTPUTS];
+    for b in 0..20 {
+        let x = vec![sine(440.0, 0.5, b * BLOCK), sine(330.0, 0.25, b * BLOCK)];
+        here.process(&x, &mut o1);
+        let fetched = ahead.plugin_ask().map(PluginAsk::wait);
+        assert_eq!(
+            fetched.is_some(),
+            b > 0,
+            "a block with the host from the second on"
+        );
+        let fetched = fetched.map(|(f, host)| {
+            ahead.give_back(host);
+            f
+        });
+        ahead.process_fetched(&x, &mut o2, fetched);
+        assert_eq!(o1, o2, "block {b}");
+    }
+    assert!(peak(&o1[0]) > 0.1, "sound through the plugin");
+}
+
+/// Each block's plugin results, done with, go back to the host to be filled again, not
+/// freed on the clock thread with the desk's lock held (bug run 2026-12).
+#[test]
+fn plugin_results_go_back_to_the_host() {
+    let mut d = Desk::new(1);
+    let fake = Arc::new(Fake::default());
+    let _ = d.set_plugins(Some(fake.clone()), BTreeMap::from([(channel_chain(0), 0)]));
+    let _ = run(&mut d, 10, |b| vec![sine(440.0, 0.5, b * BLOCK)]);
+    // Results for every block from the second on, each handed back.
+    let recycled = fake.recycled.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(recycled, 9);
+}
+
+/// The chains' blocks to the plugins, and the list of those expected back, have their room
+/// made with the chains set: the clock thread grows neither at a chain's first block (bug
+/// run 2026-12).
+#[test]
+fn room_for_the_chains_blocks_is_made_with_the_chains() {
+    let mut d = Desk::new(4);
+    let chains = BTreeMap::from([(channel_chain(0), 0), (channel_chain(1), 0), (MAIN_CHAIN, 0)]);
+    let _ = d.set_plugins(Some(Arc::new(Fake::default())), chains);
+    assert!(d.outgoing.len() >= 3, "{}", d.outgoing.len());
+    assert!(d.outgoing.iter().all(|c| c.data.capacity() >= 2 * BLOCK));
+    assert!(d.expect.capacity() >= 3);
+    let (outgoing, expect) = (d.outgoing.as_ptr(), d.expect.as_ptr());
+    let data: Vec<_> = d.outgoing.iter().map(|c| c.data.as_ptr()).collect();
+    let _ = run(&mut d, 3, |b| vec![sine(440.0, 0.5, b * BLOCK); 4]);
+    assert_eq!(d.outgoing.as_ptr(), outgoing);
+    assert_eq!(d.expect.as_ptr(), expect);
+    let now: Vec<_> = d.outgoing.iter().map(|c| c.data.as_ptr()).collect();
+    assert_eq!(now, data);
+}
+
+/// A plugin change while the clock thread waits on the host (code review): the results of
+/// the host let go of aren't used, and that host is kept by the desk (its last drop, which
+/// stops its process, isn't on the clock thread) until the next change hands it back.
+#[test]
+fn a_host_let_go_of_during_the_wait_is_handed_back_later() {
+    let mut d = Desk::new(2);
+    let s = plain(&d);
+    d.set(s, false);
+    let first: Arc<dyn Inserts> = Arc::new(Fake::default());
+    let chains = || BTreeMap::from([(channel_chain(0), 0)]);
+    let _ = d.set_plugins(Some(first.clone()), chains());
+    let mut out = vec![vec![0.0; BLOCK]; OUTPUTS];
+    let x = vec![sine(440.0, 0.5, 0), sine(440.0, 0.5, 0)];
+    d.process(&x, &mut out);
+    let (fetched, host) = d.plugin_ask().expect("a block with the host").wait();
+    // A plugin change meanwhile.
+    let second: Arc<dyn Inserts> = Arc::new(Fake::default());
+    let old = d.set_plugins(Some(second.clone()), chains());
+    drop(old);
+    d.give_back(host);
+    assert_eq!(Arc::strong_count(&first), 2, "kept by the desk");
+    // Not the new host's results: the block asks the new host (which has none: dry).
+    d.process_fetched(&x, &mut out, Some(fetched));
+    assert_eq!(
+        d.meters().channel_late[0],
+        1,
+        "{:?}",
+        d.meters().channel_late
+    );
+    let old = d.set_plugins(Some(second), chains());
+    assert_eq!(Arc::strong_count(&first), 2, "in the hosts handed back");
+    drop(old);
+    assert_eq!(Arc::strong_count(&first), 1);
+}
+
+/// A settings change with its parts made with the desk let go (code review): the same
+/// sound, sample for sample, as one made under the lock, through changes of an FX bus's
+/// effect (a unit made only for a new kind) and of the IEM flow's channels.
+#[test]
+fn a_change_made_ahead_sounds_the_same() {
+    use crate::fx::EffectKind;
+    let (mut here, mut ahead) = (Desk::new(2), Desk::new(2));
+    let mut s = here.settings().clone();
+    s.channels[0].fx_sends[0] = SendTo {
+        on: true,
+        level: 0.0,
+        ..Default::default()
+    };
+    here.set(s.clone(), false);
+    ahead.set(s.clone(), false);
+    let mut o1 = vec![vec![0.0; BLOCK]; OUTPUTS];
+    let mut o2 = vec![vec![0.0; BLOCK]; OUTPUTS];
+    let kinds = [EffectKind::Reverb, EffectKind::Delay, EffectKind::Chorus];
+    for (round, kind) in kinds.into_iter().enumerate() {
+        s.fx[0].effect.kind = kind;
+        s.channels[0].iem = round == 1;
+        let (n, outputs) = ahead.shape();
+        let norm = s.clone().normalised(n, outputs);
+        let (nr, fx) = (ahead.denoisers_needed(&norm), ahead.fx_needed(&norm));
+        let made = Prepared::make(&norm, outputs, nr, fx);
+        assert_eq!(
+            made.fx.len(),
+            usize::from(round > 0),
+            "a unit for a new kind only"
+        );
+        let old = ahead.set_normalised_with(norm, false, made);
+        drop(old);
+        here.set(s.clone(), false);
+        assert_eq!(here.iem_channels(), ahead.iem_channels());
+        for b in 0..50 {
+            let x = vec![sine(440.0, 0.5, b * BLOCK), vec![0.0; BLOCK]];
+            here.process(&x, &mut o1);
+            ahead.process(&x, &mut o2);
+            assert_eq!(o1, o2, "round {round}, block {b}");
+        }
+    }
+    assert!(peak(&o1[0]) > 0.0);
+}
+
+/// Plugins on the channels taken off, then put on again minutes later: the channels'
+/// line-up delays start silent, not with the sound from when they last ran (bug run
+/// 2026-12: every channel without the plugin played its old sound first).
+#[test]
+fn channel_inserts_back_again_replay_nothing_old() {
+    let mut d = Desk::new(2);
+    let s = plain(&d);
+    d.set(s, false);
+    let chains = || BTreeMap::from([(channel_chain(0), 10)]);
+    let fake = || {
+        Arc::new(Fake {
+            latency: 10,
+            ..Default::default()
+        })
+    };
+    let _ = d.set_plugins(Some(fake()), chains());
+    let tone = |b: usize| vec![sine(440.0, 0.5, b * BLOCK), sine(330.0, 0.5, b * BLOCK)];
+    assert!(peak(&run(&mut d, 20, tone)[0]) > 0.1);
+    let _ = d.set_plugins(None, BTreeMap::new());
+    let silence = |_: usize| vec![vec![0.0; BLOCK]; 2];
+    assert!(peak(&run(&mut d, 100, silence)[0]) < 1e-4);
+    let _ = d.set_plugins(Some(fake()), chains());
+    let mut out = vec![vec![0.0; BLOCK]; OUTPUTS];
+    for b in 0..4 {
+        d.process(&silence(b), &mut out);
+        assert!(peak(&out[0]) < 1e-4, "block {b}: {:?}", &out[0][..16]);
+    }
+}
+
+/// A bus stage's plugins taken off, then put on again: its buses' last block and delay
+/// lines start silent, not with the sound from when the stage last ran (bug run 2026-12).
+#[test]
+fn bus_inserts_back_again_replay_nothing_old() {
+    let mut d = Desk::new(1);
+    let mut s = plain(&d);
+    s.channels[0].sends[0] = SendTo {
+        on: true,
+        level: 0.0,
+        ..Default::default()
+    };
+    d.set(s, false);
+    let chains = || BTreeMap::from([(MAIN_CHAIN, 10)]);
+    let fake = || {
+        Arc::new(Fake {
+            latency: 10,
+            ..Default::default()
+        })
+    };
+    let _ = d.set_plugins(Some(fake()), chains());
+    let tone = |b: usize| vec![sine(440.0, 0.5, b * BLOCK)];
+    let out = run(&mut d, 20, tone);
+    assert!(peak(&out[0]) > 0.1 && peak(&out[2]) > 0.1);
+    let _ = d.set_plugins(None, BTreeMap::new());
+    let silence = |_: usize| vec![vec![0.0; BLOCK]];
+    let out = run(&mut d, 100, silence);
+    assert!(peak(&out[0]) < 1e-4 && peak(&out[2]) < 1e-4);
+    let _ = d.set_plugins(Some(fake()), chains());
+    let mut out = vec![vec![0.0; BLOCK]; OUTPUTS];
+    for b in 0..4 {
+        d.process(&silence(b), &mut out);
+        assert!(peak(&out[0]) < 1e-4, "main, block {b}: {:?}", &out[0][..16]);
+        assert!(peak(&out[2]) < 1e-4, "aux 1, block {b}: {:?}", &out[2][..16]);
+    }
 }

@@ -1,82 +1,28 @@
-//! Each program's web guard, checked across the workspace's sources against one table
-//! ([`GUARDS`], drift audit 2026-12-08 item 2.4): its token audience (the engine name a
-//! `TokenCheck` is made for, one of [`ENGINES`]), the header a change must carry and its
-//! session cookie. A program that renames one of them, or a new `X-IDN-…` header that
-//! isn't listed, fails here. (The table is what a shared `web` engine list would hold;
-//! until there is one, this test keeps the copies in step.)
+//! Each program's web guard (`web::guard`, code review 2026-12), checked
+//! across the workspace's sources: what is still written out (in tests mostly) must be
+//! its program's row: the token audience a `TokenCheck` is made for (one of [`ENGINES`]),
+//! the header a change must carry and the session cookie. A new `X-IDN-…` header that
+//! isn't listed fails here too.
 
 use super::{ENGINES, engine_ok};
+use crate::access::guard::{self, Guard};
 use std::path::{Path, PathBuf};
 
-/// One program's guard.
-struct Guard {
-    /// The token audience (`None`: not an engine tokens are made for).
-    engine: Option<&'static str>,
-    /// The header a change over HTTP must carry.
-    header: &'static str,
-    /// Its session cookie (`None`: none).
-    cookie: Option<&'static str>,
-    /// Its sources (from the workspace's root): what is made there must be this row's.
-    dirs: &'static [&'static str],
-}
-
-/// Every program's guard. (The desk's engine is `desk`, its header and cookie still say
-/// mixer; the Site Manager checks the Node's header.)
-const GUARDS: &[Guard] = &[
-    Guard {
-        engine: Some("desk"),
-        header: "X-IDN-Mixer",
-        cookie: Some("idn_mixer"),
-        dirs: &["media/idn-mixer/src"],
-    },
-    Guard {
-        engine: Some("switcher"),
-        header: "X-IDN-Switcher",
-        cookie: Some("idn_switcher"),
-        dirs: &["media/idn-switcher/src"],
-    },
-    Guard {
-        engine: Some("display"),
-        header: "X-IDN-Display",
-        cookie: Some("idn_display"),
-        dirs: &["core/idn-display-service/src", "media/idn-display/src"],
-    },
-    Guard {
-        engine: Some("data"),
-        header: "X-IDN-Data",
-        cookie: Some("idn_data"),
-        dirs: &["media/idn-data/src"],
-    },
-    Guard {
-        engine: Some("node"),
-        header: "X-IDN-Node",
-        cookie: Some("idn_node_lan"),
-        dirs: &["media/idn-node/src"],
-    },
-    Guard {
-        engine: None,
-        header: "X-IDN-Node",
-        cookie: Some("idn_site"),
-        dirs: &["media/idn-site-manager/src"],
-    },
-    Guard {
-        engine: None,
-        header: "X-IDN-View",
-        cookie: Some("idn_view"),
-        dirs: &["core/idn-ffmpeg/src"],
-    },
-    Guard {
-        engine: None,
-        header: "X-IDN-Voice",
-        cookie: Some("idn_voice"),
-        dirs: &["core/idn-voice/src"],
-    },
-    Guard {
-        engine: None,
-        header: "X-IDN-OBS",
-        cookie: None,
-        dirs: &["media/idn-obs/src"],
-    },
+/// Each program's guard and its sources (from the workspace's root): what is made there
+/// must be this row's.
+const GUARDS: &[(Guard, &[&str])] = &[
+    (guard::DESK, &["media/idn-mixer/src"]),
+    (guard::SWITCHER, &["media/idn-switcher/src"]),
+    (
+        guard::DISPLAY,
+        &["core/idn-display-service/src", "media/idn-display/src"],
+    ),
+    (guard::DATA, &["media/idn-data/src"]),
+    (guard::NODE, &["media/idn-node/src"]),
+    (guard::SITE, &["media/idn-site-manager/src"]),
+    (guard::VIEW, &["core/idn-ffmpeg/src"]),
+    (guard::VOICE, &["core/idn-voice/src"]),
+    (guard::OBS, &["media/idn-obs/src"]),
 ];
 
 /// `X-IDN-…` headers that aren't a change guard: a client's name, a host's session,
@@ -178,7 +124,7 @@ fn idn_headers(text: &str) -> Vec<&str> {
 
 /// The engine names `TokenCheck`s are made for in `text` (a literal first argument).
 fn token_engines(text: &str) -> Vec<&str> {
-    ["TokenCheck::new(", "TokenCheck::from_enrollment("]
+    ["TokenCheck::builder("]
         .iter()
         .flat_map(|open| calls(text, open))
         .filter_map(|args| {
@@ -202,12 +148,22 @@ fn gates(text: &str) -> Vec<(&str, &str)> {
 
 #[test]
 fn the_guard_table_names_every_engine_once() {
-    let mut named: Vec<&str> = GUARDS.iter().filter_map(|g| g.engine).collect();
+    assert_eq!(
+        GUARDS.len(),
+        guard::ALL.len(),
+        "a row for each of guard::ALL"
+    );
+    assert!(
+        guard::ALL
+            .iter()
+            .all(|g| GUARDS.iter().any(|(r, _)| r == g))
+    );
+    let mut named: Vec<&str> = guard::ALL.iter().filter_map(|g| g.engine).collect();
     named.sort_unstable();
     let mut engines = ENGINES.to_vec();
     engines.sort_unstable();
     assert_eq!(named, engines, "GUARDS' engines against token::ENGINES");
-    let mut cookies: Vec<&str> = GUARDS.iter().filter_map(|g| g.cookie).collect();
+    let mut cookies: Vec<&str> = guard::ALL.iter().filter_map(|g| g.cookie).collect();
     let n = cookies.len();
     cookies.sort_unstable();
     cookies.dedup();
@@ -217,19 +173,25 @@ fn the_guard_table_names_every_engine_once() {
 #[test]
 fn every_program_guards_itself_as_its_row_says() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let headers: Vec<&str> = GUARDS
+    let headers: Vec<&str> = guard::ALL
         .iter()
         .map(|g| g.header)
         .chain(OTHER_HEADERS.iter().copied())
         .collect();
     let mut wrong = Vec::new();
-    let (mut tokens, mut gated, mut changes) = (0, 0, 0);
+    let mut tokens = 0;
     for (path, text) in sources(&root) {
-        let at = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
+        let at = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
         // Anywhere: a header named as one of the table's, a token for an engine there is.
         for h in idn_headers(&text) {
             if !headers.contains(&h) {
-                wrong.push(format!("{at}: header {h:?} isn't in GUARDS or OTHER_HEADERS"));
+                wrong.push(format!(
+                    "{at}: header {h:?} isn't in web::guard or OTHER_HEADERS"
+                ));
             }
         }
         for e in token_engines(&text) {
@@ -239,19 +201,21 @@ fn every_program_guards_itself_as_its_row_says() {
             }
         }
         // In a program's own sources: its row's names.
-        let Some(g) = GUARDS
+        let Some((g, _)) = GUARDS
             .iter()
-            .find(|g| g.dirs.iter().any(|d| path.starts_with(root.join(d))))
+            .find(|(_, dirs)| dirs.iter().any(|d| path.starts_with(root.join(d))))
         else {
             continue;
         };
         for e in token_engines(&text) {
             if g.engine != Some(e) {
-                wrong.push(format!("{at}: a TokenCheck for {e:?}, the row says {:?}", g.engine));
+                wrong.push(format!(
+                    "{at}: a TokenCheck for {e:?}, the row says {:?}",
+                    g.engine
+                ));
             }
         }
         for (cookie, header) in gates(&text) {
-            gated += 1;
             if (Some(cookie), header) != (g.cookie, g.header) {
                 wrong.push(format!("{at}: a gate with {cookie:?} / {header:?}"));
             }
@@ -260,9 +224,11 @@ fn every_program_guards_itself_as_its_row_says() {
             .into_iter()
             .chain(literal_after(&text, "header: "));
         for h in own {
-            changes += 1;
             if h != g.header {
-                wrong.push(format!("{at}: change header {h:?}, the row says {:?}", g.header));
+                wrong.push(format!(
+                    "{at}: change header {h:?}, the row says {:?}",
+                    g.header
+                ));
             }
         }
         for c in literal_after(&text, ".cookie(") {
@@ -272,8 +238,6 @@ fn every_program_guards_itself_as_its_row_says() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    // (Found as many as there are: the scan still reads the code.)
-    assert!(tokens >= 10, "{tokens} TokenChecks found");
-    assert!(gated >= 6, "{gated} gates found");
-    assert!(changes >= 6, "{changes} change headers found");
+    // (Tests still write the names out: the scan still reads the code.)
+    assert!(tokens >= 5, "{tokens} TokenChecks found");
 }

@@ -3,7 +3,7 @@ name = "idn-switcher"
 description = "IDN video switcher (roadmap R.15): inputs, program and preview, transitions, overlays, sound and streams, as an embeddable engine"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.10"
+version.workspace = true
 edition = "2024"
 # Never published to crates.io.
 publish = false
@@ -11,7 +11,9 @@ publish = false
 [dependencies]
 idn-dsp = { path = "../../core/idn-dsp" }
 idn-common = { path = "../../core/idn-common" }
-idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["http-client"] }
+idn-open-protocol = { path = "../../core/idn-open-protocol" }
+idn-library = { path = "../../core/idn-library" }
+idn-web = { path = "../../core/idn-web", features = ["http-client"] }
 serde_json = "1"
 # The typed commands and their JSON schema (`service::typed`, `GET /api/v1/schema`).
 serde = { version = "1", features = ["derive"] }

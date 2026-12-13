@@ -10,7 +10,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use idn_open_protocol::web::{self, TrustedProxies};
+use idn_web::{self as web, TrustedProxies};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -134,7 +134,8 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         .route("/api/machines", get(machines))
         .route("/api/machines/{fp}/revoke", post(revoke))
         .route("/api/machines/{fp}/command", post(command))
-        .route("/api/machines/{fp}/to", post(send_to))
+        .route("/api/machines/{fp}/to", get(down_list).post(send_to))
+        .route("/api/machines/{fp}/to/{id}", delete(down_drop))
         // Large files (idn-link.md §L.9.2): uploads streamed to disk, machines' files, offers.
         .route("/api/files", get(files::files_list))
         .route(
@@ -224,7 +225,7 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
     // `remote` (which the handlers call with the request's parts, not the state).
     r.fallback(|| async { err(StatusCode::NOT_FOUND, "no such page") })
         .layer(axum::middleware::map_response(
-            idn_open_protocol::web::axum::json_errors,
+            idn_web::axum::json_errors,
         ))
         .layer(axum::middleware::from_fn(with_request_line))
         .layer(axum::Extension(trust))
@@ -325,17 +326,16 @@ async fn link(
         Some(c) => remote_with(&app.trust, &headers, c.0),
         None => "unknown".into(),
     };
-    let tls = app.sm.tls();
+    // (The address's limit, before anything is upgraded: `IDN_LINK_PER_ADDRESS`.)
+    if app.sm.link_refused(&from) {
+        return err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many links from this address",
+        );
+    }
     ws.protocols([idn_link::transport::WS_PROTOCOL])
         .max_message_size(1 << 20)
-        .on_upgrade(move |socket| async move {
-            match idn_link::transport::accept_ws(socket, tls, from.clone()).await {
-                Ok(l) => app.sm.link(l).await,
-                Err(e) => idn_open_protocol::log::log(&format!(
-                    "site manager: WebSocket link from {from}: {e}"
-                )),
-            }
-        })
+        .on_upgrade(move |socket| async move { app.sm.link_ws(socket, from).await })
 }
 
 /// Where phones find Voice (§SM.12), as the LAN API's `GET /api/v1/voice` says it: any
@@ -420,33 +420,65 @@ pub(crate) fn caller(sm: &SiteManager, key: &str, h: &HeaderMap) -> Option<(Role
 
 /// Any caller ([`caller`]), whatever its role: may read.
 fn authorised(app: &App, h: &HeaderMap) -> bool {
-    role_of(app, h).is_some()
+    caller(&app.sm, &app.key, h).is_some()
 }
 
-/// The role for a request ([`caller`]). `None` without a key or token.
-fn role_of(app: &App, h: &HeaderMap) -> Option<Role> {
-    caller(&app.sm, &app.key, h).map(|(r, _)| r)
+/// A request's caller (§SM.3, §SM.11), found once for the request ([`caller`]): their
+/// role, and the name what they change is audited under, the same name from the check to
+/// the audit however long the request takes (code review 2026-12: a second look after a
+/// command's wait could name the API key). Taken as an extractor before a body
+/// (`Json`, `Bytes`, `String`): a request with no key or token is answered 401 before its
+/// body is read.
+pub(super) struct Caller {
+    role: Role,
+    name: String,
 }
 
-/// Requires at least `need`; the response to send back when the role is too low. A
-/// caller whose role is too low is audited (`refused`, with the request's method and
-/// path, the role it has and the one needed, §SM.3.2); one with no key or token isn't
-/// (anyone can knock).
-#[allow(clippy::result_large_err)] // the Err is an axum Response, returned straight on.
-fn require(app: &App, h: &HeaderMap, need: Role) -> Result<Role, Response> {
-    match caller(&app.sm, &app.key, h) {
-        Some((r, _)) if r >= need => Ok(r),
-        Some((r, who)) => {
-            let path = REQUEST_LINE.try_with(Clone::clone).unwrap_or_default();
-            app.sm.audit_refused(
-                &who,
-                serde_json::json!({ "path": path, "role": r.as_str(),
-                    "needs": need.as_str() }),
-            );
-            Err(err(StatusCode::FORBIDDEN, "your role can't do that"))
+impl Caller {
+    /// At least `need`; else the response to send back. A caller whose role is too low
+    /// is audited (`refused`, with the request's method and path, the role it has and the
+    /// one needed, §SM.3.2).
+    #[allow(clippy::result_large_err)] // the Err is an axum Response, returned straight on.
+    fn need(&self, app: &App, need: Role) -> Result<(), Response> {
+        if self.role >= need {
+            return Ok(());
         }
-        None => Err(refused(h)),
+        let path = REQUEST_LINE.try_with(Clone::clone).unwrap_or_default();
+        app.sm.audit_refused(
+            &self.name,
+            serde_json::json!({ "path": path, "role": self.role.as_str(),
+                "needs": need.as_str() }),
+        );
+        Err(err(StatusCode::FORBIDDEN, "your role can't do that"))
     }
+}
+
+/// Any caller with a key or token; one with neither is answered 401 and isn't audited
+/// (anyone can knock).
+impl axum::extract::FromRequestParts<App> for Caller {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        app: &App,
+    ) -> Result<Caller, Response> {
+        match caller(&app.sm, &app.key, &parts.headers) {
+            Some((role, name)) => Ok(Caller { role, name }),
+            None => Err(refused(&parts.headers)),
+        }
+    }
+}
+
+/// Requires a caller of at least `need` ([`Caller::need`]): the caller, or the response to
+/// send back (401 with no key or token).
+#[allow(clippy::result_large_err)] // the Err is an axum Response, returned straight on.
+fn require(app: &App, h: &HeaderMap, need: Role) -> Result<Caller, Response> {
+    let Some((role, name)) = caller(&app.sm, &app.key, h) else {
+        return Err(refused(h));
+    };
+    let c = Caller { role, name };
+    c.need(app, need)?;
+    Ok(c)
 }
 
 /// What machines sent left out of `v` (a journal event, a dead letter) for a caller below
@@ -455,7 +487,7 @@ fn require(app: &App, h: &HeaderMap, need: Role) -> Result<Role, Response> {
 /// machines' values are an operator's to read (§SM.3.2). A journal event's `text` is
 /// its line for people, kept ([`crate::journal::without_payload`]; bug run
 /// 2026-12-08-2b-3).
-pub(crate) fn without_payload(v: &mut serde_json::Value) {
+pub(crate) fn hidden_for_viewer(v: &mut serde_json::Value) {
     if v.get("msg").and_then(|m| m.as_str()) == Some("event") {
         return crate::journal::without_payload(v);
     }
@@ -475,19 +507,11 @@ pub(crate) fn without_payload(v: &mut serde_json::Value) {
 /// it (named "IDN_API_KEY" there, §SM.3).
 pub const LINK_KEY_CALLER: &str = "key:link";
 
-/// The caller's name for the audit: the API key [`LINK_KEY_CALLER`], a token its user (a
-/// named key `key:<id>`).
-fn who(app: &App, h: &HeaderMap) -> String {
-    caller(&app.sm, &app.key, h)
-        .map(|(_, n)| n)
-        .unwrap_or_else(|| LINK_KEY_CALLER.into())
-}
-
 /// An error answer: `{"ok": false, "error": why}` as JSON with `status`, the one error
-/// format of every IDN program's HTTP API (the shared `idn_open_protocol::web::axum`).
+/// format of every IDN program's HTTP API (the shared `idn_web::axum`).
 /// Every refusal and failure of the Site Manager's API goes through it; a success
 /// without a body stays an empty 204.
-pub(crate) use idn_open_protocol::web::axum::err;
+pub(crate) use idn_web::axum::err;
 
 /// An operation's refusal or failure ([`crate::site_api::ApiError`]) in the one error
 /// format, with the same status the LAN API answers it with.
@@ -504,14 +528,11 @@ fn refused(_h: &HeaderMap) -> Response {
     )
 }
 
+/// A failure by its kind, with the status the LAN API gives it
+/// ([`crate::site_api::ApiError`]'s one map: invalid input 400, permission denied 403, not
+/// found 404, not connected 503, timed out 504, anything else 500; code review 2026-12).
 fn fail(e: std::io::Error) -> Response {
-    let code = match e.kind() {
-        std::io::ErrorKind::NotConnected => StatusCode::SERVICE_UNAVAILABLE,
-        std::io::ErrorKind::TimedOut => StatusCode::GATEWAY_TIMEOUT,
-        std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    err(code, e)
+    api_err(&crate::site_api::ApiError::from(e))
 }
 
 #[cfg(test)]
@@ -524,7 +545,7 @@ mod tests {
         let mut ev = crate::journal::complete(serde_json::json!({"event": "request",
             "request": "ab", "item_type": "recipe", "name": "Batch 1",
             "payload": {"secret": 1}}));
-        without_payload(&mut ev);
+        hidden_for_viewer(&mut ev);
         assert!(ev.get("payload").is_none(), "{ev}");
         assert_eq!(ev["payload_hidden"], true);
         assert_eq!(ev["item_type"], "recipe");
@@ -532,13 +553,13 @@ mod tests {
         // (An event's line for people kept.)
         assert_eq!(ev["text"], "Batch 1: request");
         let mut online = crate::journal::complete(serde_json::json!({"event": "online"}));
-        without_payload(&mut online);
+        hidden_for_viewer(&mut online);
         assert!(online.get("payload_hidden").is_none() && online["text"] == "online", "{online}");
         let mut dead = serde_json::json!({"n": 3, "text": "the item", "kept": true});
-        without_payload(&mut dead);
+        hidden_for_viewer(&mut dead);
         assert!(dead.get("text").is_none() && dead["kept"] == true, "{dead}");
         let mut plain = serde_json::json!({"event": "online"});
-        without_payload(&mut plain);
+        hidden_for_viewer(&mut plain);
         assert!(plain.get("payload_hidden").is_none(), "{plain}");
     }
 }

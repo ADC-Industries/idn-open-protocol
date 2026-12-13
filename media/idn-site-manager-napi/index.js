@@ -217,6 +217,14 @@ class Endpoint {
   cancelCommand(id) {
     return this.request('DELETE', `/api/commands/${enc(id)}`);
   }
+  /** Items waiting to go down to one machine (operators). */
+  waitingDown(fingerprint) {
+    return this.request('GET', `/api/machines/${enc(fingerprint)}/to`);
+  }
+  /** One waiting item dropped before it goes down (admins). */
+  dropDown(fingerprint, id) {
+    return this.request('DELETE', `/api/machines/${enc(fingerprint)}/to/${enc(id)}`);
+  }
 
   // ---- the inbox and dead letters (idn-site-manager.md §SM.6.5)
 

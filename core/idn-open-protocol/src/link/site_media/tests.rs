@@ -276,6 +276,42 @@ fn a_slow_reader_loses_pictures_to_the_next_keyframe() {
     assert_eq!((p.pts, p.keyframe), (99, true));
 }
 
+/// A keyframe that comes while the queue is still full is lost too: another is asked for
+/// once there is room, not left to the encoder's next periodic one.
+#[test]
+fn a_keyframe_lost_to_a_full_queue_is_asked_for_again() {
+    let (near, far) = pair();
+    let v = Viewer::start(near, 40.0).unwrap();
+    let mut f = Fake::on(far);
+    f.heard();
+    f.catalogue(&[CAM]);
+    v.want(Some(CAM));
+    f.heard();
+    f.heard();
+    let mut video = f.stream(CAM, StreamKind::Video);
+    let picture = |pts: i64, key: bool| {
+        video_message(
+            Codec::Hevc,
+            key,
+            (64, 64),
+            (25, 1),
+            pts,
+            b"",
+            b"\0\0\x01\x02",
+        )
+    };
+    for i in 0..(QUEUE_VIDEO as i64 + 1) {
+        video.send(&picture(i, i == 0)).unwrap();
+    }
+    assert_eq!(f.heard(), Control::Keyframe { source: CAM.into() });
+    // The keyframe asked for finds the queue still full: nothing asked while there's no room.
+    video.send(&picture(100, true)).unwrap();
+    assert!(f.got.recv_timeout(Duration::from_millis(300)).is_err());
+    event(&v, |e| matches!(e, ViewerEvent::Video(_)));
+    video.send(&picture(101, false)).unwrap();
+    assert_eq!(f.heard(), Control::Keyframe { source: CAM.into() });
+}
+
 /// Every message crosses as it was made; one cut short is none.
 #[test]
 fn the_messages_round_trip() {
@@ -316,7 +352,9 @@ fn the_messages_round_trip() {
     assert_eq!(a.sample_rate, 48000);
     for (got, want) in a
         .channels
-        .concat()
+        .iter()
+        .flat_map(|c| c.to_vec())
+        .collect::<Vec<f32>>()
         .iter()
         .zip([0.5, -1.0, 0.0, 0.25, 1.0, -0.125])
     {

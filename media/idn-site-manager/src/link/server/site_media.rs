@@ -107,18 +107,14 @@ fn gateway_port(line: &str) -> Option<u16> {
 impl SiteManager {
     /// The site media service's settings.
     pub fn site_media(&self) -> SiteMedia {
-        load_settings(&self.0.cfg.data_dir)
-            .site_media
-            .unwrap_or_default()
+        self.saved_settings().site_media.unwrap_or_default()
     }
 
-    /// Changes the site media service's settings, kept on the volume; the gateway starts,
+    /// Changes the site media service's settings, kept in the site's store; the gateway starts,
     /// stops or starts again with them at once.
     pub fn set_site_media(&self, m: SiteMedia) -> io::Result<()> {
         m.check()?;
-        let mut s = load_settings(&self.0.cfg.data_dir);
-        s.site_media = Some(m);
-        self.save_settings(&s)?;
+        self.update_settings(|s| s.site_media = Some(m))?;
         self.0.site_media_now.notify_one();
         Ok(())
     }

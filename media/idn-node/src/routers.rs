@@ -72,7 +72,7 @@ fn run(core: &Arc<NodeCore>, stop: &AtomicBool) {
         if (s.routers.routers.is_empty() || routers.as_ref().is_some_and(|(m, _)| *m != machine))
             && let Some((_, mut set)) = routers.take()
         {
-            set.apply(&Default::default());
+            set.apply(&[]);
         }
         if s.routers.routers.is_empty() {
             failed = None;
@@ -107,7 +107,7 @@ fn run(core: &Arc<NodeCore>, stop: &AtomicBool) {
                 }
             }
             if let Some((_, set)) = &mut routers {
-                set.apply(&s.routers);
+                set.apply(&s.routers.routers);
             }
         }
         // How each is doing: the set's, or every one set failing with the publisher.
@@ -142,7 +142,7 @@ fn run(core: &Arc<NodeCore>, stop: &AtomicBool) {
         }
     }
     if let Some((_, mut set)) = routers {
-        set.apply(&Default::default());
+        set.apply(&[]);
     }
     core.set_routers_now(Vec::new());
 }

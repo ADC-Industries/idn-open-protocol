@@ -14,6 +14,18 @@ pub(super) fn safe(s: &str) -> String {
         .collect()
 }
 
+/// The cursor file of the query `name`: its name made safe, and a short hash of the name
+/// as given, as names that differ only in what [`safe`] replaces ("loads.a", "loads_a")
+/// read and wrote one file (bug run 2026-12).
+pub(super) fn cursor_file(name: &str) -> String {
+    let h = idn_open_protocol::hash::sha256(name.as_bytes());
+    format!(
+        "cursor-{}-{}.json",
+        safe(name),
+        data_encoding::HEXLOWER.encode(&h[..4])
+    )
+}
+
 pub(super) fn rand_u64() -> u64 {
     u64::from_le_bytes(idn_open_protocol::random::secure_random())
 }
@@ -85,10 +97,9 @@ impl Drop for CursorRun {
     }
 }
 
-/// The furthest cursor among all the rows of `items` (each item's lines, or the item
-/// itself), compared column by column: numbers as numbers, text as text (ISO times sort
-/// so). `None` with no items.
-pub(super) fn furthest_cursor(items: &[Json], q: &Query) -> Option<Vec<Json>> {
+/// Two cursors compared column by column: numbers as numbers, text as text (ISO times
+/// sort so).
+fn cmp_cursor(a: &[Json], b: &[Json]) -> std::cmp::Ordering {
     fn cmp(a: &Json, b: &Json) -> std::cmp::Ordering {
         use std::cmp::Ordering::Equal;
         match (a, b) {
@@ -102,7 +113,62 @@ pub(super) fn furthest_cursor(items: &[Json], q: &Query) -> Option<Vec<Json>> {
             _ => Equal,
         }
     }
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| cmp(x, y))
+        .find(|o| o.is_ne())
+        .unwrap_or(std::cmp::Ordering::Equal)
+}
+
+/// The furthest cursor among all the rows of `items` (each item's lines, or the item
+/// itself), compared as [`cmp_cursor`] does. `None` with no items.
+pub(super) fn furthest_cursor(items: &[Json], q: &Query) -> Option<Vec<Json>> {
     let mut best: Option<Vec<Json>> = None;
+    for c in row_cursors(items, q) {
+        if best.as_ref().is_none_or(|b| cmp_cursor(&c, b).is_gt()) {
+            best = Some(c);
+        }
+    }
+    best
+}
+
+/// The cursor to save after each chunk of a run (`parts`, sent in order): the furthest
+/// row sent so far, but only when every row still to come is after it; else none (the
+/// cursor stays). Groups come in the order they first appear, so with groups interleaved
+/// a chunk can hold rows after a later chunk's (ticket 1's lines 1 and 3, then ticket 2's
+/// line 2): saving past them lost them when the later chunk wasn't stored (bug run
+/// 2026-12). The last chunk's is the furthest row of all (deep bug run 2026-11-09).
+pub(super) fn chunk_cursors(parts: &[Vec<Json>], q: &Query) -> Vec<Option<Vec<Json>>> {
+    // The first row still to come after each chunk.
+    let mut first_after: Vec<Option<Vec<Json>>> = vec![None; parts.len()];
+    let mut first: Option<Vec<Json>> = None;
+    for (i, p) in parts.iter().enumerate().rev() {
+        first_after[i] = first.clone();
+        for c in row_cursors(p, q) {
+            if first.as_ref().is_none_or(|f| cmp_cursor(&c, f).is_lt()) {
+                first = Some(c);
+            }
+        }
+    }
+    let mut sent: Option<Vec<Json>> = None;
+    parts
+        .iter()
+        .zip(first_after)
+        .map(|(p, after)| {
+            if let Some(c) = furthest_cursor(p, q)
+                && sent.as_ref().is_none_or(|s| cmp_cursor(&c, s).is_gt())
+            {
+                sent = Some(c);
+            }
+            sent.clone()
+                .filter(|s| after.as_ref().is_none_or(|a| cmp_cursor(a, s).is_gt()))
+        })
+        .collect()
+}
+
+/// The cursor of each row of `items` (each item's lines, or the item itself).
+fn row_cursors(items: &[Json], q: &Query) -> Vec<Vec<Json>> {
+    let mut out = Vec::new();
     for it in items {
         let Some(o) = it.as_object() else { continue };
         let lines: Vec<&Map<String, Json>> = o
@@ -126,23 +192,15 @@ pub(super) fn furthest_cursor(items: &[Json], q: &Query) -> Option<Vec<Json>> {
                         .unwrap_or(Json::Null)
                 })
                 .collect();
-            let further = best.as_ref().is_none_or(|b| {
-                c.iter()
-                    .zip(b)
-                    .map(|(x, y)| cmp(x, y))
-                    .find(|o| o.is_ne())
-                    .is_some_and(|o| o.is_gt())
-            });
-            if further {
-                best = Some(c);
-            }
+            out.push(c);
         }
     }
-    best
+    out
 }
 
 /// The cursor columns' values in the chunk's last item (its last line, if grouped and the
-/// columns are line columns).
+/// columns are line columns). (Not the cursor to save: [`chunk_cursors`].)
+#[cfg(test)]
 pub(super) fn last_cursor(chunk: &[Json], q: &Query) -> Option<Vec<Json>> {
     let it = chunk.last()?.as_object()?;
     let line = it

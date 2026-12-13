@@ -16,6 +16,7 @@ const RETRIES: Table<u64, u32> = Table::new("t_retries");
 const CHANNELS: Table<u32, [u8]> = Table::new("t_channels");
 const OUT: Table<[u8], [u8]> = Table::new("t_out");
 const NEVER: Table<str, str> = Table::new("t_never_made");
+const LATER: Table<str, str> = Table::new("t_made_later");
 
 fn keys<K, V>(rows: Vec<(K, V)>) -> Vec<K> {
     rows.into_iter().map(|(k, _)| k).collect()
@@ -58,7 +59,10 @@ fn exercise(s: &Store) {
     })
     .unwrap();
     s.read(|r| {
-        assert_eq!(keys(r.range(NUMS, .., usize::MAX)?), [0, 1, 255, 256, 65536, u64::MAX]);
+        assert_eq!(
+            keys(r.range(NUMS, .., usize::MAX)?),
+            [0, 1, 255, 256, 65536, u64::MAX]
+        );
         assert_eq!(keys(r.range(NUMS, 2..=65536, 10)?), [255, 256, 65536]);
         assert_eq!(keys(r.range(NUMS, 2.., 2)?), [255, 256]);
         assert_eq!(keys(r.range_rev(NUMS, ..256, 2)?), [255, 1]);
@@ -86,7 +90,10 @@ fn exercise(s: &Store) {
     })
     .unwrap();
     s.read(|r| {
-        assert_eq!(keys(r.range(BYTES, .., 100)?), ["B", "a", "b", "ba", "z", "é"]);
+        assert_eq!(
+            keys(r.range(BYTES, .., 100)?),
+            ["B", "a", "b", "ba", "z", "é"]
+        );
         let from = b"m1".to_vec();
         let mut to = from.clone();
         to.extend_from_slice(&[0xff; 8]);
@@ -96,7 +103,10 @@ fn exercise(s: &Store) {
         assert_eq!(&m1[2][2..], &3u64.to_be_bytes());
         assert_eq!(r.count(OUT, from.as_slice()..=to.as_slice())?, 3);
         // The same ranges as a pair of bounds, and over text keys.
-        let half_open = (Bound::Included(from.as_slice()), Bound::Excluded(to.as_slice()));
+        let half_open = (
+            Bound::Included(from.as_slice()),
+            Bound::Excluded(to.as_slice()),
+        );
         assert_eq!(r.count(OUT, half_open)?, 3);
         assert_eq!(keys(r.range(BYTES, "a".."b", 100)?), ["a"]);
         assert_eq!(keys(r.range(BYTES, "b"..="ba", 100)?), ["b", "ba"]);
@@ -172,7 +182,8 @@ fn exercise(s: &Store) {
     assert!(p.is_err());
     assert_eq!(s.read(|r| r.get(BYTES, "lost")).unwrap(), None);
     // The store goes on after both.
-    s.write(|w| w.insert(BYTES, "after", b"y".as_slice())).unwrap();
+    s.write(|w| w.insert(BYTES, "after", b"y".as_slice()))
+        .unwrap();
 
     // A write inside a write is an error, not a wait for ever; a read inside one is fine.
     let r = s.write(|_| {
@@ -182,7 +193,8 @@ fn exercise(s: &Store) {
     });
     assert!(r.is_ok());
     // A read inside a read.
-    s.read(|_| s.read(|r| r.get(BYTES, "after")).map(drop)).unwrap();
+    s.read(|_| s.read(|r| r.get(BYTES, "after")).map(drop))
+        .unwrap();
 
     // A read inside a write sees what is committed, the write's own reads its changes; and
     // threads holding every reader while they wait for the writer don't stop it (4: the
@@ -211,7 +223,10 @@ fn exercise(s: &Store) {
     for t in waiting {
         t.join().unwrap().unwrap();
     }
-    assert_eq!(s.read(|r| r.get(BYTES, "later")).unwrap(), Some(b"l".to_vec()));
+    assert_eq!(
+        s.read(|r| r.get(BYTES, "later")).unwrap(),
+        Some(b"l".to_vec())
+    );
 
     // A write's reads of a table never written don't make it.
     s.write(|w| {
@@ -222,6 +237,19 @@ fn exercise(s: &Store) {
         Ok(())
     })
     .unwrap();
+    // One read missing, then made in the same write: its rows read back there (what a
+    // write knows of its tables follows what it makes), and again after.
+    s.write(|w| {
+        assert_eq!(w.get(LATER, "k")?, None);
+        w.insert(LATER, "k", "v")?;
+        assert_eq!(w.get(LATER, "k")?.as_deref(), Some("v"));
+        assert_eq!(w.len(LATER)?, 1);
+        w.insert(LATER, "l", "w")?;
+        assert_eq!(keys(w.range(LATER, .., 10)?), ["k", "l"]);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.read(|r| r.len(LATER)).unwrap(), 2);
 
     // A table never written reads as empty.
     s.read(|r| {
@@ -260,7 +288,12 @@ fn redb_does_all_the_store_does() {
     // A table made at the start is there while empty (and a snapshot copies it).
     const MADE: Table<u32, [u8]> = Table::new("t_made");
     s.write(|w| w.create_table(MADE)).unwrap();
-    assert!(s.read(|r| r.tables()).unwrap().iter().any(|n| n == "t_made"));
+    assert!(
+        s.read(|r| r.tables())
+            .unwrap()
+            .iter()
+            .any(|n| n == "t_made")
+    );
     assert!(s.read(|r| r.is_empty(MADE)).unwrap());
     // Nothing for files on redb: the folder is the store.
     assert_eq!(s.files_sync(d.path()).unwrap(), 0);
@@ -282,11 +315,17 @@ fn redb_files_from_before_the_store_open_unchanged() {
                 .open_table(TableDefinition::<&str, &[u8]>::new("tokens"))
                 .unwrap();
             t.insert("id1", b"rec".as_slice()).unwrap();
-            let mut c = w.open_table(TableDefinition::<&str, u64>::new("counts")).unwrap();
+            let mut c = w
+                .open_table(TableDefinition::<&str, u64>::new("counts"))
+                .unwrap();
             c.insert("inbox", 41u64).unwrap();
-            let mut i = w.open_table(TableDefinition::<u64, &[u8]>::new("inbox")).unwrap();
+            let mut i = w
+                .open_table(TableDefinition::<u64, &[u8]>::new("inbox"))
+                .unwrap();
             i.insert(5u64, b"x".as_slice()).unwrap();
-            let mut s = w.open_table(TableDefinition::<&[u8], i64>::new("seen")).unwrap();
+            let mut s = w
+                .open_table(TableDefinition::<&[u8], i64>::new("seen"))
+                .unwrap();
             s.insert(b"k".as_slice(), -1i64).unwrap();
             let mut g = w
                 .open_table(TableDefinition::<u64, &str>::new("inbox_tags"))
@@ -325,10 +364,17 @@ fn redb_files_from_before_the_store_open_unchanged() {
     }
     let db = ::redb::Database::open(&path).unwrap();
     let r = db.begin_read().unwrap();
-    let c = r.open_table(TableDefinition::<&str, u64>::new("counts")).unwrap();
+    let c = r
+        .open_table(TableDefinition::<&str, u64>::new("counts"))
+        .unwrap();
     assert_eq!(c.get("inbox").unwrap().map(|v| v.value()), Some(42));
-    let i = r.open_table(TableDefinition::<u64, &[u8]>::new("inbox")).unwrap();
-    assert_eq!(i.get(6u64).unwrap().map(|v| v.value().to_vec()), Some(b"y".to_vec()));
+    let i = r
+        .open_table(TableDefinition::<u64, &[u8]>::new("inbox"))
+        .unwrap();
+    assert_eq!(
+        i.get(6u64).unwrap().map(|v| v.value().to_vec()),
+        Some(b"y".to_vec())
+    );
 }
 
 #[test]
@@ -375,7 +421,10 @@ fn the_backend_comes_from_the_environment() {
             Backend::Postgres(_) => panic!("redb expected"),
         }
         // Another part's store beside it: its own file.
-        match b.sibling(Path::new("/x/voice/voice.redb"), "voice").unwrap() {
+        match b
+            .sibling(Path::new("/x/voice/voice.redb"), "voice")
+            .unwrap()
+        {
             Backend::Redb(p) => assert_eq!(p, Path::new("/x/voice/voice.redb")),
             #[cfg(feature = "postgres")]
             Backend::Postgres(_) => panic!("redb expected"),
@@ -434,7 +483,9 @@ fn postgres_over_tls() {
     let dir = TempDir::new("kv-pg-tls");
     // The authority the URL names (the server's own).
     let given = super::pgtls::settings(&url).unwrap();
-    let ca = given.ca.expect("IDN_TEST_POSTGRES_TLS: no sslrootcert in it");
+    let ca = given
+        .ca
+        .expect("IDN_TEST_POSTGRES_TLS: no sslrootcert in it");
     // Checked in full: the name and the chain.
     let s = open_on(&with_tls(&url, "verify-full", Some(&ca)), "idn-store-tls").unwrap();
     drop_schema(&s);
@@ -450,17 +501,32 @@ fn postgres_over_tls() {
     let other = params.self_signed(&key).unwrap();
     let wrong = dir.join("wrong-ca.pem");
     std::fs::write(&wrong, other.pem()).unwrap();
-    let e = open_on(&with_tls(&url, "verify-full", Some(&wrong)), "idn-store-tls").unwrap_err();
+    let e = open_on(
+        &with_tls(&url, "verify-full", Some(&wrong)),
+        "idn-store-tls",
+    )
+    .unwrap_err();
     let said = e.to_string();
     assert!(said.to_lowercase().contains("tls"), "{said}");
-    assert!(!said.contains("password") && !said.contains("://"), "{said}");
+    assert!(
+        !said.contains("password") && !said.contains("://"),
+        "{said}"
+    );
     // The same authority, but the certificate isn't for the name used: verify-full
     // refuses it, verify-ca takes it.
     let by_address = url.replace("localhost", "127.0.0.1");
     if by_address != url {
-        let e = open_on(&with_tls(&by_address, "verify-full", Some(&ca)), "idn-store-tls").unwrap_err();
+        let e = open_on(
+            &with_tls(&by_address, "verify-full", Some(&ca)),
+            "idn-store-tls",
+        )
+        .unwrap_err();
         assert!(e.to_string().to_lowercase().contains("tls"), "{e}");
-        let s = open_on(&with_tls(&by_address, "verify-ca", Some(&ca)), "idn-store-tls").unwrap();
+        let s = open_on(
+            &with_tls(&by_address, "verify-ca", Some(&ca)),
+            "idn-store-tls",
+        )
+        .unwrap();
         drop_schema(&s);
         drop(s);
     }
@@ -530,7 +596,10 @@ fn postgres_does_all_the_store_does() {
     // moment.
     drop(s);
     let s = Store::open_postgres(&cfg).unwrap();
-    assert_eq!(s.read(|r| r.get(BYTES, "after")).unwrap(), Some(b"y".to_vec()));
+    assert_eq!(
+        s.read(|r| r.get(BYTES, "after")).unwrap(),
+        Some(b"y".to_vec())
+    );
     drop_schema(&s);
 }
 
@@ -558,17 +627,26 @@ fn postgres_keeps_the_state_folders_files() {
     let b = TempDir::new("kv-pg-files-b");
     assert_eq!(s.files_start(b.path()).unwrap(), 2);
     assert_eq!(std::fs::read(b.join("authority/ca.key")).unwrap(), b"key2");
-    assert_eq!(std::fs::read(b.join("settings.json")).unwrap(), b"{\"hold_days\":3}");
+    assert_eq!(
+        std::fs::read(b.join("settings.json")).unwrap(),
+        b"{\"hold_days\":3}"
+    );
     assert!(!b.join("site.redb").exists());
     // A folder lacking a file gets that one only: its own newer file stays, and is sent.
     std::fs::write(b.join("settings.json"), b"{\"hold_days\":4}").unwrap();
     std::fs::remove_file(b.join("authority/ca.key")).unwrap();
     s.files_start(b.path()).unwrap();
     assert_eq!(std::fs::read(b.join("authority/ca.key")).unwrap(), b"key2");
-    assert_eq!(std::fs::read(b.join("settings.json")).unwrap(), b"{\"hold_days\":4}");
+    assert_eq!(
+        std::fs::read(b.join("settings.json")).unwrap(),
+        b"{\"hold_days\":4}"
+    );
     let c = TempDir::new("kv-pg-files-c");
     s.files_start(c.path()).unwrap();
-    assert_eq!(std::fs::read(c.join("settings.json")).unwrap(), b"{\"hold_days\":4}");
+    assert_eq!(
+        std::fs::read(c.join("settings.json")).unwrap(),
+        b"{\"hold_days\":4}"
+    );
     // Temp files and files gone meanwhile are left out.
     std::fs::write(b.join(".tmpAbC123"), b"t").unwrap();
     assert_eq!(s.files_sync(b.path()).unwrap(), 0);
@@ -591,7 +669,10 @@ fn postgres_keeps_the_state_folders_files() {
     std::fs::write(b.join("settings.json"), b"{\"hold_days\":9}").unwrap();
     s.files_start(b.path()).unwrap();
     assert!(!b.join("extra.txt").exists());
-    assert_eq!(std::fs::read(b.join("settings.json")).unwrap(), b"{\"hold_days\":4}");
+    assert_eq!(
+        std::fs::read(b.join("settings.json")).unwrap(),
+        b"{\"hold_days\":4}"
+    );
     assert!(s.restored().unwrap());
     s.clear_restored().unwrap();
     assert!(!s.restored().unwrap());
@@ -621,7 +702,11 @@ fn postgres_leaves_a_file_over_the_cap_in_the_folder() {
     // Grown past it: never sent again, and the copy from when it was smaller goes.
     std::fs::write(a.join("big.bin"), vec![b'x'; 64]).unwrap();
     assert_eq!(s.files_sync(a.path()).unwrap(), 1, "the row is taken out");
-    assert_eq!(s.files_sync(a.path()).unwrap(), 0, "the row is already gone");
+    assert_eq!(
+        s.files_sync(a.path()).unwrap(),
+        0,
+        "the row is already gone"
+    );
     // A fresh folder gets the files under the cap, and nothing of the big one.
     let b = TempDir::new("kv-pg-files-cap-b");
     s.files_start(b.path()).unwrap();
@@ -675,4 +760,83 @@ fn either_form_of_a_postgres_connection_string_is_postgres() {
     for v in ["redb", "site.redb", "mysql://db/x", "colour=blue", ""] {
         assert!(!is_postgres_conn(v), "{v}");
     }
+}
+
+/// A redb store has no notes and is never opened beside its program (its command line
+/// has the folder, and the program holds the file while it runs).
+#[test]
+fn redb_has_no_notes_and_no_store_beside_it() {
+    let d = TempDir::new("kv-redb-notes");
+    let path = d.join("site.redb");
+    let s = Store::open_redb(&path).unwrap();
+    assert_eq!(s.notes("").unwrap(), Vec::new());
+    assert_eq!(
+        s.set_note("x", "1").unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert!(!s.take_note("x", "1").unwrap());
+    let e = Store::open_beside(&Backend::Redb(path)).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+}
+
+/// A store opened beside the program that owns the schema, while it runs: it reads what
+/// the program wrote, never writes, and its notes reach the program, which takes them
+/// only as they were when it looked.
+#[cfg(feature = "postgres")]
+#[test]
+fn postgres_beside_its_program_reads_and_leaves_notes() {
+    let Some(cfg) = test_postgres() else {
+        return;
+    };
+    // Nothing made beside: the schema needs the program's tables first.
+    let e = Store::open_beside(&Backend::Postgres(cfg.clone())).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+    let s = Store::open_postgres(&cfg).unwrap();
+    s.write(|w| w.insert(BYTES, "a", b"one".as_slice()))
+        .unwrap();
+    let b = Store::open_beside(&Backend::Postgres(cfg.clone())).unwrap();
+    assert!(b.is_postgres());
+    assert_eq!(
+        b.read(|r| r.get(BYTES, "a")).unwrap(),
+        Some(b"one".to_vec())
+    );
+    // Every write refused, the restore mark too.
+    let e = b
+        .write(|w| w.insert(BYTES, "b", b"two".as_slice()))
+        .unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+    assert!(b.restored().is_err());
+    assert!(b.clear_restored().is_err());
+    assert_eq!(s.read(|r| r.get(BYTES, "b")).unwrap(), None);
+    // The program writes on as before.
+    s.write(|w| w.insert(BYTES, "c", b"three".as_slice()))
+        .unwrap();
+    // Notes left beside reach the program, by their prefix.
+    b.set_note("tokens.revoke.aa", "10").unwrap();
+    b.set_note("tokens.revoke.bb", "20").unwrap();
+    b.set_note("admin-password", "{}").unwrap();
+    assert_eq!(
+        s.notes("tokens.revoke.").unwrap(),
+        vec![
+            ("tokens.revoke.aa".to_owned(), "10".to_owned()),
+            ("tokens.revoke.bb".to_owned(), "20".to_owned())
+        ]
+    );
+    assert_eq!(s.notes("").unwrap().len(), 3);
+    // Taken only as it was seen: one set again meanwhile stays.
+    b.set_note("tokens.revoke.aa", "11").unwrap();
+    assert!(!s.take_note("tokens.revoke.aa", "10").unwrap());
+    assert!(s.take_note("tokens.revoke.aa", "11").unwrap());
+    assert!(s.take_note("tokens.revoke.bb", "20").unwrap());
+    assert!(s.take_note("admin-password", "{}").unwrap());
+    assert_eq!(b.notes("").unwrap(), Vec::new());
+    // The store's own meta rows are no notes.
+    assert!(
+        s.notes("")
+            .unwrap()
+            .iter()
+            .all(|(k, _)| k != "schema_version")
+    );
+    drop(b);
+    drop_schema(&s);
 }

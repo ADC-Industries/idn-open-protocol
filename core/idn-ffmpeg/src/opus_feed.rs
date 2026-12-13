@@ -25,11 +25,11 @@ pub(crate) fn source_and_channel(s: &str) -> (&str, usize) {
 
 /// Sound as two channels: a mono one on both sides, the first two of more; none for none.
 #[cfg(any(feature = "whep", feature = "voice"))]
-pub(crate) fn stereo(ch: &[Vec<f32>]) -> Vec<Vec<f32>> {
+pub(crate) fn stereo<C: AsRef<[f32]>>(ch: &[C]) -> Vec<Vec<f32>> {
     match ch {
         [] => Vec::new(),
-        [m] => vec![m.clone(), m.clone()],
-        [l, r, ..] => vec![l.clone(), r.clone()],
+        [m] => vec![m.as_ref().to_vec(), m.as_ref().to_vec()],
+        [l, r, ..] => vec![l.as_ref().to_vec(), r.as_ref().to_vec()],
     }
 }
 
@@ -47,10 +47,11 @@ impl To48k {
     /// `ch` at `rate` as 48 kHz, and where the block out starts against the block in, 100
     /// ns: before the input's end by what the filter holds and its delay (0 when nothing
     /// was converted).
-    pub(crate) fn convert(&mut self, ch: &[Vec<f32>], rate: u32) -> (Vec<Vec<f32>>, i64) {
-        if rate == 48_000 || rate == 0 || ch.is_empty() || ch.iter().any(|c| c.is_empty()) {
+    pub(crate) fn convert<C: AsRef<[f32]>>(&mut self, ch: &[C], rate: u32) -> (Vec<Vec<f32>>, i64) {
+        if rate == 48_000 || rate == 0 || ch.is_empty() || ch.iter().any(|c| c.as_ref().is_empty())
+        {
             self.conv = None;
-            return (ch.to_vec(), 0);
+            return (ch.iter().map(|c| c.as_ref().to_vec()).collect(), 0);
         }
         let n = ch.len();
         if self
@@ -63,9 +64,14 @@ impl To48k {
                 .map(|c| (rate, n, c));
         }
         let Some((_, _, c)) = self.conv.as_mut() else {
-            return (ch.iter().map(|c| simple(c, rate, 48_000)).collect(), 0);
+            return (
+                ch.iter()
+                    .map(|c| simple(c.as_ref(), rate, 48_000))
+                    .collect(),
+                0,
+            );
         };
-        let len = ch[0].len() as i64;
+        let len = ch[0].as_ref().len() as i64;
         c.push(ch);
         let mut out = vec![Vec::new(); n];
         let _ = c.pull(|o, k| {
@@ -82,7 +88,7 @@ impl To48k {
 
     /// `ch` at `rate` as stereo at 48 kHz.
     #[cfg(any(feature = "whep", feature = "voice"))]
-    pub(crate) fn stereo(&mut self, ch: &[Vec<f32>], rate: u32) -> Vec<Vec<f32>> {
+    pub(crate) fn stereo<C: AsRef<[f32]>>(&mut self, ch: &[C], rate: u32) -> Vec<Vec<f32>> {
         let two = stereo(ch);
         // At 48 kHz (the usual case) the two channels as they are: not copied again.
         if rate == 48_000 || rate == 0 || two.is_empty() || two.iter().any(|c| c.is_empty()) {
@@ -271,6 +277,6 @@ mod tests {
             stereo(&[vec![1.0], vec![2.0], vec![3.0]]),
             [vec![1.0], vec![2.0]]
         );
-        assert!(stereo(&[]).is_empty());
+        assert!(stereo::<Vec<f32>>(&[]).is_empty());
     }
 }

@@ -16,9 +16,12 @@ use idn_open_protocol::node;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// The running Node whose log [`library_line`] writes to.
-static LOG_CORE: std::sync::Mutex<Option<std::sync::Weak<NodeCore>>> =
-    std::sync::Mutex::new(None);
+/// The running Node whose log [`library_line`] writes to (the last one started).
+///
+/// A process static, not the core's: the library's logger is one plain `fn(&str)` for
+/// the whole process (`idn_common::log::set_logger`, set once), which can carry no core
+/// of its own. Held weakly: a Node stopped isn't kept alive by it.
+static LOG_CORE: std::sync::Mutex<Option<std::sync::Weak<NodeCore>>> = std::sync::Mutex::new(None);
 
 /// A logger for a program that runs the Node alone (`idn-node run`; install it with
 /// `idn_open_protocol::log::set_logger`): the library's lines (the link, the local MQTT
@@ -26,7 +29,10 @@ static LOG_CORE: std::sync::Mutex<Option<std::sync::Weak<NodeCore>>> =
 /// on standard error before the Node has started. Without it they went nowhere. A host
 /// program keeps its own logger.
 pub fn library_line(m: &str) {
-    let core = LOG_CORE.lock_ok().as_ref().and_then(std::sync::Weak::upgrade);
+    let core = LOG_CORE
+        .lock_ok()
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade);
     match core {
         Some(c) => c.log(m),
         None => eprintln!("{m}"),
@@ -88,11 +94,7 @@ impl Place {
                 .map(PathBuf::from)
                 .map(|d| d.join("IDN Node"))
         } else {
-            std::env::var_os("XDG_STATE_HOME")
-                .filter(|d| !d.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-                .map(|d| d.join("idn-node"))
+            idn_common::paths::state_base().map(|d| d.join("idn-node"))
         }
     }
 }
@@ -107,18 +109,17 @@ pub async fn serve(
     stop: Option<tokio::sync::oneshot::Receiver<()>>,
     link: Option<std::net::SocketAddr>,
 ) -> std::io::Result<()> {
-    let how = How {
+    let cfg = Config {
         service: place.system,
         diagnostics: true,
         panel: true,
-        product: None,
-        release_key: None,
-        product_version: None,
-        auto_switch: None,
+        panel_port,
+        lan_panel_port: lan_port,
         link: link.is_some(),
         local_api: link,
+        ..Config::hosted(place)
     };
-    let r = serve_with(place, panel_port, lan_port, stop, None, how).await;
+    let r = serve_with(cfg, stop, None).await;
     // The process ends next (the service stopped by Windows' service manager, or Ctrl+C):
     // the stop notices of any output still alive go now, so other machines drop its
     // sources at once rather than in two minutes. (Not in `start`: a program hosting the
@@ -137,28 +138,6 @@ pub async fn serve(
 
 /// What [`start`] is told once the Node is up: it, and its panel's port.
 type Ready = std::sync::mpsc::Sender<(Arc<NodeCore>, u16, Option<crate::link::handle::LinkHandle>)>;
-
-/// How the Node runs in its process.
-struct How {
-    /// As the machine's service (an update stops and starts the service).
-    service: bool,
-    /// The process's stderr into the Node's log and its panics as crash reports.
-    diagnostics: bool,
-    /// The HTTP API runs.
-    panel: bool,
-    /// The host's release product ([`Config::product`]).
-    product: Option<String>,
-    /// [`Config::release_key`].
-    release_key: Option<[u8; 32]>,
-    /// [`Config::product_version`].
-    product_version: Option<String>,
-    /// [`Config::auto_switch`].
-    auto_switch: Option<bool>,
-    /// [`Config::link`].
-    link: bool,
-    /// [`Config::local_api`].
-    local_api: Option<std::net::SocketAddr>,
-}
 
 /// What every way out of [`serve_with`] after its endpoint is taken undoes: the endpoint
 /// (a socket file left behind), the Node's background work once it started, and the site
@@ -180,35 +159,32 @@ impl Drop for Ending<'_> {
     }
 }
 
+/// Runs the Node as `cfg` says until `stop` fires (or Ctrl+C), telling `ready` once it
+/// is up. (Its programs folder, `cfg.programs_dir`, is [`start`]'s to set.)
 async fn serve_with(
-    place: Place,
-    panel_port: Option<u16>,
-    lan_port: Option<u16>,
+    cfg: Config,
     stop: Option<tokio::sync::oneshot::Receiver<()>>,
     ready: Option<Ready>,
-    how: How,
 ) -> std::io::Result<()> {
+    let place = &cfg.place;
     // Its log and crash reports in its state directory; its own crash reports from before
     // join the programs' for the Site Manager (§N.16). (Process-wide: stderr and the panic
     // hook; a host program may keep its own, bug run O-L7.)
-    if how.diagnostics {
+    if cfg.diagnostics {
         idn_open_protocol::diag::init_in("idn-node", &place.state.join("logs"));
     }
     // The host program as the Node's carrier: its releases offered here and installed by
     // it (idn-site-manager.md §SM.9). Set at every start: none for the `idn-node` program.
     crate::update::set_host(
-        how.product.clone(),
-        how.release_key,
-        how.product_version.clone(),
+        cfg.product.clone(),
+        cfg.release_key,
+        cfg.product_version.clone(),
     );
     // The endpoint first: with another Node on it, nothing of this one starts (its clock,
     // enrollment and ports were up before the refusal).
-    let listener = ipc::listen(&place)?;
+    let listener = ipc::listen(place)?;
     // From here, every way out cleans up (the endpoint; the core once it runs).
-    let mut ending = Ending {
-        place: &place,
-        core: None,
-    };
+    let mut ending = Ending { place, core: None };
     let crashes = place.state.join("crashes");
     for p in idn_open_protocol::diag::crash_reports() {
         if let Some(name) = p.file_name() {
@@ -221,29 +197,31 @@ async fn serve_with(
     // How the carrier's last install went, and an update staged for this start handed to
     // the carrier (idn-site-manager.md §SM.9). The machine's service only when it is one
     // (bug run O-H1: every hosted Node counted as the service).
-    let service = how.service;
+    let service = cfg.service;
     crate::update::at_start(&place.state, service);
     let core = NodeCore::start(&place.state)?;
     *LOG_CORE.lock_ok() = Some(Arc::downgrade(&core));
     ending.core = Some(core.clone());
     core.set_service(service);
-    core.set_auto_switch_override(how.auto_switch);
+    core.set_auto_switch_override(cfg.auto_switch);
     // Ports given on the command line win for this run.
-    if let Some(p) = panel_port {
+    if let Some(p) = cfg.panel_port {
         core.set_panel_port(p);
     }
-    if let Some(p) = lan_port {
+    if let Some(p) = cfg.lan_panel_port {
         core.set_lan_port(p);
     }
     core.log(&format!("listening on {}", place.endpoint));
     // The link, the modules and the local API for programs (§N.44–§N.46). Never fatal:
     // the media services run without them.
-    let link = match how.link {
+    let link = match cfg.link {
         true => {
             let state = place.state.clone();
             let sites: Arc<dyn crate::link::sites::SiteStore> = core.clone();
             let name = Some(core.settings().name).filter(|n| !n.is_empty());
-            let listen = how.local_api;
+            let listen = cfg.local_api;
+            // (The core's word on it, the one kept: code review 2026-12.)
+            let service = core.runs_as_service();
             match tokio::task::spawn_blocking(move || {
                 crate::link::service::start(&state, sites, name, listen, service)
             })
@@ -267,12 +245,12 @@ async fn serve_with(
     // autostart starts it.)
     #[cfg(windows)]
     let _agents = service.then(|| {
-        crate::link::session::HelperSupervisor::start(
-            format!("\"{}\"", crate::link::service::session_exe().display()),
-            crate::link::session::Role::Agent,
-        )
+        crate::link::session::HelperSupervisor::start_agents(format!(
+            "\"{}\"",
+            crate::link::service::session_exe().display()
+        ))
     });
-    let panel = match how.panel {
+    let panel = match cfg.panel {
         true => Some(panel::Panel::start(core.clone())?),
         false => None,
     };
@@ -372,7 +350,7 @@ fn node_services(
     relay: Option<(std::net::SocketAddr, String)>,
 ) {
     use crate::supervisor::Supervisor;
-    use idn_open_protocol::node::bridges::Runs;
+    use idn_node_support::bridges::Runs;
     use std::collections::BTreeMap;
     use std::sync::atomic::Ordering;
     // A bridge's messages in the log under its service's title (by its arguments).
@@ -391,7 +369,10 @@ fn node_services(
         // The site link's way to the main site: this Node's relay (idn-node.md §N.14.2).
         .env(
             "IDN_SITE_LINK_RELAY",
-            &relay.as_ref().map(|(a, _)| a.to_string()).unwrap_or_default(),
+            &relay
+                .as_ref()
+                .map(|(a, _)| a.to_string())
+                .unwrap_or_default(),
         )
         .env(
             "IDN_SITE_LINK_TOKEN",
@@ -430,7 +411,7 @@ fn node_services(
             .filter_map(|s| Some((s.id.clone(), s.args.clone()?)))
             .collect();
         if want != said {
-            let label = |s: &idn_open_protocol::node::bridges::Service| match s.kind {
+            let label = |s: &idn_node_support::bridges::Service| match s.kind {
                 "sitelink" => "site link".to_owned(),
                 "aes67_send" => format!("AES67 send {:?}", s.title),
                 "aes67_recv" => format!("AES67 receive {:?}", s.title),
@@ -665,11 +646,12 @@ impl Handle {
     /// A token check for `engine` (`desk`, `switcher`, …) that reads the Node's current
     /// membership at every check ([`Handle::enrollment`]), so it follows the site joined,
     /// left or changed; named API keys' uses are told to the site as IDN's programs tell
-    /// them. `.pinned()` on it for tokens for this machine alone. After [`Handle::stop`]
-    /// it refuses every token (no site).
-    pub fn token_check(&self, engine: &str) -> Arc<idn_open_protocol::web::TokenCheck> {
+    /// them. After [`Handle::stop`] it refuses every token (no site).
+    pub fn token_check(&self, engine: &str) -> Arc<idn_web::TokenCheck> {
         let core = Arc::downgrade(&self.core);
-        idn_open_protocol::web::TokenCheck::following(engine, move || core.upgrade()?.enrollment())
+        idn_web::TokenCheck::builder(engine)
+            .membership(move || core.upgrade()?.enrollment())
+            .build()
     }
 
     /// Sets the site's address (its Discovery Server, `HOST[:PORT]`; `None`: none, sites
@@ -812,25 +794,7 @@ pub fn start(cfg: Config) -> std::io::Result<Handle> {
                 .thread_name("idn-node")
                 .enable_all()
                 .build()?;
-            let how = How {
-                service: cfg.service,
-                diagnostics: cfg.diagnostics,
-                panel: cfg.panel,
-                product: cfg.product,
-                release_key: cfg.release_key,
-                product_version: cfg.product_version,
-                auto_switch: cfg.auto_switch,
-                link: cfg.link,
-                local_api: cfg.local_api,
-            };
-            rt.block_on(serve_with(
-                cfg.place,
-                cfg.panel_port,
-                cfg.lan_panel_port,
-                Some(stop_rx),
-                Some(ready_tx),
-                how,
-            ))
+            rt.block_on(serve_with(cfg, Some(stop_rx), Some(ready_tx)))
         })?;
     match ready_rx.recv() {
         Ok((core, panel_port, link)) => Ok(Handle {
@@ -876,19 +840,20 @@ pub struct SiteStatus {
     pub error: Option<String>,
 }
 
-/// The membership now, typed (from the Node's status).
+/// The membership now, typed (from the Node's status's parts).
 pub fn site_status(core: &NodeCore) -> SiteStatus {
-    let s = core.status();
-    let opt = |k: &str| s.attr(k).filter(|v| !v.is_empty()).map(str::to_owned);
+    let p = core.status_parts();
+    let t = p.trust;
+    let set = |v: Option<String>| v.filter(|v| !v.is_empty());
     SiteStatus {
-        state: s.attr("state").unwrap_or("none").to_owned(),
-        connected: s.attr("connected") == Some("true"),
-        server: opt("server"),
-        code: opt("code"),
-        code_left: opt("code_left").and_then(|v| v.parse().ok()),
-        join_mode: opt("join_mode"),
-        site_devices: opt("site_devices").and_then(|v| v.parse().ok()),
-        error: opt("error"),
+        state: t.state,
+        connected: t.connected == Some(true),
+        server: set(p.settings.server),
+        code: set(t.code),
+        code_left: t.code_left,
+        join_mode: t.join_mode.map(str::to_owned),
+        site_devices: t.site_devices.and_then(|n| u32::try_from(n).ok()),
+        error: set(t.error),
     }
 }
 

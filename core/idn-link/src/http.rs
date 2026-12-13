@@ -11,7 +11,7 @@
 
 use crate::machine::streams::Streams;
 use crate::stream::Class;
-use idn_open_protocol::web::{Request, Response};
+use idn_web::{Request, Response};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::sync::Arc;

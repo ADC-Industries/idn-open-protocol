@@ -23,7 +23,9 @@
 #![allow(clippy::missing_safety_doc)] // the contract is stated once, above
 
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, Publisher, PublisherConfig};
+use idn_open_protocol::api::{
+    AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig, SamplePool,
+};
 use idn_open_protocol::audio::{Lane, LaneConfig, Mixer};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::node::routing::{AudioReceiver, Router, RouterConfig, RouterEvent};
@@ -42,8 +44,9 @@ pub mod linux;
 #[cfg(any(windows, target_os = "linux"))]
 mod object;
 
-/// The rates offered.
-pub const RATES: [u32; 4] = [44_100, 48_000, 88_200, 96_000];
+/// The rates offered: IDN's own (88.2 kHz, which nothing else in IDN runs at, is not:
+/// a program that chose it got a rate the desk can't give; code review).
+pub const RATES: [u32; 3] = idn_open_protocol::node::rate::RATES;
 /// Buffer sizes: smallest, largest, preferred (frames; powers of two between).
 pub const BUFFER: (u32, u32, u32) = (32, 2048, 256);
 
@@ -208,6 +211,57 @@ impl DeskClock {
     }
 }
 
+/// Samples since start and the time they were reached (ns since `epoch`), as one: the
+/// count odd while they are written (one writer, the clock's thread), as the desk
+/// clock's. Read as two atomics between the writes, a host could get the new count with
+/// the old time, a buffer off (code review).
+#[derive(Default)]
+struct Position {
+    seq: AtomicU64,
+    samples: AtomicU64,
+    nanos: AtomicU64,
+}
+
+impl Position {
+    fn set(&self, samples: u64, nanos: u64) {
+        self.seq.fetch_add(1, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        self.samples.store(samples, Ordering::Relaxed);
+        self.nanos.store(nanos, Ordering::Relaxed);
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// The count alone (the clock's own thread, the only writer).
+    fn samples(&self) -> u64 {
+        self.samples.load(Ordering::Relaxed)
+    }
+
+    /// The two from one write. No lock (a host may ask from its time-critical
+    /// callback): a write takes two stores, so a read tried again while one is under way
+    /// settles at once, unless the writer was stopped by the system mid-write (then it
+    /// gives the processor up between tries).
+    fn get(&self) -> (u64, u64) {
+        let mut tries = 0u32;
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            let read = (
+                self.samples.load(Ordering::Relaxed),
+                self.nanos.load(Ordering::Relaxed),
+            );
+            std::sync::atomic::fence(Ordering::Acquire);
+            if s1 % 2 == 0 && self.seq.load(Ordering::Relaxed) == s1 {
+                return read;
+            }
+            tries += 1;
+            if tries < 64 {
+                std::hint::spin_loop();
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
 /// The buffers, two halves per channel, as the program reads and writes them.
 struct Buffers {
     frames: usize,
@@ -279,7 +333,7 @@ pub struct Driver {
     /// sender while running).
     out_addr: Mutex<Option<(String, u16)>>,
     /// Samples since start and the time of the last buffer (ns since `epoch`).
-    position: Arc<(AtomicU64, AtomicU64)>,
+    position: Arc<Position>,
     /// The last clock's number (its thread's `ON_CLOCK`), kept until its sender is joined.
     clock_id: AtomicU64,
     /// The lanes' largest latency target now (ms; 0: none yet), kept by the router so a
@@ -361,6 +415,11 @@ impl Driver {
                     )
                     .map_err(|e| format!("IDN inputs: {e}"))?,
                 );
+                // Each route's lane lock to the Node, for its status and the Site Manager's.
+                {
+                    let lanes = lanes.clone();
+                    rx.lanes_from(move |tx| lanes.lock_ok().get(tx).map(Lane::stats));
+                }
                 let (input, lanes2, latency) = (input.clone(), lanes.clone(), c.latency_ms);
                 let (desk2, target2) = (desk.clone(), target_ms.clone());
                 Some(
@@ -370,13 +429,18 @@ impl Driver {
                                 let mut l = lanes2.lock_ok();
                                 // Its own, unless the site sets the receiver's (§A.12).
                                 let want = b.latency_ms.unwrap_or(latency);
-                                let lane = l.entry(b.tx.to_owned()).or_insert_with(|| {
-                                    input.lock_ok().lane(&LaneConfig {
-                                        latency_ms: want,
-                                        max_correction_ppm: 1000.0,
-                                        ..Default::default()
-                                    })
-                                });
+                                // (Its name copied only when its lane is made: nothing
+                                // allocated per block.)
+                                let lane = match l.get_mut(b.tx) {
+                                    Some(lane) => lane,
+                                    None => l.entry(b.tx.to_owned()).or_insert_with(|| {
+                                        input.lock_ok().lane(&LaneConfig {
+                                            latency_ms: want,
+                                            max_correction_ppm: 1000.0,
+                                            ..Default::default()
+                                        })
+                                    }),
+                                };
                                 // The desk on this machine shares the program's clock (R.26):
                                 // its sound needs only a buffer and a block of room.
                                 let near = desk2.want_ms.load(Ordering::Relaxed);
@@ -389,15 +453,16 @@ impl Driver {
                                     want
                                 };
                                 lane.follow_latency(want);
-                                let at = idn_open_protocol::audio::site_time(
+                                let (at, paced) = idn_open_protocol::audio::site_stamp(
                                     b.audio.header.timestamp,
                                     b.audio.header.metadata.as_deref(),
                                 );
-                                lane.push_timed(
+                                lane.push_timed_paced(
                                     b.audio.header.sample_rate,
                                     &b.audio.channels,
                                     Some(b.map),
                                     at,
+                                    paced,
                                 );
                                 // A transmitter on this machine (shared memory): the desk,
                                 // whose clock the program's buffers follow.
@@ -408,13 +473,13 @@ impl Driver {
                                         b.audio.header.sample_rate,
                                     );
                                 }
-                                let most = l.values().map(|x| x.stats().target_ms).max();
+                                let most = l.values().map(Lane::target_ms).max();
                                 target2.store(most.unwrap_or(0), Ordering::Relaxed);
                             }
                             RouterEvent::Gone(tx) => {
                                 let mut l = lanes2.lock_ok();
                                 l.remove(tx);
-                                let most = l.values().map(|x| x.stats().target_ms).max();
+                                let most = l.values().map(Lane::target_ms).max();
                                 target2.store(most.unwrap_or(0), Ordering::Relaxed);
                                 drop(l);
                                 desk2.gone(tx);
@@ -537,15 +602,12 @@ impl Driver {
 
     /// Samples since start and the time they were reached (ns).
     pub fn position(&self) -> (u64, u64) {
-        (
-            self.position.0.load(Ordering::Relaxed),
-            self.position.1.load(Ordering::Relaxed),
-        )
+        self.position.get()
     }
 
     /// Nanoseconds of this driver's clock now.
     pub fn now_ns(&self) -> u64 {
-        self.base_ns + self.epoch.elapsed().as_nanos() as u64
+        system_time_after(self.base_ns, self.epoch.elapsed())
     }
 
     /// Starts the clock: every buffer, the inputs filled, `switch(ctx, half, …)` called,
@@ -589,8 +651,8 @@ impl Driver {
         // The program's sound out: through a channel to the sender, so a slow network never
         // holds up the program's next buffer. Bounded: a sender stuck that long loses
         // blocks rather than the machine its memory (12 MB/s grew).
-        // (The clock thread fills buffers handed back by the sender, which makes the blocks:
-        // it allocated one per channel each buffer, ~1500 a second at 32 frames, on the
+        // (The clock thread fills buffers handed to it by the sender, which makes them: it
+        // allocated one per channel each buffer, ~1500 a second at 32 frames, on the
         // raised-priority thread; bug run 2026-11-25.)
         let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, Vec<Vec<f32>>)>(64);
         let (spare_tx, spare_rx) = std::sync::mpsc::sync_channel::<Vec<Vec<f32>>>(64);
@@ -604,24 +666,35 @@ impl Driver {
         // The output handed over once the sender runs (a sender that didn't start kept
         // it, and every later start had none).
         let (out_tx, out_rx) = std::sync::mpsc::sync_channel::<Option<Output>>(1);
+        // The buffers of blocks sent, back from the network when it has sent them, for the
+        // clock's next blocks (room for the blocks in hand and those receivers still hold;
+        // shared sound buffers).
+        let pool = SamplePool::new(2 * blocks * outputs.max(1));
+        // The clock follows site time: the buffers are cut by the site clock, which the
+        // inputs' lanes and the sound's clock marks are told (idn-clock.md §C.3, §C.4).
+        let paced = Arc::new(AtomicBool::new(false));
+        let paced_tx = paced.clone();
         let sender = std::thread::Builder::new()
             .name("idn-asio-send".into())
             .spawn(move || {
                 let out = out_rx.recv().ok().flatten();
                 while let Ok((sample_rate, b)) = rx.recv() {
-                    if let Some(o) = &out {
-                        // (A panic here ended the sender, the output with it.)
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            o.send_audio(
-                                AudioBlock {
-                                    sample_rate,
-                                    channels: b.clone(),
-                                },
-                                None,
-                            )
-                        }));
-                    }
-                    let _ = spare_tx.try_send(b);
+                    let Some(o) = &out else {
+                        let _ = spare_tx.try_send(b);
+                        continue;
+                    };
+                    // The block goes on to the network as it is (taken, not copied: code
+                    // review); the clock gets an empty one in its place, from the pool.
+                    let (block, empty) = to_send(&pool, sample_rate, b, frames);
+                    let _ = spare_tx.try_send(empty);
+                    let opts = AudioOptions {
+                        paced_by_site: paced_tx.load(Ordering::Relaxed),
+                        ..AudioOptions::default()
+                    };
+                    // (A panic here ended the sender, the output with it.)
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        o.send_audio(block, opts)
+                    }));
                 }
                 out
             })
@@ -678,20 +751,26 @@ impl Driver {
                         // alternating).
                         let mut k: u64 = 0;
                         let k0 = if runs == 1 {
-                            position.0.store(0, Ordering::Relaxed);
+                            position.set(0, position.get().1);
                             0
                         } else {
                             idn_open_protocol::log::log(&format!(
                                 "asio: the driver's clock was started again after an error ({}×)",
                                 runs - 1
                             ));
-                            position.0.load(Ordering::Relaxed) / frames as u64 + 1
+                            position.samples() / frames as u64 + 1
                         };
                         while !stop2.load(Ordering::Relaxed) {
                             beat.beat();
                             // In 64 bits: `period * k as u32` wrapped after 2³² buffers (33 days
                             // of 32-frame buffers), and the clock then spun without a buffer.
                             let due_mono = pacer.due(k);
+                            let on_site =
+                                pacer.source() == idn_open_protocol::audio::pace::Source::Site;
+                            paced.store(on_site, Ordering::Relaxed);
+                            if let Some(m) = &input {
+                                m.set_site_paced(on_site);
+                            }
                             let due = base
                                 + Duration::from_nanos(
                                     due_mono.saturating_sub(base_mono).max(0) as u64
@@ -731,9 +810,8 @@ impl Driver {
                             // reference to them may be live while it writes them.
                             drop(g);
                             let samples = (k0 + k) * frames as u64;
-                            let now = base_ns + epoch.elapsed().as_nanos() as u64;
-                            position.0.store(samples, Ordering::Relaxed);
-                            position.1.store(now, Ordering::Relaxed);
+                            let now = system_time_after(base_ns, epoch.elapsed());
+                            position.set(samples, now);
                             // The program reads the inputs and writes the outputs of this half.
                             // SAFETY: `ctx` is the driver object (object.rs), whose last
                             // Release stops this clock before it goes; no Rust reference to the
@@ -1145,5 +1223,126 @@ fn system_time_ns() -> u64 {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         0
+    }
+}
+
+/// The program's buffer `b` as a block for the network, its channels shared with it (not
+/// copied) and going back to `pool` once sent, and an empty block for the clock to fill in
+/// its place: each channel a buffer of the pool's with room for `frames` (the clock fills
+/// it without allocating; none is made per buffer when the pool has one back).
+fn to_send(
+    pool: &SamplePool,
+    sample_rate: u32,
+    b: Vec<Vec<f32>>,
+    frames: usize,
+) -> (AudioBlock, Vec<Vec<f32>>) {
+    let empty = (0..b.len())
+        .map(|_| {
+            let mut v = pool.take(0);
+            v.reserve(frames);
+            v
+        })
+        .collect();
+    let shared = b.into_iter().map(|c| pool.share(c)).collect();
+    (AudioBlock::shared(sample_rate, shared), empty)
+}
+
+/// `timeGetTime`'s wrap, ns: a 32-bit count of milliseconds (every 49.7 days).
+const TIME_GET_TIME_WRAP_NS: u64 = (1 << 32) * 1_000_000;
+
+/// The system time (as [`system_time_ns`]) `elapsed` after `base_ns`: on Windows wrapped as
+/// `timeGetTime` wraps, so it stays the clock hosts compare it with past the wrap (bug run
+/// 2026-12).
+fn system_time_after(base_ns: u64, elapsed: std::time::Duration) -> u64 {
+    let ns = base_ns + elapsed.as_nanos() as u64;
+    if cfg!(windows) {
+        wrapped_like_time_get_time(ns)
+    } else {
+        ns
+    }
+}
+
+/// `ns` taken modulo `timeGetTime`'s wrap.
+fn wrapped_like_time_get_time(ns: u64) -> u64 {
+    ns % TIME_GET_TIME_WRAP_NS
+}
+
+#[cfg(test)]
+mod system_time_tests {
+    use super::*;
+
+    /// Past `timeGetTime`'s wrap the stamps start again from 0, as the host's clock does.
+    #[test]
+    fn stamps_wrap_as_time_get_time_does() {
+        let near = TIME_GET_TIME_WRAP_NS - 5_000_000;
+        assert_eq!(wrapped_like_time_get_time(near), near);
+        assert_eq!(wrapped_like_time_get_time(near + 10_000_000), 5_000_000);
+        let after = system_time_after(near, std::time::Duration::from_millis(10));
+        if cfg!(windows) {
+            assert_eq!(after, 5_000_000);
+        } else {
+            assert_eq!(after, near + 10_000_000);
+        }
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    /// A block sent and let go by the network: its buffers are the clock's again (no new
+    /// one), empty and with room for a buffer.
+    #[test]
+    fn a_sent_blocks_buffers_come_back_for_the_clock() {
+        let pool = SamplePool::new(8);
+        let frames = 64;
+        let program = vec![vec![0.5f32; frames], vec![-0.5f32; frames]];
+        let at: Vec<*const f32> = program.iter().map(|c| c.as_ptr()).collect();
+        let (block, empty) = to_send(&pool, 48_000, program, frames);
+        // Sent as it was, not copied.
+        assert_eq!(block.sample_rate, 48_000);
+        assert_eq!(block.channels[0].as_ptr(), at[0]);
+        assert_eq!(block.channels[1][frames - 1], -0.5);
+        assert_eq!(empty.len(), 2);
+        assert!(empty.iter().all(|c| c.is_empty() && c.capacity() >= frames));
+        // Still held by the network: nothing back yet.
+        assert_eq!(pool.spare(), 0);
+        drop(block);
+        assert_eq!(pool.spare(), 2);
+        // The next block's empty ones are those buffers.
+        let (_next, again) = to_send(&pool, 48_000, empty, frames);
+        assert!(again.iter().all(|c| at.contains(&c.as_ptr())));
+        assert!(again.iter().all(|c| c.is_empty() && c.capacity() >= frames));
+    }
+}
+
+#[cfg(test)]
+mod position_tests {
+    use super::Position;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A position read while the clock writes it is always one write's count and time
+    /// (code review: the new count with the old time).
+    #[test]
+    fn a_position_is_read_whole() {
+        let p = Arc::new(Position::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (p, stop) = (p.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut k = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    k += 1;
+                    p.set(k * 32, k * 1000);
+                }
+            })
+        };
+        for _ in 0..200_000 {
+            let (samples, nanos) = p.get();
+            assert_eq!(samples / 32, nanos / 1000, "{samples} {nanos}");
+        }
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
     }
 }

@@ -4,7 +4,7 @@
 //! log when it can be reached).
 
 use super::*;
-use idn_open_protocol::web::problems::problem;
+use idn_web::problems::problem;
 use serde_json::{Value, json};
 
 /// The Site Manager not reachable for this long is a problem (a restart of either isn't).

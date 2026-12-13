@@ -30,7 +30,7 @@ use idn_common::sync::LockOk as _;
 use idn_display_proto::proto::{
     FromChild, Idle, ScreenInfo, Settings, Show, State, Status, ToChild,
 };
-use idn_open_protocol::web::audit::Audit;
+use idn_web::audit::Audit;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -58,11 +58,21 @@ const EVENTS_KEPT: usize = 256;
 pub const SERVICE_FILE: &str = "service.json";
 /// How long a screen has to answer a thumbnail (a device may decode a keyframe for it).
 const THUMBNAIL_WAIT: Duration = Duration::from_secs(5);
+/// The least time between two thumbnails asked of one screen's process (each is a GPU
+/// readback and a JPEG on the thread that draws the feed); one asked sooner, or while one
+/// is still out, gets the last thumbnail, or [`THUMBNAIL_BUSY`] (bug run 2026-12).
+const THUMBNAIL_EVERY: Duration = Duration::from_secs(1);
+/// The answer to a thumbnail over the limit with none kept yet.
+pub const THUMBNAIL_BUSY: &str = "the screen is busy with a thumbnail; try again in a second";
 /// How often the sound cards are listed again.
 const CARDS_EVERY: Duration = Duration::from_secs(60);
 /// The window dropped pictures are counted over, and how many in it make a problem.
 const DROP_WINDOW: Duration = Duration::from_secs(60);
 const DROPS_A_PROBLEM: u64 = 60;
+/// How long a screen's settings stay resolved (each path checked on the disk, the logo
+/// looked for) while they don't change: a file come or gone is seen after this (bug run
+/// 2026-12: resolved at every look, ten times a second, under the lock).
+const RESOLVE_EVERY: Duration = Duration::from_secs(2);
 
 /// Starts and lists the screens' processes (the real one runs `idn-display`; the tests'
 /// is in memory).
@@ -114,6 +124,8 @@ struct Running {
     /// What it was last sent: the feed, the settings (files resolved).
     sent_feed: Option<String>,
     sent_settings: Option<Settings>,
+    /// The saved settings last resolved, when, and what they resolved to.
+    resolved: Option<(Settings, Instant, Settings)>,
     /// Its screen and GPU once its window is up.
     ready: Option<(ScreenInfo, String)>,
     status: Option<Status>,
@@ -121,6 +133,25 @@ struct Running {
     sent_test: bool,
     /// Its dropped-picture counter over the last minute: (when, the count).
     drops: VecDeque<(Instant, u64)>,
+    /// The last thumbnail asked of it: its id and when; `None` once answered.
+    thumb_out: Option<(u64, Instant)>,
+    /// When it was last asked for a thumbnail, and the last good one it sent.
+    thumb_at: Option<Instant>,
+    thumb_last: Option<Vec<u8>>,
+}
+
+impl Running {
+    /// Whether a new thumbnail may be asked of it at `now`: none still out (an unanswered
+    /// one counts until [`THUMBNAIL_WAIT`]) and [`THUMBNAIL_EVERY`] since the last.
+    fn may_thumb(&self, now: Instant) -> bool {
+        let out = self
+            .thumb_out
+            .is_some_and(|(_, t)| now.duration_since(t) < THUMBNAIL_WAIT);
+        let soon = self
+            .thumb_at
+            .is_some_and(|t| now.duration_since(t) < THUMBNAIL_EVERY);
+        !out && !soon
+    }
 }
 
 struct Inner {
@@ -258,18 +289,18 @@ pub struct Service {
     version: idn_common::sync::Version,
     pub audit: Arc<Audit>,
     /// Site-signed tokens (engine `display`), with a Node.
-    pub tokens: Option<Arc<idn_open_protocol::web::TokenCheck>>,
-    pub lan: Option<idn_open_protocol::web::PasswordGate>,
+    pub tokens: Option<Arc<idn_web::TokenCheck>>,
+    pub lan: Option<idn_web::PasswordGate>,
     /// Thumbnails come back by id, with when (one answered after its asker gave up
     /// went at the next; bug run 2026-11-24: it stayed for good).
     thumbs: Mutex<HashMap<u64, Thumb>>,
     thumbs_ready: Condvar,
     next_id: AtomicU64,
-    seq: Mutex<idn_open_protocol::web::events::Sequencer>,
+    seq: Mutex<idn_web::events::Sequencer>,
     stop: AtomicBool,
     /// The failure events to the Site Manager's log through the Node (idn-node.md §N.41),
     /// rate-limited; its sink set by whoever runs the service.
-    pub log: idn_open_protocol::web::problems::LogForward,
+    pub log: idn_web::problems::LogForward,
 }
 
 /// `logo.png`, `logo.jpg` or `logo.jpeg` in `dir`, if there.
@@ -298,7 +329,7 @@ impl Service {
         dir: &Path,
         media: Option<PathBuf>,
         driver: Box<dyn Driver>,
-        tokens: Option<Arc<idn_open_protocol::web::TokenCheck>>,
+        tokens: Option<Arc<idn_web::TokenCheck>>,
     ) -> Arc<Service> {
         let _ = std::fs::create_dir_all(dir);
         // (A damaged file is set aside and said, never read as none and saved over.)
@@ -316,7 +347,8 @@ impl Service {
             version: idn_common::sync::Version::at(1),
             audit: Audit::for_engine(Some(dir)),
             lan: tokens.clone().map(|t| {
-                idn_open_protocol::web::PasswordGate::tokens_only(t, "idn_display", "X-IDN-Display")
+                use idn_web::{PasswordGate, guard::DISPLAY};
+                PasswordGate::tokens_only(t, DISPLAY.session(), DISPLAY.header)
             }),
             tokens,
             thumbs: Mutex::default(),
@@ -406,11 +438,28 @@ impl Service {
         self.version.wait_past(after, timeout)
     }
 
-    fn save(&self, g: &Inner) {
+    /// `screens.json` written; why not, for the command to answer (bug run 2026-12: a
+    /// change that only lived in memory was answered OK and gone after a restart).
+    fn save(&self, g: &Inner) -> Result<(), String> {
+        let path = self.dir.join(FILE);
         let body = serde_json::to_vec_pretty(&g.saved).unwrap_or_default();
-        if let Err(e) = idn_common::fsutil::write(self.dir.join(FILE), body) {
-            eprintln!("idn-display: {}: {e}", self.dir.join(FILE).display());
+        idn_common::fsutil::write(&path, body).map_err(|e| {
+            eprintln!("idn-display: {}: {e}", path.display());
+            format!("{}: {e}", path.display())
+        })
+    }
+
+    /// [`Service::save`], and on failure `name`'s entry put back as it was (`old`), so
+    /// what the service holds stays what is saved.
+    fn save_or_undo(&self, g: &mut Inner, name: &str, old: Option<Saved>) -> Result<(), String> {
+        let done = self.save(g);
+        if done.is_err() {
+            match old {
+                Some(o) => g.saved.insert(name.to_owned(), o),
+                None => g.saved.remove(name),
+            };
         }
+        done
     }
 
     /// A screen named by `r` among those listed (or saved): its name.
@@ -581,10 +630,11 @@ impl Service {
         let mut g = self.inner.lock_ok();
         let g = &mut *g;
         let now = Instant::now();
+        // (Identify over moves the state too: a long poll hears it; bug run 2026-12.)
+        let before = (g.identify.len(), g.test.len());
         g.identify.retain(|_, (t, _)| *t > now);
-        let before = g.test.len();
         g.test.retain(|_, t| t.is_none_or(|t| t > now));
-        if g.test.len() != before {
+        if (g.identify.len(), g.test.len()) != before {
             self.bump(g);
         }
         // Ended by themselves: their last words are why.
@@ -618,8 +668,17 @@ impl Service {
                 || g.test.contains_key(&s.name)
                 || (g.saved.contains_key(&s.name) && saved.settings.idle == Idle::Fallback);
             if !want {
-                if g.running.remove(&s.name).is_some() {
+                let ran = g.running.remove(&s.name).is_some();
+                if ran {
                     g.last.remove(&s.name);
+                }
+                // A screen nothing is wanted on isn't failing (one that failed during
+                // identify stayed `screen_failed`; bug run 2026-12).
+                let failed = g.failed.contains_key(&s.name);
+                if failed {
+                    g.came_up(&s.name);
+                }
+                if ran || failed {
                     self.bump(g);
                 }
                 continue;
@@ -640,10 +699,14 @@ impl Service {
                                 link,
                                 sent_feed: None,
                                 sent_settings: None,
+                                resolved: None,
                                 ready: None,
                                 status: None,
                                 sent_test: false,
                                 drops: VecDeque::new(),
+                                thumb_out: None,
+                                thumb_at: None,
+                                thumb_last: None,
                             },
                         );
                         self.bump(g);
@@ -655,19 +718,28 @@ impl Service {
                     }
                 }
             }
-            let resolved = self.resolved(&saved.settings);
             let Some(r) = g.running.get_mut(&s.name) else {
                 continue;
             };
+            let fresh = r.resolved.as_ref().is_some_and(|(given, at, _)| {
+                *given == saved.settings && now.duration_since(*at) < RESOLVE_EVERY
+            });
+            if !fresh {
+                let out = self.resolved(&saved.settings);
+                r.resolved = Some((saved.settings.clone(), now, out));
+            }
+            let Some((_, _, resolved)) = &r.resolved else {
+                continue;
+            };
             // Settings first (the sound card, the wall's sync group), then the feed.
-            if r.sent_settings.as_ref() != Some(&resolved)
+            if r.sent_settings.as_ref() != Some(resolved)
                 && r.link
                     .send(&ToChild::Settings {
                         settings: resolved.clone(),
                     })
                     .is_ok()
             {
-                r.sent_settings = Some(resolved);
+                r.sent_settings = Some(resolved.clone());
             }
             if r.sent_feed.as_deref() != Some(saved.feed.as_str())
                 && r.link
@@ -707,12 +779,14 @@ impl Service {
             for m in msgs {
                 match m {
                     FromChild::Ready { screen, adapter } => {
-                        let lines = self.identify_lines(g, &name);
                         let ident = g.identify.get(&name).map(|(t, _)| *t);
+                        // (The lines list the machine's interfaces: only made for an
+                        // identify waiting; bug run 2026-12.)
+                        let lines = ident.map(|_| self.identify_lines(g, &name));
                         if let Some(r) = g.running.get_mut(&name) {
                             r.ready = Some((screen, adapter));
                             // Identify asked for before it was up.
-                            if let Some(t) = ident {
+                            if let (Some(t), Some(lines)) = (ident, lines) {
                                 let _ = r.link.send(&ToChild::Identify {
                                     lines,
                                     seconds: t.saturating_duration_since(now).as_secs_f64(),
@@ -730,6 +804,16 @@ impl Service {
                                 .filter(|j| j.starts_with(&[0xff, 0xd8]))
                                 .ok_or_else(|| "the screen sent no picture".to_owned()),
                         };
+                        // The screen may be asked again; a good one is kept for askers
+                        // over the limit.
+                        if let Some(run) = g.running.get_mut(&name) {
+                            if run.thumb_out.is_some_and(|(o, _)| o == id) {
+                                run.thumb_out = None;
+                            }
+                            if let Ok(j) = &r {
+                                run.thumb_last = Some(j.clone());
+                            }
+                        }
                         let mut t = self.thumbs.lock_ok();
                         t.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(10));
                         t.insert(id, (Instant::now(), r));
@@ -753,7 +837,20 @@ impl Service {
             .get(name)
             .and_then(|r| r.status.clone())
             .unwrap_or_default();
-        let ev = transitions(&before, &st, &feed);
+        // A process started again (it ended, or was restarted) while its feed was lost:
+        // the loss goes on while the new one connects, so the feed coming back is
+        // `recovered`, not `playing` (§D.8.4; bug run 2026-12).
+        let mut was = before.clone();
+        if matches!(was.state, State::Idle | State::Connecting)
+            && let Some(l) = g
+                .last
+                .get(name)
+                .filter(|l| matches!(l.state, State::Lost | State::Fallback))
+        {
+            was.state = l.state;
+            was.for_s = l.for_s;
+        }
+        let ev = transitions(&was, &st, &feed);
         let key = |s: &Status| {
             (
                 s.state,
@@ -787,7 +884,9 @@ impl Service {
     }
 
     /// What the screen shows, `width` pixels wide, as a JPEG (from its process: what is
-    /// on the screen, overlays and fallback included).
+    /// on the screen, overlays and fallback included). At most one is asked of a screen at
+    /// a time, and one each [`THUMBNAIL_EVERY`]; an asker over that gets the last one (at
+    /// the width it was asked at), or [`THUMBNAIL_BUSY`] with none yet.
     pub fn thumbnail(&self, screen: &ScreenRef, width: u32) -> Result<Vec<u8>, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         {
@@ -798,7 +897,13 @@ impl Service {
                 .get_mut(&name)
                 .filter(|r| r.ready.is_some())
                 .ok_or_else(|| format!("{name} shows nothing now (no feed)"))?;
+            let now = Instant::now();
+            if !r.may_thumb(now) {
+                return r.thumb_last.clone().ok_or_else(|| THUMBNAIL_BUSY.to_owned());
+            }
             r.link.send(&ToChild::Thumbnail { id, width })?;
+            r.thumb_out = Some((id, now));
+            r.thumb_at = Some(now);
         }
         let t = self.thumbs.lock_ok();
         let (mut t, _) = self

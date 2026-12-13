@@ -1,0 +1,267 @@
+//! Tests of the link client: the outbox following the site, a join with no answer, a
+//! command sent twice at once.
+
+use super::*;
+use std::sync::atomic::Ordering::Relaxed;
+
+/// A link client with no site, in a folder of its own (kept while the test runs).
+fn client(name: &str) -> (LinkClient, idn_common::testing::TempDir) {
+    let dir = idn_common::testing::TempDir::new(name);
+    let c = LinkClient::start(LinkConfig {
+        state_dir: dir.to_path_buf(),
+        name: "test machine".into(),
+        version: "0".into(),
+        sites: None,
+        settings: None,
+        carrier: None,
+    })
+    .unwrap();
+    (c, dir)
+}
+
+/// Items queued for a site that is no longer the active one, which can't be deleted: the
+/// outbox keeps the old site's note and nothing is sent from it until they are gone
+/// (code review 2026-12: noted as the new site's, they went to its Site Manager).
+#[test]
+fn another_sites_items_are_not_sent_while_they_cant_be_deleted() {
+    let (c, dir) = client("link-outbox-foreign");
+    let note = dir.join("outbox.site");
+    std::fs::write(&note, "aaaa").unwrap();
+    c.send("note", b"for site aaaa".to_vec()).unwrap();
+    c.0.outbox.fail_removes.store(true, Relaxed);
+    // The active site is none now: the items were site aaaa's.
+    c.follow_outbox(None);
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "aaaa");
+    assert!(!c.outbox_is_ours(), "nothing sent while they are there");
+    assert_eq!(c.0.outbox.len().unwrap(), 1);
+    // Once they can be deleted: gone, and the note follows the active site.
+    c.0.outbox.fail_removes.store(false, Relaxed);
+    assert!(c.outbox_is_ours());
+    assert_eq!(c.0.outbox.len().unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "");
+    c.stop();
+}
+
+/// A Site Manager that takes the join and never answers: the join gives up after its
+/// wait (code review 2026-12: it waited for ever, and the Node's join call with it).
+#[test]
+fn a_join_never_answered_gives_up() {
+    let (c, dir) = client("link-join-silent");
+    let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: dir.join("authority"),
+        passphrase: None,
+    })
+    .unwrap();
+    let (creds, ca) = (a.server_creds(), a.ca_der());
+    let me = c.clone();
+    let (r, took) = runtime().block_on(async move {
+        let door = Arc::new(
+            idn_nat::door::Door::bind("127.0.0.1:0".parse().unwrap(), transport::door_limits())
+                .unwrap(),
+        );
+        let port = door.local_addr().unwrap().port();
+        let server = transport::QuicServer::on_door(door, creds, ca);
+        // The Site Manager: takes the join's stream and its item, and never answers.
+        tokio::spawn(async move {
+            while let Some(link) = server.accept().await {
+                tokio::spawn(async move {
+                    if let Ok((_s, mut r)) = link.accept().await {
+                        let _ = wire::read_item(&mut r).await;
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        let token =
+            crate::token::Token::new(&a.ca_fingerprint(), vec![format!("idn://127.0.0.1:{port}")])
+                .unwrap();
+        let t = std::time::Instant::now();
+        let r = me.join(&token, Duration::from_secs(1)).await;
+        (r, t.elapsed())
+    });
+    let e = r.err().expect("no join without an answer");
+    assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    c.stop();
+}
+
+/// The same command arriving twice at once (sent again after a reconnect) runs once, and
+/// both get its answer (code review 2026-12: the second could be answered "may have
+/// run" while the first ran).
+#[test]
+fn a_command_sent_twice_at_once_runs_once() {
+    let (c, _dir) = client("link-command-twice");
+    let mut programs = c.commands().unwrap();
+    let it = Item::new(wire::OP_REQUEST, "plant.start", b"{}".to_vec());
+    let (one, two) = (c.clone(), c.clone());
+    let (a, b, runs) = runtime().block_on(async move {
+        // The program: answers each command after a moment, counting them.
+        let program = tokio::spawn(async move {
+            let mut runs = 0;
+            while let Ok(Some(cmd)) =
+                tokio::time::timeout(Duration::from_secs(2), programs.recv()).await
+            {
+                runs += 1;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                cmd.answer(true, b"done".to_vec());
+            }
+            runs
+        });
+        let (i1, i2) = (it.clone(), it);
+        let a = tokio::spawn(async move { one.command(i1).await });
+        let b = tokio::spawn(async move { two.command(i2).await });
+        (a.await.unwrap(), b.await.unwrap(), program.await.unwrap())
+    });
+    assert_eq!(runs, 1);
+    assert_eq!(a, (wire::ST_OK, b"done".to_vec()));
+    assert_eq!(b, a);
+    c.stop();
+}
+
+/// Sites a test sets: the active one as `site` says.
+struct TestSites {
+    key: idn_open_protocol::trust::pki::KeyFile,
+    site: Mutex<Option<LinkSite>>,
+}
+
+impl SiteStore for TestSites {
+    fn key(&self) -> &idn_open_protocol::trust::pki::KeyFile {
+        &self.key
+    }
+    fn active(&self) -> Option<LinkSite> {
+        self.site.lock_ok().clone()
+    }
+    fn join(&self, _j: &Joined) -> io::Result<String> {
+        Err(err("no joins here"))
+    }
+    fn keep_crl(&self, _slot: &str, _der: &[u8]) {}
+    fn leave(&self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The new site's hello coming as soon as the site is the active one, while the switch
+/// is still under way: its settings are kept (bug run 2026-12: the switch cleared them
+/// after following the outbox, so a hello in between lost them until the next one).
+#[test]
+fn a_new_sites_settings_from_a_hello_during_the_switch_are_kept() {
+    let dir = idn_common::testing::TempDir::new("link-site-switch");
+    let sites = Arc::new(TestSites {
+        key: idn_open_protocol::trust::pki::KeyFile::load_or_create(&dir.join("device.key"))
+            .unwrap(),
+        site: Mutex::new(None),
+    });
+    let c = LinkClient::start(LinkConfig {
+        state_dir: dir.join("link"),
+        name: "test machine".into(),
+        version: "0".into(),
+        sites: Some(sites.clone()),
+        settings: None,
+        carrier: None,
+    })
+    .unwrap();
+    let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+        state_dir: dir.join("authority"),
+        passphrase: None,
+    })
+    .unwrap();
+    let creds = Arc::new(DeviceCreds {
+        key: sites.key.clone(),
+        cert_der: Vec::new(),
+        anchor: Arc::new(idn_open_protocol::trust::pki::Anchor::new(a.ca_der()).unwrap()),
+    });
+    let b = LinkSite {
+        slot: "site-2".into(),
+        urls: vec!["ws://127.0.0.1:1/l".into()],
+        ca: a.ca_der(),
+        cert: b"site 2".to_vec(),
+        crl: Vec::new(),
+        name: String::new(),
+        tags: BTreeMap::new(),
+    };
+    let settings = br#"{"modules":{"m":1}}"#;
+    // A hand-over running: the switch (this one, or the 2 s look's) waits for it.
+    let one = c.0.config.one.lock_ok();
+    *sites.site.lock_ok() = Some(b.clone());
+    let me = c.clone();
+    let switch = std::thread::spawn(move || me.refresh_site());
+    // The hello, as soon as the new site is the active one.
+    let t = std::time::Instant::now();
+    let mut hello = false;
+    while t.elapsed() < Duration::from_millis(500) {
+        if c.still_site(&b) {
+            c.apply_config(settings, &creds, &b, true);
+            hello = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(one);
+    switch.join().unwrap();
+    if !hello {
+        c.apply_config(settings, &creds, &b, true);
+    }
+    assert_eq!(c.site_config(), serde_json::json!({"modules": {"m": 1}}));
+    c.stop();
+}
+
+/// A command the program's queue had no room for is run when sent again once there is
+/// room (bug run 2026-12: the "not taken" answer was kept as the command's for good).
+#[test]
+fn a_command_refused_for_a_full_queue_runs_when_sent_again() {
+    let (c, _dir) = client("link-command-full");
+    let mut programs = c.commands().unwrap();
+    // The program's queue full.
+    loop {
+        let (reply, _) = oneshot::channel();
+        let filler = Command {
+            kind: "filler".into(),
+            payload: Vec::new(),
+            id: String::new(),
+            reply,
+        };
+        if c.0.commands.try_send(filler).is_err() {
+            break;
+        }
+    }
+    let it = Item::new(wire::OP_REQUEST, "plant.start", b"{}".to_vec());
+    let me = c.clone();
+    let (first, again) = runtime().block_on(async move {
+        let first = me.command(it.clone()).await;
+        // The queue drained; the program answers what comes next.
+        while programs.try_recv().is_ok() {}
+        let program = tokio::spawn(async move {
+            if let Some(cmd) = programs.recv().await {
+                cmd.answer(true, b"done".to_vec());
+            }
+        });
+        let again = me.command(it).await;
+        program.await.unwrap();
+        (first, again)
+    });
+    assert_eq!(first.0, wire::ST_UNKNOWN);
+    assert_eq!(again, (wire::ST_OK, b"done".to_vec()));
+    c.stop();
+}
+
+/// The name a join or a hello offers: the machine's files' name first, then the Node's
+/// name now (set after the link started: lab 2026-12-12, `set name=U4` then a token join
+/// went in under the host name), then the one the link started with; blanks skipped.
+#[test]
+fn the_name_offered_is_the_one_set_now() {
+    assert_eq!(name_to_offer(None, Some("U4"), "HOST"), "U4");
+    assert_eq!(name_to_offer(Some("Booth"), Some("U4"), "HOST"), "Booth");
+    assert_eq!(name_to_offer(Some("  "), Some(" U4 "), "HOST"), "U4");
+    assert_eq!(name_to_offer(None, Some(""), "HOST"), "HOST");
+    assert_eq!(name_to_offer(None, None, "HOST"), "HOST");
+}
+
+/// A client with no Node around it offers the name it started with, and its status says
+/// the name offered.
+#[test]
+fn a_client_on_its_own_offers_its_start_name() {
+    let (c, _dir) = client("idn-link-name-now");
+    assert_eq!(c.name_now(), "test machine");
+    assert_eq!(c.status().name, "test machine");
+    c.stop();
+}

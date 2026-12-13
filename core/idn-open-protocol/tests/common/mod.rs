@@ -3,10 +3,8 @@
 
 use idn_common::testing::{TempDir, wait_until};
 use idn_open_protocol::discovery::DiscoveryServer;
-use idn_open_protocol::trust::{
-    Authority, AuthorityConfig, AuthorityEvent, DeviceRole, Enrollment, EnrollmentConfig,
-    TrustState,
-};
+use idn_open_protocol::trust::{DeviceRole, Enrollment, EnrollmentConfig, TrustState};
+use idn_authority::{Authority, AuthorityConfig, AuthorityEvent};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::sync::Arc;
@@ -15,7 +13,8 @@ use std::time::{Duration, Instant};
 
 /// A UDP relay to `target`: datagrams sent to the returned address reach `target`, and
 /// its answers come back. Setting the flag drops everything both ways, as a pulled cable
-/// or a powered-off host would: nothing is closed, the peer just goes silent.
+/// or a powered-off host would: nothing is closed, the peer just goes silent. The relay
+/// (its thread and sockets) ends when the flag is dropped.
 pub fn udp_relay(target: SocketAddr) -> (SocketAddr, Arc<AtomicBool>) {
     let front = UdpSocket::bind("127.0.0.1:0").unwrap();
     let back = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -29,7 +28,9 @@ pub fn udp_relay(target: SocketAddr) -> (SocketAddr, Arc<AtomicBool>) {
     std::thread::spawn(move || {
         let mut client: Option<SocketAddr> = None;
         let mut buf = vec![0u8; 65536];
-        loop {
+        // Until the test drops its flag (each relay's thread ran for the life of the
+        // process; bug run 2026-12).
+        while Arc::strong_count(&c) > 1 {
             while let Ok((n, from)) = front.recv_from(&mut buf) {
                 client = Some(from);
                 if !c.load(Ordering::Relaxed) {
@@ -91,7 +92,7 @@ pub fn open_site(
         passphrase: passphrase.map(str::to_owned),
     })
     .unwrap();
-    let ds = DiscoveryServer::start(0, Some(authority.clone())).unwrap();
+    let ds = authority.discovery_server(0).unwrap();
     let server = format!("127.0.0.1:{}", ds.port());
     (authority, ds, server)
 }
@@ -115,7 +116,7 @@ impl Site {
 /// An app's settings: named `name`, its state in `state_dir`, joining through the
 /// Discovery Server at `server` with `passphrase`, or without one (it then asks to join
 /// and waits for an approval or a code). For other settings:
-/// `EnrollmentConfig { admin_code, ..device_config(..) }`.
+/// `EnrollmentConfig { role, ..device_config(..) }`.
 pub fn device_config(
     server: &str,
     state_dir: &Path,
@@ -128,7 +129,6 @@ pub fn device_config(
         name: name.into(),
         role: DeviceRole::App,
         passphrase: passphrase.map(str::to_owned),
-        admin_code: None,
     }
 }
 

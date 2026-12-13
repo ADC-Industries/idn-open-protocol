@@ -252,9 +252,10 @@ const GROUPS: &[G] = &[
                 "Protocol",
                 &[
                     (
-                        "v2",
-                        "PTP v2 (AES67): leads, or follows the best clock (default)",
+                        "auto",
+                        "Automatic: PTP v2, and a bridge by itself on the Site Manager\u{2019}s machine or one with network audio while Dante-compatible equipment keeps time in v1 (default)",
                     ),
+                    ("v2", "PTP v2 (AES67): leads, or follows the best clock"),
                     (
                         "v1",
                         "PTP v1: follows Dante-compatible equipment without AES67, or leads where none does",
@@ -343,10 +344,7 @@ const GROUPS: &[G] = &[
             sel(
                 "sitelink.mode",
                 "Mode",
-                &[
-                    ("", "Off"),
-                    ("remote", "A remote site"),
-                ],
+                &[("", "Off"), ("remote", "A remote site")],
             ),
             nr("sitelink.limit", "Limit each way, Mbit/s", "40", 1, 10000),
             ph("sitelink.groups", Text, "Groups", "all"),

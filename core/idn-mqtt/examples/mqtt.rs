@@ -6,7 +6,7 @@
 //! (The site broker lets programs on its own machine in without a login.)
 
 use rumqttc::v5::mqttbytes::QoS;
-use rumqttc::v5::mqttbytes::v5::Packet;
+use rumqttc::v5::mqttbytes::v5::{Packet, PubAckReason};
 use rumqttc::v5::{AsyncClient, Event, MqttOptions};
 use std::time::Duration;
 
@@ -75,11 +75,18 @@ async fn main() {
             )
             .await
             .unwrap();
-            // Until the broker has it.
+            // Until the broker has it; a refusal (a reserved topic, not kept) is said and
+            // fails (bug run 2026-12).
             let end = tokio::time::Instant::now() + Duration::from_secs(5);
             while let Ok(ev) = tokio::time::timeout_at(end, el.poll()).await {
                 match ev {
-                    Ok(Event::Incoming(Packet::PubAck(_))) => return,
+                    Ok(Event::Incoming(Packet::PubAck(ack))) => match ack.reason {
+                        PubAckReason::Success | PubAckReason::NoMatchingSubscribers => return,
+                        r => {
+                            eprintln!("refused by the broker: {r:?}");
+                            std::process::exit(1);
+                        }
+                    },
                     Ok(_) => {}
                     Err(e) => {
                         eprintln!("{e}");

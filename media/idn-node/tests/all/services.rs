@@ -106,6 +106,27 @@ fn services_switch_off_and_on_and_report_their_state() {
         (x.attr("state"), x.attr("restarts"), x.attr("line")),
         (Some("running"), Some("2"), Some("30.0 fps"))
     );
+    // A newer runner (another log-in) runs them, then stops them for the session now in
+    // front and says so: the first runner's states are shown again (bug run 2026-12).
+    let newer = Node::connect_to(&endpoint, "idn session").unwrap();
+    newer
+        .request(
+            Element::new("services_state").with_child(
+                Element::new("service")
+                    .with_attr("id", "screen:1")
+                    .with_attr("up", "true")
+                    .with_attr("restarts", "9")
+                    .with_attr("for_s", "1")
+                    .with_attr("line", "newer"),
+            ),
+        )
+        .unwrap();
+    assert_eq!(service(&n, "screen:1").attr("restarts"), Some("9"));
+    newer
+        .request(Element::new("services_state").with_attr("here", "false"))
+        .unwrap();
+    assert_eq!(service(&n, "screen:1").attr("restarts"), Some("2"));
+    drop(newer);
     drop(runner);
     assert_eq!(
         wait_state(&n, "screen:1", &["no_session"]).attr("state"),

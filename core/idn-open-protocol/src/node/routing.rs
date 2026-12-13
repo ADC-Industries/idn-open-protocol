@@ -271,7 +271,8 @@ pub fn matrix_json(status: &Element, machine: &str) -> serde_json::Value {
 
 /// A route of an `audio_rx` element as JSON (§A.4, §A.16): `ch`, `tx`, `tx_ch`, `state`,
 /// `signal`, and how its sound arrives (`via` `machine` or `network`, `cast` `multicast`
-/// or `unicast` on the network, `transport` as the library names it), once sound came.
+/// or `unicast` on the network, `transport` as the library names it), once sound came;
+/// its lane's `lock` and `cost` while it plays.
 pub fn route_json(r: &Element) -> serde_json::Value {
     let t = r.attr("via").unwrap_or("");
     let (via, cast) = via_of(t);
@@ -284,6 +285,101 @@ pub fn route_json(r: &Element) -> serde_json::Value {
         "via": (!via.is_empty()).then_some(via),
         "cast": cast,
         "transport": (!t.is_empty()).then_some(t),
+        // Whether its lane is locked to the source, in words (null: not said).
+        "lock": lock_from(r).map(|l| l.json()),
+        // What its lane costs, as the desk's lanes say it (`LaneCost::json`; null: not
+        // said). Routes from one transmitter share its lane, so they say the same.
+        "cost": cost_from(r).map(|c| c.json()),
+    })
+}
+
+/// `e` with a route's lane lock (a `route_state` `ch`, a status `route`): `lock` `1`
+/// passing through, `0` resampling; `lock_ms` adjusted while through, `lock_ppm` the
+/// drift corrected otherwise; `lock_ended` why passing through last ended; `lock_stopped`
+/// `1` when nothing has come from the source for over 2 s.
+pub fn with_lock(mut e: Element, l: &crate::audio::LaneLock) -> Element {
+    e = e.with_attr("lock", if l.through { "1" } else { "0" });
+    if l.through {
+        e = e.with_attr("lock_ms", &format!("{:.1}", l.fixed_ms));
+    } else {
+        e = e.with_attr("lock_ppm", &format!("{:.1}", l.ppm));
+    }
+    if !l.ended.is_empty() {
+        e = e.with_attr("lock_ended", l.ended);
+    }
+    if l.stopped {
+        e = e.with_attr("lock_stopped", "1");
+    }
+    e
+}
+
+/// A route's lane lock from its attributes ([`with_lock`]); `None` when not said or not
+/// a finite number.
+pub fn lock_from(e: &Element) -> Option<crate::audio::LaneLock> {
+    let through = match e.attr("lock")? {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    let num = |k: &str| match e.attr(k) {
+        None => Some(0.0),
+        Some(v) => v.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
+    };
+    Some(crate::audio::LaneLock {
+        through,
+        fixed_ms: num("lock_ms")?,
+        ppm: num("lock_ppm")?,
+        ended: crate::audio::LaneLock::ended_name(e.attr("lock_ended").unwrap_or("")),
+        stopped: e.attr("lock_stopped") == Some("1"),
+    })
+}
+
+/// `e` with a route's lane cost (a `route_state` `ch`, a status `route`): `cost`, its
+/// figures in one attribute, comma-separated: `correcting_ns`, `correcting_blocks`,
+/// `correcting_sound_ns`, `through_ns`, `through_blocks`, `through_sound_ns`, `pull_ns`,
+/// `pull_calls`, `pull_sound_ns`, `push_us_per_s`, `pull_us_per_s`.
+pub fn with_cost(e: Element, c: &crate::audio::LaneCost) -> Element {
+    e.with_attr(
+        "cost",
+        &format!(
+            "{},{},{},{},{},{},{},{},{},{:.1},{:.1}",
+            c.correcting_ns,
+            c.correcting_blocks,
+            c.correcting_sound_ns,
+            c.through_ns,
+            c.through_blocks,
+            c.through_sound_ns,
+            c.pull_ns,
+            c.pull_calls,
+            c.pull_sound_ns,
+            c.push_us_per_s,
+            c.pull_us_per_s
+        ),
+    )
+}
+
+/// A route's lane cost from its attribute ([`with_cost`]); `None` when not said, not 11
+/// figures, or one of them not a number (the smoothed two: not one from 0 to under 10¹²,
+/// so what is said again stays short).
+pub fn cost_from(e: &Element) -> Option<crate::audio::LaneCost> {
+    let v: Vec<&str> = e.attr("cost")?.split(',').map(str::trim).collect();
+    if v.len() != 11 {
+        return None;
+    }
+    let n = |i: usize| v[i].parse::<u64>().ok();
+    let f = |i: usize| v[i].parse::<f64>().ok().filter(|x| (0.0..1e12).contains(x));
+    Some(crate::audio::LaneCost {
+        correcting_ns: n(0)?,
+        correcting_blocks: n(1)?,
+        correcting_sound_ns: n(2)?,
+        through_ns: n(3)?,
+        through_blocks: n(4)?,
+        through_sound_ns: n(5)?,
+        pull_ns: n(6)?,
+        pull_calls: n(7)?,
+        pull_sound_ns: n(8)?,
+        push_us_per_s: f(9)?,
+        pull_us_per_s: f(10)?,
     })
 }
 
@@ -396,7 +492,7 @@ impl RouteTable {
                 self.latency(&name),
             ));
         }
-        crate::trust::pki::write_private(path, doc.to_xml().as_bytes())
+        idn_common::fsutil::write_private(path, doc.to_xml().as_bytes())
     }
 
     /// A receiver's routes, by channel.

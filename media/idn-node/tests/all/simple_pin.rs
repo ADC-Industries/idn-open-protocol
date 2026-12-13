@@ -3,15 +3,14 @@
 //! would go to this test's Node as its program connects (`diag` is process-wide).
 
 use crate::common;
-use common::free_port;
+use common::{free_port, join_request, poll_every};
 
 use idn_common::testing::{TempDir, wait_for};
-use idn_open_protocol::discovery::DiscoveryServer;
 use idn_open_protocol::node::Node;
-use idn_open_protocol::trust::{Authority, AuthorityConfig, AuthorityEvent};
+use idn_authority::{Authority, AuthorityConfig};
 use idn_open_protocol::xml::Element;
 use std::process::{Child, Command};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// This machine's person confirms the site's code too (§N.11).
 fn confirm_code(node: &Node) {
@@ -48,7 +47,7 @@ fn the_site_holds_the_simple_mode_pin() {
         passphrase: None,
     })
     .unwrap();
-    let ds = DiscoveryServer::start(0, Some(authority.clone())).unwrap();
+    let ds = authority.discovery_server(0).unwrap();
     let endpoint = sock("node-pin");
     // Not looking for a site by itself: another test here announces one, which a fresh
     // Node joins when it is the only one it finds.
@@ -87,30 +86,22 @@ fn the_site_holds_the_simple_mode_pin() {
         .unwrap();
     authority.open_pairing(Duration::from_secs(60));
     let fp = node.enrollment().fingerprint();
-    let end = Instant::now() + Duration::from_secs(15);
-    let req = loop {
-        if let Some(AuthorityEvent::JoinRequested(r)) = authority.recv(Duration::from_millis(200))
-            && r.fingerprint == fp
-        {
-            break r;
-        }
-        assert!(Instant::now() < end, "no join request");
-    };
-    authority.approve(req.id).unwrap();
+    let req = join_request(&authority, &fp);
+    authority.approve(req.id, None).unwrap();
     confirm_code(&node);
     // (Enrolled, the machine connects again as a member: a few seconds.)
     let set = |attrs: &[(&str, &str)]| {
-        let end = Instant::now() + Duration::from_secs(20);
-        loop {
-            match authority.set_node(&fp, attrs, Duration::from_secs(5)) {
-                Ok(r) if r.attr("ok") == Some("true") => return,
-                r => assert!(Instant::now() < end, "set_node: {r:?}"),
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
+        poll_every(
+            Duration::from_secs(20),
+            Duration::from_millis(200),
+            || match authority.set_node(&fp, attrs, Duration::from_secs(5)) {
+                Ok(r) if r.attr("ok") == Some("true") => Ok(()),
+                r => Err(format!("set_node: {r:?}")),
+            },
+        )
     };
     // The Site Manager sets its PIN and keeps it.
-    let hash = idn_open_protocol::web::hash_password("2468").unwrap();
+    let hash = idn_web::hash_password("2468").unwrap();
     set(&[("panel_pin", &hash), ("panel_site_only", "true")]);
     assert_eq!(node.panel_lock().unwrap(), (true, true));
     let e = node.set_panel_pin(Some("9999")).unwrap_err();

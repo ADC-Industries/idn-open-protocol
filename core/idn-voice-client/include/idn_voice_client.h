@@ -59,9 +59,15 @@ typedef void (*IdnVoiceEventCallback)(void *user_data, const char *event_json);
  *               "transport": "auto"|"quic"|"websocket",
  *               "link_connect_ms": 3000, "link_retry_s": 60, "link_keepalive_ms": 5000,
  *               "ws_connect_ms": 10000, "retry_overlap_ms": 3000,
- *               "hold_mic_s": 30, "fec_loss_pct": 10, "listen": true,
- *               "allow_plain": false}
+ *               "hold_mic_s": 30, "hold_cmd_s": 30, "hold_message_s": 600,
+ *               "hold_sos_s": 3600, "hold_cmds": 100, "fec_loss_pct": 10,
+ *               "listen": true, "allow_plain": false}
  * (the enrolment answer's fields keep their names: pass it with the credential).
+ * A command that waited longer than "hold_cmd_s" to be sent ("hold_message_s" for a
+ * message, "hold_sos_s" for an SOS; the link down) is dropped, not sent late; past
+ * "hold_cmds" waiting the oldest goes, an SOS only when no other is left. Each dropped
+ * one comes as {"event": "error", "what": "<its t>", "error": "not sent: ..."}. Joins
+ * and leaves are never dropped.
  * The Site Manager's GET /api/v1/voice answer may be passed too, with the credential
  * added: "https" (Voice's HTTPS origin; /voice is added) joins "urls", and "link" may be
  * its object {"port", "addrs", "cert_sha256"}. "listen": false for an app that only talks
@@ -70,8 +76,9 @@ typedef void (*IdnVoiceEventCallback)(void *user_data, const char *event_json);
  * "allow_plain": true; loopback ones are kept.
  * callback may be NULL (no events). On a configuration that can't work: NULL, and the
  * callback is called once before this returns with
- * {"event": "error", "what": "config", "error": "..."} (with no callback the reason
- * isn't reported: check the configuration with one while developing).
+ * {"event": "error", "what": "config", "error": "..."}; when the client can't start (its
+ * threads), the same with "what": "start" (with no callback the reason isn't reported:
+ * check the configuration with one while developing).
  */
 IdnVoiceClient *idn_voice_connect(const char *config_json, IdnVoiceEventCallback callback,
                                   void *user_data);

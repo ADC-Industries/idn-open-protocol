@@ -1,0 +1,347 @@
+//! The site loop's turns for the remembered sites: the active site's record kept up to
+//! date, and the auto-switch (§N.43.2); and the programs holding the auto-switch back
+//! (§N.43.5).
+
+use super::*;
+use crate::server::requests::Req;
+
+/// What the auto-switch does once it has looked at the network (§N.43.2).
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::server) enum AutoSwitch {
+    /// Nothing: the active site's Site Manager is there, or no other remembered site is.
+    Stay,
+    /// To this slot: the one other remembered site found.
+    To(String),
+    /// Several other remembered sites found (how many): none is chosen.
+    Choose(usize),
+}
+
+/// The auto-switch's choice: `active`, the active site's id (empty: none known);
+/// `others`, the remembered sites it may switch to (slot, id); `found`, the CA
+/// fingerprints the Site Managers on the network announce.
+pub(in crate::server) fn auto_switch_pick(
+    active: &str,
+    others: &[(String, String)],
+    found: &[String],
+) -> AutoSwitch {
+    let seen = |id: &str| !id.is_empty() && found.iter().any(|f| f.starts_with(id));
+    // The active site's own Site Manager on the network: not lost, no switch.
+    if seen(active) {
+        return AutoSwitch::Stay;
+    }
+    let hits: Vec<&String> = others
+        .iter()
+        .filter(|(_, id)| seen(id))
+        .map(|(slot, _)| slot)
+        .collect();
+    match hits.as_slice() {
+        [] => AutoSwitch::Stay,
+        [slot] => AutoSwitch::To((*slot).clone()),
+        many => AutoSwitch::Choose(many.len()),
+    }
+}
+
+impl NodeCore {
+    /// Each round of the site loop: the active site's record kept up to date (its id once
+    /// it approved, its name, this machine's role, where it was reached, when it was last
+    /// active), an older slot of the same site dropped, a revocation noted.
+    pub(in crate::server) fn settle_site(&self) {
+        // Not while the settings change: they and the membership are put in place one
+        // after the other, and a round between them paired one site's enrollment with
+        // another's slot (bug run 2026-12-02). A busy round is skipped.
+        let Ok(_one_at_a_time) = self.changing.try_lock() else {
+            return;
+        };
+        self.sweep_slots();
+        // Any slot joined whose id isn't noted yet (active too briefly): from its CA.
+        for other in self.slots() {
+            let mut r = self.stored_record(&other);
+            if r.id.is_empty() && self.slot_dir(&other).join(RECORD).exists() {
+                // (`record` has it from the CA, read again only once that changes.)
+                let id = self.record(&other).id;
+                if !id.is_empty() {
+                    r.id = id;
+                    self.save_record(&other, &r);
+                }
+            }
+        }
+        let s = self.settings();
+        let Some(slot) = s.site.clone() else { return };
+        let Some(e) = self.enrollment() else { return };
+        // (As kept: an id not noted yet is noted here, with the older slots of that site.)
+        let mut r = self.stored_record(&slot);
+        let before = r.clone();
+        let state = e.state();
+        // Revoked, or refused once it was a member (its certificate gone, a new join
+        // denied): the same for a remembered site.
+        if matches!(state, TrustState::Revoked)
+            || (matches!(state, TrustState::Denied) && !r.id.is_empty())
+        {
+            if !r.revoked {
+                r.revoked = true;
+                self.problem_events.emit(
+                    "site_revoked",
+                    "warning",
+                    &format!("the site {} revoked this machine", r.shown_name()),
+                    serde_json::json!({"site": r.id, "server": r.server}),
+                );
+            }
+        } else if let Some(id) = e.ca_id() {
+            r.id = id.clone();
+            // The same site in an older slot (joined again by another address): one slot
+            // per site, its pushed values carried over when this one has none. (Every
+            // round: the id may have been noted from the CA above already, which skipped
+            // this; bug run 2026-12-02.)
+            for other in self.slots() {
+                if other != slot && self.record(&other).id == id {
+                    let o = self.record(&other);
+                    if r.pushed.is_empty() {
+                        r.pushed = o.pushed;
+                    }
+                    self.drop_slot(&other);
+                }
+            }
+            if let Some(f) = self
+                .sites_found()
+                .into_iter()
+                .chain(self.sites_seen_list.lock_ok().iter().cloned())
+                .find(|f| f.ca.starts_with(&id))
+            {
+                r.name = f.name;
+            }
+            if matches!(state, TrustState::Enrolled { connected: true }) {
+                r.revoked = false;
+                let now = idn_common::epoch::secs();
+                if now.saturating_sub(r.last_active) >= 60 {
+                    r.last_active = now;
+                }
+                if let Ok(a) = idn_open_protocol::discovery::ds::server_addr(&r.server) {
+                    r.last_address = Some(a.ip().to_string());
+                }
+            }
+        }
+        if r.name.is_empty() {
+            r.name = self
+                .trial_site()
+                .map(|t| t.name)
+                .unwrap_or_else(|| host_of(&r.server));
+        }
+        if let Some(server) = s.server.as_ref()
+            && r.server != *server
+        {
+            r.server = server.clone();
+        }
+        if r.psk != s.psk {
+            r.psk = s.psk;
+        }
+        if r != before {
+            self.save_record(&slot, &r);
+        }
+    }
+
+    /// Whether the auto-switch is on: the host's choice while it runs
+    /// ([`Self::set_auto_switch_override`]), else the setting `sites.auto_switch`.
+    pub(in crate::server) fn auto_switch_on(&self, s: &Settings) -> bool {
+        match self.auto_switch_override.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => s.sites.auto_switch,
+        }
+    }
+
+    /// The auto-switch's turn (§N.43.2), from the site loop: with the active site out of
+    /// reach for `sites.switch_after` (20 s just after the start) or no site active, the
+    /// network is looked at every 30 s; exactly one other remembered site found is
+    /// switched to ([`auto_switch_pick`]).
+    pub(in crate::server) fn auto_switch_turn(
+        &self,
+        next_look: &mut Instant,
+        unreachable: &mut Option<Instant>,
+    ) {
+        let s = self.settings();
+        // A site reached by the link only has no Site Manager on this network to look
+        // for: never "lost" here; one reached both ways is reached while either is.
+        let connected = self.link_only_site(&s)
+            || self.link_connected(&s)
+            || matches!(
+                self.enrollment().map(|e| e.state()),
+                Some(TrustState::Enrolled { connected: true })
+            );
+        if connected {
+            // Out of reach again later: a choice made by hand gives way then.
+            if unreachable.is_some() {
+                *unreachable = None;
+            }
+            self.auto_lost.store(false, Ordering::Relaxed);
+            return;
+        }
+        let since = *unreachable.get_or_insert_with(Instant::now);
+        if !self.auto_lost.swap(true, Ordering::Relaxed) {
+            self.auto_paused.store(false, Ordering::Relaxed);
+        }
+        let wait = if self.uptime() < Duration::from_secs(60) {
+            Duration::from_secs(20).min(Duration::from_secs(s.sites.switch_after))
+        } else {
+            Duration::from_secs(s.sites.switch_after)
+        };
+        if !self.auto_switch_on(&s)
+            || !self.site_holds.lock_ok().is_empty()
+            || self.auto_paused.load(Ordering::Relaxed)
+            || since.elapsed() < wait
+            || Instant::now() < *next_look
+            || self.site_locked()
+            || runs_own_site(&s)
+        {
+            return;
+        }
+        *next_look = Instant::now() + Duration::from_secs(30);
+        let others: Vec<(String, String)> = self
+            .slots()
+            .into_iter()
+            .filter(|x| s.site.as_deref() != Some(x.as_str()) && self.slot_joined(x))
+            .filter_map(|x| {
+                let r = self.record(&x);
+                (!r.revoked && !r.id.is_empty()).then_some((x, r.id))
+            })
+            .collect();
+        if others.is_empty() {
+            return;
+        }
+        let found = idn_open_protocol::discovery::site::find_sites(Duration::from_secs(2));
+        self.note_seen(&found);
+        let active = s
+            .site
+            .as_deref()
+            .map(|slot| self.record(slot).id)
+            .unwrap_or_default();
+        let cas: Vec<String> = found.iter().map(|f| f.ca.clone()).collect();
+        match auto_switch_pick(&active, &others, &cas) {
+            AutoSwitch::To(slot) => {
+                if let Err(e) = self.switch_site(&slot, true) {
+                    self.log(&format!("sites: switching by itself: {e}"));
+                }
+            }
+            AutoSwitch::Stay => {}
+            AutoSwitch::Choose(n) => self.log(&format!(
+                "sites: {n} remembered sites found on the network; choose one"
+            )),
+        }
+    }
+
+    /// Notes the sites found on the network (for the list's `found`).
+    pub(in crate::server) fn note_seen(
+        &self,
+        found: &[idn_open_protocol::discovery::site::SiteInfo],
+    ) {
+        *self.sites_seen.lock_ok() = found
+            .iter()
+            .map(|f| f.ca.chars().take(16).collect())
+            .collect();
+        *self.sites_seen_list.lock_ok() = found.to_vec();
+    }
+
+    /// A connected program holds the auto-switch back (§N.43.5) while its connection
+    /// lasts, or lets go: `reason` is shown with it (the panel, `idn-node sites`).
+    /// Switching by hand still works.
+    pub(in crate::server) fn site_hold(&self, cid: u64, app: &str, on: bool, reason: &str) {
+        let mut h = self.site_holds.lock_ok();
+        let was = h.len();
+        if on {
+            let reason: String = reason
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(120)
+                .collect();
+            h.insert(cid, (app.to_owned(), reason));
+        } else {
+            h.remove(&cid);
+        }
+        let now = h.len();
+        drop(h);
+        if now != was {
+            self.log(&format!(
+                "sites: {app} {} the auto-switch",
+                if on { "holds" } else { "let go of" }
+            ));
+        }
+    }
+
+    /// A program's connection ended: its hold too.
+    pub(in crate::server) fn release_site_hold(&self, cid: u64) {
+        let gone = self.site_holds.lock_ok().remove(&cid);
+        if let Some((app, _)) = gone {
+            self.log(&format!(
+                "sites: {app} disconnected: its hold on the auto-switch ends"
+            ));
+        }
+    }
+
+    /// The host's choice of the auto-switch (`host::Config::auto_switch`): it wins over
+    /// the setting while it runs.
+    pub fn set_auto_switch_override(&self, v: Option<bool>) {
+        self.auto_switch_override.store(
+            match v {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            },
+            Ordering::Relaxed,
+        );
+    }
+
+    /// A program holds the auto-switch back while connected (§N.43.5).
+    /// (Under the clients' lock: a program that disconnected while this waited is
+    /// gone from them, and its hold never set; set after the disconnect's release it
+    /// stayed for good. `on`: true/1/yes/on, anything else lets go.)
+    pub(in crate::server) fn req_site_hold(&self, rq: &Req<'_>) -> Element {
+        let (cid, m) = (rq.cid, rq.m);
+        let clients = self.clients.lock_ok();
+        let Some(app) = clients.get(&cid).map(|c| c.app.clone()) else {
+            return rq.error("bad", "this program is disconnecting");
+        };
+        let on = matches!(
+            m.attr("on").map(str::to_ascii_lowercase).as_deref(),
+            Some("true" | "1" | "yes" | "on")
+        );
+        self.site_hold(cid, &app, on, m.attr("reason").unwrap_or(""));
+        drop(clients);
+        rq.ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The auto-switch's choice (§N.43.2): the one other remembered site found; none
+    /// while the active site's Site Manager is there; none of several.
+    #[test]
+    fn the_auto_switch_takes_the_one_site_found() {
+        let a = "a1a1a1a1a1a1a1a1";
+        let b = "b2b2b2b2b2b2b2b2";
+        let c = "c3c3c3c3c3c3c3c3";
+        let others = vec![
+            ("site-2".to_owned(), b.to_owned()),
+            ("site-3".to_owned(), c.to_owned()),
+        ];
+        let ca = |id: &str| format!("{id}{}", "0".repeat(48));
+        assert_eq!(
+            auto_switch_pick(a, &others, &[ca(b)]),
+            AutoSwitch::To("site-2".into())
+        );
+        assert_eq!(auto_switch_pick(a, &others, &[ca(a), ca(b)]), AutoSwitch::Stay);
+        assert_eq!(auto_switch_pick(a, &others, &[]), AutoSwitch::Stay);
+        assert_eq!(
+            auto_switch_pick(a, &others, &[ca(b), ca(c)]),
+            AutoSwitch::Choose(2)
+        );
+        // No site active (or its id not known yet): any one found is taken.
+        assert_eq!(
+            auto_switch_pick("", &others, &[ca(c)]),
+            AutoSwitch::To("site-3".into())
+        );
+        // A site with no id noted is never matched (an empty id starts every CA).
+        let unnamed = vec![("site-4".to_owned(), String::new())];
+        assert_eq!(auto_switch_pick("", &unnamed, &[ca(b)]), AutoSwitch::Stay);
+    }
+}

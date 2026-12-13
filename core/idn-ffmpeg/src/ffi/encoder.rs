@@ -222,8 +222,13 @@ impl Encoder {
                     c.hw_frames_ctx = frames.new_ref();
                     enc.upload = Upload::D3d12(frames);
                 }
+                // 10 bits are handed in as P010 only (`FfEncoder::encode16`): a planar
+                // encoder would be given a two-plane picture.
                 None if p.planar && p.ten_bit.is_some() => {
-                    c.pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_YUV420P10LE
+                    return Err(io::Error::other(format!(
+                        "{}: no 10-bit pictures for a planar encoder",
+                        p.name
+                    )));
                 }
                 None if p.planar => c.pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_YUV420P,
                 None => c.pix_fmt = sw,
@@ -299,20 +304,28 @@ impl Encoder {
         hw: Frame,
         keyframe: bool,
         captions: &[u8],
-    ) -> io::Result<Vec<(Vec<u8>, bool)>> {
+    ) -> io::Result<Vec<(Vec<u8>, bool, i64)>> {
         // SAFETY: a frame of ours.
         unsafe { (*hw.0).pts = self.n };
         self.send(&hw, keyframe, captions)
     }
 
+    /// The index the next picture handed in gets (0, 1, 2…): an access unit out names
+    /// the picture it is of by it (the encoder's pipeline gives it out later).
+    pub fn next_index(&self) -> i64 {
+        self.n
+    }
+
     /// Encodes an NV12 picture, with closed captions (A/53 `cc_data`; empty: none);
-    /// returns the access units out: (data, keyframe).
+    /// returns the access units out: (data, keyframe, the index of the picture it is of:
+    /// [`next_index`](Self::next_index) when that went in; `AV_NOPTS_VALUE` if the
+    /// encoder didn't say).
     pub fn encode(
         &mut self,
         nv12: &Frame,
         keyframe: bool,
         captions: &[u8],
-    ) -> io::Result<Vec<(Vec<u8>, bool)>> {
+    ) -> io::Result<Vec<(Vec<u8>, bool, i64)>> {
         let input = match &self.upload {
             Upload::System => {
                 // SAFETY: a frame of ours.
@@ -356,7 +369,7 @@ impl Encoder {
         f: &Frame,
         keyframe: bool,
         captions: &[u8],
-    ) -> io::Result<Vec<(Vec<u8>, bool)>> {
+    ) -> io::Result<Vec<(Vec<u8>, bool, i64)>> {
         // SAFETY: a frame of ours; the side data is allocated with `captions.len()` bytes
         // before they are copied in.
         unsafe {
@@ -389,7 +402,7 @@ impl Encoder {
 
     /// The end: the pictures it still holds encoded and given out (a file's last ones);
     /// it takes no more after this.
-    pub fn flush(&mut self) -> io::Result<Vec<(Vec<u8>, bool)>> {
+    pub fn flush(&mut self) -> io::Result<Vec<(Vec<u8>, bool, i64)>> {
         // SAFETY: our open encoder; a null frame asks it to finish.
         let r = unsafe { ff::avcodec_send_frame(self.ctx, std::ptr::null()) };
         if r < 0 && r != ff::AVERROR_EOF {
@@ -398,7 +411,7 @@ impl Encoder {
         self.drain()
     }
 
-    fn drain(&mut self) -> io::Result<Vec<(Vec<u8>, bool)>> {
+    fn drain(&mut self) -> io::Result<Vec<(Vec<u8>, bool, i64)>> {
         let mut out = Vec::new();
         loop {
             // SAFETY: our open encoder and our packet.
@@ -411,9 +424,11 @@ impl Encoder {
             unsafe {
                 let data = packet_bytes(self.pkt.0);
                 let key = (*self.pkt.0).flags & ff::AV_PKT_FLAG_KEY as c_int != 0;
+                // The picture's index (`next_index` when it went in): its pts here.
+                let index = (*self.pkt.0).pts;
                 ff::av_packet_unref(self.pkt.0);
                 if !data.is_empty() {
-                    out.push((data, key));
+                    out.push((data, key, index));
                 }
             }
         }

@@ -140,13 +140,17 @@ impl Console {
             .get(name)
             .cloned()
             .ok_or("no such snapshot")?;
-        if let Some(f) = scope.fade_s {
-            if !(0.0..=10.0).contains(&f) {
-                return Err("fade_s: 0 to 10 seconds".into());
-            }
-            self.shared.desk.lock_ok().next_fade(f);
+        if let Some(f) = scope.fade_s
+            && !(0.0..=10.0).contains(&f)
+        {
+            return Err("fade_s: 0 to 10 seconds".into());
         }
         self.edit(true, |cur| {
+            // The fade set in this change's turn: set before it, another recall's change
+            // could take it (bug run 2026-12).
+            if let Some(f) = scope.fade_s {
+                self.shared.desk.lock_ok().next_fade(f);
+            }
             *cur = recalled(&s, cur, scope);
             Ok(())
         })?;

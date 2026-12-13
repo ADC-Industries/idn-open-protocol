@@ -609,6 +609,9 @@ fn stop(child: &mut Child) {
     let _ = child.kill();
 }
 
+/// How often a yt-dlp whose output has ended is looked at until it has ended too.
+const WAIT_LOOK: Duration = Duration::from_millis(20);
+
 fn changed(inner: &Inner) {
     inner.version.bump();
 }
@@ -636,6 +639,17 @@ fn progress(line: &str) -> Option<Progress> {
     let speed = num(w.next());
     let eta = num(w.next()).map(|e| e as u64);
     Some((done, total.map(|t| t as u64), speed, eta))
+}
+
+/// yt-dlp's output template: [`FILE_NAME`] in folder `out`, a `%` in the folder's path
+/// written `%%` (yt-dlp reads the whole as a template: "Easter 50%" failed, a folder
+/// named `%(id)s` became a field; bug run 2026-12). A path that isn't UTF-8 goes as it is.
+fn out_template(out: &std::path::Path) -> std::ffi::OsString {
+    let dir: std::ffi::OsString = match out.to_str() {
+        Some(s) => s.replace('%', "%%").into(),
+        None => out.as_os_str().to_owned(),
+    };
+    std::path::Path::new(&dir).join(FILE_NAME).into_os_string()
 }
 
 fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path::Path) {
@@ -666,7 +680,7 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
         "after_move:IDNFILE %(filepath)s",
         "-o",
     ])
-    .arg(out.join(FILE_NAME))
+    .arg(out_template(out))
     .args(&sel);
     for (field, from, to) in NAMES {
         cmd.args(["--replace-in-metadata", field, from, to]);
@@ -696,7 +710,10 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
             Some(j) if j.state != JobState::Cancelled => j.child = Some(child.clone()),
             _ => {
                 drop(jobs);
-                stop(&mut child.lock_ok());
+                let mut c = child.lock_ok();
+                stop(&mut c);
+                // Reaped, or it stays a zombie until the Node ends (bug run 2026-12).
+                let _ = c.wait();
                 return;
             }
         }
@@ -746,7 +763,17 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
             }
         }
     }
-    let status = child.lock_ok().wait();
+    // Waited for a look at a time, its lock not held across the wait: a cancel takes it
+    // under the jobs' lock, and a yt-dlp that outlived its output held both up (bug run
+    // 2026-12).
+    let status = loop {
+        let r = child.lock_ok().try_wait();
+        match r {
+            Ok(Some(s)) => break Ok(s),
+            Ok(None) => std::thread::sleep(WAIT_LOOK),
+            Err(e) => break Err(e),
+        }
+    };
     if let Some(j) = inner.jobs.lock_ok().iter_mut().find(|j| j.id == id) {
         j.child = None;
     }
@@ -898,5 +925,48 @@ mod tests {
         assert!(check_host("http:///x", local).is_err());
         // The real rule: loopback is never acceptable.
         assert!(check_url("http://127.0.0.1/x").is_err());
+    }
+
+    /// A yt-dlp that closed its output but runs on doesn't hold up a cancel (nor, the
+    /// jobs' lock held meanwhile, every other call; bug run 2026-12).
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_isnt_held_up_by_the_wait() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = idn_common::testing::TempDir::new("downloads-cancel-wait");
+        let fake = dir.join(".fake-yt-dlp");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\ncase \"$*\" in *--version*) echo 2026.1.1; exit 0;; esac\n\
+             exec >&-\nsleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dl = Downloads::new(
+            Arc::new(YtDlp::new(dir.join(".tools"), Some(fake))),
+            dir.to_path_buf(),
+        );
+        let id = dl.start("http://192.0.2.7/v", "1080p", "").unwrap();
+        // Its output ended at once: the job's thread is waiting for it.
+        std::thread::sleep(Duration::from_secs(1));
+        let t = Instant::now();
+        dl.cancel(id).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        assert_eq!(dl.job_state(id), Some(JobState::Cancelled));
+    }
+
+    /// A `%` in the folder is written `%%` in yt-dlp's template; the file name's own
+    /// fields stay fields.
+    #[test]
+    fn a_percent_in_the_folder_is_escaped() {
+        let m = std::path::Path::new("/media 100%");
+        let out = folder_in(m, "Easter 50%/%(id)s").unwrap();
+        let t = out_template(&out);
+        let t = t.to_str().unwrap();
+        let dir = std::path::Path::new("/media 100%%")
+            .join("Easter 50%%")
+            .join("%%(id)s");
+        assert_eq!(t, dir.join(FILE_NAME).to_str().unwrap());
+        assert!(t.ends_with(FILE_NAME), "{t}");
     }
 }

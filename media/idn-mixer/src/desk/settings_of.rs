@@ -319,7 +319,7 @@ impl Settings {
             };
             c.trim = c.trim.clamp(-20.0, 40.0);
             // (The sound was held to the edges already; the setting kept what it was
-            // sent, and the panel showed 50: lab 477(a).)
+            // sent, and the panel showed 50: a lab check.)
             c.pan = if c.pan.is_finite() {
                 c.pan.clamp(-1.0, 1.0)
             } else {
@@ -351,9 +351,12 @@ impl Settings {
             let d = &mut c.deesser;
             d.freq = d.freq.clamp(2000.0, 16_000.0);
             (d.threshold, d.range) = (d.threshold.clamp(-60.0, 0.0), d.range.clamp(0.0, 24.0));
+            // (The stream bus's send too: unbounded, a level of 1000 put infinity and
+            // NaN on the stream bus; bug run 2026-12.)
             c.sends
                 .iter_mut()
                 .chain(&mut c.fx_sends)
+                .chain(std::iter::once(&mut c.stream))
                 .for_each(bound_send);
             c.automix_weight = c.automix_weight.clamp(-12.0, 12.0);
             // The filters' last frequencies: the one in use, else as kept.
@@ -588,20 +591,8 @@ impl Settings {
         named.unwrap_or_else(|| format!("Out {}", o + 1))
     }
 
-    /// The output channels' labels, by the outside numbering (`bus:J`, [`bus_out`]).
+    /// The bus channels' labels, by their numbers (the output patch's `bus:J`).
     pub fn output_labels(&self) -> Vec<String> {
-        let inside = self.bus_labels();
-        let mut l = vec![String::new(); inside.len()];
-        for (i, x) in inside.into_iter().enumerate() {
-            if let Some(slot) = l.get_mut(bus_out(i)) {
-                *slot = x;
-            }
-        }
-        l
-    }
-
-    /// The internal bus channels' labels, in the processing's order.
-    fn bus_labels(&self) -> Vec<String> {
         let mut l = vec![
             format!("{} L", self.main.name),
             format!("{} R", self.main.name),
@@ -627,10 +618,11 @@ impl Settings {
     }
 }
 
-/// Output `j`'s patch on a new desk: the bus of that outside number up to the buses of
-/// before 2026-11-08, then nothing.
+/// Output `j`'s patch on a new desk: the bus channel of that number up to the matrices
+/// (main, aux 1–16, headphones, groups: 52, as many as before), then nothing, so a
+/// 64-output desk keeps 12 free for the matrices, FX returns, stream and switcher feeds.
 fn default_patch(j: usize) -> String {
-    if j < ADDED_AT {
+    if j < matrix_out(0) {
         format!("bus:{j}")
     } else {
         String::new()

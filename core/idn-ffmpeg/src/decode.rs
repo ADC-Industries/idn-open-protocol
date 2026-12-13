@@ -24,21 +24,11 @@ impl Ffmpeg {
         // Automatic with the GPU's decoder open: measured against software on the stream's
         // own pictures (`idn_open_protocol::choose`); else fixed.
         let measured = choice == DecoderChoice::Auto && dec.hardware;
-        idn_open_protocol::log::log(&format!(
-            "{} decoder: {}",
+        idn_open_protocol::log::log(&line_opened(
             codec.name(),
-            match (dec.hardware, choice, &self.hw_decode) {
-                (true, DecoderChoice::Auto, Some(hw)) => {
-                    format!("GPU ({}) first, measured against software", hw.name)
-                }
-                (true, _, Some(hw)) => format!("GPU ({})", hw.name),
-                (false, DecoderChoice::Software, _) => "software, all cores".to_owned(),
-                (false, _, Some(hw)) => {
-                    format!("software, all cores (the GPU's ({}) didn't open)", hw.name)
-                }
-                (false, _, None) => "software, all cores (no GPU decoder found)".to_owned(),
-                (true, _, None) => "GPU".to_owned(),
-            }
+            dec.hardware,
+            choice,
+            self.hw_decode.as_deref(),
         ));
         let candidates = if measured {
             vec![Way::Gpu, Way::Software]
@@ -48,7 +38,7 @@ impl Ffmpeg {
             vec![Way::Software]
         };
         let downloads = if dec.hardware {
-            Some(Downloads::start(codec)?)
+            Some(start_downloads(codec)?)
         } else {
             None
         };
@@ -57,9 +47,11 @@ impl Ffmpeg {
             codec,
             hw: self.hw_decode.clone(),
             downloads,
+            retiring: None,
+            waiting: std::collections::VecDeque::new(),
             sw: ffi::Frame::new()?,
             pace: Pace::default(),
-            choice: Choice::new(candidates, -GPU_MAY_COST_MORE, decoded_by(codec)),
+            choice: Choice::new(candidates, -GPU_MAY_COST_MORE, decoded_by(codec.name())),
             want: None,
             thin: self.picture_rate.and_then(Thin::new),
             #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
@@ -188,10 +180,10 @@ impl AudioDecoder for FfAac {
     }
 }
 
-/// A network decoder's way: the GPU's decoder or software, chosen by measuring
-/// (`idn_open_protocol::choose`).
+/// A decoder's way (the network decoders' and the file player's): the GPU's decoder or
+/// software, chosen by measuring (`idn_open_protocol::choose`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Way {
+pub(crate) enum Way {
     Gpu,
     Software,
 }
@@ -212,16 +204,61 @@ impl idn_open_protocol::choose::Candidate for Way {
 use idn_open_protocol::choose::Choice;
 
 /// The share of software's CPU the GPU's decoder may cost more and still be kept (GPU
-/// first; its pictures also leave the CPU free of the decode's threads).
-const GPU_MAY_COST_MORE: f64 = 0.10;
+/// first; its pictures also leave the CPU free of the decode's threads). The network
+/// decoders' and the file player's.
+pub(crate) const GPU_MAY_COST_MORE: f64 = 0.10;
 
-/// The measured choice's log line for `codec`.
-fn decoded_by(codec: Codec) -> &'static str {
-    match codec {
-        Codec::H264 => "h264 decoded by",
-        Codec::Hevc => "hevc decoded by",
-        Codec::Av1 => "av1 decoded by",
+/// The measured choice's log line start for the codec FFmpeg names `name` (`h264`,
+/// `vp9`): `h264 decoded by`.
+pub(crate) fn decoded_by(name: &str) -> &'static str {
+    match name {
+        "h264" => "h264 decoded by",
+        "hevc" => "hevc decoded by",
+        "av1" => "av1 decoded by",
+        "vp9" => "vp9 decoded by",
+        "vp8" => "vp8 decoded by",
+        "mpeg2video" => "mpeg2video decoded by",
+        "mpeg4" => "mpeg4 decoded by",
+        "vc1" => "vc1 decoded by",
+        _ => "video decoded by",
     }
+}
+
+// The decoders' log lines, the same for the network decoders and the file player (which
+// puts `player: ` before them). `name` is the codec's (`h264`).
+
+/// A decoder opened: where it decodes, and whether that is measured.
+pub(crate) fn line_opened(
+    name: &str,
+    hardware: bool,
+    choice: DecoderChoice,
+    hw: Option<&ffi::HwDecode>,
+) -> String {
+    let how = match (hardware, choice, hw) {
+        (true, DecoderChoice::Auto, Some(hw)) => {
+            format!("GPU ({}) first, measured against software", hw.name)
+        }
+        (true, _, Some(hw)) => format!("GPU ({})", hw.name),
+        (false, DecoderChoice::Software, _) => "software".to_owned(),
+        (false, _, Some(hw)) => format!("software (the GPU's ({}) didn't open)", hw.name),
+        (false, _, None) => "software (no GPU decoder found)".to_owned(),
+        (true, _, None) => "GPU".to_owned(),
+    };
+    format!("{name} decoder: {how}")
+}
+
+/// The measured choice moved to `to` (on the GPU decoder named `hw`), from a keyframe.
+pub(crate) fn line_moved(name: &str, to: Way, hw: Option<&str>) -> String {
+    match (to, hw) {
+        (Way::Gpu, Some(hw)) => format!("{name} decoder: GPU ({hw}) from this keyframe on"),
+        (Way::Gpu, None) => format!("{name} decoder: GPU from this keyframe on"),
+        (Way::Software, _) => format!("{name} decoder: software from this keyframe on"),
+    }
+}
+
+/// The GPU's decoder refused the video (a profile it lacks): software for good.
+pub(crate) fn line_refused(name: &str, e: &io::Error) -> String {
+    format!("{name} decoder: the GPU can't decode this video ({e}); software from here on")
 }
 
 pub(super) struct FfDecoder {
@@ -238,7 +275,14 @@ pub(super) struct FfDecoder {
     /// start).
     pub(super) want: Option<Way>,
     /// For GPU decoding: downloads and conversions on helper threads.
-    pub(super) downloads: Option<Downloads>,
+    pub(super) downloads: Option<NetDownloads>,
+    /// The GPU's downloads after a move to software, until the pictures still with them
+    /// are handed over (they came before the switch's keyframe; dropped, the move showed
+    /// a skip).
+    pub(super) retiring: Option<NetDownloads>,
+    /// Pictures decoded in software while `retiring` still had pictures: handed over
+    /// after those, in order.
+    pub(super) waiting: std::collections::VecDeque<Decoded>,
     /// Scratch frame for downloads on this thread (software decoding has none).
     pub(super) sw: ffi::Frame,
     /// With [`Ffmpeg::with_picture_rate`]: the pictures handed over.
@@ -283,23 +327,53 @@ impl FfDecoder {
                 #[cfg(not(all(feature = "gpu", any(target_os = "linux", windows))))]
                 let on_gpu = false;
                 if !on_gpu {
-                    self.downloads = Some(Downloads::start(self.codec)?);
+                    self.downloads = Some(start_downloads(self.codec)?);
                 }
-                idn_open_protocol::log::log(&format!(
-                    "{} decoder: GPU ({name}) from this keyframe on",
-                    self.codec.name()
-                ));
+                idn_open_protocol::log::log(&line_moved(self.codec.name(), way, Some(name)));
             }
             Way::Software => {
                 self.dec = ffi::Decoder::open(codec_id(self.codec), None)?;
-                self.downloads = None;
-                idn_open_protocol::log::log(&format!(
-                    "{} decoder: software from this keyframe on",
-                    self.codec.name()
-                ));
+                self.retire_downloads();
+                idn_open_protocol::log::log(&line_moved(self.codec.name(), way, None));
             }
         }
         Ok(())
+    }
+
+    /// Off the GPU: its downloads kept until the pictures still with them are handed
+    /// over ([`handed`](Self::handed)).
+    fn retire_downloads(&mut self) {
+        if let Some(d) = self.downloads.take()
+            && !d.is_empty()
+        {
+            self.retiring = Some(d);
+        }
+    }
+
+    /// The picture to hand over now, `new` the one just decoded in software: first the
+    /// pictures the GPU's downloads still had at a move to software (waited for: a few,
+    /// each a download long), then those decoded since, in order.
+    fn handed(&mut self, new: Option<Decoded>) -> io::Result<Option<Decoded>> {
+        if let Some(d) = new {
+            self.waiting.push_back(d);
+        }
+        while let Some(old) = self.retiring.as_mut() {
+            match old.next(true).map(|d| d.result) {
+                Some(Ok(d)) => {
+                    if old.is_empty() {
+                        self.retiring = None;
+                    }
+                    return Ok(Some(d));
+                }
+                // One that failed is left out (the input waits for nothing on it).
+                Some(Err(e)) => idn_open_protocol::log::log(&format!(
+                    "{} decoder: a picture from the GPU: {e}",
+                    self.codec.name()
+                )),
+                None => self.retiring = None,
+            }
+        }
+        Ok(self.waiting.pop_front())
     }
 
     /// One access unit done: `size` the picture's (none came out), `secs` its time
@@ -364,12 +438,9 @@ impl VideoDecoder for FfDecoder {
             // leave the GPU (a 4K stream joined mid-way ended up decoded in
             // software at 20 fps); the input waits for the next keyframe.
             Err(e) if self.dec.hardware && keyframe => {
-                idn_open_protocol::log::log(&format!(
-                    "{} decoder: the GPU refused a keyframe ({e}); software from here on",
-                    self.codec.name()
-                ));
+                idn_open_protocol::log::log(&line_refused(self.codec.name(), &e));
                 self.dec = ffi::Decoder::open(codec_id(self.codec), None)?;
-                self.downloads = None;
+                self.retire_downloads();
                 self.choice.gpu_failed();
                 self.want = None;
                 // The same keyframe again, in software: otherwise nothing shows until the
@@ -379,7 +450,7 @@ impl VideoDecoder for FfDecoder {
             Err(e) => return Err(e),
         };
         // A picture not wanted: decoded (the next ones refer to it), nothing more.
-        let frame = frame.filter(|_| self.thin.as_mut().is_none_or(Thin::keep));
+        let frame = frame.filter(|(_, t)| self.thin.as_mut().is_none_or(|th| th.keep(*t)));
         let size = frame.as_ref().map(|(f, _)| f.size());
         // Kept on the application's GPU (§E.27): converted there, here, and handed over
         // with the planes' sizes only. Should that fail, downloaded from then on.
@@ -416,7 +487,7 @@ impl VideoDecoder for FfDecoder {
                         self.codec.name()
                     ));
                     self.gpu = None;
-                    self.downloads = Some(Downloads::start(self.codec)?);
+                    self.downloads = Some(start_downloads(self.codec)?);
                 }
             }
         }
@@ -430,27 +501,30 @@ impl VideoDecoder for FfDecoder {
                 None => Ok(None),
             };
             self.measure(size, t0.elapsed().as_secs_f64(), c0);
-            return r;
+            return self.handed(r?);
         };
         let secs = t0.elapsed().as_secs_f64();
-        dl.decode_s += secs;
+        dl.add_decode(secs);
         if let Some((f, pts)) = frame {
-            dl.submit(f, pts)?;
+            dl.submit(pts, f, ())?;
         }
-        dl.log_timing(self.codec);
+        dl.log_timing();
         // Hand over the oldest finished picture; decoding waits only when the helpers
         // are all busy (each picture then lags at most that many behind).
-        let full = dl.in_flight.len() > download_depth();
-        let next = dl.next(full).transpose();
+        let full = dl.len() > dl.depth();
+        let next = dl.next(full).map(|d| d.result).transpose();
         // A picture's share of the helpers' time (they work on several at once).
-        let helpers = (dl.last.download + dl.last.convert) / download_depth() as f64;
+        let helpers = dl.share();
         self.measure(size, secs + helpers, c0);
         next
     }
 
     fn poll(&mut self) -> io::Result<Option<Decoded>> {
+        if self.retiring.is_some() || !self.waiting.is_empty() {
+            return self.handed(None);
+        }
         match self.downloads.as_mut() {
-            Some(dl) => dl.next(false).transpose(),
+            Some(dl) => dl.next(false).map(|d| d.result).transpose(),
             None => Ok(None),
         }
     }
@@ -465,6 +539,39 @@ impl VideoDecoder for FfDecoder {
         {
             None
         }
+    }
+
+    fn decoding(&self) -> &'static str {
+        #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+        let kept = self.gpu.is_some();
+        #[cfg(not(all(feature = "gpu", any(target_os = "linux", windows))))]
+        let kept = false;
+        decoding_of(
+            self.dec.hardware,
+            self.hw.as_deref().map(|h| h.name),
+            kept,
+        )
+    }
+}
+
+/// What decodes, for a status ([`VideoDecoder::decoding`]): the GPU's decoder named `hw`
+/// (`HwDecode::name`) when `hardware`, its pictures kept on the application's GPU
+/// (`kept`) or downloaded to memory; else software, `cpu`.
+pub(crate) fn decoding_of(hardware: bool, hw: Option<&str>, kept: bool) -> &'static str {
+    if !hardware {
+        return "cpu";
+    }
+    match (hw.unwrap_or(""), kept) {
+        ("VA-API", true) => "vaapi",
+        ("VA-API", false) => "vaapi (downloaded)",
+        ("NVDEC", true) => "nvdec",
+        ("NVDEC", false) => "nvdec (downloaded)",
+        ("D3D11VA", true) => "d3d11va",
+        ("D3D11VA", false) => "d3d11va (downloaded)",
+        ("D3D12VA", true) => "d3d12va",
+        ("D3D12VA", false) => "d3d12va (downloaded)",
+        (_, true) => "gpu",
+        (_, false) => "gpu (downloaded)",
     }
 }
 
@@ -513,20 +620,14 @@ impl ToGpu {
 #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
 pub(super) fn colour_of(f: &ffi::Frame) -> (Option<bool>, Option<&'static str>) {
     // SAFETY: plain fields of a live frame.
-    let (range, space) = unsafe { ((*f.0).color_range as i32, (*f.0).colorspace as i32) };
-    (
-        match range {
-            1 => Some(false),
-            2 => Some(true),
-            _ => None,
-        },
-        match space {
-            1 => Some("bt_709"),
-            5..=7 => Some("bt_601"),
-            9 | 10 => Some("bt_2020"),
-            _ => None,
-        },
-    )
+    let (range, space, format) = unsafe {
+        (
+            (*f.0).color_range as i32,
+            (*f.0).colorspace as i32,
+            ffi::pix_fmt((*f.0).format),
+        )
+    };
+    ffi::ycbcr_colour(range, space, format)
 }
 
 /// Interleaved pairs (`src`: a b a b …) into `a` and `b`. 16 pairs a step with SSE2
@@ -555,130 +656,68 @@ pub(crate) fn split_pairs(src: &[u8], a: &mut [u8], b: &mut [u8]) {
     }
 }
 
+/// A network decoder's GPU downloads: keyed by the picture's pts, each made a
+/// [`Decoded`] by [`from_ffmpeg`].
+pub(super) type NetDownloads = Downloads<(), Decoded>;
+
+/// The download helpers of a network decoder of `codec` ([`download_depth`] of them):
+/// each picture read from the GPU (mapped where the driver offers it) and converted,
+/// the two timed apart for the log.
+pub(super) fn start_downloads(codec: Codec) -> io::Result<NetDownloads> {
+    let what = format!("{} decoder (GPU)", codec.name());
+    Downloads::start(codec.name(), what, download_depth(), || {
+        let sw = ffi::Frame::new()?;
+        Ok(move |frame: ffi::Frame, pts: i64, _: ()| {
+            let mut t = Timing::default();
+            let t0 = std::time::Instant::now();
+            let r = ffi::picture_of(&frame, &sw, |p| {
+                t.download = t0.elapsed().as_secs_f64();
+                let t1 = std::time::Instant::now();
+                let d = from_ffmpeg(p);
+                t.convert = t1.elapsed().as_secs_f64();
+                d
+            })
+            .and_then(|d| d)
+            .map(|mut d| {
+                d.pts = Some(pts);
+                d
+            });
+            drop(frame); // the surface goes back to the decoder's pool
+            (r, t)
+        })
+    })
+}
+
+/// A decoded picture as the library's: its planes by [`ffi::planes_of`] (8 bits, 4:2:0),
+/// its range and matrix by [`ffi::ycbcr_colour`].
 pub(super) fn from_ffmpeg(p: ffi::Picture) -> io::Result<Decoded> {
-    use ff::AVPixelFormat::*;
-    let (w, h) = (p.width, p.height);
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    // A row out of the picture: from a mapped GPU surface with streaming loads.
-    let copy = |dst: &mut [u8], src: &[u8]| {
-        if p.uncached {
-            ffi::copy_uncached(dst, src);
-        } else {
-            dst.copy_from_slice(src);
-        }
-    };
-    // Row by row (a 4K picture's rows byte by byte took several ms).
-    let plane8 = |(d, stride): (&[u8], usize), pw: usize, ph: usize| {
-        let mut data = vec![0u8; pw * ph];
-        for (r, row) in data.chunks_exact_mut(pw.max(1)).enumerate() {
-            copy(row, &d[r * stride..r * stride + pw]);
-        }
-        Plane {
-            width: pw,
-            height: ph,
-            data,
-        }
-    };
-    // 16-bit little-endian samples, `shift` bits down to 8, row by row (each row copied
-    // out first; sample by sample through iterators, a 4K P010 picture took 50 ms).
-    let plane16 = |(d, stride): (&[u8], usize), pw: usize, ph: usize, shift: u32| {
-        let mut data = vec![0u8; pw * ph];
-        let mut row = vec![0u8; 2 * pw];
-        for (r, out) in data.chunks_exact_mut(pw.max(1)).enumerate() {
-            copy(&mut row, &d[r * stride..r * stride + 2 * pw]);
-            for (o, s) in out.iter_mut().zip(row.as_chunks::<2>().0) {
-                *o = (u16::from_le_bytes(*s) >> shift) as u8;
-            }
-        }
-        Plane {
-            width: pw,
-            height: ph,
-            data,
-        }
-    };
-    // P010 (the value in the high bits): each sample's high byte, split out with SSE2.
-    let p010_luma = |(d, stride): (&[u8], usize)| {
-        let mut data = vec![0u8; w * h];
-        let (mut row, mut lo) = (vec![0u8; 2 * w], vec![0u8; w]);
-        for (r, out) in data.chunks_exact_mut(w.max(1)).enumerate() {
-            copy(&mut row, &d[r * stride..r * stride + 2 * w]);
-            split_pairs(&row, &mut lo, out);
-        }
-        Plane {
-            width: w,
-            height: h,
-            data,
-        }
-    };
-    let planes = match p.format {
-        AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => vec![
-            plane8(p.planes[0], w, h),
-            plane8(p.planes[1], cw, ch),
-            plane8(p.planes[2], cw, ch),
-        ],
-        AV_PIX_FMT_NV12 => {
-            // Interleaved Cb Cr rows, each copied out first (cached), then split.
-            let (d, stride) = p.planes[1];
-            let (mut cb, mut cr) = (vec![0u8; cw * ch], vec![0u8; cw * ch]);
-            let mut row = vec![0u8; 2 * cw];
-            for r in 0..ch {
-                copy(&mut row, &d[r * stride..r * stride + 2 * cw]);
-                let (b, c) = (&mut cb[r * cw..(r + 1) * cw], &mut cr[r * cw..(r + 1) * cw]);
-                split_pairs(&row, b, c);
-            }
-            let plane = |data| Plane {
-                width: cw,
-                height: ch,
-                data,
-            };
-            vec![plane8(p.planes[0], w, h), plane(cb), plane(cr)]
-        }
-        // 10-bit: P010 keeps the value in the high bits, yuv420p10 in the low ones.
-        AV_PIX_FMT_P010LE => {
-            // Interleaved 16-bit Cb Cr: high bytes, then those split.
-            let (d, stride) = p.planes[1];
-            let (mut cb, mut cr) = (vec![0u8; cw * ch], vec![0u8; cw * ch]);
-            let (mut row, mut lo, mut hi) =
-                (vec![0u8; 4 * cw], vec![0u8; 2 * cw], vec![0u8; 2 * cw]);
-            for r in 0..ch {
-                copy(&mut row, &d[r * stride..r * stride + 4 * cw]);
-                split_pairs(&row, &mut lo, &mut hi);
-                let (b, c) = (&mut cb[r * cw..(r + 1) * cw], &mut cr[r * cw..(r + 1) * cw]);
-                split_pairs(&hi, b, c);
-            }
-            let plane = |data| Plane {
-                width: cw,
-                height: ch,
-                data,
-            };
-            vec![p010_luma(p.planes[0]), plane(cb), plane(cr)]
-        }
-        AV_PIX_FMT_YUV420P10LE => vec![
-            plane16(p.planes[0], w, h, 2),
-            plane16(p.planes[1], cw, ch, 2),
-            plane16(p.planes[2], cw, ch, 2),
-        ],
-        f => {
-            return Err(io::Error::other(format!(
-                "decoded format {f:?} not handled"
-            )));
-        }
-    };
+    let planes = ffi::planes_of(&p)?;
+    let (full_range, matrix) = ffi::ycbcr_colour(p.color_range, p.colorspace, p.format);
     Ok(Decoded {
-        width: w,
-        height: h,
-        planes,
-        full_range: match p.color_range {
-            1 => Some(false), // AVCOL_RANGE_MPEG
-            2 => Some(true),  // AVCOL_RANGE_JPEG
-            _ => None,
-        },
-        matrix: match p.colorspace {
-            1 => Some("bt_709"),
-            5..=7 => Some("bt_601"), // BT.470BG, SMPTE 170M, SMPTE 240M
-            9 | 10 => Some("bt_2020"),
-            _ => None,
-        },
+        width: p.width,
+        height: p.height,
+        planes: planes.into(),
+        full_range,
+        matrix,
         pts: None,
     })
+}
+
+#[cfg(test)]
+mod decoding_tests {
+    use super::decoding_of;
+
+    /// An input's status says what really decodes (lab: `cpu` while VA-API decoded and
+    /// the picture was downloaded).
+    #[test]
+    fn what_decodes_is_said_as_it_is() {
+        assert_eq!(decoding_of(false, None, false), "cpu");
+        // Software after the GPU's decoder refused a stream: still software.
+        assert_eq!(decoding_of(false, Some("VA-API"), false), "cpu");
+        assert_eq!(decoding_of(true, Some("VA-API"), false), "vaapi (downloaded)");
+        assert_eq!(decoding_of(true, Some("VA-API"), true), "vaapi");
+        assert_eq!(decoding_of(true, Some("D3D12VA"), true), "d3d12va");
+        assert_eq!(decoding_of(true, Some("NVDEC"), false), "nvdec (downloaded)");
+        assert_eq!(decoding_of(true, None, false), "gpu (downloaded)");
+    }
 }

@@ -117,8 +117,7 @@ impl Play {
         }
         self.queue.clear();
         if let Some(dl) = self.downloads.as_mut() {
-            dl.generation += 1;
-            dl.pending.clear();
+            dl.clear();
         }
         self.coded.clear();
         self.coded_audio.clear();
@@ -136,7 +135,7 @@ impl Play {
         let mut reads = 0;
         let pictures = |p: &Self| {
             p.queue.keys().filter(|k| k.1 == 0).count()
-                + p.downloads.as_ref().map_or(0, |d| d.pending.len())
+                + p.downloads.as_ref().map_or(0, |d| d.len())
         };
         while !self.at_end && reads < 64 && pictures(self) < 8 {
             self.read_one()?;
@@ -144,16 +143,11 @@ impl Play {
         }
         // The pre-rolled pictures in the queue before the clock starts.
         let end = Instant::now() + Duration::from_secs(1);
-        while self
-            .downloads
-            .as_ref()
-            .is_some_and(|d| !d.pending.is_empty())
-            && Instant::now() < end
-        {
+        while self.downloads.as_ref().is_some_and(|d| !d.is_empty()) && Instant::now() < end {
             self.collect_downloads(Some(Duration::from_millis(20)));
         }
         self.media0 = self.queue.keys().next().map_or(at, |k| k.0);
-        self.wall0 = Instant::now();
+        self.wall0 = self.clock.elapsed();
         self.clock_started = true;
         Ok(())
     }
@@ -167,12 +161,12 @@ impl Play {
                 Cmd::Pause if !self.paused => {
                     self.paused = true;
                     // Where it stopped, to carry on from there.
-                    self.media0 += self.wall0.elapsed().as_micros() as i64;
+                    self.media0 += self.clock.since(self.wall0).as_micros() as i64;
                     self.ctl.status.lock_ok().state = PlayerState::Paused;
                 }
                 Cmd::Resume if self.paused => {
                     self.paused = false;
-                    self.wall0 = Instant::now();
+                    self.wall0 = self.clock.elapsed();
                 }
                 // A later seek already waiting: this one is skipped (a slider dragged sends
                 // dozens, and each pre-rolls the decoder: the player lagged behind it).
@@ -200,6 +194,15 @@ pub(super) fn media_time_at(pos: i64, start_us: i64) -> i64 {
     pos.max(0) + start_us
 }
 
+/// The media time a pass's sound ends at: the file's own timestamps run from `start_us`
+/// for `duration_us`, a pass on from `loop_offset` (without `start_us`, the last
+/// `start_us` of every pass's sound was dropped: bug run 2026-12).
+pub(super) fn pass_end(loop_offset: i64, start_us: i64, duration_us: Option<i64>) -> Option<i64> {
+    duration_us
+        .filter(|d| *d > 0)
+        .map(|d| loop_offset + start_us + d)
+}
+
 /// The file position (µs from its first timestamp, `start_us`) of media time `t`: a
 /// looped file's media time keeps growing across passes, its position goes round
 /// within `duration_us`.
@@ -213,7 +216,20 @@ pub(super) fn file_position(t: i64, start_us: i64, duration_us: Option<u64>, loo
 
 #[cfg(test)]
 mod tests {
-    use super::{file_position, media_time_at};
+    use super::{file_position, media_time_at, pass_end};
+
+    #[test]
+    fn pass_sound_ends_at_the_files_start_plus_its_duration() {
+        // A file whose timestamps start at 1.4 s, 10 s long: its sound runs to 11.4 s.
+        let (start, d) = (1_400_000, Some(10_000_000));
+        assert_eq!(pass_end(0, start, d), Some(11_400_000));
+        // The second pass (loop_offset = the first's end, as loop_around sets it).
+        assert_eq!(pass_end(10_000_000, start, d), Some(21_400_000));
+        // A file starting at 0, and one without a duration.
+        assert_eq!(pass_end(0, 0, d), Some(10_000_000));
+        assert_eq!(pass_end(0, start, None), None);
+        assert_eq!(pass_end(0, start, Some(0)), None);
+    }
 
     #[test]
     fn positions_count_from_the_files_start() {
@@ -227,11 +243,17 @@ mod tests {
         // Before its start (a priming frame): 0.
         assert_eq!(file_position(1_000_000, start, d, false), 0);
         // Looped: the second pass's times are a duration on.
-        assert_eq!(file_position(3_400_000 + 10_000_000, start, d, true), 2_000_000);
+        assert_eq!(
+            file_position(3_400_000 + 10_000_000, start, d, true),
+            2_000_000
+        );
         // A seek and back: the same position.
         let t = media_time_at(7_250_000, start);
         assert_eq!(file_position(t, start, d, true), 7_250_000);
         // No duration: no wrapping.
-        assert_eq!(file_position(start + 25_000_000, start, None, true), 25_000_000);
+        assert_eq!(
+            file_position(start + 25_000_000, start, None, true),
+            25_000_000
+        );
     }
 }

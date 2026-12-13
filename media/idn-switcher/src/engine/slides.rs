@@ -44,14 +44,15 @@ pub(super) fn slideshow_worker(
         let path = &show.pictures[n];
         let loader = shared
             .upgrade()
-            .and_then(|sh| sh.loader.lock_ok().clone())
+            .and_then(|sh| sh.media.loader.lock_ok().clone())
             .ok_or("no picture loader")?;
         let f = loader(path).map_err(|e| format!("{path}: {e}"))?;
         let f = Arc::new(f.fitted(w, h));
         let mut k = kept.borrow_mut();
         k.push((n, f.clone()));
-        let bytes =
-            |f: &Frame| f.y.len() + f.cb.len() + f.cr.len() + f.a.as_ref().map_or(0, Vec::len);
+        let bytes = |f: &Frame| {
+            f.y().len() + f.cb().len() + f.cr().len() + f.a.as_ref().map_or(0, Vec::len)
+        };
         let mut total: usize = k.iter().map(|(_, f)| bytes(f)).sum();
         while total > SLIDE_CACHE_BYTES && k.len() > 1 {
             total -= bytes(&k.remove(0).1);
@@ -70,7 +71,7 @@ pub(super) fn slideshow_worker(
     let (mut shown, mut current): (Option<usize>, Option<Arc<Frame>>) = (None, None);
     let mut ahead: Option<(usize, Arc<Frame>)> = None;
     let mut since = Instant::now();
-    while !slot.stop.load(Ordering::Relaxed) {
+    while !slot.link.stop.load(Ordering::Relaxed) {
         let (place, order) = {
             let r = ctl.run.lock_ok();
             (r.index, r.order.clone())
@@ -84,7 +85,7 @@ pub(super) fn slideshow_worker(
                 Ok(next) => {
                     if let Some(cur) = current.as_ref().filter(|_| fade_frames > 1) {
                         for k in 1..fade_frames {
-                            if slot.stop.load(Ordering::Relaxed) {
+                            if slot.link.stop.load(Ordering::Relaxed) {
                                 return;
                             }
                             let t0 = Instant::now();
@@ -95,8 +96,8 @@ pub(super) fn slideshow_worker(
                     set(next.clone());
                     current = Some(next);
                     ctl.run.lock_ok().error = None;
-                    if !slot.connected.swap(true, Ordering::Relaxed) {
-                        slot.running.store(true, Ordering::Relaxed);
+                    if !slot.status.connected.swap(true, Ordering::Relaxed) {
+                        slot.status.running.store(true, Ordering::Relaxed);
                     }
                 }
                 Err(e) => ctl.run.lock_ok().error = Some(e),
@@ -149,6 +150,7 @@ pub(super) fn slideshow_worker(
 /// Moves slideshow `id` on (its worker shows the change).
 pub(super) fn slide(sh: &Shared, id: u32, action: SlideAction) -> Result<(), String> {
     let ctl = sh
+        .media
         .slides
         .lock_ok()
         .get(&id)

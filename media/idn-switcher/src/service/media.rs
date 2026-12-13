@@ -7,17 +7,14 @@ impl Media {
     pub(super) fn library(
         &self,
         node: &idn_open_protocol::node::Node,
-    ) -> std::io::Result<(
-        Arc<idn_open_protocol::library::Library>,
-        idn_open_protocol::library::Catalog,
-    )> {
+    ) -> std::io::Result<(Arc<idn_library::Library>, idn_library::Catalog)> {
         let mut held = self.library.lock_ok();
         if let Some((at, lib, cat)) = held.as_ref()
             && at.elapsed() < Duration::from_secs(30)
         {
             return Ok((lib.clone(), cat.clone()));
         }
-        let lib = Arc::new(idn_open_protocol::library::Library::find(
+        let lib = Arc::new(idn_library::Library::find(
             node.enrollment().clone(),
             Duration::from_secs(10),
         )?);

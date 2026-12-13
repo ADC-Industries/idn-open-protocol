@@ -33,7 +33,7 @@ pub(super) fn start(app: &App) -> Option<axum::Router> {
         dir: sm.data_dir().to_owned(),
         users: sm.site_users().clone(),
         authority: sm.authority().clone(),
-        logins: Arc::new(idn_open_protocol::web::Logins::default()),
+        logins: Arc::new(idn_web::Logins::default()),
         broker: Some(sm.broker().clone()),
         backend: Some(sm.backend().clone()),
         caller: Some(caller),

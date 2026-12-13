@@ -1,7 +1,7 @@
 //! `idn-session`: the IDN Node's per-user helper (idn-node.md §N.12.2), with no window and
 //! no icon. One program, two roles:
 //!
-//! - `idn-session`: the session agent ([`idn_open_protocol::node::session::Agent`]), one
+//! - `idn-session`: the session agent ([`idn_node_support::session::Agent`]), one
 //!   per desktop session, as that session's user: this session's services (sound,
 //!   screens, webcams, the switcher and desk when set to run here), the lists the Node's
 //!   API asks for, notices (link requests, the site to confirm, waiting for approval). On
@@ -93,8 +93,8 @@ fn agent(a: &Args) {
     // support's notice among them) went nowhere without a logger.
     idn_open_protocol::diag::init("idn-session");
     idn_open_protocol::log::set_logger(|m| eprintln!("{m}"));
-    let agent = match idn_open_protocol::node::session::Agent::start(
-        idn_open_protocol::node::session::Config {
+    let agent = match idn_node_support::session::Agent::start(
+        idn_node_support::session::Config {
             app: "IDN session".into(),
             notice: std::sync::Arc::new(|(title, text): (String, String)| {
                 eprintln!("{title}: {text}");
@@ -122,29 +122,23 @@ fn agent(a: &Args) {
     // Off Windows, the desktop worker runs here, in the user's session: when the
     // worker's token can be read (the Node's state folder lets this user in), else
     // remote support has no worker on this machine (sessions are refused unless the site
-    // allows unattended support, and the Node captures itself).
+    // allows unattended support, and the Node captures itself). The token is read again
+    // before each connect: the Node may write it after this log-on, or a new one at its
+    // next start (bug run 2026-12).
     #[cfg(not(windows))]
     {
-        match idn_node::link::local_api::worker_token(&a.state) {
-            Ok(token) => {
-                let node = a.node.clone();
-                let _ = std::thread::Builder::new()
-                    .name("idn-desktop-worker".into())
-                    .spawn(move || {
-                        idn_node::link::client::runtime().block_on(
-                            idn_node::link::worker::run_worker(
-                                &node,
-                                &token,
-                                Arc::new(AtomicBool::new(false)),
-                            ),
-                        )
-                    });
-            }
-            Err(e) => eprintln!(
-                "idn-session: no desktop worker for remote support (the worker's token in {}: {e})",
-                a.state.join("session").display()
-            ),
-        }
+        let (node, state) = (a.node.clone(), a.state.clone());
+        let _ = std::thread::Builder::new()
+            .name("idn-desktop-worker".into())
+            .spawn(move || {
+                idn_node::link::client::runtime().block_on(
+                    idn_node::link::worker::run_worker_with(
+                        &node,
+                        || idn_node::link::local_api::worker_token(&state),
+                        Arc::new(AtomicBool::new(false)),
+                    ),
+                )
+            });
     }
     #[cfg(windows)]
     let _ = a;

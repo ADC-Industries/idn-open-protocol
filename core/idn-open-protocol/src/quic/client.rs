@@ -5,6 +5,7 @@
 
 use super::ndi_crypto;
 use super::server::{close_reason, stream_token};
+use bytes::Bytes;
 use idn_common::sync::LockOk as _;
 use std::collections::BTreeMap;
 use std::io;
@@ -36,7 +37,8 @@ fn transport() -> Arc<quinn::TransportConfig> {
 }
 
 struct MediaStream {
-    tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    /// Each message as its length and its frame.
+    tx: tokio::sync::mpsc::UnboundedSender<[Bytes; 2]>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -108,7 +110,7 @@ impl Client {
     /// before audio) carrying the token for `quic_id` (§2.3.1).
     pub fn open_media_stream(&mut self, n: u64, quic_id: u32) -> u64 {
         let id = 4 * n;
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<[Bytes; 2]>();
         let (conn, pending, failed) =
             (self.conn.clone(), self.pending.clone(), self.failed.clone());
         // Streams are opened here, in call order, so that video gets id 0 and audio 4. A
@@ -126,9 +128,11 @@ impl Client {
             if let Err(e) = send.write_all(&stream_token(quic_id)).await {
                 return fail(e.to_string());
             }
-            while let Some(m) = rx.recv().await {
-                let r = send.write_all(&m).await;
-                pending.fetch_sub(m.len() as u64, Ordering::Relaxed);
+            while let Some(mut m) = rx.recv().await {
+                let len = (m[0].len() + m[1].len()) as u64;
+                // (The length and the frame in one write, as one message was before.)
+                let r = send.write_all_chunks(&mut m).await;
+                pending.fetch_sub(len, Ordering::Relaxed);
                 if let Err(e) = r {
                     return fail(e.to_string());
                 }
@@ -145,15 +149,23 @@ impl Client {
 
     /// Queues one media message (`msg_len` prefix + frame bytes, §2.3.2) on a stream.
     pub fn send_message(&mut self, stream: u64, frame_bytes: &[u8]) {
+        self.queue(stream, Bytes::copy_from_slice(frame_bytes));
+    }
+
+    /// As [`send_message`](Self::send_message), the frame's own buffer handed to quinn:
+    /// no copy of a whole video frame to put its length in front (bug run 2026-12).
+    pub(crate) fn send_message_owned(&mut self, stream: u64, frame_bytes: Vec<u8>) {
+        self.queue(stream, Bytes::from(frame_bytes));
+    }
+
+    fn queue(&mut self, stream: u64, frame: Bytes) {
         let Some(s) = self.streams.get(&stream) else {
             return;
         };
-        let mut m = Vec::with_capacity(4 + frame_bytes.len());
-        m.extend_from_slice(&(frame_bytes.len() as u32).to_le_bytes());
-        m.extend_from_slice(frame_bytes);
-        let len = m.len() as u64;
+        let prefix = Bytes::copy_from_slice(&(frame.len() as u32).to_le_bytes());
+        let len = (prefix.len() + frame.len()) as u64;
         self.pending.fetch_add(len, Ordering::Relaxed);
-        if s.tx.send(m).is_err() {
+        if s.tx.send([prefix, frame]).is_err() {
             self.pending.fetch_sub(len, Ordering::Relaxed);
         }
     }

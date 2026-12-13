@@ -213,6 +213,9 @@ struct Job<'a> {
 }
 
 const WRITE_WAIT: Duration = Duration::from_secs(30);
+/// The trailer's wait: the index, and `+faststart`'s rewrite of the whole file (an hour's
+/// upload is a few GB, minutes on a slow disk; a live muxer's drop waits 3 s).
+const FINISH_WAIT: Duration = Duration::from_secs(3600);
 
 impl Job<'_> {
     fn run(
@@ -392,8 +395,9 @@ impl Job<'_> {
             notes,
             took: started.elapsed(),
         };
-        // The trailer written (and the file closed) before it is renamed.
-        drop(job);
+        // The trailer written (and the file closed) before it is renamed; a file not
+        // finished is a failed conversion, not a broken MP4 put in place.
+        job.mux.finish(FINISH_WAIT)?;
         Ok(r)
     }
 

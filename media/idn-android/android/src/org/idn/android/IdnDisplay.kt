@@ -217,17 +217,25 @@ class IdnDisplay private constructor(@Volatile private var handle: Long) : AutoC
         val ht = (view.height.toLong() * w / view.width).toInt().coerceAtLeast(1)
         val bmp = Bitmap.createBitmap(w, ht, Bitmap.Config.ARGB_8888)
         val worker = HandlerThread("idn-thumbnail").apply { start() }
-        PixelCopy.request(view, bmp, { result ->
-            if (result == PixelCopy.SUCCESS) {
-                val out = ByteArrayOutputStream()
-                bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
-                withLive { nativeThumbnail(it, id, width, out.toByteArray(), null) }
-            } else {
-                withLive { nativeThumbnail(it, id, width, null, "PixelCopy failed ($result)") }
-            }
-            bmp.recycle()
+        try {
+            PixelCopy.request(view, bmp, { result ->
+                if (result == PixelCopy.SUCCESS) {
+                    val out = ByteArrayOutputStream()
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                    withLive { nativeThumbnail(it, id, width, out.toByteArray(), null) }
+                } else {
+                    withLive { nativeThumbnail(it, id, width, null, "PixelCopy failed ($result)") }
+                }
+                bmp.recycle()
+                worker.quitSafely()
+            }, Handler(worker.looper))
+        } catch (e: Exception) {
+            // The Surface went between the check above and the request: answered at once
+            // (the Site Manager waited for its timeout), the thread and bitmap let go.
             worker.quitSafely()
-        }, Handler(worker.looper))
+            bmp.recycle()
+            withLive { nativeThumbnail(it, id, width, null, "no picture") }
+        }
     }
 
     /** Stops everything: the feed, the site's link, the network API. */

@@ -24,6 +24,10 @@ const USAGE: &str = "usage: idn discovery-server [--port P] [--trust-dir DIR [--
     \x20 --panel-port N    the Site Manager's web panel (https, all interfaces; default 29202)\n\
     \x20 --panel-password-file FILE   set the site password from the file's first line\n\
     \x20 --no-announce     don't announce the site on mDNS (new IDN Nodes then need its address)\n\
+    \x20 --keep-api-keys   with --restore: the backup's API keys stay as they were (else\n\
+    \x20                   they are switched off)\n\
+    \x20 --keep-login-tokens  with --restore: the backup's login tokens stay as they were\n\
+    \x20                   (else every person signs in again)\n\
     \x20 --restore BACKUP  restore a backup of the site into DIR first (its passphrase from\n\
     \x20                   IDN_BACKUP_PASSPHRASE, else asked)\n\
     \x20 --no-link         no link component (machines from outside, the /api/ API on IDN_HTTP,\n\
@@ -31,7 +35,7 @@ const USAGE: &str = "usage: idn discovery-server [--port P] [--trust-dir DIR [--
     \x20 --http-port N     the link component's HTTP port (over IDN_HTTP's)\n\
     \x20 --quic-port N|off its QUIC port (over IDN_QUIC's)\n\
     settings: the command line, else the environment, else DIR/settings.env (idn-site-manager),\n\
-    \x20 else the defaults (below them the API's own files: mqtt.json, settings.json); the start\n\
+    \x20 else the defaults (below them what the API saved: mqtt.json, the site's store); the start\n\
     \x20 line says where each came from\n\
     console commands (with --trust-dir):\n\
     \x20 pairing [SECONDS]  open the pairing window (default 120)   close     close it\n\
@@ -150,6 +154,8 @@ fn run(standalone: bool) -> std::io::Result<()> {
     let mut port = idn_open_protocol::discovery::ds::DEFAULT_PORT;
     let (mut trust_dir, mut passphrase) = (None::<String>, None::<String>);
     let mut restore = None::<String>;
+    let mut keep_api_keys = false;
+    let mut keep_login_tokens = false;
     let mut setup = false;
     // Run by the IDN Node (`--site-manager`).
     let mut node_run = false;
@@ -176,6 +182,8 @@ fn run(standalone: bool) -> std::io::Result<()> {
             "--no-announce" => announce = false,
             "--panel-password-file" => password_file = Some(args.value("--panel-password-file")),
             "--restore" => restore = Some(args.value::<String>("--restore")),
+            "--keep-api-keys" => keep_api_keys = true,
+            "--keep-login-tokens" => keep_login_tokens = true,
             "--no-link" => link = false,
             "--http-port" => cli.http_port = Some(args.value("--http-port")),
             "--quic-port" => {
@@ -222,7 +230,17 @@ fn run(standalone: bool) -> std::io::Result<()> {
                     m.kind
                 )));
             }
+            let keep = crate::tokens::keep_api_keys_asked(keep_api_keys);
+            let keep_logins = crate::tokens::keep_login_tokens_asked(keep_login_tokens);
             idn_open_protocol::backup::restore(&files, dir, true)?;
+            // What follows a restore (the store renewed, the backup's API keys switched
+            // off) is done by the next start that opens the store, this one or, after
+            // `--setup`, the service's: the folder's mark says so until then (bug run
+            // 2026-12: after `--setup` it was never done).
+            idn_open_protocol::backup::mark_renew(
+                dir,
+                &crate::tokens::restore_note(keep, keep_logins),
+            )?;
             println!(
                 "restored {} files from the backup of {} ({})",
                 files.len(),
@@ -233,7 +251,7 @@ fn run(standalone: bool) -> std::io::Result<()> {
         }
         // The panel's staged backup here too (`--setup`, and before a password file is
         // set: the backup's folder mustn't then replace it).
-        if idn_open_protocol::backup::apply_staged(dir)? {
+        if crate::site_lists::apply_staged(dir)? {
             println!("restored the backup the panel staged");
             restored = true;
         }
@@ -245,7 +263,7 @@ fn run(standalone: bool) -> std::io::Result<()> {
     }
     let Some(d) = trust_dir else {
         // A discovery server alone (no site).
-        let server = idn_open_protocol::discovery::DiscoveryServer::start(port, None)?;
+        let server = idn_open_protocol::discovery::DiscoveryServer::start(port)?;
         println!("discovery server listening on port {}", server.port());
         let rx = inputs(false);
         while next_line(&rx).is_some() {}
@@ -271,17 +289,20 @@ fn run(standalone: bool) -> std::io::Result<()> {
         // backup put in place first (it holds the store's file).
         std::fs::create_dir_all(&dir)?;
         let mut restored = restored;
-        if idn_open_protocol::backup::apply_staged(&dir)? {
+        if crate::site_lists::apply_staged(&dir)? {
             println!("restored the backup the panel staged");
             restored = true;
         }
         let store = idn_store::Store::open_redb(&dir.join("site.redb"))?;
         let settings = crate::site_settings::SiteSettings::open(&store)?;
-        crate::host::open_authority(&dir, passphrase, restored, None, &settings, &|line| {
-            println!("{line}")
-        })?;
+        let a =
+            crate::host::open_authority(&dir, passphrase, restored, None, &settings, &|line| {
+                println!("{line}")
+            })?;
+        // The one way (§SM.3.5): a changed password withdraws the administrator's tokens
+        // (a restored site's included), the same one nothing (bug run 2026-12).
         if let Some(p) = crate::env_site_password() {
-            crate::set_password(&dir, &p)?;
+            crate::users::set_site_password(&a, &dir, &store, &p)?;
             println!("site password set");
         }
         println!("site set up in {d}");
@@ -290,17 +311,31 @@ fn run(standalone: bool) -> std::io::Result<()> {
     // The site password: from a file, then (a container or a service) from the environment
     // at each start, which wins (bug run O-L11: the file's left the environment's out).
     // The example's placeholder (an old compose file) isn't a password (bug round E, E7-2:
-    // the published one let anyone on the network in).
-    if let Some(f) = &password_file {
-        let p = std::fs::read_to_string(f)?;
-        crate::set_password(&dir, p.lines().next().unwrap_or("").trim())?;
-        println!("site password set from {f}");
-    }
-    let password = if node_run {
+    // the published one let anyone on the network in). Both set by the start, the one way
+    // (§SM.3.5): a changed password withdraws the administrator's tokens; the file's was
+    // written here before, and withdrew none (bug run 2026-12).
+    let from_file = match &password_file {
+        Some(f) => {
+            let p = std::fs::read_to_string(f)?;
+            let p = p.lines().next().unwrap_or("").trim().to_owned();
+            // (A file's password too short stops the start, as before.)
+            idn_web::PasswordGate::check_password_rules(&p).map_err(|_| {
+                idn_common::err::invalid_input(format!(
+                    "{f}: the site password needs {} characters or more",
+                    idn_web::PasswordGate::MIN_PASSWORD
+                ))
+            })?;
+            println!("site password from {f}");
+            Some(p)
+        }
+        None => None,
+    };
+    let env = if node_run {
         None
     } else {
         crate::env_site_password()
     };
+    let password = start_password(env, from_file);
     let config = crate::config::SmConfig::load(&dir, &cli, false)?;
     let link = if link {
         println!("{}", config.describe());
@@ -367,11 +402,10 @@ fn run(standalone: bool) -> std::io::Result<()> {
             ["devices"] => {
                 for d in a.devices() {
                     println!(
-                        "  {}  {:?} ({}){}{}{}",
+                        "  {}  {:?} ({}){}{}",
                         d.fingerprint,
                         d.name,
                         d.kind,
-                        if d.admin { " admin" } else { "" },
                         if d.revoked { " REVOKED" } else { "" },
                         if d.online { " online" } else { "" }
                     );
@@ -513,9 +547,42 @@ fn as_admin(site: &crate::host::Handle, c: &SiteCommand) -> std::io::Result<()> 
     })
 }
 
+/// The site password the start sets ([`crate::host::Config::password`]): the
+/// environment's, which wins, else the password file's (also when the environment's is
+/// too short to be taken, as when the file's was set first and the environment's refused).
+/// With no file, the environment's as it is (one too short is said by the start).
+fn start_password(env: Option<String>, file: Option<String>) -> Option<String> {
+    match file {
+        Some(f) => env
+            .filter(|p| idn_web::PasswordGate::check_password_rules(p).is_ok())
+            .or(Some(f)),
+        None => env,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use idn_common::ports;
+
+    /// A password file's password is set by the start (so a changed one withdraws the
+    /// administrator's tokens, §SM.3.5), the environment's winning when it can be taken
+    /// (bug run 2026-12).
+    #[test]
+    fn the_password_files_password_is_the_starts() {
+        let s = |v: &str| Some(v.to_owned());
+        assert_eq!(super::start_password(None, s("from-file")), s("from-file"));
+        assert_eq!(
+            super::start_password(s("from-env1"), s("from-file")),
+            s("from-env1")
+        );
+        assert_eq!(
+            super::start_password(s("short"), s("from-file")),
+            s("from-file")
+        );
+        assert_eq!(super::start_password(s("from-env1"), None), s("from-env1"));
+        assert_eq!(super::start_password(s("short"), None), s("short"));
+        assert_eq!(super::start_password(None, None), None);
+    }
 
     /// The usage names the command as it is typed (`idn discovery-server`) and the ports
     /// the port list gives (idn-ports.md P.2, P.5).

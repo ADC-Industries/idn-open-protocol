@@ -92,15 +92,39 @@ impl Session {
         (self.settings.limit_mbps * 1e6) as u64
     }
 
-    /// The bit rate for a `w`×`h` picture, within what the link has left.
-    pub(super) fn fit(&self, w: usize, h: usize, mine: &AtomicU64) -> u64 {
+    /// The bit rate for a `w`×`h` picture, within what the link has left beside what the
+    /// source sends without the encoder (`beside`: its sound); both reserved. (A source
+    /// that never opens the encoder reserves [`carried_reserve`] instead.)
+    pub(super) fn fit(&self, w: usize, h: usize, mine: &AtomicU64, beside: u64) -> u64 {
         let want = ((self.settings.mbps_1080p * 1e6) * (w * h) as f64 / (1920.0 * 1080.0))
             .max(MIN_VIDEO as f64) as u64;
         let others = self
             .reserved(&self.subs.lock_ok())
             .saturating_sub(mine.load(Ordering::Relaxed));
-        let got = want.min(self.limit().saturating_sub(others)).max(MIN_VIDEO);
-        mine.store(got, Ordering::Relaxed);
+        let got = video_share(want, self.limit(), others, beside);
+        mine.store(got + beside, Ordering::Relaxed);
         got
     }
+}
+
+/// A picture's bit rate: what it wants, within what the link has left after the other
+/// sources' reservations and this one's own sound (`beside`), at least [`MIN_VIDEO`]. (A
+/// source's sound was left out of its reservation: bug run 2026-12.)
+pub(super) fn video_share(want: u64, limit: u64, others: u64, beside: u64) -> u64 {
+    want.min(limit.saturating_sub(others).saturating_sub(beside)).max(MIN_VIDEO)
+}
+
+/// What a source sends beside the link's encoder (sound, metadata; all of it for one that
+/// never opens the encoder): `bytes` over `dt`, bits a second, with headroom.
+pub(super) fn beside_reserve(bytes: u64, dt: Duration) -> u64 {
+    let ms = (dt.as_millis() as u64).max(1);
+    bytes.saturating_mul(8_000) / ms * CARRIED_HEADROOM_PCT / 100
+}
+
+/// The reservation of a source that never opens the link's encoder (sound alone, NDI|HX
+/// as it came): `bytes` sent over `dt`, with headroom, at least [`MIN_CARRIED`]. Only the
+/// encoder's opening set it before, so such a source kept the first 8 Mbit/s for good
+/// (bug run 2026-12).
+pub(super) fn carried_reserve(bytes: u64, dt: Duration) -> u64 {
+    beside_reserve(bytes, dt).max(MIN_CARRIED)
 }

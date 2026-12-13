@@ -6,21 +6,21 @@
 //! machine's server set to it.
 
 use super::*;
-use idn_open_protocol::trust::{Authority, AuthorityConfig};
+use idn_authority::{Authority, AuthorityConfig};
 
 /// The server of a site this machine runs: its own Site Manager's discovery port.
 pub(crate) const OWN_SERVER: &str = "127.0.0.1:5959";
 
 impl NodeCore {
     /// Makes a new site here with `password` (its Site Manager's panel; the one minimum,
-    /// [`idn_open_protocol::web::MIN_PASSWORD`]). Refused while this machine is in a site
+    /// [`idn_web::MIN_PASSWORD`]). Refused while this machine is in a site
     /// already.
     pub fn create_site(&self, password: &str) -> io::Result<()> {
         // One at a time (a double click, or the panel and the LAN panel at once: two CAs
         // made, the machine pinning one and its Site Manager using the other).
         static MAKING: Mutex<()> = Mutex::new(());
         let _one = MAKING.lock_ok();
-        idn_open_protocol::web::check_password_rules(password)
+        idn_web::check_password_rules(password)
             .map_err(|e| idn_common::err::invalid_input(format!("the site password: {e}")))?;
         let s = self.settings();
         // (A site reached by the link only is active with no server: in a site all the
@@ -76,14 +76,13 @@ impl NodeCore {
                     .unwrap_or_default(),
                 name: idn_open_protocol::discovery::hostname(),
                 server: OWN_SERVER.to_owned(),
-                admin: true,
                 last_active: idn_common::epoch::secs(),
                 ..Default::default()
             },
         );
         self.log(&format!(
             "site: a new site made on this machine (its Site Manager on port {}), this machine in it",
-            s.sitemanager.port.unwrap_or(29202)
+            s.sitemanager.port.unwrap_or(idn_common::ports::SITE_MANAGER)
         ));
         self.set(Change {
             sitemanager: vec![
@@ -113,22 +112,55 @@ impl NodeCore {
         if !cert_p.exists() {
             return;
         }
+        let active = self.settings().site;
         let r = std::fs::read(&ca_p).and_then(|ca| {
             let cert = std::fs::read(&cert_p)?;
-            // Into the active site's slot (§N.43), else a new one made the active site's.
-            let slot = match self.settings().site {
+            // Into the slot of the site this machine runs (§N.43): the active one when it
+            // is that site's, else one remembered there, else a new one. Never another
+            // site's: its certificate written over broke that membership (bug run 2026-12).
+            let own = |slot: &String| self.record(slot).server == OWN_SERVER;
+            let slot = match active.clone().filter(own) {
                 Some(slot) => slot,
-                None => self.new_slot()?,
+                None => match self.slots().into_iter().find(own) {
+                    Some(slot) => slot,
+                    None => self.new_slot()?,
+                },
             };
-            idn_open_protocol::trust::install_issued(&self.slot_dir(&slot), &ca, &cert)
+            idn_open_protocol::trust::install_issued(&self.slot_dir(&slot), &ca, &cert)?;
+            // Its record names the restored site (a new slot's named none, so it was
+            // never found and joined).
+            let mut rec = self.record(&slot);
+            rec.id = idn_open_protocol::trust::pki::Anchor::new(ca)
+                .map(|a| a.ca_id().to_owned())
+                .unwrap_or_default();
+            rec.server = OWN_SERVER.to_owned();
+            if rec.name.is_empty() {
+                rec.name = idn_open_protocol::discovery::hostname();
+            }
+            self.save_record(&slot, &rec);
+            Ok(slot)
         });
         let _ = std::fs::remove_file(&cert_p);
         let _ = std::fs::remove_file(&ca_p);
+        let taken = "site: restored from a backup: this machine's certificate from the restored site's keys";
         match r {
-            Ok(()) => {
-                self.log("site: restored from a backup: this machine's certificate from the restored site's keys");
-                self.rebuild_member(None);
+            Ok(slot) if active.as_deref() == Some(slot.as_str()) => {
+                self.log(taken);
+                self.rebuild_member();
             }
+            // In no site: the restored one made the active site, by its server, as a new
+            // site here is ([`Self::create_site`]).
+            Ok(_) if active.is_none() => match self.set(Change {
+                server: Some(Some(OWN_SERVER.to_owned())),
+                ..Default::default()
+            }) {
+                Ok(()) => self.log(&format!("{taken}; the site joined")),
+                Err(e) => self.log(&format!("{taken}; joining it: {e}")),
+            },
+            // In another site: that one stays active; the restored one is remembered.
+            Ok(slot) => self.log(&format!(
+                "{taken}, remembered ({slot}): this machine stays in its active site"
+            )),
             Err(e) => self.log(&format!(
                 "site: restored from a backup, but this machine's certificate couldn't be taken in: {e}"
             )),

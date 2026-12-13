@@ -259,7 +259,11 @@ impl ToHdr {
         }
     }
 
-    /// The whole picture as P216, its rows split over `threads`.
+    /// The whole picture as P216, its rows split into `threads` bands, made on the
+    /// library's worker pool and the calling thread ([`crate::pool`]). (Threads started for
+    /// each band of each picture before: 2-8 a frame, each gone within the frame, so a
+    /// look at the process's threads from outside missed their time: the switcher's
+    /// `--cpu --hdr pq` state said 260 % of a core where such a look said 76 %.)
     pub fn picture(
         &self,
         y: &[u8],
@@ -275,27 +279,25 @@ impl ToHdr {
             self.rows((y, cb, cr), w, h, 0..h, &mut out);
             return out;
         }
-        // Each thread its band of rows, written through its own slices of both halves.
+        // Each band its rows, written through its own slices of both halves.
         let per = h.div_ceil(threads);
         let (ys, cs) = out.split_at_mut(w * h);
-        std::thread::scope(|s| {
-            for ((yb, cbnd), t) in ys.chunks_mut(per * w).zip(cs.chunks_mut(per * w)).zip(0..) {
-                let start = t * per;
-                let rows = yb.len() / w.max(1);
-                s.spawn(move || {
-                    let mut band = vec![0u16; p216_len(w, rows)];
-                    // Rows start..start+rows, as a picture of their own.
-                    let cw = w.div_ceil(2);
-                    let (yy, bb, rr) = (
-                        &y[start * w..(start + rows) * w],
-                        &cb[start * cw..(start + rows) * cw],
-                        &cr[start * cw..(start + rows) * cw],
-                    );
-                    self.rows((yy, bb, rr), w, rows, 0..rows, &mut band);
-                    yb.copy_from_slice(&band[..rows * w]);
-                    cbnd.copy_from_slice(&band[rows * w..]);
-                });
-            }
+        let bands: Vec<(&mut [u16], &mut [u16])> =
+            ys.chunks_mut(per * w).zip(cs.chunks_mut(per * w)).collect();
+        crate::pool::for_each(bands, |t, (yb, cbnd)| {
+            let start = t * per;
+            let rows = yb.len() / w.max(1);
+            let mut band = vec![0u16; p216_len(w, rows)];
+            // Rows start..start+rows, as a picture of their own.
+            let cw = w.div_ceil(2);
+            let (yy, bb, rr) = (
+                &y[start * w..(start + rows) * w],
+                &cb[start * cw..(start + rows) * cw],
+                &cr[start * cw..(start + rows) * cw],
+            );
+            self.rows((yy, bb, rr), w, rows, 0..rows, &mut band);
+            yb.copy_from_slice(&band[..rows * w]);
+            cbnd.copy_from_slice(&band[rows * w..]);
         });
         out
     }

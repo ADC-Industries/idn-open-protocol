@@ -128,13 +128,20 @@ pub fn basis_table() -> [f64; 128] {
 /// Transforms dequantised coefficients `f` (raster, `8·v + u`) to 8-bit samples (raster,
 /// `8·y + x`).
 pub fn idct_8x8(f: &[i32; 64], out: &mut [u8; 64]) {
-    dispatch(f, out, None);
+    idct_8x8_in(f, out, idct_precision());
+}
+
+/// As [`idct_8x8`], in `p` as the caller looked it up once for many blocks (not for each
+/// block: three atomic loads for every one of a 4K picture's 260 000; bug run 2026-12).
+pub(super) fn idct_8x8_in(f: &[i32; 64], out: &mut [u8; 64], p: Precision) {
+    dispatch(f, out, None, p);
 }
 
 /// As [`idct_8x8`], also giving each sample with 3 fraction bits, `round(8·s)` clamped to
 /// 0..2047 and shifted left by 5 (P216 convention, §3.9.5).
 pub fn idct_8x8_hi(f: &[i32; 64], out: &mut [u8; 64], hi: &mut [u16; 64]) {
-    dispatch(f, out, Some(hi));
+    // (Always f64: the 3-fraction-bit samples are for precision.)
+    dispatch(f, out, Some(hi), Precision::F64);
 }
 
 /// The same arithmetic compiled for AVX2 where the CPU has it (four samples per
@@ -142,11 +149,12 @@ pub fn idct_8x8_hi(f: &[i32; 64], out: &mut [u8; 64], hi: &mut [u16; 64]) {
 /// order either way, multiplications and additions rounded separately (Rust never fuses
 /// them), so the results are identical.
 #[inline]
-fn dispatch(f: &[i32; 64], out: &mut [u8; 64], hi: Option<&mut [u16; 64]>) {
+#[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+fn dispatch(f: &[i32; 64], out: &mut [u8; 64], hi: Option<&mut [u16; 64]>, p: Precision) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         // In f32 when asked (not the 3-fraction-bit samples: those are for precision).
-        if hi.is_none() && idct_precision() == Precision::F32 {
+        if hi.is_none() && p == Precision::F32 {
             // SAFETY: the CPU has AVX2.
             return unsafe { idct_avx2_f32(f, out) };
         }

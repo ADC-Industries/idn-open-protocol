@@ -70,6 +70,28 @@ fn listing_document() {
     assert_eq!(v[1].groups, ["x", "y"]);
 }
 
+/// A host that sends its listing a byte now and then is given up on once the timeout is
+/// spent in all, not only between bytes (bug run 2026-12).
+#[test]
+fn a_dripping_listing_is_given_up_on() {
+    use std::io::Write as _;
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut c, _) = l.accept().unwrap();
+        for _ in 0..100 {
+            if c.write_all(b"<").is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let t = std::time::Instant::now();
+    let r = query_listing(addr, Duration::from_millis(300));
+    assert!(r.is_err());
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+}
+
 #[test]
 fn the_cache_is_bounded() {
     let mut c = Cache::default();

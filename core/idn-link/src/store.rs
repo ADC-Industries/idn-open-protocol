@@ -82,6 +82,9 @@ pub struct Outbox {
     /// ([`Outbox::take_dropped_files`]): the copies they offered are kept elsewhere and
     /// must go too.
     dropped_files: std::sync::Mutex<Vec<Item>>,
+    /// Tests: [`Outbox::remove_all`] fails (a store that can't write).
+    #[cfg(test)]
+    pub(crate) fail_removes: std::sync::atomic::AtomicBool,
 }
 
 /// Where a push's sequence number (or why not) goes.
@@ -89,6 +92,11 @@ type Answer = std::sync::mpsc::SyncSender<io::Result<u64>>;
 
 /// Default (`[outbox] max_mb` in the machine's own `node.toml`): 1 GB.
 pub const OUTBOX_MAX_BYTES: u64 = 1 << 30;
+
+/// A trim goes this share of the limit below it (1/32: 32 MB of 1 GB), so the pushes
+/// after it don't each scan the whole queue again (they did, at the limit; bug run
+/// 2026-12).
+const TRIM_SLACK: u64 = 32;
 
 impl Outbox {
     /// Opens (or makes) the outbox at `path`, its folder too.
@@ -109,6 +117,8 @@ impl Outbox {
             waiting: std::sync::Mutex::new(Vec::new()),
             committing: std::sync::Mutex::new(()),
             dropped_files: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            fail_removes: Default::default(),
         })
     }
 
@@ -190,18 +200,44 @@ impl Outbox {
         std::mem::take(&mut *self.dropped_files.lock_ok())
     }
 
-    /// The oldest `n` items after `after` (sequence numbers), in order.
+    /// The oldest `n` items after `after` (sequence numbers), in order. (Read as one page
+    /// of `n`: a scan's pages are of 512 whole items.)
     pub fn peek(&self, after: u64, n: usize) -> io::Result<Vec<(u64, Item)>> {
-        let mut out = Vec::new();
+        let rows = self.db.read(|r| r.range(OUTBOX, after + 1.., n))?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, decode(&v)?)))
+            .collect())
+    }
+
+    /// The oldest items after `after`, in order: at most `n`, and no more than
+    /// `max_bytes` of them (each counted as its stored length and 32), at least one however
+    /// large. Read one at a time, no further than that: a batch's [`peek`](Self::peek) read
+    /// all `n` whole (each up to 16 MiB) to keep the few within the bytes (code review 2026-12).
+    pub fn peek_within(
+        &self,
+        after: u64,
+        n: usize,
+        max_bytes: usize,
+    ) -> io::Result<Vec<(u64, Item)>> {
         self.db.read(|r| {
-            r.scan(OUTBOX, after + 1.., false, |k, v| {
+            let mut out = Vec::new();
+            let (mut next, mut bytes) = (after, 0usize);
+            while out.len() < n {
+                let Some((k, v)) = r.range(OUTBOX, next + 1.., 1)?.pop() else {
+                    break;
+                };
+                bytes = bytes.saturating_add(v.len() + 32);
+                if bytes > max_bytes && !out.is_empty() {
+                    break;
+                }
+                next = k;
                 if let Some(it) = decode(&v) {
                     out.push((k, it));
                 }
-                Ok(out.len() < n)
-            })
-        })?;
-        Ok(out)
+            }
+            Ok(out)
+        })
     }
 
     /// Forgets an item the Site Manager has stored.
@@ -213,6 +249,10 @@ impl Outbox {
     pub fn remove_all(&self, seqs: &[u64]) -> io::Result<()> {
         if seqs.is_empty() {
             return Ok(());
+        }
+        #[cfg(test)]
+        if self.fail_removes.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io::Error::other("the store can't write (a test)"));
         }
         self.db.write(|w| {
             let mut gone = 0;
@@ -258,6 +298,18 @@ impl Outbox {
         })
     }
 
+    /// Lets a command's claim go when it never ran (not handed to the program): the same
+    /// command sent again is new. An answered claim stays. Its place in the claims' order
+    /// stays too: claimed again, it may go a little before the newest 10 000.
+    pub fn unclaim(&self, id: &[u8; 16]) -> io::Result<()> {
+        self.db.write(|w| {
+            if w.get(CLAIMS, id.as_slice())?.is_some_and(|b| b.first() == Some(&0)) {
+                w.remove(CLAIMS, id.as_slice())?;
+            }
+            Ok(())
+        })
+    }
+
     /// Keeps a command's answer, for the same command sent again.
     pub fn answered(&self, id: &[u8; 16], status: u8, payload: &[u8]) -> io::Result<()> {
         self.db.write(|w| {
@@ -293,9 +345,10 @@ impl Outbox {
     }
 
     /// Holds the queue within `max_bytes`: the oldest values first, then the oldest of
-    /// the rest.
+    /// the rest, down to [`TRIM_SLACK`] below the limit.
     fn trim(&self) -> io::Result<()> {
         let mut files = Vec::new();
+        let target = self.max_bytes - self.max_bytes / TRIM_SLACK;
         self.db.write(|w| {
             let mut dropped = 0u64;
             let mut total: u64 = 0;
@@ -312,7 +365,7 @@ impl Outbox {
             if total > self.max_bytes {
                 for values_first in [true, false] {
                     for (k, len, is_values) in &entries {
-                        if total <= self.max_bytes {
+                        if total <= target {
                             break;
                         }
                         if *is_values != values_first {
@@ -330,13 +383,8 @@ impl Outbox {
                     }
                 }
             }
-            // The size recounted, and the drops counted.
-            let mut bytes = 0u64;
-            w.scan(OUTBOX, .., false, |_, v| {
-                bytes += v.len() as u64;
-                Ok(true)
-            })?;
-            w.insert(COUNTS, "bytes", &bytes)?;
+            // The size as recounted above (no second scan), and the drops counted.
+            w.insert(COUNTS, "bytes", &total)?;
             let before = w.get(COUNTS, "dropped")?.unwrap_or(0);
             w.insert(COUNTS, "dropped", &(before + dropped))
         })?;
@@ -410,6 +458,28 @@ mod tests {
     }
 
     #[test]
+    fn a_trim_leaves_room_for_the_next_pushes() {
+        let dir = idn_common::testing::TempDir::new("outbox-slack");
+        let mut o = Outbox::open(&dir.join("outbox.redb")).unwrap();
+        // Items of 130 bytes stored; the limit holds 100 of them.
+        let item = || Item::new(OP_MESSAGE, "a.b", vec![1; 100]);
+        o.max_bytes = 13_000;
+        for _ in 0..100 {
+            o.push(&item()).unwrap();
+        }
+        assert_eq!(o.dropped(), 0);
+        // Over: trimmed below the limit by its slack, not just under it...
+        o.push(&item()).unwrap();
+        let after = o.dropped();
+        assert!(after > 1, "{after}");
+        assert!(o.bytes() <= 13_000 - 13_000 / TRIM_SLACK, "{}", o.bytes());
+        // ...so the next push isn't over again (it scanned the whole queue each time).
+        o.push(&item()).unwrap();
+        assert_eq!(o.dropped(), after);
+        assert_eq!(o.bytes(), o.len().unwrap() * 130);
+    }
+
+    #[test]
     fn a_clock_jump_never_drops_anything() {
         let dir = idn_common::testing::TempDir::new("outbox-clock");
         let o = Outbox::open(&dir.join("outbox.redb")).unwrap();
@@ -439,5 +509,20 @@ mod tests {
         let o = Outbox::open(&path).unwrap();
         assert_eq!(o.claim(&a).unwrap(), Claim::Answered(0, b"done".to_vec()));
         assert_eq!(o.claim(&b).unwrap(), Claim::CutShort);
+    }
+
+    /// A claim let go (the command never ran) is new again; an answered one is kept.
+    #[test]
+    fn an_unclaimed_command_is_new_again() {
+        let dir = idn_common::testing::TempDir::new("unclaim");
+        let o = Outbox::open(&dir.join("outbox.redb")).unwrap();
+        let (a, b) = ([1u8; 16], [2u8; 16]);
+        assert_eq!(o.claim(&a).unwrap(), Claim::New);
+        o.unclaim(&a).unwrap();
+        assert_eq!(o.claim(&a).unwrap(), Claim::New);
+        assert_eq!(o.claim(&b).unwrap(), Claim::New);
+        o.answered(&b, 0, b"done").unwrap();
+        o.unclaim(&b).unwrap();
+        assert_eq!(o.claim(&b).unwrap(), Claim::Answered(0, b"done".to_vec()));
     }
 }

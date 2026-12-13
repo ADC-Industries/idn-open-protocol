@@ -37,13 +37,13 @@ use idn_common::sync::LockOk as _;
 use idn_open_protocol::codec::{Codec, bitrate_for};
 use idn_open_protocol::discovery::{Browser, BrowserConfig};
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
-use idn_open_protocol::web::{Handler, PasswordGate, Request, Response, serve};
+use idn_web::{Handler, PasswordGate, Request, Response, serve};
 use serde_json::json;
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use str0m::change::SdpOffer;
@@ -64,6 +64,19 @@ pub const LISTEN_PORT: u16 = idn_common::ports::LISTEN;
 const MAX_SESSIONS: usize = 64;
 /// Listeners at once (sound only: a thread and 64 kbit/s each).
 const MAX_LISTENERS: usize = 500;
+/// The longest a session sleeps with nothing to send and nothing come in before it looks
+/// whether it was ended (from its page, or its source let go).
+const SESSION_LOOK: Duration = Duration::from_millis(100);
+/// The longest the shared socket's reader waits for a datagram before it looks whether
+/// the server has stopped.
+const READER_LOOK: Duration = Duration::from_millis(250);
+/// The viewer's addresses one session is found by on the shared socket, at most (a
+/// browser's candidates: a few). A new one past it, from a request signed for the
+/// session, takes the place of the one longest without a signed request.
+const MAX_PEER_ADDRS: usize = 8;
+/// The signed STUN requests one session remembers (their transaction ids), at most: a
+/// browser's checks, one every 2.5 to 5 s, for about three to six hours.
+const MAX_SEEN_REQUESTS: usize = 4096;
 /// Sources watched at once.
 const MAX_FEEDS: usize = 16;
 
@@ -121,9 +134,298 @@ enum Media {
     },
 }
 
+/// What wakes a session: a piece of its source to send, or what the shared socket
+/// received for it.
+enum Wake {
+    Media(Media),
+    /// A datagram from the viewer: from where, its bytes.
+    Datagram {
+        source: std::net::SocketAddr,
+        data: Vec<u8>,
+    },
+    /// The socket failed (the session ends with this error).
+    Failed(io::Error),
+}
+
+/// The viewers' and listeners' one UDP socket on a local address, the media port they all
+/// share (each session had a port of its own, and 500 listeners took all 200 of the
+/// machine's: bug run 2026-12). What it receives goes to the session it is for
+/// ([`Routes`]); each session sends from it.
+struct SharedUdp {
+    socket: UdpSocket,
+    routes: Mutex<Routes>,
+    /// Its reader ended on an error: the next session makes a new socket.
+    failed: AtomicBool,
+}
+
+/// Where the shared socket's datagrams go: a STUN request (a session's first datagram,
+/// and its consent checks after) signed with a session's ICE password to the session whose
+/// ICE ufrag its username starts with, noting the address it came from; anything else to
+/// the session of its address.
+#[derive(Default)]
+struct Routes {
+    /// By the session's ICE ufrag (its answer's).
+    sessions: HashMap<String, Route>,
+    /// The viewers' addresses: the ufrag of each one's session.
+    by_peer: HashMap<SocketAddr, String>,
+}
+
+/// A session on the shared socket: its queue, the key its viewer's STUN requests are
+/// signed with, the viewer's addresses seen, and its signed requests seen (the first 8
+/// bytes of their transaction ids, the newest [`MAX_SEEN_REQUESTS`]).
+struct Route {
+    tx: SyncSender<Wake>,
+    key: ring::hmac::Key,
+    peers: Vec<SocketAddr>,
+    seen: std::collections::VecDeque<u64>,
+}
+
+impl Routes {
+    /// A session with ICE ufrag `ufrag` and ICE password `pwd` (its answer's); `false` if
+    /// one has the ufrag already.
+    fn add(&mut self, ufrag: &str, pwd: &str, tx: SyncSender<Wake>) -> bool {
+        if self.sessions.contains_key(ufrag) {
+            return false;
+        }
+        let r = Route {
+            tx,
+            key: ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, pwd.as_bytes()),
+            peers: Vec::new(),
+            seen: Default::default(),
+        };
+        self.sessions.insert(ufrag.to_owned(), r);
+        true
+    }
+
+    /// The session `ufrag` ended: nothing goes to it any more.
+    fn remove(&mut self, ufrag: &str) {
+        let Some(r) = self.sessions.remove(ufrag) else {
+            return;
+        };
+        for p in r.peers {
+            if self.by_peer.get(&p).is_some_and(|u| u == ufrag) {
+                self.by_peer.remove(&p);
+            }
+        }
+    }
+
+    /// The queue of the session that `data`, from `source`, is for (`None`: none's).
+    fn session_for(&mut self, source: SocketAddr, data: &[u8]) -> Option<SyncSender<Wake>> {
+        let Some(ufrag) = stun_request_ufrag(data) else {
+            let u = self.by_peer.get(&source)?;
+            return self.sessions.get(u).map(|r| r.tx.clone());
+        };
+        let r = self.sessions.get_mut(ufrag)?;
+        // The ufrag travels in clear: only a request signed with the session's password
+        // adds or moves an address (bug run 2026-12: anyone on the network filled a
+        // session's addresses or took a viewer's). One that isn't goes nowhere (str0m
+        // would refuse it too).
+        if !stun_signed(data, &r.key) {
+            return None;
+        }
+        // A request seen before, from an address not the session's: one captured and sent
+        // again from elsewhere (bug run 2026-12: it filled a session's addresses or took
+        // another session's). Each check has a new transaction id and a retransmission
+        // comes from where the first did, so a viewer's own new address is never refused.
+        // (`stun_request_ufrag` saw the 20-byte header: the id is bytes 8 to 20.)
+        let id = u64::from_be_bytes(data[8..16].try_into().unwrap_or_default());
+        let known = r.peers.contains(&source);
+        if r.seen.contains(&id) {
+            if !known {
+                return None;
+            }
+        } else {
+            if r.seen.len() >= MAX_SEEN_REQUESTS {
+                r.seen.pop_front();
+            }
+            r.seen.push_back(id);
+        }
+        let tx = r.tx.clone();
+        if known {
+            // Signed again from it: the newest, the last to be forgotten.
+            if let Some(i) = r.peers.iter().position(|p| *p == source) {
+                let p = r.peers.remove(i);
+                r.peers.push(p);
+            }
+        } else {
+            // A full list forgets its oldest address (the one longest without a signed
+            // request), not the new one: a viewer whose address kept changing (a phone
+            // between networks) was no longer routed at its ninth.
+            if r.peers.len() >= MAX_PEER_ADDRS {
+                let oldest = r.peers.remove(0);
+                if self.by_peer.get(&oldest).is_some_and(|u| u == ufrag) {
+                    self.by_peer.remove(&oldest);
+                }
+            }
+            r.peers.push(source);
+            // The address was another session's (a port used again): that one's no more.
+            if let Some(old) = self.by_peer.insert(source, ufrag.to_owned())
+                && old != ufrag
+                && let Some(o) = self.sessions.get_mut(&old)
+            {
+                o.peers.retain(|p| *p != source);
+            }
+        }
+        Some(tx)
+    }
+}
+
+/// The ICE ufrag a STUN binding request is for: its USERNAME's first part (the receiver's
+/// ufrag, a colon, the sender's; RFC 8445 §7.2.2). `None` for any other datagram.
+fn stun_request_ufrag(d: &[u8]) -> Option<&str> {
+    // The header: its type (a binding request: 1), length, magic cookie, transaction id.
+    if d.len() < 20 || d[0..2] != [0, 1] || d[4..8] != [0x21, 0x12, 0xa4, 0x42] {
+        return None;
+    }
+    let len = u16::from_be_bytes([d[2], d[3]]) as usize;
+    let mut a = d.get(20..20 + len)?;
+    // Attributes: type, length, the value padded to 4 bytes.
+    while a.len() >= 4 {
+        let t = u16::from_be_bytes([a[0], a[1]]);
+        let n = u16::from_be_bytes([a[2], a[3]]) as usize;
+        let v = a.get(4..4 + n)?;
+        if t == STUN_USERNAME {
+            let user = std::str::from_utf8(v).ok()?;
+            return user.split_once(':').map(|(ours, _)| ours);
+        }
+        a = a.get((4 + n).next_multiple_of(4)..)?;
+    }
+    None
+}
+
+/// STUN's USERNAME attribute.
+const STUN_USERNAME: u16 = 0x0006;
+/// STUN's MESSAGE-INTEGRITY attribute (an HMAC-SHA1, 20 bytes).
+const STUN_MESSAGE_INTEGRITY: u16 = 0x0008;
+
+/// Whether STUN request `d` carries a MESSAGE-INTEGRITY made with `key` (the session's ICE
+/// password: short-term credentials, RFC 8489 §9.1), with its USERNAME before it (signed).
+/// The HMAC covers the message up to that attribute, the header's length set as if the
+/// attribute ended the message (a FINGERPRINT may follow it; RFC 8489 §14.5); compared
+/// in constant time.
+fn stun_signed(d: &[u8], key: &ring::hmac::Key) -> bool {
+    if d.len() < 20 {
+        return false;
+    }
+    let len = u16::from_be_bytes([d[2], d[3]]) as usize;
+    let Some(mut a) = d.get(20..20 + len) else {
+        return false;
+    };
+    // Where attribute `a` starts in `d`; a USERNAME seen.
+    let (mut at, mut user) = (20, false);
+    while a.len() >= 4 {
+        let t = u16::from_be_bytes([a[0], a[1]]);
+        let n = u16::from_be_bytes([a[2], a[3]]) as usize;
+        let Some(v) = a.get(4..4 + n) else {
+            return false;
+        };
+        if t == STUN_USERNAME {
+            user = true;
+        } else if t == STUN_MESSAGE_INTEGRITY {
+            if !user || n != 20 {
+                return false;
+            }
+            let mut signed = d[..at].to_vec();
+            signed[2..4].copy_from_slice(&((at - 20 + 24) as u16).to_be_bytes());
+            return ring::hmac::verify(key, &signed, v).is_ok();
+        }
+        let step = (4 + n).next_multiple_of(4);
+        let Some(rest) = a.get(step..) else {
+            return false;
+        };
+        (a, at) = (rest, at + step);
+    }
+    false
+}
+
+/// An SDP's ICE ufrag (its first `a=ice-ufrag:`).
+fn sdp_ufrag(sdp: &str) -> Option<&str> {
+    sdp.lines()
+        .find_map(|l| l.trim_end().strip_prefix("a=ice-ufrag:"))
+        .filter(|u| !u.is_empty())
+}
+
+/// An SDP's ICE password (its first `a=ice-pwd:`).
+fn sdp_pwd(sdp: &str) -> Option<&str> {
+    sdp.lines()
+        .find_map(|l| l.trim_end().strip_prefix("a=ice-pwd:"))
+        .filter(|p| !p.is_empty())
+}
+
+/// The shared socket on `ip` (made, with its reader, for the first session there): on the
+/// same port as the one on another of the machine's addresses where that is free, else
+/// the next free media port (idn-ports.md P.4).
+fn shared_udp(
+    all: &Mutex<HashMap<IpAddr, Arc<SharedUdp>>>,
+    stop: &Arc<AtomicBool>,
+    ip: IpAddr,
+) -> io::Result<Arc<SharedUdp>> {
+    let mut all = all.lock_ok();
+    if let Some(u) = all.get(&ip).filter(|u| !u.failed.load(Ordering::Relaxed)) {
+        return Ok(u.clone());
+    }
+    let port = all
+        .values()
+        .find_map(|u| u.socket.local_addr().ok())
+        .map(|a| a.port());
+    let socket = match port.and_then(|p| UdpSocket::bind((ip, p)).ok()) {
+        Some(s) => s,
+        None => idn_common::ports::media_udp(ip)?,
+    };
+    socket.set_read_timeout(Some(READER_LOOK))?;
+    let udp = Arc::new(SharedUdp {
+        socket,
+        routes: Mutex::default(),
+        failed: AtomicBool::new(false),
+    });
+    let (u, stop) = (udp.clone(), stop.clone());
+    std::thread::Builder::new()
+        .name("idn-whep-read".into())
+        .spawn(move || read_shared(&u, &stop))?;
+    all.insert(ip, udp.clone());
+    Ok(udp)
+}
+
+/// A shared socket's reader: each datagram into its session's queue, dropped when that
+/// queue is full (waiting, one slow session held up every other's), until the server
+/// stops (looked at every [`READER_LOOK`]). A socket error ends every session on it.
+fn read_shared(udp: &SharedUdp, stop: &AtomicBool) {
+    let mut buf = vec![0u8; 2000];
+    while !stop.load(Ordering::Relaxed) {
+        match udp.socket.recv_from(&mut buf) {
+            Ok((n, source)) => {
+                let tx = udp.routes.lock_ok().session_for(source, &buf[..n]);
+                if let Some(tx) = tx {
+                    let data = buf[..n].to_vec();
+                    let _ = tx.try_send(Wake::Datagram { source, data });
+                }
+            }
+            // A timeout (to look at `stop`), or one viewer's port gone (Windows tells of an
+            // earlier send's ICMP at the next read): nothing for the others.
+            Err(x)
+                if matches!(
+                    x.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionRefused
+                ) => {}
+            Err(x) => {
+                log(&format!("the WebRTC socket failed: {x}"));
+                udp.failed.store(true, Ordering::Relaxed);
+                for r in udp.routes.lock_ok().sessions.values() {
+                    let _ = r.tx.try_send(Wake::Failed(io::Error::new(x.kind(), x.to_string())));
+                }
+                return;
+            }
+        }
+    }
+}
+
 /// A source being watched: received once, encoded once, fanned out.
 struct Feed {
-    viewers: Mutex<Vec<SyncSender<Media>>>,
+    viewers: Mutex<Vec<SyncSender<Wake>>>,
     keyframe: AtomicBool,
     stop: AtomicBool,
     last_viewer: Mutex<Instant>,
@@ -146,6 +448,10 @@ struct State {
     /// Listeners dropped (their connection lost, not left; idn-node.md §N.41): numbered,
     /// the newest 200, and the count per channel.
     drops: Mutex<Drops>,
+    /// Set when the server stops (the shared sockets' readers end).
+    stop: Arc<AtomicBool>,
+    /// The sessions' shared UDP sockets, one per local address they are reached by.
+    udp: Mutex<HashMap<IpAddr, Arc<SharedUdp>>>,
 }
 
 /// Listeners dropped: the last number given, the newest ones, and counts per channel.
@@ -182,13 +488,21 @@ impl Viewer {
             .password
             .as_deref()
             .filter(|p| !p.is_empty())
-            .map(|p| PasswordGate::new(p, Duration::from_secs(12 * 3600), "idn_view", "X-IDN-View"))
+            .map(|p| {
+                PasswordGate::new(
+                    p,
+                    Duration::from_secs(12 * 3600),
+                    idn_web::guard::VIEW.session(),
+                    idn_web::guard::VIEW.header,
+                )
+            })
             .transpose()?;
         let browser = idn_open_protocol::discovery::shared(BrowserConfig {
             interface: None,
             discovery_server: cfg.discovery_server.clone(),
         })
         .ok();
+        let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(State {
             cfg,
             ff,
@@ -197,8 +511,9 @@ impl Viewer {
             browser,
             gate,
             drops: Mutex::default(),
+            stop: stop.clone(),
+            udp: Mutex::default(),
         });
-        let stop = Arc::new(AtomicBool::new(false));
         let st = state.clone();
         let handler: Handler = Arc::new(move |r| handle(&st, r));
         serve(listener, None, handler, stop.clone())?;
@@ -211,11 +526,11 @@ impl Viewer {
                     st.feeds.lock_ok().retain(|name, f| {
                         f.viewers.lock_ok().retain(|v| {
                             !matches!(
-                                v.try_send(Media::Audio {
+                                v.try_send(Wake::Media(Media::Audio {
                                     data: Arc::from(&[][..]),
                                     t: MediaTime::ZERO,
                                     wall: Instant::now()
-                                }),
+                                })),
                                 Err(TrySendError::Disconnected(_))
                             )
                         });
@@ -310,10 +625,7 @@ fn handle(st: &Arc<State>, r: Request) -> Response {
     let origin = (st.gate.is_none() && cross_origin_path(&r.path))
         .then(|| r.header("origin").map(str::to_owned))
         .flatten();
-    if r.method == "OPTIONS"
-        && origin.is_some()
-        && idn_open_protocol::web::lan_host_ok(r.header("host"))
-    {
+    if r.method == "OPTIONS" && origin.is_some() && idn_web::lan_host_ok(r.header("host")) {
         return with_cors(
             Response::new("204 No Content", "text/plain", ""),
             origin.as_deref().unwrap_or(""),
@@ -329,7 +641,7 @@ fn handle(st: &Arc<State>, r: Request) -> Response {
 fn handle_request(st: &Arc<State>, r: Request) -> Response {
     let err = Response::json_err;
     // Open without a password: only to names of this machine (DNS rebinding).
-    if st.gate.is_none() && !idn_open_protocol::web::lan_host_ok(r.header("host")) {
+    if st.gate.is_none() && !idn_web::lan_host_ok(r.header("host")) {
         return err(
             "421 Misdirected Request",
             "this page answers to this machine's address or name; add the name to IDN_VIEW_HOSTS, or set a password",
@@ -490,8 +802,8 @@ fn handle_listen(st: &Arc<State>, r: &Request) -> Option<Response> {
 /// phone nowhere). Not a page here (the listening page is the host's): the base its link
 /// and QR code are built from.
 fn page_url(r: &Request) -> String {
-    let (name, port) = idn_open_protocol::web::split_host(r.header("host").unwrap_or(""));
-    let name = if name.is_empty() || idn_open_protocol::web::is_loopback_name(name) {
+    let (name, port) = idn_web::split_host(r.header("host").unwrap_or(""));
+    let name = if name.is_empty() || idn_web::is_loopback_name(name) {
         idn_common::net::outgoing_ip()
             .map_or_else(idn_open_protocol::discovery::hostname, |a| a.to_string())
     } else {
@@ -516,21 +828,29 @@ fn start_session(
     offer: &str,
     peer: IpAddr,
 ) -> io::Result<(String, String)> {
-    // Each viewer is a thread and a socket, each source watched a receiver and an
-    // encoder: only so many, whoever asks (without a password, anyone on the network).
+    // Each viewer is a thread, each source watched a receiver and an encoder: only so
+    // many, whoever asks (without a password, anyone on the network).
     let listening = !st.cfg.listen.is_empty();
     let most = if listening {
         MAX_LISTENERS
     } else {
         MAX_SESSIONS
     };
-    if st.sessions.lock_ok().len() >= most {
+    // Unguessable: the id is all it takes to end a viewer's session.
+    let id = idn_open_protocol::random::token_hex(16);
+    let stop = Arc::new(AtomicBool::new(false));
+    if !take_place(&st.sessions, most, &id, &stop) {
         return Err(io::Error::other(if listening {
             "too many listeners"
         } else {
             "too many viewers"
         }));
     }
+    // Given back if the session doesn't start.
+    let mut place = Place {
+        st,
+        id: Some(id.clone()),
+    };
     {
         let feeds = st.feeds.lock_ok();
         let live = feeds
@@ -556,31 +876,40 @@ fn start_session(
         ip = idn_common::net::outgoing_ip().unwrap_or(ip);
     }
     // One of IDN's media ports (a firewall rule names the range; the system's pick was
-    // outside it, and phones got the page but no sound or picture; F1-3).
-    let socket = idn_common::ports::media_udp(ip)?;
-    let local = socket.local_addr()?;
+    // outside it, and phones got the page but no sound or picture; F1-3), the same one
+    // for every session ([`SharedUdp`]).
+    let udp = shared_udp(&st.udp, &st.stop, ip)?;
+    let local = udp.socket.local_addr()?;
     rtc.add_local_candidate(
         Candidate::host(local, "udp").map_err(|e| io::Error::other(e.to_string()))?,
     );
     let answer = rtc
         .sdp_api()
         .accept_offer(offer)
-        .map_err(|e| io::Error::other(format!("offer: {e}")))?;
-    let feed = feed_for(st, source);
-    let (tx, rx) = sync_channel::<Media>(256);
-    feed.viewers.lock_ok().push(tx);
-    *feed.last_viewer.lock_ok() = Instant::now();
+        .map_err(|e| io::Error::other(format!("offer: {e}")))?
+        .to_sdp_string();
+    let ufrag = sdp_ufrag(&answer)
+        .ok_or_else(|| io::Error::other("an answer without its ICE ufrag"))?
+        .to_owned();
+    // The viewer's STUN requests are signed with it (checked before they route).
+    let pwd = sdp_pwd(&answer)
+        .ok_or_else(|| io::Error::other("an answer without its ICE password"))?;
+    // One queue for the session: its source's packets, and (from the shared socket's
+    // reader) what the viewer sends.
+    let (tx, rx) = sync_channel::<Wake>(256);
+    if !udp.routes.lock_ok().add(&ufrag, pwd, tx.clone()) {
+        return Err(io::Error::other("a session with the same ICE ufrag runs"));
+    }
+    // Off the shared socket when the session ends, however it ends.
+    let on_socket = OnSocket { udp, ufrag };
+    let feed = feed_for(st, source, tx)?;
     feed.keyframe.store(true, Ordering::Relaxed);
-    // Unguessable: the id is all it takes to end a viewer's session.
-    let id = idn_open_protocol::random::token_hex(16);
-    let stop = Arc::new(AtomicBool::new(false));
-    st.sessions.lock_ok().insert(id.clone(), stop.clone());
     let (st2, id2, name) = (st.clone(), id.clone(), source.to_owned());
     std::thread::Builder::new()
         .name("idn-whep".into())
         .spawn(move || {
             log(&format!("{peer} watching {name}"));
-            let why = match run_session(rtc, socket, rx, &feed, &stop, listening) {
+            let why = match run_session(rtc, &on_socket.udp, local, rx, &feed, &stop) {
                 Ok(()) => "left".to_owned(),
                 Err(e) => e.to_string(),
             };
@@ -616,23 +945,69 @@ fn start_session(
                 }
             }
         })?;
-    Ok((id, answer.to_sdp_string()))
+    place.id = None;
+    Ok((id, answer))
 }
 
+/// A session's place (`id`, ended by `stop`) taken among `sessions` if fewer than `most`
+/// run: counted and taken under one lock, so offers that come together can't all pass the
+/// count (bug run 2026-12: counted, then added later under another).
+fn take_place(
+    sessions: &Mutex<HashMap<String, Arc<AtomicBool>>>,
+    most: usize,
+    id: &str,
+    stop: &Arc<AtomicBool>,
+) -> bool {
+    let mut s = sessions.lock_ok();
+    if s.len() >= most {
+        return false;
+    }
+    s.insert(id.to_owned(), stop.clone());
+    true
+}
+
+/// A session's place taken ([`take_place`]), given back when dropped unless the session
+/// started (`id` taken out).
+struct Place<'a> {
+    st: &'a Arc<State>,
+    id: Option<String>,
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = &self.id {
+            self.st.sessions.lock_ok().remove(id);
+        }
+    }
+}
+
+/// A session's place on the shared socket, given up when dropped: however the session
+/// ends (a panic too), nothing more goes to it.
+struct OnSocket {
+    udp: Arc<SharedUdp>,
+    ufrag: String,
+}
+
+impl Drop for OnSocket {
+    fn drop(&mut self) {
+        self.udp.routes.lock_ok().remove(&self.ufrag);
+    }
+}
+
+/// One viewer's (or listener's) WebRTC session, until it ends, its source is let go or
+/// the browser goes. It sleeps until something wakes it: a packet of its source to send
+/// (sent at once), a datagram from the viewer (from the shared socket's reader,
+/// [`read_shared`]), or str0m's next timeout; and at least every [`SESSION_LOOK`], to see
+/// whether it was ended. It sends from `udp`, whose address on this side is `local`.
 fn run_session(
     mut rtc: Rtc,
-    socket: UdpSocket,
-    rx: Receiver<Media>,
+    udp: &SharedUdp,
+    local: SocketAddr,
+    rx: Receiver<Wake>,
     feed: &Feed,
     stop: &AtomicBool,
-    sound_only: bool,
 ) -> io::Result<()> {
     let e = |x: str0m::RtcError| io::Error::other(x.to_string());
-    // How long to wait on the socket between looks at the feed: a 20 ms sound packet waits
-    // at most half of one; pictures, 5 ms. (Hundreds of listeners: fewer wake-ups.)
-    let most = Duration::from_millis(if sound_only { 10 } else { 5 });
-    let local = socket.local_addr()?;
-    let mut buf = vec![0u8; 2000];
     type Track = Option<(Mid, str0m::format::PayloadParams)>;
     let (mut video, mut audio): (Track, Track) = (None, None);
     let mut mids: Vec<(Mid, MediaKind)> = Vec::new();
@@ -642,7 +1017,7 @@ fn run_session(
         let timeout = match rtc.poll_output().map_err(e)? {
             RtcOutput::Timeout(t) => t,
             RtcOutput::Transmit(t) => {
-                let _ = socket.send_to(&t.contents, t.destination);
+                let _ = udp.socket.send_to(&t.contents, t.destination);
                 continue;
             }
             RtcOutput::Event(ev) => {
@@ -687,34 +1062,36 @@ fn run_session(
                 MediaKind::Audio => audio = pick(RtcCodec::Opus).map(|p| (mid, p)),
             }
         }
-        // Media waiting from the feed.
-        while let Ok(m) = rx.try_recv() {
-            if !connected {
-                continue;
-            }
-            let (target, data, t, wall) = match &m {
-                Media::Video { data, t, wall } => (&video, data, *t, *wall),
-                Media::Audio { data, t, wall } => (&audio, data, *t, *wall),
-            };
-            if data.is_empty() {
-                continue;
-            }
-            if let Some((mid, p)) = target
-                && let Some(w) = rtc.writer(*mid)
-            {
-                let _ = w.write(p.pt(), wall, t, data.clone());
-            }
-        }
-        let wait = timeout.saturating_duration_since(Instant::now()).min(most);
+        let wait = timeout
+            .saturating_duration_since(Instant::now())
+            .min(SESSION_LOOK);
         if wait.is_zero() {
             rtc.handle_input(RtcInput::Timeout(Instant::now()))
                 .map_err(e)?;
             continue;
         }
-        socket.set_read_timeout(Some(wait))?;
-        match socket.recv_from(&mut buf) {
-            Ok((n, source)) => {
-                let Ok(contents) = buf[..n].try_into() else {
+        // Asleep until a packet to send, a datagram from the viewer, or the timeout.
+        match rx.recv_timeout(wait) {
+            // Media from the feed (dropped until the browser is connected).
+            Ok(Wake::Media(m)) => {
+                if !connected {
+                    continue;
+                }
+                let (target, data, t, wall) = match &m {
+                    Media::Video { data, t, wall } => (&video, data, *t, *wall),
+                    Media::Audio { data, t, wall } => (&audio, data, *t, *wall),
+                };
+                if data.is_empty() {
+                    continue;
+                }
+                if let Some((mid, p)) = target
+                    && let Some(w) = rtc.writer(*mid)
+                {
+                    let _ = w.write(p.pt(), wall, t, data.clone());
+                }
+            }
+            Ok(Wake::Datagram { source, data }) => {
+                let Ok(contents) = data[..].try_into() else {
                     continue;
                 };
                 rtc.handle_input(RtcInput::Receive(
@@ -728,32 +1105,45 @@ fn run_session(
                 ))
                 .map_err(e)?;
             }
-            Err(x)
-                if matches!(
-                    x.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
+            Ok(Wake::Failed(x)) => return Err(x),
+            Err(RecvTimeoutError::Timeout) => {
                 rtc.handle_input(RtcInput::Timeout(Instant::now()))
                     .map_err(e)?;
             }
-            Err(x) => return Err(x),
+            // (Not while it is on the shared socket, whose routes hold a sender.)
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("the session's socket reader ended"));
+            }
         }
     }
     Ok(())
 }
 
-/// The feed for `source`, started if no one watches it yet.
-fn feed_for(st: &Arc<State>, source: &str) -> Arc<Feed> {
+/// The feed for `source` with `viewer` among its viewers, started if no one watches it
+/// yet. The viewer is added under the feeds' lock: the pass that lets idle feeds go holds
+/// it, so it can't stop the feed between the two (bug run 2026-12: a viewer given a feed
+/// just let go got its answer and then nothing). A new one over [`MAX_FEEDS`]: refused.
+fn feed_for(st: &Arc<State>, source: &str, viewer: SyncSender<Wake>) -> io::Result<Arc<Feed>> {
     let mut feeds = st.feeds.lock_ok();
     if let Some(f) = feeds
         .get(source)
         .filter(|f| !f.stop.load(Ordering::Relaxed))
     {
-        return f.clone();
+        f.viewers.lock_ok().push(viewer);
+        *f.last_viewer.lock_ok() = Instant::now();
+        return Ok(f.clone());
+    }
+    // The sources watched counted under the lock the new one is added under (bug run
+    // 2026-12: offers for new sources that came together all passed the count before).
+    let live = feeds
+        .values()
+        .filter(|f| !f.stop.load(Ordering::Relaxed))
+        .count();
+    if live >= MAX_FEEDS {
+        return Err(io::Error::other("too many sources watched at once"));
     }
     let f = Arc::new(Feed {
-        viewers: Default::default(),
+        viewers: Mutex::new(vec![viewer]),
         keyframe: AtomicBool::new(true),
         stop: AtomicBool::new(false),
         last_viewer: Mutex::new(Instant::now()),
@@ -769,13 +1159,17 @@ fn feed_for(st: &Arc<State>, source: &str) -> Arc<Feed> {
             f2.stop.store(true, Ordering::Relaxed);
         })
         .expect("thread");
-    f
+    Ok(f)
 }
 
+/// `m` to every viewer of `f` (a viewer's full queue skips it; one gone is let go).
 fn fan_out(f: &Feed, m: Media) {
-    f.viewers
-        .lock_ok()
-        .retain(|v| !matches!(v.try_send(m.clone()), Err(TrySendError::Disconnected(_))));
+    f.viewers.lock_ok().retain(|v| {
+        !matches!(
+            v.try_send(Wake::Media(m.clone())),
+            Err(TrySendError::Disconnected(_))
+        )
+    });
 }
 
 /// Receives `name` and feeds its viewers until no one watches.
@@ -872,6 +1266,7 @@ fn run_feed(st: &State, feed: &str, f: &Feed) -> io::Result<()> {
                     data: c.data,
                     keyframe: c.keyframe,
                     extra: c.extra,
+                    pts: None,
                 });
                 fan_out(
                     f,
@@ -919,6 +1314,27 @@ const OPUS_FRAME_MS: u32 = 20;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Offers that come together never take more places than the most allowed (bug run
+    /// 2026-12: each counted, then added later, and all passed).
+    #[test]
+    fn sessions_together_stay_under_the_most() {
+        let sessions: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::default();
+        let taken: usize = std::thread::scope(|sc| {
+            let all: Vec<_> = (0..4 * MAX_SESSIONS)
+                .map(|n| {
+                    let sessions = &sessions;
+                    sc.spawn(move || {
+                        let stop = Arc::new(AtomicBool::new(false));
+                        take_place(sessions, MAX_SESSIONS, &format!("s{n}"), &stop)
+                    })
+                })
+                .collect();
+            all.into_iter().map(|t| t.join().unwrap() as usize).sum()
+        });
+        assert_eq!(taken, MAX_SESSIONS);
+        assert_eq!(sessions.lock_ok().len(), MAX_SESSIONS);
+    }
 
     fn request(host: &str) -> Request {
         Request {
@@ -1005,5 +1421,310 @@ mod tests {
         assert_eq!(percent_decode("CAM%2"), None);
         assert!(crate::h264::has_sps(&[0, 0, 0, 1, 0x67, 1, 2]));
         assert!(!crate::h264::has_sps(&[0, 0, 0, 1, 0x65, 1, 2]));
+    }
+
+    /// A STUN binding request as a browser sends it, with `attrs`.
+    fn binding_request(attrs: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (t, v) in attrs {
+            body.extend_from_slice(&t.to_be_bytes());
+            body.extend_from_slice(&(v.len() as u16).to_be_bytes());
+            body.extend_from_slice(v);
+            body.resize(body.len().next_multiple_of(4), 0);
+        }
+        let mut m = vec![0, 1];
+        m.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        m.extend_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+        m.extend_from_slice(&[7; 12]);
+        m.extend_from_slice(&body);
+        m
+    }
+
+    /// A STUN binding request with `attrs`, signed with ICE password `pwd`: its
+    /// MESSAGE-INTEGRITY last, as a browser signs it.
+    fn signed_request(attrs: &[(u16, &[u8])], pwd: &str) -> Vec<u8> {
+        signed_request_with_id(attrs, pwd, [7; 12])
+    }
+
+    /// [`signed_request`] with transaction id `id` (each check a browser makes has its own).
+    fn signed_request_with_id(attrs: &[(u16, &[u8])], pwd: &str, id: [u8; 12]) -> Vec<u8> {
+        let blank = [0u8; 20];
+        let mut all = attrs.to_vec();
+        all.push((STUN_MESSAGE_INTEGRITY, &blank[..]));
+        let mut m = binding_request(&all);
+        m[8..20].copy_from_slice(&id);
+        let at = m.len() - 20;
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, pwd.as_bytes());
+        let tag = ring::hmac::sign(&key, &m[..at - 4]);
+        m[at..].copy_from_slice(tag.as_ref());
+        m
+    }
+
+    /// The sample request of RFC 5769 §2.1 (USERNAME `evtj:h6vY`, password
+    /// `VOkJxbRl1RmTxUk/WvJxBt`), up to its MESSAGE-INTEGRITY.
+    const RFC5769_REQUEST: [u8; 100] = [
+        0x00, 0x01, 0x00, 0x58, 0x21, 0x12, 0xa4, 0x42, 0xb7, 0xe7, 0xa7, 0x01, 0xbc, 0x34,
+        0xd6, 0x86, 0xfa, 0x87, 0xdf, 0xae, 0x80, 0x22, 0x00, 0x10, 0x53, 0x54, 0x55, 0x4e,
+        0x20, 0x74, 0x65, 0x73, 0x74, 0x20, 0x63, 0x6c, 0x69, 0x65, 0x6e, 0x74, 0x00, 0x24,
+        0x00, 0x04, 0x6e, 0x00, 0x01, 0xff, 0x80, 0x29, 0x00, 0x08, 0x93, 0x2f, 0xf9, 0xb1,
+        0x51, 0x26, 0x3b, 0x36, 0x00, 0x06, 0x00, 0x09, 0x65, 0x76, 0x74, 0x6a, 0x3a, 0x68,
+        0x36, 0x76, 0x59, 0x20, 0x20, 0x20, 0x00, 0x08, 0x00, 0x14, 0x9a, 0xea, 0xa7, 0x0c,
+        0xbf, 0xd8, 0xcb, 0x56, 0x78, 0x1e, 0xf2, 0xb5, 0xb2, 0xd3, 0xf2, 0x49, 0xc1, 0xb5,
+        0x71, 0xa2,
+    ];
+
+    /// MESSAGE-INTEGRITY as RFC 8489 has it: the RFC 5769 sample passes with its password
+    /// (with its FINGERPRINT after, and without it), not with another password, nor with
+    /// a byte changed, its MESSAGE-INTEGRITY missing or its USERNAME only after it.
+    #[test]
+    fn stun_message_integrity() {
+        let key = |p: &str| {
+            ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, p.as_bytes())
+        };
+        let right = key("VOkJxbRl1RmTxUk/WvJxBt");
+        // With its FINGERPRINT (the header's length counts it: 0x58).
+        let mut m = RFC5769_REQUEST.to_vec();
+        m.extend_from_slice(&[0x80, 0x28, 0x00, 0x04, 0x90, 0xd3, 0xc7, 0xc9]);
+        assert_eq!(stun_request_ufrag(&m), Some("evtj"));
+        assert!(stun_signed(&m, &right));
+        // Without it (the length 0x50).
+        let mut short = RFC5769_REQUEST.to_vec();
+        short[3] = 0x50;
+        assert!(stun_signed(&short, &right));
+        assert!(!stun_signed(&m, &key("VOkJxbRl1RmTxUk/WvJxBu")));
+        // A byte of the signed part changed (the priority).
+        let mut changed = m.clone();
+        changed[47] ^= 1;
+        assert!(!stun_signed(&changed, &right));
+        // The HMAC's last byte changed.
+        let mut changed = m.clone();
+        changed[99] ^= 1;
+        assert!(!stun_signed(&changed, &right));
+        // No MESSAGE-INTEGRITY; a USERNAME only after it.
+        let user = (STUN_USERNAME, &b"evtj:h6vY"[..]);
+        assert!(!stun_signed(&binding_request(&[user]), &right));
+        let pwd = "VOkJxbRl1RmTxUk/WvJxBt";
+        assert!(stun_signed(&signed_request(&[user], pwd), &right));
+        let mut late = signed_request(&[], pwd);
+        assert!(!stun_signed(&late, &right));
+        late.extend_from_slice(&[0x00, 0x06, 0x00, 0x09]);
+        late.extend_from_slice(b"evtj:h6vY\0\0\0");
+        late[3] += 16;
+        assert_eq!(stun_request_ufrag(&late), Some("evtj"));
+        assert!(!stun_signed(&late, &right));
+    }
+
+    /// A STUN request without its session's MESSAGE-INTEGRITY (none, or made with another
+    /// password) adds no address and takes over none; a signed one does both.
+    #[test]
+    fn only_signed_requests_route() {
+        let mut routes = Routes::default();
+        let (tx1, _rx1) = sync_channel(16);
+        let (tx2, _rx2) = sync_channel(16);
+        assert!(routes.add("one", "password-one", tx1));
+        assert!(routes.add("two", "password-two", tx2));
+        let a: SocketAddr = "192.168.1.50:50000".parse().unwrap();
+        let to_one = (STUN_USERNAME, &b"one:a"[..]);
+        let to_two = (STUN_USERNAME, &b"two:a"[..]);
+        let peers = |r: &Routes, u: &str| r.sessions[u].peers.clone();
+        // Unsigned, or signed with another session's password: nothing.
+        assert!(routes.session_for(a, &binding_request(&[to_one])).is_none());
+        let forged = signed_request(&[to_one], "password-two");
+        assert!(routes.session_for(a, &forged).is_none());
+        assert!(peers(&routes, "one").is_empty() && routes.by_peer.is_empty());
+        // Signed: the address noted.
+        let signed = signed_request(&[to_one], "password-one");
+        assert!(routes.session_for(a, &signed).is_some());
+        assert_eq!(peers(&routes, "one"), [a]);
+        assert_eq!(routes.by_peer.get(&a).map(String::as_str), Some("one"));
+        // Its datagrams go to it by its address.
+        assert!(routes.session_for(a, b"\x16one").is_some());
+        // Another session's ufrag from that address, unsigned or forged: not taken over.
+        assert!(routes.session_for(a, &binding_request(&[to_two])).is_none());
+        let forged = signed_request(&[to_two], "password-one");
+        assert!(routes.session_for(a, &forged).is_none());
+        assert_eq!(routes.by_peer.get(&a).map(String::as_str), Some("one"));
+        assert!(peers(&routes, "two").is_empty());
+        // Forged requests from many addresses fill nothing.
+        for port in 1..=2 * MAX_PEER_ADDRS as u16 {
+            let from = SocketAddr::new(a.ip(), port);
+            assert!(routes.session_for(from, &binding_request(&[to_one])).is_none());
+        }
+        assert_eq!(peers(&routes, "one"), [a]);
+        // Signed by session two (a port used again): the address is two's now.
+        let signed = signed_request(&[to_two], "password-two");
+        assert!(routes.session_for(a, &signed).is_some());
+        assert_eq!(routes.by_peer.get(&a).map(String::as_str), Some("two"));
+        assert!(peers(&routes, "one").is_empty());
+        assert_eq!(peers(&routes, "two"), [a]);
+    }
+
+    /// A signed request sent again (captured: the same transaction id) from other addresses
+    /// adds none and takes over none; sent again from its own address (a retransmission) it
+    /// still goes to its session, and the viewer's new check from a new address is noted.
+    #[test]
+    fn a_signed_request_sent_again_from_elsewhere_goes_nowhere() {
+        let mut routes = Routes::default();
+        let (tx1, _rx1) = sync_channel(16);
+        let (tx2, _rx2) = sync_channel(16);
+        assert!(routes.add("one", "password-one", tx1));
+        assert!(routes.add("two", "password-two", tx2));
+        let a: SocketAddr = "192.168.1.50:50000".parse().unwrap();
+        let b: SocketAddr = "192.168.1.60:50000".parse().unwrap();
+        let to_one = (STUN_USERNAME, &b"one:a"[..]);
+        let to_two = (STUN_USERNAME, &b"two:b"[..]);
+        let peers = |r: &Routes, u: &str| r.sessions[u].peers.clone();
+        let first = signed_request_with_id(&[to_one], "password-one", [1; 12]);
+        assert!(routes.session_for(a, &first).is_some());
+        let theirs = signed_request_with_id(&[to_two], "password-two", [2; 12]);
+        assert!(routes.session_for(b, &theirs).is_some());
+        // Again from its own address: still its session's.
+        assert!(routes.session_for(a, &first).is_some());
+        // From many other addresses, and from session two's viewer's: nothing.
+        let other: IpAddr = "192.168.1.99".parse().unwrap();
+        for port in 1..=2 * MAX_PEER_ADDRS as u16 {
+            let from = SocketAddr::new(other, port);
+            assert!(routes.session_for(from, &first).is_none());
+        }
+        assert!(routes.session_for(b, &first).is_none());
+        assert_eq!(peers(&routes, "one"), [a]);
+        assert_eq!(peers(&routes, "two"), [b]);
+        assert_eq!(routes.by_peer.get(&b).map(String::as_str), Some("two"));
+        // The viewer's own new check from a new address (its network changed): noted.
+        let c: SocketAddr = "10.0.0.7:40000".parse().unwrap();
+        let moved = signed_request_with_id(&[to_one], "password-one", [3; 12]);
+        assert!(routes.session_for(c, &moved).is_some());
+        assert_eq!(peers(&routes, "one"), [a, c]);
+        // What is remembered stays bounded.
+        for n in 0..MAX_SEEN_REQUESTS as u32 + 10 {
+            let mut id = [0u8; 12];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            let m = signed_request_with_id(&[to_one], "password-one", id);
+            assert!(routes.session_for(a, &m).is_some());
+        }
+        assert_eq!(routes.sessions["one"].seen.len(), MAX_SEEN_REQUESTS);
+    }
+
+    /// A viewer whose address changes more than [`MAX_PEER_ADDRS`] times is still routed
+    /// at its newest: the oldest address is forgotten (and goes nowhere any more), not the
+    /// new one refused; an address it keeps using stays. An unsigned request from a new
+    /// address still adds none and pushes none out.
+    #[test]
+    fn a_full_address_list_forgets_its_oldest() {
+        let mut routes = Routes::default();
+        let (tx, _rx) = sync_channel(64);
+        assert!(routes.add("one", "password-one", tx));
+        let to_one = (STUN_USERNAME, &b"one:a"[..]);
+        let at = |n: u16| -> SocketAddr { SocketAddr::new("10.1.0.1".parse().unwrap(), n) };
+        let mut id = 0u32;
+        let mut signed = || {
+            id += 1;
+            let mut t = [0u8; 12];
+            t[..4].copy_from_slice(&id.to_be_bytes());
+            signed_request_with_id(&[to_one], "password-one", t)
+        };
+        let n = MAX_PEER_ADDRS as u16;
+        for p in 1..=n {
+            assert!(routes.session_for(at(p), &signed()).is_some());
+        }
+        // The first one keeps being used: the newest now.
+        assert!(routes.session_for(at(1), &signed()).is_some());
+        // Unsigned from a new address: nothing added, nothing forgotten.
+        assert!(routes.session_for(at(99), &binding_request(&[to_one])).is_none());
+        assert_eq!(routes.sessions["one"].peers.len(), MAX_PEER_ADDRS);
+        assert!(routes.by_peer.contains_key(&at(2)));
+        // The ninth: routed, and the one longest unused (2) forgotten.
+        assert!(routes.session_for(at(n + 1), &signed()).is_some());
+        let peers = routes.sessions["one"].peers.clone();
+        assert_eq!(peers.len(), MAX_PEER_ADDRS);
+        assert!(peers.contains(&at(n + 1)) && peers.contains(&at(1)));
+        assert!(!peers.contains(&at(2)));
+        assert!(!routes.by_peer.contains_key(&at(2)));
+        assert!(routes.session_for(at(2), b"\x16one").is_none(), "forgotten");
+        // Its datagrams from the new address go to it.
+        assert!(routes.session_for(at(n + 1), b"\x16one").is_some());
+        // More: still bounded, each newest routed.
+        for p in n + 2..n + 20 {
+            assert!(routes.session_for(at(p), &signed()).is_some());
+            assert!(routes.session_for(at(p), b"\x16one").is_some());
+        }
+        assert_eq!(routes.sessions["one"].peers.len(), MAX_PEER_ADDRS);
+        assert_eq!(routes.by_peer.len(), MAX_PEER_ADDRS);
+    }
+
+    /// A STUN binding request names its session by the ufrag its username starts with
+    /// (found past other attributes and their padding); nothing else does.
+    #[test]
+    fn stun_requests_name_their_session() {
+        let m = binding_request(&[
+            (0x0024, &b"\x6e\x00\x1e\xff"[..]),
+            (0x8029, &b"abc"[..]),
+            (STUN_USERNAME, &b"Ab3x:browser1"[..]),
+        ]);
+        assert_eq!(stun_request_ufrag(&m), Some("Ab3x"));
+        // A response (type 0x0101), DTLS, a request cut short: none.
+        let mut response = m.clone();
+        response[1] = 0x01;
+        response[0] = 0x01;
+        assert_eq!(stun_request_ufrag(&response), None);
+        assert_eq!(stun_request_ufrag(&[22, 254, 253, 0, 0]), None);
+        assert_eq!(stun_request_ufrag(&m[..m.len() - 4]), None);
+        let sdp = "v=0\r\na=ice-ufrag:Ab3x\r\na=ice-pwd:secret\r\n";
+        assert_eq!(sdp_ufrag(sdp), Some("Ab3x"));
+    }
+
+    /// Sessions share one socket (one media port, however many listen): each gets its
+    /// viewer's STUN request by its ufrag, then that viewer's other datagrams by its
+    /// address; a viewer's datagram before its STUN request, or after its session ended,
+    /// goes nowhere, and the other session goes on.
+    #[test]
+    fn sessions_share_one_socket() {
+        let all = Mutex::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let udp = shared_udp(&all, &stop, ip).unwrap();
+        let again = shared_udp(&all, &stop, ip).unwrap();
+        assert!(Arc::ptr_eq(&udp, &again), "one socket");
+        let to = udp.socket.local_addr().unwrap();
+        let (tx1, rx1) = sync_channel(16);
+        let (tx2, rx2) = sync_channel(16);
+        assert!(udp.routes.lock_ok().add("one", "pwd-one", tx1));
+        assert!(udp.routes.lock_ok().add("two", "pwd-two", tx2.clone()));
+        assert!(
+            !udp.routes.lock_ok().add("two", "pwd-two", tx2),
+            "a ufrag once"
+        );
+        let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let got = |rx: &Receiver<Wake>| match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Wake::Datagram { source, data }) => Some((source, data)),
+            _ => None,
+        };
+        a.send_to(b"\x16early", to).unwrap();
+        let one = signed_request(&[(STUN_USERNAME, &b"one:a"[..])], "pwd-one");
+        let two = signed_request(&[(STUN_USERNAME, &b"two:b"[..])], "pwd-two");
+        a.send_to(&one, to).unwrap();
+        b.send_to(&two, to).unwrap();
+        let (from, d) = got(&rx1).expect("the STUN request");
+        assert_eq!(
+            (from, stun_request_ufrag(&d)),
+            (a.local_addr().unwrap(), Some("one"))
+        );
+        let (from, d) = got(&rx2).expect("the STUN request");
+        assert_eq!(
+            (from, stun_request_ufrag(&d)),
+            (b.local_addr().unwrap(), Some("two"))
+        );
+        a.send_to(b"\x16one", to).unwrap();
+        b.send_to(b"\x16two", to).unwrap();
+        assert_eq!(got(&rx1).expect("a's datagram").1, b"\x16one");
+        assert_eq!(got(&rx2).expect("b's datagram").1, b"\x16two");
+        // Session one ends: its viewer's datagrams go nowhere; two's still go to two.
+        udp.routes.lock_ok().remove("one");
+        a.send_to(b"\x16one", to).unwrap();
+        b.send_to(b"\x16two", to).unwrap();
+        assert_eq!(got(&rx2).expect("b's datagram").1, b"\x16two");
+        assert!(rx1.try_recv().is_err());
+        stop.store(true, Ordering::Relaxed);
     }
 }

@@ -77,7 +77,10 @@ impl Core {
         let compiled = mixing::compile(c.mix.as_ref(), &c.channels);
         let mut slot = self.compiled.lock_ok();
         if **slot != compiled {
-            *slot = Arc::new(compiled);
+            let compiled = Arc::new(compiled);
+            *slot = compiled.clone();
+            // Its decoders made here, before the audio thread is told.
+            self.handover.lock_ok().offer(compiled);
             self.compiled_version.fetch_add(1, Ordering::Release);
         }
     }
@@ -126,7 +129,12 @@ impl Core {
                 n.mcast_audio_at = Some(now);
             }
         }
-        self.jitter.lock_ok().insert(&a);
+        // Made ready before the buffer is locked (its Opus frames moved, not copied), and
+        // a packet it didn't keep let go after: the audio thread takes this lock for each
+        // frame it plays (code review).
+        let part = super::jitter::Part::from(a);
+        let unkept = self.jitter.lock_ok().insert(part);
+        drop(unkept);
     }
 
     pub(super) fn reply(&self, r: wire::Reply) {
@@ -146,11 +154,23 @@ impl Core {
             }
             match r.status {
                 Reply::Ok => {
-                    if let Some(t) = n.keepalive_sent.take() {
+                    // A REPLY names no request. While the session is being made, an OK
+                    // completes it only as the answer to a SUBSCRIBE sent since the last
+                    // change (new flags, a new token); one while a KEEPALIVE from before
+                    // is unanswered is taken as that one's (replies come in order), and
+                    // the SUBSCRIBE goes again (bug run 2026-12).
+                    let keepalive_due = n.keepalive_sent.is_some();
+                    // (No round trip taken while the session is being made: the OK may be
+                    // the SUBSCRIBE's, the KEEPALIVE's lost, and timed from the KEEPALIVE
+                    // it was far too long; bug run 2026-12.)
+                    if let Some(t) = n.keepalive_sent.take()
+                        && n.session == Session::Ok
+                    {
                         let ms = t.elapsed().as_secs_f32() * 1000.0;
                         n.rtt_ms = Some(n.rtt_ms.map_or(ms, |r| r + (ms - r) * 0.2));
                     }
-                    if n.session != Session::Ok {
+                    if n.session != Session::Ok && n.subscribe_sent && !keepalive_due {
+                        n.subscribe_sent = false;
                         n.session = Session::Ok;
                         n.subscribed_at.get_or_insert(now);
                         n.error = None;
@@ -169,6 +189,8 @@ impl Core {
                     }
                 }
                 Reply::Unknown => {
+                    // (A KEEPALIVE's answer: none is due now.)
+                    n.keepalive_sent = None;
                     n.session = Session::Connecting;
                     n.next_subscribe = n.next_subscribe.min(now + Duration::from_millis(100));
                     events.push(Event::Disconnected {
@@ -188,8 +210,29 @@ impl Core {
                     if n.session != Session::Refused(e.clone()) {
                         events.push(Event::Error(e.clone()));
                     }
+                    let full = matches!(e, Error::Full(_));
                     n.session = Session::Refused(e);
                     n.next_subscribe = now + Duration::from_secs(3);
+                    // Auto, fallen back to unicast for want of multicast audio, and the
+                    // desk has no room for another unicast phone: back to the group, whose
+                    // audio may be back (bug run 2026-12: it stayed refused, out of the
+                    // group, for good). Asked at the refusal's pace; its audio waited for
+                    // afresh, and with none unicast is tried again.
+                    if full
+                        && n.asked == Transport::Auto
+                        && n.transport == Transport::Unicast
+                        && n.mcast_gap
+                        && n.group.is_some()
+                    {
+                        n.transport = Transport::Multicast;
+                        n.mcast_gap = false;
+                        n.mcast_audio_at = None;
+                        n.subscribe_sent = false;
+                        events.push(Event::TransportChanged {
+                            transport: Transport::Multicast,
+                            reason: "the desk has no room for another unicast phone".into(),
+                        });
+                    }
                 }
             }
         }
@@ -210,6 +253,9 @@ impl Core {
         {
             n.session = Session::Connecting;
             n.next_subscribe = now;
+            // Its KEEPALIVEs went unanswered: no answer to them is waited for (the
+            // SUBSCRIBE's OK is the desk's when it is back).
+            n.keepalive_sent = None;
             events.push(Event::Disconnected {
                 reason: "the desk stopped answering".into(),
             });
@@ -232,6 +278,7 @@ impl Core {
             };
             if let Some(reason) = why {
                 n.transport = Transport::Unicast;
+                n.mcast_gap = true;
                 n.session = Session::Connecting;
                 n.next_subscribe = now;
                 events.push(Event::TransportChanged {
@@ -260,6 +307,7 @@ impl Core {
         if subscribe {
             n.next_subscribe = now + Duration::from_millis(500);
             n.subscribes += 1;
+            n.subscribe_sent = true;
             let flags = match n.transport {
                 Transport::Multicast => wire::WANT_MULTICAST,
                 _ => wire::WANT_UNICAST,
@@ -312,7 +360,9 @@ impl Core {
             }
             if n.group.is_none() && n.transport == Transport::Multicast {
                 n.transport = Transport::Unicast;
+                n.mcast_gap = false;
                 n.session = Session::Connecting;
+                n.subscribe_sent = false;
             }
         }
         self.set_channels(d.channels.clone());
@@ -497,7 +547,9 @@ pub(super) fn net_loop(core: Arc<Core>) {
                     n.error = Some(e.to_string());
                     if n.asked == Transport::Auto {
                         n.transport = Transport::Unicast;
+                        n.mcast_gap = false;
                         n.session = Session::Connecting;
+                        n.subscribe_sent = false;
                         n.next_subscribe = Instant::now();
                         drop(n);
                         core.event(Event::TransportChanged {

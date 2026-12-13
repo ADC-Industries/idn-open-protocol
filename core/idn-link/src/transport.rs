@@ -275,15 +275,19 @@ const LINK_LIMITS: idn_nat::door::Limits = idn_nat::door::Limits {
 };
 
 impl QuicServer {
-    /// The machine link on `door`, with the TLS `tls` gives for each connection (a
-    /// renewed certificate counts from the next).
+    /// The machine link on `door`, presenting `creds`' certificate with the site CA `ca_der`
+    /// after it and checking machines' against `creds`' anchor ([`crate::tls::door_tls`]).
     pub fn on_door(
         door: Arc<idn_nat::door::Door>,
-        tls: impl Fn() -> io::Result<idn_nat::door::ServiceTls> + std::marker::Send + Sync + 'static,
+        creds: Arc<idn_open_protocol::trust::pki::DeviceCreds>,
+        ca_der: Vec<u8>,
     ) -> QuicServer {
         let links = door.add(idn_nat::door::Service {
             name: "machine link",
-            tls: Box::new(tls),
+            tls: Box::new(move || crate::tls::door_tls(&creds, &ca_der)),
+            // Made from what is fixed here (the key, the two certificates; the anchor is
+            // shared, its CRL read at each check): the same every time, so asked once.
+            tls_changes: Some(idn_nat::door::TlsChanges::new()),
             limits: Box::new(|| LINK_LIMITS),
         });
         QuicServer {
@@ -554,11 +558,15 @@ impl Mux {
     }
 
     async fn open(&self) -> io::Result<(Send, Recv)> {
-        Ok(Self::halves(self.0.open().await.map_err(|_| err("link ended"))?))
+        Ok(Self::halves(
+            self.0.open().await.map_err(|_| err("link ended"))?,
+        ))
     }
 
     async fn accept(&self) -> io::Result<(Send, Recv)> {
-        Ok(Self::halves(self.0.accept().await.map_err(|_| err("link ended"))?))
+        Ok(Self::halves(
+            self.0.accept().await.map_err(|_| err("link ended"))?,
+        ))
     }
 
     fn close(&self) {

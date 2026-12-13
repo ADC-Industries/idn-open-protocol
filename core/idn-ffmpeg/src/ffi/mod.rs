@@ -27,7 +27,25 @@ pub fn sample_fmt(v: c_int) -> ff::AVSampleFormat {
     }
 }
 
-/// `AVERROR(EAGAIN)`.
+/// `AVERROR(EAGAIN)`: errno's EAGAIN negated, 11 on Linux and Windows, 35 on macOS and
+/// the BSDs (taken as an error there, every drain loop failed: no encode, no decode).
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+pub const EAGAIN: c_int = -35;
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
 pub const EAGAIN: c_int = -11;
 
 pub fn err(code: c_int, what: &str) -> io::Error {

@@ -13,7 +13,8 @@ pub enum DeviceState {
     /// Taking or giving sound, no recent errors.
     Running,
     /// Still running, with errors in the last [`ERROR_RECENT`] (overruns, underruns, a
-    /// driver's complaint): sound may break up.
+    /// driver's complaint): sound may break up. Or a standing problem: a capture's device
+    /// delivering clearly faster than its rate (no clock), paced to it.
     Failing,
     /// No sound taken or given for [`LOST_AFTER`]: unplugged, taken by another program in
     /// exclusive mode, the driver stopped. Reopen it (or another).
@@ -43,6 +44,8 @@ pub(crate) struct Health {
     seen: Mutex<Option<(u64, Instant)>>,
     /// The stream can't go on (its device changed under it): why.
     ended: Mutex<Option<String>>,
+    /// A standing problem while it lasts (a capture's device faster than its rate).
+    problem: Mutex<Option<String>>,
 }
 
 impl Health {
@@ -67,6 +70,12 @@ impl Health {
         *self.last_error.lock_ok() = Some((Instant::now(), text));
     }
 
+    /// A standing problem (its words), or none any more: the stream is failing while it
+    /// lasts (it runs, but not as it should).
+    pub fn set_problem(&self, text: Option<String>) {
+        *self.problem.lock_ok() = text;
+    }
+
     /// The status from the stream's progress (frames moved so far), its error count, and
     /// whether it ended for good (`ended`: why).
     pub fn status(&self, progress: u64, errors: u64, ended: Option<&str>) -> DeviceStatus {
@@ -82,6 +91,7 @@ impl Health {
                 }
             }
         };
+        let problem = self.problem.lock_ok().clone();
         let last = self.last_error.lock_ok().clone();
         let last_error = last.as_ref().map(|(_, t)| t.clone());
         let recent = last
@@ -104,6 +114,8 @@ impl Health {
                         .map_or(String::new(), |e| format!("; last error: {e}"))
                 ),
             )
+        } else if let Some(p) = problem {
+            (DeviceState::Failing, p)
         } else if recent {
             (
                 DeviceState::Failing,
@@ -314,6 +326,18 @@ mod tests {
         assert_eq!(classify("Permission denied"), DeviceProblem::NoPermission);
         assert_eq!(classify("no default audio device"), DeviceProblem::Missing);
         assert_eq!(classify("something else"), DeviceProblem::Other);
+    }
+
+    /// A standing problem: failing with its words while it lasts, running once cleared.
+    #[test]
+    fn a_standing_problem_is_failing() {
+        let h = Health::default();
+        h.set_problem(Some("the device 'null' delivers sound 37 times faster".into()));
+        let s = h.status(100, 0, None);
+        assert_eq!(s.state, DeviceState::Failing);
+        assert!(s.text.contains("37 times faster"), "{}", s.text);
+        h.set_problem(None);
+        assert_eq!(h.status(200, 0, None).state, DeviceState::Running);
     }
 
     /// A device that isn't there: missing, said so.

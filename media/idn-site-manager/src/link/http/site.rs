@@ -3,23 +3,12 @@
 
 use super::*;
 
+/// `GET /api/site` (any caller): [`crate::site_api::site_admin::site`].
 pub(super) async fn site(State(app): State<App>, h: HeaderMap) -> Response {
     if !authorised(&app, &h) {
         return refused(&h);
     }
-    Json(serde_json::json!({
-        // (How the site is reached from off site: `GET /api/reach`, one surface.)
-        "ca_fingerprint": app.sm.ca_fingerprint(),
-        "version": env!("CARGO_PKG_VERSION"),
-        "mqtt_clients": app.sm.broker().clients(),
-        // Whether the broker acts on commands published to it (idn-site-manager.md §SM.6); off, it carries
-        // what is published and the API is the command path.
-        "mqtt_commands": app.sm.broker().commands(),
-        "hold_days": app.sm.hold_days(),
-        // Screen sessions start without asking the person at the machine (§SM.10.2).
-        "remote_unattended": app.sm.remote_unattended(),
-    }))
-    .into_response()
+    Json(crate::site_api::site_admin::site(&app.sm)).into_response()
 }
 
 /// The settings a `PUT /api/site` changes; those left out stay.
@@ -30,51 +19,22 @@ pub(super) struct SitePut {
 }
 
 /// The site's settings (admins): the hold for messages no application has taken, and
-/// unattended remote support. Each change audited with what it was and what it is.
+/// unattended remote support ([`crate::site_api::site_admin::site_set`]). Each change
+/// audited with what it was and what it is.
 pub(super) async fn site_put(
     State(app): State<App>,
-    h: HeaderMap,
+    c: Caller,
     Json(b): Json<SitePut>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Admin) {
+    if let Err(e) = c.need(&app, Role::Admin) {
         return e;
     }
-    let mut changed = serde_json::Map::new();
-    if let Some(days) = b.hold_days {
-        let before = app.sm.hold_days();
-        match app.sm.set_hold_days(days) {
-            Ok(()) => {
-                changed.insert(
-                    "hold_days".into(),
-                    serde_json::json!({ "from": before, "to": days }),
-                );
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-                return err(StatusCode::BAD_REQUEST, e.to_string());
-            }
-            Err(e) => return fail(e),
-        }
+    match crate::site_api::site_admin::site_set(&app.sm, b.hold_days, b.remote_unattended, &c.name)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => api_err(&e),
     }
-    if let Some(on) = b.remote_unattended {
-        let before = app.sm.remote_unattended();
-        if let Err(e) = app.sm.set_remote_unattended(on).await {
-            // The hold may already be saved: audit what was applied before the error.
-            if !changed.is_empty() {
-                app.sm
-                    .audit(&who(&app, &h), "", "site.settings", changed.into());
-            }
-            return fail(e);
-        }
-        changed.insert(
-            "remote_unattended".into(),
-            serde_json::json!({ "from": before, "to": on }),
-        );
-    }
-    if !changed.is_empty() {
-        app.sm
-            .audit(&who(&app, &h), "", "site.settings", changed.into());
-    }
-    StatusCode::NO_CONTENT.into_response()
 }
 
 /// A machine's latest values (retained).
@@ -87,18 +47,19 @@ pub(super) async fn machine_values(
     if let Err(e) = require(&app, &h, Role::Operator) {
         return e;
     }
-    let Some(m) = app
-        .sm
-        .machines()
-        .ok()
-        .and_then(|v| v.into_iter().find(|m| m.fingerprint == fp))
-    else {
+    let Some(m) = app.sm.machine_now(&fp) else {
         return err(StatusCode::NOT_FOUND, "no such machine");
     };
     let prefix = format!("idn/{}/v/", m.topic);
     let mut out = serde_json::Map::new();
     for msg in app.sm.broker().retained_matching(&format!("{prefix}#")) {
-        let name = msg.topic.trim_start_matches(&prefix).to_owned();
+        // The prefix taken once: a name that itself starts with it keeps it (bug run
+        // 2026-12).
+        let name = msg
+            .topic
+            .strip_prefix(prefix.as_str())
+            .unwrap_or(msg.topic.as_str())
+            .to_owned();
         out.insert(
             name,
             serde_json::from_slice(&msg.payload).unwrap_or(serde_json::Value::Null),
@@ -114,31 +75,23 @@ pub(super) async fn modules(State(app): State<App>, h: HeaderMap) -> Response {
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
     }
-    match app.sm.module_files() {
-        Ok(v) => Json(
-            v.into_iter()
-                .map(|(scope, name, text)| {
-                    // As JSON too (null if the text isn't valid TOML).
-                    let json = toml::from_str::<toml::Value>(&text)
-                        .ok()
-                        .and_then(|v| serde_json::to_value(v).ok());
-                    serde_json::json!({ "scope": scope, "name": name, "toml": text, "json": json })
-                })
-                .collect::<Vec<_>>(),
-        )
-        .into_response(),
-        Err(e) => fail(e),
+    match crate::site_api::site_admin::modules_list(&app.sm) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
+/// `PUT /api/modules/{scope}/{name}` (admins; the TOML as the body, or JSON written as
+/// TOML): [`crate::site_api::site_admin::module_put`].
 pub(super) async fn module_put(
     State(app): State<App>,
+    c: Caller,
     h: HeaderMap,
     Path((scope, name)): Path<(String, String)>,
     body: String,
 ) -> Response {
     // Changes the site: the role for it (the API key has every role).
-    if let Err(e) = require(&app, &h, Role::Admin) {
+    if let Err(e) = c.need(&app, Role::Admin) {
         return e;
     }
     // JSON (`Content-Type: application/json`) is written as TOML (idn-node.md §N.45).
@@ -157,49 +110,27 @@ pub(super) async fn module_put(
     } else {
         body
     };
-    match app.sm.put_module(&scope, &name, &body).await {
-        Ok(warnings) => {
-            // What every machine in the scope runs: who changed it, and to what (its hash).
-            app.sm.audit(
-                &who(&app, &h),
-                scope.strip_prefix("machine:").unwrap_or(""),
-                "module.put",
-                serde_json::json!({
-                    "scope": scope,
-                    "name": name,
-                    "sha256": idn_open_protocol::hash::sha256_hex(body.as_bytes()),
-                }),
-            );
-            Json(serde_json::json!({ "warnings": warnings })).into_response()
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-            err(StatusCode::BAD_REQUEST, e.to_string())
-        }
-        Err(e) => fail(e),
+    match crate::site_api::site_admin::module_put(&app.sm, &scope, &name, &body, &c.name).await {
+        Ok(warnings) => Json(serde_json::json!({ "warnings": warnings })).into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
+/// `DELETE /api/modules/{scope}/{name}` (admins):
+/// [`crate::site_api::site_admin::module_remove`].
 pub(super) async fn module_delete(
     State(app): State<App>,
     h: HeaderMap,
     Path((scope, name)): Path<(String, String)>,
 ) -> Response {
     // Changes the site: the role for it (the API key has every role).
-    if let Err(e) = require(&app, &h, Role::Admin) {
-        return e;
-    }
-    match app.sm.remove_module(&scope, &name).await {
-        Ok(true) => {
-            app.sm.audit(
-                &who(&app, &h),
-                scope.strip_prefix("machine:").unwrap_or(""),
-                "module.remove",
-                serde_json::json!({ "scope": scope, "name": name }),
-            );
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Ok(false) => err(StatusCode::NOT_FOUND, "no such module settings"),
-        Err(e) => fail(e),
+    let c = match require(&app, &h, Role::Admin) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    match crate::site_api::site_admin::module_remove(&app.sm, &scope, &name, &c.name).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
@@ -258,28 +189,15 @@ pub(super) async fn remote_access(State(app): State<App>, h: HeaderMap) -> Respo
 /// when a part is wrong); a DDNS or tunnel token left out stays. Audited without tokens.
 pub(super) async fn remote_access_put(
     State(app): State<App>,
-    h: HeaderMap,
+    c: Caller,
     Json(b): Json<crate::link::server::RemoteAccess>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Admin) {
+    if let Err(e) = c.need(&app, Role::Admin) {
         return e;
     }
-    let before = app.sm.remote_access();
-    let r = app.sm.set_remote_access(b);
-    let after = app.sm.remote_access();
-    app.sm.audit_result(
-        &who(&app, &h),
-        "",
-        "site.remote_access",
-        serde_json::json!({ "from": before, "to": after }),
-        r.as_ref().err().map(ToString::to_string).as_deref(),
-    );
-    match r {
+    match crate::site_api::machine_admin::remote_access_set(&app.sm, b, &c.name).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-            err(StatusCode::BAD_REQUEST, e.to_string())
-        }
-        Err(e) => fail(e),
+        Err(e) => api_err(&e),
     }
 }
 

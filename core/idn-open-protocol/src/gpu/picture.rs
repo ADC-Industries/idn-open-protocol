@@ -62,14 +62,24 @@ impl GpuPicture {
                 mapped_at_creation: false,
             })
         });
+        // Only as far as the planes reach: a pool's buffer is the whole slot, often more
+        // than the picture takes (bug run 2026-12).
+        let used = self
+            .planes
+            .iter()
+            .map(|p| p.offset + u64::from(p.row_bytes) * u64::from(p.height))
+            .max()
+            .unwrap_or(size)
+            .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+            .min(size);
         let mut enc = hand.device.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(&self.buffer, 0, &down, 0, size);
+        enc.copy_buffer_to_buffer(&self.buffer, 0, &down, 0, used);
         let sub = hand.queue.submit([enc.finish()]);
-        map_read(&hand.device, down.slice(..), Some(sub)).map_err(|e| {
+        map_read(&hand.device, down.slice(..used), Some(sub)).map_err(|e| {
             io::Error::other(format!("gpu/1: the picture could not be read back ({e})"))
         })?;
         let data = down
-            .slice(..)
+            .slice(..used)
             .get_mapped_range()
             .map_err(|e| io::Error::other(format!("gpu/1 read back: {e}")))?;
         let planes = self

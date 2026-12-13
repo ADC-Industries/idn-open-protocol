@@ -17,17 +17,9 @@ impl Hub {
             return Err("that's you".into());
         }
         // Each call rings the callee and is audited: [`CALLS_PER_MINUTE`] at most.
-        while me
-            .calls
-            .front()
-            .is_some_and(|t| t.elapsed() > Duration::from_secs(60))
-        {
-            me.calls.pop_front();
-        }
-        if me.calls.len() >= CALLS_PER_MINUTE {
+        if !me.calls.allow(Some(CALLS_PER_MINUTE)) {
             return Err("too many calls: wait a minute".into());
         }
-        me.calls.push_back(Instant::now());
         // (People by their key: a site user's name, a handset's `driver:…`, §V.13.3.)
         let from = me.who.key().to_owned();
         let from_name = me.who.name.clone();

@@ -7,7 +7,7 @@
 use crate::clock::{SiteClock, idn_timestamp, rate};
 use idn_aoip_device::engine::MediaClock;
 use idn_common::netrings::Rings;
-use idn_open_protocol::api::{AudioBlock, Output};
+use idn_open_protocol::api::{AudioBlock, AudioOptions, Output, SamplePool, Samples};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -43,6 +43,24 @@ pub fn plan(limit: u64, pos: Option<u64>) -> Step {
     }
 }
 
+/// The blocks a pool keeps buffers for, per channel: 32 ms of 1 ms blocks (the blocks in
+/// the output's hands and those its receivers still hold).
+const POOL_BLOCKS: usize = 32;
+
+/// One block of `rx` channels read from the receive rings at media time `at`, each into a
+/// buffer of `pool`'s (it goes back to the pool when the output has sent it: no buffer is
+/// made per block; shared sound buffers).
+fn read_block(rings: &Rings, rx: usize, at: u64, pool: &SamplePool) -> Vec<Samples> {
+    (0..rx)
+        .map(|c| {
+            // (Every sample written: the read fills the whole buffer.)
+            let mut v = pool.take(block() as usize);
+            rings.read(c, at as usize, &mut v);
+            pool.share(v)
+        })
+        .collect()
+}
+
 /// Counters.
 #[derive(Default)]
 pub struct Counts {
@@ -73,6 +91,7 @@ pub fn spawn(
             let mut pos: Option<u64> = None;
             let mut stamp_latency = latency;
             let mut looked: Option<std::time::Instant> = None;
+            let pool = SamplePool::new(POOL_BLOCKS * rx.max(1));
             while !stop.load(Ordering::Relaxed) {
                 // The flows' latency, looked at once a second (never waited for: the
                 // engine's thread holds the map while it receives).
@@ -108,27 +127,23 @@ pub fn spawn(
                 };
                 let mut p = pos.unwrap_or(limit);
                 for _ in 0..blocks {
-                    let channels: Vec<Vec<f32>> = (0..rx)
-                        .map(|c| {
-                            let mut v = vec![0.0f32; block() as usize];
-                            rings.read(c, p as usize, &mut v);
-                            v
-                        })
-                        .collect();
+                    let channels = read_block(rings, rx, p, &pool);
                     let peak = channels
                         .iter()
-                        .flatten()
+                        .flat_map(|c| c.iter())
                         .fold(0.0f32, |m, x| m.max(x.abs()));
                     counts.peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
                     // Taken the flows' latency before it was due here.
                     let ts = idn_timestamp(p.saturating_sub(stamp_latency));
-                    let _ = out.send_audio_at(
-                        AudioBlock {
-                            sample_rate: rate(),
-                            channels,
+                    let _ = out.send_audio(
+                        AudioBlock::shared(rate(), channels),
+                        AudioOptions {
+                            timestamp: Some(ts),
+                            // Cut at the media clock, site time × rate (idn-clock.md
+                            // §C.3).
+                            paced_by_site: true,
+                            ..Default::default()
                         },
-                        None,
-                        ts,
                     );
                     counts.blocks.fetch_add(1, Ordering::Relaxed);
                     p += block();
@@ -152,5 +167,29 @@ mod tests {
         assert_eq!(plan(limit, Some(limit - 20 * block())), Step::Read(20));
         assert_eq!(plan(limit, Some(limit - rx_catch_up() - 1)), Step::Resync);
         assert_eq!(plan(limit, Some(limit + rx_catch_up() + 1)), Step::Resync);
+    }
+
+    /// A block read, sent and let go: the next block is read into the same buffers, not
+    /// new ones.
+    #[test]
+    fn blocks_are_read_into_the_pools_buffers_again() {
+        let rings = Rings::create(2, 0, 48_000, 96).unwrap();
+        let pool = SamplePool::new(POOL_BLOCKS * 2);
+        let first = read_block(&rings, 2, 10_000, &pool);
+        assert_eq!(first.len(), 2);
+        assert!(first.iter().all(|c| c.len() == block() as usize));
+        let at: Vec<*const f32> = first.iter().map(|c| c.as_ptr()).collect();
+        // Still held (the output hasn't sent it): the next block has buffers of its own.
+        let held = read_block(&rings, 2, 10_000 + block(), &pool);
+        assert!(held.iter().all(|c| !at.contains(&c.as_ptr())));
+        drop(first);
+        assert_eq!(pool.spare(), 2);
+        let again = read_block(&rings, 2, 10_000 + 2 * block(), &pool);
+        assert!(again.iter().all(|c| at.contains(&c.as_ptr())));
+        // A buffer used again holds an earlier block's sound: the read writes over all of
+        // it (nothing written to the rings there yet: silence).
+        pool.give_back(vec![1.0; block() as usize]);
+        let over = read_block(&rings, 1, 10_000 + 3 * block(), &pool);
+        assert!(over[0].iter().all(|&x| x == 0.0));
     }
 }

@@ -3,7 +3,7 @@
 //! a change is made for ([`Caller`]), and each machine's health ([`DeviceHealth`]).
 
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::trust::{Authority, NodeReport};
+use idn_authority::{Authority, NodeReport};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;

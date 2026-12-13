@@ -248,15 +248,27 @@ pub struct VideoSettings {
 }
 
 impl VideoSettings {
+    /// The threads as `threads` is written; `None`: unset (not written).
+    pub fn threads_text(&self) -> Option<String> {
+        self.threads.map(|n| n.to_string())
+    }
+
+    /// Two pictures at once as `parallel_decode` is written (`true` or `false`); `None`:
+    /// unset (not written).
+    pub fn parallel_decode_text(&self) -> Option<&'static str> {
+        self.parallel_decode
+            .map(|p| if p { "true" } else { "false" })
+    }
+
     /// `<video threads=… parallel_decode=… encoding=… decoding=… ndi=…/>`, with the set ones only
     /// (§N.13).
     pub fn to_element(&self) -> Element {
         let mut e = Element::new("video");
-        if let Some(n) = self.threads {
-            e = e.with_attr("threads", &n.to_string());
+        if let Some(n) = self.threads_text() {
+            e = e.with_attr("threads", &n);
         }
-        if let Some(p) = self.parallel_decode {
-            e = e.with_attr("parallel_decode", if p { "true" } else { "false" });
+        if let Some(p) = self.parallel_decode_text() {
+            e = e.with_attr("parallel_decode", p);
         }
         if let Some(x) = self.encoding {
             e = e.with_attr("encoding", x.name());
@@ -465,5 +477,68 @@ mod tests {
         assert_eq!(v.precision, Some(crate::shq::Precision::F32));
         v.set("precision", "").unwrap();
         assert_eq!(v.precision, None);
+    }
+
+    /// `<video>` as it was written before its values' texts came from their accessors
+    /// (code review 2026-12), kept to hold the element to the same bytes.
+    fn old_element(v: &VideoSettings) -> Element {
+        let mut e = Element::new("video");
+        if let Some(n) = v.threads {
+            e = e.with_attr("threads", &n.to_string());
+        }
+        if let Some(p) = v.parallel_decode {
+            e = e.with_attr("parallel_decode", if p { "true" } else { "false" });
+        }
+        if let Some(x) = v.encoding {
+            e = e.with_attr("encoding", x.name());
+        }
+        if let Some(x) = v.decoding {
+            e = e.with_attr("decoding", x.name());
+        }
+        if let Some(x) = v.ndi {
+            e = e.with_attr("ndi", x.name());
+        }
+        if let Some(x) = v.precision {
+            e = e.with_attr("precision", x.setting_name());
+        }
+        if let Some(x) = v.processor {
+            e = e.with_attr("processor", x.name());
+        }
+        if let Some(x) = v.format {
+            e = e.with_attr("format", x.name());
+        }
+        e
+    }
+
+    /// The element is the same, byte for byte, as before, unset and set; every key is one
+    /// of its attributes (the settings document's keys are the element's).
+    #[test]
+    fn the_element_writes_what_it_wrote_before() {
+        let mut all = VideoSettings::default();
+        for (k, x) in [
+            ("threads", "8"),
+            ("parallel_decode", "on"),
+            ("encoding", "force"),
+            ("decoding", "software"),
+            ("ndi", "hevc"),
+            ("precision", "exact"),
+            ("processor", "gpu"),
+            ("format", "av1"),
+        ] {
+            all.set(k, x).unwrap();
+        }
+        let mut off = all;
+        off.set("parallel_decode", "off").unwrap();
+        for v in [VideoSettings::default(), all, off] {
+            assert_eq!(v.to_element().to_xml(), old_element(&v).to_xml());
+        }
+        let mut names: Vec<String> = all.to_element().attrs.into_iter().map(|(k, _)| k).collect();
+        names.sort();
+        let mut keys: Vec<String> = KEYS.iter().map(|k| (*k).to_owned()).collect();
+        keys.sort();
+        assert_eq!(names, keys);
+        assert_eq!(all.threads_text().as_deref(), Some("8"));
+        assert_eq!(off.parallel_decode_text(), Some("false"));
+        assert_eq!(VideoSettings::default().threads_text(), None);
     }
 }

@@ -230,18 +230,15 @@ pub(super) async fn read_message(
     Some(Ok(Frame::from_wire(h, body)))
 }
 
-/// Sends one video message on a stream of its own (§E.13.2); returns false if its
-/// deadline passed first and the stream was reset (its data is no longer retransmitted).
+/// Sends one video message on `s`, a stream of its own (§E.13.2); returns false if its
+/// deadline (`end`) passed first and the stream was reset (its data is no longer
+/// retransmitted).
 pub(super) async fn send_frame(
-    conn: &quinn::Connection,
+    mut s: quinn::SendStream,
     priority: i32,
     m: &[u8],
-    deadline: Duration,
+    end: tokio::time::Instant,
 ) -> bool {
-    let end = tokio::time::Instant::now() + deadline;
-    let Ok(Ok(mut s)) = tokio::time::timeout_at(end, conn.open_uni()).await else {
-        return false;
-    };
     let _ = s.set_priority(priority);
     let sent = tokio::time::timeout_at(end, async {
         s.write_all(&[STREAM_FRAME, 0, 0, 0]).await?;
@@ -327,6 +324,46 @@ pub(crate) fn refused_by_sender(
 /// retransmission) adds to it; a change of route that lowers the base resets the floor.
 pub(super) fn queueing(rtt_us: u64, min_rtt_us: u64) -> u64 {
     rtt_us.saturating_sub(min_rtt_us)
+}
+
+/// How long a round trip stays in the path's floor: the floor is the lowest of this
+/// window and the last, so a path whose base delay rose (a migrated connection, another
+/// route) isn't taken for queueing for good (bug run 2026-12: the floor only ever fell,
+/// and all video was skipped until the session was rebuilt). Queueing drains within it:
+/// video is skipped meanwhile.
+pub(super) const FLOOR_WINDOW: Duration = Duration::from_secs(10);
+
+/// The round trip's floor ([`queueing`]) over [`FLOOR_WINDOW`]s.
+pub(super) struct RttFloor {
+    this: u64,
+    last: u64,
+    since: Instant,
+}
+
+impl RttFloor {
+    pub(super) fn new(now: Instant) -> RttFloor {
+        RttFloor {
+            this: u64::MAX,
+            last: u64::MAX,
+            since: now,
+        }
+    }
+
+    /// Takes a smoothed round trip (µs) measured at `now`: the floor.
+    pub(super) fn update(&mut self, rtt_us: u64, now: Instant) -> u64 {
+        let gone = now.saturating_duration_since(self.since);
+        if gone >= FLOOR_WINDOW {
+            self.last = if gone >= 2 * FLOOR_WINDOW {
+                u64::MAX
+            } else {
+                self.this
+            };
+            self.this = u64::MAX;
+            self.since = now;
+        }
+        self.this = self.this.min(rtt_us);
+        self.this.min(self.last)
+    }
 }
 
 /// The share of video frames to skip for a queueing delay: none up to the allowance,

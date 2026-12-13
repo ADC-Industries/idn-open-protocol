@@ -3,60 +3,116 @@
 
 use super::*;
 
+/// How [`Output::send_audio`] sends a block. The default (everything `None`) is the usual
+/// case: on the output's clock, stamped with the time of the call, float audio only.
+///
+/// ```
+/// use idn_open_protocol::api::AudioOptions;
+/// let opts = AudioOptions {
+///     timecode: Some(0),
+///     ..AudioOptions::default()
+/// };
+/// # let _ = opts;
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioOptions {
+    /// The block's timecode, in 100 ns units. `None`: on the output's clock, which video
+    /// timecodes use too (so recorders can line them up): continuing sample-accurately
+    /// from the previous block while blocks arrive on time, and re-synchronised to the
+    /// clock after a gap or drift of more than 50 ms.
+    pub timecode: Option<i64>,
+    /// The block's timestamp (100 ns since 1970, UTC: when its first sample was taken).
+    /// Receivers playing live line audio up with video by it. `None`: the time of the
+    /// call. Give it for sound that waited in a buffer.
+    pub timestamp: Option<i64>,
+    /// The same sound as AAC (a file's): IDN inputs that get compressed video from this
+    /// output and decode AAC get the AAC frame as it is (§E.19.2); everyone else gets the
+    /// block, which must be the same sound, decoded.
+    pub coded: Option<crate::codec::CodedAudio>,
+    /// The block was cut by the site clock: the sender's pacer follows site time
+    /// ([`Source::Site`](crate::audio::pace::Source::Site), a network device's media
+    /// clock). Its clock mark then says so (`paced="site"`, spec/extensions/idn-clock.md
+    /// §C.3), and a lane on a consumer paced by site time too may pass the samples
+    /// through at once, still proving it (§C.4). Only while the block's timestamp is site
+    /// time (the mark is sent at all); `false`: the usual mark.
+    pub paced_by_site: bool,
+}
+
 impl Output {
     /// Sends audio on its own, independently of video: in blocks of any length (up to a
     /// second), as an audio callback delivers them. Never blocks; goes out at once.
+    /// `opts` gives the block's timecode, timestamp and AAC when they aren't the default
+    /// ([`AudioOptions`]).
     ///
-    /// `timecode` is in 100 ns units. `None`: on the output's clock, which video timecodes
-    /// use too (so recorders can line them up): continuing sample-accurately from the
-    /// previous block while blocks arrive on time, and re-synchronised to the clock after
-    /// a gap or drift of more than 50 ms. Receivers playing live line audio up with video
-    /// by the timestamp, which is the time of the call.
+    /// The block is taken, not copied: its channels go on as they are to the threads
+    /// sending to receivers, which may hold them after this returns. A sender that reuses
+    /// its buffers moves a filled block in and fills new ones for the next.
     ///
     /// Errors: [`SendError::BadAudio`] for no channels, more than 256, channels of
     /// different lengths, an empty or over-long block, more than
     /// [`MAX_AUDIO_TOTAL`](crate::media::MAX_AUDIO_TOTAL) samples in all (channels ×
     /// samples), or a sample rate receivers don't play;
     /// [`SendError::Closed`] once the output is stopping.
-    pub fn send_audio(&self, audio: AudioBlock, timecode: Option<i64>) -> Result<(), SendError> {
-        self.send_audio_inner(audio, timecode, None, None)
-    }
-
-    /// As [`send_audio`](Self::send_audio), with the block's timestamp (100 ns since
-    /// 1970, UTC: when its first sample was taken) given rather than now: for sound that
-    /// waited in a buffer, so receivers line it up with pictures by their timestamps.
-    pub fn send_audio_at(
-        &self,
-        audio: AudioBlock,
-        timecode: Option<i64>,
-        timestamp: i64,
-    ) -> Result<(), SendError> {
-        self.send_audio_inner(audio, timecode, None, Some(timestamp))
-    }
-
-    /// As [`send_audio`](Self::send_audio), for sound that is also available as AAC (a
-    /// file's): IDN inputs that get compressed video from this output and decode AAC get
-    /// the AAC frame as it is (§E.19.2); everyone else gets `audio`. `audio` must be the
-    /// same sound, decoded.
-    pub fn send_audio_coded(
-        &self,
-        audio: AudioBlock,
-        timecode: Option<i64>,
-        coded: crate::codec::CodedAudio,
-    ) -> Result<(), SendError> {
-        self.send_audio_inner(audio, timecode, Some(coded), None)
-    }
-
-    /// As [`send_audio_coded`](Self::send_audio_coded), with the block's timestamp given
-    /// (as [`send_audio_at`](Self::send_audio_at)).
-    pub fn send_audio_coded_at(
-        &self,
-        audio: AudioBlock,
-        timecode: Option<i64>,
-        coded: crate::codec::CodedAudio,
-        timestamp: i64,
-    ) -> Result<(), SendError> {
-        self.send_audio_inner(audio, timecode, Some(coded), Some(timestamp))
+    pub fn send_audio(&self, audio: AudioBlock, opts: AudioOptions) -> Result<(), SendError> {
+        let AudioOptions {
+            timecode,
+            timestamp,
+            coded,
+            paced_by_site,
+        } = opts;
+        if self.shared.stop.load(Ordering::Relaxed) {
+            return Err(SendError::Closed);
+        }
+        check_audio(&audio)?;
+        self.tell_node_channels(&audio);
+        let n = audio.channels[0].len() as i64;
+        let timecode = {
+            let mut clock = self.shared.audio_timecode.lock_ok();
+            let rate = audio.sample_rate;
+            let next = clock.filter(|c| c.rate == rate).map(|c| c.next());
+            let tc = timecode
+                .unwrap_or_else(|| clock_tc(self.shared.clock.now(), next, 500_000, 500_000));
+            // Continuing: count samples from the base, so block rounding never adds up
+            // (R1-49); otherwise this block is the new base.
+            *clock = Some(match *clock {
+                Some(c) if next == Some(tc) => AudioClock {
+                    samples: c.samples + n as u64,
+                    ..c
+                },
+                _ => AudioClock {
+                    base: tc,
+                    samples: n as u64,
+                    rate,
+                },
+            });
+            tc
+        };
+        static AUDIO_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let m = MediaFrame {
+            fourcc: Fourcc::Shq2,
+            frame_rate: self.shared.format.lock_ok().frame_rate,
+            audio: audio.channels,
+            sample_rate: audio.sample_rate,
+            timecode,
+            timestamp: timestamp.unwrap_or_else(now_100ns),
+            // A shared clock: receivers on the same grandmaster may play by time (§C.4);
+            // paced by it, said so (§C.3).
+            metadata: if paced_by_site {
+                clock_tag().map(crate::ext::with_paced)
+            } else {
+                clock_tag()
+            },
+            // Ids of their own (the top two bits set), for the AAC that may go with it.
+            content_id: coded
+                .is_some()
+                .then(|| (3 << 62) | AUDIO_IDS.fetch_add(1, Ordering::Relaxed)),
+            ..Default::default()
+        };
+        match coded {
+            Some(c) => self.sender.send_coded_audio(m, c),
+            None => self.sender.send(m),
+        }
+        Ok(())
     }
 
     /// Says where this output's sound comes from (idn-routing.md §A.16): a sound card's
@@ -92,73 +148,6 @@ impl Output {
         {
             m.add(&a.channels);
         }
-    }
-
-    pub(super) fn send_audio_inner(
-        &self,
-        audio: AudioBlock,
-        timecode: Option<i64>,
-        coded: Option<crate::codec::CodedAudio>,
-        timestamp: Option<i64>,
-    ) -> Result<(), SendError> {
-        if self.shared.stop.load(Ordering::Relaxed) {
-            return Err(SendError::Closed);
-        }
-        check_audio(&audio)?;
-        self.tell_node_channels(&audio);
-        let n = audio.channels[0].len() as i64;
-        let timecode = {
-            let mut clock = self.shared.audio_timecode.lock_ok();
-            let rate = audio.sample_rate;
-            let next = clock.filter(|c| c.rate == rate).map(|c| c.next());
-            let tc = timecode.unwrap_or_else(|| {
-                clock_tc(self.shared.epoch, Instant::now(), next, 500_000, 500_000)
-            });
-            // Continuing: count samples from the base, so block rounding never adds up
-            // (R1-49); otherwise this block is the new base.
-            *clock = Some(match *clock {
-                Some(c) if next == Some(tc) => AudioClock {
-                    samples: c.samples + n as u64,
-                    ..c
-                },
-                _ => AudioClock {
-                    base: tc,
-                    samples: n as u64,
-                    rate,
-                },
-            });
-            tc
-        };
-        static AUDIO_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let m = MediaFrame {
-            captions: Vec::new(),
-            fourcc: Fourcc::Shq2,
-            width: 0,
-            height: 0,
-            planes: Arc::default(),
-            frame_rate: self.shared.format.lock_ok().frame_rate,
-            audio: audio.channels,
-            sample_rate: audio.sample_rate,
-            timecode,
-            timestamp: timestamp.unwrap_or_else(now_100ns),
-            // A shared clock: receivers on the same grandmaster may play by time (§C.4).
-            metadata: crate::node::clock::grandmaster().map(|gm| crate::ext::clock_metadata(&gm)),
-            interlaced: false,
-            hx_video: None,
-            hx_audio: None,
-            // Ids of their own (the top two bits set), for the AAC that may go with it.
-            content_id: coded
-                .is_some()
-                .then(|| (3 << 62) | AUDIO_IDS.fetch_add(1, Ordering::Relaxed)),
-            precise: None,
-            #[cfg(feature = "gpu")]
-            gpu: None,
-        };
-        match coded {
-            Some(c) => self.sender.send_coded_audio(m, c),
-            None => self.sender.send(m),
-        }
-        Ok(())
     }
 
     /// Whether anything wants this output's pictures with their samples in this memory:

@@ -4,7 +4,7 @@
 //! IDN output (switched on and off at run time) and served as a JPEG to the API.
 
 use crate::font;
-use crate::frame::{Frame, Ycc};
+use crate::frame::{Frame, Sampling, Ycc};
 use std::sync::Arc;
 
 /// The multiview's size.
@@ -201,7 +201,21 @@ pub enum Tally {
 fn fill(f: &mut Frame, r: Rect, c: Ycc) {
     let x = r.x & !1;
     let w = (r.w + (r.x - x)).min(f.width - x);
-    f.paste(&Frame::solid(w, r.h.min(f.height - r.y), c), x, r.y);
+    let h = r.h.min(f.height - r.y);
+    if f.sampling != Sampling::S422 || !f.has_samples() {
+        f.paste(&Frame::solid(w, h, c), x, r.y);
+        return;
+    }
+    // Written in place, as the paste of a solid picture writes it (one was made for every
+    // border side and label strip of every tile, each frame; bug run 2026-12).
+    let (fw, cw) = (f.width, Frame::chroma_width(f.width));
+    let cn = Frame::chroma_width(w).min(cw.saturating_sub(x / 2));
+    let [py, pcb, pcr] = f.planes_mut();
+    for row in r.y..r.y + h {
+        py[row * fw + x..][..w].fill(c.0);
+        pcb[row * cw + x / 2..][..cn].fill(c.1);
+        pcr[row * cw + x / 2..][..cn].fill(c.2);
+    }
 }
 
 fn border(f: &mut Frame, r: Rect, t: usize, c: Ycc) {
@@ -330,6 +344,28 @@ mod tests {
     }
 
     #[test]
+    fn a_fill_in_place_is_the_paste_of_a_solid_picture() {
+        let c = Ycc(81, 90, 240);
+        let rect = |x, y, w, h| Rect { x, y, w, h };
+        // Whole rows, an odd x, past the right and bottom edges, an odd x at the edge.
+        let rects = [
+            rect(0, 0, 1920, 3),
+            rect(7, 5, 33, 21),
+            rect(1900, 1070, 40, 30),
+            rect(1915, 2, 4, 9),
+        ];
+        for r in rects {
+            let mut a = Frame::solid(WIDTH, HEIGHT, Ycc(20, 128, 128));
+            let mut b = a.clone();
+            fill(&mut a, r, c);
+            let x = r.x & !1;
+            let w = (r.w + (r.x - x)).min(WIDTH - x);
+            b.paste(&Frame::solid(w, r.h.min(HEIGHT - r.y), c), x, r.y);
+            assert!(a == b, "{r:?}");
+        }
+    }
+
+    #[test]
     fn tiles_round_trip_and_take_their_colours() {
         let t = TileSpec {
             kind: TileKind::Mix(2),
@@ -364,7 +400,7 @@ mod tests {
             })
             .collect();
         let f = render(&drawn);
-        let at = |x: usize, y: usize| f.y[y * WIDTH + x];
+        let at = |x: usize, y: usize| f.y()[y * WIDTH + x];
         // The first input's tile: a red border, a red picture inside.
         let r = l[2].pixels();
         assert_eq!(at(r.x + 1, r.y + r.h / 2), RED.0);

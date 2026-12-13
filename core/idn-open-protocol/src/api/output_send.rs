@@ -30,30 +30,34 @@ impl Output {
                 frame.width, frame.height
             )));
         }
-        if let Some(p) = &frame.p216 {
-            if !frame.width.is_multiple_of(2) || p.len() < 2 * frame.width * frame.height {
+        let (w, h) = (frame.width, frame.height);
+        // 16-bit Y'CbCr: Y, then interleaved Cb and Cr on every row (P216) or every other
+        // row (P016).
+        let sixteen = |name: &str, len: usize, chroma_rows: usize| {
+            if !w.is_multiple_of(2) || len < w * h + w * chroma_rows {
                 return Err(SendError::BadFrame(format!(
-                    "P216: {} samples for {}x{} (even width needed)",
-                    p.len(),
-                    frame.width,
-                    frame.height
+                    "{name}: {len} samples for {w}x{h} (even width needed)"
                 )));
             }
-        } else if frame.stride < frame.width * 4
-            // Checked: a huge stride must be refused here, not wrap and panic later.
-            || frame
-                .stride
-                .checked_mul(frame.height - 1)
-                .and_then(|n| n.checked_add(frame.width * 4))
-                .is_none_or(|need| frame.rgba.len() < need)
-        {
-            return Err(SendError::BadFrame(format!(
-                "{} bytes for {}x{} with stride {}",
-                frame.rgba.len(),
-                frame.width,
-                frame.height,
-                frame.stride
-            )));
+            Ok(())
+        };
+        match &frame.pixels {
+            Pixels::P216(p) => sixteen("P216", p.len(), h)?,
+            Pixels::P016(p) => sixteen("P016", p.len(), h.div_ceil(2))?,
+            Pixels::Rgba { data, stride, .. } => {
+                if *stride < w * 4
+                    // Checked: a huge stride must be refused here, not wrap and panic later.
+                    || stride
+                        .checked_mul(h - 1)
+                        .and_then(|n| n.checked_add(w * 4))
+                        .is_none_or(|need| data.len() < need)
+                {
+                    return Err(SendError::BadFrame(format!(
+                        "{} bytes for {w}x{h} with stride {stride}",
+                        data.len()
+                    )));
+                }
+            }
         }
         if let Some(a) = &frame.audio {
             check_audio(a)?;
@@ -80,10 +84,13 @@ impl Output {
                     let keep = (o.sample_rate as usize)
                         .min(crate::media::MAX_AUDIO_SAMPLES)
                         .min(crate::media::MAX_AUDIO_TOTAL / o.channels.len().max(1));
+                    // (Each channel taken back when nothing else holds it, else copied.)
                     for (a, b) in o.channels.iter_mut().zip(n.channels) {
-                        a.extend(b);
-                        let excess = a.len().saturating_sub(keep);
-                        a.drain(..excess);
+                        let mut joined = std::mem::take(a).into_vec();
+                        joined.extend_from_slice(&b);
+                        let excess = joined.len().saturating_sub(keep);
+                        joined.drain(..excess);
+                        *a = joined.into();
                     }
                     Some(o)
                 }
@@ -232,15 +239,9 @@ impl Output {
             return Err(SendError::Closed);
         }
         let (w, h) = (f.width, f.height);
-        // Chroma's size; with alpha (SHQ7, SHQ9) a fourth plane the luma's size (a file's
-        // alpha, a stinger's, is taken here too).
-        let ((cw, ch), alpha) = match f.layout {
-            Fourcc::Shq0 => ((w.div_ceil(2), h.div_ceil(2)), false),
-            Fourcc::Shq2 => ((w.div_ceil(2), h), false),
-            Fourcc::Shq4 => ((w, h), false),
-            Fourcc::Shq7 => ((w.div_ceil(2), h), true),
-            Fourcc::Shq9 => ((w, h), true),
-        };
+        // The planes' sizes; with alpha (SHQ7, SHQ9) a fourth plane the luma's size (a
+        // file's alpha, a stinger's, is taken here too).
+        let sizes = f.layout.plane_sizes(w, h);
         // Compressed only (no planes): for a source that skips making pictures while
         // nothing needs them ([`Output::needs_pictures`]).
         let coded_only = f.planes.is_empty() && f.coded.is_some();
@@ -249,14 +250,11 @@ impl Output {
             && w <= 8192
             && h <= 8192
             && (coded_only
-                || f.planes.len() == 3 + usize::from(alpha)
-                    && f.planes
-                        .iter()
-                        .zip([(w, h), (cw, ch), (cw, ch), (w, h)])
-                        .all(|(p, (pw, ph))| {
-                            (p.width, p.height) == (pw, ph)
-                                && p.data.len() == if samples { pw * ph } else { 0 }
-                        }));
+                || f.planes.len() == sizes.len()
+                    && f.planes.iter().zip(&sizes).all(|(p, &(pw, ph))| {
+                        (p.width, p.height) == (pw, ph)
+                            && p.data.len() == if samples { pw * ph } else { 0 }
+                    }));
         if !ok {
             return Err(SendError::BadFrame(format!(
                 "planes don't match {w}x{h} {:?}",
@@ -270,6 +268,7 @@ impl Output {
         if !coded_only {
             // For the monitoring properties, as `send` does.
             *self.shared.size.lock_ok() = (w, h);
+            *self.shared.layout.lock_ok() = Some(f.layout);
         }
         let rate = self.shared.format.lock_ok().frame_rate;
         let timecode = f.timecode.unwrap_or_else(|| self.timecode_now());
@@ -289,15 +288,12 @@ impl Output {
             sample_rate,
             timecode,
             timestamp: f.timestamp.unwrap_or_else(now_100ns),
-            metadata: None,
-            interlaced: false,
-            hx_video: None,
-            hx_audio: None,
+            // Site time, as sound sent alone says (§C.3): synced receivers on the same
+            // grandmaster need no measured offset (§E.14.3). Goes with its sound too.
+            metadata: clock_tag(),
             // Ids of their own (the top bit set), apart from the RGBA path's.
             content_id: Some((1 << 63) | CONTENT.fetch_add(1, Ordering::Relaxed)),
-            precise: None,
-            #[cfg(feature = "gpu")]
-            gpu: None,
+            ..Default::default()
         };
         // Sent by `send` either way: a compressed picture with its picture on the GPU
         // went as `send_coded`, without it, and the switcher's input of a file got
@@ -408,8 +404,14 @@ impl Output {
     /// The output's clock now, in 100 ns units: the timecode a frame or audio block
     /// handed over at this moment gets by default. Use it to stamp media that was
     /// captured earlier (subtract its age), so that audio and video meet on one timeline.
+    ///
+    /// The clock starts at the output's timestamp then (100 ns since 1970: site time
+    /// while the machine's site clock is usable, else the system's clock) and runs on at
+    /// the site's rate, never jumping or going back: outputs started while the site
+    /// clock was usable, on any machine of the site, read the same time at the same
+    /// moment while it stays usable (spec/extensions/idn-clock.md §C.3).
     pub fn timecode_now(&self) -> i64 {
-        clock_tc(self.shared.epoch, Instant::now(), None, 0, 0)
+        self.shared.clock.now()
     }
 
     /// Turns the alpha channel on or off from the next frame on (see
@@ -454,6 +456,15 @@ impl Output {
         self.sender.receivers()
     }
 
+    /// Of [`receivers`](Self::receivers), those that need 4:2:2 pictures: they didn't say
+    /// they take 4:2:0 (`x_idn_420`, §E.16.4; NDI receivers, and IDN inputs with
+    /// [`InputConfig::accept_420`](crate::input::InputConfig::accept_420) off). While it
+    /// is 0, an application whose pictures are 4:2:0 may send them so
+    /// ([`PlanarFrame::layout`] SHQ0) without making 4:2:2 for anyone.
+    pub fn receivers_needing_422(&self) -> usize {
+        self.sender.receivers_needing_422()
+    }
+
     /// Health reports from connected IDN receivers, by receiver name: frames received,
     /// lost and late, decode time and transport. Updated about once a second. NDI
     /// receivers don't report.
@@ -490,9 +501,8 @@ impl Output {
             .listeners()
             .into_iter()
             .map(|(name, r)| {
-                let (kind, transport) = r.map_or((String::new(), String::new()), |r| {
-                    (r.kind, r.transport)
-                });
+                let (kind, transport) =
+                    r.map_or((String::new(), String::new()), |r| (r.kind, r.transport));
                 Listener {
                     name,
                     kind: if kind.is_empty() {

@@ -6,6 +6,67 @@ use super::*;
 /// place to put an unbounded amount while it is away.
 pub const MAX_WAITING_DOWN: usize = 10_000;
 
+/// The key range of machine `fp`'s waiting items: its fingerprint, then any sequence.
+fn down_range(fp: &str) -> (Vec<u8>, Vec<u8>) {
+    let from = fp.as_bytes().to_vec();
+    let mut to = from.clone();
+    to.extend_from_slice(&[0xff; 8]);
+    (from, to)
+}
+
+/// What one try of an item sent down came to (code review 2026-12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tried {
+    /// Taken (or a repeat the machine had taken already): done.
+    Taken,
+    /// Refused for good (`code`, why): to the dead letters at once, so it can't hold up
+    /// the items behind it.
+    Refused(&'static str, String),
+    /// Not taken now (no answer, the link failed, nothing on the machine takes a message
+    /// yet): kept and sent again, up to [`Config::downlink_tries`] tries.
+    Again(String),
+}
+
+/// What the machine's answer `sent` to item `it` means for it.
+fn tried(sent: &io::Result<(u8, Vec<u8>)>, it: &Item) -> Tried {
+    match sent {
+        Ok((st, _)) if *st == wire::ST_OK || *st == wire::ST_DUPLICATE => Tried::Taken,
+        // Nothing on the machine takes it now (its local MQTT endpoint off, still
+        // starting, or failed to start): that may last a moment only (an endpoint turned
+        // on and started after the link was up).
+        Ok((wire::ST_UNKNOWN, _)) if it.op == wire::OP_MESSAGE && it.kind == KIND_MQTT => {
+            Tried::Again("nothing on the machine takes it".into())
+        }
+        Ok((wire::ST_UNKNOWN, _)) => {
+            Tried::Refused("unknown", "nothing on the machine takes it".into())
+        }
+        Ok((wire::ST_TIMEOUT, _)) => Tried::Again("the machine timed out".into()),
+        Ok((wire::ST_ERROR, why)) => Tried::Refused(
+            "error",
+            format!("not taken: {}", String::from_utf8_lossy(why)),
+        ),
+        Ok((st, why)) => Tried::Refused(
+            "refused",
+            format!("refused ({st}): {}", String::from_utf8_lossy(why)),
+        ),
+        Err(e) => Tried::Again(format!("not taken: {e}")),
+    }
+}
+
+/// One waiting item as `GET /api/machines/{fp}/to` lists it.
+#[derive(Debug, Clone, Serialize)]
+pub struct WaitingDown {
+    /// The item's id (hex), as `POST /api/machines/{fp}/to` answered it.
+    pub id: String,
+    /// Its type (`idn.mqtt` for a publish on the machine's broker).
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// When it was made (ms since 1970).
+    pub time_ms: i64,
+    /// Tries so far that it wasn't taken (since the Site Manager started).
+    pub tries: u32,
+}
+
 impl SiteManager {
     pub(super) fn downlink_notify(&self, fp: &str) -> Arc<tokio::sync::Notify> {
         self.0
@@ -35,30 +96,30 @@ impl SiteManager {
 
     /// Removes everything waiting for machine `fp` (it was revoked), in the write `w`.
     pub(super) fn drop_down_in(w: &idn_store::Write<'_>, fp: &str) -> io::Result<u64> {
-        let from = fp.as_bytes().to_vec();
-        let mut to = from.clone();
-        to.extend_from_slice(&[0xff; 8]);
+        let (from, to) = down_range(fp);
         w.remove_range(OUTBOUND, from.as_slice()..=to.as_slice())
     }
 
     /// Stores an item for a machine; it goes when the machine is connected, in order.
     pub fn send_down(&self, fp: &str, it: &Item) -> io::Result<()> {
-        self.0.store.write(|w| {
-            let seq = w.get(COUNTS, "outbound")?.unwrap_or(0) + 1;
-            w.insert(COUNTS, "outbound", &seq)?;
-            let mut key = fp.as_bytes().to_vec();
-            key.extend_from_slice(&seq.to_be_bytes());
-            w.insert(OUTBOUND, key.as_slice(), store::encode(it).as_slice())
-        })?;
+        self.0.store.write(|w| Self::send_down_in(w, fp, it))?;
         self.downlink_notify(fp).notify_one();
         Ok(())
     }
 
+    /// [`send_down`](Self::send_down) in the write `w` (the caller wakes the delivery
+    /// once it is committed).
+    pub(super) fn send_down_in(w: &idn_store::Write<'_>, fp: &str, it: &Item) -> io::Result<()> {
+        let seq = w.get(COUNTS, "outbound")?.unwrap_or(0) + 1;
+        w.insert(COUNTS, "outbound", &seq)?;
+        let mut key = fp.as_bytes().to_vec();
+        key.extend_from_slice(&seq.to_be_bytes());
+        w.insert(OUTBOUND, key.as_slice(), store::encode(it).as_slice())
+    }
+
     /// The oldest item waiting for `fp`: (key, item).
-    pub(super) fn next_down(&self, fp: &str) -> io::Result<Option<(Vec<u8>, Item)>> {
-        let from = fp.as_bytes().to_vec();
-        let mut to = from.clone();
-        to.extend_from_slice(&[0xff; 8]);
+    pub(crate) fn next_down(&self, fp: &str) -> io::Result<Option<(Vec<u8>, Item)>> {
+        let (from, to) = down_range(fp);
         let mut next = None;
         self.0.store.read(|r| {
             r.scan(OUTBOUND, from.as_slice()..=to.as_slice(), false, |k, v| {
@@ -76,7 +137,68 @@ impl SiteManager {
     }
 
     pub(super) fn done_down(&self, key: &[u8]) -> io::Result<()> {
+        self.0.down_tries.lock_ok().remove(key);
         self.0.store.write(|w| w.remove(OUTBOUND, key)).map(drop)
+    }
+
+    /// One more try of the waiting item `key` that wasn't taken: the tries so far.
+    fn down_tried(&self, key: &[u8]) -> u32 {
+        let mut t = self.0.down_tries.lock_ok();
+        let n = t.entry(key.to_vec()).or_default();
+        *n += 1;
+        *n
+    }
+
+    /// The items waiting for machine `fp`, oldest first, at most `n`.
+    pub fn down_waiting(&self, fp: &str, n: usize) -> io::Result<Vec<WaitingDown>> {
+        let (from, to) = down_range(fp);
+        let mut out = Vec::new();
+        self.0.store.read(|r| {
+            r.scan(OUTBOUND, from.as_slice()..=to.as_slice(), false, |k, v| {
+                if let Some(it) = store::decode(&v) {
+                    out.push((k, it));
+                }
+                Ok(out.len() < n)
+            })
+        })?;
+        let tries = self.0.down_tries.lock_ok();
+        Ok(out
+            .into_iter()
+            .map(|(k, it)| WaitingDown {
+                id: it.id_hex(),
+                kind: it.kind,
+                time_ms: it.time_ms,
+                tries: tries.get(&k).copied().unwrap_or(0),
+            })
+            .collect())
+    }
+
+    /// Drops the item `id_hex` waiting for machine `fp` (an administrator's, through the
+    /// API: one the machine won't take, before its tries run out). Whether it was
+    /// waiting.
+    pub fn drop_down(&self, fp: &str, id_hex: &str) -> io::Result<bool> {
+        let (from, to) = down_range(fp);
+        let key = self.0.store.write(|w| {
+            let mut found = None;
+            w.scan(OUTBOUND, from.as_slice()..=to.as_slice(), false, |k, v| {
+                if store::decode(&v).is_some_and(|it| it.id_hex() == id_hex) {
+                    found = Some(k);
+                    return Ok(false);
+                }
+                Ok(true)
+            })?;
+            if let Some(k) = &found {
+                w.remove(OUTBOUND, k.as_slice())?;
+            }
+            Ok(found)
+        })?;
+        let Some(key) = key else {
+            return Ok(false);
+        };
+        self.0.down_tries.lock_ok().remove(&key);
+        // (A delivery waiting on it goes on to the next.)
+        self.downlink_notify(fp).notify_one();
+        Ok(true)
     }
 
     /// Items waiting for each of the machines `fps`, in one read.
@@ -87,9 +209,7 @@ impl SiteManager {
         let mut out = HashMap::new();
         let _ = self.0.store.read(|r| {
             for fp in fps {
-                let from = fp.as_bytes().to_vec();
-                let mut to = from.clone();
-                to.extend_from_slice(&[0xff; 8]);
+                let (from, to) = down_range(fp);
                 let n = r.count(OUTBOUND, from.as_slice()..=to.as_slice())?;
                 if n > 0 {
                     out.insert(fp.to_owned(), n as usize);
@@ -102,9 +222,7 @@ impl SiteManager {
 
     /// Items waiting for a machine.
     pub fn waiting_down(&self, fp: &str) -> usize {
-        let from = fp.as_bytes().to_vec();
-        let mut to = from.clone();
-        to.extend_from_slice(&[0xff; 8]);
+        let (from, to) = down_range(fp);
         self.0
             .store
             .read(|r| r.count(OUTBOUND, from.as_slice()..=to.as_slice()))
@@ -175,67 +293,67 @@ impl SiteManager {
             .unwrap_or_else(|_| Err(err("no answer")));
             let id: String = it.id[..4].iter().map(|b| format!("{b:02x}")).collect();
             let name = &fp[..fp.len().min(8)];
-            let kept_if_unknown = it.op == wire::OP_MESSAGE && it.kind == "idn.mqtt";
-            match &sent {
-                Ok((wire::ST_UNKNOWN, _)) if !kept_if_unknown => {
-                    idn_open_protocol::log::log(&format!(
-                        "site manager: down {id} ({}) to {name}: nothing on the machine takes it (not sent again)",
-                        it.kind
-                    ))
-                }
-                Ok((wire::ST_UNKNOWN, _)) | Err(_) => idn_open_protocol::log::log(&format!(
-                    "site manager: down {id} ({}) to {name}: {} (kept, sent again in {} s or at its next link)",
-                    it.kind,
-                    match &sent {
-                        Err(e) => format!("not taken: {e}"),
-                        _ => "nothing on the machine takes it".to_owned(),
-                    },
-                    self.0.cfg.downlink_retry.as_secs()
-                )),
-                Ok((wire::ST_ERROR, why)) => idn_open_protocol::log::log(&format!(
-                    "site manager: down {id} ({}) to {name}: not taken: {} (kept, sent again in {} s or at its next link)",
-                    it.kind,
-                    String::from_utf8_lossy(why),
-                    self.0.cfg.downlink_retry.as_secs()
-                )),
-                Ok((st, _)) => {
+            let (code, why) = match tried(&sent, &it) {
+                Tried::Taken => {
                     static SAID: std::sync::Mutex<idn_open_protocol::log::Throttle> =
                         std::sync::Mutex::new(idn_open_protocol::log::Throttle::new(
                             Duration::from_secs(1),
                         ));
-                    let what = if *st == wire::ST_OK || *st == wire::ST_DUPLICATE {
-                        "taken".to_owned()
-                    } else {
-                        format!("refused ({st}), not sent again")
-                    };
                     SAID.lock_ok().log(
-                        &format!("site manager: down {id} ({}) to {name}: {what}", it.kind),
+                        &format!("site manager: down {id} ({}) to {name}: taken", it.kind),
                         "sent down",
                     );
+                    let (me, key) = (self.clone(), key.clone());
+                    let _ = tokio::task::spawn_blocking(move || me.done_down(&key)).await;
+                    continue;
                 }
-            }
-            match sent {
-                // Nothing on the machine takes it now (its local MQTT endpoint off,
-                // still starting, or failed to start): kept, as while the machine is
-                // offline, and sent again after the retry interval or at its next link —
-                // "nothing takes it" may last a moment only (an endpoint turned on and
-                // started after the link was up). The rest wait behind it, in order.
-                Ok((wire::ST_UNKNOWN, _))
-                    if it.op == wire::OP_MESSAGE && it.kind == "idn.mqtt" =>
-                {
-                    tokio::select! {
-                        _ = link.closed() => return,
-                        _ = tokio::time::sleep(self.0.cfg.downlink_retry) => {}
+                Tried::Refused(code, why) => (code, why),
+                Tried::Again(why) => {
+                    let tries = self.down_tried(&key);
+                    let most = self.0.cfg.downlink_tries;
+                    if tries < most {
+                        // Kept, and sent again after the retry interval while this link
+                        // lasts, else at the next one. The rest wait behind it, in order.
+                        idn_open_protocol::log::log(&format!(
+                            "site manager: down {id} ({}) to {name}: {why} (try {tries} of \
+                             {most}; kept, sent again in {} s or at its next link)",
+                            it.kind,
+                            self.0.cfg.downlink_retry.as_secs()
+                        ));
+                        tokio::select! {
+                            _ = link.closed() => return,
+                            _ = tokio::time::sleep(self.0.cfg.downlink_retry) => {}
+                        }
+                        continue;
                     }
+                    ("tries", format!("{why} ({tries} tries)"))
                 }
-                // Taken (or refused for good: not sent again, so one item can't block
-                // the rest).
-                Ok((st, _)) if st != wire::ST_ERROR => {
-                    let _ = self.done_down(&key);
+            };
+            // Refused for good, or its tries ran out: to the dead letters, and the rest go
+            // on.
+            let (me, f2, k2, it2) = (self.clone(), fp.clone(), key.clone(), it.clone());
+            let why2 = why.clone();
+            let dead = tokio::task::spawn_blocking(move || {
+                me.down_to_dead(&f2, &k2, &it2, code, &why2)
+            })
+            .await
+            .unwrap_or_else(|e| Err(idn_common::err::other(e)));
+            match dead {
+                Ok(n) => {
+                    self.0.down_tries.lock_ok().remove(&key);
+                    idn_open_protocol::log::log(&format!(
+                        "site manager: down {id} ({}) to {name}: {why}: a dead letter{}",
+                        it.kind,
+                        n.map(|n| format!(" ({n})")).unwrap_or_default()
+                    ))
                 }
-                // Not taken (an error, no answer in time): kept, and sent again after the
-                // retry interval while this link lasts, else at the next one.
-                _ => {
+                // (Not moved: kept, and tried again after the retry interval.)
+                Err(e) => {
+                    idn_open_protocol::log::log(&format!(
+                        "site manager: down {id} ({}) to {name}: {why}: not made a dead \
+                         letter: {e} (kept)",
+                        it.kind
+                    ));
                     tokio::select! {
                         _ = link.closed() => return,
                         _ = tokio::time::sleep(self.0.cfg.downlink_retry) => {}
@@ -243,5 +361,54 @@ impl SiteManager {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(kind: &str) -> Item {
+        Item::new(wire::OP_MESSAGE, kind, b"x".to_vec())
+    }
+
+    /// A refusal goes to the dead letters at once; an unanswered item (or nothing on the
+    /// machine taking a message yet) is tried again; only taken and repeats are done
+    /// (an `ST_ERROR` was kept and sent again for ever, holding up the rest).
+    #[test]
+    fn what_a_try_down_comes_to() {
+        let mqtt = item(KIND_MQTT);
+        let other = item("plant.recipe");
+        assert_eq!(tried(&Ok((wire::ST_OK, vec![])), &mqtt), Tried::Taken);
+        assert_eq!(tried(&Ok((wire::ST_DUPLICATE, vec![])), &other), Tried::Taken);
+        assert!(matches!(
+            tried(&Ok((wire::ST_ERROR, b"bad".to_vec())), &mqtt),
+            Tried::Refused("error", w) if w.contains("bad")
+        ));
+        assert!(matches!(
+            tried(&Ok((wire::ST_UNKNOWN, vec![])), &other),
+            Tried::Refused("unknown", _)
+        ));
+        assert!(matches!(
+            tried(&Ok((wire::ST_UNKNOWN, vec![])), &mqtt),
+            Tried::Again(_)
+        ));
+        assert!(matches!(
+            tried(&Ok((wire::ST_REFUSED, vec![])), &mqtt),
+            Tried::Refused("refused", _)
+        ));
+        assert!(matches!(tried(&Err(err("no answer")), &mqtt), Tried::Again(_)));
+    }
+
+    #[test]
+    fn a_machines_range_holds_its_items_only() {
+        let fp = "ab".repeat(32);
+        let (from, to) = down_range(&fp);
+        let mut mine = fp.as_bytes().to_vec();
+        mine.extend_from_slice(&7u64.to_be_bytes());
+        assert!(from <= mine && mine <= to);
+        let mut other = "ac".repeat(32).into_bytes();
+        other.extend_from_slice(&1u64.to_be_bytes());
+        assert!(other > to);
     }
 }

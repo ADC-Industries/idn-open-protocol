@@ -94,3 +94,31 @@ fn every_trust_state_round_trips_through_its_name() {
     }
     assert_eq!(TrustState::from_name("waiting_for_pairing", |_| None), None);
 }
+
+/// State changes nobody takes are bounded (bug run 2026-12): the holders that only read
+/// `state` let the queue grow for as long as the process ran.
+#[test]
+fn unread_state_changes_are_bounded() {
+    let dir = std::env::temp_dir().join(format!("idn-trust-events-{}", std::process::id()));
+    let e = Enrollment::start(EnrollmentConfig {
+        discovery_server: String::new(),
+        state_dir: dir.clone(),
+        name: "TEST (Events)".into(),
+        role: DeviceRole::App,
+        passphrase: None,
+    })
+    .unwrap();
+    for i in 0..500 {
+        e.set(if i % 2 == 0 {
+            TrustState::NoAuthority
+        } else {
+            TrustState::WaitingForPairing
+        });
+    }
+    let mut n = 0;
+    while e.recv(Duration::ZERO).is_some() {
+        n += 1;
+    }
+    assert!(n <= super::state::EVENTS_KEPT, "{n} kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}

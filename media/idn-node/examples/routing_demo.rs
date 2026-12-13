@@ -6,7 +6,9 @@
 //! "Desk": 8 labelled channels of tones; "Booth": a 2-channel receiver whose router
 //! counts what arrives. --route routes Booth 1–2 to Desk 3–4 by address at start.
 
-use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, Publisher, PublisherConfig};
+use idn_open_protocol::api::{
+    AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig,
+};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::node::routing::{AudioReceiver, Router, RouterConfig, RouterEvent};
 use idn_open_protocol::xml::Element;
@@ -80,13 +82,7 @@ fn main() -> std::io::Result<()> {
             })
             .collect();
         t += 480;
-        let _ = out.send_audio(
-            AudioBlock {
-                sample_rate: 48000,
-                channels,
-            },
-            None,
-        );
+        let _ = out.send_audio(AudioBlock::new(48000, channels), AudioOptions::default());
         if Instant::now() >= next_report {
             println!(
                 "  {} routes, {} blocks routed",

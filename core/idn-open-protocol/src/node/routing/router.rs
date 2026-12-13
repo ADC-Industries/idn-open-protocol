@@ -389,7 +389,23 @@ fn route_loop(
             || need_moved
             || reported_at.elapsed() >= Duration::from_secs(2)
         {
-            rx.report_need(&states, need);
+            // Each playing route's lane lock and cost, as the program's lanes say (with
+            // the states, never a report of their own: they move all the time).
+            let mut locks = BTreeMap::new();
+            let mut of_tx: BTreeMap<
+                &str,
+                Option<(crate::audio::LaneLock, crate::audio::LaneCost)>,
+            > = BTreeMap::new();
+            for (r, s) in routes.iter().zip(&states) {
+                if s.1 == RouteState::Ok
+                    && let Some(l) = *of_tx
+                        .entry(r.tx.as_str())
+                        .or_insert_with(|| rx.lane_of(&r.tx))
+                {
+                    locks.insert(r.ch, l);
+                }
+            }
+            rx.report_need(&states, need, &locks);
             last_report = Some(states);
             last_need = need;
             reported_at = now;

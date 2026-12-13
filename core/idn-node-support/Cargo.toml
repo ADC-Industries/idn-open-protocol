@@ -1,0 +1,19 @@
+[package]
+name = "idn-node-support"
+description = "What the IDN Node and its session agent run: the bridge and service settings of a machine, and the session agent that runs the desktop's share of them"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version.workspace = true
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+# Above the protocol library (until 2026-12-09 its `node::bridges` and `node::session`
+# modules, code review 2026-12 section 5 step 3): a program that sends or receives media, or
+# asks the Node for its settings, builds without it.
+[dependencies]
+idn-common = { path = "../idn-common" }
+idn-open-protocol = { path = "../idn-open-protocol" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_RemoteDesktop", "Win32_System_Registry", "Win32_System_Threading"] }

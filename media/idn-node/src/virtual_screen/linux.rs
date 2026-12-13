@@ -251,21 +251,35 @@ fn run(cmd: &str, args: &[&str]) -> io::Result<()> {
     }
 }
 
+/// kernelstub's steps from `old` to `new` through `run` (`-d` or `-a`, and the word): the
+/// words gone deleted, the new ones added; when a step fails, those done are undone, so
+/// the user's own words (a hand-set EDID entry, merged into the new word) aren't left
+/// deleted (bug run 2026-12).
+fn kernelstub_change(
+    old: &[String],
+    new: &[String],
+    mut run: impl FnMut(&str, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    let gone = old.iter().filter(|w| !new.contains(w)).map(|w| ("-d", w));
+    let added = new.iter().filter(|w| !old.contains(w)).map(|w| ("-a", w));
+    let mut done: Vec<(&str, &String)> = Vec::new();
+    for (op, w) in gone.chain(added) {
+        if let Err(e) = run(op, w.as_str()) {
+            for (op, w) in done.into_iter().rev() {
+                let _ = run(if op == "-d" { "-a" } else { "-d" }, w.as_str());
+            }
+            return Err(e);
+        }
+        done.push((op, w));
+    }
+    Ok(())
+}
+
 /// The boot's parameters changed from `old` to `new`.
 fn write_boot(b: Boot, old: &[String], new: &[String]) -> io::Result<()> {
     match b {
-        Boot::Kernelstub => {
-            // kernelstub takes options to delete and add; it writes the EFI entry.
-            let gone: Vec<&String> = old.iter().filter(|w| !new.contains(w)).collect();
-            let added: Vec<&String> = new.iter().filter(|w| !old.contains(w)).collect();
-            for w in gone {
-                run("kernelstub", &["-d", w])?;
-            }
-            for w in added {
-                run("kernelstub", &["-a", w])?;
-            }
-            Ok(())
-        }
+        // kernelstub takes options to delete and add; it writes the EFI entry.
+        Boot::Kernelstub => kernelstub_change(old, new, |op, w| run("kernelstub", &[op, w])),
         Boot::Grub => {
             let text = std::fs::read_to_string(GRUB_DEFAULT)?;
             // The original kept once (each change wrote over it with IDN's last edit), the
@@ -550,7 +564,7 @@ pub fn state_json(dir: &Path) -> serde_json::Value {
             "monitor": c.connected && !what.starts_with("virtual"),
         })).collect::<Vec<_>>(),
         "next": next.map(|n| n.iter().map(|(c, p)| format!("{c} ({p})")).collect::<Vec<_>>()),
-        "pending": dir.join("apply").exists(),
+        "pending": dir.join("apply").exists() || dir.join(APPLYING).exists(),
         "result": result,
         "boot": boot().map(|b| match b { Boot::Kernelstub => "kernelstub", Boot::Grub => "grub" }),
     })
@@ -561,6 +575,12 @@ pub fn state_json(dir: &Path) -> serde_json::Value {
 pub fn plain_name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 32 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
+
+/// The root helper's mark beside a request it took and is making.
+const APPLYING: &str = "applying";
+/// The longest the root helper may take a request: its service's `TimeoutStartSec` (15
+/// minutes, service.rs), and a minute more.
+const HELPER_MAX: std::time::Duration = std::time::Duration::from_secs(16 * 60);
 
 /// The panel's request, left for the root helper (`idn-vscreen.path` starts it): `add`
 /// with a mode (and a connector, or the Node's choice), or `remove` (a connector, or the
@@ -599,6 +619,20 @@ pub fn request(
         }
         let _ = std::fs::remove_file(dir.join("apply"));
     }
+    // One the root helper took and is still making (an initramfs rebuild over many
+    // kernels takes minutes): its end deleted a request written meanwhile with its own
+    // (bug run 2026-12). One older than the helper could take was cut short: not waited for.
+    if let Ok(m) = std::fs::metadata(dir.join(APPLYING)) {
+        let running = m
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_none_or(|age| age < HELPER_MAX);
+        if running {
+            return Err(io::Error::other("a change is being made: wait for it"));
+        }
+        let _ = std::fs::remove_file(dir.join(APPLYING));
+    }
     std::fs::create_dir_all(dir)?;
     let r = serde_json::json!({ "action": action, "mode": mode, "connector": connector });
     std::fs::write(dir.join("request.json"), r.to_string())?;
@@ -619,6 +653,10 @@ fn apply(dir: &Path) -> io::Result<()> {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
+    // Taken: marked as being made while it runs ([`APPLYING`]), so a second request waits
+    // for it instead of being deleted with this one at its end.
+    let _ = d.write_new(APPLYING, b"");
+    d.remove("apply");
     let get = |k: &str| req.get(k).and_then(|v| v.as_str()).map(str::to_owned);
     let connector = get("connector");
     let r = match (get("action").as_deref(), get("mode")) {
@@ -639,7 +677,7 @@ fn apply(dir: &Path) -> io::Result<()> {
     };
     let _ = d.write_new("result.json", out.to_string().as_bytes());
     d.remove("request.json");
-    d.remove("apply");
+    d.remove(APPLYING);
     r
 }
 
@@ -669,6 +707,54 @@ mod tests {
             f.apply(&line)
                 .contains(&"drm.edid_firmware=edid/1080p.bin".to_owned())
         );
+    }
+
+    /// A request while the root helper is still making one (its mark there) waits, not
+    /// written over and deleted with it at its end (bug run 2026-12).
+    #[test]
+    fn a_request_waits_while_the_helper_makes_one() {
+        let d = idn_common::testing::TempDir::new("vscreen-applying");
+        std::fs::write(d.join(APPLYING), b"").unwrap();
+        let e = request(&d, "add", Some("1920x1080"), None).unwrap_err();
+        assert!(e.to_string().contains("wait"), "{e}");
+        assert!(!d.join("request.json").exists());
+        std::fs::remove_file(d.join(APPLYING)).unwrap();
+        request(&d, "add", Some("1920x1080"), None).unwrap();
+        assert!(d.join("request.json").exists() && d.join("apply").exists());
+    }
+
+    /// A kernelstub step that fails undoes those done: the user's own word deleted for the
+    /// merged one is put back (bug run 2026-12).
+    #[test]
+    fn a_failed_kernelstub_change_is_undone() {
+        let old = w("quiet drm.edid_firmware=DP-2:edid/mine.bin");
+        let new = w("quiet drm.edid_firmware=DP-2:edid/mine.bin,DP-1:edid/idn-virtual-DP-1.bin");
+        let mut ran: Vec<String> = Vec::new();
+        let r = kernelstub_change(&old, &new, |op, word| {
+            ran.push(format!("{op} {word}"));
+            if op == "-a" {
+                Err(io::Error::other("the ESP isn't mounted"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(r.is_err());
+        assert_eq!(
+            ran,
+            [
+                "-d drm.edid_firmware=DP-2:edid/mine.bin",
+                "-a drm.edid_firmware=DP-2:edid/mine.bin,DP-1:edid/idn-virtual-DP-1.bin",
+                "-a drm.edid_firmware=DP-2:edid/mine.bin",
+            ]
+        );
+        // Unchanged words: nothing run.
+        ran.clear();
+        kernelstub_change(&old, &old, |op, word| {
+            ran.push(format!("{op} {word}"));
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran.is_empty());
     }
 
     #[test]

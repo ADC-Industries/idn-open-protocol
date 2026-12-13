@@ -180,14 +180,14 @@ pub(super) struct RejectBody {
 /// `POST /api/inbox/{seq}/reject`: the stream's reject over HTTP.
 pub(super) async fn inbox_reject(
     State(app): State<App>,
-    h: HeaderMap,
+    c: Caller,
     Path(seq): Path<u64>,
     Json(b): Json<RejectBody>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Operator) {
+    if let Err(e) = c.need(&app, Role::Operator) {
         return e;
     }
-    let by = who(&app, &h);
+    let by = c.name;
     let r = blocking(&app.sm, move |sm| {
         sm.reject_item(seq, b.code.as_deref(), &b.reason, &by)
     })
@@ -206,13 +206,13 @@ pub(super) struct SnapshotBody {
 /// `POST /api/snapshot {"path"}`: a consistent copy of the state folder.
 pub(super) async fn snapshot(
     State(app): State<App>,
-    h: HeaderMap,
+    c: Caller,
     Json(b): Json<SnapshotBody>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Admin) {
+    if let Err(e) = c.need(&app, Role::Admin) {
         return e;
     }
-    let by = who(&app, &h);
+    let by = c.name;
     let path = std::path::PathBuf::from(&b.path);
     match blocking(&app.sm, move |sm| sm.snapshot(&path)).await {
         Ok(v) => {
@@ -227,8 +227,6 @@ pub(super) async fn snapshot(
         // (Only a path not allowed is PermissionDenied: a write the system refused is an
         // error of its own, a 500 with what it said.)
         Err(e) => match e.kind() {
-            std::io::ErrorKind::InvalidInput => err(StatusCode::BAD_REQUEST, e),
-            std::io::ErrorKind::PermissionDenied => err(StatusCode::FORBIDDEN, e),
             std::io::ErrorKind::AlreadyExists => err(StatusCode::CONFLICT, e),
             _ => fail(e),
         },
@@ -243,10 +241,10 @@ pub(super) struct RevocationsBody {
 /// `POST /api/revocations/apply {"fingerprints": […]}`: idempotent, add-only.
 pub(super) async fn revocations_apply(
     State(app): State<App>,
-    h: HeaderMap,
+    c: Caller,
     Json(b): Json<RevocationsBody>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Admin) {
+    if let Err(e) = c.need(&app, Role::Admin) {
         return e;
     }
     if b.fingerprints.len() > 100_000 {
@@ -255,14 +253,13 @@ pub(super) async fn revocations_apply(
             "100 000 fingerprints at most in one call",
         );
     }
-    let by = who(&app, &h);
+    let by = c.name;
     match blocking(&app.sm, move |sm| {
         sm.apply_revocations(&b.fingerprints, &by)
     })
     .await
     {
         Ok(v) => Json(v).into_response(),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => err(StatusCode::BAD_REQUEST, e),
         Err(e) => fail(e),
     }
 }
@@ -296,18 +293,41 @@ pub(super) struct EventsQuery {
     limit: Option<usize>,
 }
 
+/// The parameters `GET /api/events` takes.
+const EVENTS_PARAMS: &[&str] = &["after", "limit"];
+
+/// The first parameter of the query string `raw` that isn't one of `known`: a name it
+/// doesn't take (`since` for `after`) was ignored, and the whole log came back (lab
+/// 2026-12-12).
+fn unknown_param<'a>(raw: &'a str, known: &[&str]) -> Option<&'a str> {
+    raw.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| p.split_once('=').map_or(p, |(k, _)| k))
+        .find(|k| !known.contains(k))
+}
+
 /// `GET /api/events?after=N`: the journal over plain HTTP (the stream sends the same).
 /// `after` beyond the journal's newest (its numbers went back with a restore): from the
-/// start, `events_reset` true.
+/// start, `events_reset` true. Another parameter is refused, named.
 pub(super) async fn events(
     State(app): State<App>,
     h: HeaderMap,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     Query(q): Query<EventsQuery>,
 ) -> Response {
     let role = match require(&app, &h, Role::Viewer) {
-        Ok(r) => r,
+        Ok(c) => c.role,
         Err(e) => return e,
     };
+    if let Some(k) = unknown_param(raw.as_deref().unwrap_or(""), EVENTS_PARAMS) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{k}: not a parameter here; the events after event N are asked with \
+                 after=N (and at most limit=L of them)"
+            ),
+        );
+    }
     let n = q.limit.unwrap_or(100).clamp(1, 1000);
     let r = blocking(&app.sm, move |sm| {
         let reset = q.after > sm.journal_last()?;
@@ -315,7 +335,7 @@ pub(super) async fn events(
         let mut events = sm.journal_after(after, n)?;
         // A viewer: the requests' payloads left out (an operator's to read, §SM.3.2).
         if role < Role::Operator {
-            events.iter_mut().for_each(without_payload);
+            events.iter_mut().for_each(hidden_for_viewer);
         }
         Ok(
             serde_json::json!({ "stream": sm.stream_id()?, "events_reset": reset,
@@ -326,5 +346,25 @@ pub(super) async fn events(
     match r {
         Ok(v) => Json(v).into_response(),
         Err(e) => fail(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `/api/events` names a parameter it doesn't take (lab 2026-12-12: `since` was
+    /// ignored and the whole log came back); its own two pass.
+    #[test]
+    fn an_unknown_events_parameter_is_named() {
+        assert_eq!(unknown_param("", EVENTS_PARAMS), None);
+        assert_eq!(unknown_param("after=12&limit=50", EVENTS_PARAMS), None);
+        assert_eq!(unknown_param("after=12&", EVENTS_PARAMS), None);
+        assert_eq!(unknown_param("since=12", EVENTS_PARAMS), Some("since"));
+        assert_eq!(
+            unknown_param("after=1&since=12", EVENTS_PARAMS),
+            Some("since")
+        );
+        assert_eq!(unknown_param("verbose", EVENTS_PARAMS), Some("verbose"));
     }
 }

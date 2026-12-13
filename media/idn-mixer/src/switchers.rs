@@ -16,11 +16,10 @@ pub const FEED_ROLE: &str = "switcher-feed";
 /// What the desk's output announces, so switchers find it (§M.18).
 pub const DESK_ROLE: &str = "desk/1";
 
-/// The bus channels (the output patch's `bus:J`, left then right, by the outside numbering
-/// [`crate::desk::bus_out`]) a feed's bus is on: `main`, `aux:N`, `group:N`, `matrix:N`
-/// (from 1).
+/// The bus channels (the output patch's `bus:J`, left then right) a feed's bus is on:
+/// `main`, `aux:N`, `group:N`, `matrix:N` (from 1).
 pub fn bus_pair(bus: &str) -> Option<usize> {
-    use crate::desk::{AUX, GROUPS, MATRIX, bus_out, group_out, matrix_out};
+    use crate::desk::{AUX, GROUPS, MATRIX, group_out, matrix_out};
     let (kind, n) = bus.split_once(':').unwrap_or((bus, "1"));
     let n: usize = n.parse().ok().filter(|&n| n >= 1)?;
     let inside = match kind {
@@ -30,7 +29,7 @@ pub fn bus_pair(bus: &str) -> Option<usize> {
         "matrix" if n <= MATRIX => matrix_out(n - 1),
         _ => return None,
     };
-    Some(bus_out(inside))
+    Some(inside)
 }
 
 /// The desk's feeds as the metadata its output sends (idn-switcher.md §S.26): each
@@ -165,13 +164,14 @@ mod tests {
         assert_eq!(bus_pair("main"), Some(0));
         assert_eq!(bus_pair("aux:1"), Some(2));
         assert_eq!(bus_pair("aux:8"), Some(16));
-        assert_eq!(bus_pair("group:1"), Some(20));
-        assert_eq!(bus_pair("matrix:1"), Some(36));
-        assert_eq!(bus_pair("matrix:4"), Some(42));
-        // The buses added 2026-11-08 after the 52 there were.
-        assert_eq!(bus_pair("aux:9"), Some(52));
-        assert_eq!(bus_pair("aux:16"), Some(66));
-        assert_eq!(bus_pair("matrix:5"), Some(68));
+        assert_eq!(bus_pair("group:1"), Some(36));
+        assert_eq!(bus_pair("matrix:1"), Some(52));
+        assert_eq!(bus_pair("matrix:4"), Some(58));
+        // Numbered in the processing's order (code review: the buses added 2026-11-08
+        // were numbered after the 52 there were).
+        assert_eq!(bus_pair("aux:9"), Some(18));
+        assert_eq!(bus_pair("aux:16"), Some(32));
+        assert_eq!(bus_pair("matrix:5"), Some(60));
         assert_eq!(bus_pair("matrix:9"), None);
         assert_eq!(bus_pair("nothing"), None);
         // The labels agree.

@@ -7,7 +7,7 @@
 use idn_common::sync::LockOk as _;
 use crate::runloop::{Call, RunLoop};
 use crate::window::HostWindow;
-use crate::{Param, Plugin, Processor, Ui};
+use crate::{Param, Plugin, Processor, ToAudio, Ui};
 use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
 use clack_extensions::gui::{
     GuiApiType, GuiConfiguration, GuiSize, HostGui, HostGuiImpl, PluginGui, Window,
@@ -161,7 +161,7 @@ pub struct Clap {
     stopped: Receiver<StoppedPluginAudioProcessor<Handlers>>,
     _entry: PluginEntry,
     name: String,
-    to_audio: Queue,
+    to_audio: ToAudio,
     edits: Queue,
     requests: Arc<Requests>,
     gui: bool,
@@ -171,8 +171,7 @@ pub struct Clap {
 pub struct ClapProcessor {
     processor: Option<StartedPluginAudioProcessor<Handlers>>,
     back: Sender<StoppedPluginAudioProcessor<Handlers>>,
-    /// The plugin's main input and output port channel counts, and the chain's.
-    outs: usize,
+    /// The chain's channels (the plugin's are its buffers').
     chans: usize,
     in_ports: AudioPorts,
     out_ports: AudioPorts,
@@ -180,7 +179,7 @@ pub struct ClapProcessor {
     outbuf: Vec<Vec<f32>>,
     events: EventBuffer,
     out_events: EventBuffer,
-    from_main: Queue,
+    from_main: ToAudio,
     edits: Queue,
     pending: Vec<(u32, f64)>,
     steady: u64,
@@ -251,11 +250,10 @@ pub fn open(
         .start_processing()
         .map_err(|_| "start processing failed".to_owned())?;
     let (back, stopped) = channel();
-    let (to_audio, edits): (Queue, Queue) = (Arc::default(), Arc::default());
+    let (to_audio, edits): (ToAudio, Queue) = (ToAudio::default(), Arc::default());
     let audio = ClapProcessor {
         processor: Some(processor),
         back,
-        outs,
         chans: channels,
         in_ports: AudioPorts::with_capacity(ins, 1),
         out_ports: AudioPorts::with_capacity(outs, 1),
@@ -351,7 +349,7 @@ impl Plugin for Clap {
     }
 
     fn set_param(&mut self, id: u32, value: f64) {
-        self.to_audio.lock_ok().push((id, value));
+        self.to_audio.set(id, value);
     }
 
     fn save(&mut self) -> Vec<u8> {
@@ -494,15 +492,9 @@ impl Processor for ClapProcessor {
             return;
         };
         let frames = frames.min(self.inbuf.first().map_or(0, Vec::len));
-        // The chain's channels onto the plugin's (a mono chain feeds both of a stereo
-        // plugin's inputs).
-        for (j, b) in self.inbuf.iter_mut().enumerate() {
-            b[..frames].copy_from_slice(&io[j % self.chans][..frames]);
-        }
+        crate::copy_in(io, self.chans, &mut self.inbuf, frames);
         // Changes from the main thread; never waits for it.
-        if let Some(mut q) = self.from_main.try_lock_ok() {
-            self.pending.append(&mut q);
-        }
+        self.from_main.take_into(&mut self.pending);
         self.events.clear();
         for (id, v) in self.pending.drain(..) {
             self.events.push(&ParamValueEvent::new(
@@ -553,9 +545,6 @@ impl Processor for ClapProcessor {
         if !ok {
             return; // passed on unchanged
         }
-        // The plugin's outputs onto the chain (a mono plugin's on every channel).
-        for (c, o) in io.iter_mut().enumerate().take(self.chans) {
-            o[..frames].copy_from_slice(&self.outbuf[c % self.outs][..frames]);
-        }
+        crate::copy_out(&self.outbuf, io, self.chans, frames);
     }
 }

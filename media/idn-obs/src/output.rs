@@ -3,6 +3,7 @@
 use crate::ffi;
 use crate::{ClockMap, log, setting_opt};
 use idn_common::sync::LockOk as _;
+use idn_open_protocol::api::AudioOptions;
 use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, PlanarFrame, Publisher, PublisherConfig,
 };
@@ -14,10 +15,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 const ID: &CStr = c"idn_output";
 const S_NAME: &CStr = c"name";
-const S_PASSPHRASE: &CStr = c"passphrase";
-const S_SERVER: &CStr = c"server";
-const S_TRUST_DIR: &CStr = c"trust_dir";
-const S_USE_NODE: &CStr = c"use_node";
 const S_QUALITY: &CStr = c"quality";
 const S_ENCODING: &CStr = c"encoding";
 /// `program` (OBS's program, the default) or `preview` (the settings page's preview output).
@@ -35,7 +32,6 @@ struct IdnOutput {
     publisher: Mutex<Option<Publisher>>,
     live: Mutex<Option<Live>>,
     sent: AtomicU64,
-    bytes: AtomicU64,
     dropped: AtomicI32,
     /// The settings page's preview output (its notes go there).
     preview: AtomicBool,
@@ -93,7 +89,8 @@ pub(crate) fn register() {
         update: Some(update),
         get_defaults: Some(get_defaults),
         get_properties: Some(get_properties),
-        get_total_bytes: Some(get_total_bytes),
+        // No `get_total_bytes`: the network output doesn't count what it sends, and the
+        // raw pictures' bytes (about 2 Gbit/s at 1080p60) are not what goes out.
         get_dropped_frames: Some(get_dropped_frames),
         ..Default::default()
     }));
@@ -114,7 +111,6 @@ unsafe extern "C" fn create(
         publisher: Mutex::new(None),
         live: Mutex::new(None),
         sent: AtomicU64::new(0),
-        bytes: AtomicU64::new(0),
         dropped: AtomicI32::new(0),
         preview: AtomicBool::new(false),
     })) as *mut c_void
@@ -138,7 +134,7 @@ unsafe extern "C" fn get_defaults(settings: *mut ffi::obs_data_t) {
     unsafe {
         ffi::obs_data_set_default_string(settings, S_NAME.as_ptr(), c"OBS".as_ptr());
         ffi::obs_data_set_default_int(settings, S_QUALITY.as_ptr(), 92);
-        ffi::obs_data_set_default_bool(settings, S_USE_NODE.as_ptr(), true);
+        crate::net_settings::defaults(settings);
         ffi::obs_data_set_default_string(settings, S_ENCODING.as_ptr(), c"machine".as_ptr());
         ffi::obs_data_set_default_int(settings, crate::S_THREADS.as_ptr(), 0);
     }
@@ -189,28 +185,9 @@ unsafe extern "C" fn get_properties(_: *mut c_void) -> *mut ffi::obs_properties_
             ffi::obs_property_list_add_string(enc, label.as_ptr(), value.as_ptr());
         }
         crate::add_threads_property(props);
-        ffi::obs_properties_add_bool(
+        crate::net_settings::add_properties(
             props,
-            S_USE_NODE.as_ptr(),
-            c"Use the IDN Node (this machine's site identity; the fields below apply when off or with no Node running)".as_ptr(),
-        );
-        ffi::obs_properties_add_text(
-            props,
-            S_PASSPHRASE.as_ptr(),
-            c"Site passphrase (encryption with IDN receivers)".as_ptr(),
-            ffi::obs_text_type_OBS_TEXT_PASSWORD,
-        );
-        ffi::obs_properties_add_text(
-            props,
-            S_SERVER.as_ptr(),
-            c"Discovery Server (host[:port])".as_ptr(),
-            ffi::obs_text_type_OBS_TEXT_DEFAULT,
-        );
-        ffi::obs_properties_add_text(
-            props,
-            S_TRUST_DIR.as_ptr(),
-            c"Site trust directory (enrols this OBS with the authority)".as_ptr(),
-            ffi::obs_text_type_OBS_TEXT_DEFAULT,
+            c"Site passphrase (encryption with IDN receivers)",
         );
         props
     }
@@ -224,10 +201,7 @@ unsafe extern "C" fn start(data: *mut c_void) -> bool {
     unsafe {
         let settings = ffi::obs_output_get_settings(o.output);
         let name = setting_opt(settings, S_NAME).unwrap_or_else(|| "OBS".into());
-        let passphrase = setting_opt(settings, S_PASSPHRASE);
-        let server = setting_opt(settings, S_SERVER);
-        let trust_dir = setting_opt(settings, S_TRUST_DIR);
-        let use_node = ffi::obs_data_get_bool(settings, S_USE_NODE.as_ptr());
+        let net_settings = crate::net_settings::read(settings);
         let quality = ffi::obs_data_get_int(settings, S_QUALITY.as_ptr()).clamp(1, 100) as u8;
         let encoding = setting_opt(settings, S_ENCODING).unwrap_or_else(|| "machine".into());
         let threads = ffi::obs_data_get_int(settings, crate::S_THREADS.as_ptr()).clamp(0, 64);
@@ -267,10 +241,7 @@ unsafe extern "C" fn start(data: *mut c_void) -> bool {
 
         let full_name = format!("{} ({name})", idn_open_protocol::discovery::hostname());
         let net = crate::net_config(
-            use_node,
-            passphrase.as_deref(),
-            server.as_deref(),
-            trust_dir.as_deref(),
+            &net_settings,
             &full_name,
             idn_open_protocol::trust::DeviceRole::Output,
         );
@@ -345,7 +316,6 @@ unsafe extern "C" fn start(data: *mut c_void) -> bool {
         );
         *o.publisher() = Some(publisher);
         o.sent.store(0, Ordering::Relaxed);
-        o.bytes.store(0, Ordering::Relaxed);
         o.dropped.store(0, Ordering::Relaxed);
         *o.live() = Some(Live {
             out,
@@ -427,6 +397,16 @@ unsafe extern "C" fn raw_video(data: *mut c_void, frame: *mut ffi::video_data) {
     let plane = |i: usize, pw: usize| {
         let mut data = Vec::with_capacity(pw * h);
         let stride = f.linesize[i] as usize;
+        if stride == pw {
+            // Rows without padding: the plane in one copy.
+            // SAFETY: as below, `h` rows of `pw` bytes back to back.
+            data.extend_from_slice(unsafe { std::slice::from_raw_parts(f.data[i], pw * h) });
+            return Plane {
+                width: pw,
+                height: h,
+                data,
+            };
+        }
         for row in 0..h {
             // SAFETY: OBS converts to I422 at `size` (set in `start` before capture began):
             // `h` rows of `linesize` bytes per plane, each row at least `pw` wide.
@@ -453,7 +433,6 @@ unsafe extern "C" fn raw_video(data: *mut c_void, frame: *mut ffi::video_data) {
     match r {
         Ok(()) => {
             o.sent.fetch_add(1, Ordering::Relaxed);
-            o.bytes.fetch_add((w * h * 2) as u64, Ordering::Relaxed);
         }
         Err(_) => {
             o.dropped.fetch_add(1, Ordering::Relaxed);
@@ -498,17 +477,12 @@ unsafe extern "C" fn raw_audio(data: *mut c_void, frames: *mut ffi::audio_data) 
         )
     };
     let _ = out.send_audio(
-        AudioBlock {
-            sample_rate,
-            channels,
+        AudioBlock::new(sample_rate, channels),
+        AudioOptions {
+            timecode: Some(t),
+            ..Default::default()
         },
-        Some(t),
     );
-}
-
-unsafe extern "C" fn get_total_bytes(data: *mut c_void) -> u64 {
-    // SAFETY: `data` is the output from `create`, alive until `destroy`.
-    unsafe { get(data) }.bytes.load(Ordering::Relaxed)
 }
 
 unsafe extern "C" fn get_dropped_frames(data: *mut c_void) -> i32 {

@@ -359,12 +359,26 @@ fn udp_and_tcp_reassembly_of_mutated_packets_never_panics() {
         for _ in 0..chunks.len() * 3 {
             let i = r.below(chunks.len());
             let c = mutate(&mut r, &chunks[i]);
-            if let Ok(Some(ch)) = tcp::read_chunk(&mut &c[..])
+            // Through the reader that faces the network, a few bytes a read.
+            let step = 1 + r.below(16);
+            if let Ok(Some(ch)) = tcp::ChunkReader::new(Trickle(&c, step)).read_chunk()
                 && ra.push(ch, &mut out).is_err()
             {
                 break; // bounds exceeded: the connection would close
             }
         }
         out.clear();
+    }
+}
+
+/// Gives at most `.1` bytes a read, as a network stream may.
+struct Trickle<'a>(&'a [u8], usize);
+
+impl std::io::Read for Trickle<'_> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let n = b.len().min(self.1).min(self.0.len());
+        b[..n].copy_from_slice(&self.0[..n]);
+        self.0 = &self.0[n..];
+        Ok(n)
     }
 }

@@ -44,6 +44,9 @@ impl SiteManager {
     /// error of its own kind (`Other`), whatever the system said, so a folder the Site
     /// Manager can't write isn't taken for a path the caller may not use.
     pub fn snapshot(&self, path: &Path) -> io::Result<serde_json::Value> {
+        // The audit's lines written before it in the table it copies (they are committed
+        // by the audit's own thread: code review 2026-12).
+        self.audit_settled();
         let roots = self.0.cfg.snapshot_dirs.clone();
         if roots.is_empty() {
             return Err(io::Error::new(
@@ -113,7 +116,7 @@ impl SiteManager {
             let copy = idn_store::Store::open_redb(&copy_path)?;
             let rows = snap::copy_tables(r, &copy, SNAPSHOT_TABLES, snap::ROWS_PER_COMMIT)?;
             let inbox_last = r.get(COUNTS, "inbox")?.unwrap_or(0);
-            let journal_last = r.get(COUNTS, "stream_events")?.unwrap_or(0);
+            let journal_last = r.get(COUNTS, crate::journal::EVENTS_COUNT)?.unwrap_or(0);
             // A new stream id: a Site Manager restored from this snapshot is another stream
             // (and each restore of it gets yet another, `renew_after_restore`).
             let stream = idn_open_protocol::random::token_hex(16);
@@ -172,8 +175,10 @@ pub fn backup_copy(store: &Store, dir: &Path) -> io::Result<Vec<u8>> {
     let made = store
         .read(|r| {
             let copy = idn_store::Store::open_redb(&path)?;
-            snap::copy_tables(r, &copy, SNAPSHOT_TABLES, snap::ROWS_PER_COMMIT)?;
-            copy.write(|w| w.clear(AUDIT).map(drop))
+            // One commit, the audit made empty rather than copied and cleared: a commit
+            // per table synced the file some thirty times (lab 2026-12-12: about 41 s for
+            // a two-machine site).
+            snap::copy_tables_in_one(r, &copy, SNAPSHOT_TABLES, &[AUDIT.name()]).map(drop)
             // (The copy closed here, before its file is read.)
         })
         .and_then(|()| std::fs::read(&path));
@@ -185,10 +190,10 @@ pub fn backup_copy(store: &Store, dir: &Path) -> io::Result<Vec<u8>> {
 /// (`snap::copy_tables`): one not listed here (added without being listed) fails the
 /// snapshot rather than being left out.
 const SNAPSHOT_TABLES: &[&dyn snap::AnyTable] = &[
-    // Module files before E6's one settings store (2026-12-08), left in older files.
-    &snap::Retired("modules"),
     &TOKENS,
     &MACHINES,
+    // The tags of machines on the LAN only (§SM.4.5).
+    &LAN_TAGS,
     &SEEN,
     &INBOX,
     &OUTBOUND,
@@ -198,12 +203,25 @@ const SNAPSHOT_TABLES: &[&dyn snap::AnyTable] = &[
     &RECENT,
     &RECENT_IDS,
     &INBOX_TAGS,
+    // The inbox by machine, for its limit (code review 2026-12).
+    &INBOX_BY,
     &AUDIT,
     &COUNTS,
     &STREAM_EVENTS,
     &STREAM_META,
     &STREAM_RETRIES,
     &REVOKED,
+    // The rollout under way (code review 2026-12).
+    &crate::updates::JOB,
+    // The site authority's lists (code review 2026-12).
+    &crate::site_lists::AUTHORITY_LISTS,
+    // The Site Manager's own small state and the releases offered over the link, which
+    // were files beside the store (code review 2026-12).
+    &crate::site_state::SITE_STATE,
+    &crate::site_state::UPDATE_OFFERS,
+    // The record of login tokens issued, to revoke one by one (§SM.3.5): never the
+    // tokens themselves.
+    &crate::tokens::ISSUED,
 ];
 
 /// Moves a state folder's `site.redb` into a Postgres store at start (idn-store.md §ST.10.3), when the
@@ -313,10 +331,10 @@ mod tests {
         let skipped = |n: &str| skipped(n, 0, false);
         assert!(skipped("site.redb"));
         assert!(skipped("mqtt.redb"));
-        assert!(skipped("settings.json.123.0.abc.tmp"));
+        assert!(skipped("mqtt.json.123.0.abc.tmp"));
         assert!(skipped("release-upload-ab.part"));
-        assert!(skipped("settings.json.bad-1-2-3"));
-        assert!(!skipped("settings.json"));
+        assert!(skipped("mqtt.json.bad-1-2-3"));
+        assert!(!skipped("mqtt.json"));
         assert!(!skipped("ca.key"));
     }
 

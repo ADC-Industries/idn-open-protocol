@@ -212,10 +212,7 @@ fn marked_channels_go_out_before_their_faders() {
         c.iem_description()["idn_source"].is_string()
     });
     let phone = Phone::new(&c, 11);
-    assert_eq!(
-        phone.subscribe(wire::WANT_UNICAST, "").status,
-        Status::Ok
-    );
+    assert_eq!(phone.subscribe(wire::WANT_UNICAST, "").status, Status::Ok);
     let got = phone.audio(Duration::from_millis(1200));
     assert!(got.len() > 150, "{} packets", got.len());
     for p in &got {
@@ -283,23 +280,25 @@ fn marked_channels_go_out_before_their_faders() {
 /// A site's token check for a desk on machine `m1`, and a maker of its tokens
 /// (`tok(user, engine, scope)`).
 fn site_tokens() -> (
-    Arc<idn_open_protocol::web::TokenCheck>,
+    Arc<idn_web::TokenCheck>,
     impl Fn(&str, &str, &str) -> String,
 ) {
     use idn_open_protocol::trust::pki::KeyFile;
     use idn_open_protocol::trust::token::{self, Claims, Scope};
-    use idn_open_protocol::web::{SiteKeys, TokenCheck};
+    use idn_web::{SiteKeys, TokenCheck};
     let key = KeyFile::generate().unwrap();
     let site = key.fingerprint()[..16].to_owned();
     let (public, s2) = (key.public, site.clone());
-    let check = TokenCheck::new("desk", move || {
-        Some(SiteKeys {
-            ca_public: public,
-            site: s2.clone(),
-            machine: "m1".into(),
-            options: Default::default(),
+    let check = TokenCheck::builder("desk")
+        .keys(move || {
+            Some(SiteKeys {
+                ca_public: public,
+                site: s2.clone(),
+                machine: "m1".into(),
+                options: Default::default(),
+            })
         })
-    });
+        .build();
     let tok = move |sub: &str, engine: &str, scope: &str| {
         let c = Claims::new(
             &site,
@@ -338,10 +337,7 @@ fn phones_need_a_token_and_a_place() {
         Status::TokenRefused
     );
     let other_engine = tok("alice", "switcher", "iem:drums");
-    assert_eq!(
-        a.subscribe(uni, &other_engine).status,
-        Status::TokenRefused
-    );
+    assert_eq!(a.subscribe(uni, &other_engine).status, Status::TokenRefused);
     let bus = tok("streamer", "desk", "bus:aux:1");
     assert_eq!(a.subscribe(uni, &bus).status, Status::NotAllowed);
     let alice = tok("alice", "desk", "iem:drums");
@@ -432,6 +428,33 @@ fn phones_need_a_token_and_a_place() {
         log.iter()
             .any(|l| l["user"] == "bob" && l["action"] == "iem_subscribe" && l["ok"] == false)
     );
+}
+
+/// Every refusal of a subscribe is in the audit (idn-iem.md §I.5), those before the caller
+/// is known too: a bad request, no token, a token on a desk in no site (bug run 2026-12:
+/// none of these was).
+#[test]
+fn refusals_before_the_caller_is_known_are_audited() {
+    let c = console("IEM refusals test", |cfg| {
+        cfg.token_check = None;
+        cfg.iem.trust_loopback = false;
+    });
+    let a = Phone::new(&c, 1);
+    assert_eq!(a.subscribe(0, "").status, Status::Bad);
+    assert_eq!(a.subscribe(wire::WANT_UNICAST, "").status, Status::TokenNeeded);
+    assert_eq!(
+        a.subscribe(wire::WANT_UNICAST, "idn1.no.good").status,
+        Status::TokenRefused
+    );
+    let log = c.audit().newest(100);
+    for why in ["what it wants", "a site token", "no site tokens"] {
+        assert!(
+            log.iter().any(|l| l["action"] == "iem_subscribe"
+                && l["ok"] == false
+                && l["error"].as_str().is_some_and(|e| e.contains(why))),
+            "{why}: {log:?}"
+        );
+    }
 }
 
 /// A snapshot holds the IEM mixes and marks only when saved with `include_iem`; its
@@ -612,7 +635,7 @@ fn the_multicast_copy_leaves_by_the_interface_asked_for() {
 /// `iem_meter_hz`; one that didn't gets none; 0 sends none, nor does unsubscribing.
 #[test]
 fn phones_that_ask_get_meters() {
-    use idn_open_protocol::web::{Handler, Request, Response};
+    use idn_web::{Handler, Request, Response};
     type Ws = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
     let c = console("IEM meters test", |_| {});
     let _f = feed(&c, 1, 1, 0.25);
@@ -635,7 +658,15 @@ fn phones_that_ask_get_meters() {
     c.desk(&json!({"iem_meter_hz": crate::iem::METER_HZ}))
         .unwrap();
     // A saved odd rate (a file edited by hand) is the nearest allowed below it.
-    for (saved, kept) in [(0, 0), (3, 2), (9, 5), (15, 10), (19, 10), (21, 20), (99, 20)] {
+    for (saved, kept) in [
+        (0, 0),
+        (3, 2),
+        (9, 5),
+        (15, 10),
+        (19, 10),
+        (21, 20),
+        (99, 20),
+    ] {
         assert_eq!(crate::iem::meter_hz_allowed(saved), kept, "{saved}");
     }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -648,12 +679,12 @@ fn phones_that_ask_get_meters() {
             Response::websocket(&r, move |ws| c.events(ws))
         })
     };
-    idn_open_protocol::web::serve(listener, None, handler, stop.clone()).unwrap();
+    idn_web::serve(listener, None, handler, stop.clone()).unwrap();
     let open = || -> Ws {
-        let (ws, _) =
-            tungstenite::connect(format!("ws://127.0.0.1:{port}/api/v1/events")).unwrap();
+        let (ws, _) = tungstenite::connect(format!("ws://127.0.0.1:{port}/api/v1/events")).unwrap();
         if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_ref() {
-            s.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
         }
         ws
     };
@@ -742,12 +773,9 @@ fn meter_rate_follows_racing_edits() {
 /// The push channel serving `c` on this machine (as `who_of` makes the caller): its port.
 fn events_server(
     c: &Arc<Console>,
-    who_of: impl Fn(&idn_open_protocol::web::Request) -> idn_open_protocol::web::Who
-    + Send
-    + Sync
-    + 'static,
+    who_of: impl Fn(&idn_web::Request) -> idn_web::Who + Send + Sync + 'static,
 ) -> (u16, Arc<AtomicBool>) {
-    use idn_open_protocol::web::{Handler, Request, Response};
+    use idn_web::{Handler, Request, Response};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let stop = Arc::new(AtomicBool::new(false));
@@ -758,7 +786,7 @@ fn events_server(
             Response::websocket(&r, move |ws| c.events_as(ws, who))
         })
     };
-    idn_open_protocol::web::serve(listener, None, handler, stop.clone()).unwrap();
+    idn_web::serve(listener, None, handler, stop.clone()).unwrap();
     (port, stop)
 }
 
@@ -804,7 +832,7 @@ fn meters_keep_their_rate_while_a_phone_sends() {
     let _f = feed(&c, 1, 1, 0.25);
     c.channel(1, &json!({"name": "Kick", "iem": true})).unwrap();
     assert_eq!(c.settings().iem_meter_hz, 10);
-    let (port, stop) = events_server(&c, |_| idn_open_protocol::web::Who::host(""));
+    let (port, stop) = events_server(&c, |_| idn_web::Who::host(""));
     let mut ws = events_client(port, Duration::from_millis(5));
     let send =
         |ws: &mut TestWs, v: Value| ws.send(tungstenite::Message::text(v.to_string())).unwrap();
@@ -846,18 +874,20 @@ fn meters_keep_their_rate_while_a_phone_sends() {
 fn a_refused_topic_leaves_the_others_subscribed() {
     use idn_open_protocol::trust::pki::KeyFile;
     use idn_open_protocol::trust::token::{self, Claims, Scope};
-    use idn_open_protocol::web::{SiteKeys, TokenCheck, Who};
+    use idn_web::{SiteKeys, TokenCheck, Who};
     let key = KeyFile::generate().unwrap();
     let site = key.fingerprint()[..16].to_owned();
     let (public, s2) = (key.public, site.clone());
-    let check = TokenCheck::new("desk", move || {
-        Some(SiteKeys {
-            ca_public: public,
-            site: s2.clone(),
-            machine: "m1".into(),
-            options: Default::default(),
+    let check = TokenCheck::builder("desk")
+        .keys(move || {
+            Some(SiteKeys {
+                ca_public: public,
+                site: s2.clone(),
+                machine: "m1".into(),
+                options: Default::default(),
+            })
         })
-    });
+        .build();
     let tok = |sub: &str, scope: &str| {
         let c = Claims::new(
             &site,

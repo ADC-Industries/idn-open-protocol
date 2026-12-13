@@ -21,16 +21,7 @@ impl Canvas {
 
     /// The visible size of each plane of a `w` × `h` picture.
     pub(super) fn crop_dims(fourcc: Fourcc, w: usize, h: usize) -> Vec<(usize, usize)> {
-        let chroma_crop = match fourcc {
-            Fourcc::Shq0 => (w.div_ceil(2), h.div_ceil(2)),
-            Fourcc::Shq2 | Fourcc::Shq7 => (w.div_ceil(2), h),
-            Fourcc::Shq4 | Fourcc::Shq9 => (w, h),
-        };
-        let mut crop = vec![(w, h), chroma_crop, chroma_crop];
-        if fourcc.has_alpha() {
-            crop.push((w, h));
-        }
-        crop
+        fourcc.plane_sizes(w, h)
     }
 
     pub(super) fn with_precise(

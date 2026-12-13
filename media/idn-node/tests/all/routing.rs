@@ -8,7 +8,9 @@ use common::start;
 use idn_common::sync::LockOk as _;
 
 use idn_common::testing::{TempDir, wait_for};
-use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, Publisher, PublisherConfig};
+use idn_open_protocol::api::{
+    AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig,
+};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::node::routing::{AudioReceiver, Router, RouterConfig, RouterEvent};
 use idn_open_protocol::xml::Element;
@@ -83,13 +85,7 @@ fn routed_channels_reach_the_receiving_program() {
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let channels = (0..4).map(|c| vec![level(c); 480]).collect();
-                let _ = out.send_audio(
-                    AudioBlock {
-                        sample_rate: 48000,
-                        channels,
-                    },
-                    None,
-                );
+                let _ = out.send_audio(AudioBlock::new(48000, channels), AudioOptions::default());
                 std::thread::sleep(Duration::from_millis(10));
             }
         })
@@ -175,16 +171,17 @@ fn routed_channels_reach_the_receiving_program() {
     route(0, Some(2));
     route(1, Some(3));
     // Exactly the routed channels, each where the routes say.
-    let end = Instant::now() + Duration::from_secs(5);
-    let (map, levels) = loop {
+    // (Each try waits for the next sound itself: no pause between.)
+    let (map, levels) = common::poll_every(Duration::from_secs(5), Duration::ZERO, || {
         let (map, levels) = brx
             .recv_timeout(Duration::from_secs(5))
             .expect("routed sound");
         if map.len() == 2 {
-            break (map, levels);
+            Ok((map, levels))
+        } else {
+            Err(format!("never both routes: {map:?}"))
         }
-        assert!(Instant::now() < end, "never both routes: {map:?}");
-    };
+    });
     let mut got = [0.0f32; 2];
     for (i, r) in &map {
         got[*r as usize] = levels[*i];
@@ -243,14 +240,14 @@ fn routed_channels_reach_the_receiving_program() {
 
     // A cleared route: only channel 3 travels now.
     route(1, None);
-    let end = Instant::now() + Duration::from_secs(5);
-    loop {
+    common::poll_every(Duration::from_secs(5), Duration::ZERO, || {
         let (map, levels) = brx.recv_timeout(Duration::from_secs(5)).expect("sound");
         if map == [(0, 0)] && levels == [level(2)] {
-            break;
+            Ok(())
+        } else {
+            Err(format!("still {map:?} {levels:?}"))
         }
-        assert!(Instant::now() < end, "still {map:?} {levels:?}");
-    }
+    });
 
     // A latency for the receiver (§A.12): the program and its blocks hear it, the Node
     // reports it; a bad one is refused; it outlives the restart below.
@@ -390,13 +387,7 @@ fn routed_high_channels_play_through_a_mixer() {
                     })
                     .collect();
                 t += 480;
-                let _ = out.send_audio(
-                    AudioBlock {
-                        sample_rate: 48000,
-                        channels,
-                    },
-                    None,
-                );
+                let _ = out.send_audio(AudioBlock::new(48000, channels), AudioOptions::default());
                 std::thread::sleep(Duration::from_millis(10));
             }
         })
@@ -498,13 +489,7 @@ fn the_switcher_plays_routed_sound() {
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let channels = (0..4).map(|c| vec![level(c); 480]).collect();
-                let _ = out.send_audio(
-                    AudioBlock {
-                        sample_rate: 48000,
-                        channels,
-                    },
-                    None,
-                );
+                let _ = out.send_audio(AudioBlock::new(48000, channels), AudioOptions::default());
                 std::thread::sleep(Duration::from_millis(10));
             }
         })
@@ -585,13 +570,7 @@ fn the_mixer_mixes_routed_channels() {
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let channels = (0..4).map(|c| vec![level(c); 96]).collect();
-                let _ = out.send_audio(
-                    AudioBlock {
-                        sample_rate: 48000,
-                        channels,
-                    },
-                    None,
-                );
+                let _ = out.send_audio(AudioBlock::new(48000, channels), AudioOptions::default());
                 std::thread::sleep(Duration::from_millis(2));
             }
         })
@@ -727,13 +706,7 @@ fn routed_channels_reach_an_asio_program() {
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let channels = (0..4).map(|c| vec![level(c); 96]).collect();
-                let _ = out.send_audio(
-                    AudioBlock {
-                        sample_rate: 48000,
-                        channels,
-                    },
-                    None,
-                );
+                let _ = out.send_audio(AudioBlock::new(48000, channels), AudioOptions::default());
                 std::thread::sleep(Duration::from_millis(2));
             }
         })
@@ -907,11 +880,8 @@ fn a_routed_lane_starts_and_stops_without_a_step() {
                     sent += 1;
                     if !paused.load(Ordering::Relaxed) {
                         let _ = out.send_audio(
-                            AudioBlock {
-                                sample_rate: 48000,
-                                channels: vec![block.clone(), block],
-                            },
-                            None,
+                            AudioBlock::new(48000, vec![block.clone(), block]),
+                            AudioOptions::default(),
                         );
                     }
                 }

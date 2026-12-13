@@ -277,13 +277,7 @@ fn roundtrip(fourcc: Fourcc, w: usize, h: usize, opt: EncodeOptions) -> f64 {
         },
         &opt,
     );
-    let cc = match fourcc {
-        Fourcc::Shq0 => *b"SHQ0",
-        Fourcc::Shq2 => *b"SHQ2",
-        Fourcc::Shq7 => *b"SHQ7",
-        Fourcc::Shq4 => *b"SHQ4",
-        Fourcc::Shq9 => *b"SHQ9",
-    };
+    let cc = fourcc.bytes();
     let pic = decode(
         &VideoParams {
             fourcc: cc,
@@ -381,13 +375,7 @@ fn decode_with(
         },
         &opt,
     );
-    let cc = match fourcc {
-        Fourcc::Shq0 => *b"SHQ0",
-        Fourcc::Shq2 => *b"SHQ2",
-        Fourcc::Shq7 => *b"SHQ7",
-        Fourcc::Shq4 => *b"SHQ4",
-        Fourcc::Shq9 => *b"SHQ9",
-    };
+    let cc = fourcc.bytes();
     let pic = decode(
         &VideoParams {
             fourcc: cc,

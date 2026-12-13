@@ -5,7 +5,7 @@ description = "OBS Studio plugin on the IDN Open Protocol: IDN sources and outpu
 # is GPL. The IDN Open Protocol library it uses stays MIT OR Apache-2.0.
 license = "GPL-2.0-or-later"
 authors = ["ADC Industries"]
-version = "0.4.10"
+version.workspace = true
 edition = "2024"
 # Never published to crates.io.
 publish = false
@@ -19,6 +19,7 @@ idn-common = { path = "../../core/idn-common" }
 # With `gpu`: "IDN Source (GPU)" takes a source on this machine's pictures on the GPU
 # (§E.27) and hands them to OBS's renderer there.
 idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["gpu"] }
+idn-web = { path = "../../core/idn-web" }
 # The GPU source's device and its textures shared with OBS (MIT OR Apache-2.0).
 wgpu = "30.0.1"
 # The IDN Output settings page's API.

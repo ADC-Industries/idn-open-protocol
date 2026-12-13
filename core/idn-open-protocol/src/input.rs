@@ -44,7 +44,6 @@ use crate::color::{AlphaMode, ColorConfig, planes_to_rgba_into};
 use crate::control::{self, parse_element};
 use crate::frame::{Frame, FrameError, Limits, kind, read_frame};
 use crate::hx;
-use crate::media::fowt_decode;
 use crate::quic::server::{Event as QEvent, MediaKind, Server};
 use crate::shq;
 use crate::transport::receiver::{self as trx, Endpoint, Sink};
@@ -112,6 +111,8 @@ struct Queue {
     q: Mutex<VecDeque<InputEvent>>,
     ready: Condvar,
     cap: usize,
+    /// [`InputConfig::keep_media`]: only decoded pictures are dropped, past `cap` of them.
+    keep: bool,
     stats: Mutex<InputStats>,
     /// An H.264/HEVC frame was dropped here: the worker must wait for a keyframe.
     hx_broken: AtomicBool,
@@ -173,9 +174,17 @@ impl Queue {
                 self.stats.lock_ok().events_dropped += 1;
             }
         }
-        if e.is_media()
-            && q.iter().filter(|x| x.is_media()).count() >= self.cap
-            && let Some(i) = q.iter().position(InputEvent::is_media)
+        // Kept for a file (`keep_media`): sound and compressed media are never dropped
+        // (sound dropped here put two receivers' files of one stream up to 96 ms apart,
+        // lab); only decoded pictures count, the oldest dropped past `cap` of them.
+        let counted: fn(&InputEvent) -> bool = if self.keep {
+            |x| matches!(x, InputEvent::Video(_))
+        } else {
+            InputEvent::is_media
+        };
+        if counted(&e)
+            && q.iter().filter(|x| counted(x)).count() >= self.cap
+            && let Some(i) = q.iter().position(counted)
         {
             let dropped = q.remove(i).unwrap();
             let mut n = 1;
@@ -313,6 +322,16 @@ const LINK_FAILURE_MEMORY: Duration = Duration::from_secs(600);
 /// hold a refused connection about 2 s before closing it (§E.8.5).
 const REFUSAL_WINDOW: Duration = Duration::from_secs(3);
 
+/// After a session's multicast groups could not be joined (the session ends: the sender
+/// sends its media there only), how long the next sessions ask for unicast instead.
+const MULTICAST_FAILED_PAUSE: Duration = Duration::from_secs(60);
+
+/// A control connection whose sent data (the input's reports and pings) stays
+/// unacknowledged this long is given up (Linux `TCP_USER_TIMEOUT`): keepalive sends no
+/// probes while data is in flight, so a source that vanished was noticed only when the
+/// send buffer filled. About the 6 s keepalive gives an idle connection.
+const CONTROL_USER_TIMEOUT: Duration = Duration::from_secs(6);
+
 /// One way of connecting to a sender, in the race of `connect_control`.
 enum Attempt {
     Link(io::Result<crate::link::LinkClient>),
@@ -369,6 +388,8 @@ struct AheadPicture {
     received: Instant,
     bytes: usize,
     b0: Option<u8>,
+    /// The session it came in (`media_epoch`): one of an ended session isn't handed over.
+    epoch: u64,
 }
 
 /// A decoded picture: `Err(())` where the decoder or the RGBA conversion panicked.
@@ -379,6 +400,10 @@ struct AheadDone {
     /// CPU time of the decode, every thread's ([`VideoIn::decode_cpu`]).
     cpu: Duration,
 }
+
+/// Spare sound buffers an input keeps at most: a few blocks of a source with many
+/// channels (the rest are freed; a block is 96 to 4800 samples a channel).
+const SOUND_POOL_KEEP: usize = 256;
 
 struct Worker {
     cfg: InputConfig,
@@ -433,6 +458,8 @@ struct Worker {
     secure_session: bool,
     /// When `secure.require` was last looked at for an unencrypted session.
     require_checked: Instant,
+    /// When an idle decoder was last polled for pictures ([`Worker::tick`]).
+    decoder_polled: Instant,
     squic_offered: bool,
     fallback_reported: bool,
     full_name: String,
@@ -473,6 +500,8 @@ struct Worker {
     dec_n: u64,
     /// The CPU time of the picture being handed over ([`VideoIn::decode_cpu`]).
     decode_cpu: Duration,
+    /// What decoded the picture being handed over ([`VideoIn::decoder`]).
+    next_decoder: &'static str,
     /// The picture being handed over, on the GPU ([`VideoIn::gpu`]).
     #[cfg(feature = "gpu")]
     next_gpu: Option<crate::gpu::GpuPicture>,
@@ -520,6 +549,9 @@ struct Worker {
     mc_seq: [crate::mcast::Sequencer<Frame>; crate::mcast::STREAMS],
     /// The open AAC decoder and its AudioSpecificConfig (§E.19.2).
     aac: Option<(Vec<u8>, Box<dyn crate::codec::AudioDecoder>)>,
+    /// The buffers of the sound handed on, used again: a block's go back when the program
+    /// drops it ([`AudioIn`]'s drop), so none is made per block.
+    sound_pool: crate::samples::SamplePool,
     /// The open video decoder, if compressed video is being decoded (§E.18.4).
     decoder: Option<(Codec, Box<dyn crate::codec::VideoDecoder>)>,
     /// The IDN link (§E.11), when [`Transport::Link`] is on.
@@ -545,8 +577,12 @@ struct Worker {
     link_late_seen: u64,
     /// A link attempt still running after TCP won the race.
     link_probe: Option<(SocketAddr, mpsc::Receiver<Attempt>)>,
-    /// `ndi_enabled_streams` for a link session (§E.11.5).
+    /// `ndi_enabled_streams` for a link session (§E.11.5), and without multicast.
     link_streams_xml: String,
+    link_streams_unicast_xml: String,
+    /// When joining a session's multicast groups last failed: sessions until
+    /// [`MULTICAST_FAILED_PAUSE`] after don't ask for multicast.
+    mc_failed: Option<Instant>,
     /// The audio channels this session's stream request asked for (§E.21.1): a change
     /// made before the sender's extensions were known is sent once they are.
     channels_requested: Option<Vec<u16>>,

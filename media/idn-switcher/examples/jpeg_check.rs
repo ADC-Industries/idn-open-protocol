@@ -21,9 +21,10 @@ fn main() {
         let c = Frame::solid(w / 8, h / 2, Ycc::from_rgb(r, g, b));
         f.paste(&c, i * w / 8, 0);
     }
+    let luma = f.y_mut();
     for y in h / 2..h {
         for x in 0..w {
-            f.y[y * w + x] = 16 + (x * 219 / w) as u8;
+            luma[y * w + x] = 16 + (x * 219 / w) as u8;
         }
     }
     std::fs::write(&path, f.jpeg(90)).unwrap();

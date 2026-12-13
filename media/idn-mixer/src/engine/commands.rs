@@ -119,11 +119,21 @@ impl Console {
                     if v.get("source").is_none() && v.get("delay").is_none() {
                         return Err("output: a source and/or a delay (ms)".into());
                     }
+                    // The source checked before the delay is set: a refused one changes
+                    // nothing (bug run 2026-12: the delay stayed, with an error).
+                    let src = match v.get("source") {
+                        Some(src) => {
+                            let src = src.as_str().ok_or("source: text")?;
+                            output_source_ok(src)?;
+                            Some(src)
+                        }
+                        None => None,
+                    };
                     if let Some(d) = v.get("delay") {
                         self.output_delay(o, d.as_f64().ok_or("delay: ms")?)?;
                     }
-                    match v.get("source") {
-                        Some(src) => self.patch_output(o, src.as_str().ok_or("source: text")?),
+                    match src {
+                        Some(src) => self.patch_output(o, src),
                         None => Ok(()),
                     }
                 }
@@ -425,18 +435,7 @@ impl Console {
     /// Sets desk output `o` (from 1) to carry `source` (`bus:J`, `pre:N`, `post:N`, `in:N`
     /// or `""`; §M.11).
     pub fn patch_output(&self, o: usize, source: &str) -> Result<(), String> {
-        let ok = source.is_empty()
-            || source.split_once(':').is_some_and(|(k, n)| {
-                matches!(
-                    k,
-                    "bus" | "pre" | "post" | "in" | "input" | "preeq" | "posteq"
-                ) && n.parse::<usize>().is_ok()
-            });
-        if !ok {
-            return Err(format!(
-                "source {source:?}: bus:J, input:N, preeq:N, posteq:N, pre:N, post:N, in:N or empty"
-            ));
-        }
+        output_source_ok(source)?;
         self.edit(false, |s| {
             let count = s.outputs.len();
             let slot = s
@@ -470,11 +469,13 @@ impl Console {
     /// `clock_device`, where null is the machine's rate and no transmitter.
     pub fn desk(&self, patch: &Value) -> Result<(), String> {
         let patch = &desk_without_nulls(patch);
-        // The desk's own output and its endpoints' (the full names receivers see,
-        // published or not): following them would be the desk following itself.
+        // The desk's own output, its IEM flow's and its endpoints' (the full names
+        // receivers see, published or not): following them would be the desk following
+        // itself (the IEM flow's was missing; bug run 2026-12).
         let own: Vec<String> = if patch.get("clock_device").is_some() {
             let desk = &self.shared.cfg.name;
             std::iter::once(self.shared.out.name().to_string())
+                .chain(std::iter::once(self.shared.iem.full_name(desk)))
                 .chain(
                     self.settings()
                         .endpoints
@@ -613,6 +614,24 @@ impl Console {
             *g = patched::<Dca>(g, patch)?;
             Ok(())
         })
+    }
+}
+
+/// A desk output's source as the output patch takes it, or why not.
+fn output_source_ok(source: &str) -> Result<(), String> {
+    let ok = source.is_empty()
+        || source.split_once(':').is_some_and(|(k, n)| {
+            matches!(
+                k,
+                "bus" | "pre" | "post" | "in" | "input" | "preeq" | "posteq"
+            ) && n.parse::<usize>().is_ok()
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "source {source:?}: bus:J, input:N, preeq:N, posteq:N, pre:N, post:N, in:N or empty"
+        ))
     }
 }
 

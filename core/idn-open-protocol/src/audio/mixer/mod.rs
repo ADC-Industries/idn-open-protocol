@@ -38,6 +38,11 @@ pub struct LaneConfig {
     /// program), where that one step showed as a jump in its stamps and a gap ~7 s after
     /// every cut (lab 467-B).
     pub keep_start_level: bool,
+    /// Adapting: a delay held on top of the level the path needs, ms (a switcher's
+    /// program-sound delay on its routed sound). Held at a set latency of its buffer
+    /// plus the delay instead, the delay added only the difference to what the lane had
+    /// adapted to: 80 ms asked gave 51–60 (lab round 2026-12).
+    pub extra_ms: u32,
 }
 
 impl Default for LaneConfig {
@@ -48,6 +53,7 @@ impl Default for LaneConfig {
             adaptive: false,
             min_ms: 2,
             keep_start_level: false,
+            extra_ms: 0,
         }
     }
 }
@@ -125,10 +131,17 @@ pub struct LaneStats {
     /// Why passing through last ended: `pause`, `jump`, `drift` (two fixes within 5
     /// minutes) or `measure` (site time came or went); empty if it never has.
     pub through_ended: &'static str,
+    /// No block has come from the source for over 2 s ([`Lane::stats`]): what the lane
+    /// last said of its lock is no longer news (lab round 2026-12: a stopped source's
+    /// lane still read `locked`).
+    pub source_stopped: bool,
     /// By time: steps of more than 5 ms put right at once (a cut, or silence put in).
     pub jumps: u64,
     /// The last of them, ms: + late (cut), − early (silence put in).
     pub last_jump_ms: f64,
+    /// What the lane cost: the time it spent taking blocks in (correcting or passing
+    /// through) and handing its sound to the consumer ([`LaneCost`]).
+    pub cost: LaneCost,
 }
 
 impl LaneStats {
@@ -151,6 +164,111 @@ impl LaneStats {
         } else {
             format!("filtering ({})", s.join(", "))
         }
+    }
+
+    /// Whether the lane is locked to its source, for a page to show ([`LaneLock`]).
+    pub fn lock_state(&self) -> LaneLock {
+        LaneLock {
+            through: self.through,
+            fixed_ms: self.through_fixed_ms,
+            ppm: if self.calm_drift_ppm != 0.0 {
+                self.calm_drift_ppm
+            } else {
+                self.correction_ppm
+            },
+            ended: LaneLock::ended_name(self.through_ended),
+            stopped: self.source_stopped,
+        }
+    }
+}
+
+/// Whether a lane is locked to its source, as a page shows it beside the source (the
+/// desk's inputs, the Node's routes): its facts and the same plain words everywhere.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LaneLock {
+    /// The samples pass through untouched ([`LaneStats::through`]).
+    pub through: bool,
+    /// While they do: the ms cut or put in to hold the lateness
+    /// ([`LaneStats::through_fixed_ms`]).
+    pub fixed_ms: f64,
+    /// Otherwise: the drift corrected, ppm (the drift measured over the last steady
+    /// stretch when known, else the correction in use).
+    pub ppm: f64,
+    /// Why passing through last ended ([`LaneStats::through_ended`]; "" if it never has).
+    pub ended: &'static str,
+    /// No sound has come from the source for over 2 s ([`LaneStats::source_stopped`]):
+    /// neither locked nor correcting.
+    pub stopped: bool,
+}
+
+impl LaneLock {
+    /// One of the reasons [`LaneStats::through_ended`] names (`pause`, `jump`, `drift`,
+    /// `measure`), as that `'static` name; "" for anything else.
+    pub fn ended_name(s: &str) -> &'static str {
+        match s {
+            "pause" => "pause",
+            "jump" => "jump",
+            "drift" => "drift",
+            "measure" => "measure",
+            _ => "",
+        }
+    }
+
+    /// The short state: `no sound` (the source stopped), `locked`, or `correcting N ppm`.
+    pub fn state(&self) -> String {
+        if self.stopped {
+            return "no sound".to_owned();
+        }
+        if self.through {
+            return "locked".to_owned();
+        }
+        // One decimal under 10 ppm, whole above (and never "-0.0").
+        let p = if self.ppm.abs() < 10.0 {
+            (self.ppm * 10.0).round() / 10.0
+        } else {
+            self.ppm.round()
+        };
+        let p = if p == 0.0 { 0.0 } else { p };
+        if p.abs() < 10.0 {
+            format!("correcting {p:.1} ppm")
+        } else {
+            format!("correcting {p:.0} ppm")
+        }
+    }
+
+    /// The state in a few more words (a tooltip).
+    pub fn detail(&self) -> String {
+        if self.stopped {
+            return "nothing has come from the source for over 2 s".to_owned();
+        }
+        if self.through {
+            format!("passing through untouched; {:.0} ms adjusted", self.fixed_ms)
+        } else {
+            "resampled to follow the source's clock".to_owned()
+        }
+    }
+
+    /// Why passing through last stopped, in words (kept while it is locked again); ""
+    /// if it never has.
+    pub fn why_stopped(&self) -> &'static str {
+        match self.ended {
+            "pause" => "the source paused",
+            "jump" => "a jump in time",
+            "drift" => "the clocks drifted",
+            "measure" => "the site clock came or went",
+            _ => "",
+        }
+    }
+
+    /// As JSON for a page: `{"state", "detail", "why_stopped"}` (`why_stopped` null if it
+    /// never stopped).
+    pub fn json(&self) -> serde_json::Value {
+        let why = self.why_stopped();
+        serde_json::json!({
+            "state": self.state(),
+            "detail": self.detail(),
+            "why_stopped": (!why.is_empty()).then_some(why),
+        })
     }
 }
 
@@ -192,6 +310,8 @@ pub struct Mixer {
     /// Lanes may pass their samples through unresampled (`IDN_LANE_THROUGH`; on by
     /// default, `off` turns it off).
     through: bool,
+    /// The consumer takes its blocks on the site clock ([`Mixer::set_site_paced`]).
+    site_paced: Arc<AtomicBool>,
 }
 
 /// A lane's sound waiting to play: device-rate frames of `cols.len()` samples, column `k`
@@ -317,6 +437,8 @@ struct Shared {
     cb_mono: Arc<AtomicI64>,
     out_delay_ns: Arc<AtomicI64>,
     through: bool,
+    /// The mixer's: its consumer takes blocks on the site clock.
+    site_paced: Arc<AtomicBool>,
     /// Its [`Lane`] dropped: what was left of its sound fades out and plays, then the
     /// mixer lets it go.
     ending: AtomicBool,
@@ -328,6 +450,8 @@ struct Shared {
     /// heard when it will be, not as soon as the little it holds yet.
     start_ns: AtomicI64,
     pushed_mono: AtomicI64,
+    /// What it cost so far (see [`CostMeter`]).
+    cost: CostMeter,
 }
 
 /// One source on a [`Mixer`], from [`Mixer::lane`]: its own buffer and drift servo, its
@@ -369,6 +493,8 @@ struct Inner {
     margin_floor: f64,
     /// Playing by time: the last block came with a site time on our grandmaster.
     timed: bool,
+    /// And its sender said its blocks were cut by that clock (`paced="site"`).
+    paced: bool,
     /// By time, not started: since when every block has come older than the target can
     /// play (the source's sound is that old when it gets here), and the least of those
     /// ages past the target, ms.
@@ -399,6 +525,8 @@ struct Inner {
     /// The block's channels mapped onto the device's, kept between pushes (no buffers
     /// allocated per block).
     mapped: Vec<Vec<f32>>,
+    /// The push's lists of channels and columns, kept between pushes.
+    scratch: PushScratch,
     /// A lower latency was asked for: its surplus is cut at once.
     cut_asked: bool,
     /// Whether the samples may pass through, and holding them while they do.
@@ -436,12 +564,14 @@ struct Inner {
     measured: bool,
     /// The first settling's start guess and when: an underrun soon after it goes back
     /// there at once (the path needed more than its first seconds showed; growing a
-    /// little at a time from the settled level was a burst of underruns, lab 464(a)).
+    /// little at a time from the settled level was a burst of underruns, a lab check).
     settled_from: Option<(f64, Instant)>,
     /// When this lane last published to its sync group, and what.
     published: (Option<Instant>, f64),
     /// The target the mixer's adapting lanes hold together (at least `auto_ms`).
     group_ms: f64,
+    /// The cost's smoothed figures ([`LaneCost::push_us_per_s`]).
+    cost_window: CostWindow,
 }
 
 /// Adapting: the need is the latest arrival of this many seconds (against the earliest
@@ -507,7 +637,17 @@ impl Mixer {
             cb_mono: Arc::new(AtomicI64::new(0)),
             out_delay_ns: Arc::new(AtomicI64::new(0)),
             through: idn_common::switches::on("IDN_LANE_THROUGH"),
+            site_paced: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Whether the consumer takes its blocks on the site clock (its pacer follows site
+    /// time; a network device's media clock): a lane by time whose source says it was
+    /// paced by it too (`paced="site"`, [`Lane::push_timed_paced`]) may then pass its
+    /// samples through at once, still proving it (spec/extensions/idn-clock.md §C.4).
+    /// Cheap: call it with every block.
+    pub fn set_site_paced(&self, on: bool) {
+        self.site_paced.store(on, Ordering::Relaxed);
     }
 
     /// What its adapting lanes need together (the largest of their needs, ms; the
@@ -622,11 +762,13 @@ impl Lane {
             cb_mono: device.cb_mono.clone(),
             out_delay_ns: device.out_delay_ns.clone(),
             through: device.through,
+            site_paced: device.site_paced.clone(),
             ending: AtomicBool::new(false),
             sync: device.sync.clone(),
             sync_id: LANE_IDS.fetch_add(1, Ordering::Relaxed),
             start_ns: AtomicI64::new(0),
             pushed_mono: AtomicI64::new(0),
+            cost: CostMeter::default(),
         });
         {
             let mut lanes = device.lanes.lock_ok();
@@ -656,6 +798,7 @@ impl Lane {
                 margin_at: None,
                 margin_floor: 0.0,
                 timed: false,
+                paced: false,
                 too_old: None,
                 age_floor: 0.0,
                 late_sum: 0.0,
@@ -668,6 +811,7 @@ impl Lane {
                 quiet_looked: None,
                 fresh_buf: Vec::new(),
                 mapped: Vec::new(),
+                scratch: PushScratch::default(),
                 cut_asked: false,
                 watch: Watch::new(),
                 fade_left: None,
@@ -686,6 +830,7 @@ impl Lane {
                 settled_from: None,
                 published: (None, 0.0),
                 group_ms: cfg.latency_ms as f64,
+                cost_window: CostWindow::default(),
             }),
             stats: Mutex::new(LaneStats {
                 device: name,
@@ -702,13 +847,13 @@ impl Lane {
     /// channels plays on, as (index into `channels`, device channel); a channel may play
     /// on several, channels not in the map aren't played, and device channels beyond the
     /// device's are ignored. Never blocks for long.
-    pub fn push(&self, sample_rate: u32, channels: &[Vec<f32>], map: &[(usize, u16)]) {
+    pub fn push<C: AsRef<[f32]>>(&self, sample_rate: u32, channels: &[C], map: &[(usize, u16)]) {
         self.push_inner(sample_rate, channels, Some(map));
     }
 
     /// Queues a block whose channels play one to one on the consumer's (a mono block on
     /// the first two): the one-source form.
-    pub fn push_all(&self, sample_rate: u32, channels: &[Vec<f32>]) {
+    pub fn push_all<C: AsRef<[f32]>>(&self, sample_rate: u32, channels: &[C]) {
         self.push_inner(sample_rate, channels, None);
     }
 
@@ -718,18 +863,36 @@ impl Lane {
     /// plays it by time (spec/extensions/idn-clock.md §C.4): each sample at its time plus
     /// the latency, so receivers with the same latency play together and sources line up;
     /// otherwise by buffer level, as without one.
-    pub fn push_timed(
+    pub fn push_timed<C: AsRef<[f32]>>(
         &self,
         sample_rate: u32,
-        channels: &[Vec<f32>],
+        channels: &[C],
         map: Option<&[(usize, u16)]>,
         site_ns: Option<Ns>,
     ) {
-        let mapping = crate::node::clock::status()
-            .filter(|c| c.usable())
-            .and_then(|c| c.mapping);
+        self.push_timed_paced(sample_rate, channels, map, site_ns, false);
+    }
+
+    /// [`push_timed`](Self::push_timed), `paced` saying the block's sender cut its blocks
+    /// by the site clock (`paced="site"` in its clock mark: [`site_stamp`]). On a consumer
+    /// paced by the site clock too ([`Mixer::set_site_paced`]), at the same rate, the
+    /// lane then passes its samples through as soon as it plays steadily within a
+    /// millisecond of its time, rather than after a measured calm; passing through is
+    /// still proven as ever, and once it ended for drift only the calm decides again.
+    pub fn push_timed_paced<C: AsRef<[f32]>>(
+        &self,
+        sample_rate: u32,
+        channels: &[C],
+        map: Option<&[(usize, u16)]>,
+        site_ns: Option<Ns>,
+        paced: bool,
+    ) {
+        // (The mapping alone: the whole status, strings and all, was copied for every
+        // block; bug run 2026-12.)
+        let mapping = crate::node::clock::usable_mapping();
         let mut inner = self.inner.lock_ok();
         let at = site_ns.zip(mapping);
+        inner.paced = paced && at.is_some();
         let cfg = PushCfg::of(&self.cfg.lock_ok());
         push_inner(
             &self.shared,
@@ -743,8 +906,14 @@ impl Lane {
         );
     }
 
-    fn push_inner(&self, sample_rate: u32, channels: &[Vec<f32>], map: Option<&[(usize, u16)]>) {
+    fn push_inner<C: AsRef<[f32]>>(
+        &self,
+        sample_rate: u32,
+        channels: &[C],
+        map: Option<&[(usize, u16)]>,
+    ) {
         let mut inner = self.inner.lock_ok();
+        inner.paced = false;
         let cfg = PushCfg::of(&self.cfg.lock_ok());
         push_inner(
             &self.shared,
@@ -761,6 +930,12 @@ impl Lane {
     /// The latency asked for now, in ms ([`LaneConfig::latency_ms`]).
     pub fn latency_ms(&self) -> u32 {
         self.cfg.lock_ok().latency_ms
+    }
+
+    /// [`stats`](Self::stats)' `target_ms` alone, nothing copied: a router's callback asks
+    /// it of every lane each block (bug run 2026-12).
+    pub fn target_ms(&self) -> u32 {
+        self.stats.lock_ok().target_ms
     }
 
     /// Follows the latency set for its receiver by the site (§A.12): `Some`, held at that
@@ -833,7 +1008,7 @@ impl Lane {
         // `inner`, then `cfg`.)
         let old = if was_adaptive {
             let i = self.inner.lock_ok();
-            i.group_ms.max(i.auto_ms).round() as u32
+            i.group_ms.max(i.auto_ms).round() as u32 + self.own.extra_ms
         } else {
             old
         };
@@ -931,6 +1106,13 @@ impl Lane {
         s.underruns = self.shared.jitter_underruns.load(Ordering::Relaxed);
         s.errors = self.device.errors.load(Ordering::Relaxed);
         s.device_block = self.device.block.load(Ordering::Relaxed);
+        let pushed = self.shared.pushed_mono.load(Ordering::Relaxed);
+        s.source_stopped = pushed != 0 && crate::ptp::mono_ns() - pushed > 2_000_000_000;
+        // (The totals from the lane's counters; the smoothed figures as the pushing side
+        // last wrote them.)
+        self.shared
+            .cost
+            .totals_into(&mut s.cost, self.shared.dev_rate);
         s
     }
 }
@@ -968,9 +1150,26 @@ impl Drop for Lane {
 /// 1970, UTC) as site time, when its metadata says it was taken on the grandmaster this
 /// machine follows (`<x_idn_clock gm>`, idn-clock.md §C.3); else `None`.
 pub fn site_time(timestamp: i64, metadata: Option<&str>) -> Option<Ns> {
-    let gm = crate::ext::parse_clock_metadata(metadata)?;
-    (crate::node::clock::grandmaster()? == gm)
-        .then(|| timestamp as Ns * 100 + crate::ptp::UTC_OFFSET_S as Ns * 1_000_000_000)
+    site_stamp(timestamp, metadata).0
+}
+
+/// Whether a received block's sender cut its blocks by the site clock this machine
+/// follows: its clock mark names our grandmaster and says `paced="site"`
+/// (idn-clock.md §C.3). For [`Lane::push_timed_paced`].
+pub fn site_paced(metadata: Option<&str>) -> bool {
+    crate::node::clock::our_clock_mark(metadata) == Some(true)
+}
+
+/// [`site_time`] and [`site_paced`] in one look at the metadata (it may take an XML
+/// parse, once a block): for [`Lane::push_timed_paced`].
+pub fn site_stamp(timestamp: i64, metadata: Option<&str>) -> (Option<Ns>, bool) {
+    match crate::node::clock::our_clock_mark(metadata) {
+        Some(paced) => (
+            Some(timestamp as Ns * 100 + crate::ptp::UTC_OFFSET_S as Ns * 1_000_000_000),
+            paced,
+        ),
+        None => (None, false),
+    }
 }
 
 /// Where the lanes' sound is summed: interleaved frames of the mixer's channels (a sound
@@ -1015,23 +1214,58 @@ impl Mix<'_> {
     }
 }
 
+thread_local! {
+    /// The moment the block this thread is making was due ([`block_due`]; 0: not said).
+    static BLOCK_DUE: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// For a consumer that takes blocks from several mixers by a clock of its own (a
+/// switcher's frame clock): the moment the block this thread is now making was due
+/// ([`crate::ptp::mono_ns`]), counted by every [`Mixer::fill`] on this thread from here
+/// on as the moment it was taken, until said again (`None`: the call's own moment, as a
+/// card's callback). See [`Mixer::fill_planar_at`].
+pub fn block_due(due: Option<i64>) {
+    BLOCK_DUE.with(|d| d.set(due.unwrap_or(0)));
+}
+
+/// The moment this thread's block was due as [`block_due`] said it (`None`: not said).
+pub fn block_due_said() -> Option<i64> {
+    Some(BLOCK_DUE.with(std::cell::Cell::get)).filter(|&d| d > 0)
+}
+
 impl Mixer {
     /// The consumer's next block: `out` (interleaved, the mixer's channels) is filled with
     /// the lanes' sound, summed; silence where none plays. Call it at the consumer's pace
     /// (a sound card's callback, a timer at the consumer's rate).
     pub fn fill(&self, out: &mut [f32]) {
-        self.fill_mix(Mix::Interleaved(out));
+        self.fill_mix(Mix::Interleaved(out), None);
     }
 
     /// As [`fill`](Self::fill), into one buffer per channel (`out[c]`, each the block's
     /// length): for a consumer that works per channel, summed straight into its buffers.
     pub fn fill_planar(&self, out: &mut [Vec<f32>]) {
-        self.fill_mix(Mix::Planar(out));
+        self.fill_mix(Mix::Planar(out), None);
     }
 
-    fn fill_mix(&self, mut out: Mix<'_>) {
+    /// As [`fill_planar`](Self::fill_planar), for a consumer that takes its blocks by a
+    /// clock of its own (a desk's block clock, not a card's callback): `due` is the
+    /// moment this block was due ([`crate::ptp::mono_ns`]), not the moment the call came.
+    /// The lanes by site time measure their lateness against it: measured against the
+    /// call, every late start of the consumer's thread read as the sound's lateness
+    /// moving (lab round 2026-12: two desks on one machine and one site clock never
+    /// stayed locked; a millisecond of scheduling read as a millisecond of drift).
+    pub fn fill_planar_at(&self, out: &mut [Vec<f32>], due: i64) {
+        self.fill_mix(Mix::Planar(out), Some(due));
+    }
+
+    fn fill_mix(&self, mut out: Mix<'_>, due: Option<i64>) {
         let frames = out.frames(self.dev_ch);
-        self.cb_mono.store(crate::ptp::mono_ns(), Ordering::Relaxed);
+        self.cb_mono.store(
+            due.filter(|&d| d > 0)
+                .or_else(block_due_said)
+                .unwrap_or_else(crate::ptp::mono_ns),
+            Ordering::Relaxed,
+        );
         self.frames_out.fetch_add(frames as u64, Ordering::Relaxed);
         let now_ms = (crate::ptp::mono_ns() / 1_000_000).max(0) as u64;
         let at = self.window_at.load(Ordering::Relaxed);
@@ -1052,8 +1286,16 @@ impl Mixer {
         if cb.0 != self.lanes_gen.load(Ordering::Acquire) {
             self.copy_lanes(&mut cb);
         }
+        // Each lane's time ([`LaneCost`]): the clock read once before the lanes and once
+        // after each that played, so one read more than the lanes, not two each. (A lane
+        // not playing only looks at a flag; that look is counted to the next that plays.)
+        let mut t = crate::ptp::mono_ns();
         for lane in cb.1.iter() {
-            lane.take_into(&mut out);
+            if lane.take_into(&mut out) {
+                let t1 = crate::ptp::mono_ns();
+                lane.cost.pulled((t1 - t).max(0) as u64, frames as u64);
+                t = t1;
+            }
         }
         // Lanes dropped while playing, once what was left of them has played (when the
         // list and their rings are free: else at a later block).
@@ -1094,15 +1336,16 @@ impl Shared {
     /// Adds this lane's next block to `mix`: nothing when it isn't ready, and when it
     /// runs dry, what is left faded out. Never waits for the pushing side: with the ring
     /// held there, the block copied last time plays (see [`Spare`]); only without one
-    /// (the first block, a larger block than the last) does it wait.
-    fn take_into(&self, mix: &mut Mix<'_>) {
+    /// (the first block, a larger block than the last) does it wait. Gives whether it
+    /// played (false when it isn't ready, or for an empty block): what its cost counts.
+    fn take_into(&self, mix: &mut Mix<'_>) -> bool {
         if !self.ready.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
         let dev_ch = self.dev_ch.max(1);
         let want = mix.frames(dev_ch);
         if want == 0 {
-            return;
+            return false;
         }
         // (The consumer's alone.)
         let mut spare = self.spare.lock_ok();
@@ -1118,7 +1361,7 @@ impl Shared {
                     sp.played_last.clear();
                     sp.played_last.extend_from_slice(&part[(want - 1) * w..]);
                     sp.owed += want;
-                    return;
+                    return true;
                 }
                 // No copy to play (its first block since it started, the copy used up, or
                 // short of a block that grew): waited for, as before. (Its first block
@@ -1206,16 +1449,21 @@ impl Shared {
         let na = a.len().min(n);
         sp.data.extend_from_slice(&a[..na]);
         sp.data.extend_from_slice(&b[..n - na]);
+        true
     }
 
-    /// The callback as a lone lane sees it (tests).
+    /// The callback as a lone lane sees it (tests), its cost counted as the mixer's is.
     #[cfg(test)]
     fn fill(&self, data: &mut [f32]) {
-        self.block
-            .fetch_max((data.len() / self.dev_ch.max(1)) as u32, Ordering::Relaxed);
+        let frames = data.len() / self.dev_ch.max(1);
+        self.block.fetch_max(frames as u32, Ordering::Relaxed);
         self.cb_mono.store(crate::ptp::mono_ns(), Ordering::Relaxed);
         data.fill(0.0);
-        self.take_into(&mut Mix::Interleaved(data));
+        let t = crate::ptp::mono_ns();
+        if self.take_into(&mut Mix::Interleaved(data)) {
+            self.cost
+                .pulled((crate::ptp::mono_ns() - t).max(0) as u64, frames as u64);
+        }
     }
 }
 
@@ -1270,8 +1518,11 @@ fn add_frames(
     }
 }
 
+mod cost;
 mod sync_group;
 mod watch;
+pub use cost::LaneCost;
+use cost::{CostMeter, CostWindow};
 pub(crate) use sync_group::*;
 use watch::*;
 

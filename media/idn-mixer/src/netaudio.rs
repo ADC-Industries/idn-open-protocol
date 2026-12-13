@@ -144,7 +144,7 @@ impl NetAudio {
         }
         if self.rings.is_none() {
             // Looked for five times a second (once a second added up to a second to the
-            // device's return: sound back 3.15 s after its start, lab 515(e)); a small
+            // device's return: sound back 3.15 s after its start, a lab check); a small
             // file read while there is none.
             if self
                 .looked

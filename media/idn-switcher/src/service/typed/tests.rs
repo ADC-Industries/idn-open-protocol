@@ -141,13 +141,17 @@ fn samples() -> Vec<(&'static str, Value)> {
         ),
         ("multiview", json!({"output": true})),
         ("publish_program", json!({"on": false})),
+        ("clock", json!({"follow": "own", "frame_sync": false})),
         (
             "compositor_chroma",
             json!({"setting": "420", "graphics_422": true, "hold_s": 2.5}),
         ),
         ("remove_input", json!({"id": 9})),
         ("rename_input", json!({"id": "Cam 1", "label": "Camera 1"})),
-        ("audio_offset", json!({"id": 1, "ms": 40})),
+        (
+            "input_delay",
+            json!({"id": 1, "picture_ms": 40, "sound_ms": -20}),
+        ),
         ("preview", json!({"id": "Camera 2"})),
         ("program", json!({"id": 1})),
         ("cut", json!({})),
@@ -295,6 +299,48 @@ fn typed_values_give_the_dispatchers_json() {
     );
     assert!(Command::parse("no_such", &json!({})).is_err());
     assert!(Command::parse("program", &json!({})).is_err());
+}
+
+/// The keys `stream_add` refuses others than are the typed command's (lab: `width` and
+/// `height` were skipped, the program's size streamed).
+#[test]
+fn stream_add_takes_its_typed_keys_and_no_others() {
+    use crate::service::parsing::{STREAM_ADD_FIELDS, STREAM_ADD_HINTS, known_fields};
+    let c = Command::StreamAdd {
+        url: Some("rtmp://live/app/key".into()),
+        file: Some("a.mp4".into()),
+        tracks: Some(vec![1]),
+        via: Some("192.168.1.2".into()),
+        backup: Some("rtmp://b/app/key".into()),
+        backup_via: Some("192.168.1.2".into()),
+        record: Some("b.mp4".into()),
+        name: Some("n".into()),
+        mix: Some(1),
+        size: Some("1280x720".into()),
+        codec: Some("h264".into()),
+        video_mbps: Some(6.0),
+        split_s: Some(600),
+        split_mb: Some(100),
+        adaptive: Some(true),
+        floor_mbps: Some(2.0),
+    };
+    let body = c.body();
+    let typed: BTreeSet<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+    let listed: BTreeSet<&str> = STREAM_ADD_FIELDS.iter().copied().collect();
+    assert_eq!(typed, listed, "STREAM_ADD_FIELDS and Command::StreamAdd");
+    let check = |v: Value| known_fields("stream_add", &v, STREAM_ADD_FIELDS, STREAM_ADD_HINTS);
+    assert_eq!(check(body.clone()), Ok(()));
+    assert_eq!(check(json!(null)), Ok(()));
+    assert_eq!(
+        check(json!({"file": "a.mp4", "height": 720})),
+        Err("unknown field `height`: give the picture size as \"size\": \"1280x720\"".into())
+    );
+    assert_eq!(
+        check(json!({"file": "a.mp4", "width": 1280})),
+        Err("unknown field `width`: give the picture size as \"size\": \"1280x720\"".into())
+    );
+    let e = check(json!({"url": "srt://x", "colour": "red"})).unwrap_err();
+    assert!(e.starts_with("unknown field `colour`: stream_add takes url, file,"), "{e}");
 }
 
 #[test]

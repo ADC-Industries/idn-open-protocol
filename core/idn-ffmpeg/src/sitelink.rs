@@ -56,6 +56,13 @@ const HANDOFF_WAIT: Duration = Duration::from_secs(5);
 
 /// Bit rate reserved for a stream before its picture size is known (1080p).
 const FIRST_RESERVE: u64 = 8_000_000;
+/// How often a source that never opens the link's encoder (sound alone, NDI|HX as it
+/// came) has its reservation set to what it sent.
+const RESERVE_EVERY: Duration = Duration::from_secs(2);
+/// Such a source's reservation: what it sent, this many percent (its peaks)…
+const CARRIED_HEADROOM_PCT: u64 = 125;
+/// …and at least this, bits a second.
+const MIN_CARRIED: u64 = 250_000;
 /// The lowest bit rate a video stream is given when the link is nearly full.
 const MIN_VIDEO: u64 = 1_500_000;
 /// The least a picture is encoded at, however full the link, bits a second (scaled by
@@ -91,6 +98,12 @@ pub struct LinkSettings {
     /// this many Mbit/s; else, or when no path can be made, the link's copy. `None`: never
     /// (the main site's end; `idn link connect --direct off`).
     pub direct_mbps: Option<f64>,
+    /// mDNS as well as `discovery_server`: this side's sources are found on both, and the
+    /// far side's announced on both. A remote end whose server is its own campus server
+    /// sets it: its machine's programs, with no server of their own, announce and look on
+    /// mDNS, so a sender there was never offered and the main site's sources were found
+    /// only on the campus server (a lab check).
+    pub mdns_too: bool,
 }
 
 /// How a source's sound crosses the link (X.12.8).
@@ -137,7 +150,21 @@ impl LinkSettings {
             mbps_1080p: 8.0,
             sound: SoundCoding::Auto,
             direct_mbps: None,
+            mdns_too: false,
         }
+    }
+
+    /// Where this side's sources are looked for: the Discovery Server (else mDNS), and
+    /// mDNS too with `mdns_too`.
+    fn browser_configs(&self) -> Vec<BrowserConfig> {
+        let mut v = vec![BrowserConfig {
+            interface: None,
+            discovery_server: self.discovery_server.clone(),
+        }];
+        if self.mdns_too && self.discovery_server.is_some() {
+            v.push(BrowserConfig::default());
+        }
+        v
     }
 }
 
@@ -308,11 +335,13 @@ impl RemoteLink {
         let campus = settings
             .campus_server
             .and_then(|port| campus_server(via, &token, port, &settings.secure, &stop));
-        // The campus's sources are found, and the main site's offered, on its server.
+        // The campus's sources are found, and the main site's offered, on its server; and
+        // on mDNS too, where this machine's own programs are (its Node gave no server).
         if let Some(c) = &campus
             && settings.discovery_server.is_none()
         {
             settings.discovery_server = Some(format!("127.0.0.1:{}", c.port()));
+            settings.mdns_too = true;
         }
         let current: Arc<Mutex<Option<Arc<Session>>>> = Default::default();
         let status = Arc::new(Mutex::new(LinkStatus {
@@ -583,8 +612,21 @@ impl Drop for Offer {
     }
 }
 
-/// A catalogue: each source's name → (its groups, its address).
-type Catalogue = HashMap<String, (Vec<String>, Option<String>)>;
+/// A catalogue: each source's name → what was found of it.
+type Catalogue = HashMap<String, Listed>;
+
+/// A source in this side's catalogue.
+#[derive(Debug, Clone, PartialEq)]
+struct Listed {
+    groups: Vec<String>,
+    /// Its address, for a direct path from the far end.
+    at: Option<String>,
+    /// Where it was found: this Discovery Server, or `None` for mDNS. The source is
+    /// received from the same place when the far end asks for it: a remote end looking
+    /// on its campus server and mDNS found its machine's own senders on mDNS only, and
+    /// looked for them on the campus server (a lab check).
+    server: Option<String>,
+}
 
 /// One connected link, the same at both ends.
 struct Session {
@@ -596,7 +638,7 @@ struct Session {
     subs: Mutex<HashMap<String, Sub>>,
     offers: Mutex<HashMap<String, Offer>>,
     publishers: Mutex<HashMap<String, Publisher>>,
-    /// Our catalogue as last sent: name → (groups, the source's address).
+    /// Our catalogue as last sent.
     catalogue: Mutex<Catalogue>,
     received: AtomicU64,
     rates: Mutex<(Instant, u64, u64, f64, f64)>,
@@ -679,10 +721,17 @@ impl Session {
                 me.stop.store(true, Ordering::Relaxed);
             });
         }
-        let browser = idn_open_protocol::discovery::shared(BrowserConfig {
-            interface: None,
-            discovery_server: self.settings.discovery_server.clone(),
-        });
+        // Each with the Discovery Server it asks (`None`: mDNS). (One that can't start is
+        // left out: the others still list.)
+        let browsers: Vec<(Option<String>, Arc<Browser>)> = self
+            .settings
+            .browser_configs()
+            .into_iter()
+            .filter_map(|c| {
+                let server = c.discovery_server.clone();
+                idn_open_protocol::discovery::shared(c).ok().map(|b| (server, b))
+            })
+            .collect();
         let mut tick = 0u64;
         let why = loop {
             if let Some(why) = self.conn.closed() {
@@ -695,10 +744,8 @@ impl Session {
                 self.conn.close("revoked");
                 break format!("{} is revoked", self.conn.peer_name);
             }
-            if tick.is_multiple_of(4)
-                && let Ok(b) = &browser
-            {
-                self.send_catalogue(b);
+            if tick.is_multiple_of(4) && !browsers.is_empty() {
+                self.send_catalogue(&browsers);
             }
             self.use_offers();
             self.measure();

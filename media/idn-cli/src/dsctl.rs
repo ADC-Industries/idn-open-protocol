@@ -6,48 +6,19 @@ use idn_open_protocol::discovery::ds::{self, Role, Session, SourceChange, Source
 use idn_open_protocol::xml::Element;
 use std::time::{Duration, Instant};
 
-/// The scope words after `set KEY VALUE` / `unset KEY` as request attributes.
-fn scope_attrs(e: Element, words: &[&str]) -> Result<Element, String> {
-    Ok(match words {
-        [] => e,
-        ["device", fp] => e.with_attr("fp", fp),
-        ["output", name @ ..] if !name.is_empty() => e.with_attr("output", &name.join(" ")),
-        ["input", name @ ..] if !name.is_empty() => e.with_attr("input", &name.join(" ")),
-        _ => return Err("scope: nothing (site-wide), device FP, output NAME or input NAME".into()),
-    })
-}
-
-fn scope_text(s: &idn_open_protocol::trust::OptionScope) -> String {
-    use idn_open_protocol::trust::OptionScope::*;
-    match s {
-        Site => "site".into(),
-        Device(fp) => format!("device {fp}"),
-        Output(n) => format!("output {n:?}"),
-        Input(n) => format!("input {n:?}"),
-    }
-}
-
 pub fn main() -> std::io::Result<()> {
     idn_open_protocol::log::set_logger(idn_open_protocol::log::print_logger);
     let mut args = idn_open_protocol::cli::Args::new(
         "usage: idn dsctl --server HOST[:PORT] (sources | watch-sources | receivers | connect RECEIVER_ID SOURCE\n\
          \x20                                    | monitor RECEIVER_ID | status | properties) [--seconds N]\n\
-         \x20      idn dsctl --server HOST[:PORT] --trust-dir DIR [--passphrase P | env IDN_PASSPHRASE] [--admin-code C]\n\
-         \x20                                    (options | set KEY VALUE [device FP | output NAME | input NAME]\n\
-         \x20                                    | unset KEY [same scope])      (remote administration, admin role)\n\
          status: a live table of every advertising source and receiver, refreshed each second\n\
          properties: every property each one reports (the x-idn-… counters), after N s",
     );
     let (mut server, mut secs, mut pos) = (None::<String>, 10u64, Vec::new());
-    let (mut trust_dir, mut passphrase, mut admin_code) =
-        (None::<String>, None::<String>, None::<String>);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--server" => server = Some(args.value("--server")),
             "--seconds" => secs = args.value("--seconds"),
-            "--trust-dir" => trust_dir = Some(args.value("--trust-dir")),
-            "--passphrase" => passphrase = Some(args.value("--passphrase")),
-            "--admin-code" => admin_code = Some(args.value("--admin-code")),
             "-h" | "--help" => args.help(),
             s if !s.starts_with('-') => pos.push(s.to_owned()),
             s => args.fail(&format!("unexpected argument: {s}")),
@@ -67,91 +38,6 @@ pub fn main() -> std::io::Result<()> {
         )
     };
     let words: Vec<&str> = pos.iter().map(String::as_str).collect();
-    // Remote administration (§E.10.8, §E.20.5): as an enrolled device with the admin role.
-    if matches!(words.first(), Some(&"options" | &"set" | &"unset")) {
-        let Some(dir) = trust_dir else {
-            args.fail("options/set/unset need --trust-dir (an enrolled admin device)")
-        };
-        let req = match words.as_slice() {
-            ["options"] => Element::new("idn_admin").with_attr("op", "options"),
-            ["set", key, value, rest @ ..] => {
-                scope_attrs(Element::new("idn_admin").with_attr("op", "set"), rest)
-                    .unwrap_or_else(|e| args.fail(&e))
-                    .with_attr("key", key)
-                    .with_attr("value", value)
-            }
-            ["unset", key, rest @ ..] => {
-                scope_attrs(Element::new("idn_admin").with_attr("op", "unset"), rest)
-                    .unwrap_or_else(|e| args.fail(&e))
-                    .with_attr("key", key)
-            }
-            _ => args.fail("set KEY VALUE [scope] | unset KEY [scope] | options"),
-        };
-        let e = idn_open_protocol::trust::Enrollment::start(
-            idn_open_protocol::trust::EnrollmentConfig {
-                discovery_server: server.clone(),
-                state_dir: dir.into(),
-                name: format!("{} (dsctl)", idn_open_protocol::discovery::hostname()),
-                role: idn_open_protocol::trust::DeviceRole::App,
-                passphrase: passphrase
-                    .or_else(|| idn_common::switches::value("IDN_PASSPHRASE"))
-                    .filter(|p| !p.is_empty()),
-                admin_code,
-            },
-        )?;
-        let end = Instant::now() + Duration::from_secs(20);
-        loop {
-            match e.state() {
-                idn_open_protocol::trust::TrustState::Enrolled { connected: true } => break,
-                idn_open_protocol::trust::TrustState::Pending { code } => {
-                    eprintln!(
-                        "waiting for approval on the authority (code {})",
-                        idn_open_protocol::trust::show_code(&code)
-                    );
-                    std::thread::sleep(Duration::from_secs(2));
-                }
-                // Not taking joins: an admin code is given only once joined (§E.10.8).
-                idn_open_protocol::trust::TrustState::WaitingForPairing
-                    if Instant::now() >= end =>
-                {
-                    eprintln!(
-                        "idn-dsctl: the site isn't taking joins now: open the pairing window in the Site Manager's panel (then approve this device there), or give the site passphrase (--passphrase); an admin code is given once joined"
-                    );
-                    std::process::exit(1);
-                }
-                st if Instant::now() >= end => {
-                    eprintln!("idn-dsctl: not enrolled and connected after 20 s: {st:?}");
-                    std::process::exit(1);
-                }
-                _ => std::thread::sleep(Duration::from_millis(100)),
-            }
-        }
-        let r = e.admin(&req, Duration::from_secs(5))?;
-        if r.attr("ok") != Some("true") {
-            eprintln!(
-                "refused: {}",
-                r.attr("error")
-                    .unwrap_or("not an admin, or an unknown operation")
-            );
-            std::process::exit(1);
-        }
-        match words[0] {
-            "options" => {
-                let doc = r.children.iter().find(|c| c.name == "idn_options");
-                match doc.and_then(idn_open_protocol::trust::SiteOptions::from_element) {
-                    Some(o) => {
-                        println!("version {}", o.version);
-                        for (scope, k, v) in o.entries() {
-                            println!("  {}: {k} = {v}", scope_text(&scope));
-                        }
-                    }
-                    None => println!("no options set"),
-                }
-            }
-            _ => println!("ok, version {}", r.attr("version").unwrap_or("?")),
-        }
-        return Ok(());
-    }
     match words.as_slice() {
         ["sources"] => {
             for s in ds::query_sources(addr, t)? {

@@ -2,7 +2,9 @@
 //! those, in its order, each block saying which; the list changes mid-session; a receiver
 //! that doesn't ask gets every channel.
 
-use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, Publisher, PublisherConfig};
+use idn_open_protocol::api::{
+    AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig,
+};
 use idn_open_protocol::input::{AudioIn, Input, InputConfig, InputEvent};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,13 +48,7 @@ fn receivers_get_the_channels_they_ask_for() {
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 let channels = (0..4).map(|c| vec![level(c); 480]).collect();
-                let _ = out.send_audio(
-                    AudioBlock {
-                        sample_rate: 48000,
-                        channels,
-                    },
-                    None,
-                );
+                let _ = out.send_audio(AudioBlock::new(48000, channels), AudioOptions::default());
                 std::thread::sleep(Duration::from_millis(10));
             }
         })

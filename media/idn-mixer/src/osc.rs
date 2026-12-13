@@ -6,8 +6,10 @@
 //! setting's own type (an on/off setting takes 0/1, T/F or a float a button sends); a
 //! fader or send level also has `/travel` (0…1 of the panel's fader law). An address
 //! with no arguments is a query: the reply has every value under it. `/subscribe`
-//! (again within 10 s to stay) sends back each change made anywhere; `/subscribe
-//! "meters"` the meters as well, ten times a second. `/ch/N/preamp/gain`, `…/phantom`
+//! (again within 10 s to stay) sends back each change made anywhere (changes made faster
+//! than [`PUSH_EVERY`] go together); `/subscribe "meters"` the meters as well, ten times
+//! a second. Everything sent to one address, answers and pushes alike, is held to its
+//! budget ([`ANSWER_BYTES_PER_S`]). `/ch/N/preamp/gain`, `…/phantom`
 //! and `…/invert` are the X32 preamp behind channel N (§M.23.1: the `preamp` command, not
 //! a desk setting; `invert` is the X32 polarity, on the X32's own channel strip).
 //!
@@ -18,6 +20,7 @@ use crate::engine::Console;
 use crate::surface::{db_to_travel, travel_to_db};
 use idn_common::sync::LockOk as _;
 use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -348,7 +351,9 @@ pub fn command_for(msg: &Message, settings: &Value) -> Result<Option<(String, Va
             // A strip's patch may carry its plugin inserts: from the panel only (§M.16;
             // bug run 2026-12-02: `/cmd bus {"inserts": …}` loaded any plugin).
             if carries_inserts(&body) {
-                return Err(format!("/cmd {cmd}: plugin inserts from the desk's panel only"));
+                return Err(format!(
+                    "/cmd {cmd}: plugin inserts from the desk's panel only"
+                ));
             }
             return Ok(Some((cmd, body)));
         }
@@ -408,12 +413,15 @@ struct Subscriber {
     to: SocketAddr,
     until: Instant,
     meters: bool,
+    /// A new subscriber's: the desk it was sent whole (the settings and the preamps),
+    /// until the out thread takes it to count its first changes from.
+    welcome: Option<(Arc<Value>, Flat)>,
 }
 
 struct Shared {
     console: Arc<Console>,
     socket: UdpSocket,
-    /// The senders listened to; empty: any.
+    /// The senders listened to; empty: any on this network ([`listened_to`]).
     allow: Vec<IpAddr>,
     subscribers: Mutex<Vec<Subscriber>>,
     stop: AtomicBool,
@@ -427,8 +435,9 @@ struct Shared {
 /// Subscribers at most (each new one is sent the whole desk).
 const MAX_SUBSCRIBERS: usize = 16;
 
-/// Answers (to queries, subscriptions and errors) to one sender address: on average at
-/// most this many bytes a second. A query of `/` is answered with the whole desk, so
+/// What is sent to one address (answers to queries, subscriptions and errors, and the
+/// changes and meters pushed to a subscriber): on average at most this many bytes a
+/// second. A query of `/` is answered with the whole desk, so
 /// with no limit an 8-byte message from a forged address on this network made the desk
 /// send hundreds of kilobytes at it, again and again.
 pub const ANSWER_BYTES_PER_S: f64 = 256.0 * 1024.0;
@@ -441,7 +450,7 @@ const MAX_ANSWERED: usize = 1024;
 
 /// Each sender address's budget for answers: bytes left and when it was last counted.
 #[derive(Default)]
-struct Answered(std::collections::HashMap<IpAddr, (f64, Instant)>);
+struct Answered(HashMap<IpAddr, (f64, Instant)>);
 
 impl Answered {
     /// Whether `bytes` may be sent to `ip` now (counted when so). An answer is sent
@@ -469,6 +478,133 @@ impl Answered {
     }
 }
 
+/// The shortest time between two pushes of changes to subscribers, unless
+/// `IDN_OSC_PUSH_MS` says otherwise (10 to 1000 ms): changes made faster (a fader ride)
+/// go out together, the newest value of each.
+pub const PUSH_EVERY: Duration = Duration::from_millis(50);
+
+/// The push interval from `IDN_OSC_PUSH_MS`'s value (`None`: not set).
+fn push_every(set: Option<String>) -> Duration {
+    set.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.clamp(10, 1000)))
+        .unwrap_or(PUSH_EVERY)
+}
+
+/// Every value OSC can reach, by address.
+type Flat = HashMap<String, Value>;
+
+/// What `now` has that `before` hasn't, or has otherwise (by address).
+fn changes(before: &Flat, now: &Flat) -> Vec<(String, Value)> {
+    now.iter()
+        .filter(|(a, v)| before.get(*a) != Some(v))
+        .map(|(a, v)| (a.clone(), v.clone()))
+        .collect()
+}
+
+/// What the out thread keeps between rounds (code review). The settings are flattened
+/// again only when the desk's version moved; what changed waits for each subscriber in a
+/// list of its own, the newest value of each address, until it is sent: changes made
+/// faster than the push interval go together, and a push held back by the address's
+/// budget goes once the budget is back, nothing lost.
+#[derive(Default)]
+struct Pusher {
+    /// The settings as last flattened, and at which version; `None` while no one
+    /// subscribes (a new subscriber is sent everything when it subscribes).
+    flat: Option<(u64, Flat)>,
+    /// The X32 preamps as last read (not in the settings, nor in the desk's version).
+    preamps: Flat,
+    /// What each subscriber is still to be sent.
+    pending: HashMap<SocketAddr, BTreeMap<String, Value>>,
+    /// New subscribers and the desk each was sent whole, for the next round.
+    welcomes: Vec<(SocketAddr, Arc<Value>, Flat)>,
+}
+
+impl Pusher {
+    /// No one subscribes: nothing kept.
+    fn clear(&mut self) {
+        *self = Pusher::default();
+    }
+
+    /// `to` subscribed and was sent the desk whole, `settings` and `preamps`: the next
+    /// round sends it what changed since (the first round took the desk as it found it,
+    /// and a change made between the two went to no one; bug run 2026-12).
+    fn welcome(&mut self, to: SocketAddr, settings: Arc<Value>, preamps: Flat) {
+        self.welcomes.push((to, settings, preamps));
+    }
+
+    /// Takes the desk at `version` (`settings` read only if the version moved since last
+    /// time) and the preamps now, and lists what changed for each of `subs` (those no
+    /// longer subscribed are let go).
+    fn update(
+        &mut self,
+        subs: &[SocketAddr],
+        version: u64,
+        settings: impl FnOnce() -> Arc<Value>,
+        preamps: Flat,
+    ) {
+        self.pending.retain(|to, _| subs.contains(to));
+        let primed = self.flat.is_some();
+        let welcomes = std::mem::take(&mut self.welcomes);
+        let mut changed = Vec::new();
+        // (Read again for a new subscriber too: what it was sent is never newer than the
+        // desk read now.)
+        if !welcomes.is_empty() || self.flat.as_ref().is_none_or(|(v, _)| *v != version) {
+            let now: Flat = flatten(&settings()).into_iter().collect();
+            if let Some((_, before)) = &self.flat {
+                changed = changes(before, &now);
+            }
+            self.flat = Some((version, now));
+        }
+        if primed {
+            changed.extend(changes(&self.preamps, &preamps));
+        }
+        // Each new subscriber: what changed since the desk it was sent.
+        if let Some((_, now)) = &self.flat {
+            for (to, sent, sent_preamps) in welcomes {
+                if !subs.contains(&to) {
+                    continue;
+                }
+                let before: Flat = flatten(&sent).into_iter().collect();
+                let mut since = changes(&before, now);
+                since.extend(changes(&sent_preamps, &preamps));
+                if !since.is_empty() {
+                    self.pending.entry(to).or_default().extend(since);
+                }
+            }
+        }
+        self.preamps = preamps;
+        if changed.is_empty() {
+            return;
+        }
+        for to in subs {
+            self.pending
+                .entry(*to)
+                .or_default()
+                .extend(changed.iter().cloned());
+        }
+    }
+
+    /// Sends what waits, by `send` (false: not sent now, kept for the next round);
+    /// whether anything went.
+    fn flush(&mut self, mut send: impl FnMut(SocketAddr, &[Message]) -> bool) -> bool {
+        let mut sent = false;
+        for (to, list) in &mut self.pending {
+            if list.is_empty() {
+                continue;
+            }
+            let msgs: Vec<Message> = list
+                .iter()
+                .filter_map(|(a, v)| Some(Message::new(a.clone(), vec![arg_of(v)?])))
+                .collect();
+            if send(*to, &msgs) {
+                list.clear();
+                sent = true;
+            }
+        }
+        sent
+    }
+}
+
 /// A sender on this network: loopback, private, link-local (IPv4), unique-local or
 /// link-local (IPv6). With no allow list, only these are listened to: OSC has no
 /// password, and an answer to a forged address reflects at it.
@@ -484,24 +620,35 @@ fn on_lan(ip: IpAddr) -> bool {
     }
 }
 
-impl Shared {
-    fn send(&self, to: SocketAddr, msgs: &[Message]) {
-        for p in packets(msgs) {
-            let _ = self.socket.send_to(&p, to);
-        }
+/// Whether a sender is listened to: one of `allow` (`--osc-allow`), or with none, one on
+/// this network ([`on_lan`]).
+fn listened_to(allow: &[IpAddr], ip: IpAddr) -> bool {
+    if allow.is_empty() {
+        on_lan(ip)
+    } else {
+        allow.contains(&ip)
     }
+}
 
-    /// An answer to what `to` sent: within its address's budget (`ANSWER_BYTES_PER_S`),
-    /// or not sent.
-    fn answer(&self, to: SocketAddr, msgs: &[Message]) {
+impl Shared {
+    /// Messages to `to` within its address's budget (`ANSWER_BYTES_PER_S`): answers and
+    /// pushes to subscribers alike, so a subscription from a forged address can't make
+    /// the desk flood it either (code review). Whether they were sent.
+    fn send(&self, to: SocketAddr, msgs: &[Message], now: Instant) -> bool {
         let p = packets(msgs);
         let bytes = p.iter().map(Vec::len).sum();
-        if !self.answered.lock_ok().take(to.ip(), bytes, Instant::now()) {
-            return;
+        if !self.answered.lock_ok().take(to.ip(), bytes, now) {
+            return false;
         }
         for p in p {
             let _ = self.socket.send_to(&p, to);
         }
+        true
+    }
+
+    /// An answer to what `to` sent: within its address's budget, or not sent.
+    fn answer(&self, to: SocketAddr, msgs: &[Message]) {
+        self.send(to, msgs, Instant::now());
     }
 
     fn settings(&self) -> Arc<Value> {
@@ -532,24 +679,58 @@ impl Shared {
     fn handle(&self, msg: &Message, from: SocketAddr) {
         match msg.addr.as_str() {
             "/subscribe" => {
+                // Only from a sender listened to (as every message, checked where it is
+                // received; again here, as subscribing makes the desk send to it unasked).
+                if !listened_to(&self.allow, from.ip()) {
+                    return;
+                }
                 let meters = matches!(msg.args.first(), Some(Arg::Str(s)) if s == "meters");
                 let mut subs = self.subscribers.lock_ok();
                 let fresh = !subs.iter().any(|s| s.to == from);
                 if fresh && subs.len() >= MAX_SUBSCRIBERS {
                     return;
                 }
+                // A new subscriber gets everything, so it starts in step: the desk read
+                // with the list held, and listed with it, so the out thread's first
+                // changes for it count from what it was sent (bug run 2026-12). A renewal
+                // keeps one not taken yet.
+                let welcome = if fresh {
+                    let pre: Flat = self.console.preamp_osc().into_iter().collect();
+                    Some((self.settings(), pre))
+                } else {
+                    subs.iter_mut()
+                        .find(|s| s.to == from)
+                        .and_then(|s| s.welcome.take())
+                };
+                let all = welcome.as_ref().filter(|_| fresh).map(|(s, pre)| {
+                    let mut all = query("/", s);
+                    for (a, v) in pre {
+                        all.extend(arg_of(v).map(|x| Message::new(a.clone(), vec![x])));
+                    }
+                    all
+                });
                 subs.retain(|s| s.to != from);
                 subs.push(Subscriber {
                     to: from,
                     until: Instant::now() + SUBSCRIPTION,
                     meters,
+                    welcome,
                 });
                 drop(subs);
-                // A new subscriber gets everything, so it starts in step.
-                if fresh {
-                    let mut all = query("/", &self.settings());
-                    all.extend(self.preamps("/"));
-                    self.answer(from, &all);
+                if let Some(all) = all
+                    && !self.send(from, &all, Instant::now())
+                {
+                    // Not sent (its address's budget spent): the out thread sends it all,
+                    // as changes from nothing, once the budget is back (bug run 2026-12:
+                    // it was never sent, only later changes).
+                    if let Some(s) = self
+                        .subscribers
+                        .lock_ok()
+                        .iter_mut()
+                        .find(|s| s.to == from)
+                    {
+                        s.welcome = Some((Arc::new(Value::Null), Flat::new()));
+                    }
                 }
                 return;
             }
@@ -569,7 +750,7 @@ impl Shared {
             Ok(Some((cmd, _))) if cmd.is_empty() => {}
             Ok(Some((cmd, body))) => {
                 // Written in the audit as this sender's (§M.25).
-                let who = idn_open_protocol::web::Who::osc(from.ip());
+                let who = idn_web::Who::osc(from.ip());
                 let done = self.console.command_as(&who, &cmd, &body);
                 if let Err(e) = done {
                     // The control goes back to where the desk is.
@@ -614,6 +795,68 @@ fn meter_messages(m: &Value) -> Vec<Message> {
     ]
 }
 
+/// The out thread: each change, from anywhere, to the subscribers; the meters to those
+/// who asked. At most one push of changes each push interval ([`PUSH_EVERY`]); each
+/// within the subscriber's address's budget, as answers are ([`Pusher`]).
+fn push_loop(sh: &Shared) {
+    let every = push_every(idn_common::switches::value("IDN_OSC_PUSH_MS"));
+    let mut version = 0;
+    let mut pusher = Pusher::default();
+    let mut pushed_at: Option<Instant> = None;
+    let mut meters_at = Instant::now();
+    while !sh.stop.load(Ordering::Relaxed) {
+        version = sh.console.wait_change(version, Duration::from_millis(100));
+        // A change sooner than the push interval after the last push waits for it, with
+        // whatever else changes meanwhile.
+        if let Some(at) = pushed_at {
+            let wait = every.saturating_sub(at.elapsed());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+                version = sh.console.version();
+            }
+        }
+        let subs: Vec<(SocketAddr, bool)> = {
+            let mut s = sh.subscribers.lock_ok();
+            let now = Instant::now();
+            s.retain(|s| s.until > now);
+            // New subscribers: the desk each was sent, for its first changes.
+            for s in s.iter_mut() {
+                if let Some((settings, preamps)) = s.welcome.take() {
+                    pusher.welcome(s.to, settings, preamps);
+                }
+            }
+            s.iter().map(|s| (s.to, s.meters)).collect()
+        };
+        if subs.is_empty() {
+            pusher.clear();
+            pushed_at = None;
+            continue;
+        }
+        let to: Vec<SocketAddr> = subs.iter().map(|s| s.0).collect();
+        // (The preamps are read each round: an X32's own changes don't move the desk's
+        // version. None without an X32.)
+        pusher.update(
+            &to,
+            version,
+            || sh.settings(),
+            sh.console.preamp_osc().into_iter().collect(),
+        );
+        let now = Instant::now();
+        if pusher.flush(|to, msgs| sh.send(to, msgs, now)) {
+            pushed_at = Some(now);
+        }
+        if meters_at.elapsed() >= Duration::from_millis(100) {
+            meters_at = Instant::now();
+            if subs.iter().any(|s| s.1) {
+                let m = meter_messages(&sh.console.meters());
+                for (to, _) in subs.iter().filter(|s| s.1) {
+                    sh.send(*to, &m, meters_at);
+                }
+            }
+        }
+    }
+}
+
 /// OSC control on a UDP port; stopped when dropped.
 pub struct Osc {
     shared: Arc<Shared>,
@@ -651,11 +894,7 @@ impl Osc {
                         let Ok((n, from)) = sh.socket.recv_from(&mut buf) else {
                             continue;
                         };
-                        if if sh.allow.is_empty() {
-                            !on_lan(from.ip())
-                        } else {
-                            !sh.allow.contains(&from.ip())
-                        } {
+                        if !listened_to(&sh.allow, from.ip()) {
                             continue;
                         }
                         match decode(&buf[..n]) {
@@ -673,53 +912,7 @@ impl Osc {
             let sh = shared.clone();
             std::thread::Builder::new()
                 .name("idn-mixer-osc-out".into())
-                .spawn(move || {
-                    let mut version = 0;
-                    let mut last: Option<std::collections::HashMap<String, Value>> = None;
-                    let mut meters_at = Instant::now();
-                    while !sh.stop.load(Ordering::Relaxed) {
-                        version = sh.console.wait_change(version, Duration::from_millis(100));
-                        let subs: Vec<(SocketAddr, bool)> = {
-                            let mut s = sh.subscribers.lock_ok();
-                            let now = Instant::now();
-                            s.retain(|s| s.until > now);
-                            s.iter().map(|s| (s.to, s.meters)).collect()
-                        };
-                        if subs.is_empty() {
-                            last = None;
-                            continue;
-                        }
-                        let now: std::collections::HashMap<String, Value> = flatten(&sh.settings())
-                            .into_iter()
-                            .chain(sh.console.preamp_osc())
-                            .collect();
-                        if let Some(before) = &last {
-                            let mut changed: Vec<Message> = now
-                                .iter()
-                                .filter(|(a, v)| before.get(*a) != Some(v))
-                                .filter_map(|(a, v)| {
-                                    Some(Message::new(a.clone(), vec![arg_of(v)?]))
-                                })
-                                .collect();
-                            changed.sort_by(|a, b| a.addr.cmp(&b.addr));
-                            if !changed.is_empty() {
-                                for (to, _) in &subs {
-                                    sh.send(*to, &changed);
-                                }
-                            }
-                        }
-                        last = Some(now);
-                        if meters_at.elapsed() >= Duration::from_millis(100) {
-                            meters_at = Instant::now();
-                            if subs.iter().any(|s| s.1) {
-                                let m = meter_messages(&sh.console.meters());
-                                for (to, _) in subs.iter().filter(|s| s.1) {
-                                    sh.send(*to, &m);
-                                }
-                            }
-                        }
-                    }
-                })
+                .spawn(move || push_loop(&sh))
                 .map_err(|e| e.to_string())?
         };
         Ok(Osc {
@@ -757,8 +950,14 @@ mod tests {
         let ip: IpAddr = "192.168.1.20".parse().unwrap();
         let big = ANSWER_BURST as usize;
         assert!(a.take(ip, big, t), "the first answer goes whole");
-        assert!(!a.take(ip, 100, t), "then nothing until the budget comes back");
-        assert!(a.take("192.168.1.21".parse().unwrap(), 100, t), "its own budget");
+        assert!(
+            !a.take(ip, 100, t),
+            "then nothing until the budget comes back"
+        );
+        assert!(
+            a.take("192.168.1.21".parse().unwrap(), 100, t),
+            "its own budget"
+        );
         assert!(a.take(ip, 100, t + Duration::from_millis(10)));
         // Past the tracked addresses' limit, new ones wait for an old one to be whole.
         for i in 0..MAX_ANSWERED {
@@ -767,6 +966,130 @@ mod tests {
         }
         assert!(!a.take("10.9.9.9".parse().unwrap(), 1, t));
         assert!(a.take("10.9.9.9".parse().unwrap(), 1, t + Duration::from_secs(5)));
+    }
+
+    /// The settings are flattened only when the desk's version moved; fast
+    /// changes wait together, the newest value of each; a push held back (the address's
+    /// budget) is kept, not lost; one who left is let go.
+    #[test]
+    fn pushes_are_coalesced_and_kept_until_sent() {
+        let mut s = crate::desk::Settings::new(4);
+        let json = |s: &crate::desk::Settings| Arc::new(serde_json::to_value(s).unwrap());
+        let a: SocketAddr = "192.168.1.20:9000".parse().unwrap();
+        let b: SocketAddr = "192.168.1.21:9000".parse().unwrap();
+        let mut p = Pusher::default();
+        // The first round only takes the desk as it is (the subscriber has it all).
+        p.update(&[a, b], 1, || json(&s), Flat::new());
+        assert!(!p.flush(|_, _| panic!("nothing changed")));
+        // The same version: not flattened again.
+        p.update(&[a, b], 1, || panic!("flattened again"), Flat::new());
+        // Two quick changes to one fader, then one push with the newest.
+        s.channels[1].fader = -6.0;
+        p.update(&[a, b], 2, || json(&s), Flat::new());
+        s.channels[1].fader = -12.0;
+        p.update(&[a, b], 3, || json(&s), Flat::new());
+        let mut got: Vec<(SocketAddr, Vec<Message>)> = Vec::new();
+        // `b`'s budget is spent: its push waits.
+        assert!(p.flush(|to, msgs| {
+            got.push((to, msgs.to_vec()));
+            to == a
+        }));
+        let to_a = &got.iter().find(|g| g.0 == a).unwrap().1;
+        let faders: Vec<&Message> = to_a.iter().filter(|m| m.addr == "/ch/2/fader").collect();
+        assert_eq!(faders.len(), 1);
+        assert_eq!(faders[0].args, vec![Arg::Float(-12.0)]);
+        // Next round: only `b`'s, still there.
+        let mut again = Vec::new();
+        assert!(p.flush(|to, _| {
+            again.push(to);
+            true
+        }));
+        assert_eq!(again, vec![b]);
+        assert!(!p.flush(|_, _| panic!("all sent")));
+        // A preamp read from an X32 changes; `b` has left.
+        p.update(
+            &[a],
+            3,
+            || panic!("flattened again"),
+            Flat::from([("/ch/1/preamp/gain".to_owned(), json!(20.0))]),
+        );
+        let mut to = Vec::new();
+        p.flush(|t, msgs| {
+            to.push((t, msgs.len()));
+            true
+        });
+        assert_eq!(to, vec![(a, 1)]);
+        // No one left: nothing kept.
+        p.clear();
+        assert!(p.flat.is_none() && p.pending.is_empty());
+    }
+
+    /// The first subscriber's first push counts from the desk it was sent when it
+    /// subscribed: a mute made before the out thread's first look reaches it (bug run
+    /// 2026-12: that look took the desk as it found it, and the mute went to no one).
+    #[test]
+    fn a_change_just_after_the_first_subscription_is_pushed() {
+        let mut s = crate::desk::Settings::new(4);
+        let json = |s: &crate::desk::Settings| Arc::new(serde_json::to_value(s).unwrap());
+        let a: SocketAddr = "192.168.1.20:9000".parse().unwrap();
+        let mut p = Pusher::default();
+        // Sent the desk whole as it subscribes; then channel 4 muted.
+        let sent = json(&s);
+        let gain = |g: f64| Flat::from([("/ch/1/preamp/gain".to_owned(), json!(g))]);
+        s.channels[3].mute = true;
+        p.welcome(a, sent, gain(10.0));
+        p.update(&[a], 2, || json(&s), gain(20.0));
+        let mut got: Vec<Message> = Vec::new();
+        assert!(p.flush(|_, msgs| {
+            got.extend_from_slice(msgs);
+            true
+        }));
+        assert!(got.iter().any(|m| m.addr == "/ch/4/mute"), "{got:?}");
+        assert!(got.iter().any(|m| m.addr == "/ch/1/preamp/gain"), "{got:?}");
+        assert!(!got.iter().any(|m| m.addr == "/ch/3/mute"), "{got:?}");
+        // Nothing else changed: nothing more.
+        p.update(&[a], 2, || panic!("flattened again"), gain(20.0));
+        assert!(!p.flush(|_, _| panic!("nothing changed")));
+    }
+
+    /// A new subscriber its address's budget kept the desk from (welcomed with nothing
+    /// sent) is pushed the desk whole, kept until it goes (bug run 2026-12: it was never
+    /// sent, the values that don't change left at its defaults).
+    #[test]
+    fn a_desk_not_sent_on_subscribing_is_pushed_whole() {
+        let s = crate::desk::Settings::new(4);
+        let json = |s: &crate::desk::Settings| Arc::new(serde_json::to_value(s).unwrap());
+        let a: SocketAddr = "192.168.1.20:9000".parse().unwrap();
+        let mut p = Pusher::default();
+        p.welcome(a, Arc::new(Value::Null), Flat::new());
+        p.update(&[a], 1, || json(&s), Flat::new());
+        // The budget still spent: kept.
+        assert!(!p.flush(|_, _| false));
+        let mut got: Vec<Message> = Vec::new();
+        assert!(p.flush(|_, msgs| {
+            got.extend_from_slice(msgs);
+            true
+        }));
+        assert!(got.iter().any(|m| m.addr == "/ch/4/fader"), "{got:?}");
+        assert!(got.iter().any(|m| m.addr == "/ch/3/mute"), "{got:?}");
+    }
+
+    #[test]
+    fn the_push_interval_is_a_setting() {
+        assert_eq!(push_every(None), PUSH_EVERY);
+        assert_eq!(push_every(Some("20".into())), Duration::from_millis(20));
+        assert_eq!(push_every(Some("0".into())), Duration::from_millis(10));
+        assert_eq!(push_every(Some("junk".into())), PUSH_EVERY);
+    }
+
+    /// A subscription is taken only from a sender the desk listens to: the allow list,
+    /// else this network.
+    #[test]
+    fn who_is_listened_to() {
+        let lan: IpAddr = "192.168.1.20".parse().unwrap();
+        let far: IpAddr = "8.8.8.8".parse().unwrap();
+        assert!(listened_to(&[], lan) && !listened_to(&[], far));
+        assert!(listened_to(&[far], far) && !listened_to(&[far], lan));
     }
 
     #[test]
@@ -833,9 +1156,8 @@ mod tests {
         assert!(err("/ch/0/fader") && err("/nothing") && err("/ch/1/inserts") && err("/ch/1/eq"));
         assert!(err("/ch/1/mute/travel") && err("/desk/channels"));
         // `/cmd`: an operator's commands only (consistency round 2026-12-02).
-        let cmd_err = |c: &str| {
-            command_for(&Message::new("/cmd", vec![Arg::Str(c.into())]), &s).is_err()
-        };
+        let cmd_err =
+            |c: &str| command_for(&Message::new("/cmd", vec![Arg::Str(c.into())]), &s).is_err();
         for c in [
             "restart",
             "lock",
@@ -855,12 +1177,22 @@ mod tests {
         ] {
             assert!(cmd_err(c), "{c}");
         }
-        for c in ["channel", "snapshot_recall", "snapshot_save", "record_start", "record_stop", "send"] {
+        for c in [
+            "channel",
+            "snapshot_recall",
+            "snapshot_save",
+            "record_start",
+            "record_stop",
+            "send",
+        ] {
             assert!(!cmd_err(c), "{c}");
         }
         // A strip's patch never reaches its plugin inserts (bug run 2026-12-02).
         let with = |c: &str, b: &str| {
-            command_for(&Message::new("/cmd", vec![Arg::Str(c.into()), Arg::Str(b.into())]), &s)
+            command_for(
+                &Message::new("/cmd", vec![Arg::Str(c.into()), Arg::Str(b.into())]),
+                &s,
+            )
         };
         assert!(with("bus", r#"{"bus":"main","inserts":[]}"#).is_err());
         assert!(with("channels", r#"[{"n":1,"insert_point":"post"}]"#).is_err());

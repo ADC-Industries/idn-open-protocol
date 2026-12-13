@@ -116,7 +116,15 @@ pub fn kill_all(child: &mut std::process::Child) {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if let Ok(mut t) = Command::new("taskkill")
+        // By its full path: a bare name is looked for in the program's folder and the
+        // current one first, where anyone who can write there could put a `taskkill.exe`.
+        let system = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map_or_else(
+                || std::path::PathBuf::from(r"C:\Windows"),
+                std::path::PathBuf::from,
+            );
+        if let Ok(mut t) = Command::new(system.join("System32").join("taskkill.exe"))
             .args(["/T", "/F", "/PID", &child.id().to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

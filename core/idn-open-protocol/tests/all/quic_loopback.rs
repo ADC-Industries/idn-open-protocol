@@ -234,7 +234,12 @@ fn a_stream_from_an_earlier_session_ends_when_the_ids_are_renewed() {
             }
         };
         flush(&mut c);
-        go_rx.recv().unwrap(); // the ids are renewed
+        // The ids are renewed; or never (the loop below ended first): no wait for ever, the
+        // test fails on its assert, not by hanging (bug run 2026-12).
+        if go_rx.recv().is_err() {
+            c.close();
+            return;
+        }
         for i in 2..6 {
             c.send_message(v, &frame(i).encode());
         }
@@ -263,6 +268,8 @@ fn a_stream_from_an_earlier_session_ends_when_the_ids_are_renewed() {
             break;
         }
     }
+    drop(go_tx);
     sender.join().unwrap();
+    assert!(renewed, "the first message came and the ids were renewed");
     assert_eq!(got, [1], "nothing after the renewal");
 }

@@ -85,10 +85,12 @@ impl KeyMemory {
         Arc::new(KeyMemory {
             path: None,
             keys: Default::default(),
+            saved: Default::default(),
         })
     }
 
-    /// Remembered in `path` (lines of `fingerprint<TAB>peer name`).
+    /// Remembered in `path` (lines of `fingerprint<TAB>peer name`, the peer seen longest
+    /// ago first).
     pub fn with_file(path: PathBuf) -> Arc<Self> {
         // (One that can't be read is set aside and said, not saved over with none.)
         let text = idn_common::fsutil::load_saved(&path, |b| String::from_utf8(b.to_vec()).ok())
@@ -97,26 +99,46 @@ impl KeyMemory {
                 None
             })
             .unwrap_or_default();
-        let keys = text
-            .lines()
-            .filter_map(|l| {
-                let (fp, name) = l.split_once('\t')?;
-                Some((name.to_owned(), fp.to_owned()))
-            })
-            .collect();
+        let mut keys = Remembered::default();
+        for (fp, name) in text.lines().filter_map(|l| l.split_once('\t')) {
+            keys.seen += 1;
+            keys.by_name
+                .insert(name.to_owned(), (fp.to_owned(), keys.seen));
+        }
+        // (A file from before the bound: the oldest dropped at its next write.)
+        if Self::trim(&mut keys) {
+            keys.changes += 1;
+        }
         Arc::new(KeyMemory {
             path: Some(path),
-            keys: Mutex::new(keys),
+            keys: Arc::new(Mutex::new(keys)),
+            saved: Default::default(),
         })
     }
 
     /// Remembers `fingerprint` for `peer`. Returns true if a different key was
-    /// remembered for it: warn the user.
+    /// remembered for it: warn the user. Never waits for the disk: it is called on a
+    /// session's own thread as a receiver connects, and a write with its sync took over
+    /// a second on a busy disk (a machine recording), holding that receiver's start (found
+    /// 2026-12-10). The file is written behind it ([`KeyMemory::save_later`]). At most
+    /// 512 names are kept (`MAX_PEERS`): a new one drops the one seen longest ago.
     pub fn check(&self, peer: &str, fingerprint: &str) -> bool {
         let mut k = self.keys.lock_ok();
-        let before = k.insert(Self::key(peer), fingerprint.to_owned());
-        if before.as_deref() != Some(fingerprint) {
-            self.save(&k);
+        k.seen += 1;
+        let seen = k.seen;
+        let before = k
+            .by_name
+            .insert(Self::key(peer), (fingerprint.to_owned(), seen))
+            .map(|(f, _)| f);
+        let changed = before.as_deref() != Some(fingerprint);
+        if changed {
+            k.changes += 1;
+            Self::trim(&mut k);
+        }
+        let start = changed && self.claim_writer(&mut k);
+        drop(k);
+        if start {
+            self.save_later();
         }
         before.is_some_and(|b| b != fingerprint)
     }
@@ -124,8 +146,109 @@ impl KeyMemory {
     /// Forgets `peer`'s key (the operator accepted the change).
     pub fn forget(&self, peer: &str) {
         let mut k = self.keys.lock_ok();
-        if k.remove(&Self::key(peer)).is_some() {
-            self.save(&k);
+        let had = k.by_name.remove(&Self::key(peer)).is_some();
+        if had {
+            k.changes += 1;
+        }
+        let start = had && self.claim_writer(&mut k);
+        drop(k);
+        if start {
+            self.save_later();
+        }
+    }
+
+    /// Waits until the file holds the keys as they are now (a memory dropped does so
+    /// itself).
+    pub fn flush(&self) {
+        if let Some(p) = &self.path {
+            Self::save(p, &self.keys, &self.saved);
+        }
+    }
+
+    /// Drops the peers seen longest ago beyond [`MAX_PEERS`]. True if any was dropped.
+    fn trim(k: &mut Remembered) -> bool {
+        let mut dropped = false;
+        while k.by_name.len() > MAX_PEERS {
+            let Some(oldest) = k.by_name.iter().min_by_key(|e| e.1.1).map(|e| e.0.clone()) else {
+                break;
+            };
+            k.by_name.remove(&oldest);
+            dropped = true;
+        }
+        dropped
+    }
+
+    /// True if the caller is to start the writer: there is a file, and no writer is on
+    /// its way or writing (that one writes this change too).
+    fn claim_writer(&self, k: &mut Remembered) -> bool {
+        if self.path.is_none() || k.writing {
+            return false;
+        }
+        k.writing = true;
+        true
+    }
+
+    /// The file written on a thread of its own, the caller not waiting (one such thread
+    /// at a time: [`KeyMemory::claim_writer`]). Should the thread not start, written here.
+    fn save_later(&self) {
+        let Some(p) = &self.path else { return };
+        let (path, keys, saved) = (p.clone(), self.keys.clone(), self.saved.clone());
+        let started = std::thread::Builder::new()
+            .name("idn-link-keys".into())
+            .spawn(move || Self::write_behind(&path, &keys, &saved));
+        if started.is_err() {
+            Self::write_behind(p, &self.keys, &self.saved);
+        }
+    }
+
+    /// The writer: writes until the file holds the keys as they are. A change made while
+    /// it writes finds it on its way and leaves it to write that too, next: one writer at
+    /// a time, at most one more write pending, and the newest keys always end in the
+    /// file. A write that fails ends it (the next change tries again, the drop too).
+    fn write_behind(p: &Path, keys: &Mutex<Remembered>, saved: &Mutex<u64>) {
+        loop {
+            let ok = Self::save(p, keys, saved);
+            let n = *saved.lock_ok();
+            // (The flag dropped under the keys' lock: a change after this starts a writer.)
+            let mut k = keys.lock_ok();
+            if !ok || k.changes == n {
+                k.writing = false;
+                return;
+            }
+        }
+    }
+
+    /// Writes the keys as they are now, unless the file holds them already (a save that
+    /// waited behind another finds its change written). False if the write failed.
+    fn save(p: &Path, keys: &Mutex<Remembered>, saved: &Mutex<u64>) -> bool {
+        let mut saved = saved.lock_ok();
+        let (text, n) = {
+            let k = keys.lock_ok();
+            if k.changes == *saved {
+                return true;
+            }
+            // Oldest first, so that a restart keeps which peer was seen longest ago.
+            let mut by_age: Vec<_> = k.by_name.iter().collect();
+            by_age.sort_by_key(|e| e.1.1);
+            let t: String = by_age
+                .into_iter()
+                .map(|(n, (f, _))| format!("{f}\t{n}\n"))
+                .collect();
+            (t, k.changes)
+        };
+        match idn_common::fsutil::write_private(p, text.as_bytes()) {
+            Ok(()) => {
+                *saved = n;
+                #[cfg(test)]
+                {
+                    keys.lock_ok().writes += 1;
+                }
+                true
+            }
+            Err(e) => {
+                crate::log::log(&format!("link: could not save {}: {e}", p.display()));
+                false
+            }
         }
     }
 
@@ -134,14 +257,12 @@ impl KeyMemory {
     fn key(peer: &str) -> String {
         peer.to_lowercase().replace(['\t', '\n', '\r'], " ")
     }
+}
 
-    fn save(&self, k: &BTreeMap<String, String>) {
-        if let Some(p) = &self.path {
-            let t: String = k.iter().map(|(n, f)| format!("{f}\t{n}\n")).collect();
-            if let Err(e) = crate::trust::pki::write_private(p, t.as_bytes()) {
-                crate::log::log(&format!("link: could not save {}: {e}", p.display()));
-            }
-        }
+impl Drop for KeyMemory {
+    /// What a save behind has not written yet is written now.
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -162,10 +283,13 @@ impl LinkConfig {
         }
     }
 
-    /// Where [`LinkConfig::default`] keeps its files: `$IDN_STATE_DIR`, else
-    /// `$XDG_STATE_HOME/idn-open-protocol`, else `~/.local/state/idn-open-protocol`.
-    pub fn default_dir() -> Option<PathBuf> {
-        idn_common::paths::state_dir()
+    /// Where [`LinkConfig::default`] keeps its files: the state folder every IDN program
+    /// uses ([`idn_common::paths::state_dir_or_temp`]: `$IDN_STATE_DIR`, else
+    /// `$XDG_STATE_HOME/idn-open-protocol`, else `~/.local/state/idn-open-protocol`, else
+    /// `%LOCALAPPDATA%\idn-open-protocol`, else a folder of this user's own in the
+    /// temporary folder).
+    pub fn default_dir() -> PathBuf {
+        idn_common::paths::state_dir_or_temp()
     }
 }
 
@@ -173,9 +297,7 @@ impl Default for LinkConfig {
     /// Persistent in [`LinkConfig::default_dir`]; for this process only if that can't
     /// be used.
     fn default() -> Self {
-        LinkConfig::default_dir()
-            .and_then(|d| LinkConfig::in_dir(&d).ok())
-            .unwrap_or_else(LinkConfig::ephemeral)
+        LinkConfig::in_dir(&LinkConfig::default_dir()).unwrap_or_else(|_| LinkConfig::ephemeral())
     }
 }
 

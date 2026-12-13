@@ -4,19 +4,19 @@
 //! §M.11), `plugins_scan` answers with the list, and the desk's own pages.
 
 use super::*;
-use idn_open_protocol::web::engine::{Engine, Refusal};
-use idn_open_protocol::web::{Request, Response, Who};
+use idn_web::engine::{Engine, Refusal};
+use idn_web::{Request, Response, Who};
 
 impl Engine for Console {
     fn change_header(&self) -> &'static str {
-        "X-IDN-Mixer"
+        idn_web::guard::DESK.header
     }
 
-    fn audit(&self) -> &idn_open_protocol::web::audit::Audit {
+    fn audit(&self) -> &idn_web::audit::Audit {
         &self.audit
     }
 
-    fn http_sequencer(&self) -> &Mutex<idn_open_protocol::web::events::Sequencer> {
+    fn http_sequencer(&self) -> &Mutex<idn_web::events::Sequencer> {
         &self.http_seq
     }
 
@@ -87,7 +87,7 @@ impl Engine for Console {
     /// `meters`: every 40 ms, so each of the channel's 50 ms ticks (a scoped token's: its
     /// part); `iem_meters` (idn-iem.md §I.7.1): the IEM flow's channels, `iem_meter_hz`
     /// times a second (0: looked at once a second, nothing sent). The channel keeps each
-    /// topic's own schedule ([`idn_open_protocol::web::events::Cadence`]), so the period
+    /// topic's own schedule ([`idn_web::events::Cadence`]), so the period
     /// is 1000/hz ms exactly, not less its jitter: a phone sending commands meanwhile gets
     /// no more, a late tick no fewer. The rates are those that are whole ticks
     /// ([`crate::iem::METER_HZ_ALLOWED`]), so the messages come evenly.
@@ -123,7 +123,7 @@ impl Engine for Console {
     }
 
     fn route(this: &Arc<Self>, r: &Request, who: &Who) -> Option<Response> {
-        if let Some(a) = idn_open_protocol::web::ui::asset(&r.path).filter(|_| r.method == "GET") {
+        if let Some(a) = idn_web::ui::asset(&r.path).filter(|_| r.method == "GET") {
             return Some(a);
         }
         // A bus token (idn-site-manager.md §SM.3.5, §M.25) reads its bus's state, meters and controls (and

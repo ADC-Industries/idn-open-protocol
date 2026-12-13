@@ -1,7 +1,9 @@
 //! An OMT receiver (spec/extensions/idn-omt.md §O.4): two TCP connections to the source,
 //! one for video and metadata, one for audio, each subscribing to what it carries; the
 //! video decoded from VMX to UYVY. Connects again by itself (finding the source again by
-//! name each time).
+//! name each time, on a helper thread: the address found last is tried meanwhile, so a
+//! connection's thread never waits long on a lookup and stops when asked; the connect
+//! itself watched in short steps, so it stops when asked too).
 
 use crate::vmx::{Profile, Vmx};
 use crate::wire::{self, Frame, msg};
@@ -30,8 +32,11 @@ pub struct Picture {
     /// A preview (an eighth of each side: [`Receiver::set_preview`]), not the whole
     /// picture.
     pub preview: bool,
-    /// 100 ns.
+    /// The sender's timestamp, 100 ns (its own clock).
     pub timestamp: i64,
+    /// When it came in, before it was decoded: this machine's monotonic clock, ns
+    /// (`idn_open_protocol::ptp::mono_ns`).
+    pub arrived: i64,
     pub uyvy: Vec<u8>,
     /// The frame's own metadata, if it had some.
     pub metadata: Option<String>,
@@ -46,7 +51,10 @@ pub enum Event {
     Audio {
         sample_rate: u32,
         channels: Vec<Vec<f32>>,
+        /// The sender's timestamp, 100 ns (its own clock).
         timestamp: i64,
+        /// When it came in: as [`Picture::arrived`].
+        arrived: i64,
     },
     /// The sender's metadata (who it is: `<OMTInfo …/>`, or the application's).
     Metadata(String),
@@ -86,6 +94,9 @@ struct Shared {
     events: SyncSender<Event>,
     /// The video connection, for sending tally and metadata.
     video_out: Mutex<Option<TcpStream>>,
+    /// The audio connection, shut down when the receiver is dropped (its thread waits in a
+    /// read for up to 10 s, the connection kept that long; bug run 2026-12).
+    audio_in: Mutex<Option<TcpStream>>,
     tally: Mutex<(bool, bool)>,
     /// Previews asked for ([`Receiver::set_preview`]).
     preview: AtomicBool,
@@ -99,6 +110,237 @@ struct Shared {
 const PICTURES_WAITING: usize = 2;
 /// The largest picture taken, in pixels (8192 × 4320, as IDN's own SpeedHQ).
 const MAX_PIXELS: usize = 8192 * 4320;
+/// TCP keepalive on the receiver's connections: the first probe after this long without
+/// traffic, then one every [`KEEPALIVE_INTERVAL`], `KEEPALIVE_PROBES` unanswered ending
+/// the connection (a source gone without closing: noticed within about 25 s).
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(10);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+const KEEPALIVE_PROBES: u32 = 3;
+
+/// Turns on TCP keepalive ([`KEEPALIVE_IDLE`]): OMT has no keepalive message and a quiet
+/// connection is no failure, so a source that vanished (power loss, cable pull) is noticed
+/// only this way.
+fn keepalive(s: &TcpStream) {
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_INTERVAL);
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let ka = ka.with_retries(KEEPALIVE_PROBES);
+    let _ = socket2::SockRef::from(s).set_tcp_keepalive(&ka);
+}
+
+/// How long a connection's thread waits for a fresh lookup when it has an address found
+/// before (then tried while the lookup goes on behind).
+const LOOKUP_WAIT: Duration = Duration::from_millis(200);
+/// How long it waits at most with no address found before (then it tries again later;
+/// the lookup's answer is taken then).
+const LOOKUP_LONGEST: Duration = Duration::from_secs(10);
+/// How often a thread waiting on a lookup looks whether it was asked to stop.
+const LOOKUP_STEP: Duration = Duration::from_millis(50);
+/// How old a lookup's answer, waiting to be taken, may be and still be used as found now:
+/// about what a named source's lookup takes, so no older than one asked for now would
+/// be. An older one (it waited through a connection, or a backoff of up to 16 s) only
+/// stands in while a fresh lookup is made.
+const LOOKUP_FRESH: Duration = Duration::from_secs(2);
+
+/// How long a connect may take at most.
+const CONNECT_LONGEST: Duration = Duration::from_secs(2);
+/// How often a connect under way looks whether it was asked to stop.
+const CONNECT_STEP: Duration = Duration::from_millis(50);
+
+/// A TCP connection to `addr` within `longest`, given up within about [`CONNECT_STEP`]
+/// once `stop` is set: started without blocking and then looked at in short steps (a
+/// blocking connect heard a stop only when it ended, up to 2 s later). A connect given up
+/// is closed at once (its socket dropped).
+fn connect(addr: &SocketAddr, longest: Duration, stop: &AtomicBool) -> io::Result<TcpStream> {
+    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+    let s = Socket::new(
+        Domain::for_address(*addr),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    let to = SockAddr::from(*addr);
+    let mut started = false;
+    watch_connect(longest, stop, |step| {
+        if !started {
+            started = true;
+            // Waits one step at most; past it the connect goes on, looked at below.
+            return match s.connect_timeout(&to, step) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(false),
+                Err(e) => Err(e),
+            };
+        }
+        // A connect that failed says why here; one that is through has its peer.
+        if let Some(e) = s.take_error()? {
+            return Err(e);
+        }
+        Ok(s.peer_addr().is_ok())
+    })?;
+    // (Left in either mode by a connect that went on past its first step.)
+    s.set_nonblocking(false)?;
+    Ok(s.into())
+}
+
+/// Looks at a connect under way until `connected(step)` says it is through (`Ok(true)`;
+/// it may wait up to `step`), and between looks whether `stop` was set: `Err` when it
+/// fails, when `stop` is set (`Interrupted`) or past `longest` (`TimedOut`).
+fn watch_connect(
+    longest: Duration,
+    stop: &AtomicBool,
+    mut connected: impl FnMut(Duration) -> io::Result<bool>,
+) -> io::Result<()> {
+    let until = std::time::Instant::now() + longest;
+    loop {
+        if connected(CONNECT_STEP)? {
+            return Ok(());
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "connection timed out",
+            ));
+        }
+        std::thread::sleep(left.min(CONNECT_STEP));
+    }
+}
+
+/// Finding the source for one connection's thread ([`resolve`], on a helper thread): the
+/// thread waits on it in short steps, looking at the stop flag, and with an address found
+/// before it waits only [`LOOKUP_WAIT`] and then uses that one while the lookup goes on
+/// (a named source's lookup takes 2 s, and a host name's may take longer: after a drop
+/// the thread sat in it, deaf to a stop, about 4 s with the connection's own wait).
+struct Lookup {
+    source: String,
+    /// How the source is found (`resolve`; the tests' a stand-in).
+    find: fn(&str) -> io::Result<SocketAddr>,
+    /// The address found last.
+    last: Option<SocketAddr>,
+    /// A lookup running on its helper thread: its answer comes here, with when it came.
+    pending: Option<Rx<(std::time::Instant, io::Result<SocketAddr>)>>,
+}
+
+impl Lookup {
+    fn new(source: &str, find: fn(&str) -> io::Result<SocketAddr>) -> Lookup {
+        Lookup {
+            source: source.to_owned(),
+            find,
+            last: None,
+            pending: None,
+        }
+    }
+
+    /// The address to connect to now: a lookup's answer if one is in (a fresh lookup
+    /// started and waited for briefly, or until it ends with no address found before),
+    /// else the address found last. `Err` when the lookup says so, when `stop` was set
+    /// meanwhile, or when it takes longer than [`LOOKUP_LONGEST`] with no address to use.
+    fn address(&mut self, stop: &AtomicBool) -> io::Result<SocketAddr> {
+        let mut answer = self.answer_in();
+        if answer.is_none() {
+            if self.pending.is_none() && !self.start() {
+                // (No helper thread: looked up here, as before.)
+                answer = Some((self.find)(&self.source));
+            } else {
+                let wait = if self.last.is_some() {
+                    LOOKUP_WAIT
+                } else {
+                    LOOKUP_LONGEST
+                };
+                answer = self.wait(stop, wait);
+            }
+        }
+        match answer {
+            Some(Ok(a)) => {
+                self.last = Some(a);
+                Ok(a)
+            }
+            Some(Err(e)) => Err(e),
+            None if stop.load(Ordering::Relaxed) => {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"))
+            }
+            None => self.last.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("looking for OMT source {:?} took too long", self.source),
+                )
+            }),
+        }
+    }
+
+    /// A lookup's answer, if one finished (its helper then done with). One older than
+    /// [`LOOKUP_FRESH`] is not taken as the answer (bug run 2026-12: it could sit through a
+    /// connection or a backoff and then be used as found now): an address in it becomes
+    /// the one found last, and a fresh lookup is made.
+    fn answer_in(&mut self) -> Option<io::Result<SocketAddr>> {
+        let rx = self.pending.as_ref()?;
+        match rx.try_recv() {
+            Ok((came, a)) => {
+                self.pending = None;
+                if came.elapsed() <= LOOKUP_FRESH {
+                    return Some(a);
+                }
+                if let Ok(addr) = a {
+                    self.last = Some(addr);
+                }
+                None
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending = None;
+                None
+            }
+        }
+    }
+
+    /// A lookup started on a helper thread; `false` if no thread could be made.
+    fn start(&mut self) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (source, find) = (self.source.clone(), self.find);
+        let made = std::thread::Builder::new()
+            .name("idn-omt-lookup".into())
+            .spawn(move || {
+                let a = find(&source);
+                let _ = tx.send((std::time::Instant::now(), a));
+            });
+        if made.is_ok() {
+            self.pending = Some(rx);
+        }
+        made.is_ok()
+    }
+
+    /// The running lookup's answer, waited for up to `longest` in short steps; `None` if
+    /// it isn't in by then or `stop` is set.
+    fn wait(&mut self, stop: &AtomicBool, longest: Duration) -> Option<io::Result<SocketAddr>> {
+        let until = std::time::Instant::now() + longest;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let rx = self.pending.as_ref()?;
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            match rx.recv_timeout(left.min(LOOKUP_STEP)) {
+                // (Come while waited for: fresh.)
+                Ok((_, a)) => {
+                    self.pending = None;
+                    return Some(a);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.pending = None;
+                    return None;
+                }
+            }
+        }
+    }
+}
 
 /// A receiver of one OMT source; stops when dropped.
 pub struct Receiver {
@@ -115,6 +357,7 @@ impl Receiver {
             source: source.to_owned(),
             events: tx,
             video_out: Mutex::new(None),
+            audio_in: Mutex::new(None),
             tally: Mutex::new((false, false)),
             preview: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -193,6 +436,9 @@ impl Drop for Receiver {
         if let Some(s) = self.sh.video_out.lock_ok().take() {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
+        if let Some(s) = self.sh.audio_in.lock_ok().take() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 
@@ -224,16 +470,18 @@ fn run(sh: &Arc<Shared>, video: bool) {
     // Connections that ended within a second running (a source at its limit refusing):
     // the wait grows, 1 s doubling to 16 s (lab 523: refused receivers kept trying).
     let mut quick = 0u32;
+    let mut lookup = Lookup::new(&sh.source, resolve);
     while !sh.stop.load(Ordering::Relaxed) {
         // From the connection, not before the lookup: a named source's lookup takes its
         // 2 s whatever happens (bug run I5-2: such receivers never backed off), and a
         // source that is down (no connection) is tried every second as before.
         let mut connected: Option<std::time::Instant> = None;
         let r = (|| -> io::Result<()> {
-            let addr = resolve(&sh.source)?;
-            let s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+            let addr = lookup.address(&sh.stop)?;
+            let s = connect(&addr, CONNECT_LONGEST, &sh.stop)?;
             connected = Some(std::time::Instant::now());
             s.set_nodelay(true)?;
+            keepalive(&s);
             let mut w = s.try_clone()?;
             w.set_write_timeout(Some(Duration::from_secs(5)))?;
             if video {
@@ -254,17 +502,36 @@ fn run(sh: &Arc<Shared>, video: bool) {
                 emit(sh, Event::Connected);
             } else {
                 Frame::metadata(msg::SUBSCRIBE_AUDIO, 0).write(&mut w, None)?;
+                // (Put in place before `stop` is looked at again: a drop in between finds
+                // it, or this thread sees the stop.)
+                *sh.audio_in.lock_ok() = Some(s.try_clone()?);
             }
             w.flush()?;
             let mut r = s;
             r.set_read_timeout(Some(Duration::from_secs(10)))?;
             while !sh.stop.load(Ordering::Relaxed) {
+                // Quiet between frames is no failure: OMT has no keepalive message, so a
+                // live source sending no pictures or metadata (video), or no sound (audio),
+                // sends nothing at all; such connections were ended and made again every
+                // 11 s (bug run 2026-12). A source gone without closing is noticed by TCP
+                // keepalive (set above); audio stays only while the video connection is up.
+                // Waited for without reading: no frame is half read when a wait ends, and
+                // a frame that stops midway still ends the connection (in Frame::read).
+                if let Err(e) = r.peek(&mut [0u8; 1]) {
+                    let quiet = idn_open_protocol::transport::is_poll_timeout(&e);
+                    if quiet && (video || sh.video_out.lock_ok().is_some()) {
+                        continue;
+                    }
+                    return Err(e);
+                }
                 let Some(f) = Frame::read(&mut r)? else {
                     return Err(io::Error::new(
                         io::ErrorKind::ConnectionReset,
                         "the source closed",
                     ));
                 };
+                // When it came, before decoding (the bridge stamps by it, §O.5).
+                let arrived = idn_open_protocol::ptp::mono_ns();
                 match f.kind {
                     wire::METADATA => {
                         if let Some(x) = f.text() {
@@ -323,6 +590,7 @@ fn run(sh: &Arc<Shared>, video: bool) {
                                     },
                                     preview,
                                     timestamp: f.timestamp,
+                                    arrived,
                                     uyvy,
                                     metadata,
                                 }),
@@ -345,6 +613,7 @@ fn run(sh: &Arc<Shared>, video: bool) {
                                     sample_rate: a.sample_rate.max(0) as u32,
                                     channels,
                                     timestamp: f.timestamp,
+                                    arrived,
                                 },
                             );
                         }
@@ -361,6 +630,9 @@ fn run(sh: &Arc<Shared>, video: bool) {
             {
                 emit(sh, Event::Disconnected(e.to_string()));
             }
+        } else {
+            // Its copy let go too, or the ended connection stayed open.
+            *sh.audio_in.lock_ok() = None;
         }
         quick = if connected.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
             (quick + 1).min(5)
@@ -373,5 +645,174 @@ fn run(sh: &Arc<Shared>, video: bool) {
         while !sh.stop.load(Ordering::Relaxed) && std::time::Instant::now() < until {
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn here(_: &str) -> io::Result<SocketAddr> {
+        Ok("127.0.0.1:6960".parse().unwrap())
+    }
+
+    fn slow(_: &str) -> io::Result<SocketAddr> {
+        std::thread::sleep(Duration::from_secs(3));
+        Ok("127.0.0.1:6961".parse().unwrap())
+    }
+
+    fn gone(_: &str) -> io::Result<SocketAddr> {
+        Err(io::Error::new(io::ErrorKind::NotFound, "no such source"))
+    }
+
+    #[test]
+    fn a_quick_lookup_is_waited_for() {
+        let stop = AtomicBool::new(false);
+        let mut l = Lookup::new("HOST (A)", here);
+        assert_eq!(l.address(&stop).unwrap(), here("").unwrap());
+        assert_eq!(l.address(&stop).unwrap(), here("").unwrap());
+        let mut l = Lookup::new("HOST (A)", gone);
+        assert_eq!(
+            l.address(&stop).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    /// With an address found before, a slow lookup holds the thread for a moment only: the
+    /// old address is used, the lookup's answer taken at a later try.
+    #[test]
+    fn a_slow_lookup_doesnt_hold_the_thread() {
+        let stop = AtomicBool::new(false);
+        let mut l = Lookup::new("HOST (A)", slow);
+        let old: SocketAddr = "127.0.0.1:6959".parse().unwrap();
+        l.last = Some(old);
+        let t = Instant::now();
+        assert_eq!(l.address(&stop).unwrap(), old);
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        assert!(l.pending.is_some(), "the lookup goes on behind");
+        // Its answer is taken once in.
+        std::thread::sleep(Duration::from_millis(3500));
+        let fresh: SocketAddr = "127.0.0.1:6961".parse().unwrap();
+        assert_eq!(l.address(&stop).unwrap(), fresh);
+        assert_eq!(l.last, Some(fresh));
+    }
+
+    /// An answer that waited long to be taken (through a connection, or a backoff) only
+    /// stands in: a fresh lookup is made, and its answer used.
+    #[test]
+    fn an_old_answer_is_not_used_as_found_now() {
+        let stop = AtomicBool::new(false);
+        let mut l = Lookup::new("HOST (A)", here);
+        l.last = Some("127.0.0.1:6959".parse().unwrap());
+        let old: SocketAddr = "127.0.0.1:6962".parse().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let came = Instant::now()
+            .checked_sub(LOOKUP_FRESH * 5)
+            .expect("a moment back");
+        tx.send((came, Ok(old))).unwrap();
+        l.pending = Some(rx);
+        assert!(l.answer_in().is_none(), "not taken as found now");
+        assert_eq!(l.last, Some(old), "but newer than the address before it");
+        // A slow lookup: the old answer stands in while a fresh one is made.
+        let mut l = Lookup::new("HOST (A)", slow);
+        l.last = Some("127.0.0.1:6959".parse().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send((came, Ok(old))).unwrap();
+        l.pending = Some(rx);
+        assert_eq!(l.address(&stop).unwrap(), old);
+        assert!(l.pending.is_some(), "a fresh lookup goes on behind");
+        // One just in is taken.
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send((Instant::now(), Ok(old))).unwrap();
+        l.pending = Some(rx);
+        assert_eq!(l.answer_in().unwrap().unwrap(), old);
+    }
+
+    /// Waiting with no address found before ends soon after a stop.
+    #[test]
+    fn a_stop_ends_the_wait() {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            s.store(true, Ordering::Relaxed);
+        });
+        let mut l = Lookup::new("HOST (A)", slow);
+        let t = Instant::now();
+        let e = l.address(&stop).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    /// A connect that never answers ends soon after a stop, well before its 2 s.
+    #[test]
+    fn a_stop_ends_a_connect_under_way() {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            s.store(true, Ordering::Relaxed);
+        });
+        let t = Instant::now();
+        let e = watch_connect(CONNECT_LONGEST, &stop, |step| {
+            std::thread::sleep(step);
+            Ok(false)
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+        assert!(
+            t.elapsed() < Duration::from_millis(1000),
+            "{:?}",
+            t.elapsed()
+        );
+        // Without a stop it is given up at its longest.
+        let stop = AtomicBool::new(false);
+        let t = Instant::now();
+        let e = watch_connect(Duration::from_millis(300), &stop, |_| Ok(false)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            t.elapsed() >= Duration::from_millis(300),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(
+            t.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            t.elapsed()
+        );
+        // A failure ends it at once.
+        let e = watch_connect(CONNECT_LONGEST, &stop, |_| {
+            Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"))
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    /// A connect to a listening source goes through, a blocking stream to read and write.
+    #[test]
+    fn a_connect_goes_through() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let stop = AtomicBool::new(false);
+        let mut c = connect(&addr, CONNECT_LONGEST, &stop).unwrap();
+        let (mut a, _) = l.accept().unwrap();
+        c.write_all(b"omt").unwrap();
+        let mut got = [0u8; 3];
+        io::Read::read_exact(&mut a, &mut got).unwrap();
+        assert_eq!(&got, b"omt");
+        // Blocking again: a read with a timeout waits, not fails at once.
+        c.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let t = Instant::now();
+        assert!(io::Read::read(&mut c, &mut got).is_err());
+        assert!(
+            t.elapsed() >= Duration::from_millis(50),
+            "{:?}",
+            t.elapsed()
+        );
+        // A refused one fails (no listener there any more).
+        drop((a, c, l));
+        assert!(connect(&addr, CONNECT_LONGEST, &stop).is_err());
     }
 }

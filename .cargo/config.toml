@@ -1,6 +1,11 @@
 # The static musl builds (for lab handoff) compile ring's C parts with the system GCC;
 # a separate musl-gcc toolchain is not needed for that.
 [env]
+# Tests and tools run through cargo keep their state (link keys, trusted devices, logs)
+# under target/, not in the user's own state folder: test runs had grown the user's
+# link-peers.tsv to 361 KB, and a session's start waited on writing it (2026-12-10). An
+# IDN_STATE_DIR already set wins (scripts/dev/test-all.sh sets its own).
+IDN_STATE_DIR = { value = "target/dev-state", relative = true }
 CC_x86_64_unknown_linux_musl = "gcc"
 # glibc's headers turn memcpy and the like into _FORTIFY_SOURCE's checked calls, which
 # musl lacks (libopus, for idn-iem): off for the musl builds.

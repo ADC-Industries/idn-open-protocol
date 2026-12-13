@@ -84,9 +84,20 @@ fn a_cwasio_host_makes_and_calls_the_driver_object() {
 }
 
 /// cwASIO's instances: the host names the instance before `init`, and the driver says
-/// that name back; a null or empty name only asks; too long is refused.
+/// that name back; a null or empty name only asks; too long is refused. The driver is
+/// made again with the instance's own settings (its channels from the state folder's
+/// asio.json; bug run 2026-12: nothing told the two drivers apart).
 #[test]
 fn the_host_names_the_instance_before_init() {
+    let state = idn_common::testing::TempDir::new("idn-asio-instance");
+    std::fs::write(
+        state.join("asio.json"),
+        r#"{"instances": {"IDN 2": {"inputs": 3, "outputs": 5}}}"#,
+    )
+    .unwrap();
+    // SAFETY: set before this test makes a driver (which reads it), in a process of its
+    // own (the workspace's tests run under nextest, a process each).
+    unsafe { std::env::set_var("IDN_STATE_DIR", state.path()) };
     let d = instantiateDriver();
     assert!(!d.is_null());
     // SAFETY: as above; strings NUL-terminated.
@@ -114,7 +125,7 @@ fn the_host_names_the_instance_before_init() {
         // Its channels are the new instance's (the driver made again).
         let (mut ins, mut outs): (c_long, c_long) = (-1, -1);
         assert_eq!((v.get_channels)(d, &mut ins, &mut outs), ASE_OK);
-        assert!(ins >= 0 && outs >= 0);
+        assert_eq!((ins, outs), (3, 5));
         assert_eq!((v.release)(d), 0);
     }
 }

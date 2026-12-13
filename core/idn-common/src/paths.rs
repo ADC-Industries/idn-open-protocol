@@ -13,30 +13,82 @@
 use std::path::PathBuf;
 
 /// The state folder from the Unix-style variables only (`IDN_STATE_DIR`,
-/// `XDG_STATE_HOME`, `HOME`): `None` where none is set (Windows, usually). The library's
-/// link keys use exactly this, so it stays as it was; everything else uses
-/// [`state_dir_or_temp`].
-pub fn state_dir() -> Option<PathBuf> {
-    let env = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    env("IDN_STATE_DIR")
-        .or_else(|| env("XDG_STATE_HOME").map(|d| d.join("idn-open-protocol")))
-        .or_else(|| env("HOME").map(|h| h.join(".local/state/idn-open-protocol")))
+/// `XDG_STATE_HOME`, `HOME`): `None` where none is set (Windows, usually). The first
+/// part of [`state_dir_or_temp`], the one rule for the state folder.
+fn state_dir_from_vars() -> Option<PathBuf> {
+    env_dir("IDN_STATE_DIR").or_else(|| state_base().map(|d| d.join("idn-open-protocol")))
 }
 
-/// The state folder, with `%LOCALAPPDATA%` on Windows and the temporary folder at the
-/// last: always somewhere.
+/// The user's state base (Unix-style): `$XDG_STATE_HOME`, else `~/.local/state`; `None`
+/// without either. IDN's state folder is in it, and the Node's own user folder
+/// (`idn-node`).
+pub fn state_base() -> Option<PathBuf> {
+    env_dir("XDG_STATE_HOME").or_else(|| env_dir("HOME").map(|h| h.join(".local/state")))
+}
+
+/// A folder named by environment variable `k` (unset or empty: `None`).
+fn env_dir(k: &str) -> Option<PathBuf> {
+    std::env::var_os(k)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The state folder, with `%LOCALAPPDATA%` on Windows and a folder of this user's own in
+/// the temporary folder at the last ([`temp_state`]): always somewhere. Every program's
+/// state and the library's link keys are kept by this one rule.
+///
+/// The first time a process asks for a folder, the temporary files a write there left
+/// behind (its process died mid-write) are cleared from it, on a thread of their own
+/// ([`crate::fsutil::remove_stale_temps_once`]).
 pub fn state_dir_or_temp() -> PathBuf {
-    state_dir()
+    let dir = state_dir_from_vars()
         .or_else(|| {
             std::env::var_os("LOCALAPPDATA")
                 .filter(|v| !v.is_empty())
                 .map(|d| PathBuf::from(d).join("idn-open-protocol"))
         })
-        .unwrap_or_else(std::env::temp_dir)
+        .unwrap_or_else(|| temp_state(&std::env::temp_dir()));
+    crate::fsutil::remove_stale_temps_once(&dir);
+    dir
+}
+
+/// The state folder of last resort, in the temporary folder `tmp` (a service started
+/// with no `HOME`): `idn-open-protocol-<uid>`, made for this user alone (mode 0700) and
+/// used only when it is that: a real folder, this user's, closed to others. The temporary
+/// folder is shared: a program's state went straight into `/tmp/<program>`, a name anyone
+/// on the machine could make first and so read or plant keys and password hashes in
+/// (code review 2026-12). When the folder is someone else's (or a link), one more is
+/// tried, with this process's id in its name (state then lasts for this run only); if
+/// that isn't ours either, it is still returned and a line on stderr says so.
+#[cfg(unix)]
+pub fn temp_state(tmp: &std::path::Path) -> PathBuf {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    // SAFETY: getuid takes nothing and can't fail.
+    let uid = unsafe { libc::getuid() };
+    let ours = |d: &std::path::Path| {
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(d);
+        std::fs::symlink_metadata(d)
+            .is_ok_and(|m| m.file_type().is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
+    };
+    let shared = tmp.join(format!("idn-open-protocol-{uid}"));
+    if ours(&shared) {
+        return shared;
+    }
+    let own = tmp.join(format!("idn-open-protocol-{uid}-{}", std::process::id()));
+    if !ours(&own) {
+        eprintln!(
+            "idn: no state folder of this user's own could be made in {} (set IDN_STATE_DIR)",
+            tmp.display()
+        );
+    }
+    own
+}
+
+/// The state folder of last resort, in the temporary folder `tmp`. (On Windows the
+/// temporary folder is the user's own.)
+#[cfg(not(unix))]
+pub fn temp_state(tmp: &std::path::Path) -> PathBuf {
+    tmp.join("idn-open-protocol")
 }
 
 /// Program `name`'s own folder in the state folder (`switcher`, `mixer`).
@@ -134,6 +186,30 @@ fn user_run_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_last_resort_state_folder_is_this_users_alone() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = crate::testing::TempDir::new("paths-temp-state");
+        std::fs::create_dir_all(&d).unwrap();
+        let tmp: &std::path::Path = d.as_ref();
+        // Made closed to others, and the same one each time.
+        let first = temp_state(tmp);
+        assert_ne!(first, tmp, "not the temporary folder itself");
+        assert_eq!(first.parent(), Some(tmp));
+        assert_eq!(std::fs::metadata(&first).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(temp_state(tmp), first);
+        // Open to others (as one made by someone else first could be): not used.
+        std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let second = temp_state(tmp);
+        assert_ne!(second, first);
+        assert_eq!(std::fs::metadata(&second).unwrap().mode() & 0o777, 0o700);
+        // A link in its place: not followed.
+        std::fs::remove_dir(&first).unwrap();
+        std::os::unix::fs::symlink(tmp, &first).unwrap();
+        assert_eq!(temp_state(tmp), second);
+    }
 
     #[test]
     fn a_program_is_found_in_the_folder_then_on_the_path() {

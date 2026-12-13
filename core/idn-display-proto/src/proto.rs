@@ -310,6 +310,52 @@ pub struct Stats {
     /// Video-wall presentation in step (`sync/1`): its group, delay and late frames.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync: Option<SyncStats>,
+    /// The feed's sound on the screen's sound card, while it plays (§D.8.7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<SoundStats>,
+    /// How a wall's pictures meet their moments (§D.8.7), while the feed is synced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pictures: Option<PictureStats>,
+}
+
+/// How a synced feed's pictures are put on the screen (§D.8.7), since the feed was set.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PictureStats {
+    /// Shown by time: each at the refresh nearest its moment (a screen driven directly);
+    /// else at the first refresh after it is handed over, as before.
+    pub by_time: bool,
+    /// The screen's refresh period as measured from its refreshes, ms (0 until measured).
+    pub refresh_ms: f64,
+    /// Pictures whose refresh came more than half a refresh before their moment, within
+    /// half a refresh of it, and more than half a refresh after it.
+    pub early: u64,
+    pub on_time: u64,
+    pub late: u64,
+    /// Pictures never shown: a newer one was due by the same refresh, or three more
+    /// were waiting.
+    pub skipped: u64,
+    /// The mean and the worst distance from a picture's moment to its refresh, ms
+    /// (negative: before it).
+    pub mean_ms: f64,
+    pub worst_ms: f64,
+}
+
+/// How a screen plays its feed's sound (§D.8.7).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SoundStats {
+    /// Played by time: each sample at its site time plus the latency (the block is on
+    /// the grandmaster this machine follows, idn-clock.md §C.4); else by the card's level.
+    pub by_time: bool,
+    /// The latency held, ms (on a wall, by time: the group's delay, so the sound is heard
+    /// at its picture's moment).
+    pub latency_ms: u32,
+    /// By time: how late it played against its time, ms.
+    pub late_ms: f64,
+    /// Locked to the source: `{state, detail, why_stopped}` (`LaneLock::json`).
+    pub lock: serde_json::Value,
+    /// What the lane costs, as the desk's lanes say it: `{push_us_per_s, pull_us_per_s,
+    /// pct, …}` (`LaneCost::json`).
+    pub cost: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -430,5 +476,30 @@ mod tests {
         };
         let back: FromChild = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
         assert_eq!(back, st);
+    }
+
+    #[test]
+    fn the_sound_is_reported_only_while_it_plays() {
+        let quiet = serde_json::to_value(Stats::default()).unwrap();
+        assert!(quiet.get("sound").is_none());
+        // Nor a wall's pictures off a wall.
+        assert!(quiet.get("pictures").is_none());
+        let playing = Stats {
+            sound: Some(SoundStats {
+                by_time: true,
+                latency_ms: 120,
+                late_ms: 0.3,
+                lock: serde_json::json!({"state": "locked"}),
+                cost: serde_json::json!({"push_us_per_s": 120.5, "pct": 0.012}),
+            }),
+            ..Default::default()
+        };
+        let j = serde_json::to_value(&playing).unwrap();
+        assert_eq!(j["sound"]["by_time"], true);
+        assert_eq!(j["sound"]["latency_ms"], 120);
+        assert_eq!(j["sound"]["lock"]["state"], "locked");
+        assert_eq!(j["sound"]["cost"]["push_us_per_s"], 120.5);
+        let back: Stats = serde_json::from_value(j).unwrap();
+        assert_eq!(back, playing);
     }
 }

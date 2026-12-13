@@ -45,7 +45,7 @@ impl Cues {
                                 Err("not from a device of this site".to_owned())
                             } else {
                                 // Written in the audit as the cue's sender (§M.25).
-                                let mut who = idn_open_protocol::web::Who::host("cue");
+                                let mut who = idn_web::Who::host("cue");
                                 who.client = m.receiver.clone();
                                 console.command_as(
                                     &who,

@@ -387,7 +387,7 @@ async fn a_handset_signs_in_and_talks_over_the_link() {
     assert!(e["error"].as_str().unwrap().contains("off"));
     let mut b2 = Client::connect(addr, &bob, "").await;
     assert!(b2.hello["link"]["quic"].is_null());
-    // On again: told, with where QUIC is (lab 595(e): a handset moved to the WebSocket
+    // On again: told, with where QUIC is (a lab check: a handset moved to the WebSocket
     // stayed there).
     let mut s = v.hub.settings();
     s.link = true;

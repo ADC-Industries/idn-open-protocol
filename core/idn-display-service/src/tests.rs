@@ -5,7 +5,7 @@ use super::*;
 use idn_display_proto::proto::{Showing, Stats};
 use idn_open_protocol::trust::pki::KeyFile;
 use idn_open_protocol::trust::token::{self, Claims, Scope};
-use idn_open_protocol::web::{Request, SiteKeys, TokenCheck};
+use idn_web::{Request, SiteKeys, TokenCheck};
 
 /// What the fake screens were sent, and what they are to say next, by screen.
 #[derive(Default)]
@@ -14,6 +14,8 @@ struct Shared {
     say: BTreeMap<String, Vec<FromChild>>,
     started: BTreeMap<String, usize>,
     end: BTreeMap<String, String>,
+    /// Screens taken out of the listing (unplugged).
+    unplugged: std::collections::BTreeSet<String>,
 }
 
 struct Fake {
@@ -28,7 +30,14 @@ struct FakeLink {
 
 impl Driver for Fake {
     fn list(&self) -> Result<Vec<ScreenInfo>, String> {
-        Ok(self.screens.lock_ok().clone())
+        let gone = self.shared.lock_ok().unplugged.clone();
+        Ok(self
+            .screens
+            .lock_ok()
+            .iter()
+            .filter(|s| !gone.contains(&s.name))
+            .cloned()
+            .collect())
     }
 
     fn start(&self, s: &ScreenInfo) -> Result<Box<dyn ChildLink>, String> {
@@ -117,14 +126,16 @@ fn service(d: &Path) -> (Arc<Service>, Arc<Mutex<Shared>>, KeyFile, String) {
     let key = KeyFile::generate().unwrap();
     let site = key.fingerprint()[..16].to_owned();
     let (public, s2) = (key.public, site.clone());
-    let check = TokenCheck::new("display", move || {
-        Some(SiteKeys {
-            ca_public: public,
-            site: s2.clone(),
-            machine: "m1".into(),
-            options: Default::default(),
+    let check = TokenCheck::builder("display")
+        .keys(move || {
+            Some(SiteKeys {
+                ca_public: public,
+                site: s2.clone(),
+                machine: "m1".into(),
+                options: Default::default(),
+            })
         })
-    });
+        .build();
     let shared = Arc::new(Mutex::new(Shared::default()));
     let fake = Fake {
         screens: Mutex::new(vec![screen("DP-1", 0), screen("HDMI-A-1", 1920)]),
@@ -159,7 +170,7 @@ fn post(svc: &Arc<Service>, cmd: &str, body: Value) -> Response {
     svc.handle(request("POST", &format!("/api/v1/{cmd}"), "", None, body))
 }
 
-use idn_open_protocol::web::Response;
+use idn_web::Response;
 
 fn body(r: &Response) -> Value {
     serde_json::from_slice(&r.body).unwrap_or(Value::Null)
@@ -336,7 +347,7 @@ fn settings_are_checked_and_kept() {
     assert!(svc.state()["screens"][1]["settings"]["wall"].is_null());
     // A restart: everything back from screens.json.
     drop(svc);
-    let (svc2, _, _, _) = service(&d);
+    let (svc2, shared2, _, _) = service(&d);
     svc2.tend();
     let st = svc2.state();
     assert_eq!(st["screens"][0]["feed"], "BOOTH (Program)");
@@ -349,9 +360,279 @@ fn settings_are_checked_and_kept() {
         st["screens"][1]["settings"]["fallback"]["show"],
         "slideshow"
     );
-    // A screen unplugged keeps its settings (listed as not connected), until forgotten.
+    // A screen unplugged keeps its settings (listed as not connected), until forgotten
+    // (bug run 2026-12: neither was checked).
+    shared2.lock_ok().unplugged.insert("HDMI-A-1".into());
+    svc2.inner.lock_ok().list_soon();
+    svc2.tend();
+    let st = svc2.state();
+    let hdmi = |st: &Value| {
+        st["screens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "HDMI-A-1")
+            .cloned()
+    };
+    let unplugged = hdmi(&st).expect("still in the state");
+    assert_eq!(unplugged["connected"], false);
+    assert_eq!(unplugged["settings"]["fallback"]["show"], "slideshow");
     let r = post(&svc2, "forget", json!({"screen": "HDMI-A-1"}));
     assert_eq!(r.status, "200 OK");
+    assert!(hdmi(&svc2.state()).is_none(), "forgotten");
+    let kept: Value = serde_json::from_slice(&std::fs::read(d.join(FILE)).unwrap()).unwrap();
+    assert!(kept.get("HDMI-A-1").is_none(), "{kept}");
+    assert!(kept.get("DP-1").is_some(), "{kept}");
+}
+
+/// A feed, label or settings set to what a screen with nothing saved has already (none,
+/// the defaults) saves no empty entry for it (bug run 2026-12: one was added, and written
+/// with the next change).
+#[test]
+fn the_same_feed_or_label_saves_nothing() {
+    let d = dir("same-value");
+    let (svc, _, _, _) = service(&d);
+    svc.tend();
+    for (cmd, b) in [
+        ("feed", json!({"screen": "HDMI-A-1", "source": ""})),
+        ("label", json!({"screen": "HDMI-A-1", "label": ""})),
+        ("settings", json!({"screen": "HDMI-A-1"})),
+        ("settings", json!({"screen": "HDMI-A-1", "wall": null})),
+    ] {
+        assert_eq!(post(&svc, cmd, b).status, "200 OK", "{cmd}");
+    }
+    // Another screen's change: the file written.
+    let feed = json!({"screen": "DP-1", "source": "BOOTH (Program)"});
+    assert_eq!(post(&svc, "feed", feed).status, "200 OK");
+    let kept: Value = serde_json::from_slice(&std::fs::read(d.join(FILE)).unwrap()).unwrap();
+    assert!(kept.get("HDMI-A-1").is_none(), "{kept}");
+    assert!(kept.get("DP-1").is_some(), "{kept}");
+}
+
+/// A change that can't be saved (the disk full, the folder read-only) is refused and not
+/// made: never answered OK and then gone after a restart (bug run 2026-12).
+#[test]
+fn a_change_that_cant_be_saved_is_refused() {
+    let d = dir("unsaved");
+    let (svc, _, _, _) = service(&d);
+    svc.tend();
+    let feed = json!({"screen": 1, "source": "BOOTH (Program)"});
+    assert_eq!(post(&svc, "feed", feed).status, "200 OK");
+    // (A folder where each file goes: no write replaces it, whoever runs the test.)
+    std::fs::remove_file(d.join(FILE)).unwrap();
+    std::fs::create_dir(d.join(FILE)).unwrap();
+    std::fs::create_dir(d.join(SERVICE_FILE)).unwrap();
+    let refused = |cmd: &str, b: Value| {
+        let r = post(&svc, cmd, b);
+        assert!(!r.status.starts_with("200"), "{cmd}: {}", r.status);
+    };
+    refused("feed", json!({"screen": 1, "source": "LOBBY (Feed)"}));
+    refused("settings", json!({"screen": 1, "rotation": 90}));
+    refused("label", json!({"screen": 1, "label": "Stage left"}));
+    refused("forget", json!({"screen": 1}));
+    refused("lan", json!({"on": false}));
+    let st = svc.state();
+    let s0 = &st["screens"][0];
+    assert_eq!(s0["feed"], "BOOTH (Program)");
+    assert_eq!(s0["settings"]["rotation"], 0);
+    assert_eq!(s0["label"], "");
+    assert_eq!(st["lan"]["on"], true);
+    assert!(!svc.lan_off());
+}
+
+/// Identify over moves the state's version, so a long poll hears it at once (bug run
+/// 2026-12: on a screen playing its feed nothing else moved it, and the poll waited 20 s).
+#[test]
+fn identify_ending_moves_the_state() {
+    let d = dir("identify-ends");
+    let (svc, _, _, _) = service(&d);
+    svc.tend();
+    post(
+        &svc,
+        "feed",
+        json!({"screen": 1, "source": "BOOTH (Program)"}),
+    );
+    svc.tend();
+    svc.tend();
+    post(&svc, "identify", json!({"screen": 1, "seconds": 0.5}));
+    svc.tend();
+    assert_eq!(svc.state()["screens"][0]["identify"], true);
+    let v = svc.version();
+    std::thread::sleep(Duration::from_millis(600));
+    svc.tend();
+    assert_eq!(svc.state()["screens"][0]["identify"], false);
+    assert!(svc.version() > v, "the state moved");
+}
+
+/// A screen whose process failed while it ran only for identify isn't listed as failing
+/// once identify is over (bug run 2026-12: `screen_failed` stayed for good).
+#[test]
+fn a_screen_no_longer_wanted_isnt_failing() {
+    let d = dir("failed-idle");
+    let (svc, shared, _, _) = service(&d);
+    svc.tend();
+    post(
+        &svc,
+        "identify",
+        json!({"screen": "HDMI-A-1", "seconds": 0.5}),
+    );
+    svc.tend();
+    shared
+        .lock_ok()
+        .end
+        .insert("HDMI-A-1".into(), "no GPU for the display".into());
+    svc.tend();
+    assert_eq!(svc.state()["screens"][1]["error"], "no GPU for the display");
+    std::thread::sleep(Duration::from_millis(600));
+    svc.tend();
+    let st = svc.state();
+    assert_eq!(st["screens"][1]["error"], "");
+    assert!(
+        st["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["problem"] != "screen_failed"),
+        "{}",
+        st["problems"]
+    );
+}
+
+/// A feed lost, then its screen's process started again (it ended, or a person restarted
+/// it): the feed coming back is `recovered` (to the Site Manager's log), not `playing`; a
+/// new feed's first picture is `playing` (bug run 2026-12).
+#[test]
+fn a_feed_back_after_its_process_restarted_is_recovered() {
+    let d = dir("recovered-after-restart");
+    let (svc, shared, _, _) = service(&d);
+    svc.tend();
+    post(
+        &svc,
+        "feed",
+        json!({"screen": 1, "source": "BOOTH (Program)"}),
+    );
+    svc.tend();
+    let say = |st: Status| {
+        shared
+            .lock_ok()
+            .say
+            .entry("DP-1".into())
+            .or_default()
+            .push(FromChild::Status { status: st });
+        svc.tend();
+    };
+    let status = |state, showing| Status {
+        state,
+        showing,
+        ..Default::default()
+    };
+    let lost = || Status {
+        reason: "the source went away".into(),
+        ..status(State::Lost, Showing::Last)
+    };
+    let names = |seq| {
+        let (evs, _) = svc.events_since(seq);
+        evs.iter()
+            .filter_map(|e| e["event"].as_str().map(str::to_owned))
+            .collect::<Vec<String>>()
+    };
+    say(status(State::Playing, Showing::Feed));
+    say(lost());
+    // Its process ends (a GPU reset), then is started again (at once, by a restart).
+    shared
+        .lock_ok()
+        .end
+        .insert("DP-1".into(), "the GPU was reset".into());
+    svc.tend();
+    assert_eq!(post(&svc, "restart", json!({"screen": 1})).status, "200 OK");
+    svc.tend();
+    assert_eq!(shared.lock_ok().started.get("DP-1"), Some(&2));
+    let seq = svc.event_seq();
+    say(status(State::Connecting, Showing::Last));
+    say(status(State::Playing, Showing::Feed));
+    assert_eq!(names(seq), ["recovered"]);
+    // A person's restart while the feed is lost: the same.
+    let seq = svc.event_seq();
+    say(lost());
+    assert_eq!(post(&svc, "restart", json!({"screen": 1})).status, "200 OK");
+    svc.tend();
+    say(status(State::Connecting, Showing::Last));
+    say(status(State::Playing, Showing::Feed));
+    assert_eq!(names(seq), ["lost", "restarted", "recovered"]);
+    // A new feed while lost: its first picture is `playing`.
+    let seq = svc.event_seq();
+    say(lost());
+    post(
+        &svc,
+        "feed",
+        json!({"screen": 1, "source": "LOBBY (Feed)"}),
+    );
+    say(status(State::Connecting, Showing::Last));
+    say(status(State::Playing, Showing::Feed));
+    assert_eq!(names(seq), ["lost", "playing"]);
+}
+
+/// A saved logo removed from the media folder since doesn't block a change to another
+/// setting; a fallback given is still checked (bug run 2026-12).
+#[test]
+fn a_saved_logo_gone_doesnt_block_other_settings() {
+    let d = dir("logo-gone");
+    std::fs::create_dir_all(d.join("media")).unwrap();
+    let logo = idn_common::jpeg::encode_rgba(8, 8, &[255u8; 8 * 8 * 4], 80);
+    std::fs::write(d.join("media/church.jpg"), &logo).unwrap();
+    let (svc, _, _, _) = service(&d);
+    svc.tend();
+    let fallback = json!({"screen": "DP-1", "fallback": {"show": "logo", "logo": "church.jpg"}});
+    let r = post(&svc, "settings", fallback.clone());
+    assert_eq!(r.status, "200 OK", "{}", String::from_utf8_lossy(&r.body));
+    std::fs::remove_file(d.join("media/church.jpg")).unwrap();
+    let r = post(&svc, "settings", json!({"screen": "DP-1", "rotation": 90}));
+    assert_eq!(r.status, "200 OK", "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(svc.state()["screens"][0]["settings"]["rotation"], 90);
+    assert!(post(&svc, "settings", fallback).status.starts_with("400"));
+}
+
+/// A screen's settings are resolved (their files looked for) again when they change, not
+/// at every look (bug run 2026-12: each look checked every path on the disk).
+#[test]
+fn settings_are_resolved_again_only_when_changed() {
+    let d = dir("resolve-once");
+    std::fs::create_dir_all(d.join("media")).unwrap();
+    let logo = idn_common::jpeg::encode_rgba(8, 8, &[255u8; 8 * 8 * 4], 80);
+    std::fs::write(d.join("media/church.jpg"), &logo).unwrap();
+    let (svc, shared, _, _) = service(&d);
+    svc.tend();
+    let fallback = json!({"screen": "DP-1", "fallback": {"show": "logo", "logo": "church.jpg"}});
+    assert_eq!(post(&svc, "settings", fallback).status, "200 OK");
+    post(
+        &svc,
+        "feed",
+        json!({"screen": "DP-1", "source": "BOOTH (Program)"}),
+    );
+    svc.tend();
+    let sent = || -> Vec<Settings> {
+        shared.lock_ok().sent["DP-1"]
+            .iter()
+            .filter_map(|m| match m {
+                ToChild::Settings { settings } => Some(settings.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(sent().len(), 1);
+    assert!(sent()[0].fallback.logo.ends_with("church.jpg"));
+    // The file gone: the next look doesn't look for it again (the settings didn't change).
+    std::fs::remove_file(d.join("media/church.jpg")).unwrap();
+    svc.tend();
+    assert_eq!(sent().len(), 1, "not resolved again");
+    // A change is resolved and sent at once.
+    let r = post(&svc, "settings", json!({"screen": "DP-1", "rotation": 90}));
+    assert_eq!(r.status, "200 OK", "{}", String::from_utf8_lossy(&r.body));
+    svc.tend();
+    let all = sent();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[1].view.rotation, 90);
+    assert_eq!(all[1].fallback.logo, "", "the logo gone");
 }
 
 /// A damaged `screens.json` (a power cut mid-write) is set aside, not read as no screens
@@ -496,6 +777,57 @@ fn the_thumbnail_is_a_jpeg() {
     assert_eq!(r.ctype, "image/jpeg");
     assert_eq!(&r.body[..2], &[0xff, 0xd8]);
     assert_eq!(&r.body[r.body.len() - 2..], &[0xff, 0xd9]);
+}
+
+/// Thumbnails are limited per screen: one out at a time and one a second; an asker over
+/// that gets the last one, or "busy" with none yet, and the screen isn't asked (bug run
+/// 2026-12: a loop of askers kept the screen's drawing thread on readbacks).
+#[test]
+fn thumbnails_are_limited_per_screen() {
+    let d = dir("thumb-limit");
+    let (svc, shared, _, _) = service(&d);
+    svc.tend();
+    post(
+        &svc,
+        "feed",
+        json!({"screen": 1, "source": "BOOTH (Program)"}),
+    );
+    svc.tend();
+    svc.tend();
+    let asked = |shared: &Arc<Mutex<Shared>>| {
+        shared.lock_ok().sent["DP-1"]
+            .iter()
+            .filter(|m| matches!(m, ToChild::Thumbnail { .. }))
+            .count()
+    };
+    // One out, not yet answered: a second asker is told busy at once.
+    let first = {
+        let svc = svc.clone();
+        std::thread::spawn(move || svc.thumbnail(&ScreenRef::Name("DP-1".into()), 320))
+    };
+    let t0 = Instant::now();
+    while asked(&shared) == 0 {
+        assert!(t0.elapsed() < Duration::from_secs(5), "never asked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let busy = svc.thumbnail(&ScreenRef::Name("DP-1".into()), 320);
+    assert_eq!(busy, Err(THUMBNAIL_BUSY.to_owned()));
+    let r = svc.handle(request(
+        "GET",
+        "/api/v1/thumbnail",
+        "screen=DP-1",
+        None,
+        Value::Null,
+    ));
+    assert!(r.status.starts_with("503"), "{}", r.status);
+    assert_eq!(asked(&shared), 1);
+    // Answered: the first asker has it; one asked again within the second gets the same.
+    svc.tend();
+    let jpeg = first.join().unwrap().unwrap();
+    assert_eq!(&jpeg[..2], &[0xff, 0xd8]);
+    let again = svc.thumbnail(&ScreenRef::Name("DP-1".into()), 320);
+    assert_eq!(again, Ok(jpeg));
+    assert_eq!(asked(&shared), 1);
 }
 
 /// The screen's status as it moves: playing, lost (reconnecting, attempt by attempt),

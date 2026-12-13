@@ -332,7 +332,7 @@ fn trust_device(
     use idn_open_protocol::trust::{DeviceRole, Enrollment, EnrollmentConfig, TrustState};
     // The site's Discovery Server with the hub's authority: its trust connections.
     let a = h.sm.authority().clone();
-    let ds = idn_open_protocol::discovery::DiscoveryServer::start(0, Some(a.clone())).unwrap();
+    let ds = a.discovery_server(0).unwrap();
     let state = d.join("node/trust");
     std::fs::create_dir_all(&state).unwrap();
     let key =
@@ -345,7 +345,6 @@ fn trust_device(
         name: name.into(),
         role: DeviceRole::App,
         passphrase: None,
-        admin_code: None,
     })
     .unwrap();
     wait("on the trust connection", 20, || {

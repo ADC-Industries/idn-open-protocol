@@ -588,6 +588,28 @@ impl SapListener {
             .filter(|a| a.sdp.name == name)
             .max_by_key(|a| (a.sdp.version, a.heard))
     }
+
+    /// Stream `sdp` (one being received) as announced last: see [`followed`].
+    pub fn newest_of(&self, sdp: &Sdp) -> Option<Announced> {
+        followed(self.streams(), sdp)
+    }
+}
+
+/// Stream `sdp` as announced last among `all`: its own announcements (the same origin and
+/// session id), else, once those are gone, the newest of its name. Two streams of one name
+/// (two senders, or two devices' default names): the one being received is kept, not
+/// swapped for whichever was heard last (bug run 2026-12).
+fn followed(all: Vec<Announced>, sdp: &Sdp) -> Option<Announced> {
+    let newest = |own: bool| {
+        all.iter()
+            .filter(|a| a.sdp.name == sdp.name)
+            .filter(|a| {
+                !own || (a.sdp.origin == sdp.origin && a.sdp.session_id == sdp.session_id)
+            })
+            .max_by_key(|a| (a.sdp.version, a.heard))
+            .cloned()
+    };
+    newest(true).or_else(|| newest(false))
 }
 
 // ---- RTP ----
@@ -771,6 +793,40 @@ mod tests {
             offset: 0,
             source: None,
         }
+    }
+
+    /// Two streams of one name: the one received is followed, whichever was heard last;
+    /// a change of its own is; once it is gone, the other is (bug run 2026-12).
+    #[test]
+    fn a_received_stream_is_followed_not_another_of_its_name() {
+        let ours = sdp();
+        let other = Sdp {
+            session_id: 999,
+            origin: Ipv4Addr::new(192, 168, 1, 30),
+            group: Ipv4Addr::new(239, 69, 99, 1),
+            ..sdp()
+        };
+        let t0 = Instant::now();
+        let heard = |sdp: &Sdp, ms: u64| Announced {
+            sdp: sdp.clone(),
+            text: sdp.to_text(),
+            from: std::net::IpAddr::V4(sdp.origin),
+            heard: t0 + std::time::Duration::from_millis(ms),
+        };
+        // The other heard last: still ours.
+        let got = followed(vec![heard(&ours, 0), heard(&other, 10)], &ours).unwrap();
+        assert_eq!(got.sdp.group, ours.group);
+        // Ours changed (a new version, another group): followed.
+        let moved = Sdp {
+            version: 4,
+            group: Ipv4Addr::new(239, 69, 12, 35),
+            ..sdp()
+        };
+        let all = vec![heard(&ours, 0), heard(&other, 10), heard(&moved, 5)];
+        assert_eq!(followed(all, &ours).unwrap().sdp.group, moved.group);
+        // Ours gone: the newest of its name.
+        let got = followed(vec![heard(&other, 10)], &ours).unwrap();
+        assert_eq!(got.sdp.group, other.group);
     }
 
     #[test]

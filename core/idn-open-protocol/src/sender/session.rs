@@ -20,20 +20,31 @@ impl Drop for SyncMember {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn serve(
-    sock: TcpStream,
-    peer: SocketAddr,
-    cfg: SenderConfig,
-    frames: FrameRx,
-    stop: Arc<AtomicBool>,
-    metadata: Arc<Mutex<Vec<(String, String, Trust)>>>,
-    multicast_announcement: Option<Arc<McOffer>>,
-    mc_demand: Arc<Mutex<(usize, usize)>>,
-    cache: Arc<EncodeCache>,
-    client: Arc<ClientShared>,
-    link: Option<LinkSession>,
-) -> io::Result<()> {
+/// A receiver's session as the listener hands it over (`start`): the control connection,
+/// the receiver's address, and what the session shares with the output.
+pub(super) struct SessionStart {
+    pub(super) sock: TcpStream,
+    pub(super) peer: SocketAddr,
+    pub(super) cfg: SenderConfig,
+    /// The output's frames for this receiver.
+    pub(super) frames: FrameRx,
+    pub(super) stop: Arc<AtomicBool>,
+    /// The receivers' metadata, as the reader keeps it: (kind, XML, how far it is
+    /// trusted).
+    pub(super) metadata: Arc<Mutex<Vec<(String, String, Trust)>>>,
+    pub(super) multicast_announcement: Option<Arc<McOffer>>,
+    /// Receivers on multicast: (full stream, proxy).
+    pub(super) mc_demand: Arc<Mutex<(usize, usize)>>,
+    pub(super) cache: Arc<EncodeCache>,
+    pub(super) client: Arc<ClientShared>,
+    /// The IDN link it came over, if it did (§E.11).
+    pub(super) link: Option<LinkSession>,
+}
+
+/// One receiver's session, to its end; then its control connection is shut and its
+/// share of multicast demand and tally released, even if the session panicked.
+pub(super) fn serve(start: SessionStart) -> io::Result<()> {
+    let (mc_demand, client) = (start.mc_demand.clone(), start.client.clone());
     // This receiver's share of multicast demand, released when the session ends.
     let mut my_mc: Option<bool> = None; // Some(low)
     let set_mc = |mine: &mut Option<bool>, new: Option<bool>| {
@@ -53,19 +64,7 @@ pub(super) fn serve(
     // The cleanup below must run even if the session panics (a bug): otherwise the
     // receiver would never see the session end.
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        serve_inner(
-            sock,
-            peer,
-            cfg,
-            frames,
-            stop,
-            metadata,
-            multicast_announcement,
-            &mut |low| set_mc(&mut my_mc, low),
-            &cache,
-            &client,
-            link,
-        )
+        serve_inner(start, &mut |low| set_mc(&mut my_mc, low))
     }))
     .unwrap_or_else(|_| Err(io::Error::other("session ended by an internal error")));
     set_mc(&mut my_mc, None);
@@ -83,20 +82,24 @@ pub(super) fn serve(
     r
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn serve_inner(
-    sock: TcpStream,
-    peer: SocketAddr,
-    cfg: SenderConfig,
-    frames: FrameRx,
-    stop: Arc<AtomicBool>,
-    metadata: Arc<Mutex<Vec<(String, String, Trust)>>>,
-    multicast_announcement: Option<Arc<McOffer>>,
-    set_mc: &mut dyn FnMut(Option<bool>),
-    cache: &EncodeCache,
-    client: &Arc<ClientShared>,
-    link: Option<LinkSession>,
-) -> io::Result<()> {
+/// The session: the control connection's start, then (unless this output is a routing
+/// source) the reader thread and the frame loop.
+fn serve_inner(start: SessionStart, set_mc: &mut dyn FnMut(Option<bool>)) -> io::Result<()> {
+    let SessionStart {
+        sock,
+        peer,
+        cfg,
+        frames,
+        stop,
+        metadata,
+        multicast_announcement,
+        mc_demand: _,
+        cache,
+        client,
+        link,
+    } = start;
+    let cache: &EncodeCache = &cache;
+    let client = &client;
     sock.set_nodelay(true)?;
     // The address the receiver reached us at, before encryption replaces `sock` with a
     // local pipe (a link session's comes from the link).
@@ -162,16 +165,7 @@ pub(super) fn serve_inner(
         trouble_fp: &trouble_fp,
     };
     // Reader: receiver's control and metadata messages.
-    spawn_reader(
-        sock,
-        pre,
-        &cx,
-        &heard,
-        &metadata,
-        refresh,
-        &sync_member,
-        link_open,
-    );
+    Reader::new(sock, pre, &cx, &heard, &metadata, refresh, link_open).spawn();
     // Wait for ndi_enabled_streams, then set up the media path.
     let mut fl = FrameLoop::new(&cfg, regions);
     frame_loop(
@@ -241,73 +235,8 @@ struct Heard {
     closed: Arc<AtomicBool>,
 }
 
-/// The reader thread for the receiver's control and metadata messages.
 /// The receivers' metadata as the reader keeps it: (kind, XML, how far it is trusted).
 type HeardMetadata = Arc<Mutex<Vec<(String, String, Trust)>>>;
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_reader(
-    sock: TcpStream,
-    pre: Vec<crate::frame::Frame>,
-    cx: &Ctx,
-    heard: &Heard,
-    metadata: &HeardMetadata,
-    reader_refresh: Option<Arc<AtomicBool>>,
-    sync_member: &Arc<SyncMember>,
-    link_open: Option<(Arc<crate::link::KeyMemory>, String)>,
-) {
-    let cfg = cx.cfg.clone();
-    let sc = cfg.secure.clone();
-    // Re-sending lost encrypted multicast messages over this link (§E.17.6).
-    let mc_repair = cx
-        .multicast_announcement
-        .as_ref()
-        .and_then(|a| a.group.clone())
-        .zip(cx.link_conn.clone())
-        .map(|(g, lc)| {
-            (
-                g,
-                std::cell::OnceCell::<crate::link::LinkRepairs>::new(),
-                lc,
-            )
-        });
-    let pre = pre.into_iter();
-    // A peer that connects and says nothing is dropped after FIRST_MESSAGE.
-    let waiting_first = pre.len() == 0 && sock.set_read_timeout(Some(FIRST_MESSAGE)).is_ok();
-    // The address this receiver reached, for `%IP%` in ndi_capabilities (§1.5).
-    let local_ip = cx
-        .link_conn
-        .as_ref()
-        .and_then(|l| l.local_ip())
-        .or_else(|| sock.local_addr().ok().map(|a| a.ip()))
-        .map(|ip| ip.to_string())
-        .unwrap_or_default();
-    let r = io::BufReader::new(sock);
-    Reader {
-        w: cx.w.clone(),
-        wants: heard.wants.clone(),
-        low: heard.low.clone(),
-        closed: heard.closed.clone(),
-        cfg,
-        metadata: metadata.clone(),
-        keyframe_requests: heard.keyframe_requests.clone(),
-        reader_size: heard.size_req.clone(),
-        reader_refresh,
-        client: cx.client.clone(),
-        sc,
-        reader_creds: cx.session_creds.clone(),
-        reader_sync: sync_member.clone(),
-        reader_trouble_fp: cx.trouble_fp.clone(),
-        mc_repair,
-        pre,
-        waiting_first,
-        local_ip,
-        r,
-        link_open,
-        peer: cx.peer,
-    }
-    .spawn();
-}
 
 /// The frame loop: each frame of the output to this receiver, on the path and in the form
 /// it asked for, until the output stops, the receiver leaves or trust moves on.
@@ -331,6 +260,7 @@ fn frame_loop<'a>(
         bundle: super::bundle::Bundle::default(),
         ready: Default::default(),
         slow_path,
+        sound: VecDeque::new(),
     };
     while !stop.load(Ordering::Relaxed) && !heard.closed.load(Ordering::Relaxed) {
         fl.send_group_keys(cx)?;
@@ -340,7 +270,8 @@ fn frame_loop<'a>(
                 return Ok(());
             }
         }
-        let f = match incoming.next(cx, heard) {
+        let on_rings = takes_rings(cx, fl);
+        let f = match incoming.next(cx, heard, on_rings) {
             Next::Frame(f) => f,
             Next::Again => continue,
             Next::Ended => return Ok(()),
@@ -362,6 +293,29 @@ struct Incoming {
     bundle: super::bundle::Bundle,
     ready: std::collections::VecDeque<Arc<MediaFrame>>,
     slow_path: bool,
+    /// The sound blocks last taken ([`sound_sent_before`]).
+    sound: VecDeque<std::sync::Weak<MediaFrame>>,
+}
+
+/// Whether `f` is a sound block taken already (the same block, not a copy), remembering
+/// it if not: a shared encoder a receiver just joined passes on the blocks waiting in its
+/// input, which came to the receiver straight too (bug run 2026-12: heard twice, older
+/// after newer).
+pub(super) fn sound_sent_before(
+    sent: &mut VecDeque<std::sync::Weak<MediaFrame>>,
+    f: &Arc<MediaFrame>,
+) -> bool {
+    if !(f.planes.is_empty() && f.hx_video.is_none() && !f.audio.is_empty()) {
+        return false;
+    }
+    if sent.iter().any(|s| std::ptr::eq(s.as_ptr(), Arc::as_ptr(f))) {
+        return true;
+    }
+    if sent.len() >= FrameQueue::MAX {
+        sent.pop_front();
+    }
+    sent.push_back(Arc::downgrade(f));
+    false
 }
 
 /// The next step of the frame loop.
@@ -373,8 +327,64 @@ enum Next {
     Ended,
 }
 
+/// Whether this receiver's sound goes unjoined for this machine's rings (§E.26): one that
+/// can take them (on this machine, `machine/1`, not refused, off multicast), as
+/// [`rings_unjoined`] decides it.
+fn takes_rings(cx: &Ctx, fl: &mut FrameLoop) -> bool {
+    let client = cx.client;
+    let candidate = cx.this_machine
+        && !matches!(fl.path, Some(Path::Multicast))
+        && client.ext.lock_ok().has("machine")
+        && !client.machine_refused.load(Ordering::Relaxed);
+    let offered = fl.rings.offered.is_some();
+    let answered = client.machine_ok.lock_ok().is_some();
+    rings_unjoined(candidate, offered, answered, &mut fl.rings.waiting)
+}
+
+/// How long a receiver that can take this machine's rings has to answer their offer
+/// (§E.26) before its sound is joined as it asked. Ours answer as soon as they read it;
+/// this covers one that never does.
+pub(super) const RINGS_ANSWER_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether a receiver's sound goes unjoined for this machine's rings (§E.26): while it can
+/// take them (`candidate`), until they are `offered` and it answered, and on them once it
+/// said yes (`answered`; a no makes it no candidate). The rings are offered with the first
+/// block they number, and a joined block isn't one: joined from the start, a sound-only
+/// output's blocks never reached them and they were never offered (bug run 2026-12).
+/// `waiting`: since when an offer is unanswered; past [`RINGS_ANSWER_WAIT`] its sound is
+/// joined as asked (unjoined again if it says yes later).
+pub(super) fn rings_unjoined(
+    candidate: bool,
+    offered: bool,
+    answered: bool,
+    waiting: &mut Option<Instant>,
+) -> bool {
+    if !candidate {
+        *waiting = None;
+        return false;
+    }
+    if answered || !offered {
+        return true;
+    }
+    waiting.get_or_insert_with(Instant::now).elapsed() < RINGS_ANSWER_WAIT
+}
+
+/// The least a packet of sound to this receiver holds, ms (0: each block as it comes):
+/// what it asked (`x_idn_audio_ms`), at least `SLOW_PATH_MS` on a slow path. 0 while its
+/// sound goes unjoined for this machine's rings ([`rings_unjoined`]): a joined block isn't
+/// one the rings numbered, so it counted as there already and was lost (bug run 2026-12).
+pub(super) fn bundle_ms(asked: u32, slow_path: bool, on_rings: bool) -> u32 {
+    if on_rings {
+        0
+    } else if slow_path {
+        asked.max(super::bundle::SLOW_PATH_MS)
+    } else {
+        asked
+    }
+}
+
 impl Incoming {
-    fn next(&mut self, cx: &Ctx, heard: &Heard) -> Next {
+    fn next(&mut self, cx: &Ctx, heard: &Heard, on_rings: bool) -> Next {
         if let Some(f) = self.ready.pop_front() {
             return Next::Frame(f);
         }
@@ -395,17 +405,16 @@ impl Incoming {
             }
             return Next::Again;
         };
+        if sound_sent_before(&mut self.sound, &f) {
+            return Next::Again;
+        }
         let asked = heard
             .wants
             .lock_ok()
             .as_ref()
             .and_then(|w| w.audio_ms)
             .unwrap_or(0);
-        let min_ms = if self.slow_path {
-            asked.max(super::bundle::SLOW_PATH_MS)
-        } else {
-            asked
-        };
+        let min_ms = bundle_ms(asked, self.slow_path, on_rings);
         self.ready.extend(self.bundle.take(f, min_ms));
         match self.ready.pop_front() {
             Some(f) => Next::Frame(f),
@@ -455,44 +464,33 @@ struct FrameLoop<'a> {
 
 impl<'a> FrameLoop<'a> {
     fn new(cfg: &SenderConfig, regions: Option<Regions>) -> Self {
-        let path: Option<Path> = None;
-        let current: Option<Wants> = None;
-        let hx_started = false;
-        let offered: u64 = 0;
-        let rings = Rings {
-            take: None,
-            ring_use: None,
-            offered: None,
-            switched: (0, false, false),
-        };
-        let adapt = cfg.adapt_floor.map(|floor| Adapt::new(cfg.quality, floor));
-        let counters = PathCounters::default();
-        let rc = RateControl {
-            q: cfg.quality as f64,
-            max: cfg.quality as f64,
-        };
-        let health = Health::new();
-        let mc_member: Option<crate::mcast::Member> = None;
-        let mc_keys_sent = 0u64;
-        let coding = Coding {
-            coded: None,
-            since: Instant::now(),
-            keyframes_seen: 0,
-            told_hx: cfg.hx,
-        };
         FrameLoop {
-            coding,
-            mc_keys_sent,
-            mc_member,
-            health,
-            rc,
-            counters,
-            adapt,
-            rings,
-            offered,
-            hx_started,
-            current,
-            path,
+            coding: Coding {
+                coded: None,
+                since: Instant::now(),
+                keyframes_seen: 0,
+                told_hx: cfg.hx,
+            },
+            mc_keys_sent: 0,
+            mc_member: None,
+            health: Health::new(),
+            rc: RateControl {
+                q: cfg.quality as f64,
+                max: cfg.quality as f64,
+            },
+            counters: PathCounters::default(),
+            adapt: cfg.adapt_floor.map(|floor| Adapt::new(cfg.quality, floor)),
+            rings: Rings {
+                take: None,
+                ring_use: None,
+                offered: None,
+                switched: (0, false, false),
+                waiting: None,
+            },
+            offered: 0,
+            hx_started: false,
+            current: None,
+            path: None,
             regions,
         }
     }
@@ -536,7 +534,7 @@ impl<'a> FrameLoop<'a> {
         {
             set_mc(Some(wn.low));
         }
-        let f = if changed {
+        let (f, dropped_hx) = if changed {
             open_media(
                 cx,
                 &wn,
@@ -547,8 +545,17 @@ impl<'a> FrameLoop<'a> {
                 &mut *set_mc,
             )?
         } else {
-            f
+            (f, false)
         };
+        // HX frames dropped for the newest: the stream starts again on a keyframe, which
+        // the shared encoder is asked for (bug run 2026-12: the next P-frame went out after
+        // the gap, a broken picture until the encoder's own keyframe).
+        if dropped_hx && self.hx_started {
+            self.hx_started = false;
+            if let Some(slot) = client.slot.lock_ok().as_ref() {
+                slot.keyframe.store(true, Ordering::Relaxed);
+            }
+        }
         self.current = Some(wn.clone());
         client.video.store(wn.video, Ordering::Relaxed);
         // Compressed video for this receiver (§E.18.2), except on multicast and with
@@ -579,20 +586,30 @@ impl<'a> FrameLoop<'a> {
         // from there now, not as SpeedHQ in between. Only just after the move: later, a
         // picture comes from the encoder itself, as SpeedHQ while it can't encode (it
         // won't open, or fails), and must go out (they were all dropped: no picture).
-        if self.coding.coded.is_some()
+        let before_move = self.coding.coded.is_some()
             && f.hx_video.is_none()
             && !f.planes.is_empty()
-            && self.coding.since.elapsed() < Duration::from_millis(100)
-        {
-            return Ok(());
-        }
+            && self.coding.since.elapsed() < Duration::from_millis(100);
         // AAC only to a receiver getting compressed video (§E.19.2).
         wn.aac &= self.coding.coded.is_some();
         // An HX receiver starts on a keyframe (§7.1.3).
-        if let Some((_, key, _)) = &f.hx_video {
-            if !self.hx_started && !key {
-                return Ok(());
-            }
+        let before_key = f
+            .hx_video
+            .as_ref()
+            .is_some_and(|(_, key, _)| !self.hx_started && !key);
+        if before_move || before_key {
+            // The picture is held back, not its sound: it goes alone, as the frame queue
+            // keeps it for a picture it drops (the whole frame went, and with it the sound
+            // of every picture until the keyframe; bug run 2026-12).
+            return match audio_part(&f) {
+                Some(sound) => {
+                    cx.cache.machine.number_like(&f, &sound);
+                    self.send_frame(cx, &sound, wn)
+                }
+                None => Ok(()),
+            };
+        }
+        if f.hx_video.is_some() {
             self.hx_started = true;
         }
         self.send_frame(cx, &f, wn)
@@ -632,6 +649,14 @@ impl<'a> FrameLoop<'a> {
         if let Some(r) = self.regions.as_mut().filter(|_| !regions_ok) {
             r.sent = None;
         }
+        // QUIC's driver skipped a picture this receiver was counted as having: the next is
+        // whole, not an update against a picture it never got (§E.15.3; bug run 2026-12).
+        if let Some(Path::Quic { broken, .. }) = &self.path
+            && broken.swap(false, Ordering::Relaxed)
+            && let Some(r) = self.regions.as_mut()
+        {
+            r.sent = None;
+        }
         let via_machine =
             through_rings(cx, &wn, f, &self.path, &mut self.rings, &mut self.regions)?;
         // (Pictures only: sound comes in frames of its own.)
@@ -656,16 +681,49 @@ impl<'a> FrameLoop<'a> {
                 wants.video = false;
             }
         }
-        let msgs = media_frames_or_skip(
-            f,
-            &wants,
-            quality,
-            cache,
-            self.regions.as_mut().filter(|_| regions_ok),
-        );
+        // On multicast the stream's one sender puts the frame on the wire (§6.4): nothing is
+        // made for this receiver, which is credited with what the stream sent while it was
+        // on it (bug run 2026-12: a message was made for it, thrown away, and counted, and
+        // drove its rate control).
+        let multicast = matches!(self.path, Some(Path::Multicast));
+        let msgs = if multicast {
+            Vec::new()
+        } else {
+            media_frames_or_skip(
+                f,
+                &wants,
+                quality,
+                cache,
+                self.regions.as_mut().filter(|_| regions_ok),
+            )
+        };
+        let share = match cx.multicast_announcement.as_ref().filter(|_| multicast) {
+            Some(ann) => Some(group_share(&ann.sent, &mut self.counters.mc_seen, &wn)),
+            None => {
+                self.counters.mc_seen = None;
+                None
+            }
+        };
+        // On the stream: the quality its pictures are encoded at (the stream's, not this
+        // receiver's own `quality`, which it doesn't follow), told apart in the status and
+        // the report.
+        let group_quality = cx
+            .multicast_announcement
+            .as_ref()
+            .filter(|_| multicast)
+            .map(|ann| ann.quality);
+        client
+            .group_quality
+            .store(group_quality.unwrap_or(0), Ordering::Relaxed);
         let pic_via_machine = via_machine.as_ref().is_some_and(|v| wn.video && !v.video);
         let mut video_sent = pic_via_machine || msgs.iter().any(|(v, _)| *v);
         count_sent(client, &msgs);
+        if let Some(s) = &share {
+            count_group_share(client, s);
+            // (Encoded by the stream, not for it; not for its rate control either: the
+            // stream is at the output's quality.)
+            self.health.group_pictures(s.pictures, s.video_bytes);
+        }
         // Health reporting (§E.5): per-frame accounting, a report about once a second.
         // Audio sent on its own isn't a video frame and doesn't count.
         let video_bytes: usize = msgs.iter().filter(|(v, _)| *v).map(|(_, m)| m.len()).sum();
@@ -677,19 +735,27 @@ impl<'a> FrameLoop<'a> {
             self.health
                 .picture((!pic_via_machine).then_some(t_enc), video_bytes);
         }
-        self.health.report(cx, quality);
+        self.health.report(cx, quality, group_quality);
         if let (Some(mbps), true) = (cfg.target_mbps, has_video && !pic_via_machine) {
             let fps = f.frame_rate.0 as f64 / f.frame_rate.1.max(1) as f64;
             if f.hx_video.is_none() && fps > 0.0 {
                 self.rc.update(video_bytes, mbps * 1e6 / 8.0 / fps);
             }
         }
+        // (Under changed regions: whether this picture is whole or an update.)
+        let regions_whole = self
+            .regions
+            .as_ref()
+            .filter(|_| regions_ok)
+            .and_then(|r| r.pending.as_ref())
+            .map(|p| p.whole);
         video_sent &= send_on_path(
             cx,
             self.path.as_mut().unwrap(),
             f,
             msgs,
             has_video,
+            regions_whole,
             &mut self.counters,
             &mut self.hx_started,
         )?;
@@ -748,6 +814,16 @@ fn count_sent(client: &ClientShared, msgs: &[(bool, Vec<u8>)]) {
         n.fetch_add(1, Ordering::Relaxed);
         b.fetch_add(m.len() as u64, Ordering::Relaxed);
     }
+}
+
+/// The receiver's totals on multicast: its share of what the stream sent (§6.4), counted
+/// for each receiver on it as for each receiver of its own (§8.3.6.1).
+fn count_group_share(client: &ClientShared, s: &GroupShare) {
+    let t = &client.totals;
+    t.video_frames.fetch_add(s.video_messages, Ordering::Relaxed);
+    t.video_bytes.fetch_add(s.video_bytes, Ordering::Relaxed);
+    t.audio_frames.fetch_add(s.audio_messages, Ordering::Relaxed);
+    t.audio_bytes.fetch_add(s.audio_bytes, Ordering::Relaxed);
 }
 
 /// The `ndi_version` both sides send at once (§1.4), with the IDN announcement (§E.2): with
@@ -825,8 +901,8 @@ struct Ctx<'a> {
     secure: bool,
     /// The receiver is on this machine (§E.26).
     this_machine: bool,
-    /// This session in the sync groups' registry (§E.14.4).
-    sync_member: &'a SyncMember,
+    /// This session in the sync groups' registry (§E.14.4); the reader holds it too.
+    sync_member: &'a Arc<SyncMember>,
     /// The receiving device, for slowing file transfers with it (§E.12.5).
     trouble_fp: &'a Option<String>,
 }

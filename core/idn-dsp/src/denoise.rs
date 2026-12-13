@@ -168,9 +168,10 @@ impl Clone for RateDenoiser {
 }
 
 impl RateDenoiser {
-    /// For sound at `rate` (one of 44100, 48000, 96000; another is taken as 48000).
+    /// For sound at `rate` (one of IDN's, `node::rate::RATES`; another is taken as
+    /// 48000).
     pub fn new(rate: u32) -> RateDenoiser {
-        let rate = if matches!(rate, 44_100 | 96_000) {
+        let rate = if idn_open_protocol::node::rate::valid(rate) {
             rate
         } else {
             NETWORK_RATE

@@ -1,7 +1,9 @@
 //! Plays a 16 kHz WAV (16-bit) as an IDN sound source in real time, then quiet:
 //! `send_wav FILE PORT SECONDS` (for trying captions).
 
-use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, Publisher, PublisherConfig};
+use idn_open_protocol::api::{
+    AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig,
+};
 use std::time::{Duration, Instant};
 
 fn main() {
@@ -38,11 +40,8 @@ fn main() {
             .collect();
         k += 960;
         let _ = out.send_audio(
-            AudioBlock {
-                sample_rate: 48000,
-                channels: vec![block.clone(), block],
-            },
-            None,
+            AudioBlock::new(48000, vec![block.clone(), block]),
+            AudioOptions::default(),
         );
         let due = start + Duration::from_millis((k / 48) as u64);
         std::thread::sleep(due.saturating_duration_since(Instant::now()));

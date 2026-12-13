@@ -70,6 +70,29 @@ fn or_end<T>(r: Result<T, String>, stop: &AtomicBool) -> T {
 /// `--list-gpus`: the GPUs whisper can use where it would run with `cfg` (asked of the
 /// worker when one starts, so this process opens no GPU driver), best first, each with
 /// the index `--gpu N` takes; the one `--gpu auto` takes marked.
+/// The sound gathered for whisper: (mono, its rate, samples of an earlier rate not yet
+/// taken).
+type Heard = (Vec<f32>, u32, Option<(Vec<f32>, u32)>);
+
+/// `mono` at `rate` added to `h`. Samples still held at another rate are set aside whole
+/// (taken on, they were resampled at the new rate once; bug run 2026-12); of two changes
+/// before a take, the older one's are dropped.
+fn gather(h: &mut Heard, mono: Vec<f32>, rate: u32) {
+    if h.1 != rate && !h.0.is_empty() {
+        h.2 = Some((std::mem::take(&mut h.0), h.1));
+    }
+    h.1 = rate;
+    h.0.extend(mono);
+}
+
+/// What whisper hears next: samples set aside at an earlier rate first, else a second or
+/// more at the rate now.
+fn next_chunk(h: &mut Heard) -> Option<(Vec<f32>, u32)> {
+    h.2.take().or_else(|| {
+        (h.1 != 0 && h.0.len() >= h.1 as usize).then(|| (std::mem::take(&mut h.0), h.1))
+    })
+}
+
 fn print_gpus(cfg: &EngineConfig) {
     let list = gpus_here(cfg).unwrap_or_else(|e| fail(&e));
     if list.is_empty() {
@@ -299,8 +322,8 @@ pub fn main() {
             "in this process".to_owned()
         }
     );
-    // The sound, gathered on its own thread while whisper works: (mono, rate).
-    let heard: Arc<Mutex<(Vec<f32>, u32)>> = Arc::default();
+    // The sound, gathered on its own thread while whisper works.
+    let heard: Arc<Mutex<Heard>> = Arc::default();
     let listening = {
         let heard = heard.clone();
         let asked = channels.len();
@@ -344,9 +367,7 @@ pub fn main() {
                                     / k
                             })
                             .collect();
-                        let mut h = heard.lock_ok();
-                        h.1 = a.header.sample_rate;
-                        h.0.extend(mono);
+                        gather(&mut heard.lock_ok(), mono, a.header.sample_rate);
                     }
                     Some(InputEvent::Error(e)) => eprintln!("idn-captions: {e}"),
                     _ => {}
@@ -363,10 +384,7 @@ pub fn main() {
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let got = {
-            let mut h = heard.lock_ok();
-            (h.1 != 0 && h.0.len() >= h.1 as usize).then(|| (std::mem::take(&mut h.0), h.1))
-        };
+        let got = next_chunk(&mut heard.lock_ok());
         let Some((chunk, rate)) = got else {
             // No second of sound yet (or none comes): the worker looked after all the
             // same, so one that ended is started again on time.
@@ -409,4 +427,22 @@ pub fn main() {
     let _ = listening.join();
     eprintln!("idn-captions: stopped");
     finished.store(true, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samples_keep_their_rate_across_a_change() {
+        let mut h: Heard = Default::default();
+        gather(&mut h, vec![0.5; 300], 48_000);
+        // Not a second yet: nothing to take.
+        assert_eq!(next_chunk(&mut h), None);
+        gather(&mut h, vec![0.25; 44_100], 44_100);
+        // The 48 kHz samples first, at their own rate, then the 44.1 kHz second.
+        assert_eq!(next_chunk(&mut h), Some((vec![0.5; 300], 48_000)));
+        assert_eq!(next_chunk(&mut h), Some((vec![0.25; 44_100], 44_100)));
+        assert_eq!(next_chunk(&mut h), None);
+    }
 }

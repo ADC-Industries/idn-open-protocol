@@ -257,6 +257,10 @@ pub struct Status {
     pub restarts: u32,
     /// Why it isn't running, or its last error line.
     pub error: Option<String>,
+    /// Which run of [`run`] this is: an ended run's last lines (read after its task was
+    /// ended) change no other run's status, nor bring back one taken away.
+    #[serde(skip)]
+    run: u64,
 }
 
 /// One run of cloudflared, as its lines are read.
@@ -270,6 +274,14 @@ struct RunNow {
     last_err: Option<Instant>,
 }
 
+/// Changes the tunnel's status with `f` when it is run `run`'s; else (off, another run's)
+/// leaves it as it is.
+fn set_for(status: &Mutex<Option<Status>>, run: u64, f: &mut dyn FnMut(&mut Status)) {
+    if let Some(st) = status.lock_ok().as_mut().filter(|st| st.run == run) {
+        f(st);
+    }
+}
+
 /// Runs the tunnel until the task is ended (cloudflared ends with it: its keeper dropped).
 /// `on_address`: the link's address through it, when it is known or changes.
 pub(crate) async fn run(
@@ -281,20 +293,23 @@ pub(crate) async fn run(
         Mode::Token { host: Some(h), .. } => Some(link_url(h)),
         _ => None,
     };
+    static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let this = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *status.lock_ok() = Some(Status {
         mode: s.mode.name().to_owned(),
         address: fixed.clone(),
+        run: this,
         ..Default::default()
     });
     if let Some(a) = &fixed {
         on_address(a.clone());
     }
+    // Only this run's status: cloudflared's output is read on after its task is ended
+    // (turned off, replaced), and its last error line showed a tunnel that was off, or
+    // the old run's error on the new one (bug run 2026-12).
     let set = {
         let status = status.clone();
-        move |f: &mut dyn FnMut(&mut Status)| {
-            let mut st = status.lock_ok();
-            f(st.get_or_insert_with(Status::default));
-        }
+        move |f: &mut dyn FnMut(&mut Status)| set_for(&status, this, f)
     };
     let mut said_missing = false;
     let prog = loop {
@@ -402,6 +417,24 @@ mod tests {
 
     fn parse(mode: &str, token: Option<&str>, host: Option<&str>) -> io::Result<Option<Settings>> {
         Settings::parse(Some(mode), token, host, None, "0.0.0.0:8080")
+    }
+
+    /// An ended run's late lines (cloudflared stopping) neither bring back a status taken
+    /// away nor change the next run's (bug run 2026-12).
+    #[test]
+    fn an_ended_runs_lines_change_no_status() {
+        let status = Mutex::new(None);
+        set_for(&status, 1, &mut |st| st.error = Some("context canceled".into()));
+        assert!(status.lock_ok().is_none(), "off stays off");
+        *status.lock_ok() = Some(Status {
+            mode: "quick".into(),
+            run: 2,
+            ..Default::default()
+        });
+        set_for(&status, 1, &mut |st| st.error = Some("context canceled".into()));
+        assert_eq!(status.lock_ok().as_ref().unwrap().error, None, "not the new run's");
+        set_for(&status, 2, &mut |st| st.connected = true);
+        assert!(status.lock_ok().as_ref().unwrap().connected, "its own run's");
     }
 
     #[test]

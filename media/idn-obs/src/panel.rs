@@ -11,7 +11,7 @@
 use crate::{ffi, log};
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::api::Output;
-use idn_open_protocol::web::{Handler, Request, Response, serve};
+use idn_web::{Handler, Request, Response, serve};
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_void;
@@ -217,7 +217,7 @@ unsafe extern "C" fn on_menu(_: *mut c_void) {
         .as_ref()
         .map(|s| s.url.clone())
         .unwrap_or_default();
-    if url.is_empty() || !idn_open_protocol::web::open_browser(&url) {
+    if url.is_empty() || !idn_web::open_browser(&url) {
         log(
             ffi::LOG_WARNING,
             &format!("settings page: open {url} in a browser"),
@@ -589,7 +589,7 @@ fn handle(r: Request) -> Response {
             json!({"ok": false, "error": e}).to_string(),
         )
     };
-    if let Some(a) = idn_open_protocol::web::ui::asset(&r.path).filter(|_| r.method == "GET") {
+    if let Some(a) = idn_web::ui::asset(&r.path).filter(|_| r.method == "GET") {
         return a;
     }
     match (r.method.as_str(), r.path.as_str()) {
@@ -600,7 +600,7 @@ fn handle(r: Request) -> Response {
             Response::json(state().to_string()).with("Cache-Control", "no-store")
         }
         ("POST", "/api/v1/settings") => {
-            if !r.may_change("X-IDN-OBS") {
+            if !r.may_change(idn_web::guard::OBS.header) {
                 return err("403 Forbidden", "missing X-IDN-OBS: 1");
             }
             let v: Value = match serde_json::from_slice(&r.body) {

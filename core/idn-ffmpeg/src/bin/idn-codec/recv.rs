@@ -9,11 +9,7 @@ pub(super) fn save_y4m(path: &str, p: &idn_open_protocol::shq::Picture) -> std::
     let [y, cb, cr, ..] = &p.planes[..] else {
         return Err(std::io::Error::other("not a Y'CbCr picture"));
     };
-    let chroma = match (cb.width * 2 > y.width, cb.height * 2 > y.height) {
-        (true, true) => "444",
-        (false, true) => "422",
-        _ => "420jpeg",
-    };
+    let chroma = y4m_chroma((y.width, y.height), (cb.width, cb.height));
     let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
     writeln!(
         f,
@@ -25,6 +21,17 @@ pub(super) fn save_y4m(path: &str, p: &idn_open_protocol::shq::Picture) -> std::
         f.write_all(&pl.data[..pl.width * pl.height])?;
     }
     f.flush()
+}
+
+/// The Y4M chroma tag for luma `y` and chroma `c` (width, height): a halved plane is
+/// rounded up, so an odd size is still 4:2:0 or 4:2:2 (bug run 2026-12: 961 wide beside
+/// 1921 was taken for 4:4:4).
+fn y4m_chroma(y: (usize, usize), c: (usize, usize)) -> &'static str {
+    match (c.0 > y.0.div_ceil(2), c.1 > y.1.div_ceil(2)) {
+        (true, true) => "444",
+        (false, true) => "422",
+        _ => "420jpeg",
+    }
 }
 
 pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
@@ -157,7 +164,7 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
                     let _ = writeln!(
                         w,
                         "{},{:.3},{},{},{},{},{}",
-                        now_100ns() / 10,
+                        timestamp_now() / 10,
                         now.duration_since(v.received).as_secs_f64() * 1e3,
                         v.header.timestamp,
                         v.header.timecode,
@@ -167,7 +174,7 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
                     );
                 }
                 // Sender and receiver clocks agree on one machine or with NTP/PTP.
-                let lat = (now_100ns() - v.header.timestamp) as f64 / 1e4;
+                let lat = (timestamp_now() - v.header.timestamp) as f64 / 1e4;
                 if (0.0..2000.0).contains(&lat) {
                     lat_sum += lat;
                     lat_n += 1;
@@ -229,4 +236,19 @@ pub(super) fn recv(mut args: idn_open_protocol::cli::Args) {
         );
     }
     println!("  IDN extensions: {}", st.extensions.join(" "));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::y4m_chroma;
+
+    #[test]
+    fn the_y4m_chroma_tag_holds_for_odd_sizes() {
+        assert_eq!(y4m_chroma((1920, 1080), (960, 540)), "420jpeg");
+        assert_eq!(y4m_chroma((1921, 1081), (961, 541)), "420jpeg");
+        assert_eq!(y4m_chroma((1920, 1081), (960, 541)), "420jpeg");
+        assert_eq!(y4m_chroma((1921, 1081), (961, 1081)), "422");
+        assert_eq!(y4m_chroma((1921, 1081), (1921, 1081)), "444");
+        assert_eq!(y4m_chroma((1920, 1080), (1920, 1080)), "444");
+    }
 }

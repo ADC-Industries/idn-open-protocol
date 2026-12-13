@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn a_size_changed_at_the_start_is_sent() {
+    use idn_common::sync::LockOk as _;
+    // Secure QUIC: not while another test simulates UDP blocked.
+    let _g = crate::secure::SQUIC.lock_ok();
     // Encrypted, as on a site: the session takes longer to start, so the window is wider.
     let secure = || Some(idn_open_protocol::secure::SecureConfig::new("St Mark").unwrap());
     let publisher = Publisher::new(PublisherConfig {

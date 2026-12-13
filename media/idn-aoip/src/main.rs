@@ -266,29 +266,34 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
 
     // Transmit flows the device has (multicast ones kept from before) into the engine.
     let max_fpp = Arc::new(AtomicUsize::new(0));
-    let start_tx = |i: usize| {
-        let d = server.device.lock_ok();
-        let Some(f) = d.tx_flows.flows.get(i).and_then(|f| f.as_ref()) else {
-            return;
-        };
-        max_fpp.fetch_max(usize::from(f.fpp), Ordering::Release);
-        engine.tx.lock_ok().insert(
-            (i + 1) as u16,
-            TxRun::new(
-                SocketAddr::from(f.to),
-                f.channels.clone(),
-                f.bytes,
-                f.fpp,
-                f.multicast,
-            ),
-        );
+    let start_tx = {
+        let (server, engine, max_fpp) = (server.clone(), engine.clone(), max_fpp.clone());
+        move |i: usize| {
+            let d = server.device.lock_ok();
+            let Some(f) = d.tx_flows.flows.get(i).and_then(|f| f.as_ref()) else {
+                return;
+            };
+            // (A multicast flow sends once its group is checked and held: started then.)
+            if f.multicast && !f.held {
+                return;
+            }
+            max_fpp.fetch_max(usize::from(f.fpp), Ordering::Release);
+            engine.tx.lock_ok().insert(
+                (i + 1) as u16,
+                TxRun::new(
+                    SocketAddr::from(f.to),
+                    f.channels.clone(),
+                    f.bytes,
+                    f.fpp,
+                    f.multicast,
+                ),
+            );
+        }
     };
     // A multicast flow's group checked and held before it sends (§2.6): another group
-    // when someone holds it.
-    let mut held: std::collections::BTreeMap<u16, Ipv4Addr> = Default::default();
-    let claim = |n: u16, held: &mut std::collections::BTreeMap<u16, Ipv4Addr>| {
-        groups::claim(&server, ip, n, held, &start_tx)
-    };
+    // when someone holds it. On a thread of its own (groups::spawn).
+    let groups = groups::spawn(server.clone(), ip, start_tx.clone())
+        .map_err(|e| format!("the multicast groups' thread: {e}"))?;
     let multicast: Vec<usize> = server
         .device
         .lock_ok()
@@ -299,7 +304,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
         .filter_map(|(i, f)| f.as_ref().filter(|f| f.multicast).map(|_| i))
         .collect();
     for i in multicast {
-        claim((i + 1) as u16, &mut held);
+        let _ = groups.send(groups::Ask::Claim((i + 1) as u16));
     }
     server.announce();
     // The network's devices read for the Site Manager (R.32 stage 1a): beside being one.
@@ -437,12 +442,12 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
             Ok(Event::Changed(c)) => {
                 use idn_aoip_device::arc::Change;
                 match c {
-                    Change::FlowCreated(n) => claim(n, &mut held),
+                    Change::FlowCreated(n) => {
+                        let _ = groups.send(groups::Ask::Claim(n));
+                    }
                     Change::FlowDeleted(n) => {
                         engine.tx.lock_ok().remove(&n);
-                        if let Some(g) = held.remove(&n) {
-                            server.release(g);
-                        }
+                        let _ = groups.send(groups::Ask::Release(n));
                     }
                     Change::Subscription(_) => {
                         let _ = wake_tx.send(());

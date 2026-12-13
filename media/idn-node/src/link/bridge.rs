@@ -157,7 +157,8 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
                 // The device's PUBACK once the outbox (on disk) has it; one it can't take
                 // is an error to the device and said in the log (deep bug run 2026-11-09).
                 let topic = m.topic.clone();
-                let r = tokio::task::spawn_blocking(move || n.send("idn.mqtt", payload)).await;
+                let r = tokio::task::spawn_blocking(move || n.send(idn_link::mqtt::KIND, payload))
+                    .await;
                 saved.done(matches!(r, Ok(Ok(_))));
                 match r {
                     Ok(Ok(_)) => {}
@@ -200,7 +201,7 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
     // A message no device has subscribed for yet is held here, not lost: taken, it is
     // done at the Site Manager (idn-site-manager.md §SM.6.4).
     node.set_downlink(move |it| {
-        it.kind == "idn.mqtt"
+        it.kind == idn_link::mqtt::KIND
             && bridge_decode(&it.payload).is_some_and(|m| {
                 match blocking(|| broker.publish_or_hold(&m)) {
                     Ok(true) => {
@@ -232,6 +233,28 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
     ))
 }
 
+/// A loopback port to suggest for the endpoint when its address `taken` couldn't be had:
+/// the Node's own (`ports::NODE_MQTT_LOOPBACK`) unless that is the one taken, else one the
+/// system finds free now (the message said to take 1885 when 1885 was the port taken:
+/// lab round 2026-12). `None` when neither can be bound (the message then says how to set one).
+pub fn other_loopback(taken: &str) -> Option<u16> {
+    let taken = taken.parse::<std::net::SocketAddr>().ok().map(|a| a.port());
+    // (Bound and let go at once: free now, not held for the Node.)
+    let free = |p: u16| {
+        std::net::TcpListener::bind(("127.0.0.1", p))
+            .and_then(|l| l.local_addr())
+            .ok()
+            .map(|a| a.port())
+    };
+    let own = idn_common::ports::NODE_MQTT_LOOPBACK;
+    if taken != Some(own)
+        && let Some(p) = free(own)
+    {
+        return Some(p);
+    }
+    free(0).filter(|p| Some(*p) != taken)
+}
+
 #[cfg(test)]
 mod tests {
     use idn_common::ports;
@@ -248,5 +271,16 @@ mod tests {
             super::BESIDE_SITE_MANAGER,
             format!("127.0.0.1:{}", ports::NODE_MQTT_LOOPBACK)
         );
+    }
+
+    /// The port suggested when the endpoint's is taken is another one (it said 1885 when
+    /// 1885 was the one taken).
+    #[test]
+    fn another_port_than_the_one_taken() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = held.local_addr().unwrap();
+        assert_ne!(super::other_loopback(&at.to_string()), Some(at.port()));
+        let own = format!("127.0.0.1:{}", ports::NODE_MQTT_LOOPBACK);
+        assert_ne!(super::other_loopback(&own), Some(ports::NODE_MQTT_LOOPBACK));
     }
 }

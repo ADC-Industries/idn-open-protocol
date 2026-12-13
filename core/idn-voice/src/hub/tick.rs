@@ -1,6 +1,7 @@
 //! The hub's quarter-second tick: half-duplex limits, the longest talk, unanswered calls.
 
 use super::*;
+use idn_voice_audio::reason;
 
 impl Hub {
     // ---- time
@@ -23,14 +24,14 @@ impl Hub {
                     None => t.started.elapsed() > first,
                 };
                 if t.until.is_some_and(|u| now >= u) {
-                    Some((*id, "time limit"))
+                    Some((*id, reason::talk::TIME_LIMIT))
                 } else if quiet && s.who.feed.is_none() {
                     // (A program's talk is its own: an IEM feed's source may go quiet.)
-                    Some((*id, "no sound"))
+                    Some((*id, reason::talk::NO_SOUND))
                 } else if t.started.elapsed() > MAX_TALK && s.who.program != Program::Feed {
                     // (An IEM channel's feed talks for good: it started once, at its
                     // connection, and nothing would start it again.)
-                    Some((*id, "too long"))
+                    Some((*id, reason::talk::TOO_LONG))
                 } else {
                     None
                 }
@@ -53,7 +54,7 @@ impl Hub {
             })
             .collect();
         for (id, ..) in &roll {
-            self.stop_talk_locked(&mut st, *id, "a new recording");
+            self.stop_talk_locked(&mut st, *id, reason::talk::NEW_RECORDING);
         }
         let unanswered: Vec<u64> = st
             .calls
@@ -78,6 +79,9 @@ impl Hub {
         self.sos_realert_locked(&mut st);
         self.enrols.lock_ok().prune();
         Self::send_members(&mut st);
+        if std::mem::take(&mut st.presence_dirty) {
+            self.send_presence(&st);
+        }
         drop(st);
         for (id, target, n) in roll {
             let _ = self.talk_start(id, target, n);

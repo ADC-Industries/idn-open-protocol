@@ -128,6 +128,17 @@ impl Mapping {
                     _ => false,
                 })
     }
+
+    /// Whether deleting this mapping deletes `other` too: PCP and NAT-PMP delete by this
+    /// host's address and inside port on the router (PCP's nonce, kept for a fresh ask,
+    /// aside), never by the outside port, and a router keeps one table for both.
+    fn unmap_takes(&self, other: &Mapping) -> bool {
+        let router = |m: &Mapping| match m.detail {
+            Detail::Pcp { server, .. } | Detail::NatPmp { server } => Some(server),
+            Detail::Upnp(_) => None,
+        };
+        self.internal == other.internal && router(self).is_some() && router(self) == router(other)
+    }
 }
 
 /// When a lease of `left` (granted, or what is left of one) is renewed: at half, no sooner
@@ -153,8 +164,11 @@ pub async fn map(want: &Want, held: Option<&Mapping>) -> io::Result<Mapping> {
     let m = map_afresh(want, held, &mut said).await;
     // The held one not renewed but another made (another way, or another device): the
     // held one deleted, best effort, rather than left (a UPnP forward may have no end).
+    // Not when that delete would take the new one with it: the same router's PCP or
+    // NAT-PMP granting another outside port (bug run 2026-12).
     if let (Ok(m), Some(h)) = (&m, held)
         && !h.same_forward(m)
+        && !h.unmap_takes(m)
     {
         let _ = tokio::time::timeout(UNMAP_HELD_WITHIN, unmap(h)).await;
     }
@@ -573,5 +587,65 @@ mod tests {
             let r = renew_at(s(secs));
             assert!(r >= RENEW_MIN && r + RENEW_MARGIN <= s(secs), "{secs}: {r:?}");
         }
+    }
+
+    /// A renewal the router refuses, then a fresh ask on the same router granting another
+    /// outside port: the held mapping isn't deleted, since PCP deletes by the inside port
+    /// and nonce, and that delete would take the new mapping with it. (A stand-in PCP
+    /// router on a loopback address of its own, as the protocol's port is fixed: Linux
+    /// answers on all of 127/8.)
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_fresh_mapping_on_the_same_router_is_not_deleted_with_the_held_one() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gw = Ipv4Addr::new(127, 83, 51, 1);
+        let router = tokio::net::UdpSocket::bind((gw, SERVER_PORT)).await.unwrap();
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let seen = deletes.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1100];
+            let mut asks = 0;
+            loop {
+                let Ok((n, from)) = router.recv_from(&mut buf).await else { return };
+                if n != 60 {
+                    continue;
+                }
+                // The answer: the request with the response bit, a result, what is granted.
+                let mut a = buf[..60].to_vec();
+                a[1] |= 0x80;
+                if a[4..8] == [0; 4] {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    asks += 1;
+                    // The renewal: "no resources"; the fresh ask: another outside port.
+                    a[3] = if asks == 1 { 8 } else { 0 };
+                    a[42..44].copy_from_slice(&40002u16.to_be_bytes());
+                    let ext = Ipv4Addr::new(203, 0, 113, 7).to_ipv6_mapped().octets();
+                    a[44..60].copy_from_slice(&ext);
+                }
+                let _ = router.send_to(&a, from).await;
+            }
+        });
+        let want = Want {
+            local_ip: Some(Ipv4Addr::LOCALHOST),
+            port: 29206,
+            gateway: Some(gw),
+            ..Want::default()
+        };
+        let held = Mapping {
+            via: Via::Pcp,
+            external: "203.0.113.7:40001".parse().unwrap(),
+            internal: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 29206),
+            lease: LEASE,
+            detail: Detail::Pcp {
+                server: gw,
+                nonce: [7; 12],
+            },
+        };
+        let m = map(&want, Some(&held)).await.unwrap();
+        assert_eq!(m.via, Via::Pcp);
+        assert_eq!(m.external, "203.0.113.7:40002".parse().unwrap());
+        assert_eq!(deletes.load(Ordering::SeqCst), 0, "the new mapping was deleted");
     }
 }

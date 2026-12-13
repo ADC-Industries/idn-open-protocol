@@ -2,6 +2,7 @@
 //! endpoint's accept loop, and the reaper of idle connections.
 
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 impl Channel {
     /// The live connections to device `fp`, one per endpoint of it: its announced
@@ -102,6 +103,17 @@ impl Channel {
         {
             *c.last_used.lock_ok() = Instant::now();
         }
+    }
+
+    /// A file transfer (or a request) on connection `conn` to device `fp`, counted while
+    /// the guard lives: the reaper doesn't close a connection with one under way (bug run
+    /// 2026-12: one longer than [`IDLE_CLOSE`] was cut). `None` for a connection no longer
+    /// kept.
+    pub(super) fn transfer(&self, fp: &str, conn: &Wire) -> Option<Transfer> {
+        let id = conn.id();
+        let conns = self.conns.lock_ok();
+        let c = conns.get(fp)?.iter().find(|c| c.conn.id() == id)?;
+        Some(Transfer::new(c.transfers.clone(), c.last_used.clone()))
     }
 
     /// A new connection to device `fp`'s announced endpoint: QUIC first; when its
@@ -251,7 +263,6 @@ impl Channel {
             fingerprint: info.fingerprint,
             name: info.name,
             kind: info.kind,
-            admin: info.admin,
         };
         Ok((peer, cert))
     }
@@ -284,6 +295,7 @@ impl Channel {
                     outgoing,
                     port,
                     last_used: Arc::new(Mutex::new(Instant::now())),
+                    transfers: Arc::default(),
                 });
                 return conn;
             }
@@ -305,6 +317,7 @@ impl Channel {
             outgoing,
             port,
             last_used: Arc::new(Mutex::new(Instant::now())),
+            transfers: Arc::default(),
         });
         conn
     }
@@ -512,6 +525,36 @@ pub(super) async fn accept_loop(endpoint: quinn::Endpoint, ch: Weak<Channel>) {
     }
 }
 
+/// A file transfer under way on a connection ([`Channel::transfer`]): counted until
+/// dropped, and the connection noted as used when it ends.
+pub(super) struct Transfer {
+    transfers: Arc<AtomicUsize>,
+    last_used: Arc<Mutex<Instant>>,
+}
+
+impl Transfer {
+    pub(super) fn new(transfers: Arc<AtomicUsize>, last_used: Arc<Mutex<Instant>>) -> Self {
+        transfers.fetch_add(1, Ordering::Relaxed);
+        Transfer {
+            transfers,
+            last_used,
+        }
+    }
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        *self.last_used.lock_ok() = Instant::now();
+        self.transfers.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether a connection last used at `last_used`, with `transfers` file transfers under
+/// way on it, is idle: no stream opened for [`IDLE_CLOSE`] and none moving a file.
+pub(super) fn is_idle(last_used: Instant, transfers: usize) -> bool {
+    transfers == 0 && last_used.elapsed() >= IDLE_CLOSE
+}
+
 /// Closes connections idle for [`IDLE_CLOSE`], and those to devices a newer CRL
 /// revokes (checked every second, §E.10.6).
 pub(super) async fn reaper(ch: Weak<Channel>) {
@@ -523,7 +566,7 @@ pub(super) async fn reaper(ch: Weak<Channel>) {
         for list in conns.values_mut() {
             list.retain(|c| {
                 let revoked = anchor.as_ref().is_none_or(|a| a.verify(&c.cert).is_err());
-                let idle = c.last_used.lock_ok().elapsed() >= IDLE_CLOSE;
+                let idle = is_idle(*c.last_used.lock_ok(), c.transfers.load(Ordering::Relaxed));
                 if revoked {
                     c.conn.close(3, b"revoked");
                 } else if idle {

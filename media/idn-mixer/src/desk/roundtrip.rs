@@ -45,8 +45,12 @@ pub enum RoundTrip {
 
 impl Desk {
     /// Starts a round-trip test from desk output `output` to desk input `input` (both
-    /// from 1).
+    /// from 1); refused while one runs (the second took the first's place, and both
+    /// callers got its result; bug run 2026-12).
     pub fn start_round_trip(&mut self, output: usize, input: usize) -> Result<(), String> {
+        if self.round_trip_active() {
+            return Err("a latency test is running: try again in a few seconds".into());
+        }
         let (inputs, outputs) = self.io();
         if !(1..=outputs).contains(&output) {
             return Err(format!("output: 1 to {outputs}"));

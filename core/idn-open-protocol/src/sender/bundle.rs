@@ -49,14 +49,16 @@ fn clock_tag_only(m: &str) -> bool {
     crate::xml::parse(m).is_some_and(|e| e.name == "x_idn_clock" && e.children.is_empty())
 }
 
-/// Where `h`'s sound ends, in its timestamp's units (100 ns).
-fn end_of(h: &MediaFrame) -> i64 {
-    h.timestamp + h.audio[0].len() as i64 * 10_000_000 / i64::from(h.sample_rate.max(1))
+/// Whether `t` is where `n` samples at `rate` from `start` end, within two samples (all
+/// in 100 ns units).
+fn ends_at(start: i64, n: usize, rate: u32, t: i64) -> bool {
+    let rate = i64::from(rate.max(1));
+    let end = start.saturating_add(n as i64 * 10_000_000 / rate);
+    t.abs_diff(end) <= (2 * 10_000_000 / rate) as u64
 }
 
 fn copy_of(f: &MediaFrame) -> MediaFrame {
     MediaFrame {
-        captions: Vec::new(),
         fourcc: f.fourcc,
         width: f.width,
         height: f.height,
@@ -69,13 +71,9 @@ fn copy_of(f: &MediaFrame) -> MediaFrame {
         // (The site clock's tag, when it has one: the joined block's time is site time.)
         metadata: f.metadata.clone(),
         interlaced: f.interlaced,
-        hx_video: None,
-        hx_audio: None,
         // (Its coded sound, if any was made, is the first block's alone.)
         content_id: None,
-        precise: None,
-        #[cfg(feature = "gpu")]
-        gpu: None,
+        ..Default::default()
     }
 }
 
@@ -100,18 +98,26 @@ impl Bundle {
         let mut out = Vec::new();
         // Joined only when it follows on: the same rate, channels and clock tag, and its
         // time where the held sound ends (within two samples) — a gap (a sender that
-        // paused, blocks dropped on a slow path) isn't closed up.
+        // paused, blocks dropped on a slow path) isn't closed up. The time is the
+        // sample-counted timecode (R1-49) or the timestamp: one taken as each block was
+        // sent is off by the sender's scheduling, far more than two samples, and nothing
+        // was joined (bug run 2026-12).
         let follows = self.held.as_ref().is_some_and(|h| {
+            let (n, rate) = (h.audio[0].len(), h.sample_rate);
             h.sample_rate == f.sample_rate
                 && h.audio.len() == f.audio.len()
                 && h.metadata == f.metadata
-                && (f.timestamp - end_of(h)).abs()
-                    <= 2 * 10_000_000 / i64::from(f.sample_rate.max(1))
+                && (ends_at(h.timecode, n, rate, f.timecode)
+                    || ends_at(h.timestamp, n, rate, f.timestamp))
         });
         match self.held.as_mut() {
             Some(h) if follows => {
+                // (The held channel is this bundle's own after the first block joined:
+                // taken back without a copy from then on.)
                 for (d, s) in h.audio.iter_mut().zip(&f.audio) {
-                    d.extend_from_slice(s);
+                    let mut joined = std::mem::take(d).into_vec();
+                    joined.extend_from_slice(s);
+                    *d = joined.into();
                 }
             }
             _ => {
@@ -135,7 +141,7 @@ mod tests {
 
     fn sound(n: usize, ts: i64) -> Arc<MediaFrame> {
         Arc::new(MediaFrame {
-            audio: vec![vec![0.5; n]; 2],
+            audio: crate::samples::Samples::share(vec![vec![0.5; n]; 2]),
             sample_rate: 48_000,
             timestamp: ts,
             ..Default::default()
@@ -212,5 +218,20 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].audio[0].len(), 32);
         assert!(out[1].metadata.is_some());
+    }
+
+    /// Blocks stamped as they were sent (off by the sender's scheduling) are joined by
+    /// their sample-counted timecode (bug run 2026-12: only exact timestamps were).
+    #[test]
+    fn blocks_sent_late_are_joined_by_their_timecode() {
+        let mut b = Bundle::default();
+        let mut sent = Vec::new();
+        for k in 0..8i64 {
+            let mut f = copy_of(&sound(32, k * 6667 + (k % 3) * 3_000));
+            f.timecode = 1_000_000 + k * 32 * 10_000_000 / 48_000;
+            sent.extend(b.take(Arc::new(f), SLOW_PATH_MS));
+        }
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].audio[0].len(), 256);
     }
 }

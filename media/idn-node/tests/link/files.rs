@@ -174,9 +174,17 @@ fn a_large_file_each_way_and_a_resumed_fetch() {
     });
     let n = again.unwrap();
     wait("linked again", 20, || n.status().connected);
-    // Resumed, not started over: what was held is still there.
-    assert!(std::fs::metadata(&part).map_or(true, |m| m.len() >= held));
-    wait("the resumed file whole", 60, || n.files().get("show-2").is_some());
+    // Resumed, not started over: the part never goes below what was held while the rest
+    // comes (one started over is discarded and grows again from 0). Watched throughout,
+    // not once before the offer came again (bug run 2026-12).
+    let mut least = u64::MAX;
+    wait("the resumed file whole", 60, || {
+        if let Ok(m) = std::fs::metadata(&part) {
+            least = least.min(m.len());
+        }
+        n.files().get("show-2").is_some()
+    });
+    assert!(least >= held, "started over: the part went down to {least} of {held}");
     let (p, got) = n.files().get("show-2").unwrap();
     assert_eq!(got.sha256, sha(&third));
     assert_eq!(std::fs::read(p).unwrap(), third);

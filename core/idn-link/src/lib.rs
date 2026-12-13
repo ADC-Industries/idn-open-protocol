@@ -31,6 +31,25 @@ pub mod token;
 pub mod transport;
 pub mod wire;
 
+/// The MQTT bridge's item over the link (idn-site-manager.md §SM.6.4).
+pub mod mqtt {
+    /// The type of a message carrying MQTT messages between a machine's local endpoint
+    /// and the site's broker, both ways (`idn_mqtt::bridge_encode`'s bytes).
+    pub const KIND: &str = "idn.mqtt";
+}
+
+/// Updates over the link (idn-site-manager.md §SM.9.3).
+pub mod update {
+    /// The command offering a machine a release (JSON `{"manifest", "signature",
+    /// "when"}`), held a day and claimed once.
+    pub const OFFER: &str = "idn.update.offer";
+    /// A machine's request for a piece of its platform's package (JSON `{"product",
+    /// "version", "platform", "offset", "len"}`), answered by the Site Manager itself.
+    pub const PIECE: &str = "idn.update.piece";
+    /// The command asking a machine for the rollback (JSON `{}`).
+    pub const ROLLBACK: &str = "idn.update.rollback";
+}
+
 /// A named value sent up the link (idn-link.md §L.6.2): a point's reading, a status, a health fact.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct Value {

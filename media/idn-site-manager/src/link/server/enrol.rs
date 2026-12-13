@@ -6,7 +6,8 @@ use super::*;
 impl SiteManager {
     /// Mints a token valid for `ttl`, giving the machine `name` (if set) and `tags`
     /// (checked as [`set_tags`](Self::set_tags) checks them: the machine gets them as
-    /// it enrols, with no other check on the way). `InvalidInput` for a bad tag.
+    /// it enrols, with no other check on the way). `InvalidInput` for a bad tag or a name
+    /// over [`TOKEN_NAME_CHARS`].
     pub fn mint_token(
         &self,
         name: Option<String>,
@@ -14,6 +15,14 @@ impl SiteManager {
         ttl: Duration,
     ) -> io::Result<(String, TokenRecord)> {
         check_tags(&tags)?;
+        if name
+            .as_ref()
+            .is_some_and(|n| n.chars().count() > TOKEN_NAME_CHARS)
+        {
+            return Err(idn_common::err::invalid_input(format!(
+                "name: {TOKEN_NAME_CHARS} characters at most"
+            )));
+        }
         let t = Token::new(&self.ca_fingerprint(), self.public_urls())?;
         let now = wire::now_ms();
         let rec = TokenRecord {
@@ -51,6 +60,17 @@ impl SiteManager {
     pub fn revoke_token(&self, id: &str) -> io::Result<bool> {
         let gone = self.0.store.write(|w| w.remove(TOKENS, id))?.is_some();
         Ok(gone)
+    }
+
+    /// Drops the tokens that ran out longer than [`Config::tokens_kept`] ago, used or not
+    /// (they were kept for ever, and listed: code review 2026-12). The number dropped.
+    pub(super) fn prune_tokens(&self) -> io::Result<u64> {
+        let before = wire::now_ms() - self.0.cfg.tokens_kept.as_millis() as i64;
+        self.0.store.write(|w| {
+            w.retain(TOKENS, |_, b| {
+                serde_json::from_slice::<TokenRecord>(b).map_or(true, |t| t.expires_ms >= before)
+            })
+        })
     }
 
     /// Checks a join against its token and enrols the machine (idn-site-manager.md §SM.4.4).
@@ -164,7 +184,23 @@ impl SiteManager {
             left: false,
             online: None,
         };
-        self.put_machine(&m)?;
+        // A machine given tags on the LAN before (§SM.4.5) keeps them when the token gives
+        // none; moved into its record in the write that makes it.
+        let m = self.0.store.write(move |w| {
+            let mut m = m;
+            let lan = w
+                .remove(LAN_TAGS, m.fingerprint.as_str())?
+                .and_then(|b| serde_json::from_slice::<BTreeMap<String, String>>(&b).ok());
+            if let Some(t) = lan.filter(|_| m.tags.is_empty()) {
+                m.tags = t;
+            }
+            w.insert(
+                MACHINES,
+                m.fingerprint.as_str(),
+                serde_json::to_vec(&m).map_err(err)?.as_slice(),
+            )?;
+            Ok(m)
+        })?;
         // The site CA's new device, sent to the store's copy of the folder.
         self.files_changed();
         self.emit(Event::Enrolled(Box::new(m.clone()), "token"));
@@ -245,7 +281,11 @@ impl SiteManager {
                 }
                 None => return Ok(Rejoined::NoRecord),
             };
-            w.insert(MACHINES, fp, serde_json::to_vec(&m).map_err(err)?.as_slice())?;
+            w.insert(
+                MACHINES,
+                fp,
+                serde_json::to_vec(&m).map_err(err)?.as_slice(),
+            )?;
             Ok(Rejoined::TakenBack(Box::new(m)))
         });
         let m = match made {
@@ -260,7 +300,9 @@ impl SiteManager {
                 }));
                 self.audit(
                     "machine",
-                    idn_mqtt::topic::machine_level(name).as_deref().unwrap_or(""),
+                    idn_mqtt::topic::machine_level(name)
+                        .as_deref()
+                        .unwrap_or(""),
                     "machine.join",
                     serde_json::json!({ "fingerprint": fp, "name": name, "method": method }),
                 );
@@ -302,12 +344,12 @@ impl SiteManager {
     /// The record of a machine the site CA enrolled on the LAN (code or approval), made
     /// when it first connects over the link: the name it joined under (the site's, maybe
     /// the administrator's at approval; its hello's only if that is empty: a name set on
-    /// the machine since it started is in its join, not yet in its hello), no tags, a topic
-    /// of its own; `linked` journalled and audited `machine.linked`. `None` when it is
-    /// revoked.
+    /// the machine since it started is in its join, not yet in its hello), the tags it was
+    /// given on the LAN (moved out of [`LAN_TAGS`]; else none), a topic of its own;
+    /// `linked` journalled and audited `machine.linked`. `None` when it is revoked.
     fn first_link_record(
         &self,
-        dev: idn_open_protocol::trust::EnrolledDevice,
+        dev: idn_authority::EnrolledDevice,
         hello: &serde_json::Value,
     ) -> Option<Machine> {
         let fp = dev.fingerprint.as_str();
@@ -345,22 +387,32 @@ impl SiteManager {
                 .get(MACHINES, fp)?
                 .and_then(|v| serde_json::from_slice::<Machine>(&v).ok())
             {
-                return Ok(Some(there));
+                return Ok(Some((there, false)));
             }
-            w.insert(MACHINES, fp, serde_json::to_vec(&m).map_err(err)?.as_slice())?;
-            Ok(Some(m.clone()))
+            // The tags it was given on the LAN go into its record, in this write (§SM.4.5).
+            let mut made = m.clone();
+            if let Some(t) = w
+                .remove(LAN_TAGS, fp)?
+                .and_then(|b| serde_json::from_slice::<BTreeMap<String, String>>(&b).ok())
+            {
+                made.tags = t;
+            }
+            w.insert(
+                MACHINES,
+                fp,
+                serde_json::to_vec(&made).map_err(err)?.as_slice(),
+            )?;
+            Ok(Some((made, true)))
         });
-        let got = match written {
-            Ok(Some(got)) => got,
+        let m = match written {
+            Ok(Some((got, false))) => return Some(got),
+            Ok(Some((made, true))) => made,
             Ok(None) => return None,
             Err(e) => {
                 idn_open_protocol::log::log(&format!("site manager: {}'s record: {e}", m.name));
                 return None;
             }
         };
-        if got != m {
-            return Some(got);
-        }
         self.files_changed();
         let detail = serde_json::json!({ "fingerprint": m.fingerprint, "name": m.name });
         self.audit("machine", &m.topic, "machine.linked", detail.clone());
@@ -399,7 +451,11 @@ impl SiteManager {
             match m {
                 Some(mut m) if !m.revoked => {
                     m.revoked = true;
-                    w.insert(MACHINES, fp, serde_json::to_vec(&m).map_err(err)?.as_slice())?;
+                    w.insert(
+                        MACHINES,
+                        fp,
+                        serde_json::to_vec(&m).map_err(err)?.as_slice(),
+                    )?;
                     Ok(true)
                 }
                 Some(_) => Ok(false),
@@ -413,9 +469,7 @@ impl SiteManager {
         match marked {
             Ok(true) => self.emit(Event::Revoked(fp.to_owned())),
             Ok(false) => {}
-            Err(e) => {
-                idn_open_protocol::log::log(&format!("site manager: revoking {fp}: {e}"))
-            }
+            Err(e) => idn_open_protocol::log::log(&format!("site manager: revoking {fp}: {e}")),
         }
     }
 
@@ -584,6 +638,14 @@ impl SiteManager {
         serde_json::from_slice(&v).ok()
     }
 
+    /// Machine `fp`'s record with whether it is connected now, read by its key (not every
+    /// record read to find one: code review 2026-12).
+    pub(crate) fn machine_now(&self, fp: &str) -> Option<Machine> {
+        let mut m = self.machine(fp)?;
+        m.online = self.0.online.lock_ok().get(fp).map(|(_, o, _)| o.clone());
+        Some(m)
+    }
+
     /// Changes a machine's record in one write (read in it): a record read, then put back
     /// after a wait on the network, undid a revoke made meanwhile (deep bug run
     /// 2026-11-09). `None`: no such machine.
@@ -599,7 +661,11 @@ impl SiteManager {
             match m {
                 Some(mut m) => {
                     change(&mut m);
-                    w.insert(MACHINES, fp, serde_json::to_vec(&m).map_err(err)?.as_slice())?;
+                    w.insert(
+                        MACHINES,
+                        fp,
+                        serde_json::to_vec(&m).map_err(err)?.as_slice(),
+                    )?;
                     Ok(Some(m))
                 }
                 None => Ok(None),
@@ -607,23 +673,99 @@ impl SiteManager {
         })
     }
 
-    pub(super) fn put_machine(&self, m: &Machine) -> io::Result<()> {
-        let bytes = serde_json::to_vec(m).map_err(err)?;
-        self.0
-            .store
-            .write(|w| w.insert(MACHINES, m.fingerprint.as_str(), bytes.as_slice()))
-    }
-
     /// Gives a machine new tags (`plant=PD`, …): its status says them at once, settings
     /// pushed by tag follow them, and what it sends from now on carries them; items already
     /// waiting keep the tags they arrived with (idn-site-manager.md §SM.6.2).
     pub async fn set_tags(&self, fp: &str, tags: BTreeMap<String, String>) -> io::Result<()> {
         check_tags(&tags)?;
-        self.update_machine(fp, |m| m.tags = tags)?
-            .ok_or_else(|| idn_common::err::invalid_input("no such machine"))?;
-        self.publish_status(fp);
+        // The record's commit and the status published off the runtime's workers (code review
+        // 2026-12).
+        let f = fp.to_owned();
+        sidecar::blocking(self, move |sm| {
+            sm.put_tags(&f, &tags)?;
+            sm.publish_status(&f);
+            Ok(())
+        })
+        .await?;
         self.push_machine_settings(fp).await;
         Ok(())
+    }
+
+    /// Keeps machine `fp`'s tags where they live (§SM.4.5): on its link record when it has
+    /// one, else, for a machine of the site on the LAN only (the site CA's, not revoked),
+    /// in [`LAN_TAGS`] until its record is made. Any machine of the machine list can be
+    /// tagged, not only one that has been on the link (lab round 2026-12: 400 "no such machine"
+    /// for one on the LAN). One write, the record looked for in it: a record its first
+    /// link made a moment ago takes them, not the table it was just moved out of.
+    /// `NotFound` "no such machine" for any other fingerprint.
+    fn put_tags(&self, fp: &str, tags: &BTreeMap<String, String>) -> io::Result<()> {
+        let on_lan = self
+            .0
+            .authority
+            .devices()
+            .iter()
+            .any(|d| d.fingerprint == fp && !d.revoked);
+        let lan_bytes = serde_json::to_vec(tags).map_err(err)?;
+        let kept = self.0.store.write(|w| {
+            let m: Option<Machine> = w
+                .get(MACHINES, fp)?
+                .and_then(|v| serde_json::from_slice(&v).ok());
+            match m {
+                Some(mut m) => {
+                    m.tags = tags.clone();
+                    w.insert(
+                        MACHINES,
+                        fp,
+                        serde_json::to_vec(&m).map_err(err)?.as_slice(),
+                    )?;
+                    w.remove(LAN_TAGS, fp)?;
+                    Ok(true)
+                }
+                None if on_lan => {
+                    if tags.is_empty() {
+                        w.remove(LAN_TAGS, fp)?;
+                    } else {
+                        w.insert(LAN_TAGS, fp, lan_bytes.as_slice())?;
+                    }
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        })?;
+        if kept {
+            Ok(())
+        } else {
+            // (A 404, as a pin of no such machine is: the request itself was well formed.)
+            Err(io::Error::new(io::ErrorKind::NotFound, "no such machine"))
+        }
+    }
+
+    /// The tags of each machine on the LAN only that was given some (§SM.4.5), by
+    /// fingerprint ([`crate::machines::lan_tags`]).
+    pub(crate) fn lan_tags(&self) -> crate::machines::LanTags {
+        crate::machines::lan_tags(&self.0.store)
+    }
+
+    /// Machine `fp`'s record follows its name as its Node reports it on the LAN (a rename
+    /// on its panel, `name` as `report` says it): once it no longer reports, its record's
+    /// name is what names it (the machine list, its events, `crate::machines::name_now`),
+    /// and that was the name from its last hello, from before the rename (lab round 2026-12:
+    /// "machine r" and "R" for one machine). Made safe as a hello's name; its topic stays
+    /// as made (§SM.4.5). Nothing without a record or when the names agree.
+    pub(crate) fn follow_name(&self, fp: &str, name: &str) {
+        let Some(name) = hello_name(&serde_json::json!({ "name": name })) else {
+            return;
+        };
+        if self.machine(fp).is_none_or(|m| m.name == name) {
+            return;
+        }
+        match self.update_machine(fp, |m| m.name = name.clone()) {
+            Ok(Some(_)) => self.publish_status(fp),
+            Ok(None) => {}
+            Err(e) => idn_open_protocol::log::log(&format!(
+                "site manager: {name} (renamed)'s record: {e}"
+            )),
+        }
     }
 
     /// Revokes a machine the site CA knows: as `POST /api/machines/{fp}/revoke` (its
@@ -671,21 +813,32 @@ pub(crate) fn hello_name(hello: &serde_json::Value) -> Option<String> {
     hello
         .get("name")
         .and_then(|n| n.as_str())
-        .map(|n| n.trim().chars().filter(|c| !c.is_control()).take(64).collect::<String>())
+        .map(|n| {
+            n.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect::<String>()
+        })
         .map(|n| n.trim().to_owned())
         .filter(|n| !n.is_empty())
 }
 
-/// A machine's tags as the site takes them (§SM.6.2): each key and value letters, digits,
-/// `-`, `_` and `.`, 64 at most. `InvalidInput` otherwise.
+/// A tag's key or value as the site takes it (§SM.6.2): letters, digits, `-`, `_` and
+/// `.`, 64 at most. The one rule (the API's and a recovery's: code review 2026-12).
+pub(super) fn tag_ok(x: &str) -> bool {
+    !x.is_empty()
+        && x.len() <= 64
+        && x.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+/// The longest name a token gives its machine (as a machine's own name, `hello_name`).
+pub const TOKEN_NAME_CHARS: usize = 64;
+
+/// A machine's tags as the site takes them ([`tag_ok`]). `InvalidInput` otherwise.
 fn check_tags(tags: &BTreeMap<String, String>) -> io::Result<()> {
-    let ok = |x: &str| {
-        !x.is_empty()
-            && x.len() <= 64
-            && x.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-    };
-    if tags.iter().all(|(k, v)| ok(k) && ok(v)) {
+    if tags.iter().all(|(k, v)| tag_ok(k) && tag_ok(v)) {
         Ok(())
     } else {
         Err(idn_common::err::invalid_input(

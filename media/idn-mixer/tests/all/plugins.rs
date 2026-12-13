@@ -231,3 +231,32 @@ fn a_plugin_outside_the_plugin_folders_is_not_loaded() {
         "{errors:?}"
     );
 }
+
+/// A plugin added to a strip whose other plugin can't be loaded stays (the strip's error
+/// is the other's, as before): it was taken out again, with the other's error (bug run
+/// 2026-12). One that can't be loaded itself is still taken out.
+#[test]
+fn a_plugin_added_beside_one_that_cant_load_stays() {
+    use idn_mixer::{Console, ConsoleConfig};
+    use serde_json::json;
+    let (host, key) = setup();
+    let c = Console::start(ConsoleConfig {
+        name: "Beside test".into(),
+        channels: 4,
+        mdns: Some(false),
+        plugin_host: Some(host),
+        ..Default::default()
+    })
+    .unwrap();
+    let gone = json!([{"key": "clap:/nonexistent/gone.clap#gone", "name": "Gone"}]);
+    let _ = c.channel(3, &json!({ "inserts": gone }));
+    assert_eq!(c.settings().channels[2].inserts.len(), 1);
+    c.insert(&json!({"channel": 3, "op": "add", "key": key, "name": "IDN Test Gain"}))
+        .unwrap();
+    assert_eq!(c.settings().channels[2].inserts.len(), 2);
+    let e = c
+        .insert(&json!({"channel": 4, "op": "add", "key": "clap:/nonexistent/x.clap#x"}))
+        .unwrap_err();
+    assert!(e.contains("plugin folders"), "{e}");
+    assert!(c.settings().channels[3].inserts.is_empty());
+}

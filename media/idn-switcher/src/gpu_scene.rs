@@ -389,22 +389,19 @@ impl SceneGpu {
                 if self.made.len() >= 12 {
                     self.made.remove(0);
                 }
-                self.made.push(Arc::new(Frame {
-                    width: w,
-                    height: h,
-                    y: vec![0; w * h],
-                    cb: vec![0; cw * h],
-                    cr: vec![0; cw * h],
-                    a: (!opaque).then(|| vec![0; w * h]),
-                    sampling: crate::frame::Sampling::S422,
-                    coefs: None,
-                    gpu: None,
-                }));
+                let (y, c) = (vec![0; w * h], vec![0; cw * h]);
+                let s422 = crate::frame::Sampling::S422;
+                let mut f = Frame::from_planes(w, h, s422, y, c.clone(), c);
+                f.a = (!opaque).then(|| vec![0; w * h]);
+                self.made.push(Arc::new(f));
                 self.made.len() - 1
             }
         };
         {
             let f = Arc::get_mut(&mut self.made[k]).expect("held only here");
+            // (Its planes new when an output is still sending the last ones: not copied.)
+            f.planes_sized(w, h, crate::frame::Sampling::S422);
+            let ([fy, fcb, fcr], mut fa) = f.planes_alpha_mut();
             let data = down
                 .slice(..)
                 .get_mapped_range()
@@ -415,25 +412,25 @@ impl SceneGpu {
             // Rows not padded (a width of whole invocations): each plane in one pass.
             if yb == w && cb == cw {
                 let (c0, c1) = (ys * h * 4, (ys + cs) * h * 4);
-                copy_uncached(&mut f.y, &data[..w * h]);
-                copy_uncached(&mut f.cb, &data[c0..c0 + cw * h]);
-                copy_uncached(&mut f.cr, &data[c1..c1 + cw * h]);
-                if let Some(fa) = f.a.as_mut() {
+                copy_uncached(fy, &data[..w * h]);
+                copy_uncached(fcb, &data[c0..c0 + cw * h]);
+                copy_uncached(fcr, &data[c1..c1 + cw * h]);
+                if let Some(fa) = fa {
                     copy_uncached(fa, &data[a0..a0 + w * h]);
                 }
             } else {
                 for r in 0..h {
-                    copy_uncached(&mut f.y[r * w..(r + 1) * w], &data[r * yb..r * yb + w]);
-                    if let Some(fa) = f.a.as_mut() {
+                    copy_uncached(&mut fy[r * w..(r + 1) * w], &data[r * yb..r * yb + w]);
+                    if let Some(fa) = fa.as_deref_mut() {
                         copy_uncached(
                             &mut fa[r * w..(r + 1) * w],
                             &data[a0 + r * yb..a0 + r * yb + w],
                         );
                     }
                     let c0 = ys * h * 4 + r * cb;
-                    copy_uncached(&mut f.cb[r * cw..(r + 1) * cw], &data[c0..c0 + cw]);
+                    copy_uncached(&mut fcb[r * cw..(r + 1) * cw], &data[c0..c0 + cw]);
                     let c1 = (ys + cs) * h * 4 + r * cb;
-                    copy_uncached(&mut f.cr[r * cw..(r + 1) * cw], &data[c1..c1 + cw]);
+                    copy_uncached(&mut fcr[r * cw..(r + 1) * cw], &data[c1..c1 + cw]);
                 }
             }
         }
@@ -499,8 +496,11 @@ impl SceneGpu {
         }
         let end = placed.iter().map(|&(b, s)| b + s).max().unwrap_or(4).max(4);
         if end > self.limit {
+            // Too large: this scene alone drawn on the CPU, the GPU kept for the others
+            // (bug run 2026-12; it drew every scene on the CPU from then on).
             return Err(format!(
-                "the scene's pictures ({} MB) are more than the GPU takes in one buffer",
+                "{}the scene's pictures ({} MB) are more than the GPU takes in one buffer",
+                crate::TOO_LARGE,
                 end >> 20
             ));
         }
@@ -556,7 +556,7 @@ impl SceneGpu {
                 self.clears.push((base as u64, round4(size) as u64));
                 continue;
             }
-            for (k, data) in [Some(&p.y), Some(&p.cb), Some(&p.cr), p.a.as_ref()]
+            for (k, data) in [Some(p.y()), Some(p.cb()), Some(p.cr()), p.a.as_deref()]
                 .into_iter()
                 .enumerate()
             {
@@ -596,12 +596,12 @@ fn layout_of(pic: &Frame) -> ([usize; 4], usize) {
     let (w, h) = (pic.width, pic.height);
     // (As coefficients, or kept on the GPU: its sizes from its dimensions.)
     let coefs = pic.deferred();
-    let len = |v: &Vec<u8>, n: usize| if coefs { n } else { v.len() };
+    let len = |v: &[u8], n: usize| if coefs { n } else { v.len() };
     let (ly, lc) = (
-        round4(len(&pic.y, w * h)),
-        round4(len(&pic.cb, Frame::chroma_width(w) * h)),
+        round4(len(pic.y(), w * h)),
+        round4(len(pic.cb(), Frame::chroma_width(w) * h)),
     );
-    let la = pic.a.as_ref().map_or(0, |a| round4(len(a, w * h)));
+    let la = pic.a.as_ref().map_or(0, |a| round4(len(&a[..], w * h)));
     ([0, ly, ly + lc, ly + 2 * lc], ly + 2 * lc + la)
 }
 
@@ -777,13 +777,14 @@ mod tests {
     fn pattern(w: usize, h: usize, seed: u8, alpha: bool) -> Frame {
         let mut f = Frame::black(w, h);
         let cw = Frame::chroma_width(w);
+        let [y, cb, cr] = f.planes_mut();
         for r in 0..h {
             for x in 0..w {
-                f.y[r * w + x] = (16 + (x * 7 + r * 3 + seed as usize * 31) % 220) as u8;
+                y[r * w + x] = (16 + (x * 7 + r * 3 + seed as usize * 31) % 220) as u8;
             }
             for c in 0..cw {
-                f.cb[r * cw + c] = (16 + (c * 5 + r + seed as usize * 17) % 224) as u8;
-                f.cr[r * cw + c] = (16 + (c * 3 + r * 2 + seed as usize * 13) % 224) as u8;
+                cb[r * cw + c] = (16 + (c * 5 + r + seed as usize * 17) % 224) as u8;
+                cr[r * cw + c] = (16 + (c * 3 + r * 2 + seed as usize * 13) % 224) as u8;
             }
         }
         if alpha {
@@ -799,10 +800,10 @@ mod tests {
     /// Samples (of all four planes) more than a step apart, and the largest difference.
     fn compare(a: &Frame, b: &Frame) -> (usize, u8) {
         let planes = [
-            (&a.y, &b.y),
-            (&a.cb, &b.cb),
-            (&a.cr, &b.cr),
-            (a.a.as_ref().unwrap(), b.a.as_ref().unwrap()),
+            (a.y(), b.y()),
+            (a.cb(), b.cb()),
+            (a.cr(), b.cr()),
+            (&a.a.as_ref().unwrap()[..], &b.a.as_ref().unwrap()[..]),
         ];
         let mut far = 0;
         let mut most = 0;
@@ -944,5 +945,44 @@ mod tests {
         // An empty scene: transparent black.
         let empty = sg.render(w, h, &[], &pic, false, false).unwrap();
         assert_eq!(compare(&scene::canvas(w, h), &empty), (0, 0));
+    }
+
+    /// A scene whose pictures don't fit the GPU's buffer is refused as too large (that
+    /// scene alone drawn on the CPU, the GPU kept), and the next one draws on the GPU (bug
+    /// run 2026-12: any other refusal turned the GPU's scenes off for good).
+    #[test]
+    fn a_scene_too_large_for_the_gpu_is_refused_alone() {
+        let _one = crate::GPU_TESTS.lock_ok();
+        let (w, h) = (640, 360);
+        let g = match crate::gpu::Gpu::new(w, h) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+        };
+        let mut sg = g.scene_drawer();
+        let big = Arc::new(pattern(w, h, 1, false));
+        let small = Arc::new(pattern(64, 36, 2, false));
+        let pic = |id: u32| -> Option<Arc<Frame>> {
+            Some(match id {
+                1 => big.clone(),
+                2 => small.clone(),
+                _ => return None,
+            })
+        };
+        // Room for the small picture, not the big one.
+        sg.limit = round4(layout_of(&small).1) * 4;
+        let items = vec![item(ItemSource::Input(1), (0.0, 0.0, 1.0, 1.0))];
+        let Err(e) = sg.render(w, h, &items, &pic, false, false) else {
+            panic!("drawn, not refused");
+        };
+        assert!(e.starts_with(crate::TOO_LARGE), "{e}");
+        let items = vec![item(ItemSource::Input(2), (0.0, 0.0, 1.0, 1.0))];
+        let (far, _) = compare(
+            &scene::render(w, h, &items, &pic),
+            &sg.render(w, h, &items, &pic, false, false).unwrap(),
+        );
+        assert_eq!(far, 0);
     }
 }

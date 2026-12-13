@@ -38,7 +38,9 @@
 //!
 //! Threads: two of its own (the UDP session and audio; the push channel and the
 //! description) and, while multicast, a third. [`Receiver::render`] runs on the caller's
-//! (audio) thread: it decodes there, and holds a lock only to take the next frame.
+//! (audio) thread: it decodes there. It holds the mixing engine's lock while it runs
+//! (no other thread takes it but `Receiver::last_frame`, for tests), the jitter
+//! buffer's only to take the next frame, and the mix's never waits (`try_lock`).
 
 pub mod http;
 pub mod jitter;
@@ -54,7 +56,7 @@ use net::*;
 
 use crate::wire::{self, Packet, Status as Reply};
 use jitter::Jitter;
-use mixing::{Compiled, Engine};
+use mixing::{Compiled, Engine, Handover};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
@@ -136,9 +138,16 @@ struct Net {
     subscribed_at: Option<Instant>,
     last_keepalive: Instant,
     keepalive_sent: Option<Instant>,
+    /// A SUBSCRIBE went since the last change of what it asks (flags, token): only its
+    /// OK completes the session being made (a REPLY names no request).
+    subscribe_sent: bool,
     rtt_ms: Option<f32>,
     audio_at: Option<Instant>,
     mcast_audio_at: Option<Instant>,
+    /// Auto, on unicast because multicast audio didn't come or stopped (not for a group
+    /// it couldn't join, or none): a desk with no room for unicast sends it back to the
+    /// group.
+    mcast_gap: bool,
     mcast: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
     subscribes: u64,
     error: Option<String>,
@@ -264,6 +273,8 @@ pub(crate) struct Core {
     ctl: Mutex<Ctl>,
     compiled: Mutex<Arc<Compiled>>,
     compiled_version: AtomicU64,
+    /// The mix compiled last, with its decoders, for the audio thread.
+    handover: Mutex<Handover>,
     jitter: Mutex<Jitter>,
     engine: Mutex<Engine>,
     events: Mutex<VecDeque<Event>>,
@@ -335,9 +346,45 @@ struct Life {
 impl Drop for Life {
     fn drop(&mut self) {
         self.core.shut();
+        // No callback from here on (one under way waited for): the push channel's thread,
+        // let go below, may still have an event before it sees the stop (queued then).
+        set_callback(&self.core, None);
         for t in self.threads.lock_ok().drain(..) {
+            // The push channel's thread may sit in a blocking connect or request to a desk
+            // gone away (5 s and more): let go, not waited for (a phone's UI thread froze
+            // that long); it ends by itself at its next look at `stop` (bug run 2026-12).
+            if t.thread().name() == Some(PUSH_THREAD) {
+                continue;
+            }
             join_unless_current(t);
         }
+    }
+}
+
+/// The push channel's thread's name.
+const PUSH_THREAD: &str = "idn-iem-push";
+
+/// The time to `end`; no end (a wait too long to add to now, e.g. `Duration::MAX`) is
+/// waiting for good, not a panic (bug run 2026-12).
+fn time_left(end: Option<Instant>) -> Duration {
+    end.map_or(Duration::MAX, |end| end.saturating_duration_since(Instant::now()))
+}
+
+/// [`Receiver::set_event_callback`]'s work: `f` from now on, the callback it replaced no
+/// longer running once it returns (unless called from a callback).
+fn set_callback(core: &Core, f: Option<EventCallback>) {
+    let mut sink = core.callback.lock_ok();
+    sink.f = f.map(Arc::from);
+    sink.set += 1;
+    let now = sink.set;
+    if IN_CALLBACK.with(std::cell::Cell::get) > 0 {
+        return;
+    }
+    while sink.in_flight.range(..now).next().is_some() {
+        sink = core
+            .callback_cv
+            .wait(sink)
+            .unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -402,9 +449,11 @@ impl Receiver {
                 subscribed_at: None,
                 last_keepalive: now,
                 keepalive_sent: None,
+                subscribe_sent: false,
                 rtt_ms: None,
                 audio_at: None,
                 mcast_audio_at: None,
+                mcast_gap: false,
                 mcast: None,
                 subscribes: 0,
                 error: None,
@@ -423,6 +472,7 @@ impl Receiver {
             desc: Mutex::new(desc),
             compiled: Mutex::default(),
             compiled_version: AtomicU64::new(0),
+            handover: Mutex::default(),
             jitter: Mutex::new(Jitter::new(
                 frame_ms,
                 cfg.buffer_ms,
@@ -452,7 +502,7 @@ impl Receiver {
         });
         for (name, f) in [
             ("idn-iem-net", net_loop as fn(Arc<Core>)),
-            ("idn-iem-push", push_loop as fn(Arc<Core>)),
+            (PUSH_THREAD, push_loop as fn(Arc<Core>)),
         ] {
             let c = core.clone();
             let t = std::thread::Builder::new()
@@ -466,7 +516,7 @@ impl Receiver {
             _life: life,
         };
         // The session: answered, or refused.
-        let end = Instant::now() + core.cfg.connect_timeout;
+        let end = Instant::now().checked_add(core.cfg.connect_timeout);
         {
             let mut n = core.net.lock_ok();
             loop {
@@ -476,7 +526,7 @@ impl Receiver {
                     Session::Refused(e) => return Err(e.clone()),
                     Session::Connecting => {}
                 }
-                let left = end.saturating_duration_since(Instant::now());
+                let left = time_left(end);
                 if left.is_zero() {
                     return Err(Error::Timeout);
                 }
@@ -503,9 +553,9 @@ impl Receiver {
         eng.render(out, |e| {
             let v = core.compiled_version.load(Ordering::Acquire);
             if v != e.version
-                && let Ok(c) = core.compiled.try_lock()
+                && let Ok(mut h) = core.handover.try_lock()
             {
-                e.compiled = c.clone();
+                e.take(&mut h);
                 e.version = v;
             }
             core.jitter.lock_ok().pop()
@@ -636,12 +686,12 @@ impl Receiver {
     pub fn next_event(&self, timeout: Duration) -> Option<Event> {
         let core = &self.core;
         let mut q = core.events.lock_ok();
-        let end = Instant::now() + timeout;
+        let end = Instant::now().checked_add(timeout);
         loop {
             if let Some(e) = q.pop_front() {
                 return Some(e);
             }
-            let left = end.saturating_duration_since(Instant::now());
+            let left = time_left(end);
             if left.is_zero() || core.stop.load(Ordering::Relaxed) {
                 return None;
             }
@@ -661,20 +711,7 @@ impl Receiver {
     /// event callback (this receiver's or another's), it doesn't wait (it would wait for
     /// itself): the old one may then still be running on other threads.
     pub fn set_event_callback(&self, f: Option<EventCallback>) {
-        let core = &self.core;
-        let mut sink = core.callback.lock_ok();
-        sink.f = f.map(Arc::from);
-        sink.set += 1;
-        let now = sink.set;
-        if IN_CALLBACK.with(std::cell::Cell::get) > 0 {
-            return;
-        }
-        while sink.in_flight.range(..now).next().is_some() {
-            sink = core
-                .callback_cv
-                .wait(sink)
-                .unwrap_or_else(|e| e.into_inner());
-        }
+        set_callback(&self.core, f);
     }
 
     /// The desk's meters on or off (idn-iem.md §I.7.1): on, the push channel subscribes
@@ -737,6 +774,7 @@ impl Receiver {
         let mut n = self.core.net.lock_ok();
         n.next_subscribe = Instant::now();
         n.session = Session::Connecting;
+        n.subscribe_sent = false;
     }
 
     /// Unicast, multicast, or auto, from now on.
@@ -751,11 +789,13 @@ impl Receiver {
         };
         let mut n = core.net.lock_ok();
         n.asked = t;
+        n.mcast_gap = false;
         if n.transport != now {
             n.transport = now;
             n.mcast_audio_at = None;
             n.next_subscribe = Instant::now();
             n.session = Session::Connecting;
+            n.subscribe_sent = false;
         }
         Ok(())
     }
@@ -1038,5 +1078,254 @@ mod tests {
             (Some("iem.d.c1.level_db"), Some(1))
         );
         assert_eq!(c.command("master_db").unwrap().1["seq"], 2);
+    }
+
+    /// A receiver whose UDP session goes to `desk`, without its threads: the test drives
+    /// `tick` and `reply`. A KEEPALIVE goes at each tick while subscribed.
+    fn bare(desk: &UdpSocket) -> Receiver {
+        let addr = desk.local_addr().unwrap();
+        let now = Instant::now();
+        let cfg = Config::default();
+        let core = Arc::new(Core {
+            token: Mutex::new("old".into()),
+            endpoint: http::Endpoint {
+                host: "127.0.0.1".into(),
+                port: addr.port(),
+                addr,
+                tls: None,
+            },
+            client: 42,
+            socket: Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
+            net: Mutex::new(Net {
+                session: Session::Connecting,
+                asked: Transport::Unicast,
+                transport: Transport::Unicast,
+                desk_udp: Some(addr),
+                group: None,
+                flow: 7,
+                layout: 1,
+                keepalive: Duration::ZERO,
+                timeout: Duration::from_secs(5),
+                last_reply: None,
+                next_subscribe: now,
+                subscribed_at: None,
+                last_keepalive: now,
+                keepalive_sent: None,
+                subscribe_sent: false,
+                rtt_ms: None,
+                audio_at: None,
+                mcast_audio_at: None,
+                mcast_gap: false,
+                mcast: None,
+                subscribes: 0,
+                error: None,
+            }),
+            net_cv: Condvar::new(),
+            ctl: Mutex::new(Ctl {
+                mix_id: None,
+                channels: Vec::new(),
+                mix: None,
+                desk_mix: None,
+                pending: BTreeMap::new(),
+                next_id: 1,
+                next_seq: 1,
+                no_mix_said: false,
+            }),
+            desc: Mutex::new(Description {
+                desk: "test".into(),
+                flow: 7,
+                layout: 1,
+                channels: Vec::new(),
+                multicast: None,
+                unicast: Some(addr.port()),
+                desk_ms: 10.0,
+            }),
+            compiled: Mutex::default(),
+            compiled_version: AtomicU64::new(0),
+            handover: Mutex::default(),
+            jitter: Mutex::new(Jitter::new(
+                5.0,
+                cfg.buffer_ms,
+                cfg.min_buffer_ms,
+                cfg.max_buffer_ms,
+            )),
+            engine: Mutex::new(Engine::new()),
+            events: Mutex::default(),
+            events_cv: Condvar::new(),
+            callback: Mutex::default(),
+            callback_cv: Condvar::new(),
+            stop: AtomicBool::new(false),
+            refetch: AtomicBool::new(false),
+            push_up: AtomicBool::new(false),
+            output_us: AtomicU64::new(0),
+            meters_on: AtomicBool::new(false),
+            desk_meters: Mutex::default(),
+            output_level: Default::default(),
+            rendered_us: AtomicU64::new(0),
+            born: now,
+            meters_retry: AtomicBool::new(false),
+            cfg,
+        });
+        Receiver {
+            core: core.clone(),
+            _life: Arc::new(Life {
+                core,
+                threads: Mutex::default(),
+            }),
+        }
+    }
+
+    /// A wait too long to add to now waits for good, not a panic (bug run 2026-12).
+    #[test]
+    fn a_wait_without_end_does_not_panic() {
+        let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx = bare(&desk);
+        rx.core.event(Event::MixChanged);
+        assert!(matches!(rx.next_event(Duration::MAX), Some(Event::MixChanged)));
+        assert_eq!(time_left(None), Duration::MAX);
+        rx.core.stop.store(true, Ordering::SeqCst);
+        assert!(rx.next_event(Duration::MAX).is_none(), "stopped: none");
+    }
+
+    /// A REPLY names no request: the OK of a KEEPALIVE sent before a change (a new
+    /// token, new flags) doesn't stand for the SUBSCRIBE the change needs, whether it
+    /// comes before that SUBSCRIBE went or after (that one lost, it goes again).
+    #[test]
+    fn a_late_keepalive_ok_does_not_stand_for_the_new_subscribe() {
+        let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
+        desk.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let rx = bare(&desk);
+        let core = &rx.core;
+        let next = || {
+            let mut b = vec![0u8; wire::MAX_PACKET + 1];
+            let (len, _) = desk.recv_from(&mut b).unwrap();
+            wire::parse(&b[..len]).unwrap()
+        };
+        let ok = || wire::Reply {
+            flow: 7,
+            client: 42,
+            status: Reply::Ok,
+            layout: 1,
+            keepalive_ms: 0,
+            timeout_ms: 0,
+            message: String::new(),
+        };
+        let session = || core.net.lock_ok().session.clone();
+        let subscribed = |token: &str| match next() {
+            Packet::Subscribe(s) => s.token == token,
+            _ => false,
+        };
+        core.tick();
+        assert!(subscribed("old"));
+        core.reply(ok());
+        assert_eq!(session(), Session::Ok);
+        // A KEEPALIVE goes; the token changes before its OK comes back.
+        core.tick();
+        assert!(matches!(next(), Packet::Keepalive { .. }));
+        rx.set_token("new");
+        core.reply(ok());
+        assert_eq!(session(), Session::Connecting, "the KEEPALIVE's OK");
+        core.tick();
+        assert!(subscribed("new"), "the new token sent");
+        core.reply(ok());
+        assert_eq!(session(), Session::Ok);
+        // The KEEPALIVE's OK after the SUBSCRIBE went: still not that one's.
+        core.tick();
+        assert!(matches!(next(), Packet::Keepalive { .. }));
+        rx.set_token("newer");
+        core.tick();
+        assert!(subscribed("newer"));
+        core.reply(ok());
+        assert_eq!(session(), Session::Connecting, "the KEEPALIVE's OK");
+        core.net.lock_ok().next_subscribe = Instant::now();
+        core.tick();
+        assert!(subscribed("newer"), "sent again");
+        core.reply(ok());
+        assert_eq!(session(), Session::Ok);
+    }
+
+    /// A KEEPALIVE whose OK was lost before a change (a new token): the next SUBSCRIBE's
+    /// OK, taken as that KEEPALIVE's, makes no round trip from the KEEPALIVE's time (one
+    /// sample far too long; bug run 2026-12).
+    #[test]
+    fn a_lost_keepalive_ok_makes_no_round_trip() {
+        let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
+        desk.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let rx = bare(&desk);
+        let core = &rx.core;
+        let next = || {
+            let mut b = vec![0u8; wire::MAX_PACKET + 1];
+            let (len, _) = desk.recv_from(&mut b).unwrap();
+            wire::parse(&b[..len]).unwrap()
+        };
+        let ok = || wire::Reply {
+            flow: 7,
+            client: 42,
+            status: Reply::Ok,
+            layout: 1,
+            keepalive_ms: 0,
+            timeout_ms: 0,
+            message: String::new(),
+        };
+        core.tick();
+        assert!(matches!(next(), Packet::Subscribe(_)));
+        core.reply(ok());
+        // A KEEPALIVE goes; the token changes, and its OK never comes.
+        core.tick();
+        assert!(matches!(next(), Packet::Keepalive { .. }));
+        std::thread::sleep(Duration::from_millis(300));
+        rx.set_token("new");
+        core.tick();
+        assert!(matches!(next(), Packet::Subscribe(_)));
+        core.reply(ok());
+        assert_eq!(core.net.lock_ok().rtt_ms, None);
+    }
+
+    /// Auto, fallen back to unicast when multicast audio stopped, and the desk has no room
+    /// for another unicast phone: back to the group, not refused for good (bug run
+    /// 2026-12).
+    #[test]
+    fn auto_goes_back_to_multicast_when_unicast_is_full() {
+        let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
+        desk.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let rx = bare(&desk);
+        let core = &rx.core;
+        let flags = || {
+            let mut b = vec![0u8; wire::MAX_PACKET + 1];
+            let (len, _) = desk.recv_from(&mut b).unwrap();
+            match wire::parse(&b[..len]).unwrap() {
+                Packet::Subscribe(s) => s.flags,
+                p => panic!("not a SUBSCRIBE: {p:?}"),
+            }
+        };
+        {
+            let now = Instant::now();
+            let mut n = core.net.lock_ok();
+            n.asked = Transport::Auto;
+            n.transport = Transport::Multicast;
+            n.group = Some((Ipv4Addr::new(239, 1, 2, 3), 29_400));
+            n.session = Session::Ok;
+            n.last_reply = Some(now);
+            n.subscribed_at = Some(now - Duration::from_secs(10));
+            n.mcast_audio_at = Some(now - Duration::from_secs(5));
+        }
+        // Multicast audio stopped: unicast asked for.
+        core.tick();
+        assert_eq!(core.net.lock_ok().transport, Transport::Unicast);
+        assert_eq!(flags(), wire::WANT_UNICAST);
+        // The desk is full for unicast: back to the group, asked for again later.
+        core.reply(wire::Reply {
+            flow: 7,
+            client: 42,
+            status: Reply::Full,
+            layout: 1,
+            keepalive_ms: 0,
+            timeout_ms: 0,
+            message: "the desk sends to 1 phones already".into(),
+        });
+        assert_eq!(core.net.lock_ok().transport, Transport::Multicast);
+        core.net.lock_ok().next_subscribe = Instant::now();
+        core.tick();
+        assert_eq!(flags(), wire::WANT_MULTICAST);
     }
 }

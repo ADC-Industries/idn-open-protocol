@@ -215,12 +215,29 @@ impl App {
     }
 }
 
+/// A run of latency probes is under way.
+static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Ten latency probes, 200 ms apart (R.25 stage 2): each answered after the source's next
-/// picture; the median and worst round trip on the console.
-fn probe(link: Arc<receive::Link>) {
-    let _ = std::thread::Builder::new()
+/// picture; the median and worst round trip on the console. One run at a time: whether
+/// this one started (bug run 2026-12: a second run cleared the first's answers, and the
+/// first's end the second's probes).
+fn probe(link: Arc<receive::Link>) -> bool {
+    if PROBING.swap(true, Ordering::AcqRel) {
+        eprintln!("idn-display: latency probes are already running");
+        return false;
+    }
+    let spawned = std::thread::Builder::new()
         .name("idn-display-probe".into())
         .spawn(move || {
+            // The run over, however it ends.
+            struct Over;
+            impl Drop for Over {
+                fn drop(&mut self) {
+                    PROBING.store(false, Ordering::Release);
+                }
+            }
+            let _over = Over;
             link.probe_ms.lock_ok().clear();
             for _ in 0..10 {
                 let id = rand_id();
@@ -247,6 +264,10 @@ fn probe(link: Arc<receive::Link>) {
                 ms.len()
             );
         });
+    if spawned.is_err() {
+        PROBING.store(false, Ordering::Release);
+    }
+    spawned.is_ok()
 }
 
 /// A probe's number: not guessable from the last.
@@ -255,4 +276,24 @@ fn rand_id() -> u32 {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u128(idn_common::epoch::now().as_nanos());
     h.finish() as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A second run while one is under way isn't started; once it is over, one is
+    /// (bug run 2026-12: overlapping runs spoiled each other's numbers).
+    #[test]
+    fn one_probe_run_at_a_time() {
+        let link = Arc::new(receive::Link::default());
+        assert!(probe(link.clone()));
+        assert!(!probe(link.clone()), "one is running");
+        let t0 = std::time::Instant::now();
+        while PROBING.load(Ordering::Acquire) {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(probe(link));
+    }
 }

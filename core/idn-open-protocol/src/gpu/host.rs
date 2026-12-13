@@ -50,7 +50,8 @@ pub fn request_device(
 /// `len` bytes of this process's memory at `ptr` (a mapping of shared memory, page
 /// aligned) as a buffer on `device` the GPU reads (`COPY_SRC`, `STORAGE`), as far as the
 /// GPU's alignment for imports allows (the buffer's size says). `None` where it can't: a
-/// device without the extension, another backend, a driver that refuses.
+/// device without the extension, another backend, a driver that refuses, more memory than
+/// the device binds as one storage buffer.
 ///
 /// # Safety
 /// The memory must stay mapped until the buffer, and every use of it on the GPU, is gone.
@@ -74,6 +75,11 @@ pub unsafe fn import_host(
         }
         let err =
             |what: &'static str| move |e: vk::Result| io::Error::other(format!("{what}: {e}"));
+        // The whole buffer is bound as one storage buffer when pictures are copied out of
+        // it: past the device's limits, not imported (the CPU copies) rather than a
+        // validation error at the first picture (bug run 2026-12).
+        let lim = device.limits();
+        let most = lim.max_storage_buffer_binding_size.min(lim.max_buffer_size);
         let made = super::vk_share::with_vk(device, |instance, phys, dev| -> io::Result<_> {
             // SAFETY: Vulkan calls on this device's handles; what is made is destroyed on
             // failure or handed to wgpu, which owns it from then on.
@@ -83,7 +89,7 @@ pub unsafe fn import_host(
                 instance.get_physical_device_properties2(phys, &mut p2);
                 let align = hp.min_imported_host_pointer_alignment.max(1) as usize;
                 let size = (len / align * align) as u64;
-                if !(ptr as usize).is_multiple_of(align) || size == 0 {
+                if !(ptr as usize).is_multiple_of(align) || size == 0 || size > most {
                     return Ok(None);
                 }
                 let ext = host::Device::new(instance, dev);

@@ -262,7 +262,7 @@ impl Broker {
 
     /// Retained messages matching `filter` (a machine's latest values for the web UI).
     pub fn retained_matching(&self, filter: &str) -> Vec<Msg> {
-        self.retained(filter)
+        self.retained(filter, usize::MAX)
     }
 
     /// Retained messages whose topics start with one of `prefixes`, each a key range of
@@ -288,17 +288,22 @@ impl Broker {
         out
     }
 
-    pub(super) fn retained(&self, filter: &str) -> Vec<Msg> {
+    /// Retained messages matching `filter`, read no further than the one that takes them
+    /// past `max` ([`Msg::cost`]): a subscriber's limit is checked on what is read, not
+    /// after the whole retained store was in memory (bug run 2026-12).
+    pub(super) fn retained(&self, filter: &str, max: usize) -> Vec<Msg> {
         let mut out = Vec::new();
+        let mut cost = 0usize;
         let _ = self.db_read(|r| {
             r.scan(RETAINED, .., false, |k, v| {
                 if mb::matches(&k, filter)
                     && let Some(m) = Msg::decode(&v)
                     && !m.expired()
                 {
+                    cost = cost.saturating_add(m.cost());
                     out.push(m);
                 }
-                Ok(true)
+                Ok(cost <= max)
             })
         });
         out

@@ -1,11 +1,11 @@
 //! Setup checker for IDN / NDI-Compatible networks: run it on any machine on the AV
 //! network and it explains, in plain language, what it finds and what to fix. The checks
-//! are the library's ([`idn_open_protocol::doctor`]); this prints them, or the report as
+//! are the library's ([`idn_doctor`]); this prints them, or the report as
 //! JSON (`--json`).
 //!
 //! Options: `idn doctor --help`.
 
-use idn_open_protocol::doctor::{self, Group, Options, Progress, Status};
+use idn_doctor::{self as doctor, Group, Options, Progress, Status};
 use std::sync::Arc;
 use std::time::Duration;
 

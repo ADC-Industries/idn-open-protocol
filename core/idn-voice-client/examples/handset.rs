@@ -112,12 +112,16 @@ fn parse_args() -> Result<Option<Args>, String> {
     Ok(Some(a))
 }
 
+/// The longest --talk, --every or --for: far more than a test runs, and small enough that
+/// adding it to now can't overflow (a huge value panicked; bug run 2026-12).
+const MAX_SECONDS: f64 = 365.0 * 24.0 * 3600.0;
+
 fn seconds(name: &str, v: &str) -> Result<Duration, String> {
     v.parse::<f64>()
         .ok()
-        .filter(|s| s.is_finite() && *s >= 0.0)
+        .filter(|s| s.is_finite() && *s >= 0.0 && *s <= MAX_SECONDS)
         .map(Duration::from_secs_f64)
-        .ok_or_else(|| format!("{name}: seconds, not {v:?}"))
+        .ok_or_else(|| format!("{name}: seconds (at most a year), not {v:?}"))
 }
 
 /// A line with the time of day (UTC, to match other machines' logs).

@@ -1,15 +1,9 @@
 //! The processing blocks of a strip (spec/extensions/idn-mixer.md §M.2): filters (the
 //! RBJ audio-EQ cookbook's biquads), a gate, a compressor, and meters. f32, per sample.
 
-/// Decibels to a gain.
-pub fn db(v: f32) -> f32 {
-    if v <= -120.0 {
-        0.0
-    } else {
-        // 10^(v/20), as a power of two (cheaper than powf; per sample in the dynamics).
-        (v * (std::f32::consts::LOG2_10 / 20.0)).exp2()
-    }
-}
+/// Decibels to a gain: the phones' (−144 dB and below off), so a level is the same on
+/// the desk and on a phone.
+pub use idn_iem::levels::gain as db;
 
 /// A gain (or level) to decibels, −144 for silence.
 pub fn to_db(v: f32) -> f32 {

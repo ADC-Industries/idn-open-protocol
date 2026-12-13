@@ -6,6 +6,9 @@ impl Worker {
     /// Joins the groups of an `ndi_multicast_v2` announcement for the quality wanted now
     /// (§6.4.1), leaving the previous ones; kept to rejoin when the quality changes.
     pub(super) fn join_multicast(&mut self, xml: &str) {
+        // The same groups at another quality (`LowBandwidth`): the ones joined stay until
+        // the new ones are, so a join that fails loses nothing (bug run 2026-12).
+        let rejoin = self.multicast.is_some() && self.mc_announcement.as_deref() == Some(xml);
         self.mc_announcement = Some(xml.to_owned());
         let s = trx::parse_multicast_announcement(xml);
         let low = self.quality == "low";
@@ -22,7 +25,10 @@ impl Worker {
         } else {
             // The previous groups left first: both endpoints in the sound's group (same
             // port) delivered every sound message twice until the old one went (F5-7).
-            self.multicast = None;
+            // Not for a rejoin: the old one goes as soon as the new one is in.
+            if !rejoin {
+                self.multicast = None;
+            }
             trx::start_multicast(
                 &s,
                 low,
@@ -47,7 +53,23 @@ impl Worker {
                 ));
                 self.multicast = Some(ep); // leaves the previous groups
             }
-            Err(e) => self.log(format!("multicast join failed: {e}")),
+            // Still in the groups of the quality before: kept.
+            Err(e) if rejoin => self.emit(InputEvent::Error(format!(
+                "multicast: joining the {} quality's groups failed ({e}); keeping the current",
+                self.quality
+            ))),
+            // The sender sends this session's media to the groups only: without them the
+            // input stayed connected with nothing (bug run 2026-12). The session ends, and
+            // the next ones ask for unicast for a while (the spec has no way to ask for it
+            // within a session, §6.1).
+            Err(e) => {
+                self.emit(InputEvent::Error(format!(
+                    "multicast join failed: {e}; reconnecting without multicast"
+                )));
+                self.mc_failed = Some(Instant::now());
+                self.end_session();
+                self.pending_lost = Some(format!("multicast join failed: {e}"));
+            }
         }
     }
 

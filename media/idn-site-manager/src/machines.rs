@@ -35,23 +35,92 @@ pub struct LinkSide {
 /// What the link knows of each machine with a record there, by fingerprint.
 pub type LinkSides = BTreeMap<String, LinkSide>;
 
+/// The tags of the machines on the LAN only that were given some (no link record to keep
+/// them on, idn-site-manager.md §SM.4.5), by fingerprint.
+pub type LanTags = BTreeMap<String, BTreeMap<String, String>>;
+
+/// The tags of each machine on the LAN only (the link's table `lan_tags`), from the
+/// site's store; none when it can't be read (said).
+pub(crate) fn lan_tags(store: &idn_store::Store) -> LanTags {
+    let mut out = LanTags::new();
+    let read = store.read(|r| {
+        r.scan(crate::link::server::LAN_TAGS, .., false, |fp, b| {
+            if let Ok(t) = serde_json::from_slice::<BTreeMap<String, String>>(&b) {
+                out.insert(fp, t);
+            }
+            Ok(true)
+        })
+    });
+    if let Err(e) = read {
+        idn_open_protocol::log::log(&format!("site manager: the LAN machines' tags: {e}"));
+    }
+    out
+}
+
+/// A machine's name now, the one rule every list and event about a machine names it by
+/// (§SM.7): its Node's as its last report says (a rename on its panel shows there first),
+/// else its link record's (its last hello's, or its last report's: the record follows a
+/// rename, `SiteManager::follow_name`), else as enrolled. Empty ones are passed over. (Lab
+/// lab round 2026-12: one machine's events said "machine r" and "R".)
+pub(crate) fn name_now<'a>(
+    report: Option<&'a str>,
+    record: Option<&'a str>,
+    enrolled: &'a str,
+) -> &'a str {
+    report
+        .filter(|n| !n.is_empty())
+        .or(record.filter(|n| !n.is_empty()))
+        .unwrap_or(enrolled)
+}
+
+/// A machine's tags (§SM.4.5): its link record's when it has one (`link`), else those it
+/// was given on the LAN (`lan`).
+pub(crate) fn tags_of(
+    fp: &str,
+    link: Option<&LinkSide>,
+    lan: &LanTags,
+) -> BTreeMap<String, String> {
+    match link {
+        Some(l) => serde_json::from_value(l.record["tags"].clone()).unwrap_or_default(),
+        None => lan.get(fp).cloned().unwrap_or_default(),
+    }
+}
+
 /// Where the link's side of the machines is asked for: the link component's, once it runs
-/// beside the API (none: no machine is on the link).
+/// beside the API (none: no machine is on the link, and none is tagged).
 #[derive(Clone, Default)]
-pub(crate) struct Linked(Arc<RwLock<Option<LinkedNow>>>);
+pub(crate) struct Linked {
+    sides: Arc<RwLock<Option<LinkedNow>>>,
+    tags: Arc<RwLock<Option<LanTagsNow>>>,
+}
 
 /// The link's side of the machines now.
 pub(crate) type LinkedNow = Arc<dyn Fn() -> LinkSides + Send + Sync>;
 
+/// The tags of the machines on the LAN only now.
+pub(crate) type LanTagsNow = Arc<dyn Fn() -> LanTags + Send + Sync>;
+
 impl Linked {
     /// Where the link's side is asked for from now on.
     pub(crate) fn set(&self, f: LinkedNow) {
-        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(f);
+        *self.sides.write().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    /// Where the LAN machines' tags are asked for from now on (the link component keeps
+    /// them, with the records).
+    pub(crate) fn set_lan_tags(&self, f: LanTagsNow) {
+        *self.tags.write().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
     /// The link's side of the machines now.
     pub(crate) fn now(&self) -> LinkSides {
-        let f = self.0.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let f = self.sides.read().unwrap_or_else(|e| e.into_inner()).clone();
+        f.map(|f| f()).unwrap_or_default()
+    }
+
+    /// The LAN machines' tags now.
+    pub(crate) fn lan_tags(&self) -> LanTags {
+        let f = self.tags.read().unwrap_or_else(|e| e.into_inner()).clone();
         f.map(|f| f()).unwrap_or_default()
     }
 }
@@ -68,7 +137,7 @@ pub(crate) type Revoker = Arc<dyn Fn(&str, &str) -> std::io::Result<bool> + Send
 /// are sent to the store's copy of the folder (`dir`) at once: a container replaced within
 /// the sync must not trust it.
 pub(crate) fn revoke_on_authority(
-    a: &idn_open_protocol::trust::Authority,
+    a: &idn_authority::Authority,
     dir: &std::path::Path,
     fp: &str,
 ) -> std::io::Result<bool> {
@@ -153,7 +222,7 @@ mod tests {
         let r = idn_open_protocol::xml::parse(
             r#"<idn_node_report name="FOH"><health>
                  <value name="health/cpu/percent" value="12.5" time_ms="2000"/>
-                 <value name="health/volume/C/free_bytes" value="1000" time_ms="1000"/>
+                 <value name="health/disk/C/free_bytes" value="1000" time_ms="1000"/>
                  <value name="health/process/a+b" value="true" time_ms="1000"/>
                </health></idn_node_report>"#,
         )
@@ -166,11 +235,11 @@ mod tests {
                     json!({"value": 40.0, "time_ms": 1000, "quality": "good"}),
                 ),
                 (
-                    "health/volume/C/free_bytes".to_owned(),
+                    "health/disk/C/free_bytes".to_owned(),
                     json!({"value": 900, "time_ms": 3000, "quality": "good"}),
                 ),
                 (
-                    "node/update".to_owned(),
+                    crate::updates::UPDATE_VALUE.to_owned(),
                     json!({"value": {"state": "done"}, "time_ms": 3000, "quality": "good"}),
                 ),
             ]),
@@ -182,7 +251,7 @@ mod tests {
             "the report's is newer"
         );
         assert_eq!(
-            v["health/volume/C/free_bytes"]["value"], 900,
+            v["health/disk/C/free_bytes"]["value"], 900,
             "the link's is newer"
         );
         // A name's levels as the link keeps them (§SM.6.6).
@@ -194,5 +263,31 @@ mod tests {
         assert_eq!(values_of(Some(&r), None).len(), 3);
         assert_eq!(connections(true, Some(&link)), ["trust", "link"]);
         assert_eq!(connections(false, None), Vec::<String>::new());
+    }
+
+    /// One rule names a machine: its Node's report, else its link record, else as enrolled.
+    #[test]
+    fn one_name_for_a_machine() {
+        assert_eq!(name_now(Some("R"), Some("machine r"), "machine r"), "R");
+        assert_eq!(name_now(None, Some("R"), "machine r"), "R");
+        assert_eq!(name_now(Some(""), Some(""), "machine r"), "machine r");
+        assert_eq!(name_now(None, None, "machine r"), "machine r");
+    }
+
+    /// A machine's tags: its record's when it has one, else those it was given on the LAN.
+    #[test]
+    fn tags_from_the_record_else_the_lan() {
+        let lan = LanTags::from([(
+            "aa".to_owned(),
+            BTreeMap::from([("plant".to_owned(), "PD".to_owned())]),
+        )]);
+        assert_eq!(tags_of("aa", None, &lan)["plant"], "PD");
+        assert!(tags_of("bb", None, &lan).is_empty());
+        let side = LinkSide {
+            record: json!({"tags": {"role": "desk"}}),
+            ..Default::default()
+        };
+        let t = tags_of("aa", Some(&side), &lan);
+        assert_eq!((t.len(), t["role"].as_str()), (1, "desk"), "the record's");
     }
 }

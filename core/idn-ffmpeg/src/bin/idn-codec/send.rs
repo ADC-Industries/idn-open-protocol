@@ -156,7 +156,7 @@ pub(super) fn send(mut args: idn_open_protocol::cli::Args) {
             }
         }
         let mut f = VideoFrame::rgba(w, h, px.into(), AlphaMode::Opaque);
-        f.timestamp = Some(now_100ns());
+        f.timestamp = Some(timestamp_now());
         let _ = out.send(f);
         n += 1;
         if n.is_multiple_of(fps as u64) {

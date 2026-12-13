@@ -1,0 +1,224 @@
+//! The site authority's lists in the site's one store (code review 2026-12): the
+//! devices, the denied, the relays, the CRL's number and the join codes, each a row of
+//! the `authority_lists` table under the name its file had. The parts of one change are
+//! written in one transaction: a stop can no longer leave a machine revoked in one list
+//! and not yet denied in the other, as it could between two of the authority's files. A
+//! site's backup carries them in the store's copy (§SM.8), a snapshot likewise.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use idn_authority::{DEVICES_PART, ListStore, PARTS};
+use idn_store::{Store, Table};
+
+/// The authority's lists: a part's name (`devices.tsv`, …) to its bytes.
+pub(crate) const AUTHORITY_LISTS: Table<str, [u8]> = Table::new("authority_lists");
+
+/// The store's file in a Site Manager's folder.
+const STORE_FILE: &str = "site.redb";
+
+/// The site authority's lists on the site's store.
+pub struct SiteLists {
+    store: Store,
+    /// The authority's folder: where its lists were files before, and where a copy of a
+    /// part that can't be read is kept.
+    dir: PathBuf,
+}
+
+impl SiteLists {
+    /// The lists on the site's store `store`, for the authority of folder `dir`. The
+    /// lists a Site Manager from before 2026-12-09 kept as files there (and the files a
+    /// backup from then brings back) are moved in, in one transaction, then removed: a
+    /// part the store already has is the store's, its file left alone and said.
+    pub fn open(store: &Store, dir: &Path) -> io::Result<Arc<SiteLists>> {
+        store.write(|w| w.create_table(AUTHORITY_LISTS))?;
+        let mut files = Vec::new();
+        for part in PARTS {
+            let path = dir.join(part);
+            match std::fs::read(&path) {
+                Ok(b) => files.push((part, path, b)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                // There but unreadable: not a new site (read as none, the device list
+                // started empty and a revoked machine was accepted again).
+                Err(e) => {
+                    return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display())));
+                }
+            }
+        }
+        if !files.is_empty() {
+            let moved = store.write(|w| {
+                let mut moved = Vec::new();
+                for (part, _, bytes) in &files {
+                    if w.get(AUTHORITY_LISTS, *part)?.is_none() {
+                        w.insert(AUTHORITY_LISTS, *part, bytes.as_slice())?;
+                        moved.push(*part);
+                    }
+                }
+                Ok(moved)
+            })?;
+            for (part, path, _) in &files {
+                if moved.contains(part) {
+                    // (Left behind by a failure here, it is found again at the next
+                    // start, the store then having the part: said below.)
+                    let _ = std::fs::remove_file(path);
+                } else {
+                    idn_open_protocol::log::log(&format!(
+                        "site manager: {} is not read: the site's store keeps this list now",
+                        path.display()
+                    ));
+                }
+            }
+            if !moved.is_empty() {
+                idn_open_protocol::log::log(&format!(
+                    "site manager: the site authority's lists moved into the site's store ({})",
+                    moved.join(", ")
+                ));
+            }
+        }
+        Ok(Arc::new(SiteLists {
+            store: store.clone(),
+            dir: dir.to_owned(),
+        }))
+    }
+}
+
+impl ListStore for SiteLists {
+    fn read(&self, part: &str) -> io::Result<Option<Vec<u8>>> {
+        self.store.read(|r| r.get(AUTHORITY_LISTS, part))
+    }
+
+    fn write(&self, parts: &[(&str, &[u8])]) -> io::Result<()> {
+        self.store.write(|w| {
+            for (part, bytes) in parts {
+                w.insert(AUTHORITY_LISTS, *part, *bytes)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn place(&self, part: &str) -> String {
+        format!("the site's store ({}), list {part}", self.store.describe())
+    }
+
+    fn copy_aside(&self, part: &str, bytes: &[u8]) -> io::Result<String> {
+        let path = self
+            .dir
+            .join(format!("{part}.unreadable-{}", idn_common::epoch::secs()));
+        idn_common::fsutil::write_private(&path, bytes)?;
+        Ok(path.display().to_string())
+    }
+}
+
+/// The site's machine list in the Site Manager's folder `dir` as it is now, for a staged
+/// restore's check (`backup::stage_with`, `apply_staged_with`: not put in place when
+/// machines joined since it was staged). From the folder's running store, else from its
+/// store's file (redb; opened for this read alone, before the Site Manager opens it),
+/// else the file a Site Manager from before kept. Nothing when none can be read.
+pub(crate) fn devices_now(dir: &Path) -> Vec<u8> {
+    let of = |store: &Store| -> Option<Vec<u8>> {
+        store
+            .read(|r| {
+                if !r.tables()?.iter().any(|t| t == AUTHORITY_LISTS.name()) {
+                    return Ok(None);
+                }
+                r.get(AUTHORITY_LISTS, DEVICES_PART)
+            })
+            .ok()
+            .flatten()
+    };
+    let kept = match crate::files::store_of(dir) {
+        Some(s) => of(&s),
+        None => {
+            let file = dir.join(STORE_FILE);
+            file.is_file()
+                .then(|| Store::open_redb(&file).ok())
+                .flatten()
+                .and_then(|s| of(&s))
+        }
+    };
+    kept.unwrap_or_else(|| std::fs::read(dir.join(DEVICES_PART)).unwrap_or_default())
+}
+
+/// A staged restore put in place at start ([`idn_open_protocol::backup::apply_staged`]),
+/// the site's machine list read where the Site Manager keeps it.
+pub(crate) fn apply_staged(dir: &Path) -> io::Result<bool> {
+    idn_open_protocol::backup::apply_staged_with(dir, &|| devices_now(dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use idn_authority::{Authority, AuthorityConfig, DENIED_PART};
+
+    /// The authority's lists live in the site's store: the files a Site Manager from
+    /// before kept are moved in once and removed, a later start reads the store, and the
+    /// staged restore's check reads the machine list there (code review 2026-12).
+    #[test]
+    fn the_lists_move_into_the_store_and_stay_there() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-site-lists");
+        // A site from before: its lists as files.
+        let fp = {
+            let a = Authority::open(AuthorityConfig {
+                state_dir: dir.to_path_buf(),
+                passphrase: None,
+            })
+            .unwrap();
+            let key =
+                idn_open_protocol::trust::pki::KeyFile::load_or_create(&dir.join("dev.key")).unwrap();
+            a.enrol_approved(&key.spki(), "a machine", "app").unwrap();
+            a.devices()[0].fingerprint.clone()
+        };
+        let before = std::fs::read(dir.join(DEVICES_PART)).unwrap();
+        assert!(!before.is_empty());
+        assert_eq!(devices_now(&dir), before);
+
+        let open = || {
+            let store = Store::open_redb(&dir.join(STORE_FILE)).unwrap();
+            let settings = crate::site_settings::SiteSettings::open(&store).unwrap();
+            let lists = SiteLists::open(&store, &dir).unwrap();
+            let a = Authority::open_with_stores(
+                AuthorityConfig {
+                    state_dir: dir.to_path_buf(),
+                    passphrase: None,
+                },
+                Arc::new(settings),
+                lists.clone(),
+            )
+            .unwrap();
+            (a, lists)
+        };
+        {
+            let (a, lists) = open();
+            // Moved as they were, the files gone.
+            assert!(!dir.join(DEVICES_PART).exists());
+            assert_eq!(lists.read(DEVICES_PART).unwrap().unwrap(), before);
+            assert_eq!(a.devices().len(), 1);
+            // A change is written to the store, never to a file again: the device list
+            // and the deny list together.
+            a.revoke(&fp).unwrap();
+            assert!(!dir.join(DEVICES_PART).exists());
+            assert!(!dir.join(DENIED_PART).exists());
+            assert_ne!(lists.read(DEVICES_PART).unwrap().unwrap(), before);
+            assert!(
+                lists
+                    .read(idn_authority::CRL_NUMBER_PART)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        // The staged restore's check reads the store's file while nothing has it open.
+        let now = devices_now(&dir);
+        assert_ne!(now, before);
+        // The next start reads the store: the machine still revoked.
+        let (a, lists) = open();
+        assert_eq!(lists.read(DEVICES_PART).unwrap().unwrap(), now);
+        assert!(a.devices().iter().all(|d| d.revoked));
+        // A file that turns up again (an old backup restored beside a newer store) is
+        // not read: the store's list stands.
+        std::fs::write(dir.join(DEVICES_PART), &before).unwrap();
+        drop((a, lists));
+        let (a, _) = open();
+        assert!(a.devices().iter().all(|d| d.revoked));
+    }
+}

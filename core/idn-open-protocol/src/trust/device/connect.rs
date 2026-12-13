@@ -1,6 +1,6 @@
 //! The device's trust connection with its site's authority (§E.10.2): the hello, a join
 //! (with the passphrase, a typed code or approval), and an enrolled device's TLS session
-//! (CRLs, options, the directory, the admin code, its LAN certificate).
+//! (CRLs, options, the directory, its LAN certificate).
 
 use super::*;
 
@@ -124,13 +124,29 @@ impl Enrollment {
                 deadline = Some(Instant::now() + Duration::from_secs(10));
             }
             match m.name.as_str() {
+                // (One per join: each commitment answered gives a new comparison code, and
+                // an authority sending commitment after commitment would try codes until
+                // one matched the code a real authority shows for a join of its own;
+                // §E.10.4 counts on one chance in a million for each join a person sees.
+                // Bug run 2026-12-09.)
                 "idn_commit" => {
+                    if code.is_some() {
+                        return Err(err(
+                            "the authority sent a second commitment in one join: possible attack",
+                        ));
+                    }
                     let c = m
                         .attr("c")
                         .and_then(unb64)
                         .ok_or_else(|| err("bad commitment"))?;
                     let nd = crate::random::secure_random::<32>();
-                    proto::send(&mut s, &format!(r#"<idn_nonce n="{}"/>"#, b64(&nd)))?;
+                    // Signed with this device's key: the authority asks no operator about
+                    // a key its sender doesn't hold (§E.10.4).
+                    let sig = self.key.sign(&proto::join_proof(&spki, &ca_spki, &c, &nd))?;
+                    proto::send(
+                        &mut s,
+                        &format!(r#"<idn_nonce n="{}" sig="{}"/>"#, b64(&nd), b64(&sig)),
+                    )?;
                     let r = self
                         .recv_while_wanted(&mut s, &mut partial, proto::MAX_PLAIN, deadline)?
                         .filter(|e| e.name == "idn_reveal")
@@ -158,6 +174,7 @@ impl Enrollment {
                     let side = pake
                         .take()
                         .ok_or_else(|| err("a code challenge unasked, or a second one"))?;
+                    let side_nd = side.nd;
                     let na = m
                         .attr("na")
                         .and_then(unb64)
@@ -186,9 +203,17 @@ impl Enrollment {
                     );
                     let mut reply = Element::new("idn_code_confirm");
                     if let Some(d) = mine {
-                        reply = reply.with_attr("confirm", &b64(&d));
+                        // With the proof that this device holds its key (§E.10.10).
+                        let sig =
+                            self.key.sign(&proto::join_proof(&spki, &ca_spki, &na, &side_nd))?;
+                        reply = reply
+                            .with_attr("confirm", &b64(&d))
+                            .with_attr("sig", &b64(&sig));
                         by_code = true;
                     }
+                    // The code was tried against what the authority sent, whatever
+                    // becomes of the join (`join_once`).
+                    self.code_tried.store(true, Ordering::Relaxed);
                     proto::send(&mut s, &reply.to_xml())?;
                 }
                 "idn_join_status" => match m.attr("state") {
@@ -277,8 +302,8 @@ impl Enrollment {
                     }
                     // Pin the CA (verified by the code, the typed code or the passphrase
                     // proof).
-                    crate::trust::pki::write_private(&self.path("ca.crt"), &ca_der)?;
-                    crate::trust::pki::write_private(&self.path("device.crt"), &cert)?;
+                    idn_common::fsutil::write_private(&self.path("ca.crt"), &ca_der)?;
+                    idn_common::fsutil::write_private(&self.path("device.crt"), &cert)?;
                     self.load_creds();
                     return Ok(JoinOutcome::Enrolled);
                 }
@@ -287,28 +312,8 @@ impl Enrollment {
         }
     }
 
-    /// The certificate with the admin role, answering this device's admin code: kept in
-    /// place of the one it has.
-    pub(super) fn take_admin_cert(&self, creds: &DeviceCreds, m: &Element) -> io::Result<()> {
-        let cert = m
-            .attr("cert")
-            .and_then(unb64)
-            .ok_or_else(|| err("bad certificate"))?;
-        let info = creds.anchor.verify(&cert)?;
-        if info.fingerprint != self.key.fingerprint() || !info.admin {
-            return Err(err("not this device's admin certificate"));
-        }
-        crate::trust::pki::write_private(&self.path("device.crt"), &cert)?;
-        self.load_creds();
-        Ok(())
-    }
-
     /// The TLS trust connection of an enrolled device: CRLs and revocation (§E.10.6).
-    pub(super) fn session(
-        &self,
-        server: SocketAddr,
-        mut creds: Arc<DeviceCreds>,
-    ) -> io::Result<()> {
+    pub(super) fn session(&self, server: SocketAddr, creds: Arc<DeviceCreds>) -> io::Result<()> {
         let Some((mut s, ca_der)) = self.hello(server)? else {
             return Err(err("authority not answering"));
         };
@@ -332,17 +337,6 @@ impl Enrollment {
         )
         .map_err(err)?;
         let tls = crate::secure::wrap(s, rustls::Connection::Client(conn))?;
-        // The one-time admin code goes inside TLS (§E.10.8), answered by a certificate with
-        // the admin role; until the answer (or 10 s) this device isn't shown connected.
-        let claim = self
-            .cfg
-            .admin_code
-            .clone()
-            .filter(|_| !creds.anchor.verify(&creds.cert_der).is_ok_and(|i| i.admin))
-            .filter(|_| !self.admin_code_refused.load(Ordering::Relaxed));
-        let mut claiming = claim
-            .as_ref()
-            .map(|_| Instant::now() + Duration::from_secs(10));
         // The channel directory (§E.12.2): announce and subscribe again on every
         // connection.
         *self.trust_writer.lock_ok() = tls.try_clone().ok();
@@ -354,21 +348,12 @@ impl Enrollment {
         }
         let _clear = ClearWriter(&self.trust_writer);
         // Connected once messages can go (a request made at once isn't lost).
-        if claiming.is_none() {
-            self.set(TrustState::Enrolled { connected: true });
-        }
+        self.set(TrustState::Enrolled { connected: true });
         if let Some(e) = self.endpoint_announcement("idn_endpoint") {
             self.trust_send(&e.to_xml());
         }
         if self.directory.lock_ok().is_some() {
             self.trust_send("<idn_directory/>");
-        }
-        if let Some(code) = &claim {
-            self.trust_send(
-                &Element::new("idn_admin_claim")
-                    .with_attr("code", code)
-                    .to_xml(),
-            );
         }
         // The certificate for the machine's HTTPS ports, if it has none or it changed.
         self.lan_session_started();
@@ -378,19 +363,12 @@ impl Enrollment {
         let mut rd = std::io::BufReader::new(tls.try_clone()?);
         let mut partial = Vec::new();
         loop {
-            let m =
-                match self.recv_while_wanted(&mut rd, &mut partial, proto::MAX_MESSAGE, claiming) {
-                    Ok(Some(m)) => m,
-                    Ok(None) => break,
-                    Err(_) if self.abandoned() => break,
-                    Err(e) if claiming.is_some() && crate::transport::is_poll_timeout(&e) => {
-                        crate::log::log("trust: the admin code had no answer");
-                        claiming = None;
-                        self.set(TrustState::Enrolled { connected: true });
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
+            let m = match self.recv_while_wanted(&mut rd, &mut partial, proto::MAX_MESSAGE, None) {
+                Ok(Some(m)) => m,
+                Ok(None) => break,
+                Err(_) if self.abandoned() => break,
+                Err(e) => return Err(e),
+            };
             // A membership let go (closed, or no longer held: a site switched to) acts on
             // nothing more from this connection (a revocation arriving just after a switch
             // deleted the certificate of the site switched away from, §N.43).
@@ -398,32 +376,6 @@ impl Enrollment {
                 break;
             }
             match m.name.as_str() {
-                "idn_cert" if claiming.is_some() => {
-                    if let Err(e) = self.take_admin_cert(&creds, &m) {
-                        crate::log::log(&format!("trust: the admin certificate: {e}"));
-                    }
-                    // The credentials loaded with it from now on: CRLs go to the anchor
-                    // everything else uses, and our own revocation is looked for under
-                    // the new serial (bug run 2026-11-24).
-                    if let Some(c) = self.creds() {
-                        creds = c;
-                    }
-                    claiming = None;
-                    self.set(TrustState::Enrolled { connected: true });
-                }
-                "idn_admin_claim_result" if claiming.is_some() => {
-                    crate::log::log(&format!(
-                        "trust: the admin code was refused: {}",
-                        m.attr("error").unwrap_or("")
-                    ));
-                    claiming = None;
-                    // (Only a wrong code: a failure at the site is tried at the next
-                    // connection.)
-                    if m.attr("retry") != Some("true") {
-                        self.admin_code_refused.store(true, Ordering::Relaxed);
-                    }
-                    self.set(TrustState::Enrolled { connected: true });
-                }
                 "idn_crl" => {
                     let Some(der) = m.attr("crl").and_then(unb64) else {
                         continue;
@@ -462,14 +414,6 @@ impl Enrollment {
                 "idn_key_status" => self.take_key_status(&m),
                 // The pairing code this relay shows (idn-node.md §N.42.3).
                 "idn_pairing_code_result" => self.take_pairing_code(&m),
-                "idn_admin_result" => {
-                    let (q, cv) = &self.admin_replies;
-                    let mut q = q.lock_ok();
-                    if q.len() < 64 {
-                        q.push_back(m.clone());
-                    }
-                    cv.notify_all();
-                }
                 "idn_node_set" => {
                     let (q, cv) = &self.node_sets;
                     let mut q = q.lock_ok();

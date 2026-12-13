@@ -25,17 +25,20 @@ pub(super) fn triggers_watch(sh: &Arc<Shared>) {
         if sh.stop.load(Ordering::Relaxed) {
             break;
         }
+        // On air by the one rule, for the tally message and the PTZ presets.
+        let snap = sh.state.lock_ok().clone();
+        let inputs = sh.inputs.lock_ok().clone();
+        let scenes = sh.layers.scenes.lock_ok().clone();
+        let facts = facts_of(sh, &inputs);
+        let (on_air, _) = on_air_and_preview(&snap, &scenes, &facts);
         {
-            let snap = sh.state.lock_ok().clone();
-            let inputs = sh.inputs.lock_ok().clone();
-            let scenes = sh.scenes.lock_ok().clone();
-            let xml = tally_xml(&snap, &inputs, &scenes);
+            let xml = tally_xml(&snap, &inputs, &on_air);
             if xml != tally_sent.0
                 || tally_sent
                     .1
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
             {
-                let _ = sh.program_out.send_metadata(&xml);
+                let _ = sh.outs.program_out.send_metadata(&xml);
                 tally_sent = (xml, Some(Instant::now()));
             }
         }
@@ -43,14 +46,10 @@ pub(super) fn triggers_watch(sh: &Arc<Shared>) {
         // there, unless the camera is on air through another input; one cut straight to
         // program moves it (the move shows).
         if preview != last_preview || program != last_program {
-            let inputs = sh.inputs.lock_ok().clone();
-            let scenes = sh.scenes.lock_ok().clone();
-            let shown = |id: Option<u32>| {
-                let mut ids: Vec<u32> = shown_through(id, &inputs, &scenes).into_iter().collect();
-                ids.extend(id);
-                ids
+            let shown = |id: Option<u32>| -> Vec<u32> {
+                shown_by(id, &scenes, &facts).into_iter().collect()
             };
-            let on_air = shown(program);
+            let on_air: Vec<u32> = on_air.iter().copied().collect();
             if preview != last_preview {
                 for p in shown(preview) {
                     recall_for(sh, p, &on_air, false);

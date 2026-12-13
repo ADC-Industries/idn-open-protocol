@@ -337,6 +337,9 @@ impl Jitter {
                         // The talk ended: quiet, the target halfway back to its start.
                         self.state = State::Idle;
                         self.next = None;
+                        // The newest too: a next talk counting from 0 must not be measured
+                        // against the old count (bug run 2026-12).
+                        self.last = None;
                         self.target = self.start + (self.target - self.start) / 2;
                         return Pop::Silence;
                     }
@@ -782,5 +785,27 @@ mod tests {
         j.push(0, pkt(0));
         assert_eq!(seq_of(&j.pop()), Some(0));
         assert_eq!(j.counters.late, 0);
+    }
+
+    #[test]
+    fn a_desk_talk_counting_from_zero_after_quiet_has_no_stale_excess() {
+        let mut j = desk(20, 300);
+        for s in 0..1000 {
+            j.push(s, pkt(s));
+            assert_eq!(seq_of(&j.pop()), Some(s));
+        }
+        // Quiet beyond IDLE_MS: the talk ended.
+        for _ in 0..=j.count(IDLE_MS) + 1 {
+            j.pop();
+        }
+        assert!(j.idle());
+        // The next talk counts from 0: only its own frames wait.
+        for s in 0..3 {
+            j.push(s, pkt(s));
+        }
+        assert_eq!(seq_of(&j.pop()), Some(0));
+        assert!(j.excess() <= 2, "excess {}", j.excess());
+        assert_eq!(seq_of(&j.pop()), Some(1));
+        assert_eq!(seq_of(&j.pop()), Some(2));
     }
 }

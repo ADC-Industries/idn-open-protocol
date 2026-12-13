@@ -5,7 +5,9 @@ use crate::common;
 use common::free_port;
 use idn_common::sync::LockOk;
 
-use idn_open_protocol::api::{Output, OutputConfig, Publisher, PublisherConfig, VideoFrame};
+use idn_open_protocol::api::{
+    AudioBlock, Output, OutputConfig, Publisher, PublisherConfig, VideoFrame,
+};
 use idn_open_protocol::codec::{
     Codec, CodecInput, CodecOutput, CodecPolicy, CodecUse, Decoded, DecoderFactory, Encoded,
     EncoderConfig, EncoderFactory, VideoDecoder, VideoEncoder,
@@ -28,6 +30,11 @@ struct Mock {
     forced: AtomicUsize,
     /// Encoding fails (a GPU in trouble): the encoder opens, every frame errs.
     failing: AtomicBool,
+    /// The encoder makes no keyframe, even when asked (as a pass-through of a source
+    /// whose next keyframe is far off).
+    no_keys: AtomicBool,
+    /// The rig's pictures carry their sound.
+    sound: AtomicBool,
 }
 
 struct MockEncoder {
@@ -50,7 +57,7 @@ impl VideoEncoder for MockEncoder {
         if force {
             self.mock.forced.fetch_add(1, Ordering::Relaxed);
         }
-        let key = force || self.n == 0;
+        let key = (force || self.n == 0) && !self.mock.no_keys.load(Ordering::Relaxed);
         let mut data = vec![u8::from(key)];
         data.extend_from_slice(&self.n.to_le_bytes());
         data.extend_from_slice(&(planes[0].width as u32).to_le_bytes());
@@ -67,7 +74,49 @@ impl VideoEncoder for MockEncoder {
             data,
             keyframe: key,
             extra: Vec::new(),
+            pts: None,
         }])
+    }
+}
+
+/// A pipelined encoder: each picture's access unit comes out when the next picture goes
+/// in, said by its pts, its first luma sample the pts's low byte.
+struct LateEncoder {
+    inner: MockEncoder,
+    held: Option<Encoded>,
+}
+
+impl VideoEncoder for LateEncoder {
+    fn encode(
+        &mut self,
+        planes: &[Plane],
+        layout: Fourcc,
+        pts: i64,
+        force: bool,
+    ) -> io::Result<Vec<Encoded>> {
+        let mut e = self.inner.encode(planes, layout, pts, force)?.remove(0);
+        // (After the flag, the number and the size: the first luma sample.)
+        e.data[13] = pts as u8;
+        e.pts = Some(pts);
+        Ok(self.held.replace(e).into_iter().collect())
+    }
+}
+
+/// The factory of [`LateEncoder`]s.
+struct LateEnc(Arc<Mock>);
+impl EncoderFactory for LateEnc {
+    fn codecs(&self) -> Vec<Codec> {
+        vec![Codec::H264]
+    }
+    fn open(&self, _: &EncoderConfig) -> io::Result<Box<dyn VideoEncoder>> {
+        self.0.opened.fetch_add(1, Ordering::Relaxed);
+        Ok(Box::new(LateEncoder {
+            inner: MockEncoder {
+                mock: self.0.clone(),
+                n: 0,
+            },
+            held: None,
+        }))
     }
 }
 
@@ -288,7 +337,7 @@ fn rig_with(
         .unwrap(),
     );
     let stop = Arc::new(AtomicBool::new(false));
-    let (o, s) = (out.clone(), stop.clone());
+    let (o, s, m) = (out.clone(), stop.clone(), mock.clone());
     let feeder = std::thread::spawn(move || {
         let start = Instant::now();
         let mut n = 0u32;
@@ -298,7 +347,11 @@ fn rig_with(
                 let v = ((i % w) * 255 / w) as u8;
                 p.copy_from_slice(&[v, v, v, 255]);
             }
-            let _ = o.send(VideoFrame::rgba(w, h, px.into(), AlphaMode::Opaque));
+            let mut f = VideoFrame::rgba(w, h, px.into(), AlphaMode::Opaque);
+            if m.sound.load(Ordering::Relaxed) {
+                f.audio = Some(AudioBlock::new(48000, vec![vec![0.25; 1920]; 2]));
+            }
+            let _ = o.send(f);
             n += 1;
             let due = start + Duration::from_millis(40) * n;
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
@@ -490,6 +543,29 @@ fn automatic_policy_sends_large_pictures_compressed() {
 
 /// A decoder that hands pictures over late: each still arrives with its own header
 /// (timecode), and the last one comes out through `poll` without another access unit.
+/// An encoder whose access units come out a picture late: each goes out with its own
+/// picture's time, not that of the picture just given (video late against its time).
+#[test]
+fn late_access_units_keep_their_own_times() {
+    let r = rig_with(CodecPolicy::Offer, 320, 180, |m| Arc::new(LateEnc(m)));
+    let input = input(r.port, Some(CodecUse::Prefer), None);
+    let mut n = 0;
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        if let Some(InputEvent::Video(v)) = input.recv(Duration::from_millis(20)) {
+            if &v.header.fourcc != b"H264" {
+                continue; // SpeedHQ until compressed video starts
+            }
+            assert_eq!(
+                v.picture.planes[0].data[0], v.header.timecode as u8,
+                "another picture's time"
+            );
+            n += 1;
+        }
+    }
+    assert!(n > 40, "{n} pictures");
+}
+
 #[test]
 fn late_pictures_keep_their_own_headers() {
     let r = rig(CodecPolicy::Offer);
@@ -576,6 +652,26 @@ fn encoders_are_shared_by_size_and_new_receivers_start_on_a_keyframe() {
     }
     // Every frame of the first stayed decodable across the join (no reference lost).
     assert!(got_a[0].len() > 30 && got[0].len() > 60);
+}
+
+/// The sound of pictures held back until a receiver's keyframe still goes (bug run
+/// 2026-12): the whole frame went, and the receiver heard nothing until the keyframe.
+#[test]
+fn sound_goes_while_a_receiver_waits_for_its_keyframe() {
+    let r = rig(CodecPolicy::Offer);
+    r.mock.no_keys.store(true, Ordering::Relaxed);
+    r.mock.sound.store(true, Ordering::Relaxed);
+    let i = input(r.port, Some(CodecUse::Prefer), None);
+    let mut sound = 0;
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        if let Some(InputEvent::Audio(_)) = i.recv(Duration::from_millis(20)) {
+            sound += 1;
+        }
+    }
+    // 25 pictures a second, each with its sound.
+    assert!(sound > 25, "{sound} blocks of sound in 3 s");
+    assert!(i.stats().extensions.iter().any(|e| e == "codec/1"));
 }
 
 /// With an IDN sender, its `x_idn_color` wins over whatever the decoder reports

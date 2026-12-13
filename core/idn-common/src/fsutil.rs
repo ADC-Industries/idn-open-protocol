@@ -231,8 +231,8 @@ fn move_aside(path: &Path, aside: &Path) -> io::Result<Option<io::Error>> {
     }
 }
 
-/// The set-aside copies of `path` ([`load_saved`]'s `NAME.bad-SECS-PID-N`, and the
-/// older builds' `NAME.bad-SECS`), oldest first.
+/// The set-aside copies of `path` ([`load_saved`]'s `NAME.bad-SECS-PID-N`), oldest
+/// first.
 pub fn set_aside_copies(path: &Path) -> Vec<PathBuf> {
     let Some(base) = path.file_name().and_then(|n| n.to_str()) else {
         return Vec::new();
@@ -251,9 +251,7 @@ pub fn set_aside_copies(path: &Path) -> Vec<PathBuf> {
             let name = e.file_name();
             let rest = name.to_str()?.strip_prefix(&prefix)?;
             let mut parts = rest.split('-').map(|p| p.parse::<u64>().ok());
-            let secs = parts.next()??;
-            let pid = parts.next().unwrap_or(Some(0))?;
-            let n = parts.next().unwrap_or(Some(0))?;
+            let (secs, pid, n) = (parts.next()??, parts.next()??, parts.next()??);
             if parts.next().is_some() {
                 return None;
             }
@@ -376,8 +374,145 @@ fn temp_name(path: &Path) -> PathBuf {
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u64(n);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.{n}.{:016x}.tmp", std::process::id(), h.finish()));
+    name.push(format!(
+        ".{}.{n}.{:016x}.tmp",
+        std::process::id(),
+        h.finish()
+    ));
     path.with_file_name(name)
+}
+
+/// Whether `name` is one [`temp_name`] makes: `NAME.PID.N.HASH.tmp`, `PID` and `N` in
+/// digits, `HASH` 16 small hex digits, `NAME` not empty.
+fn is_temp_name(name: &str) -> bool {
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let Some(rest) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    let Some((rest, hash)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    if hash.len() != 16 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    let Some((rest, n)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    let Some((base, pid)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    all_digits(n) && all_digits(pid) && !base.is_empty()
+}
+
+/// How old a leftover temporary file must be before [`remove_stale_temps`] removes it, by
+/// default: one hour (no write takes that long).
+pub const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// The shortest age `IDN_TEMP_LEFTOVER_S` may set: ten minutes, so a slow write of a big
+/// file is never taken for a leftover.
+const STALE_TEMP_AGE_LEAST: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How deep in a folder [`remove_stale_temps`] looks, and how many entries at most it
+/// reads in all (a folder of recordings doesn't keep it busy).
+const STALE_TEMP_DEPTH: usize = 4;
+const STALE_TEMP_MOST_ENTRIES: usize = 20_000;
+
+/// The age [`remove_stale_temps_once`] uses: `IDN_TEMP_LEFTOVER_S` (seconds, at least
+/// 600), else [`STALE_TEMP_AGE`].
+pub fn stale_temp_age() -> std::time::Duration {
+    crate::switches::value("IDN_TEMP_LEFTOVER_S")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_secs)
+        .map_or(STALE_TEMP_AGE, |d| d.max(STALE_TEMP_AGE_LEAST))
+}
+
+/// Removes the temporary files a write here ([`write_atomic`], [`write_private`],
+/// [`write_quick`]) left behind when its process died mid-write: in `dir` and the folders
+/// in it (a few levels deep), only files named as those writes name them
+/// (`NAME.PID.N.HASH.tmp`) and last changed more than `older_than` ago. A link is never
+/// followed (neither a linked folder entered nor a linked file removed; `dir` itself is
+/// used as given), and nothing outside `dir` is looked at. How many went.
+pub fn remove_stale_temps(dir: &Path, older_than: std::time::Duration) -> usize {
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    let mut seen = 0;
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((d, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > STALE_TEMP_MOST_ENTRIES {
+                return removed;
+            }
+            // (The entry's own type: a link is a link here, not what it points to.)
+            let Ok(t) = e.file_type() else {
+                continue;
+            };
+            if t.is_dir() {
+                if depth + 1 < STALE_TEMP_DEPTH {
+                    stack.push((e.path(), depth + 1));
+                }
+                continue;
+            }
+            if !t.is_file() || !e.file_name().to_str().is_some_and(is_temp_name) {
+                continue;
+            }
+            let p = e.path();
+            let old = std::fs::symlink_metadata(&p).is_ok_and(|m| {
+                m.file_type().is_file()
+                    && m.modified()
+                        .is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > older_than))
+            });
+            if old && std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// [`remove_stale_temps`] for a program's state folder, at most once per folder per
+/// process and on a thread of its own (the start isn't held up), with
+/// [`stale_temp_age`]. Called where a program opens its state folder.
+pub fn remove_stale_temps_once(dir: &Path) {
+    static DONE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut done = DONE.lock().unwrap_or_else(|p| p.into_inner());
+        if done.iter().any(|d| d == dir) {
+            return;
+        }
+        done.push(dir.to_path_buf());
+    }
+    let dir = dir.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("idn-stale-temps".into())
+        .spawn(move || {
+            remove_stale_temps(&dir, stale_temp_age());
+        });
+}
+
+/// The file at `path` synced to the disk (its bytes and length).
+pub fn sync_file(path: &Path) -> io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()
+}
+
+/// A folder's entries (a rename, a new or removed file) synced to the disk. (Windows
+/// can't open a folder to sync it; NTFS logs them.)
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
 }
 
 fn put(path: &Path, data: &[u8], private: bool, sync: bool) -> io::Result<()> {
@@ -430,12 +565,8 @@ fn put(path: &Path, data: &[u8], private: bool, sync: bool) -> io::Result<()> {
     }
     // The rename itself on disk too (the folder synced): a power cut right after could
     // otherwise bring back the old file, or none.
-    #[cfg(unix)]
-    if sync
-        && let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty())
-        && let Ok(dir) = std::fs::File::open(d)
-    {
-        let _ = dir.sync_all();
+    if sync && let Some(d) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let _ = sync_dir(d);
     }
     Ok(())
 }
@@ -780,7 +911,16 @@ pub fn daily_settings_copy(dir: &Path, keep: usize) -> io::Result<Option<PathBuf
         return Ok(None);
     }
     let part = root.join(format!(".{}.part", utc_date(crate::epoch::now().as_secs())));
-    let _ = std::fs::remove_dir_all(&part);
+    // A copy that failed on an earlier day left its working folder, private copies in it;
+    // the day's name changed since, so every one goes, not only today's (bug run 2026-12).
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for e in rd.flatten() {
+            let n = e.file_name();
+            if n.to_str().is_some_and(|n| n.starts_with('.') && n.ends_with(".part")) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
     std::fs::create_dir_all(&part)?;
     // Its own account only (a switcher's destinations hold stream keys); the files
     // themselves are written private on every system.
@@ -789,12 +929,18 @@ pub fn daily_settings_copy(dir: &Path, keep: usize) -> io::Result<Option<PathBuf
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
     }
-    for p in &files {
-        if let (Some(name), Ok(b)) = (p.file_name(), std::fs::read(p)) {
-            write_private(&part.join(name), &b)?;
-        }
+    let copied = files
+        .iter()
+        .try_for_each(|p| match (p.file_name(), std::fs::read(p)) {
+            (Some(name), Ok(b)) => write_private(&part.join(name), &b),
+            _ => Ok(()),
+        })
+        .and_then(|()| std::fs::rename(&part, &today));
+    if let Err(e) = copied {
+        // No half copy left behind (a full disk).
+        let _ = std::fs::remove_dir_all(&part);
+        return Err(e);
     }
-    std::fs::rename(&part, &today)?;
     let mut days: Vec<PathBuf> = std::fs::read_dir(&root)?
         .flatten()
         .map(|e| e.path())
@@ -833,7 +979,9 @@ pub fn read_capped(p: &Path, max: u64) -> std::io::Result<Vec<u8>> {
     let mut b = Vec::new();
     f.take(max + 1).read_to_end(&mut b)?;
     if b.len() as u64 > max {
-        return Err(crate::err::invalid_input(format!("larger than {max} bytes")));
+        return Err(crate::err::invalid_input(format!(
+            "larger than {max} bytes"
+        )));
     }
     Ok(b)
 }
@@ -950,7 +1098,10 @@ pub fn windows_device(stem: &str) -> bool {
         return false;
     };
     matches!(head, "COM" | "LPT")
-        && matches!(last, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+        && matches!(
+            last,
+            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
 }
 
 #[cfg(test)]
@@ -1022,7 +1173,10 @@ mod tests {
         assert!(file_inside(&roots, std::path::Path::new("sub/a.csv"), None).is_none());
         assert!(file_inside(&roots, &root.join("sub/../../x"), None).is_none());
         assert!(file_inside(&roots, &other.join("b.csv"), None).is_none());
-        assert!(file_inside(&roots, &root.join("sub"), None).is_none(), "a folder isn't a file");
+        assert!(
+            file_inside(&roots, &root.join("sub"), None).is_none(),
+            "a folder isn't a file"
+        );
         assert!(dir_inside(&roots, &root.join("sub"), None).is_some());
         assert!(dir_inside(&roots, &root, None).is_some());
         assert!(dir_inside(&roots, &other, None).is_none());
@@ -1099,8 +1253,8 @@ mod tests {
         let dir = crate::testing::TempDir::new("set-aside-names");
         let p = dir.join("desk.json");
         let asides = || super::set_aside_copies(&p);
-        // An older build's name: the oldest, the first to go.
-        std::fs::write(dir.join("desk.json.bad-100"), b"old").unwrap();
+        // The oldest, the first to go.
+        std::fs::write(dir.join("desk.json.bad-100-1-0"), b"old").unwrap();
         // Two in the same second: both kept, under names of their own.
         for text in ["one", "two"] {
             std::fs::write(&p, text).unwrap();
@@ -1117,7 +1271,7 @@ mod tests {
         }
         let a = asides();
         assert_eq!(a.len(), KEEP_SET_ASIDE, "{a:?}");
-        assert!(!dir.join("desk.json.bad-100").exists());
+        assert!(!dir.join("desk.json.bad-100-1-0").exists());
         assert_eq!(
             std::fs::read(a.last().unwrap()).unwrap(),
             format!("bad {}", KEEP_SET_ASIDE + 1).as_bytes()
@@ -1125,6 +1279,8 @@ mod tests {
         // Another file's copies, or names only alike, aren't counted or removed.
         std::fs::write(dir.join("desk.json.bak.bad-1-2-3"), b"x").unwrap();
         std::fs::write(dir.join("desk.json.bad-notes"), b"x").unwrap();
+        // (Nor a name of only a time, which no build makes.)
+        std::fs::write(dir.join("desk.json.bad-100"), b"x").unwrap();
         assert_eq!(asides().len(), KEEP_SET_ASIDE);
         assert_eq!(super::remove_set_asides(&p), KEEP_SET_ASIDE);
         assert!(asides().is_empty());
@@ -1256,6 +1412,18 @@ mod tests {
         assert_eq!(super::utc_date(1_795_000_000), "2026-11-18");
     }
 
+    #[test]
+    fn a_failed_days_working_folder_goes_with_the_next_copy() {
+        let d = crate::testing::TempDir::new("daily-copy-part");
+        let stale = d.join(super::SETTINGS_BACKUPS).join(".2020-01-03.part");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("keys.json"), b"secret").unwrap();
+        std::fs::write(d.join("desk.json"), b"{}").unwrap();
+        let made = super::daily_settings_copy(&d, 14).unwrap().unwrap();
+        assert!(made.join("desk.json").exists());
+        assert!(!stale.exists(), "an earlier day's half copy is not kept for ever");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_private_folder_is_this_users_alone() {
@@ -1299,6 +1467,58 @@ mod tests {
         if me != 0 && before.uid() != me {
             assert!(!private_dir(root).unwrap());
             assert_eq!(std::fs::metadata(root).unwrap().mode(), before.mode());
+        }
+    }
+
+    #[test]
+    fn stale_temporary_files_are_cleared_and_nothing_else() {
+        use std::time::{Duration, SystemTime};
+        let d = crate::testing::TempDir::new("fsutil-stale-temps");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let made = |p: &Path, age: Duration| {
+            let f = std::fs::File::create(p).unwrap();
+            f.set_modified(SystemTime::now() - age).unwrap();
+        };
+        let hour = Duration::from_secs(3600);
+        // The name a write really makes is one these match.
+        let real = temp_name(&d.join("settings.json"));
+        let real_name = real.file_name().unwrap().to_str().unwrap();
+        assert!(is_temp_name(real_name), "{real_name}");
+        let old = d.join("sub/node.xml.4242.7.0123456789abcdef.tmp");
+        let fresh = d.join("settings.json.4242.8.fedcba9876543210.tmp");
+        let not_ours = [
+            d.join("notes.tmp"),
+            d.join("a.4242.7.0123456789ABCDEF.tmp"),
+            d.join(".4242.7.0123456789abcdef.tmp"),
+            d.join("a.x.7.0123456789abcdef.tmp"),
+            d.join("a.4242.7.0123456789abcdef.tmp.keep"),
+        ];
+        made(&old, hour * 2);
+        made(&real, hour * 2);
+        made(&fresh, Duration::from_secs(60));
+        for p in &not_ours {
+            made(p, hour * 2);
+        }
+        #[cfg(unix)]
+        {
+            // A link with a matching name, to an old file outside: neither removed.
+            let outside = crate::testing::TempDir::new("fsutil-stale-temps-out");
+            std::fs::create_dir_all(&outside).unwrap();
+            let target = outside.join("x.1.1.0123456789abcdef.tmp");
+            made(&target, hour * 2);
+            std::os::unix::fs::symlink(&target, d.join("y.1.1.0123456789abcdef.tmp")).unwrap();
+            std::os::unix::fs::symlink(&*outside, d.join("linked")).unwrap();
+            assert_eq!(remove_stale_temps(&d, hour), 2);
+            assert!(target.exists(), "a link is never followed");
+            assert!(std::fs::symlink_metadata(d.join("y.1.1.0123456789abcdef.tmp")).is_ok());
+        }
+        #[cfg(not(unix))]
+        assert_eq!(remove_stale_temps(&d, hour), 2);
+        assert!(!old.exists(), "an old leftover goes");
+        assert!(!real.exists());
+        assert!(fresh.exists(), "a fresh one (a write going on) stays");
+        for p in &not_ours {
+            assert!(p.exists(), "{} isn't one of ours", p.display());
         }
     }
 }

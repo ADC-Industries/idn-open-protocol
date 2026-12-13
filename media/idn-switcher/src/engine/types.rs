@@ -240,3 +240,12 @@ pub struct Stinger {
     pub duration: f32,
     pub cut: f32,
 }
+
+/// An input by name ([`Switcher::input_names`]): its id, its label, and whether it is a
+/// scene.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputName {
+    pub id: u32,
+    pub label: String,
+    pub scene: bool,
+}

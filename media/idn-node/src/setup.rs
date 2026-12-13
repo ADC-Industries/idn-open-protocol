@@ -506,7 +506,7 @@ fn call(
         ("Authorization".to_owned(), format!("Bearer {token}")),
         ("Content-Type".to_owned(), content_type.to_owned()),
     ];
-    let (status, answer) = idn_open_protocol::web::httpc::request(
+    let (status, answer) = idn_web::httpc::request(
         method,
         &url,
         &headers,

@@ -8,13 +8,36 @@
 //!                [--lan-password - | --lan-password-env VAR] [--lan-port N] [--no-lan]
 //!                [--local-feeds] [--local-cue-web]
 
-use idn_open_protocol::web::{self, Handler, Request, Response, serve};
 use idn_switcher::SwitcherConfig;
 use idn_switcher::service::{Service, ServiceConfig, parse_format};
+use idn_web::{self as web, Handler, Request, Response, guard::SWITCHER as SW, serve};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+
+/// How often a Node that wasn't running at the start is looked for.
+const NODE_RETRY: Duration = Duration::from_secs(5);
+
+/// Looks for the machine's Node every [`NODE_RETRY`] on a thread of its own until it is
+/// reached, then hands it to the service ([`Service::attach_node`]): the site clock, the
+/// routable receiver and the desks' feeds from then on, as with a Node at the start.
+fn look_for_node_later(svc: Arc<Service>) {
+    let spawned = std::thread::Builder::new()
+        .name("idn-switcher-node".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(NODE_RETRY);
+                if let Ok(n) = idn_open_protocol::node::Node::connect("idn-switcher") {
+                    svc.attach_node(Arc::new(n));
+                    return;
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("idn-switcher: the IDN Node isn't looked for again ({e})");
+    }
+}
 
 const USAGE: &str = "\
 usage: idn-switcher [--rate 44100|48000|96000] [--name NAME] [--format 1080p30|1080p60|2160p30|2160p60|WxH@FPS] [--hdr pq|hlg]
@@ -63,7 +86,7 @@ const LOGIN: web::ui::Login = web::ui::Login {
     title: "IDN Switcher",
     hint: None,
     label: "Password",
-    header: "X-IDN-Switcher",
+    header: web::guard::SWITCHER.header,
     who: "switcher",
     console: true,
     user: false,
@@ -74,7 +97,7 @@ const SESSION: Duration = Duration::from_secs(12 * 3600);
 /// The service behind HTTP, with the network's logins (with a password).
 struct App {
     svc: Arc<Service>,
-    lan: Option<idn_open_protocol::web::PasswordGate>,
+    lan: Option<idn_web::PasswordGate>,
 }
 
 impl App {
@@ -183,7 +206,15 @@ fn main() {
                     }),
                 )
             }
-            "--lan-password-env" => lan_password = std::env::var(it.value::<String>(&a)).ok(),
+            "--lan-password-env" => {
+                let var = it.value::<String>(&a);
+                lan_password = std::env::var(&var).ok().filter(|p| !p.is_empty());
+                // Said, as a short one is: else nothing tells why logins fail (bug run
+                // 2026-12).
+                if lan_password.is_none() {
+                    eprintln!("idn-switcher: {var} is not set (or empty): no LAN password");
+                }
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return;
@@ -209,13 +240,20 @@ fn main() {
         eprintln!("idn-switcher: port {port}: {e}");
         std::process::exit(1)
     });
-    // The machine's site encryption and the desks' feeds, through its Node.
+    // The machine's site encryption, the site clock and the desks' feeds, through its
+    // Node. Not running yet: looked for again until it is (below; not with `IDN_NODE=off`).
+    let node_off = idn_open_protocol::node::endpoints().is_empty();
     let node = if use_node {
         match idn_open_protocol::node::Node::connect("idn-switcher") {
             Ok(n) => Some(Arc::new(n)),
             Err(e) => {
                 eprintln!(
-                    "idn-switcher: no IDN Node ({e}): no site encryption, no desks' sound feeds"
+                    "idn-switcher: no IDN Node ({e}): no site encryption, no site clock, no desks' sound feeds{}",
+                    if node_off {
+                        String::new()
+                    } else {
+                        format!("; looking for it every {} s", NODE_RETRY.as_secs())
+                    }
                 );
                 None
             }
@@ -223,6 +261,7 @@ fn main() {
     } else {
         None
     };
+    let look_for_node = use_node && node.is_none() && !node_off;
     // The format set from the API (`format`), unless given here.
     if !format_given
         && let Some((w, h, fps, _)) =
@@ -249,16 +288,18 @@ fn main() {
     // A password under the minimum is refused, but the program runs on (a service that
     // stopped would be restarted again and again; bug run 2026-12-02): the network then
     // takes only site tokens.
-    let password = lan_password.filter(|p| !p.is_empty() && !no_lan).filter(|p| {
-        web::check_password_rules(p)
-            .map_err(|e| eprintln!("idn-switcher: LAN password not taken: {e}"))
-            .is_ok()
-    });
+    let password = lan_password
+        .filter(|p| !p.is_empty() && !no_lan)
+        .filter(|p| {
+            web::check_password_rules(p)
+                .map_err(|e| eprintln!("idn-switcher: LAN password not taken: {e}"))
+                .is_ok()
+        });
     let has_password = password.is_some();
     let lan = match (password, tokens.clone()) {
         (Some(p), t) => {
-            let g = web::PasswordGate::new(&p, SESSION, "idn_switcher", "X-IDN-Switcher")
-                .unwrap_or_else(|e| {
+            let g =
+                web::PasswordGate::new(&p, SESSION, SW.session(), SW.header).unwrap_or_else(|e| {
                     eprintln!("idn-switcher: {e}");
                     std::process::exit(1)
                 });
@@ -267,13 +308,14 @@ fn main() {
                 None => g,
             })
         }
-        (None, Some(t)) => Some(web::PasswordGate::tokens_only(
-            t,
-            "idn_switcher",
-            "X-IDN-Switcher",
-        )),
+        (None, Some(t)) => Some(web::PasswordGate::tokens_only(t, SW.session(), SW.header)),
         (None, None) => None,
     };
+    // A Node not running at the start, looked for until it is (a switcher started before
+    // its Node stayed on its own clock, without the desks' sound, for good; a lab check).
+    if look_for_node {
+        look_for_node_later(svc.clone());
+    }
     let api = Arc::new(App { svc, lan });
     let handler: Handler = {
         let api = api.clone();

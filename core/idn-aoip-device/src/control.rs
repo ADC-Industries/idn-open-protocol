@@ -657,12 +657,15 @@ mod tests {
         let got = exchange(&ours, to, &req, 2, Duration::from_millis(300)).unwrap();
         assert_eq!(got, [0x27, 0x29, 0, 10, 0x12, 0x34, 0x10, 0x00, 0, 1]);
         let device = d.join().unwrap();
-        // From another address (127.0.0.2 isn't the device's): passed over.
+        // From another address (127.0.0.2 isn't the device's): passed over. Then a short
+        // datagram from the device: the other address's ID and opcode are still in the
+        // buffer behind it, and must not make it the reply (bug run 2026-12, N8-1).
         if let Ok(other) = UdpSocket::bind("127.0.0.2:0") {
             let back = ours.local_addr().unwrap();
             other
                 .send_to(&[0x27, 0x29, 0, 10, 0x12, 0x34, 0x10, 0x00], back)
                 .unwrap();
+            device.send_to(&[0x27, 0x29], back).unwrap();
             let start = Instant::now();
             assert_eq!(
                 exchange(&ours, to, &req, 1, Duration::from_millis(200)),

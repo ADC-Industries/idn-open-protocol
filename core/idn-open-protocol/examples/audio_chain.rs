@@ -15,7 +15,9 @@
 //! pinned at each `--pin` latency: the delay median / p99 / max, the lane's target and
 //! measured jitter at the end, underruns (clicks and gaps), packets a second, CPU.
 
-use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, Publisher, PublisherConfig};
+use idn_open_protocol::api::{
+    AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig,
+};
 use idn_open_protocol::audio::{LaneConfig, Mixer};
 use idn_open_protocol::input::{Input, InputConfig, InputEvent, Transport};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -92,13 +94,7 @@ fn run(
                 }
                 k += n as u64;
                 until(t0 + Duration::from_nanos(k * 1_000_000_000 / RATE as u64));
-                let _ = out.send_audio(
-                    AudioBlock {
-                        sample_rate: RATE,
-                        channels: vec![b],
-                    },
-                    None,
-                );
+                let _ = out.send_audio(AudioBlock::new(RATE, vec![b]), AudioOptions::default());
             }
         })
     };

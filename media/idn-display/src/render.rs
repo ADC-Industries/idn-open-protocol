@@ -655,6 +655,11 @@ impl Renderer {
         }
     }
 
+    /// The feed's picture let go (no feed: nothing to hold for the next one).
+    pub fn clear_picture(&mut self) {
+        self.picture = None;
+    }
+
     /// The feed's picture size, once there is one.
     pub fn picture_size(&self) -> Option<(u32, u32)> {
         self.picture.as_ref().map(|s| s.size)
@@ -780,14 +785,23 @@ impl Renderer {
 
     /// Draws: black, the picture (if there is one yet) placed on it, the overlay.
     pub fn draw(&mut self) -> Result<(), String> {
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(f)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&self.device, &self.config);
-                return Ok(());
+        // Outdated or lost: configured again and drawn on that at once, not left undrawn
+        // (bug run 2026-12: a still, the logo or the test pattern asks for no other draw,
+        // and the screen stayed black).
+        let mut again = true;
+        let frame = loop {
+            match self.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(f)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(f) => break f,
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                    self.surface.configure(&self.device, &self.config);
+                    if !again {
+                        return Ok(());
+                    }
+                    again = false;
+                }
+                other => return Err(format!("the screen: {other:?}")),
             }
-            other => return Err(format!("the screen: {other:?}")),
         };
         let view = frame.texture.create_view(&Default::default());
         let cmd = self.record(&self.pipes, &view, (self.config.width, self.config.height));
@@ -797,8 +811,10 @@ impl Renderer {
     }
 
     /// What the screen shows, drawn again `width` pixels wide (the screen's shape kept,
-    /// 16 to 1920): its RGBA and size.
-    pub fn thumbnail(&mut self, width: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    /// 16 to 1920), for thumbnail `id`: on its way back from the GPU, read with
+    /// [`Renderer::thumbnail_read`] (the event loop isn't held up while the GPU is busy;
+    /// bug run 2026-12: it waited here up to 2 s, live video not drawn meanwhile).
+    pub fn thumbnail(&mut self, id: u64, width: u32) -> Result<ThumbRead, String> {
         let (sw, sh) = (self.config.width.max(1), self.config.height.max(1));
         let w = width.clamp(16, 1920).min(sw.max(16));
         let h = ((w as u64 * sh as u64 / sw as u64) as u32).max(1);
@@ -852,40 +868,64 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
-        let sub = self.queue.submit([draw, enc.finish()]);
-        let slice = buf.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
+        self.queue.submit([draw, enc.finish()]);
+        let (tx, done) = std::sync::mpsc::channel();
+        buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r.is_ok());
         });
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            let _ = self.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(sub.clone()),
-                timeout: Some(std::time::Duration::from_millis(200)),
-            });
-            match rx.try_recv() {
-                Ok(true) => break,
-                Ok(false) => return Err("the thumbnail couldn't be read from the GPU".into()),
-                Err(_) if std::time::Instant::now() >= end => {
-                    buf.unmap();
-                    return Err("the thumbnail wasn't read from the GPU in time".into());
-                }
-                Err(_) => {}
+        Ok(ThumbRead {
+            id,
+            size: (w, h),
+            row,
+            buf,
+            done,
+            until: std::time::Instant::now() + THUMB_WAIT,
+        })
+    }
+
+    /// Thumbnail `t` ([`Renderer::thumbnail`]) if it is back from the GPU (its RGBA and
+    /// size), or why not; `None` while it is still on its way. Doesn't wait.
+    pub fn thumbnail_read(&self, t: &ThumbRead) -> Option<Result<(u32, u32, Vec<u8>), String>> {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        match t.done.try_recv() {
+            Ok(true) => {}
+            Ok(false) => return Some(Err("the thumbnail couldn't be read from the GPU".into())),
+            Err(_) if std::time::Instant::now() >= t.until => {
+                t.buf.unmap();
+                return Some(Err("the thumbnail wasn't read from the GPU in time".into()));
             }
+            Err(_) => return None,
         }
+        let ((w, h), row) = (t.size, t.row as usize);
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         {
-            let data = slice
-                .get_mapped_range()
-                .map_err(|e| format!("the thumbnail: {e:?}"))?;
+            let slice = t.buf.slice(..);
+            let data = match slice.get_mapped_range() {
+                Ok(d) => d,
+                Err(e) => return Some(Err(format!("the thumbnail: {e:?}"))),
+            };
             for y in 0..h as usize {
-                rgba.extend_from_slice(&data[y * row as usize..y * row as usize + w as usize * 4]);
+                rgba.extend_from_slice(&data[y * row..y * row + w as usize * 4]);
             }
         }
-        buf.unmap();
-        Ok((w, h, rgba))
+        t.buf.unmap();
+        Some(Ok((w, h, rgba)))
     }
+}
+
+/// How long a thumbnail is waited for from the GPU.
+const THUMB_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A thumbnail on its way back from the GPU ([`Renderer::thumbnail`]).
+pub struct ThumbRead {
+    /// The thumbnail's id (the service's), its size and its rows' length in the buffer.
+    pub id: u64,
+    size: (u32, u32),
+    row: u32,
+    buf: wgpu::Buffer,
+    /// Its mapping done: whether it worked.
+    done: std::sync::mpsc::Receiver<bool>,
+    until: std::time::Instant,
 }
 
 #[cfg(test)]

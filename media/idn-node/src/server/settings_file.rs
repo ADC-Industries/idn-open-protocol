@@ -130,8 +130,6 @@ setting_tables!(
     AppsSetting
 );
 
-const CAPTURE_KEYS: [&str; 2] = ["screens", "webcams"];
-
 /// A setting's text as a TOML value: `true` and `false` as booleans, a whole number
 /// written as one as an integer, anything else as a string (read back as the same text).
 fn typed(s: &str) -> toml::Value {
@@ -244,8 +242,8 @@ fn as_opt_text(v: &toml::Value) -> Option<Option<String>> {
 
 impl Settings {
     /// Every service these settings ask for, the switched-off ones too (§N.14.4).
-    pub fn services(&self) -> Vec<idn_open_protocol::node::bridges::Service> {
-        idn_open_protocol::node::bridges::services(
+    pub fn services(&self) -> Vec<idn_node_support::bridges::Service> {
+        idn_node_support::bridges::services(
             &idn_open_protocol::discovery::hostname(),
             super::MACHINE_RATE.load(std::sync::atomic::Ordering::Relaxed),
             &self.audio,
@@ -344,12 +342,8 @@ impl Settings {
     /// The Node's keys of document `t` read over `base`: each key given set, the others as
     /// in `base`; keys not the Node's are left alone. `strict`: a bad value is an error
     /// (else left out, `base`'s kept).
-    pub(super) fn read_over(
-        base: Settings,
-        t: &toml::Table,
-        strict: bool,
-    ) -> Result<Self, String> {
-        use idn_open_protocol::node::bridges as br;
+    pub(super) fn read_over(base: Settings, t: &toml::Table, strict: bool) -> Result<Self, String> {
+        use idn_node_support::bridges as br;
         let mut s = base;
         for (k, v) in t {
             match k.as_str() {
@@ -362,12 +356,10 @@ impl Settings {
                     None => fail(strict, "server: a text".into())?,
                 },
                 "interface" => match as_opt_text(v) {
-                    Some(Some(a)) if a.parse::<std::net::Ipv4Addr>().is_err() && strict => {
-                        fail(
-                            strict,
-                            format!("interface {a:?}: an IPv4 address of this machine"),
-                        )?
-                    }
+                    Some(Some(a)) if a.parse::<std::net::Ipv4Addr>().is_err() && strict => fail(
+                        strict,
+                        format!("interface {a:?}: an IPv4 address of this machine"),
+                    )?,
                     Some(x) => s.interface = x,
                     None => fail(strict, "interface: a text".into())?,
                 },
@@ -420,7 +412,10 @@ impl Settings {
                     *field = b;
                 }
                 "panel_port" | "lan_port" => {
-                    match as_int(v).and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0) {
+                    match as_int(v)
+                        .and_then(|p| u16::try_from(p).ok())
+                        .filter(|p| *p > 0)
+                    {
                         Some(p) if k == "panel_port" => s.panel_port = p,
                         Some(p) => s.lan_port = p,
                         None => fail(strict, format!("{k}: a port, 1 to 65535"))?,
@@ -510,7 +505,9 @@ impl Settings {
                                 .and_then(idn_open_protocol::ptp::Protocol::parse)
                             {
                                 Some(p) => s.clock.protocol = p,
-                                None => fail(strict, "clock.protocol: v2, v1 or both".into())?,
+                                None => {
+                                    fail(strict, "clock.protocol: auto, v2, v1 or both".into())?
+                                }
                             },
                             other => fail(strict, format!("no setting clock.{other}"))?,
                         }
@@ -532,11 +529,15 @@ impl Settings {
                         }
                     }
                 }
-                "video" => {
-                    table_in(&mut s.video, k, &idn_open_protocol::node::video::KEYS, v, strict)?
-                }
+                "video" => table_in(
+                    &mut s.video,
+                    k,
+                    &idn_open_protocol::node::video::KEYS,
+                    v,
+                    strict,
+                )?,
                 "audio" => table_in(&mut s.audio, k, &br::AUDIO_KEYS, v, strict)?,
-                "capture" => table_in(&mut s.capture, k, &CAPTURE_KEYS, v, strict)?,
+                "capture" => table_in(&mut s.capture, k, &br::CAPTURE_KEYS, v, strict)?,
                 "sitelink" => table_in(&mut s.sitelink, k, &br::SITELINK_KEYS, v, strict)?,
                 "aes67" => table_in(&mut s.aes67, k, &br::AES67_KEYS, v, strict)?,
                 "listen" => table_in(&mut s.listen, k, &br::LISTEN_KEYS, v, strict)?,
@@ -545,7 +546,9 @@ impl Settings {
                 "captions" => table_in(&mut s.captions, k, &br::CAPTIONS_KEYS, v, strict)?,
                 "netaudio" => table_in(&mut s.netaudio, k, &br::NETAUDIO_KEYS, v, strict)?,
                 "routers" => table_in(&mut s.routers, k, &br::ROUTERS_KEYS, v, strict)?,
-                "sitemanager" => table_in(&mut s.sitemanager, k, &br::SITE_MANAGER_KEYS, v, strict)?,
+                "sitemanager" => {
+                    table_in(&mut s.sitemanager, k, &br::SITE_MANAGER_KEYS, v, strict)?
+                }
                 "apps" => table_in(&mut s.apps, k, &br::APPS_KEYS, v, strict)?,
                 // Not the Node's: the modules' settings, or a key kept as it was.
                 _ => {}
@@ -597,7 +600,13 @@ impl Settings {
         if !self.services_off.0.is_empty() {
             t.insert(
                 "services_off".into(),
-                toml::Value::Array(self.services_off.0.iter().map(|x| text(x.as_str())).collect()),
+                toml::Value::Array(
+                    self.services_off
+                        .0
+                        .iter()
+                        .map(|x| text(x.as_str()))
+                        .collect(),
+                ),
             );
         }
         if !self.programs.is_empty() {
@@ -632,10 +641,15 @@ impl Settings {
         );
         sites.insert("max".into(), int(self.sites.max.into()));
         t.insert("sites".into(), toml::Value::Table(sites));
-        use idn_open_protocol::node::bridges as br;
-        table_out(&mut t, "video", &idn_open_protocol::node::video::KEYS, &self.video);
+        use idn_node_support::bridges as br;
+        table_out(
+            &mut t,
+            "video",
+            &idn_open_protocol::node::video::KEYS,
+            &self.video,
+        );
         table_out(&mut t, "audio", &br::AUDIO_KEYS, &self.audio);
-        table_out(&mut t, "capture", &CAPTURE_KEYS, &self.capture);
+        table_out(&mut t, "capture", &br::CAPTURE_KEYS, &self.capture);
         table_out(&mut t, "sitelink", &br::SITELINK_KEYS, &self.sitelink);
         table_out(&mut t, "aes67", &br::AES67_KEYS, &self.aes67);
         table_out(&mut t, "listen", &br::LISTEN_KEYS, &self.listen);
@@ -644,7 +658,12 @@ impl Settings {
         table_out(&mut t, "captions", &br::CAPTIONS_KEYS, &self.captions);
         table_out(&mut t, "netaudio", &br::NETAUDIO_KEYS, &self.netaudio);
         table_out(&mut t, "routers", &br::ROUTERS_KEYS, &self.routers);
-        table_out(&mut t, "sitemanager", &br::SITE_MANAGER_KEYS, &self.sitemanager);
+        table_out(
+            &mut t,
+            "sitemanager",
+            &br::SITE_MANAGER_KEYS,
+            &self.sitemanager,
+        );
         table_out(&mut t, "apps", &br::APPS_KEYS, &self.apps);
         t
     }

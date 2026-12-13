@@ -17,7 +17,7 @@
 //! - IEM phones: `iem_phone_dropped` (said by the sessions' sweep, `iem_link`).
 
 use super::*;
-use idn_open_protocol::web::problems::{loss_cause, problem};
+use idn_web::problems::{loss_cause, problem};
 use std::collections::BTreeSet;
 
 /// A source heard before and silent this long is lost (the router's own "fresh").
@@ -177,7 +177,11 @@ impl Watcher {
                 json!({"device": was, "over": true}),
             ));
         }
-        if self.clock_since.as_ref().is_some_and(|(n, _)| chosen != Some(n)) {
+        if self
+            .clock_since
+            .as_ref()
+            .is_some_and(|(n, _)| chosen != Some(n))
+        {
             self.clock_since = None;
         }
         let Some((name, followed)) = &l.clock_device else {
@@ -195,7 +199,10 @@ impl Watcher {
             }
             return;
         }
-        let since = self.clock_since.get_or_insert_with(|| (name.clone(), now)).1;
+        let since = self
+            .clock_since
+            .get_or_insert_with(|| (name.clone(), now))
+            .1;
         if self.clock_problem.is_some() || now.duration_since(since) < CLOCK_GRACE {
             return;
         }
@@ -631,8 +638,8 @@ pub(super) fn look(sh: &Shared) -> Look {
     if st.clock == "device" && !st.clock_device.is_empty() {
         // A clock that isn't running (stuck, or waiting to be started again after a
         // panic) follows nothing, whatever it said last.
-        let followed = sh.clock_source.lock_ok().0 == "device"
-            && sh.clock_beat.alive(Duration::from_secs(1));
+        let followed =
+            sh.clock_source.lock_ok().0 == "device" && sh.clock_beat.alive(Duration::from_secs(1));
         l.clock_device = Some((st.clock_device.clone(), followed));
     }
     l.late_blocks = sh.late.load(Ordering::Relaxed);
@@ -679,7 +686,7 @@ pub(super) fn tell_origin(sh: &Shared) {
 
 impl Console {
     /// The desk's typed events (§M.27): for a host's own push channel or log.
-    pub fn failure_events(&self) -> &Arc<idn_open_protocol::web::problems::Events> {
+    pub fn failure_events(&self) -> &Arc<idn_web::problems::Events> {
         &self.shared.events
     }
 
@@ -1010,7 +1017,11 @@ mod tests {
         let e = w.round(&l, at(CLOCK_GRACE.as_secs()));
         assert_eq!((e[0].0, e[0].1), ("clock_device_missing", "warning"));
         assert_eq!(e[0].3["device"], "STAGE (Desk A)");
-        assert!(w.problems().iter().any(|p| p["problem"] == "clock_device_missing"));
+        assert!(
+            w.problems()
+                .iter()
+                .any(|p| p["problem"] == "clock_device_missing")
+        );
         l.clock_device = Some(("STAGE (Desk A)".into(), true));
         let e = w.round(&l, at(10));
         assert_eq!((e[0].0, e[0].1), ("clock_device_missing", "ok"));
@@ -1042,7 +1053,10 @@ mod tests {
         assert!(w.problems().is_empty(), "the new one within its grace");
         assert!(w.round(&l, at(12)).is_empty());
         let e = w.round(&l, at(13));
-        assert_eq!((e[0].1, &e[0].3["device"]), ("warning", &json!("STAGE (Desk B)")));
+        assert_eq!(
+            (e[0].1, &e[0].3["device"]),
+            ("warning", &json!("STAGE (Desk B)"))
+        );
         let p = w.problems();
         assert_eq!(p.len(), 1);
         assert_eq!(p[0]["device"], "STAGE (Desk B)");

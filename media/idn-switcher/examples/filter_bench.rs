@@ -45,9 +45,10 @@ fn main() {
     for (w, h) in [(1920, 1080), (3840, 2160)] {
         // A green screen with a grey person in the middle.
         let mut f = Frame::solid(w, h, Ycc::from_rgb(20, 180, 40));
+        let luma = f.y_mut();
         for y in h / 4..h * 3 / 4 {
             for x in w / 3..w * 2 / 3 {
-                f.y[y * w + x] = 120;
+                luma[y * w + x] = 120;
             }
         }
         for (name, v) in &cases {

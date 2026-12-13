@@ -3,6 +3,9 @@
 
 use super::*;
 
+/// How often an idle decoder is polled for pictures: the run loop's longest wait.
+const IDLE_DECODER_POLL: Duration = Duration::from_millis(50);
+
 impl Worker {
     /// Hands over the held frames whose presentation time has come.
     pub(super) fn release_due(&mut self) {
@@ -136,7 +139,14 @@ impl Worker {
     /// the current one, the session moves to the link; the TCP session is closed once
     /// media arrives on the link, or after a second.
     pub(super) fn on_upgrade(&mut self, addr: SocketAddr, r: io::Result<crate::link::LinkClient>) {
-        let still = self.link.is_none() && self.active != 0 && self.last_addr == Some(addr);
+        // Not while a route is being followed: the active connection is then the routing
+        // source's own (or already closed for the next target), and moving it to the link
+        // left the routing connection closed a second later, so later routes were never
+        // heard (bug run 2026-12). A routed target's session may move.
+        let still = self.link.is_none()
+            && self.conns.contains_key(&self.active)
+            && self.routing != Some(self.active)
+            && self.last_addr == Some(addr);
         match r {
             Ok(l) if still => {
                 let old = self.active;
@@ -380,12 +390,21 @@ impl Worker {
         self.session_media = false;
         // (Another sender, perhaps, on another clock: its pictures from now.)
         self.delivered = None;
+        // Multicast messages held for a lost one were the last session's (released, they
+        // were shown as this one's first pictures; bug run 2026-12), as is a picture
+        // waiting to decode on the side.
+        self.mc_seq = Default::default();
+        self.ahead.next = None;
         sock.set_nodelay(true)?;
         // Notice a source that vanishes without closing (power loss, cable pull, PoE
         // switch reboot) within about 6 s: nothing else is sent on this connection for
         // long periods, so it would otherwise stay open forever and the input would never
         // reconnect. A source that stops reading can't block this input either.
         crate::transport::keepalive(&sock, Duration::from_secs(3));
+        // The same while this input's own reports and pings wait for their ACKs (keepalive
+        // is silent then): Linux only; elsewhere the write timeout, once the send buffer
+        // fills (bug run 2026-12).
+        crate::transport::user_timeout(&sock, CONTROL_USER_TIMEOUT);
         sock.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))?;
         self.quic_peer = None;
         self.multicast = None;
@@ -530,6 +549,11 @@ impl Worker {
             self.fallback_reported,
         ) = (secure, offer.is_some(), false);
         self.stat(|s| s.secure_fallback = false);
+        // Multicast that could not be joined lately: unicast instead, for a while (no
+        // session after session sent to groups this input can't take, bug run 2026-12).
+        let mc_paused = self
+            .mc_failed
+            .is_some_and(|t| t.elapsed() < MULTICAST_FAILED_PAUSE);
         let streams = match (secure, offer) {
             (true, Some(o)) => control::EnabledStreams {
                 video: self.cfg.receive_video,
@@ -547,8 +571,14 @@ impl Worker {
                 ..Default::default()
             }
             .to_xml(),
+            _ if link_mode.is_some() && mc_paused => self.link_streams_unicast_xml.clone(),
             _ if link_mode.is_some() => self.link_streams_xml.clone(),
             (true, None) => self.inline_streams_xml.clone(),
+            (false, _) if mc_paused => control::EnabledStreams {
+                multicast: false,
+                ..self.streams.clone()
+            }
+            .to_xml(),
             (false, _) => self.streams.to_xml(),
         };
         // The size this input needs (`adapt/1`, §E.16.2) and changed regions (§E.15.1);
@@ -560,6 +590,10 @@ impl Worker {
                 .max_size
                 .map(|(w, h)| format!(r#" x_idn_size="{w}x{h}""#)),
             self.cfg.regions.then(|| r#" x_idn_regions="1""#.to_owned()),
+            // 4:2:0 pictures taken as they are (§E.16.4): a 4:2:0 source need not make
+            // 4:2:2 for this input. (Not from the test switch's plain NDI receiver.)
+            (self.cfg.accept_420 && !crate::ext::test_plain_ndi())
+                .then(|| r#" x_idn_420="1""#.to_owned()),
             self.cfg
                 .picture_every
                 .filter(|n| (2..=600).contains(n))
@@ -755,7 +789,19 @@ impl Worker {
     /// (§E.5).
     pub(super) fn tick(&mut self, retry_at: &mut Option<Instant>) {
         self.check_link_probe();
-        self.poll_decoder();
+        // This runs for every message (each audio block too): the decoder is looked at as
+        // the run loop's wait does, at once while access units given to it within the last
+        // second wait for their pictures, else every [`IDLE_DECODER_POLL`]
+        // (bug run 2026-12).
+        let busy = self.decoder.is_some()
+            && self
+                .codec_meta
+                .back()
+                .is_some_and(|m| m.3.elapsed() < Duration::from_secs(1));
+        if busy || self.decoder_polled.elapsed() >= IDLE_DECODER_POLL {
+            self.decoder_polled = Instant::now();
+            self.poll_decoder();
+        }
         // Per-frame streams (§E.13.2): stragglers dropped because a newer frame came
         // first count as late.
         if let Some(n) = self.link.as_ref().map(|l| l.late_frames())
@@ -793,8 +839,14 @@ impl Worker {
         }
         // Enrolled just now: a session that isn't using site trust is re-opened so that it
         // can (§E.10.7). The fast reconnect brings it back within about a second.
-        if let Some(site) = self.cfg.secure.as_ref().and_then(|s| s.site.clone()) {
-            let enrolled = site.ca_id().is_some();
+        // (Looked at in place: no copy of the site's handle or of its CA id each time.)
+        let enrolled = self
+            .cfg
+            .secure
+            .as_ref()
+            .and_then(|s| s.site.as_ref())
+            .map(|site| site.creds().is_some());
+        if let Some(enrolled) = enrolled {
             if enrolled
                 && !self.site_seen_enrolled
                 && !self.conns.is_empty()
@@ -902,6 +954,8 @@ impl Worker {
         // Its media from now on, and what is queued, belongs to no session (F5-1): the
         // epoch moves on, and its stream ids too (the UDP loops and QUIC drop the old).
         self.media_epoch.fetch_add(1, Ordering::AcqRel);
+        // Its multicast messages held for a lost one too.
+        self.mc_seq = Default::default();
         if let Some(i) = &self.stream_ids[0] {
             i.renew();
         }

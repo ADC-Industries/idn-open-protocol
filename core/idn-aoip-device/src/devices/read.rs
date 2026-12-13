@@ -279,7 +279,7 @@ pub(crate) fn read(
     if inv::is_modern(protocol) {
         return Ok(bare);
     }
-    // Its name and counts kept when its channels can't be read (lab 529(e)).
+    // Its name and counts kept when its channels can't be read (a lab check).
     match channels(socket, arc, counts, ids) {
         Ok((rx, tx)) => Ok(Reading {
             rx: Some(rx),

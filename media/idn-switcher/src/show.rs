@@ -10,6 +10,9 @@
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
+/// The desk's change header (a mixer action's HTTP recall).
+const DESK_HEADER: &str = idn_web::guard::DESK.header;
+
 /// Something a cue does.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -84,8 +87,8 @@ impl Action {
             "mixer" => Action::Mixer {
                 desk: s("desk"),
                 url: if s("desk").is_empty() {
-                    let url = need("url")
-                        .map_err(|_| "a mixer action needs desk (or url)".to_owned())?;
+                    let url =
+                        need("url").map_err(|_| "a mixer action needs desk (or url)".to_owned())?;
                     desk_address(&url)?;
                     url
                 } else {
@@ -93,13 +96,24 @@ impl Action {
                 },
                 snapshot: need("snapshot")?,
             },
-            "http" => Action::Http {
-                method: Some(s("method").to_uppercase())
+            "http" => {
+                let method = Some(s("method").to_uppercase())
                     .filter(|m| !m.is_empty())
-                    .unwrap_or_else(|| "POST".into()),
-                url: need("url")?,
-                body: s("body"),
-            },
+                    .unwrap_or_else(|| "POST".into());
+                // A token only: it goes into the request line as it is (a space or a line
+                // break in it made a request of its own; bug run 2026-12).
+                if !method
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+                {
+                    return Err("an http action's method: a word such as GET or POST".into());
+                }
+                Action::Http {
+                    method,
+                    url: need("url")?,
+                    body: s("body"),
+                }
+            }
             "osc" => {
                 let path = need("path")?;
                 if !path.starts_with('/') {
@@ -411,22 +425,22 @@ pub fn run_external(a: &Action) -> Result<(), String> {
         Action::Mixer { desk, .. } if !desk.is_empty() => {
             Err("a desk's snapshot by name goes over the switcher's connection".into())
         }
-        Action::Mixer { url, snapshot, .. } => match desk_address(url)
-            .map(|_| url.strip_prefix("osc://"))?
-        {
-            Some(to) => send_osc(to, "/snapshot/recall", &[json!(snapshot)]),
-            None => {
-                let url = format!("{}/api/v1/snapshot_recall", url.trim_end_matches('/'));
-                let body = json!({"name": snapshot}).to_string();
-                web(
-                    &url,
-                    "POST",
-                    &body,
-                    &[("X-IDN-Mixer".into(), "1".into())],
-                    &Default::default(),
-                )
+        Action::Mixer { url, snapshot, .. } => {
+            match desk_address(url).map(|_| url.strip_prefix("osc://"))? {
+                Some(to) => send_osc(to, "/snapshot/recall", &[json!(snapshot)]),
+                None => {
+                    let url = format!("{}/api/v1/snapshot_recall", url.trim_end_matches('/'));
+                    let body = json!({"name": snapshot}).to_string();
+                    web(
+                        &url,
+                        "POST",
+                        &body,
+                        &[(DESK_HEADER.into(), "1".into())],
+                        &Default::default(),
+                    )
+                }
             }
-        },
+        }
         Action::Http { method, url, body } => http_action(
             method,
             url,
@@ -466,7 +480,7 @@ pub static LOCAL_CUE_WEB: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 
 /// A cue's web request: its address never this machine's unless `local`.
 fn http_action(method: &str, url: &str, body: &str, local: bool) -> Result<(), String> {
-    use idn_open_protocol::web::httpc::{Policy, not_this_machine};
+    use idn_web::httpc::{Policy, not_this_machine};
     let policy = if local {
         Policy::default()
     } else {
@@ -480,7 +494,7 @@ fn web(
     method: &str,
     body: &str,
     extra: &[(String, String)],
-    policy: &idn_open_protocol::web::httpc::Policy,
+    policy: &idn_web::httpc::Policy,
 ) -> Result<(), String> {
     let mut headers = extra.to_vec();
     if !body.is_empty() {
@@ -496,7 +510,7 @@ fn web(
         ));
     }
     let b = (!body.is_empty()).then_some(body.as_bytes());
-    match idn_open_protocol::web::httpc::request_with(
+    match idn_web::httpc::request_with(
         method,
         url,
         &headers,
@@ -525,16 +539,8 @@ fn web(
 /// `local` (`not_this_machine` on each address the name resolves to; the first allowed
 /// one is sent to, nothing sent when none is).
 fn osc_action(to: &str, path: &str, args: &[Value], local: bool) -> Result<(), String> {
-    use idn_open_protocol::web::httpc::not_this_machine;
-    use std::net::ToSocketAddrs;
-    let (host, port) = idn_common::net::split_host(to);
-    let Some(port) = port.filter(|p| *p != 0 && !host.is_empty()) else {
-        return Err(format!("OSC to {to}: an address and port (host:port)"));
-    };
-    let addrs: Vec<std::net::SocketAddr> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("OSC to {to}: {e}"))?
-        .collect();
+    use idn_web::httpc::not_this_machine;
+    let addrs = osc_addrs(to)?;
     let Some(addr) = addrs
         .iter()
         .copied()
@@ -548,6 +554,42 @@ fn osc_action(to: &str, path: &str, args: &[Value], local: bool) -> Result<(), S
             )
         });
     };
+    send_osc_to(to, addr, path, args)
+}
+
+/// A desk's snapshot by OSC address (`mixer` with an `osc://` url: not limited, as a
+/// desk's web address isn't), to the first address it resolves to.
+fn send_osc(to: &str, path: &str, args: &[Value]) -> Result<(), String> {
+    let to = to.strip_suffix('/').unwrap_or(to);
+    let addr = osc_addrs(to)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("OSC to {to}: no address"))?;
+    send_osc_to(to, addr, path, args)
+}
+
+/// The addresses an OSC target (`host:port`, `[v6]:port`) resolves to.
+fn osc_addrs(to: &str) -> Result<Vec<std::net::SocketAddr>, String> {
+    use std::net::ToSocketAddrs;
+    let (host, port) = idn_common::net::split_host(to);
+    let Some(port) = port.filter(|p| *p != 0 && !host.is_empty()) else {
+        return Err(format!("OSC to {to}: an address and port (host:port)"));
+    };
+    Ok((host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("OSC to {to}: {e}"))?
+        .collect())
+}
+
+/// An OSC message sent to `addr` (`to` as given, for errors) from a socket of its family:
+/// one bound to IPv4 can't send to an IPv6 address (a desk at `osc://[v6]:port` was never
+/// reached).
+fn send_osc_to(
+    to: &str,
+    addr: std::net::SocketAddr,
+    path: &str,
+    args: &[Value],
+) -> Result<(), String> {
     let from = if addr.is_ipv6() {
         "[::]:0"
     } else {
@@ -555,15 +597,6 @@ fn osc_action(to: &str, path: &str, args: &[Value], local: bool) -> Result<(), S
     };
     let sock = std::net::UdpSocket::bind(from).map_err(|e| e.to_string())?;
     sock.send_to(&osc_message(path, args), addr)
-        .map(|_| ())
-        .map_err(|e| format!("OSC to {to}: {e}"))
-}
-
-/// A desk's snapshot by OSC address (`mixer` with an `osc://` url: not limited, as a
-/// desk's web address isn't).
-fn send_osc(to: &str, path: &str, args: &[Value]) -> Result<(), String> {
-    let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
-    sock.send_to(&osc_message(path, args), to)
         .map(|_| ())
         .map_err(|e| format!("OSC to {to}: {e}"))
 }
@@ -604,7 +637,7 @@ impl Pco {
             idn_common::text::base64(format!("{}:{}", self.app_id, self.secret).as_bytes())
         );
         let url = format!("{PCO}{path}");
-        match idn_open_protocol::web::httpc::request(
+        match idn_web::httpc::request(
             "GET",
             &url,
             &[("Authorization".into(), auth)],
@@ -698,6 +731,28 @@ pub fn show_from_plan(plan: &Value, items: &Value) -> Show {
 
 #[cfg(test)]
 mod tests {
+
+    /// A desk's snapshot by OSC to an IPv6 address goes out (it was sent from an IPv4
+    /// socket, which can't send there: code review 2026-12).
+    #[test]
+    fn a_desk_snapshot_goes_to_an_ipv6_osc_address() {
+        let Ok(desk) = std::net::UdpSocket::bind("[::1]:0") else {
+            eprintln!("skipped: no IPv6 loopback");
+            return;
+        };
+        desk.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let port = desk.local_addr().unwrap().port();
+        super::run_external(&super::Action::Mixer {
+            desk: String::new(),
+            url: format!("osc://[::1]:{port}"),
+            snapshot: "Sermon".into(),
+        })
+        .unwrap();
+        let mut buf = [0u8; 256];
+        let (n, _) = desk.recv_from(&mut buf).unwrap();
+        assert!(buf[..n].starts_with(b"/snapshot/recall"));
+    }
 
     /// Cues added, removed and moved: the current and next stay on their cues.
     #[test]
@@ -855,6 +910,13 @@ mod tests {
             )
             .is_err()
         );
+        // An http method is one word: no request line of its own smuggled in.
+        let http = |m: &str| {
+            Action::from_json(&json!({"do": "http", "url": "http://show.local/", "method": m}))
+        };
+        assert!(matches!(http("patch"), Ok(Action::Http { method, .. }) if method == "PATCH"));
+        assert!(http("GET /x HTTP/1.1\r\nHost: a\r\n\r\nPOST").is_err());
+        assert!(http("DELETE /").is_err());
     }
 
     #[test]
@@ -910,7 +972,13 @@ mod tests {
         let ok = json!({"do": "mixer", "url": "http://[fd00::5]:29214/", "snapshot": "Band"});
         assert!(Action::from_json(&ok).is_ok());
         // A cue can't run an administrator's command (bug run 2026-12-02).
-        for c in ["destination_save", "destination_remove", "cue_go", "show_set", "pco_login"] {
+        for c in [
+            "destination_save",
+            "destination_remove",
+            "cue_go",
+            "show_set",
+            "pco_login",
+        ] {
             let a = json!({"do": "switcher", "command": c});
             assert!(Action::from_json(&a).is_err(), "{c}");
         }

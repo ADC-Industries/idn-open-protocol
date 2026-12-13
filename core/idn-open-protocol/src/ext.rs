@@ -100,21 +100,61 @@ pub fn clock_metadata(gm: &str) -> String {
         .to_xml()
 }
 
-/// The grandmaster a block's timestamp is site time from, if its metadata says so (alone,
-/// or inside a wrapper with the channel list).
+/// A clock mark ([`clock_metadata`]'s) saying too that the sender's blocks were cut by
+/// that clock (`paced="site"`, idn-clock.md §C.3: its pacer follows site time), so a lane
+/// on a consumer paced by it too may pass the samples through at once (§C.4):
+/// `<x_idn_clock gm="…" paced="site"/>`.
+#[doc(hidden)]
+pub fn with_paced(mut tag: String) -> String {
+    if let Some(at) = tag.rfind("/>") {
+        tag.insert_str(at, r#" paced="site""#);
+    }
+    tag
+}
+
+/// The grandmaster a block's or frame's timestamp is site time from, if its metadata says
+/// so: alone, or inside wrappers (with the channel list, with a picture's colour
+/// description, or both for sound sent with a picture).
 #[doc(hidden)]
 pub fn parse_clock_metadata(metadata: Option<&str>) -> Option<String> {
+    parse_clock_mark(metadata).map(|(gm, _)| gm)
+}
+
+/// [`parse_clock_metadata`], and whether the mark says the sender's blocks were cut by
+/// that clock too (`paced="site"`, [`with_paced`]): one look at the metadata.
+#[doc(hidden)]
+pub fn parse_clock_mark(metadata: Option<&str>) -> Option<(String, bool)> {
+    fn find(e: &crate::xml::Element) -> Option<&crate::xml::Element> {
+        if e.name == "x_idn_clock" {
+            return Some(e);
+        }
+        e.children.iter().find_map(find)
+    }
     let m = metadata?;
     if !m.contains("x_idn_clock") {
         return None;
     }
+    // The tag alone, as `clock_metadata` (and `with_paced`) writes it, with a name that
+    // needs no unescaping: read in place (in a site every sound block carries it; bug run
+    // 2026-12: each was parsed as XML). (A name holds no quote or space: the paced form's
+    // ending is never read as part of one.)
+    if let Some(r) = m.strip_prefix(r#"<x_idn_clock gm=""#) {
+        let (gm, paced) = match r.strip_suffix(r#"" paced="site"/>"#) {
+            Some(g) => (Some(g), true),
+            None => (r.strip_suffix(r#""/>"#), false),
+        };
+        if let Some(gm) = gm.filter(|g| {
+            !g.is_empty()
+                && g.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'.' | b'_'))
+        }) {
+            return Some((gm.to_owned(), paced));
+        }
+    }
     let e = crate::xml::parse(m)?;
-    let e = if e.name == "x_idn_clock" {
-        e
-    } else {
-        e.children.into_iter().find(|c| c.name == "x_idn_clock")?
-    };
-    e.attr("gm").filter(|g| !g.is_empty()).map(str::to_owned)
+    let e = find(&e)?;
+    let gm = e.attr("gm").filter(|g| !g.is_empty())?;
+    Some((gm.to_owned(), e.attr("paced") == Some("site")))
 }
 
 /// Two pieces of block metadata as one (`<x_idn>` around them), or either alone.
@@ -461,25 +501,46 @@ pub struct SenderReport {
     pub v_skipped: u64,
     /// Mean encode time per frame at the source, in milliseconds.
     pub enc_ms: f64,
-    /// The source's current picture quality (1–99).
+    /// The source's current picture quality for this receiver (1–99): its own (rate
+    /// control, `adapt/1`), also while it is on the multicast stream, which doesn't follow
+    /// it (see [`group_q`](Self::group_q)).
     pub q: u8,
+    /// While this receiver is on the multicast stream (§6.4): the quality the stream's
+    /// pictures are encoded at, which is what it gets (`group_q`; left out otherwise).
+    pub group_q: Option<u8>,
     /// The current video bit rate to this receiver, in Mbit/s.
     pub mbps: f64,
+    /// SpeedHQ pictures the source encoded since it started, for all its receivers (as
+    /// its monitor property `x-idn-shq-encodes`, §E.5.1), when it says (`shq_encodes`).
+    pub shq_encodes: Option<u64>,
 }
 
 impl SenderReport {
     #[doc(hidden)]
     pub fn to_xml(&self) -> String {
-        element(
-            "x_idn_sender_stats",
-            &[
-                ("v_tx", &self.v_tx.to_string()),
-                ("v_skipped", &self.v_skipped.to_string()),
-                ("enc_ms", &format!("{:.1}", self.enc_ms)),
-                ("q", &self.q.to_string()),
-                ("mbps", &format!("{:.3}", self.mbps)),
-            ],
-        )
+        let (v_tx, v_skipped, enc_ms, q, mbps) = (
+            self.v_tx.to_string(),
+            self.v_skipped.to_string(),
+            format!("{:.1}", self.enc_ms),
+            self.q.to_string(),
+            format!("{:.3}", self.mbps),
+        );
+        let group_q = self.group_q.map(|g| g.to_string());
+        let mut attrs: Vec<(&str, &str)> = vec![
+            ("v_tx", v_tx.as_str()),
+            ("v_skipped", v_skipped.as_str()),
+            ("enc_ms", enc_ms.as_str()),
+            ("q", q.as_str()),
+        ];
+        if let Some(g) = &group_q {
+            attrs.push(("group_q", g.as_str()));
+        }
+        attrs.push(("mbps", mbps.as_str()));
+        let encodes = self.shq_encodes.map(|n| n.to_string());
+        if let Some(n) = &encodes {
+            attrs.push(("shq_encodes", n.as_str()));
+        }
+        element("x_idn_sender_stats", &attrs)
     }
 
     #[doc(hidden)]
@@ -493,7 +554,12 @@ impl SenderReport {
                 .unwrap_or(0),
             enc_ms: f("enc_ms"),
             q: e.attr("q").and_then(|v| v.parse().ok()).unwrap_or(0),
+            group_q: e
+                .attr("group_q")
+                .and_then(|v| v.parse::<u8>().ok())
+                .filter(|&g| g > 0),
             mbps: f("mbps"),
+            shq_encodes: e.attr("shq_encodes").and_then(|v| v.parse().ok()),
         }
     }
 }
@@ -631,6 +697,37 @@ mod tests {
             Some("00-1d-07")
         );
         assert_eq!(parse_clock_metadata(Some(&m)), None);
+        // The tag alone (read in place) and forms that take the XML parse: the same.
+        assert_eq!(
+            parse_clock_metadata(Some(&clock_metadata("00-1d-07"))).as_deref(),
+            Some("00-1d-07")
+        );
+        assert_eq!(
+            parse_clock_metadata(Some(&clock_metadata("a&b"))).as_deref(),
+            Some("a&b")
+        );
+        assert_eq!(
+            parse_clock_metadata(Some(r#"<x_idn_clock  gm="ab12" />"#)).as_deref(),
+            Some("ab12")
+        );
+        assert_eq!(parse_clock_metadata(Some(r#"<x_idn_clock gm=""/>"#)), None);
+        // Sound sent with a picture: the channel list around the picture's colour
+        // description and tag.
+        let pic = with_color_info(
+            Some(&clock_metadata("00-1d-07")),
+            r#"<ndi_color_info matrix="bt_709"/>"#,
+        );
+        let snd = join_metadata(Some(m.clone()), Some(&pic)).unwrap();
+        assert_eq!(
+            parse_clock_metadata(Some(&pic)).as_deref(),
+            Some("00-1d-07")
+        );
+        assert_eq!(
+            parse_clock_metadata(Some(&snd)).as_deref(),
+            Some("00-1d-07")
+        );
+        assert_eq!(parse_channels_metadata(Some(&snd)), Some((vec![2, 0], 4)));
+        assert_eq!(parse_clock_mark(Some(&snd)), Some(("00-1d-07".into(), false)));
         assert_eq!(parse_channels_metadata(Some(&m)), Some((vec![2, 0], 4)));
         assert_eq!(parse_channels_metadata(Some("<other/>")), None);
         assert_eq!(parse_channels_metadata(None), None);
@@ -638,6 +735,50 @@ mod tests {
             parse_channels_metadata(Some(r#"<x_idn_ch list="" of="2"/>"#)),
             Some((vec![], 2))
         );
+    }
+
+    /// The clock mark of a sender paced by the site clock (`paced="site"`) and the old
+    /// form, alone (read in place) and nested, both read; `paced` only for "site".
+    #[test]
+    fn clock_marks_say_whether_the_sender_was_paced() {
+        let old = clock_metadata("00-1d-07");
+        let paced = with_paced(old.clone());
+        assert_eq!(paced, r#"<x_idn_clock gm="00-1d-07" paced="site"/>"#);
+        assert_eq!(parse_clock_mark(Some(&old)), Some(("00-1d-07".into(), false)));
+        assert_eq!(parse_clock_mark(Some(&paced)), Some(("00-1d-07".into(), true)));
+        assert_eq!(
+            parse_clock_metadata(Some(&paced)).as_deref(),
+            Some("00-1d-07")
+        );
+        // A name that takes the XML parse, paced.
+        assert_eq!(
+            parse_clock_mark(Some(&with_paced(clock_metadata("a&b")))),
+            Some(("a&b".into(), true))
+        );
+        // Other spellings, another value, the attributes the other way round.
+        assert_eq!(
+            parse_clock_mark(Some(r#"<x_idn_clock  gm="ab12"  paced="site" />"#)),
+            Some(("ab12".into(), true))
+        );
+        assert_eq!(
+            parse_clock_mark(Some(r#"<x_idn_clock paced="site" gm="ab12"/>"#)),
+            Some(("ab12".into(), true))
+        );
+        assert_eq!(
+            parse_clock_mark(Some(r#"<x_idn_clock gm="ab12" paced="own"/>"#)),
+            Some(("ab12".into(), false))
+        );
+        assert_eq!(parse_clock_mark(Some(r#"<x_idn_clock gm="" paced="site"/>"#)), None);
+        // Nested: with the channel list, and with a picture's colour description too.
+        let ch = channels_metadata(&[0, 1], 2);
+        let snd = join_metadata(Some(ch.clone()), Some(&paced)).unwrap();
+        assert_eq!(parse_clock_mark(Some(&snd)), Some(("00-1d-07".into(), true)));
+        assert_eq!(parse_channels_metadata(Some(&snd)), Some((vec![0, 1], 2)));
+        let pic = with_color_info(Some(&paced), r#"<ndi_color_info matrix="bt_709"/>"#);
+        let both = join_metadata(Some(ch), Some(&pic)).unwrap();
+        assert_eq!(parse_clock_mark(Some(&pic)), Some(("00-1d-07".into(), true)));
+        assert_eq!(parse_clock_mark(Some(&both)), Some(("00-1d-07".into(), true)));
+        assert_eq!(parse_clock_mark(None), None);
     }
 
     #[test]
@@ -723,9 +864,31 @@ mod tests {
             v_skipped: 1,
             enc_ms: 8.1,
             q: 92,
+            group_q: None,
             mbps: 9.4,
+            shq_encodes: None,
         };
         assert_eq!(SenderReport::parse(&parse_element(&s.to_xml()).unwrap()), s);
+        assert!(!s.to_xml().contains("group_q"), "left out off the multicast stream");
+        assert!(!s.to_xml().contains("shq_encodes"), "left out when not said");
+        // The source's count of SpeedHQ encodes, when it gives it.
+        let counted = SenderReport {
+            shq_encodes: Some(1234),
+            ..s.clone()
+        };
+        assert_eq!(
+            SenderReport::parse(&parse_element(&counted.to_xml()).unwrap()),
+            counted
+        );
+        // A receiver on the multicast stream: its own quality and the stream's, both.
+        let on_group = SenderReport {
+            q: 70,
+            group_q: Some(92),
+            ..s.clone()
+        };
+        let back = SenderReport::parse(&parse_element(&on_group.to_xml()).unwrap());
+        assert_eq!((back.q, back.group_q), (70, Some(92)));
+        assert_eq!(back, on_group);
         let p = parse_element(&ping(7, 123456)).unwrap();
         let pong = parse_element(&pong_for(&p)).unwrap();
         assert_eq!(

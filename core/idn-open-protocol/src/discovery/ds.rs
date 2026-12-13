@@ -123,8 +123,9 @@ impl<R: io::Read> MsgReader<R> {
 }
 
 impl MsgReader<TcpStream> {
-    /// A connection's first message, all of it within `within` and at most `cap` bytes:
-    /// each read's timeout alone let a byte every few seconds hold the connection.
+    /// A message (such as a connection's first), all of it within `within` and at most
+    /// `cap` bytes: each read's timeout alone let a byte every few seconds hold the
+    /// connection.
     /// `Ok(None)` at end of stream; a timeout is an error.
     pub fn read_first(&mut self, within: Duration, cap: usize) -> io::Result<Option<Vec<u8>>> {
         let end = Instant::now() + within;
@@ -298,11 +299,17 @@ impl SourceWatcher {
 /// One-shot query (§8.2.2): the current source list.
 pub fn query_sources(server: SocketAddr, timeout: Duration) -> io::Result<Vec<Source>> {
     let mut w = SourceWatcher::connect(server)?;
-    w.set_timeout(Some(timeout))?;
+    // One deadline for the whole answer: a server that keeps sending other messages, or
+    // a byte at a time, can't hold the query past it (bug run 2026-12).
+    let end = Instant::now() + timeout;
     loop {
-        match w.next_change()? {
-            Some(SourceChange::All(v)) => return Ok(v),
-            Some(_) => {}
+        let left = end.saturating_duration_since(Instant::now());
+        match w.r.read_first(left, MAX_MESSAGE)? {
+            Some(m) => {
+                if let Some(SourceChange::All(v)) = parse_source_message(&m) {
+                    return Ok(v);
+                }
+            }
             None => return Err(io::ErrorKind::UnexpectedEof.into()),
         }
     }
@@ -376,8 +383,13 @@ impl Session {
             r,
             listener_id: None,
         };
-        s.w.set_read_timeout(Some(timeout))?;
-        let reply = s.recv_raw()?.ok_or(io::ErrorKind::UnexpectedEof)?;
+        // The whole reply within `timeout`, not each read of it (bug run 2026-12).
+        let Some(reply) = s.r.read_first(timeout, MAX_MESSAGE)? else {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        };
+        let Some(reply) = deobfuscate(&reply) else {
+            return Err(bad("bad obfuscated message"));
+        };
         let parts = xml::parse_fragment(&reply).ok_or_else(|| bad("unparsable hello reply"))?;
         if !parts.iter().any(|e| e.name == "compatible") {
             return Err(bad(format!("server not compatible: {reply}")));
@@ -386,7 +398,6 @@ impl Session {
             .iter()
             .find(|e| e.name == "listener_id")
             .map(|e| e.text.clone());
-        s.w.set_read_timeout(None)?;
         Ok(s)
     }
 
@@ -1117,6 +1128,42 @@ mod tests {
         let p = xml::parse(&c.to_xml()).unwrap();
         assert_eq!(parse_connect_command(&p, "abc"), Some("SND (LAB)"));
         assert_eq!(parse_connect_command(&p, "other"), None);
+    }
+
+    /// A server that answers every connection with `piece`, over and over, for 5 s.
+    fn trickling_server(piece: &'static [u8]) -> SocketAddr {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let end = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < end && s.write_all(piece).is_ok() {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn query_and_hello_keep_their_whole_timeout() {
+        // Messages that are never the list, and a reply that never ends: each read is
+        // quick, but the stated timeout still ends the wait.
+        let t = Duration::from_millis(300);
+        let start = Instant::now();
+        assert!(query_sources(trickling_server(b"<other/>\0"), t).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2), "query held");
+        let start = Instant::now();
+        let hello = Session::connect(
+            trickling_server(b"x"),
+            Subject::Receiver,
+            Role::Listener,
+            t,
+        );
+        assert!(hello.is_err());
+        assert!(start.elapsed() < Duration::from_secs(2), "hello held");
     }
 
     #[test]

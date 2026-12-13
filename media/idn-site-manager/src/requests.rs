@@ -3,6 +3,22 @@
 
 use super::*;
 
+/// A backup's or a restore's body as its role check and audit line take it: its fields,
+/// but a restore's base64 `data` passed over unread (up to ~700 MB: parsed whole, a second
+/// copy of it was held beside the request's while the restore ran; bug run 2026-12).
+fn audited_body(b: &[u8]) -> serde_json::Value {
+    #[derive(serde::Deserialize)]
+    struct Light {
+        #[serde(default, rename = "data")]
+        _data: Option<serde::de::IgnoredAny>,
+        #[serde(flatten)]
+        rest: serde_json::Map<String, serde_json::Value>,
+    }
+    serde_json::from_slice::<Light>(b)
+        .map(|l| serde_json::Value::Object(l.rest))
+        .unwrap_or_default()
+}
+
 impl State {
     /// A request the shared front leaves to the Site Manager (`crate::front`), for `user`
     /// (a session's, or a host's typed call): a change's role checked
@@ -21,7 +37,7 @@ impl State {
         let cmd = action_of(&r.path).to_owned();
         // (Parsed only where audited: not every POST before the session is looked at.)
         let body: serde_json::Value = if audited {
-            serde_json::from_slice(&r.body).unwrap_or_default()
+            audited_body(&r.body)
         } else {
             serde_json::Value::Null
         };
@@ -151,7 +167,7 @@ impl State {
                 self.authority.ca_pem().into_bytes(),
             ),
             ("POST", "/api/v1/login") => {
-                if let Some(why) = r.change_refused("X-IDN-Node") {
+                if let Some(why) = r.change_refused(idn_web::guard::SITE.header) {
                     return Response::json_err("403 Forbidden", &why);
                 }
                 let pw = field(&r.body, "password").unwrap_or_default();
@@ -179,7 +195,12 @@ impl State {
                             role.as_str()
                         ));
                         self.users.audit(&name, &peer, "login", &who, None);
-                        ok().with("Set-Cookie", &self.sessions.cookie("idn_site", &sid, true))
+                        ok().with(
+                            "Set-Cookie",
+                            &self
+                                .sessions
+                                .cookie(idn_web::guard::SITE.session(), &sid, true),
+                        )
                     }
                     Err(web::LoginRefused::Wrong) => {
                         self.log(&format!("panel: wrong password from {peer}"));
@@ -345,10 +366,13 @@ impl State {
                     Err(e) => Response::json_err("404 Not Found", &e.to_string()),
                 }
             }
-            ("POST", _) if r.change_refused("X-IDN-Node").is_some() => Response::json_err(
-                "403 Forbidden",
-                &r.change_refused("X-IDN-Node").unwrap_or_default(),
-            ),
+            ("POST", _) if r.change_refused(idn_web::guard::SITE.header).is_some() => {
+                Response::json_err(
+                    "403 Forbidden",
+                    &r.change_refused(idn_web::guard::SITE.header)
+                        .unwrap_or_default(),
+                )
+            }
             // A backup of the site (idn-site-manager.md §SM.8): the file itself.
             ("POST", "/api/v1/backup") => {
                 let pass = field(&r.body, "passphrase").unwrap_or_default();
@@ -400,6 +424,14 @@ impl State {
                     passphrase: serde_json::Value,
                     #[serde(default, borrow)]
                     data: std::borrow::Cow<'a, str>,
+                    /// The backup's API keys stay as they were (else they are switched
+                    /// off when the restore is put in place, §SM.8).
+                    #[serde(default)]
+                    keep_api_keys: bool,
+                    /// The backup's login tokens stay as they were (else every person's
+                    /// are switched off when the restore is put in place, §SM.8).
+                    #[serde(default)]
+                    keep_login_tokens: bool,
                 }
                 let body: Restore = serde_json::from_slice(&r.body).unwrap_or_default();
                 let pass = match &body.passphrase {
@@ -417,7 +449,19 @@ impl State {
                                 m.kind
                             )));
                         }
-                        idn_open_protocol::backup::stage(&files, &self.dir).map(|()| m)
+                        idn_open_protocol::backup::stage_with(
+                            &files,
+                            &self.dir,
+                            &crate::site_lists::devices_now(&self.dir),
+                        )?;
+                        idn_open_protocol::backup::stage_note(
+                            &self.dir,
+                            &crate::tokens::restore_note(
+                                body.keep_api_keys,
+                                body.keep_login_tokens,
+                            ),
+                        )
+                        .map(|()| m)
                     });
                 match r2 {
                     Ok(m) => {
@@ -453,7 +497,7 @@ impl State {
                 Response::json(serde_json::Value::Array(list).to_string())
             }
             ("POST", "/api/v1/logout") => {
-                self.sessions.end(r.cookie("idn_site"));
+                self.sessions.end(r.cookie(idn_web::guard::SITE.session()));
                 ok()
             }
             _ => Response::json_err("404 Not Found", "not found"),
@@ -503,7 +547,7 @@ pub(super) fn site_levels(a: &Authority) -> String {
         slow.retain(|_, t| t.elapsed() < Duration::from_secs(5));
         slow.keys().cloned().collect()
     };
-    let asks: Vec<_> = a
+    let mut fps: Vec<String> = a
         .node_reports()
         .into_iter()
         .filter(|r| {
@@ -512,24 +556,39 @@ pub(super) fn site_levels(a: &Authority) -> String {
         })
         .map(|r| r.fingerprint)
         .filter(|fp| !skip.contains(fp))
+        .collect();
+    let ask = |a: &Authority, fp: &str| {
+        let t0 = Instant::now();
+        let r = a.node_levels(fp, Duration::from_millis(400));
+        (r, t0.elapsed())
+    };
+    // The last machine asked on this thread, the others each on one of its own meanwhile
+    // (one thread fewer every 200 ms; none for a site of one; bug run 2026-12).
+    let mine = fps.pop();
+    let asks: Vec<_> = fps
+        .into_iter()
         .map(|fp| {
             let a = a.clone();
             // (How long it took measured in its own thread: joined after a slow one, a
             // quick failure was taken for slow too.)
             let h = std::thread::spawn({
                 let fp = fp.clone();
-                move || {
-                    let t0 = Instant::now();
-                    let r = a.node_levels(&fp, Duration::from_millis(400));
-                    (r, t0.elapsed())
-                }
+                move || ask(&a, fp.as_str())
             });
             (fp, h)
         })
         .collect();
+    let here = mine.map(|fp| {
+        let r = ask(a, fp.as_str());
+        (fp, r)
+    });
     let mut tx = serde_json::Map::new();
-    for (fp, h) in asks {
-        match h.join() {
+    let answers = asks
+        .into_iter()
+        .map(|(fp, h)| (fp, h.join()))
+        .chain(here.map(|(fp, r)| (fp, Ok(r))));
+    for (fp, answer) in answers {
+        match answer {
             Ok((Ok(l), _)) => {
                 if let serde_json::Value::Object(m) =
                     idn_open_protocol::node::meters::levels_json(&l)
@@ -571,5 +630,18 @@ mod tests {
         ] {
             assert_eq!(super::crash_app(name), app, "{name}");
         }
+    }
+
+    /// A restore's audit takes its fields, not a copy of its backup's data (bug run
+    /// 2026-12).
+    #[test]
+    fn a_restores_data_is_not_parsed_for_its_audit() {
+        let b = super::audited_body(
+            br#"{"passphrase": "long enough", "data": "QUJDRA==", "keep_api_keys": true}"#,
+        );
+        assert!(b.get("data").is_none(), "{b}");
+        assert_eq!(b["keep_api_keys"], true);
+        assert_eq!(b["passphrase"], "long enough");
+        assert!(super::audited_body(b"not json").is_null());
     }
 }

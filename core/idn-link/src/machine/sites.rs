@@ -164,6 +164,13 @@ pub trait SiteStore: Send + Sync {
     fn node_status(&self) -> Option<serde_json::Value> {
         None
     }
+    /// The Node's name now (a rename while the link runs: `idn-node set name=…` before a
+    /// join), offered at a join and at each hello; `None` (or empty): the name the link
+    /// started with (its `LinkConfig`'s `name`).
+    /// Never blocks on more than the Node's settings in memory.
+    fn machine_name(&self) -> Option<String> {
+        None
+    }
     /// Joins a site with a join code from its Site Manager (§N.11.8): the Node's own
     /// join. Refused where no Node holds the site here.
     fn join_by_code(&self, _code: &str) -> io::Result<()> {
@@ -262,13 +269,13 @@ pub fn write_slot(dir: &Path, key_file: &Path, j: &Joined) -> io::Result<()> {
     let key = std::fs::read(key_file)?;
     let in_slot = dir.join("device.key");
     if std::fs::read(&in_slot).ok().as_deref() != Some(key.as_slice()) {
-        idn_open_protocol::trust::pki::write_private(&in_slot, &key)?;
+        idn_common::fsutil::write_private(&in_slot, &key)?;
     }
     idn_open_protocol::trust::install_issued(dir, &j.ca, &j.cert)?;
     if j.crl.is_empty() {
         let _ = std::fs::remove_file(dir.join("crl.der"));
     } else {
-        idn_open_protocol::trust::pki::write_private(&dir.join("crl.der"), &j.crl)?;
+        idn_common::fsutil::write_private(&dir.join("crl.der"), &j.crl)?;
     }
     let f = LinkFile {
         urls: j.urls.clone(),
@@ -319,7 +326,7 @@ pub fn write_crl(dir: &Path, der: &[u8]) {
     let path = dir.join("crl.der");
     // Not kept: the newer list holds for this connection only; the next start reads the
     // older one until the Site Manager sends it again.
-    if let Err(e) = idn_open_protocol::trust::pki::write_private(&path, der) {
+    if let Err(e) = idn_common::fsutil::write_private(&path, der) {
         idn_open_protocol::log::log(&format!(
             "link: the revocation list wasn't kept ({}): {e}",
             path.display()

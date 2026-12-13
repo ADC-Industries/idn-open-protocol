@@ -1024,10 +1024,7 @@ mod tests {
             (Fourcc::Shq2, (1920, 1080), true),
             (Fourcc::Shq0, (7680, 64), true),
         ] {
-            let (cw, ch) = match fourcc {
-                Fourcc::Shq0 => (w.div_ceil(2), h.div_ceil(2)),
-                _ => (w.div_ceil(2), h),
-            };
+            let (cw, ch) = fourcc.plane_sizes(w, h)[1];
             let mut planes = picture(w, h, cw, ch);
             if flat {
                 for (k, p) in planes.iter_mut().enumerate() {
@@ -1065,7 +1062,7 @@ mod tests {
                     &opt,
                 );
                 let vp = VideoParams {
-                    fourcc: crate::sender::fourcc_bytes(fourcc),
+                    fourcc: fourcc.bytes(),
                     width: w as u32,
                     height: h as u32,
                     field_id: 0,

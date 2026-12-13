@@ -282,7 +282,8 @@ impl Arrivals {
 /// A reference clock's readings and the rate measured from them.
 struct Meter {
     clock: ClockRef,
-    /// Its readings: (monotonic ns, frames, nominal rate).
+    /// Its readings: (monotonic ns, frames, nominal rate). (Room for [`CARD_SAMPLES`] made
+    /// once: never grown on the clock's thread; bug run 2026-12.)
     readings: VecDeque<(i64, u64, u32)>,
     last_reading: i64,
     /// Its rate is used once its readings span this long (ns).
@@ -304,7 +305,7 @@ impl Meter {
     fn new(clock: ClockRef, settle_ns: i64, step_limit_ns: i64) -> Meter {
         Meter {
             clock,
-            readings: VecDeque::new(),
+            readings: VecDeque::with_capacity(CARD_SAMPLES),
             last_reading: 0,
             settle_ns,
             step_limit_ns,
@@ -474,6 +475,9 @@ pub struct Pacer {
     /// A source chosen by hand (an engineer's override); `None`: automatic. One not
     /// available is passed over for the automatic choice.
     prefer: Option<Source>,
+    /// Site time only from the site's PTP clock ([`Pacer::set_site_only`]): this
+    /// machine's own clock, given in its place when the Node runs no PTP, is not followed.
+    site_only: bool,
 }
 
 impl Pacer {
@@ -505,6 +509,19 @@ impl Pacer {
             relabel: false,
             last_check: 0,
             prefer: None,
+            site_only: false,
+        }
+    }
+
+    /// Follows site time only while it is the site's PTP clock (`true`), not this
+    /// machine's own clock that the Node gives in its place with its clock off (state
+    /// `machine`, idn-clock.md §C.3): on its own clock then, and saying so. Off by default
+    /// (the desk and the programs on it follow the machine's clock too, to stay together).
+    /// Looked at again within a block.
+    pub fn set_site_only(&mut self, on: bool) {
+        if on != self.site_only {
+            self.site_only = on;
+            self.last_check = 0;
         }
     }
 
@@ -578,13 +595,27 @@ impl Pacer {
     /// the references and the site clock as it goes.
     pub fn due(&mut self, k: u64) -> i64 {
         let now = mono_ns();
+        // Read once: the choice below is made on the mapping kept here (read again, the
+        // clock could lock in between: site time followed with no mapping; bug run
+        // 2026-12).
+        let site = if self.site_only {
+            crate::node::clock::site_usable_mapping()
+        } else {
+            site_mapping()
+        };
+        self.due_at(k, now, site)
+    }
+
+    /// [`due`](Self::due) at monotonic `now`, the site clock's mapping as heard then
+    /// `site` (`None`: no usable site time).
+    fn due_at(&mut self, k: u64, now: i64, site: Option<Mapping>) -> i64 {
         self.read_references(now);
-        self.heard(site_mapping(), k, now);
+        self.heard(site, k, now);
         // Which source, looked at once a second (a card that stopped, a site clock that
         // locked or lost its lock).
         if now - self.last_check >= 1_000_000_000 {
             self.last_check = now;
-            let want = self.choose(now);
+            let want = self.choose(now, site.is_some());
             if want != self.source {
                 let at = self.at(k);
                 self.switch(want, k, at);
@@ -644,6 +675,15 @@ impl Pacer {
         let Some(m) = mapping else {
             return;
         };
+        // Site time followed before any mapping (block lengths from an anchor): anchored
+        // where it is due now, not at site time's start (every block then due decades
+        // ago).
+        if self.source == Source::Site && self.mapping.is_none() {
+            let at = self.at(k);
+            self.mapping = Some(m);
+            self.anchor_at(k, at);
+            return;
+        }
         let was = self.mapping.replace(m);
         // Site time stepped forward: block `k` due that much sooner, long past. Caught up
         // block by block, the blocks skipped read as the program falling behind: on from
@@ -735,18 +775,17 @@ impl Pacer {
         }
     }
 
-    /// The rule: a card that runs, else usable site time, else our own. The device only
-    /// when chosen by hand and running.
-    fn choose(&self, now: i64) -> Source {
+    /// The rule: a card that runs, else usable site time (`site_ok`), else our own. The
+    /// device only when chosen by hand and running.
+    fn choose(&self, now: i64, site_ok: bool) -> Source {
         // A card that runs is followed at once: at its label's rate until its own is
         // measured (then re-anchored, no jump). Waiting for 5 s of readings first, the
         // desk ran on site time while the card played (its output ran dry once a
         // second against the card's clock, a refill each time: the delay grew), then
-        // switched mid-sound (lab 463(d)-A); and a card that restarted its count after
+        // switched mid-sound (a lab check-A); and a card that restarted its count after
         // such a gap never had 5 s of readings, so the desk never followed it.
         let card_ok = self.card.as_ref().is_some_and(|m| m.runs(now));
         let device_ok = self.device.as_ref().is_some_and(|(_, m)| m.runs(now));
-        let site_ok = site_mapping().is_some();
         match self.prefer {
             Some(Source::Reference) if card_ok => return Source::Reference,
             Some(Source::Device) if device_ok => return Source::Device,
@@ -778,6 +817,131 @@ impl Pacer {
 /// the rest of the clock's status: every block, on the real-time thread).
 fn site_mapping() -> Option<Mapping> {
     crate::node::clock::usable_mapping()
+}
+
+/// Site time moving this much further from this machine's own time between two looks
+/// at a [`SiteRate`] (ns), plus [`SITE_RATE_SLACK_PPM`] of the time between them, is a
+/// step of site time, not its rate.
+const SITE_RATE_STEP_NS: i64 = 50_000_000;
+/// How far apart the site's rate and this machine's may be between two looks far apart
+/// before the difference reads as a step (ppm; as [`MAX_PPM`]).
+const SITE_RATE_SLACK_PPM: i64 = 1000;
+
+/// A stopwatch for programs that pace media by a timer (a file player, an ingest's
+/// pacer, a screen share's tick): its time runs at the site clock's rate while this
+/// machine's site clock is usable, else at this machine's own rate, so their pictures
+/// and sound keep the site's time and not the machine's crystal.
+///
+/// Its time is added up look by look: between two looks with a usable mapping, by how
+/// much site time moved; else by how much this machine's time moved. So it never jumps
+/// when site time comes or goes (absolute times are never compared across a change).
+/// Site time that stepped between two looks (back, or further from this machine's own
+/// time than 50 ms and 1000 ppm of the time between) counts this machine's time for that
+/// look: its time never jumps and never goes back. Each look is a read of the monotonic
+/// clock and the site clock's mapping, no allocation: cheap a few hundred times a second.
+pub struct SiteRate {
+    /// This machine's monotonic time ([`mono_ns`]) at the last look.
+    mono: i64,
+    /// Site time at the last look, when a usable mapping was heard then.
+    site: Option<crate::ptp::Ns>,
+    /// Its time since it started (ns).
+    paced: i64,
+    /// Site nanoseconds per monotonic nanosecond as last heard (1 without a mapping): a
+    /// wait in its time as a wait on this machine's clock.
+    rate: f64,
+}
+
+impl Default for SiteRate {
+    fn default() -> Self {
+        SiteRate::new()
+    }
+}
+
+impl SiteRate {
+    /// A stopwatch at 0 now.
+    pub fn new() -> SiteRate {
+        SiteRate::new_at(mono_ns())
+    }
+
+    /// A stopwatch at 0 at monotonic time `mono`.
+    fn new_at(mono: i64) -> SiteRate {
+        SiteRate {
+            mono,
+            site: None,
+            paced: 0,
+            rate: 1.0,
+        }
+    }
+
+    /// Its time since it started.
+    pub fn elapsed(&mut self) -> std::time::Duration {
+        self.elapsed_at(mono_ns(), site_mapping())
+    }
+
+    /// Its time since `from` (one of its own times), 0 when `from` is still ahead.
+    pub fn since(&mut self, from: std::time::Duration) -> std::time::Duration {
+        self.elapsed().saturating_sub(from)
+    }
+
+    /// How long to wait on this machine's clock (a sleep, a timeout) until its time is
+    /// `paced`: 0 when it is already.
+    pub fn until(&mut self, paced: std::time::Duration) -> std::time::Duration {
+        self.until_at(mono_ns(), site_mapping(), paced)
+    }
+
+    /// What its time follows as last looked at: "site" or "own".
+    pub fn source_name(&self) -> &'static str {
+        if self.site.is_some() { "site" } else { "own" }
+    }
+
+    /// [`SiteRate::elapsed`] at monotonic time `mono`, the site clock's mapping `mapping`.
+    fn elapsed_at(&mut self, mono: i64, mapping: Option<Mapping>) -> std::time::Duration {
+        self.look(mono, mapping);
+        std::time::Duration::from_nanos(self.paced.max(0) as u64)
+    }
+
+    /// [`SiteRate::until`] at monotonic time `mono`, the site clock's mapping `mapping`.
+    fn until_at(
+        &mut self,
+        mono: i64,
+        mapping: Option<Mapping>,
+        paced: std::time::Duration,
+    ) -> std::time::Duration {
+        let ahead = paced.saturating_sub(self.elapsed_at(mono, mapping));
+        if ahead.is_zero() {
+            return ahead;
+        }
+        // (A float to an integer saturates: a wait beyond u64 ns is u64::MAX ns.)
+        std::time::Duration::from_nanos((ahead.as_nanos() as f64 / self.rate).round() as u64)
+    }
+
+    /// Its time moved on to monotonic time `mono` (one before the last look counts as
+    /// the last), the site clock's mapping heard then `mapping`.
+    fn look(&mut self, mono: i64, mapping: Option<Mapping>) {
+        let mono = mono.max(self.mono);
+        let own = mono - self.mono;
+        let site = mapping.map(|m| m.site(mono));
+        let moved = match (self.site, site) {
+            (Some(was), Some(now)) => {
+                let d = now - was;
+                let limit = SITE_RATE_STEP_NS
+                    .saturating_add(own.saturating_mul(SITE_RATE_SLACK_PPM) / 1_000_000);
+                if d < 0 || (d - own as i128).abs() > limit as i128 {
+                    own
+                } else {
+                    d as i64
+                }
+            }
+            _ => own,
+        };
+        self.paced = self.paced.saturating_add(moved);
+        self.mono = mono;
+        self.site = site;
+        self.rate = mapping
+            .map(|m| m.rate)
+            .filter(|r| r.is_finite() && *r > 0.5 && *r < 2.0)
+            .unwrap_or(1.0);
+    }
 }
 
 #[cfg(test)]
@@ -829,7 +993,7 @@ mod tests {
         let mut p = Pacer::new("test", "card", 96, 48_000, Some(card));
         read_card_at(&mut p, mono_ns());
         assert_eq!(
-            p.choose(mono_ns()),
+            p.choose(mono_ns(), site_mapping().is_some()),
             Source::Reference,
             "followed as it runs, not 5 s later"
         );
@@ -1096,6 +1260,24 @@ mod tests {
         assert_eq!(p.card.as_ref().unwrap().readings.len(), 200, "afresh from the step");
     }
 
+    /// A reference's readings never grow their room on the clock's thread: made for all
+    /// of them at the start, the same after 40 s of readings and a step.
+    #[test]
+    fn a_reference_s_readings_never_grow_their_room() {
+        let t0 = mono_ns();
+        let (state, card) = settable(t0, 0);
+        let mut p = Pacer::new("test", "card", 96, 48_000, Some(card));
+        let room = p.card.as_ref().unwrap().readings.capacity();
+        assert!(room >= CARD_SAMPLES, "{room}");
+        for i in 0..=400u64 {
+            let at = t0 + (i as i64) * 100_000_000;
+            let lost = if i > 200 { 2400 } else { 0 };
+            *state.lock_ok() = ((i as f64 * 4800.0 * 1.0001) as u64 - lost, at);
+            read_card_at(&mut p, at);
+            assert_eq!(p.card.as_ref().unwrap().readings.capacity(), room, "reading {i}");
+        }
+    }
+
     /// One reading off the fit (a callback late) is jitter, not a step: set aside, the
     /// readings kept.
     #[test]
@@ -1155,6 +1337,33 @@ mod tests {
         assert_eq!(p.at((apart / 128) as u64), q.at(0), "the same edge");
     }
 
+    /// A video frame is a block too (the switcher's frame clock): `den` at a rate of `num`.
+    /// At 60000/1001 a second, 60,000 frames are exactly 1001 s of site time, and two
+    /// clocks started apart make their frames at the same moments.
+    #[test]
+    fn video_frames_sit_on_the_sites_grid() {
+        let m = Mapping {
+            mono_ns: 0,
+            site_ns: 1_761_400_000_123_456_789,
+            rate: 1.0,
+        };
+        let on_site = |at: f64| {
+            let mut p = Pacer::new("test", "card", 1001, 60_000, None);
+            p.mapping = Some(m);
+            p.source = Source::Site;
+            p.anchor_at(0, at);
+            p
+        };
+        let p = on_site(12_345.0);
+        assert!((p.block_ns - 16_683_333.33).abs() < 1.0, "{}", p.block_ns);
+        let edge = p.site_ns(p.site_anchor);
+        assert_eq!(p.site_ns(p.site_frames(60_000)) - edge, 1_001_000_000_000);
+        let q = on_site(12_345.0 + 777.3 * p.block_ns);
+        let apart = q.site_anchor - p.site_anchor;
+        assert_eq!(apart % 1001, 0);
+        assert_eq!(p.at((apart / 1001) as u64), q.at(0), "the same frame edge");
+    }
+
     /// Site time stepping forward goes on from now (said once by `stepped`), not a skip of
     /// its blocks read as falling behind; a mapping no longer heard is kept.
     #[test]
@@ -1189,5 +1398,199 @@ mod tests {
         // No mapping heard: the last one kept.
         p.heard(None, 11, now);
         assert_eq!(p.mapping, Some(stepped));
+    }
+
+    /// Site time followed before its first mapping was kept: the mapping, once heard,
+    /// anchors the blocks near when they were due, not at site time's start (decades ago).
+    #[test]
+    fn site_time_followed_without_a_mapping_is_anchored_by_the_first_one() {
+        let now = mono_ns();
+        let mut p = Pacer::new("test", "card", 128, 48_000, None);
+        p.switch(Source::Site, 10, now as f64);
+        assert_eq!(p.mapping, None);
+        let m = Mapping {
+            mono_ns: now,
+            site_ns: 1_761_400_000_000_000_000,
+            rate: 1.0,
+        };
+        p.heard(Some(m), 11, now);
+        let at = p.at(11);
+        let near = now as f64 + p.block_ns;
+        assert!((at - near).abs() < 2.0 * p.block_ns, "{at} against {near}");
+        assert!(!p.stepped());
+    }
+
+    /// A frame clock at 30 a second on site time, the site clock taken away (the Node's
+    /// clock off, or the Node gone) and brought back: on its own clock within a second of
+    /// losing it, on site time within a second of having it again; never a frame early,
+    /// and at most one frame's wait at each change; back on site time, every frame on a
+    /// whole frame of site time.
+    #[test]
+    fn site_time_taken_away_and_back_changes_without_a_jump() {
+        let t0 = mono_ns() + 2_000_000_000;
+        let mut p = Pacer::new("test", "card", 1, 30, None);
+        p.set_site_only(true);
+        p.anchor = (0, t0 as f64);
+        let m = Mapping {
+            mono_ns: t0,
+            site_ns: 1_761_400_000_123_456_789,
+            rate: 1.0,
+        };
+        let period = 1e9 / 30.0;
+        let mut k = 0u64;
+        let mut last = p.due_at(k, t0, Some(m));
+        assert_eq!(p.source(), Source::Site);
+        // Each frame looked at when the one before was due.
+        let mut run = |p: &mut Pacer, frames: u64, site: Option<Mapping>| -> Vec<f64> {
+            (0..frames)
+                .map(|_| {
+                    k += 1;
+                    let at = p.due_at(k, last, site);
+                    let gap = (at - last) as f64;
+                    last = at;
+                    gap
+                })
+                .collect()
+        };
+        let on_site = run(&mut p, 30, Some(m));
+        assert!(on_site.iter().all(|g| (g - period).abs() < 2.0), "{on_site:?}");
+        // Taken away: its own clock within a second, the frames as they were.
+        let away = run(&mut p, 40, None);
+        assert_eq!(p.source(), Source::Own);
+        assert_eq!(p.source_name(), "own");
+        assert!(away.iter().all(|g| (g - period).abs() < 2.0), "{away:?}");
+        // Back: site time within a second; at most a frame's wait at the change.
+        let back = run(&mut p, 40, Some(m));
+        assert_eq!(p.source(), Source::Site);
+        assert!(
+            back.iter().all(|g| *g > period - 2.0 && *g < 2.0 * period + 2.0),
+            "{back:?}"
+        );
+        assert!(back.iter().filter(|g| (*g - period).abs() >= 2.0).count() <= 1);
+        // On the site's grid again: a whole frame of site time.
+        let site = m.site(last) * 30;
+        let off = site.rem_euclid(1_000_000_000);
+        assert!(off.min(1_000_000_000 - off) <= 60, "{off}");
+    }
+
+    use crate::ptp::Ns;
+
+    /// A site clock's mapping running `ppm` fast from site time `site_ns` at monotonic 0.
+    fn mapping_at(site_ns: Ns, ppm: f64) -> Mapping {
+        Mapping {
+            mono_ns: 0,
+            site_ns,
+            rate: 1.0 + ppm * 1e-6,
+        }
+    }
+
+    const TEN_MS: i64 = 10_000_000;
+
+    /// A stopwatch looked at every 10 ms from `from` for `looks` looks, with the mapping
+    /// `mapping(i)` heard at look `i`: each look's step of its time (ns).
+    fn run_site_rate(
+        s: &mut SiteRate,
+        from: i64,
+        looks: i64,
+        mapping: impl Fn(i64) -> Option<Mapping>,
+    ) -> Vec<i64> {
+        let mut steps = Vec::new();
+        let mut was = s.paced;
+        for i in 1..=looks {
+            s.elapsed_at(from + i * TEN_MS, mapping(i));
+            steps.push(s.paced - was);
+            was = s.paced;
+        }
+        steps
+    }
+
+    /// No site clock: its time is this machine's, and a wait is the same on both.
+    #[test]
+    fn site_rate_without_a_site_clock_runs_at_its_own_rate() {
+        let mut s = SiteRate::new_at(5_000);
+        assert_eq!(
+            s.elapsed_at(5_000 + 1_000_000_000, None),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            s.elapsed_at(5_000 + 3_000_000_000, None),
+            std::time::Duration::from_secs(3)
+        );
+        assert_eq!(s.source_name(), "own");
+        let wait = s.until_at(
+            5_000 + 3_000_000_000,
+            None,
+            std::time::Duration::from_millis(3_020),
+        );
+        assert_eq!(wait, std::time::Duration::from_millis(20));
+        let past = s.until_at(5_000 + 3_000_000_000, None, std::time::Duration::from_secs(2));
+        assert!(past.is_zero());
+    }
+
+    /// A site clock 100 ppm fast: its time runs 100 ppm fast, and a wait in its time is
+    /// 100 ppm shorter on this machine's clock.
+    #[test]
+    fn site_rate_follows_the_site_clock_s_rate() {
+        let m = mapping_at(1_761_400_000_000_000_000, 100.0);
+        let mut s = SiteRate::new_at(0);
+        s.elapsed_at(0, Some(m));
+        run_site_rate(&mut s, 0, 1000, |_| Some(m));
+        assert_eq!(s.source_name(), "site");
+        let want = 10_000_000_000.0 * 1.0001;
+        assert!((s.paced as f64 - want).abs() < 2.0, "{}", s.paced);
+        let now = std::time::Duration::from_nanos(s.paced as u64);
+        let wait = s.until_at(
+            1000 * TEN_MS,
+            Some(m),
+            now + std::time::Duration::from_nanos(100_010_000),
+        );
+        assert!(
+            (wait.as_nanos() as i64 - 100_000_000).abs() < 2,
+            "{wait:?}"
+        );
+    }
+
+    /// The site clock lost (its own rate meanwhile) and heard again, from another mapping:
+    /// its time goes on without a jump.
+    #[test]
+    fn site_rate_lost_and_regained_does_not_jump() {
+        let m = mapping_at(1_761_400_000_000_000_000, 100.0);
+        // Heard again 3 s off the first (a new grandmaster).
+        let again = mapping_at(1_761_400_003_000_000_000, 100.0);
+        let mut s = SiteRate::new_at(0);
+        let steps = run_site_rate(&mut s, 0, 300, |i| match i {
+            1..=100 => Some(m),
+            101..=200 => None,
+            _ => Some(again),
+        });
+        for (i, step) in steps.iter().enumerate() {
+            assert!(
+                (*step - TEN_MS).abs() <= 1_001,
+                "look {}: {step} ns",
+                i + 1
+            );
+        }
+        // 100 looks lost and the first of each run on its own rate: 102 at its own rate,
+        // 198 at the site's.
+        let want = 102.0 * TEN_MS as f64 + 198.0 * TEN_MS as f64 * 1.0001;
+        assert!((s.paced as f64 - want).abs() < 200.0, "{} vs {want}", s.paced);
+    }
+
+    /// Site time stepping a second forward, then back: neither counted, its time never
+    /// jumps nor goes back.
+    #[test]
+    fn site_rate_ignores_a_step_of_site_time() {
+        let m = mapping_at(1_761_400_000_000_000_000, 0.0);
+        let ahead = mapping_at(1_761_400_001_000_000_000, 0.0);
+        let mut s = SiteRate::new_at(0);
+        s.elapsed_at(0, Some(m));
+        let steps = run_site_rate(&mut s, 0, 300, |i| match i {
+            1..=100 => Some(m),
+            101..=200 => Some(ahead),
+            _ => Some(m),
+        });
+        assert!(steps.iter().all(|&d| d == TEN_MS), "{steps:?}");
+        assert_eq!(s.source_name(), "site");
+        assert_eq!(s.paced, 300 * TEN_MS);
     }
 }

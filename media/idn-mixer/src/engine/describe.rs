@@ -6,7 +6,7 @@
 
 use crate::desk::{
     AUX, BUS_STRIPS, BUTTONS, DCA, DUCKERS, EQ_BANDS, FX, GROUPS, MATRIX, MATRIX_SOURCES,
-    MUTE_GROUPS, OUTPUTS, Settings, bus_out, bus_strip, matrix_source_names,
+    MUTE_GROUPS, OUTPUTS, Settings, bus_strip, matrix_source_names,
 };
 use serde_json::{Value, json};
 
@@ -97,7 +97,7 @@ pub fn strips(s: &Settings, on_b: &Value) -> Vec<Value> {
         let (kind, i) = bus_kind(k);
         let (cmd, address) = bus_address(k);
         let first = bus_strip(k).1;
-        let ext = [bus_out(first), bus_out(first + 1)];
+        let ext = [first, first + 1];
         let name = s.bus(k).map(|b| b.name.clone()).unwrap_or_default();
         let (number, short) = match kind {
             "main" => ("Main".to_owned(), "LR".to_owned()),
@@ -315,11 +315,11 @@ mod tests {
         assert_eq!(bus(0)["outputs"], json!([1, 2]));
         assert_eq!(bus(3)["command"], json!({"cmd": "bus", "bus": 3}));
         assert_eq!(bus(3)["number"], "Aux 3");
-        // Aux 9 (added 2026-11-08): its outside numbers past the 52 there were, no
-        // output patched on a new desk.
-        assert_eq!(bus(9)["bus_ext"], json!([52, 53]));
+        // Aux 9: its bus channels in order (no numbers of before 2026-11-08 kept), on
+        // the desk's outputs 19 and 20 on a new desk.
+        assert_eq!(bus(9)["bus_ext"], json!([18, 19]));
         assert_eq!(bus(9)["meter"]["out"], json!([18, 19]));
-        assert_eq!(bus(9)["outputs"], json!([]));
+        assert_eq!(bus(9)["outputs"], json!([19, 20]));
         let g2 = bus(AUX + 2);
         assert_eq!(
             (g2["kind"].as_str(), g2["command"].clone()),

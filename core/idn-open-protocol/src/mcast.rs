@@ -112,7 +112,8 @@ fn signed_digest(stream: u8, number: u64, msg: &[u8]) -> [u8; 32] {
 struct Key {
     n: u16,
     raw: [u8; 32],
-    key: LessSafeKey,
+    /// Shared so a packet is sealed after the state lock is let go.
+    key: Arc<LessSafeKey>,
     packets: [u64; STREAMS],
 }
 
@@ -122,7 +123,7 @@ impl Key {
         Key {
             n,
             raw,
-            key: aead(&raw),
+            key: Arc::new(aead(&raw)),
             packets: [0; STREAMS],
         }
     }
@@ -326,20 +327,24 @@ impl Group {
 
     /// Seals one §6.3.3 packet under the current key (§E.17.3).
     pub fn seal(&self, stream: u8, packet: &[u8]) -> Vec<u8> {
-        let mut st = self.state.lock_ok();
-        let k = &mut st.current;
-        let pn = k.packets[stream as usize];
-        k.packets[stream as usize] += 1;
+        // Only the packet number is taken under the lock; the sealing runs after, so
+        // sign_message and key_messages don't wait on it (bug run 2026-12).
+        let (n, pn, key) = {
+            let mut st = self.state.lock_ok();
+            let k = &mut st.current;
+            let pn = k.packets[stream as usize];
+            k.packets[stream as usize] += 1;
+            (k.n, pn, k.key.clone())
+        };
         let mut header = [0u8; HEADER];
         header[0] = MAGIC;
         header[1] = stream;
-        header[2..4].copy_from_slice(&k.n.to_le_bytes());
+        header[2..4].copy_from_slice(&n.to_le_bytes());
         header[4..].copy_from_slice(&pn.to_le_bytes());
         let mut out = Vec::with_capacity(OVERHEAD + packet.len());
         out.extend_from_slice(&header);
         out.extend_from_slice(packet);
-        let tag = k
-            .key
+        let tag = key
             .seal_in_place_separate_tag(nonce(stream, pn), Aad::from(header), &mut out[HEADER..])
             .expect("packet within AEAD limits");
         out.extend_from_slice(tag.as_ref());

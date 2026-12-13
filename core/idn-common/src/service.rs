@@ -114,11 +114,10 @@ mod windows {
     /// Runs this process as the Windows service `name` (started by the service manager
     /// with the program's `service` argument; a console start is refused with the
     /// system's error). At the service's start, its folder `state_dir` is made and set
-    /// SYSTEM's and administrators' only ([`lock_down_dir`](crate::fsutil::lock_down_dir):
-    /// files an earlier build left with no access are mended there), and an earlier
-    /// failure's `service-error.txt` is removed; then `body` runs until it returns,
-    /// `stop` called once when Windows stops the service or shuts down. A `body` that
-    /// fails says so to Windows (the System log's "terminated with service-specific
+    /// SYSTEM's and administrators' only ([`lock_down_dir`](crate::fsutil::lock_down_dir)),
+    /// and an earlier failure's `service-error.txt` is removed; then `body` runs until it
+    /// returns, `stop` called once when Windows stops the service or shuts down. A `body`
+    /// that fails says so to Windows (the System log's "terminated with service-specific
     /// error", which its recovery actions answer), in the log ([`log`](crate::log::log),
     /// stderr without one) and in `service-error.txt` in `state_dir` (`<time>: <error>`).
     /// Returns when the service has stopped.
@@ -179,7 +178,11 @@ mod windows {
             service_type: SERVICE_WIN32_OWN_PROCESS,
             current_state: state,
             controls_accepted: accept,
-            win32_exit_code: if failed { ERROR_SERVICE_SPECIFIC_ERROR } else { 0 },
+            win32_exit_code: if failed {
+                ERROR_SERVICE_SPECIFIC_ERROR
+            } else {
+                0
+            },
             service_specific_exit_code: u32::from(failed),
             check_point: 0,
             wait_hint: 5000,
@@ -242,23 +245,22 @@ mod windows {
         let _ = std::fs::remove_file(dir.join("service-error.txt"));
         // A panic can't unwind out of this `extern "system"` function (the process would
         // abort with no stop reported): caught, it is a failure like an error.
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(p.body))
-            .unwrap_or_else(|panic| {
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(p.body)).unwrap_or_else(
+            |panic| {
                 let why = panic
                     .downcast_ref::<&str>()
                     .map(|s| s.to_string())
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "a panic".into());
                 Err(io::Error::other(format!("stopped by a panic: {why}")))
-            });
+            },
+        );
         let failed = match ran {
             Ok(()) => false,
             Err(e) => {
                 crate::log::log_or_stderr(&format!("{}: {e}", p.name));
-                let _ = std::fs::write(
-                    dir.join("service-error.txt"),
-                    format!("{}: {e}\n", stamp()),
-                );
+                let _ =
+                    std::fs::write(dir.join("service-error.txt"), format!("{}: {e}\n", stamp()));
                 true
             }
         };

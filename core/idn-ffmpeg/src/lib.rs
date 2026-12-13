@@ -6,9 +6,9 @@
 //!   AMF (AMD on Windows) and Quick Sync (Intel on Windows): H.264, HEVC and AV1 as the
 //!   GPU allows. A machine without one offers no codecs, and its
 //!   outputs stay on SpeedHQ.
-//! - **Decoding:** FFmpeg's software decoders on every core, moving to the GPU (VA-API
-//!   on Linux, NVDEC on NVIDIA, D3D11VA on Windows) at the
-//!   next keyframe when software falls behind ([`DecoderChoice`]).
+//! - **Decoding:** on the GPU (VA-API on Linux, NVDEC on NVIDIA, D3D11VA on Windows)
+//!   where it decodes the codec, measured against FFmpeg's software decoders on every
+//!   core and kept unless it falls behind or costs clearly more CPU ([`DecoderChoice`]).
 //!
 //! ```no_run
 //! use idn_open_protocol::api::OutputConfig;

@@ -332,6 +332,8 @@ impl Streams {
     }
 
     pub(super) fn add(&self, sw: &Switcher, v: &Value) -> Result<Value, String> {
+        // A key it doesn't take is an error, not skipped (`width` gave the program's size).
+        known_fields("stream_add", v, STREAM_ADD_FIELDS, STREAM_ADD_HINTS)?;
         #[cfg(feature = "ffmpeg")]
         {
             use idn_ffmpeg::gateway::{Container, Destination};
@@ -494,7 +496,7 @@ impl Streams {
         }
         let gateway = Arc::new(Gateway::new(self.ff.clone()));
         // The program's sound, at the switcher's rate (bug run L4-1).
-        gateway.set_rate(crate::engine::rate());
+        gateway.set_rate(sw.rate());
         let id = gateway
             .add_with(
                 dest,
@@ -559,7 +561,8 @@ impl Streams {
     ) -> Result<u64, String> {
         // A mix's output, streamed or recorded (§S.15): its own encoder.
         if let Some(mix) = v["mix"].as_u64() {
-            return self.add_mix_stream(sw, dest, opts, mix as u32, v);
+            let mix = u32::try_from(mix).map_err(|_| format!("no mix {mix}"))?;
+            return self.add_mix_stream(sw, dest, opts, mix, v);
         }
         let settings = settings_of(self.gateway.default_settings(), v)?;
         let id = self
@@ -588,7 +591,7 @@ impl Streams {
         use idn_ffmpeg::gateway::Gateway;
         let gateway = Arc::new(Gateway::new(self.ff.clone()));
         // A mix's sound is at the switcher's rate (bug run L4-1).
-        gateway.set_rate(crate::engine::rate());
+        gateway.set_rate(sw.rate());
         let settings = settings_of(gateway.default_settings(), v)?;
         let id = gateway
             .add_opts(dest, settings, opts)
@@ -629,13 +632,7 @@ impl Streams {
     /// doesn't come back is shown by the health watch ("nothing to send").
     #[cfg(feature = "ffmpeg")]
     pub(super) fn reattach_mixes(&self, sw: &Switcher) {
-        let state = sw.state();
-        let mixes: Vec<(u32, String)> = state["mixes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|m| Some((m["id"].as_u64()? as u32, m["name"].as_str()?.to_owned())))
-            .collect();
+        let mixes = sw.mix_names();
         let mut isos = self.isos.lock_ok();
         let mut changed = false;
         for iso in isos.values_mut() {
@@ -690,7 +687,9 @@ impl Streams {
         #[cfg(feature = "ffmpeg")]
         {
             use idn_ffmpeg::gateway::{Container, Destination, Gateway};
-            let input = v["input"].as_u64().ok_or("input: an input id")? as u32;
+            // (Out of range is an error, not another input: bug run 2026-12.)
+            let input = u32::try_from(v["input"].as_u64().ok_or("input: an input id")?)
+                .map_err(|_| "input: no such input")?;
             let f = v["file"].as_str().ok_or("file: a .mp4 or .mkv path")?;
             let c = if f.ends_with(".mkv") {
                 Container::Mkv
@@ -768,11 +767,9 @@ fn settings_of(
 /// A mix's name, if it has one.
 #[cfg(feature = "ffmpeg")]
 fn mix_name_of(sw: &Switcher, id: u32) -> Option<String> {
-    sw.state()["mixes"]
-        .as_array()?
-        .iter()
-        .find(|m| m["id"].as_u64() == Some(u64::from(id)))?["name"]
-        .as_str()
+    sw.mix_names()
+        .into_iter()
+        .find(|(m, _)| *m == id)
+        .map(|(_, name)| name)
         .filter(|n| !n.is_empty())
-        .map(str::to_owned)
 }

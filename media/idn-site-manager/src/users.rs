@@ -4,8 +4,8 @@
 //! made on the panel is written to an append-only audit, with who made it and from where.
 
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::web;
-pub use idn_open_protocol::web::Role;
+use idn_web as web;
+pub use idn_web::Role;
 use serde_json::{Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,16 +16,24 @@ pub const USERS_FILE: &str = "users.json";
 /// The audit's file when the link component doesn't run (a JSON object a line, oldest
 /// first: `web::audit`, shared with the engines); with it, the store's `audit` table
 /// (§SM.3.3, `link::server`).
-pub const AUDIT_FILE: &str = idn_open_protocol::web::audit::FILE;
+pub const AUDIT_FILE: &str = idn_web::audit::FILE;
 /// The built-in administrator: the site password.
 pub const ADMIN: &str = "admin";
 
 /// `v` with secret fields replaced and long strings cut, at any depth (the engines'
 /// audits use the same).
-pub use idn_open_protocol::web::audit::redact;
+pub use idn_web::audit::redact;
 
 fn err(kind: io::ErrorKind, m: &str) -> io::Error {
     io::Error::new(kind, m.to_owned())
+}
+
+/// A hash of a random password no one knows, made as a user's is: a login under a name
+/// that isn't a user's is checked against it, so it takes the time a user's does.
+fn unknown_hash() -> Option<&'static str> {
+    static HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| web::hash_password(&idn_open_protocol::random::token_hex(16)).ok())
+        .as_deref()
 }
 
 /// The site's users and audit, kept in `dir`.
@@ -33,9 +41,12 @@ pub struct Users {
     dir: PathBuf,
     /// One writer at a time (the file is read, changed and written whole).
     lock: Mutex<()>,
+    /// The users as last read, with the file's change time and size then: the file is read
+    /// again only when it changed (code review 2026-12: every request checks a role).
+    cache: Mutex<Option<(std::time::SystemTime, u64, serde_json::Map<String, Value>)>>,
     /// The audit (`web::audit`: the same lines as the engines'); into the store while the
     /// link component runs (its sink).
-    log: std::sync::Arc<idn_open_protocol::web::audit::Audit>,
+    log: std::sync::Arc<idn_web::audit::Audit>,
 }
 
 impl std::fmt::Debug for Users {
@@ -50,7 +61,8 @@ impl Users {
         Users {
             dir: dir.to_owned(),
             lock: Mutex::new(()),
-            log: idn_open_protocol::web::audit::Audit::new(Some(dir)),
+            cache: Mutex::new(None),
+            log: idn_web::audit::Audit::new(Some(dir)),
         }
     }
 
@@ -60,12 +72,30 @@ impl Users {
     /// is set aside and said; one that can't be read at all (a passing failure: out of
     /// file handles, a disk error) is left where it is, the request failing.
     fn load(&self) -> io::Result<serde_json::Map<String, Value>> {
-        match idn_common::fsutil::load_saved_in_place(&self.dir.join(USERS_FILE), |b| {
+        let path = self.dir.join(USERS_FILE);
+        // Taken before the file is read: a change made meanwhile gives a newer stamp, and
+        // the next call reads the file again.
+        let stamp = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| Some((m.modified().ok()?, m.len())));
+        if let Some((t, n)) = stamp
+            && let Some((kept_t, kept_n, kept)) = &*self.cache.lock_ok()
+            && (*kept_t, *kept_n) == (t, n)
+        {
+            return Ok(kept.clone());
+        }
+        match idn_common::fsutil::load_saved_in_place(&path, |b| {
             serde_json::from_slice::<Value>(b)
                 .ok()
                 .and_then(|v| v.get("users").and_then(Value::as_object).cloned())
         }) {
-            Ok(m) => Ok(m.unwrap_or_default()),
+            Ok(m) => {
+                let m = m.unwrap_or_default();
+                if let Some((t, n)) = stamp {
+                    *self.cache.lock_ok() = Some((t, n, m.clone()));
+                }
+                Ok(m)
+            }
             Err(why) => {
                 idn_open_protocol::log::log(&format!("site manager: users: {why}"));
                 Err(io::Error::other(format!("the users can't be read: {why}")))
@@ -81,7 +111,8 @@ impl Users {
 
     fn save(&self, users: serde_json::Map<String, Value>) -> io::Result<()> {
         let text = json!({ "users": users }).to_string();
-        idn_open_protocol::trust::pki::write_private(&self.dir.join(USERS_FILE), text.as_bytes())?;
+        *self.cache.lock_ok() = None;
+        idn_common::fsutil::write_private(&self.dir.join(USERS_FILE), text.as_bytes())?;
         crate::files::changed(&self.dir);
         Ok(())
     }
@@ -119,6 +150,7 @@ impl Users {
     }
 
     /// Checks a login (`name` empty or `admin`: the site password, whose hash is given).
+    /// A name that isn't a user's is checked against [`unknown_hash`].
     /// Returns the session's user and role.
     pub fn verify(
         &self,
@@ -133,8 +165,15 @@ impl Users {
                 .map(|_| (ADMIN.to_owned(), Role::Admin));
         }
         let users = self.load_or_none();
-        let u = users.get(name)?;
-        let hash = u.get("hash")?.as_str()?;
+        let found = users
+            .get(name)
+            .and_then(|u| Some((u, u.get("hash")?.as_str()?)));
+        let Some((u, hash)) = found else {
+            // Checked all the same, against a hash of nothing: refused as slowly as a wrong
+            // password, the time doesn't tell which names are users (bug run 2026-12).
+            let _ = unknown_hash().is_some_and(|h| web::verify_password(h, password));
+            return None;
+        };
         if !web::verify_password(hash, password) {
             return None;
         }
@@ -146,43 +185,11 @@ impl Users {
     /// demote; bug run O), a new user a viewer.
     pub fn set(&self, name: &str, password: Option<&str>, role: Option<Role>) -> io::Result<()> {
         let name = name.trim();
-        if name.is_empty() || name == ADMIN {
-            return Err(err(
-                io::ErrorKind::InvalidInput,
-                "pick a name (not the built-in \"admin\")",
-            ));
-        }
-        // `key:` names the API keys' subjects (§N.42): a user so named would share a
-        // key's revocation and audit (bug run Q).
-        if name.starts_with("key:") {
-            return Err(err(
-                io::ErrorKind::InvalidInput,
-                "a name not starting with \"key:\" (the API keys' own)",
-            ));
-        }
-        if name.chars().count() > 64 || name.chars().any(char::is_control) {
-            return Err(err(
-                io::ErrorKind::InvalidInput,
-                "a name of up to 64 characters",
-            ));
-        }
         let _one = self.lock.lock_ok();
         let mut users = self.load()?;
-        // A new user's name: letters, digits and `. _ - @` (no spaces or slashes: it goes
-        // into the audit, tokens' subjects and URLs as it is). Users made before keep theirs.
-        if users.get(name).is_none() && !name_ok(name) {
-            return Err(err(
-                io::ErrorKind::InvalidInput,
-                "a name of letters, digits and . _ - @ only (no spaces or slashes)",
-            ));
-        }
+        set_refused(&users, name, password)?;
         let hash = match password.filter(|p| !p.is_empty()) {
-            // The one minimum for a new password (consistency round 2026-12-02).
-            Some(p) => {
-                web::PasswordGate::check_password_rules(p)
-                    .map_err(|e| err(io::ErrorKind::InvalidInput, &e))?;
-                web::hash_password(p)?
-            }
+            Some(p) => web::hash_password(p)?,
             None => users
                 .get(name)
                 .and_then(|u| u.get("hash"))
@@ -204,6 +211,12 @@ impl Users {
             json!({ "hash": hash, "role": role.as_str() }),
         );
         self.save(users)
+    }
+
+    /// What [`set`](Self::set) would refuse, nothing changed: asked before anything is
+    /// done for the change (a refused one withdraws no one's tokens; bug run 2026-12).
+    pub(crate) fn check_set(&self, name: &str, password: Option<&str>) -> io::Result<()> {
+        set_refused(&self.load()?, name.trim(), password)
     }
 
     /// Removes a user; `false` if there was none.
@@ -241,13 +254,71 @@ impl Users {
     }
 
     /// The audit itself (for the shared API front).
-    pub(crate) fn audit_store(&self) -> &idn_open_protocol::web::audit::Audit {
+    pub(crate) fn audit_store(&self) -> &idn_web::audit::Audit {
         &self.log
+    }
+
+    /// The audit's file in the folder ([`AUDIT_FILE`]): where lines go that a sink didn't
+    /// take.
+    pub(crate) fn audit_file(&self) -> PathBuf {
+        self.dir.join(AUDIT_FILE)
     }
 
     /// The newest `n` audit entries, newest first.
     pub fn audit_log(&self, n: usize) -> Vec<Value> {
         self.log.newest(n)
+    }
+}
+
+/// Why [`Users::set`] refuses `name` (trimmed) with `password`, given the users as loaded;
+/// `Ok`: it doesn't.
+fn set_refused(
+    users: &serde_json::Map<String, Value>,
+    name: &str,
+    password: Option<&str>,
+) -> io::Result<()> {
+    if name.is_empty() || name == ADMIN {
+        return Err(err(
+            io::ErrorKind::InvalidInput,
+            "pick a name (not the built-in \"admin\")",
+        ));
+    }
+    // `key:` names the API keys' subjects (§N.42): a user so named would share a
+    // key's revocation and audit (bug run Q).
+    if name.starts_with("key:") {
+        return Err(err(
+            io::ErrorKind::InvalidInput,
+            "a name not starting with \"key:\" (the API keys' own)",
+        ));
+    }
+    if name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err(err(
+            io::ErrorKind::InvalidInput,
+            "a name of up to 64 characters",
+        ));
+    }
+    // A new user's name: letters, digits and `. _ - @` (no spaces or slashes: it goes
+    // into the audit, tokens' subjects and URLs as it is). Users made before keep theirs.
+    if users.get(name).is_none() && !name_ok(name) {
+        return Err(err(
+            io::ErrorKind::InvalidInput,
+            "a name of letters, digits and . _ - @ only (no spaces or slashes)",
+        ));
+    }
+    let has_hash = users
+        .get(name)
+        .and_then(|u| u.get("hash"))
+        .and_then(Value::as_str)
+        .is_some();
+    match password.filter(|p| !p.is_empty()) {
+        // The one minimum for a new password (consistency round 2026-12-02).
+        Some(p) => web::PasswordGate::check_password_rules(p)
+            .map_err(|e| err(io::ErrorKind::InvalidInput, &e)),
+        None if !has_hash => Err(err(
+            io::ErrorKind::InvalidInput,
+            "a new user needs a password",
+        )),
+        None => Ok(()),
     }
 }
 
@@ -370,11 +441,11 @@ pub fn capabilities(role: Role) -> (Vec<&'static str>, Value) {
 /// the link API, a host): the tokens issued until now under the name withdrawn first, on
 /// every machine (§SM.3.5; a new user's too: tokens a host issued earlier under that name
 /// would otherwise sign in as the new user), then the user saved. No password, or an empty
-/// one, keeps theirs; no role keeps theirs (a new user: a viewer). The withdrawal not
-/// written: an error, nothing changed. `Ok(true)`: the user existed (their sessions are
-/// the caller's to end).
+/// one, keeps theirs; no role keeps theirs (a new user: a viewer). A change the users
+/// refuse: refused before, nothing withdrawn. The withdrawal not written: an error,
+/// nothing changed. `Ok(true)`: the user existed (their sessions are the caller's to end).
 pub(crate) fn set_user(
-    a: &idn_open_protocol::trust::Authority,
+    a: &idn_authority::Authority,
     dir: &Path,
     users: &Users,
     name: &str,
@@ -386,6 +457,9 @@ pub(crate) fn set_user(
         // (As the users' own check says it, before anyone's tokens are touched.)
         return users.set(name, password, role).map(|()| false);
     }
+    // A change the users refuse (a short password, a `key:` name) refused before anyone's
+    // tokens are touched (bug run 2026-12).
+    users.check_set(name, password)?;
     let existed = users.try_role(name)?.is_some();
     let withdrawn = if existed {
         crate::tokens::withdraw_on(a, dir, name)
@@ -403,7 +477,7 @@ pub(crate) fn set_user(
 /// listed user). Their tokens are withdrawn first: when that can't be written, an error
 /// and the user kept (else their tokens would go on as a host's name's, §SM.3.5).
 pub(crate) fn remove_user(
-    a: &idn_open_protocol::trust::Authority,
+    a: &idn_authority::Authority,
     dir: &Path,
     users: &Users,
     name: &str,
@@ -419,20 +493,118 @@ pub(crate) fn remove_user(
 }
 
 /// Sets the site password (the built-in administrator's, §SM.3.1), the one way every path
-/// does it: saved, then the administrator's engine tokens withdrawn (§SM.3.5). The
-/// withdrawal not written: an error (the password is changed; the old tokens still hold).
-/// Ending the sessions is the caller's.
+/// does it: saved, then the administrator's engine tokens withdrawn (§SM.3.5), then the
+/// new hash remembered as seen in the site's store `store` ([`follow_site_password`]).
+/// The same password as stored: nothing written, nothing withdrawn. The withdrawal not
+/// written: an error (the password is changed; the old tokens still hold until the next
+/// start withdraws them). Ending the sessions is the caller's.
 pub(crate) fn set_site_password(
-    a: &idn_open_protocol::trust::Authority,
+    a: &idn_authority::Authority,
     dir: &Path,
+    store: &idn_store::Store,
     password: &str,
 ) -> io::Result<()> {
+    // The tokens end exactly when the password changed: IDN_SITE_PASSWORD given again at
+    // each start isn't a change. (The hash is salted: the password is checked against the
+    // stored one, not the files compared; bug run 2026-12.)
+    if crate::site_password_hash(dir).is_some_and(|h| web::verify_password(&h, password)) {
+        return Ok(());
+    }
     crate::set_password(dir, password)?;
     crate::tokens::withdraw_on(a, dir, ADMIN).map_err(|e| {
         io::Error::other(format!(
             "the site password is changed, but the administrator's tokens weren't withdrawn: {e}"
         ))
-    })
+    })?;
+    // (Remembered only once withdrawn: the next start doesn't withdraw them again.)
+    remember_site_password(store, dir);
+    Ok(())
+}
+
+/// Whether a site password is stored in `dir` and it isn't `password`: setting `password`
+/// replaces another one. For the start's line when `IDN_SITE_PASSWORD` does so (lab
+/// round lab round 2026-12: a password reset with `admin-password` was gone at the next start, and
+/// nothing said why).
+pub fn replaces_another(dir: &Path, password: &str) -> bool {
+    crate::site_password_hash(dir).is_some_and(|h| !web::verify_password(&h, password))
+}
+
+/// What the start says once `IDN_SITE_PASSWORD` was set as the site password: plainly
+/// that it replaced the one stored, when it did (`replaced`, [`replaces_another`] asked
+/// before it was set).
+pub fn env_password_set_line(replaced: bool) -> &'static str {
+    if replaced {
+        "site password set from IDN_SITE_PASSWORD: it replaced the one stored (a password \
+         set another way, such as with admin-password, lasts until the next start while \
+         IDN_SITE_PASSWORD is set: change or unset the variable to keep it)"
+    } else {
+        "site password set"
+    }
+}
+
+/// The row of the site's store ([`crate::site_state::SITE_STATE`]) with the site
+/// password's hash as last seen ([`follow_site_password`]): a digest of the hash, never
+/// the hash itself.
+const PASSWORD_SEEN: &str = "site-password-seen";
+
+/// The site password's hash in `dir` as it is remembered: the hash's SHA-256 (hex);
+/// `none` when no password is set.
+fn password_stamp(dir: &Path) -> String {
+    crate::site_password_hash(dir).map_or_else(
+        || "none".to_owned(),
+        |h| idn_open_protocol::hash::sha256_hex(h.as_bytes()),
+    )
+}
+
+/// The site password's hash in `dir` remembered in the site's store `store` as the one
+/// last seen ([`follow_site_password`]). Not written: said in the log (the next start then
+/// withdraws the administrator's tokens once more, nothing worse).
+pub(crate) fn remember_site_password(store: &idn_store::Store, dir: &Path) {
+    if let Err(e) = crate::site_state::save(store, PASSWORD_SEEN, &password_stamp(dir)) {
+        idn_open_protocol::log::log(&format!(
+            "site manager: the site password's hash not remembered: {e}"
+        ));
+    }
+}
+
+/// At each start, before anything is served: the site password's hash in `dir` compared
+/// with the one the site's store `store` last saw. Changed while the Site Manager was
+/// stopped (the `admin-password` command, a file put in place): the built-in
+/// administrator's tokens withdrawn (§SM.3.5), as after a change made the one way
+/// ([`set_site_password`]), then the new one remembered. None remembered yet (the first
+/// start with this check, or a backup from before it put back): remembered only.
+/// `Ok(true)`: withdrawn. `Err`: nothing remembered, so the next start tries again (bug
+/// run 2026-12: a reset from the command line left the old tokens working).
+pub(crate) fn follow_site_password(
+    a: &idn_authority::Authority,
+    dir: &Path,
+    store: &idn_store::Store,
+) -> io::Result<bool> {
+    let now = password_stamp(dir);
+    let seen: Option<String> = crate::site_state::load(store, dir, PASSWORD_SEEN)?;
+    if seen.as_deref() == Some(now.as_str()) {
+        return Ok(false);
+    }
+    let changed = seen.is_some();
+    // (The choice is read, and so taken away, at a first start too: it must not wait for
+    // a later change made another way.)
+    let kept = crate::admin_tokens_kept(dir);
+    if changed && kept {
+        // (Said too: a change that keeps the tokens otherwise leaves no line; lab round
+        // 2026-12.)
+        idn_open_protocol::log::log(
+            "site manager: the site password was changed at the command line: the \
+             administrator's tokens kept, as chosen there",
+        );
+    }
+    let changed = changed && !kept;
+    if changed {
+        crate::tokens::withdraw_on(a, dir, ADMIN).map_err(|e| {
+            io::Error::other(format!("the administrator's tokens not withdrawn: {e}"))
+        })?;
+    }
+    crate::site_state::save(store, PASSWORD_SEEN, &now)?;
+    Ok(changed)
 }
 
 /// An apply (idn-site-manager.md §SM.5.1) that only switches routers.
@@ -448,6 +620,30 @@ mod tests {
 
     fn dir(name: &str) -> idn_common::testing::TempDir {
         idn_common::testing::TempDir::new(&format!("idn-sm-users-{name}"))
+    }
+
+    /// A name that isn't a user's is refused about as slowly as a user's wrong password:
+    /// the time doesn't tell which names are users (bug run 2026-12: it came back at once).
+    #[test]
+    fn an_unknown_name_takes_as_long_as_a_wrong_password() {
+        let d = dir("timing");
+        let u = Users::new(&d);
+        u.set("sam", Some("password1"), Some(Role::Operator))
+            .unwrap();
+        // (The first unknown name makes the hash it is checked against.)
+        assert_eq!(u.verify("nosuchuser", "password1", None), None);
+        let fastest = |name: &str| {
+            (0..3)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    assert_eq!(u.verify(name, "wrong-password", None), None);
+                    t.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (known, unknown) = (fastest("sam"), fastest("nosuchuser"));
+        assert!(unknown * 4 >= known, "{unknown:?} against {known:?}");
     }
 
     #[test]
@@ -531,6 +727,129 @@ mod tests {
         assert!(crate::set_password(&d, "six666").is_err());
         assert!(crate::set_password(&d, "seven77").is_err());
         crate::set_password(&d, "eight888").unwrap();
+    }
+
+    /// A user change the users refuse withdraws no one's tokens; one they take does (bug
+    /// run 2026-12).
+    #[test]
+    fn a_refused_user_change_withdraws_no_tokens() {
+        use idn_open_protocol::trust::token;
+        let d = dir("refused-change");
+        let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+            state_dir: d.join("authority"),
+            passphrase: Some("refused".into()),
+        })
+        .unwrap();
+        let u = Users::new(&d);
+        u.set("sam", Some("password1"), Some(Role::Operator))
+            .unwrap();
+        let nb = |name: &str| token::not_before(&a.options(), "", name);
+        assert!(set_user(&a, &d, &u, "sam", Some("short"), None).is_err());
+        assert_eq!(nb("sam"), None, "a short password: sam's tokens kept");
+        for bad in ["key:ci", "a b"] {
+            assert!(set_user(&a, &d, &u, bad, Some("password2"), None).is_err());
+            assert_eq!(nb(bad), None, "{bad:?} refused: nothing withdrawn");
+        }
+        assert!(set_user(&a, &d, &u, "new", None, None).is_err());
+        assert_eq!(nb("new"), None, "a new user without a password");
+        assert!(u.verify("sam", "password1", None).is_some());
+        assert!(set_user(&a, &d, &u, "sam", Some("password2"), None).unwrap());
+        assert!(nb("sam").is_some(), "taken: sam's tokens withdrawn");
+        assert!(u.verify("sam", "password2", None).is_some());
+    }
+
+    /// The site password set again unchanged withdraws nothing; changed, the
+    /// administrator's tokens (bug run 2026-12: a sidecar's IDN_SITE_PASSWORD at each start).
+    #[test]
+    fn the_same_site_password_again_withdraws_nothing() {
+        use idn_open_protocol::trust::{OptionScope, token};
+        let d = dir("same-site-password");
+        let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+            state_dir: d.join("authority"),
+            passphrase: Some("same".into()),
+        })
+        .unwrap();
+        let store = idn_store::Store::open_redb(&d.join("site.redb")).unwrap();
+        let nb = || token::not_before(&a.options(), "", ADMIN);
+        set_site_password(&a, &d, &store, "password-one").unwrap();
+        assert!(nb().is_some(), "the first one set");
+        a.unset_option(&OptionScope::Site, &token::not_before_key(ADMIN))
+            .unwrap();
+        let before = std::fs::read(d.join(crate::PASSWORD_FILE)).unwrap();
+        set_site_password(&a, &d, &store, "password-one").unwrap();
+        assert_eq!(nb(), None, "unchanged: nothing withdrawn");
+        assert_eq!(
+            std::fs::read(d.join(crate::PASSWORD_FILE)).unwrap(),
+            before,
+            "nothing written"
+        );
+        set_site_password(&a, &d, &store, "password-two").unwrap();
+        assert!(nb().is_some(), "changed: withdrawn");
+    }
+
+    /// The site password set another way while the Site Manager was stopped (the
+    /// `admin-password` command's own call, `crate::set_password`) withdraws the
+    /// administrator's tokens at the next start, once; nothing remembered yet (the first
+    /// start), nothing; a change the one way, not again at the next start. Only a digest of
+    /// the hash is kept (bug run 2026-12).
+    #[test]
+    fn a_site_password_set_while_stopped_withdraws_the_admins_tokens_at_the_start() {
+        use idn_open_protocol::trust::{OptionScope, token};
+        let d = dir("password-seen");
+        let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+            state_dir: d.join("authority"),
+            passphrase: Some("seen".into()),
+        })
+        .unwrap();
+        let store = idn_store::Store::open_redb(&d.join("site.redb")).unwrap();
+        let nb = || token::not_before(&a.options(), "", ADMIN);
+        let clear = || {
+            a.unset_option(&OptionScope::Site, &token::not_before_key(ADMIN))
+                .unwrap();
+        };
+        // The first start, nothing remembered yet: remembered, nothing withdrawn.
+        crate::set_password(&d, "password-one").unwrap();
+        assert!(!follow_site_password(&a, &d, &store).unwrap());
+        assert_eq!(nb(), None, "nothing remembered yet: nothing withdrawn");
+        assert!(!follow_site_password(&a, &d, &store).unwrap(), "unchanged");
+        assert_eq!(nb(), None);
+        // Reset as the command does, then a start: withdrawn; the start after: not again.
+        crate::set_password(&d, "password-two").unwrap();
+        assert!(follow_site_password(&a, &d, &store).unwrap());
+        assert!(nb().is_some(), "reset while stopped: withdrawn");
+        clear();
+        assert!(!follow_site_password(&a, &d, &store).unwrap());
+        assert_eq!(nb(), None, "not withdrawn a second time");
+        // Changed the one way: withdrawn there, and not again at the next start.
+        set_site_password(&a, &d, &store, "password-three").unwrap();
+        assert!(nb().is_some());
+        clear();
+        assert!(!follow_site_password(&a, &d, &store).unwrap());
+        assert_eq!(nb(), None, "the one way's change isn't withdrawn twice");
+        // Reset from the command line keeping the tokens: nothing withdrawn, at this start
+        // or the next; the choice is used once.
+        crate::set_password_choosing(&d, "password-four", true).unwrap();
+        assert!(!follow_site_password(&a, &d, &store).unwrap());
+        assert_eq!(nb(), None, "kept");
+        assert!(!d.join(crate::ADMIN_TOKENS_CHOICE).exists(), "used once");
+        assert!(!follow_site_password(&a, &d, &store).unwrap());
+        // Reset saying to remove them: withdrawn.
+        crate::set_password_choosing(&d, "password-five", false).unwrap();
+        assert!(follow_site_password(&a, &d, &store).unwrap());
+        assert!(nb().is_some(), "removed");
+        clear();
+        // The password file gone while stopped is a change too.
+        std::fs::remove_file(d.join(crate::PASSWORD_FILE)).unwrap();
+        assert!(follow_site_password(&a, &d, &store).unwrap());
+        // What is kept: the hash's digest, never the hash.
+        crate::set_password(&d, "password-four").unwrap();
+        follow_site_password(&a, &d, &store).unwrap();
+        let hash = crate::site_password_hash(&d).unwrap();
+        let kept: String = crate::site_state::load(&store, &d, PASSWORD_SEEN)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept, idn_open_protocol::hash::sha256_hex(hash.as_bytes()));
+        assert!(!kept.contains("argon2"));
     }
 
     #[test]

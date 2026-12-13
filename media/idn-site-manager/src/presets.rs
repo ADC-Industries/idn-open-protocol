@@ -4,7 +4,7 @@
 //! receivers (routes it doesn't hold are cleared), and leaves other receivers alone.
 
 use idn_open_protocol::node::routing::RouteChange;
-use idn_open_protocol::trust::NodeReport;
+use idn_authority::NodeReport;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 

@@ -62,10 +62,26 @@ impl LinkConn {
                     // 30 ms RTT nearly every frame was abandoned).
                     let deadline = Duration::from_micros(deadline_us.load(Ordering::Relaxed))
                         .max(conn.rtt() * 4);
-                    let (conn, pending, resets) = (conn.clone(), pending.clone(), resets.clone());
+                    let end = tokio::time::Instant::now() + deadline;
+                    let len = m.len() as u64 + 4;
+                    // Each frame's stream opened here, one after the other, so stream numbers
+                    // follow frame order (§E.13.2): the receiver takes the higher number as
+                    // the newer frame. Opened by each frame's own task, frames waiting for
+                    // stream credit got their numbers in any order when it came back, and
+                    // the receiver showed older frames after newer ones or dropped newer
+                    // ones as late (bug run 2026-12). Frames arriving meanwhile wait in the
+                    // channel, or are skipped when it is full.
+                    let s = match tokio::time::timeout_at(end, conn.open_uni()).await {
+                        Ok(Ok(s)) => s,
+                        _ => {
+                            resets.fetch_add(1, Ordering::Relaxed);
+                            pending.fetch_sub(len, Ordering::Relaxed);
+                            continue;
+                        }
+                    };
+                    let (pending, resets) = (pending.clone(), resets.clone());
                     tokio::spawn(async move {
-                        let len = m.len() as u64 + 4;
-                        if !send_frame(&conn, priority, &m, deadline).await {
+                        if !send_frame(s, priority, &m, end).await {
                             resets.fetch_add(1, Ordering::Relaxed);
                         }
                         pending.fetch_sub(len, Ordering::Relaxed);
@@ -84,7 +100,7 @@ impl LinkConn {
                 pending_audio.clone(),
             ),
             conn: self.0.clone(),
-            min_rtt_us: AtomicU64::new(u64::MAX),
+            rtt_floor: Mutex::new(RttFloor::new(Instant::now())),
             pace: Mutex::new((0.0, Instant::now())),
             failed,
             pending,
@@ -180,10 +196,7 @@ impl LinkMedia {
         // is above a line halved the frame rate the link had room for and left gaps of
         // 1.5 s, since the audio alone kept the delay near the line.
         let rtt_us = self.conn.rtt().as_micros() as u64;
-        let min = self
-            .min_rtt_us
-            .fetch_min(rtt_us, Ordering::Relaxed)
-            .min(rtt_us);
+        let min = self.rtt_floor.lock_ok().update(rtt_us, Instant::now());
         let delay = queueing(rtt_us, min);
         if is_video {
             let allowed = self.deadline_us.load(Ordering::Relaxed).max(150_000);
@@ -227,6 +240,11 @@ impl LinkMedia {
     }
 }
 
+/// Handshakes in progress from unproven addresses at which a new one must first prove its
+/// address (a QUIC Retry): half of [`MAX_HANDSHAKES`], so forged first packets can hold
+/// no more than half the places.
+pub(super) const PROVE_FROM: usize = MAX_HANDSHAKES / 2;
+
 impl LinkServer {
     /// Listens on UDP `port`. Each accepted session is handed to `on_accept` (on a
     /// runtime thread: it should only hand it over). Credentials are read again for
@@ -267,10 +285,23 @@ impl LinkServer {
         let ep = endpoint.clone();
         let on_accept = Arc::new(on_accept);
         let busy = Arc::new(AtomicUsize::new(0));
+        // Of those, the ones from addresses not proven by a Retry.
+        let unproven = Arc::new(AtomicUsize::new(0));
         crate::quic::runtime().spawn(async move {
             while let Some(incoming) = ep.accept().await {
                 if SIMULATE_BLOCKED.load(Ordering::Relaxed) {
                     incoming.ignore();
+                    continue;
+                }
+                // Under pressure an address is proven (a QUIC Retry answered) before it
+                // takes a place: made-up first packets from forged addresses filled every
+                // place for the 10 s of a handshake and real receivers were refused. The
+                // receiver's quinn follows the Retry by itself; without pressure, no extra
+                // round trip. The Retry key is the endpoint's, kept for its life (bug run
+                // 2026-12).
+                let proven = incoming.remote_address_validated();
+                if !proven && unproven.load(Ordering::Relaxed) >= PROVE_FROM {
+                    let _ = incoming.retry();
                     continue;
                 }
                 if busy.load(Ordering::Relaxed) >= MAX_HANDSHAKES {
@@ -282,8 +313,12 @@ impl LinkServer {
                     incoming.refuse();
                     continue;
                 };
-                let (on_accept, busy) = (on_accept.clone(), busy.clone());
+                let (on_accept, busy, unproven) =
+                    (on_accept.clone(), busy.clone(), unproven.clone());
                 busy.fetch_add(1, Ordering::Relaxed);
+                if !proven {
+                    unproven.fetch_add(1, Ordering::Relaxed);
+                }
                 tokio::spawn(async move {
                     let slow = SIMULATE_SLOW_MS.load(Ordering::Relaxed);
                     if slow > 0 {
@@ -291,6 +326,9 @@ impl LinkServer {
                     }
                     let r = accept(incoming, cfg, &local).await;
                     busy.fetch_sub(1, Ordering::Relaxed);
+                    if !proven {
+                        unproven.fetch_sub(1, Ordering::Relaxed);
+                    }
                     match r {
                         Ok(a) => on_accept(a),
                         Err(e) => crate::log::log(&format!("link: {e}")),

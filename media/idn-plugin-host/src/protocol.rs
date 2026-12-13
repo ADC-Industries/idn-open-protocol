@@ -2,9 +2,7 @@
 //! length, a kind byte and a payload. Kind 1: a JSON object (control requests, with an
 //! `id`, and their answers). Kind 2: audio, the inputs of a block or its results.
 //!
-//! Requests (`cmd`):
-//! - `scan` → `{"plugins": [{"key", "format", "name", "vendor", "path"}]}`: the CLAP and
-//!   VST3 plugins in the standard folders (and `paths`).
+//! Requests (`cmd`; scanning for plugins is a run of its own, `--scan`):
 //! - `chain` `{"chain", "channels", "rate", "block", "plugins": [{"key", "state"}]}` →
 //!   `{"latency", "plugins": [{"name", "params": […]}]}`: creates (or replaces) a chain of
 //!   plugins run in series; `state` is a plugin's saved state (base64), optional.
@@ -13,6 +11,8 @@
 //!   "value", "text"}]}`.
 //! - `set` `{"chain", "index", "param", "value"}`.
 //! - `state` `{"chain", "index"}` → `{"state": base64}`.
+//! - `load` `{"chain", "index", "state"}`, `bypass` `{"chain", "index", "on"}`, `latency`
+//!   `{"chain"}` → `{"latency"}`; `levels` `{"chain"}` → `{"levels"}`.
 //! - `editor` `{"chain", "index", "parent"?, "title"?}` → `{"open", "platform", "window"}`:
 //!   shows the plugin's own interface in a window of the host's, inside the application's
 //!   window `parent` (`x11:ID`, `hwnd:ID`) or as a window of its own (titled `title`).
@@ -20,17 +20,23 @@
 //!
 //! Events from the host (no `id`): `{"event": "editor_closed", "chain", "index"}` (the
 //! user closed the window), `{"event": "param", "chain", "index", "param", "value"}` (a
-//! parameter moved in the plugin's own window).
+//! parameter moved in the plugin's own window), `{"event": "stuck", "chain"}` (it missed a
+//! block: left out until it answers) and `{"event": "running", "chain"}` (it answers
+//! again), `{"event": "failed", "chain", "error"}` (its audio thread ended: left out).
 //!
 //! Audio: a block number, then per chain its number, channel count, frame count and the
 //! samples, planar f32. Kind 2 carries it on the pipe; kind 3 says where it is in the
-//! shared memory the desk made (`shm` `{"name", "slots", "slot_bytes"}`, answered once the
-//! host has it mapped): block *k* in slot *k* mod [`SHM_SLOTS`], its inputs at
+//! shared memory the desk made (`shm` `{"name", "slots", "slot_bytes", "busy_chains"}`,
+//! answered once the host has it mapped): block *k* in slot *k* mod [`SHM_SLOTS`], its inputs at
 //! [`shm_inputs`], its results at [`shm_results`], each behind a stamp ([`shm_put`]: odd
 //! while being written) and carrying its block number. A block whose stamp doesn't match
 //! before and after it is copied (the other side came round to the slot again meanwhile)
 //! is dropped, never another block's sound played. A block that doesn't fit, or no shared
 //! memory, goes on the pipe as before.
+//!
+//! After the slots, each chain's threads note the plugin they are in ([`shm_busy`],
+//! `busy_chains` in the `shm` request): read by the desk when the host crashes, to tell
+//! which plugin did it (code review).
 
 use serde_json::Value;
 use std::io::{self, Read, Write};
@@ -72,8 +78,61 @@ pub enum Msg {
 pub const SHM_SLOTS: usize = 4;
 /// Each slot's inputs or results, at most: 64 stereo chains of 8192 frames.
 pub const SHM_SLOT_BYTES: usize = 4 << 20;
+/// Chains that can note which plugin they are in ([`shm_busy`]); a chain past these
+/// notes nothing (a crash in it is then not tied to a plugin).
+pub const SHM_BUSY_CHAINS: usize = 256;
+/// Where the notes start: after the slots.
+pub const SHM_BUSY_AT: usize = SHM_SLOTS * 2 * SHM_SLOT_BYTES;
 /// The shared memory's whole size.
-pub const SHM_BYTES: usize = SHM_SLOTS * 2 * SHM_SLOT_BYTES;
+pub const SHM_BYTES: usize = SHM_BUSY_AT + SHM_BUSY_CHAINS * 2 * 8;
+
+/// Where chain place `lane`'s note is (a u64, [`busy_mark`]): its audio thread's, or its
+/// main thread's (`main`). Each thread writes the plugin it is about to call before the
+/// call and clears it after, so that when the host crashes the desk can read which
+/// plugins were running (code review). One store a plugin a block: nothing locked or
+/// allocated.
+pub fn shm_busy(lane: usize, main: bool) -> usize {
+    SHM_BUSY_AT + (lane * 2 + usize::from(main)) * 8
+}
+
+/// A note's "in use" bit (a note of 0: the thread is in no plugin).
+const BUSY_ON: u64 = 1 << 63;
+/// A note's "main thread" bit (a plugin's window, timers, loading, its state).
+const BUSY_MAIN: u64 = 1 << 62;
+/// The chain number's bits (above the plugin's).
+const BUSY_CHAIN: u64 = (1 << 30) - 1;
+
+/// What a chain's thread was in, read from its note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Running {
+    /// The chain's number.
+    pub chain: u32,
+    /// The plugin's place in the chain (from 0); `None`: the chain's plugins, not one of
+    /// them (building or dropping the chain, its windows' events).
+    pub plugin: Option<usize>,
+    /// On the chain's main thread (not its sound).
+    pub main: bool,
+}
+
+/// The note for a thread of chain `chain` in its plugin `plugin` (or its plugins, `None`).
+pub fn busy_mark(chain: u32, plugin: Option<usize>, main: bool) -> u64 {
+    let p = plugin.map_or(0, |i| (i as u64).saturating_add(1).min(u64::from(u32::MAX)));
+    let thread = if main { BUSY_MAIN } else { 0 };
+    BUSY_ON | thread | ((u64::from(chain) & BUSY_CHAIN) << 32) | p
+}
+
+/// What a note says (`None`: the thread was in no plugin).
+pub fn busy_read(v: u64) -> Option<Running> {
+    if v & BUSY_ON == 0 {
+        return None;
+    }
+    let p = v & u64::from(u32::MAX);
+    Some(Running {
+        chain: ((v >> 32) & BUSY_CHAIN) as u32,
+        plugin: (p > 0).then(|| (p - 1) as usize),
+        main: v & BUSY_MAIN != 0,
+    })
+}
 
 /// Where slot `slot`'s inputs start.
 pub fn shm_inputs(slot: usize) -> usize {
@@ -144,6 +203,16 @@ pub fn put_chains(p: &mut Vec<u8>, seq: u64, chains: &[ChainAudio]) {
 
 /// A block from its bytes ([`put_chains`]).
 pub fn parse_chains(p: &[u8]) -> io::Result<(u64, Vec<ChainAudio>)> {
+    let mut chains = Vec::new();
+    let seq = parse_chains_into(p, &mut chains)?;
+    Ok((seq, chains))
+}
+
+/// [`parse_chains`] into `chains`, a block's the desk handed back: its buffers filled
+/// again, nothing allocated while the block's shape stays (each block's were made new
+/// and freed on the desk's clock thread; bug run 2026-12). The block's number; on an
+/// error, `chains` holds nothing of use.
+pub fn parse_chains_into(p: &[u8], chains: &mut Vec<ChainAudio>) -> io::Result<u64> {
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "short audio frame");
     let u32_at = |i: usize| {
         p.get(i..i + 4)
@@ -152,8 +221,9 @@ pub fn parse_chains(p: &[u8]) -> io::Result<(u64, Vec<ChainAudio>)> {
     let seq = u64::from_le_bytes(p.get(0..8).ok_or_else(bad)?.try_into().unwrap());
     let n = u32_at(8).ok_or_else(bad)? as usize;
     let mut at = 12;
-    let mut chains = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
+    chains.truncate(n);
+    chains.reserve(n.min(256).saturating_sub(chains.len()));
+    for k in 0..n {
         let chain = u32_at(at).ok_or_else(bad)?;
         let channels =
             u16::from_le_bytes(p.get(at + 4..at + 6).ok_or_else(bad)?.try_into().unwrap());
@@ -161,7 +231,19 @@ pub fn parse_chains(p: &[u8]) -> io::Result<(u64, Vec<ChainAudio>)> {
         at += 10;
         let count = channels as usize * frames as usize;
         let bytes = p.get(at..at + count * 4).ok_or_else(bad)?;
-        let mut data = vec![0f32; count];
+        if k == chains.len() {
+            chains.push(ChainAudio {
+                chain,
+                channels,
+                frames,
+                data: Vec::new(),
+            });
+        }
+        let c = &mut chains[k];
+        (c.chain, c.channels, c.frames) = (chain, channels, frames);
+        let data = &mut c.data;
+        data.clear();
+        data.resize(count, 0.0);
         #[cfg(target_endian = "little")]
         // SAFETY: `count` f32s' room, filled from as many bytes.
         unsafe {
@@ -172,14 +254,8 @@ pub fn parse_chains(p: &[u8]) -> io::Result<(u64, Vec<ChainAudio>)> {
             *d = f32::from_le_bytes(s.try_into().unwrap());
         }
         at += count * 4;
-        chains.push(ChainAudio {
-            chain,
-            channels,
-            frames,
-            data,
-        });
     }
-    Ok((seq, chains))
+    Ok(seq)
 }
 
 /// The largest frame accepted (a block of 64 chains of 2 channels at 4096 frames is far
@@ -217,7 +293,10 @@ pub fn write_msg(w: &mut impl Write, m: &Msg) -> io::Result<()> {
             }
             p = serde_json::to_vec(&e).map_err(io::Error::other)?;
         } else {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a frame too large"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a frame too large",
+            ));
         }
     }
     w.write_all(&((p.len() + 1) as u32).to_le_bytes())?;
@@ -285,6 +364,71 @@ mod tests {
             !shm_put(&r, 0, 1, &vec![0u8; SHM_ITEM_BYTES + 1]),
             "too large"
         );
+    }
+
+    /// A block parsed into one handed back fills its buffers again, as `parse_chains`
+    /// would make them: nothing made while the block's shape stays (bug run 2026-12).
+    #[test]
+    fn a_block_parses_into_buffers_handed_back() {
+        let block = |seq: u64, v: f32| {
+            let mut p = Vec::new();
+            let chains = [
+                ChainAudio {
+                    chain: 1,
+                    channels: 2,
+                    frames: 4,
+                    data: vec![v; 8],
+                },
+                ChainAudio {
+                    chain: 7,
+                    channels: 1,
+                    frames: 4,
+                    data: vec![-v; 4],
+                },
+            ];
+            put_chains(&mut p, seq, &chains);
+            p
+        };
+        let (seq, mut chains) = parse_chains(&block(1, 0.5)).unwrap();
+        assert_eq!(seq, 1);
+        let at: Vec<*const f32> = chains.iter().map(|c| c.data.as_ptr()).collect();
+        assert_eq!(parse_chains_into(&block(2, 0.25), &mut chains).unwrap(), 2);
+        assert_eq!(chains, parse_chains(&block(2, 0.25)).unwrap().1);
+        let now: Vec<*const f32> = chains.iter().map(|c| c.data.as_ptr()).collect();
+        assert_eq!(now, at, "the same buffers");
+        // Fewer chains: those past them let go; a damaged block an error.
+        let mut one = Vec::new();
+        put_chains(&mut one, 3, &chains[..1]);
+        assert_eq!(parse_chains_into(&one, &mut chains).unwrap(), 3);
+        assert_eq!(chains.len(), 1);
+        assert!(parse_chains_into(&one[..one.len() - 1], &mut chains).is_err());
+    }
+
+    /// A note says back the chain, the plugin and the thread it was written with; 0 is
+    /// no plugin; the notes sit after the slots, each its own u64.
+    #[test]
+    fn busy_notes_round_trip() {
+        assert_eq!(busy_read(0), None);
+        for (chain, plugin, main) in [
+            (1, Some(0), false),
+            (1000, Some(7), true),
+            (1263, None, false),
+            (5, None, true),
+        ] {
+            assert_eq!(
+                busy_read(busy_mark(chain, plugin, main)),
+                Some(Running {
+                    chain,
+                    plugin,
+                    main
+                })
+            );
+            assert_ne!(busy_mark(chain, plugin, main), 0);
+        }
+        assert_eq!(shm_busy(0, false), SHM_BUSY_AT);
+        assert_eq!(shm_busy(0, true), SHM_BUSY_AT + 8);
+        assert_eq!(shm_busy(SHM_BUSY_CHAINS - 1, true) + 8, SHM_BYTES);
+        assert!(SHM_BUSY_AT.is_multiple_of(8));
     }
 
     #[test]

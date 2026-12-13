@@ -452,7 +452,6 @@ pub fn fpp_for(largest: u16, channels: usize, bytes: usize) -> u16 {
     (largest as usize).min(fit).max(1) as u16
 }
 
-/// A flow's latency (§6.5): the larger of the transmitter's and the receiver's minimum.
 /// A channel (other than silence, 0) twice in one flow: refused (bug run K1-7; D6 §7.7
 /// takes a flow page with a repeat as malformed, and every controller's reads failed).
 fn repeats(channels: &[u16]) -> bool {
@@ -462,6 +461,7 @@ fn repeats(channels: &[u16]) -> bool {
         .any(|(i, &c)| c != 0 && channels[..i].contains(&c))
 }
 
+/// A flow's latency (§6.5): the larger of the transmitter's and the receiver's minimum.
 pub fn flow_latency_ns(tx_latency_ns: u32, own_min_ns: u32) -> u32 {
     // At most the largest latency a device offers (40 ms): another device's TXT is not
     // trusted past it (bug run K2-6: past half the ring the sound was cleared before it

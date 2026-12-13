@@ -24,23 +24,60 @@ pub(super) fn write_text(s: &mut TcpStream, xml: &str) -> io::Result<()> {
 }
 
 /// Reads frames (unbuffered, so nothing beyond them is consumed) until one whose root
-/// element is `name`, or until `timeout`. Returns all frames read and the match. The
-/// socket's read timeout is cleared on every exit: on the plain path the socket goes on
-/// to be the session's control connection.
+/// element is `name`, or until `timeout` (or `end`) passes before the next frame starts.
+/// Returns all frames read and the match. Every frame must be in whole by `end`, the
+/// deadline of the whole exchange: else `TimedOut`. The socket's read timeout is cleared
+/// on every exit: on the plain path the socket goes on to be the session's control
+/// connection.
 pub(super) fn read_until(
     s: &mut TcpStream,
     name: &str,
     timeout: std::time::Duration,
+    end: std::time::Instant,
 ) -> io::Result<(Vec<crate::frame::Frame>, Option<crate::control::Element>)> {
-    let r = read_until_deadline(s, name, timeout);
+    let r = read_until_deadline(s, name, timeout, end);
     let reset = s.set_read_timeout(None);
     let r = r?;
     reset?;
     Ok(r)
 }
 
-/// How long a frame, once its first byte has arrived, may take to arrive whole.
+/// How long a frame, once its first byte has arrived, may go without another byte.
 const FRAME_COMPLETION: std::time::Duration = std::time::Duration::from_secs(5);
+/// The longest the plain-text start may take, all its frames together (and the transcript
+/// inside TLS its own as long): a peer trickling a byte every few seconds held a sender's
+/// session place for days, each byte starting a new wait (bug run 2026-12; as the TLS
+/// handshake's deadline).
+const PLAIN_START_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `s` read with each read given at most what is left until `end` (and at most
+/// [`FRAME_COMPLETION`]): a frame trickled in can't outlast the deadline.
+struct Until<'a> {
+    s: &'a mut TcpStream,
+    end: std::time::Instant,
+}
+
+impl Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let too_long = || {
+            io::Error::new(io::ErrorKind::TimedOut, "the plain-text start took too long")
+        };
+        let left = self.end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(too_long());
+        }
+        let wait = left.min(FRAME_COMPLETION);
+        self.s.set_read_timeout(Some(wait))?;
+        match Read::read(&mut *self.s, buf) {
+            // The wait the deadline cut short: the deadline's.
+            Err(e) if wait < FRAME_COMPLETION && crate::transport::is_poll_timeout(&e) => {
+                Err(too_long())
+            }
+            r => r,
+        }
+    }
+}
+
 /// Before negotiation the peer is unknown and its frames are all kept: each at most this
 /// long (control text, not pictures), and all together at most `PRE_TOTAL` (the default
 /// 64 MiB limit let a LAN host make a sender keep hundreds of MB).
@@ -51,8 +88,9 @@ fn read_until_deadline(
     s: &mut TcpStream,
     name: &str,
     timeout: std::time::Duration,
+    whole: std::time::Instant,
 ) -> io::Result<(Vec<crate::frame::Frame>, Option<crate::control::Element>)> {
-    let end = std::time::Instant::now() + timeout;
+    let end = (std::time::Instant::now() + timeout).min(whole);
     let mut got = Vec::new();
     let mut kept = 0usize;
     loop {
@@ -86,12 +124,15 @@ fn read_until_deadline(
             Err(e) if crate::transport::is_poll_timeout(&e) => return Ok((got, None)),
             Err(e) => return Err(e),
         }
-        s.set_read_timeout(Some(FRAME_COMPLETION))?;
         let limits = crate::frame::Limits {
             max_data_len: PRE_FRAME,
             ..Default::default()
         };
-        let f = crate::frame::read_frame(s, &limits)?.ok_or(io::ErrorKind::UnexpectedEof)?;
+        let mut r = Until {
+            s: &mut *s,
+            end: whole,
+        };
+        let f = crate::frame::read_frame(&mut r, &limits)?.ok_or(io::ErrorKind::UnexpectedEof)?;
         kept += f.ext.len() + f.payload.len();
         if kept > PRE_TOTAL {
             return Err(io::Error::new(
@@ -188,7 +229,13 @@ fn transcript(
         tls,
         &crate::ext::secure_hello_pair([&se, &sk, &sc, &sp], [&ge, &gk, &gc, &gp]),
     )?;
-    let (_, hello) = read_until(tls, "x_idn_secure_hello", std::time::Duration::from_secs(3))?;
+    let end = std::time::Instant::now() + PLAIN_START_DEADLINE;
+    let (_, hello) = read_until(
+        tls,
+        "x_idn_secure_hello",
+        std::time::Duration::from_secs(3),
+        end,
+    )?;
     match hello {
         Some(h)
             if crate::ext::check_secure_hello_ca(&h, (&se, &sk, &sc), (&ge, &gk, &gc))
@@ -215,7 +262,8 @@ pub fn negotiate_receiver(
     let ours = crate::control::parse_element(our_version)
         .ok_or_else(|| io::Error::other("bad version"))?;
     write_text(&mut s, our_version)?;
-    let (pre, peer) = read_until(&mut s, "ndi_version", std::time::Duration::from_secs(1))?;
+    let end = std::time::Instant::now() + PLAIN_START_DEADLINE;
+    let (pre, peer) = read_until(&mut s, "ndi_version", std::time::Duration::from_secs(1), end)?;
     let Some(creds) = peer.as_ref().and_then(|p| cfg.choose(&ours, p)) else {
         if cfg.requires() {
             return Err(refuse(&format!(
@@ -252,6 +300,7 @@ pub fn negotiate_receiver(
         &mut s,
         "x_idn_starttls_ok",
         std::time::Duration::from_secs(3),
+        end,
     )?;
     if ok.is_none() {
         return Err(refuse("the source did not answer x_idn_starttls"));
@@ -289,7 +338,8 @@ pub fn negotiate_sender(
     let ours = crate::control::parse_element(our_version)
         .ok_or_else(|| io::Error::other("bad version"))?;
     write_text(&mut s, our_version)?;
-    let (pre, peer) = read_until(&mut s, "ndi_version", std::time::Duration::from_secs(1))?;
+    let end = std::time::Instant::now() + PLAIN_START_DEADLINE;
+    let (pre, peer) = read_until(&mut s, "ndi_version", std::time::Duration::from_secs(1), end)?;
     let Some(creds) = peer.as_ref().and_then(|p| cfg.choose(&ours, p)) else {
         if cfg.requires() {
             // Hold the refused connection a while before closing (§E.8.5): NDI receivers
@@ -320,7 +370,12 @@ pub fn negotiate_sender(
             peer_fp: None,
         });
     };
-    let (_, start) = read_until(&mut s, "x_idn_starttls", std::time::Duration::from_secs(3))?;
+    let (_, start) = read_until(
+        &mut s,
+        "x_idn_starttls",
+        std::time::Duration::from_secs(3),
+        end,
+    )?;
     if start.is_none() {
         return Err(refuse(
             "the receiver offered encryption but did not start TLS",

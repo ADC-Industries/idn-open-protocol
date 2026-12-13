@@ -3,13 +3,13 @@
 //! panels' login rules over HTTPS.
 
 use crate::common;
-use common::free_port;
+use common::{event, free_port, join_request, poll, poll_every};
 
 use idn_common::testing::{TempDir, wait_for};
 use idn_open_protocol::discovery::DiscoveryServer;
 use idn_open_protocol::discovery::site::SiteAnnouncer;
 use idn_open_protocol::node::Node;
-use idn_open_protocol::trust::{Authority, AuthorityConfig, AuthorityEvent};
+use idn_authority::{Authority, AuthorityConfig, AuthorityEvent};
 use idn_open_protocol::xml::Element;
 use idn_site_manager::{SiteManagerPanel, set_password};
 use std::io::{Read, Write};
@@ -146,7 +146,7 @@ fn a_fresh_node_finds_the_site_and_is_managed_from_its_panel() {
         passphrase: None,
     })
     .unwrap();
-    let ds = DiscoveryServer::start(0, Some(authority.clone())).unwrap();
+    let ds = authority.discovery_server(0).unwrap();
     let ours = format!(":{}", ds.port());
     // Under a service name of this test's own (the Node below looks for it), so no real
     // IDN Node on this LAN finds this site and joins it.
@@ -183,8 +183,7 @@ fn a_fresh_node_finds_the_site_and_is_managed_from_its_panel() {
 
     // 1. It finds the site on mDNS and asks to join, its address not kept yet (it is
     // kept once the site approves this machine).
-    let end = Instant::now() + Duration::from_secs(15);
-    loop {
+    poll_every(Duration::from_secs(15), Duration::from_millis(200), || {
         let st = node.status().unwrap();
         if st.attr("trial_server").is_some_and(|s| s.ends_with(&ours)) {
             assert_eq!(
@@ -192,10 +191,10 @@ fn a_fresh_node_finds_the_site_and_is_managed_from_its_panel() {
                 Some(""),
                 "not kept before it is approved"
             );
-            break;
+            return Ok(());
         }
         if st.attr("server").is_some_and(|s| s.ends_with(&ours)) {
-            break;
+            return Ok(());
         }
         if let Some(s) = st
             .children_named("site")
@@ -204,47 +203,31 @@ fn a_fresh_node_finds_the_site_and_is_managed_from_its_panel() {
             node.request(Element::new("set").with_attr("server", s.attr("server").unwrap()))
                 .unwrap();
         }
-        assert!(
-            Instant::now() < end,
-            "the Node didn't find the site: {}",
-            st.to_xml()
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
+        Err(format!("the Node didn't find the site: {}", st.to_xml()))
+    });
     // ...asks to join, and is approved (as from the panel).
     authority.open_pairing(Duration::from_secs(60));
-    let end = Instant::now() + Duration::from_secs(15);
     let fp = node.enrollment().fingerprint();
-    let req = loop {
-        if let Some(AuthorityEvent::JoinRequested(r)) = authority.recv(Duration::from_millis(200))
-            && r.fingerprint == fp
-        {
-            break r;
-        }
-        assert!(Instant::now() < end, "no join request");
-    };
-    authority.approve(req.id).unwrap();
+    let req = join_request(&authority, &fp);
+    authority.approve(req.id, None).unwrap();
     confirm_code(&node);
     wait_for("the report from the Node", Duration::from_secs(15), || {
         authority.node_reports().iter().any(|r| r.fingerprint == fp)
     });
     // Approved and joined: its address kept now.
-    let end = Instant::now() + Duration::from_secs(10);
-    while !node
-        .status()
-        .unwrap()
-        .attr("server")
-        .is_some_and(|s| s.ends_with(&ours))
-    {
-        assert!(
-            Instant::now() < end,
-            "the site's address wasn't kept once approved"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_for(
+        "the site's address kept once approved",
+        Duration::from_secs(10),
+        || {
+            node.status()
+                .unwrap()
+                .attr("server")
+                .is_some_and(|s| s.ends_with(&ours))
+        },
+    );
 
     // 2. Settings from the Site Manager reach it.
-    let hash = idn_open_protocol::web::hash_password("stage123").unwrap();
+    let hash = idn_web::hash_password("stage123").unwrap();
     let r = authority
         .set_node(
             &fp,
@@ -266,30 +249,33 @@ fn a_fresh_node_finds_the_site_and_is_managed_from_its_panel() {
         st.child("video").and_then(|v| v.attr("encoding")),
         Some("cpu")
     );
-    let end = Instant::now() + Duration::from_secs(10);
-    while !authority
-        .node_reports()
-        .iter()
-        .any(|r| r.fingerprint == fp && r.report.attr("name") == Some("STAGE-LEFT"))
-    {
-        assert!(Instant::now() < end, "the report doesn't show the new name");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_for(
+        "the new name in the report",
+        Duration::from_secs(10),
+        || {
+            authority
+                .node_reports()
+                .iter()
+                .any(|r| r.fingerprint == fp && r.report.attr("name") == Some("STAGE-LEFT"))
+        },
+    );
 
     // 2b. Audio routes from the Site Manager (idn-routing.md §A.4): a receiver offered on
     // the machine gets a route the authority sends.
     let booth =
         idn_open_protocol::node::routing::AudioReceiver::register(&node, "Booth", 2, &[]).unwrap();
-    let end = Instant::now() + Duration::from_secs(10);
-    while !authority.node_reports().iter().any(|r| {
-        r.fingerprint == fp
-            && r.report
-                .children_named("audio_rx")
-                .any(|x| x.attr("name") == Some("Booth"))
-    }) {
-        assert!(Instant::now() < end, "the report doesn't show the receiver");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_for(
+        "the receiver in the report",
+        Duration::from_secs(10),
+        || {
+            authority.node_reports().iter().any(|r| {
+                r.fingerprint == fp
+                    && r.report
+                        .children_named("audio_rx")
+                        .any(|x| x.attr("name") == Some("Booth"))
+            })
+        },
+    );
     let r = authority
         .route_node(
             &fp,
@@ -312,8 +298,7 @@ fn a_fresh_node_finds_the_site_and_is_managed_from_its_panel() {
     // recalled: as saved again (the extra route cleared).
     type Routes = [(u16, String, u16)];
     let wait_report = |pred: &dyn Fn(&Routes) -> bool| {
-        let end = Instant::now() + Duration::from_secs(10);
-        loop {
+        poll(Duration::from_secs(10), || {
             let reports = authority.node_reports();
             let now = reports
                 .iter()
@@ -323,11 +308,11 @@ fn a_fresh_node_finds_the_site_and_is_managed_from_its_panel() {
             let v: Vec<(u16, String, u16)> =
                 now.into_iter().map(|(ch, (tx, t))| (ch, tx, t)).collect();
             if pred(&v) {
-                return reports;
+                Ok(reports)
+            } else {
+                Err(format!("the report: {v:?}"))
             }
-            assert!(Instant::now() < end, "the report: {v:?}");
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        })
     };
     let reports = wait_report(&|v| v.len() == 1);
     let saved = idn_site_manager::presets::snapshot(&reports);
@@ -370,31 +355,30 @@ fn a_fresh_node_finds_the_site_and_is_managed_from_its_panel() {
         .route_node(&fp, &changes, Duration::from_secs(5))
         .unwrap();
     assert_eq!(r.attr("ok"), Some("true"));
-    let end = Instant::now() + Duration::from_secs(5);
-    while !(booth.routes().len() == 1 && booth.routes()[0].ch == 0) {
-        assert!(Instant::now() < end, "not as saved: {:?}", booth.routes());
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    poll(Duration::from_secs(5), || {
+        let r = booth.routes();
+        if r.len() == 1 && r[0].ch == 0 {
+            Ok(())
+        } else {
+            Err(format!("not as saved: {r:?}"))
+        }
+    });
     assert_eq!(
         (booth.routes()[0].tx.as_str(), booth.routes()[0].tx_ch),
         ("FOH (Desk)", 3)
     );
 
     // 3. Its own LAN panel is on: the password logs in.
-    let end = Instant::now() + Duration::from_secs(5);
-    let (code, cookie, _) = loop {
-        if std::net::TcpStream::connect(("127.0.0.1", lan_port)).is_ok() {
-            break https(
-                lan_port,
-                "POST",
-                "/api/v1/login",
-                r#"{"password":"stage123"}"#,
-                None,
-            );
-        }
-        assert!(Instant::now() < end, "the LAN panel didn't start");
-        std::thread::sleep(Duration::from_millis(100));
-    };
+    wait_for("the LAN panel to start", Duration::from_secs(5), || {
+        std::net::TcpStream::connect(("127.0.0.1", lan_port)).is_ok()
+    });
+    let (code, cookie, _) = https(
+        lan_port,
+        "POST",
+        "/api/v1/login",
+        r#"{"password":"stage123"}"#,
+        None,
+    );
     assert_eq!(code, 200);
     let (code, _, body) = https(lan_port, "GET", "/api/v1/status", "", cookie.as_deref());
     assert_eq!(code, 200);
@@ -440,15 +424,14 @@ fn a_fresh_node_finds_the_site_and_is_managed_from_its_panel() {
     assert_ne!(code, 200);
     // The routing matrix: the receiver and its route in the status, a stereo pair routed
     // from the panel, a bad channel refused.
-    let end = Instant::now() + Duration::from_secs(10);
-    loop {
+    poll_every(Duration::from_secs(10), Duration::from_millis(200), || {
         let (_, _, body) = https(panel.port, "GET", "/api/v1/status", "", cookie.as_deref());
         if body.contains(r#""name":"Booth""#) && body.contains(r#""tx":"FOH (Desk)""#) {
-            break;
+            Ok(())
+        } else {
+            Err(format!("no routing data: {body}"))
         }
-        assert!(Instant::now() < end, "no routing data: {body}");
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    });
     let pair = format!(
         r#"{{"fingerprint":"{fp}","receiver":"Booth","changes":[{{"ch":0,"tx":"FOH (Desk)","tx_ch":6}},{{"ch":1,"tx":"FOH (Desk)","tx_ch":7}}]}}"#
     );
@@ -460,15 +443,14 @@ fn a_fresh_node_finds_the_site_and_is_managed_from_its_panel() {
         cookie.as_deref(),
     );
     assert_eq!(code, 200, "{body}");
-    let end = Instant::now() + Duration::from_secs(5);
-    while booth.routes().iter().map(|r| r.tx_ch).collect::<Vec<_>>() != [6, 7] {
-        assert!(
-            Instant::now() < end,
-            "the pair didn't arrive: {:?}",
-            booth.routes()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    poll(Duration::from_secs(5), || {
+        let r = booth.routes();
+        if r.iter().map(|r| r.tx_ch).collect::<Vec<_>>() == [6, 7] {
+            Ok(())
+        } else {
+            Err(format!("the pair didn't arrive: {r:?}"))
+        }
+    });
     let bad = format!(
         r#"{{"fingerprint":"{fp}","receiver":"Booth","changes":[{{"ch":300,"tx":"X (Y)","tx_ch":0}}]}}"#
     );
@@ -528,15 +510,14 @@ fn a_fresh_node_finds_the_site_and_is_managed_from_its_panel() {
     ));
     let (code, _, body) = https(panel.port, "POST", "/api/v1/route", &one, sam.as_deref());
     assert_eq!(code, 200, "the site still routes it: {body}");
-    let end = Instant::now() + Duration::from_secs(10);
-    loop {
+    poll_every(Duration::from_secs(10), Duration::from_millis(200), || {
         let (_, _, body) = https(panel.port, "GET", "/api/v1/status", "", cookie.as_deref());
         if body.contains(r#""locked":"true""#) {
-            break;
+            Ok(())
+        } else {
+            Err(format!("the lock isn't reported: {body}"))
         }
-        assert!(Instant::now() < end, "the lock isn't reported: {body}");
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    });
     let unlock = format!(r#"{{"fingerprint":"{fp}","site_lock":false}}"#);
     let (code, _, _) = https(
         panel.port,
@@ -622,7 +603,7 @@ fn a_fresh_node_finds_the_site_and_is_managed_from_its_panel() {
         None,
     );
     assert_eq!(code, 403, "no password any more");
-    node_tokens(&authority, panel.port, lan_port);
+    node_tokens(&authority, panel.port, lan_port, cookie.as_deref());
     site_certificates(&authority, &node, panel.port, lan_port);
 }
 
@@ -662,41 +643,29 @@ fn site_certificates(authority: &Authority, node: &Node, panel: u16, lan_port: u
     assert_eq!(c, 200, "{pem}");
     assert_eq!(pem, authority.ca_pem());
     let ca = authority.ca_der();
-    let end = Instant::now() + Duration::from_secs(10);
-    let leaf = loop {
-        match pinned(&ca, lan_port, "127.0.0.1") {
-            Ok(l) => break l,
-            Err(e) => assert!(Instant::now() < end, "the Node's LAN panel: {e}"),
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    };
+    let leaf = poll_every(Duration::from_secs(10), Duration::from_millis(200), || {
+        pinned(&ca, lan_port, "127.0.0.1").map_err(|e| format!("the Node's LAN panel: {e}"))
+    });
     assert_eq!(pinned(&ca, lan_port, "localhost").unwrap(), leaf);
     assert!(pinned(&ca, lan_port, "elsewhere.example").is_err());
 
     // A program's network port: the certificate from the Node.
-    let end = Instant::now() + Duration::from_secs(10);
-    while node.enrollment().lan_cert().is_none() {
-        assert!(
-            Instant::now() < end,
-            "the Node gave its programs no certificate"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_for(
+        "the Node to give its programs a certificate",
+        Duration::from_secs(10),
+        || node.enrollment().lan_cert().is_some(),
+    );
     assert_eq!(node.enrollment().lan_cert().unwrap().der, leaf);
     let dir = TempDir::new("program-port");
-    let (tls, _) = idn_open_protocol::web::lan::server_config(
-        &dir,
-        "Test",
-        idn_open_protocol::web::lan::process_membership(),
-    )
-    .unwrap();
+    let (tls, _) =
+        idn_web::lan::server_config(&dir, "Test", idn_web::lan::process_membership()).unwrap();
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    idn_open_protocol::web::serve(
+    idn_web::serve(
         l,
         Some(tls),
-        Arc::new(|_| idn_open_protocol::web::Response::text("200 OK", "ok")),
+        Arc::new(|_| idn_web::Response::text("200 OK", "ok")),
         stop.clone(),
     )
     .unwrap();
@@ -708,35 +677,21 @@ fn site_certificates(authority: &Authority, node: &Node, panel: u16, lan_port: u
 /// Site Manager for one; the Node checks it with the site's CA from its membership. A
 /// read-only one reads and is refused changes (in the Node's audit); one for another
 /// engine is refused; the user's tokens withdrawn by the Site Manager are refused.
-fn node_tokens(authority: &Authority, panel: u16, lan_port: u16) {
-    let (code, cookie, _) = https(
-        panel,
-        "POST",
-        "/api/v1/login",
-        r#"{"password":"volunteers1"}"#,
-        None,
-    );
-    // (The Site Manager's logins from this address may be blocked a minute by the wrong
-    // passwords above: then the token is signed here with the site's key, as it would.)
+fn node_tokens(authority: &Authority, panel: u16, lan_port: u16, cookie: Option<&str>) {
+    // Asked with the administrator's session from before the wrong passwords (a new login
+    // from this address is blocked a minute by them): the Site Manager's own token path,
+    // not one signed here (bug run 2026-12: that path was never taken).
     let ask = |engine: &str, scope: &str| -> String {
-        if code == 200 {
-            let (c, _, body) = https(
-                panel,
-                "POST",
-                "/api/v1/token",
-                &format!(r#"{{"aud":{{"engine":"{engine}"}},"scope":"{scope}","ttl_s":600}}"#),
-                cookie.as_deref(),
-            );
-            assert_eq!(c, 200, "{body}");
-            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
-            v["token"].as_str().unwrap().to_owned()
-        } else {
-            let scope = idn_open_protocol::trust::token::Scope::parse(scope).unwrap();
-            authority
-                .issue_token("admin", "admin", engine, "*", scope, 600)
-                .unwrap()
-                .0
-        }
+        let (c, _, body) = https(
+            panel,
+            "POST",
+            "/api/v1/token",
+            &format!(r#"{{"aud":{{"engine":"{engine}"}},"scope":"{scope}","ttl_s":600}}"#),
+            cookie,
+        );
+        assert_eq!(c, 200, "{body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        v["token"].as_str().unwrap().to_owned()
     };
     let read = ask("node", "read");
     let (c, _, body) = https_as(lan_port, "GET", "/api/v1/status", "", None, Some(&read));
@@ -767,15 +722,11 @@ fn node_tokens(authority: &Authority, panel: u16, lan_port: u16) {
             &later.to_string(),
         )
         .unwrap();
-    let end = Instant::now() + Duration::from_secs(5);
-    loop {
-        let (c, _, _) = https_as(lan_port, "GET", "/api/v1/status", "", None, Some(&read));
-        if c == 401 {
-            break;
-        }
-        assert!(Instant::now() < end, "a withdrawn token still taken");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    wait_for(
+        "the withdrawn token refused",
+        Duration::from_secs(5),
+        || https_as(lan_port, "GET", "/api/v1/status", "", None, Some(&read)).0 == 401,
+    );
 }
 
 /// idn-site-manager.md §SM.8 (G8): a Site Manager restored from a backup into an empty folder keeps the site:
@@ -788,7 +739,7 @@ fn a_restored_site_manager_keeps_its_machines() {
         passphrase: None,
     })
     .unwrap();
-    let ds = DiscoveryServer::start(0, Some(authority.clone())).unwrap();
+    let ds = authority.discovery_server(0).unwrap();
     let port = ds.port();
     let endpoint = sock("node-restore");
     let state = TempDir::new("node-restore");
@@ -814,16 +765,8 @@ fn a_restored_site_manager_keeps_its_machines() {
         .unwrap();
     authority.open_pairing(Duration::from_secs(60));
     let fp = node.enrollment().fingerprint();
-    let end = Instant::now() + Duration::from_secs(15);
-    let req = loop {
-        if let Some(AuthorityEvent::JoinRequested(r)) = authority.recv(Duration::from_millis(200))
-            && r.fingerprint == fp
-        {
-            break r;
-        }
-        assert!(Instant::now() < end, "no join request");
-    };
-    authority.approve(req.id).unwrap();
+    let req = join_request(&authority, &fp);
+    authority.approve(req.id, None).unwrap();
     confirm_code(&node);
     wait_for("the report from the Node", Duration::from_secs(15), || {
         authority.node_reports().iter().any(|r| r.fingerprint == fp)
@@ -853,18 +796,16 @@ fn a_restored_site_manager_keeps_its_machines() {
         restored.devices().iter().any(|d| d.fingerprint == fp),
         "the machine is known"
     );
-    let end = Instant::now() + Duration::from_secs(10);
-    let _ds2 = loop {
-        match DiscoveryServer::start(port, Some(restored.clone())) {
-            Ok(d) => break d,
-            Err(e) => assert!(Instant::now() < end, "the port again: {e}"),
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    };
+    let _ds2 = poll_every(Duration::from_secs(10), Duration::from_millis(200), || {
+        restored.discovery_server(port)
+            .map_err(|e| format!("the port again: {e}"))
+    });
     // The machine comes back by itself: no pairing window, no approval.
-    let end = Instant::now() + Duration::from_secs(60);
     let mut said = Instant::now();
-    while !restored.node_reports().iter().any(|r| r.fingerprint == fp) {
+    poll_every(Duration::from_secs(60), Duration::from_millis(200), || {
+        if restored.node_reports().iter().any(|r| r.fingerprint == fp) {
+            return Ok(());
+        }
         if said.elapsed() > Duration::from_secs(5) {
             said = Instant::now();
             let st = node.status().unwrap();
@@ -875,12 +816,8 @@ fn a_restored_site_manager_keeps_its_machines() {
                 st.child("trust").map(|t| t.to_xml()).unwrap_or_default()
             );
         }
-        assert!(
-            Instant::now() < end,
-            "the machine didn't come back to the restored Site Manager"
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
+        Err("the machine didn't come back to the restored Site Manager".to_owned())
+    });
 }
 
 /// A machine whose Node stops (SIGTERM, as a service stop does) counts as offline on its
@@ -894,7 +831,7 @@ fn a_stopped_node_goes_offline_on_its_site() {
         passphrase: None,
     })
     .unwrap();
-    let ds = DiscoveryServer::start(0, Some(authority.clone())).unwrap();
+    let ds = authority.discovery_server(0).unwrap();
     let endpoint = sock("node-stop");
     let state = TempDir::new("node-stop");
     let mut child = Command::new(env!("CARGO_BIN_EXE_idn-node"))
@@ -919,16 +856,8 @@ fn a_stopped_node_goes_offline_on_its_site() {
         .unwrap();
     authority.open_pairing(Duration::from_secs(60));
     let fp = node.enrollment().fingerprint();
-    let end = Instant::now() + Duration::from_secs(15);
-    let req = loop {
-        if let Some(AuthorityEvent::JoinRequested(r)) = authority.recv(Duration::from_millis(200))
-            && r.fingerprint == fp
-        {
-            break r;
-        }
-        assert!(Instant::now() < end, "no join request");
-    };
-    authority.approve(req.id).unwrap();
+    let req = join_request(&authority, &fp);
+    authority.approve(req.id, None).unwrap();
     confirm_code(&node);
     let online = |a: &Authority| a.devices().iter().any(|d| d.fingerprint == fp && d.online);
     wait_for("online", Duration::from_secs(15), || online(&authority));
@@ -942,13 +871,11 @@ fn a_stopped_node_goes_offline_on_its_site() {
             .success()
     );
     let _ = child.wait();
-    while online(&authority) {
-        assert!(
-            stopped.elapsed() < Duration::from_secs(20),
-            "still online 20 s after its Node stopped"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    // (20 s from the stop, the child's reaping included.)
+    let left = Duration::from_secs(20).saturating_sub(stopped.elapsed());
+    wait_for("offline within 20 s of its Node's stop", left, || {
+        !online(&authority)
+    });
     eprintln!(
         "offline {} ms after the stop",
         stopped.elapsed().as_millis()
@@ -967,7 +894,7 @@ fn leaving_the_site_forgets_it() {
         passphrase: None,
     })
     .unwrap();
-    let ds = DiscoveryServer::start(0, Some(authority.clone())).unwrap();
+    let ds = authority.discovery_server(0).unwrap();
     let endpoint = sock("node-leave");
     let state = TempDir::new("node-leave");
     let child = Command::new(env!("CARGO_BIN_EXE_idn-node"))
@@ -993,29 +920,17 @@ fn leaving_the_site_forgets_it() {
         .unwrap();
     authority.open_pairing(Duration::from_secs(60));
     let fp = node.enrollment().fingerprint();
-    let end = Instant::now() + Duration::from_secs(15);
-    let req = loop {
-        if let Some(AuthorityEvent::JoinRequested(r)) = authority.recv(Duration::from_millis(200))
-            && r.fingerprint == fp
-        {
-            break r;
-        }
-        assert!(Instant::now() < end, "no join request");
-    };
-    authority.approve(req.id).unwrap();
+    let req = join_request(&authority, &fp);
+    authority.approve(req.id, None).unwrap();
     confirm_code(&node);
-    let end = Instant::now() + Duration::from_secs(15);
-    loop {
+    poll(Duration::from_secs(15), || {
         let s = node.status().unwrap();
         if s.attr("state") == Some("enrolled") && s.attr("site_devices").is_some() {
-            break;
+            Ok(())
+        } else {
+            Err(format!("never in the site with its count: {s:?}"))
         }
-        assert!(
-            Instant::now() < end,
-            "never in the site with its count: {s:?}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    });
     // Check for updates now (§N.42): with no carrier, nothing to ask for; with one (the
     // application that installed IDN registered itself, idn-node.md §N.12), the site is
     // asked for its newest release, its answer shown.
@@ -1032,19 +947,18 @@ fn leaving_the_site_forgets_it() {
     };
     idn_node::update::set_carrier(state.path(), Some(&carrier)).unwrap();
     node.request(Element::new("update_check")).unwrap();
-    let end = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(AuthorityEvent::UpdateCheck { fingerprint, .. }) =
-            authority.recv(Duration::from_millis(200))
-            && fingerprint == fp
-        {
-            break;
-        }
-        assert!(Instant::now() < end, "no update check reached the site");
-    }
+    event(
+        &authority,
+        10,
+        "no update check reached the site",
+        |e| match e {
+            AuthorityEvent::UpdateCheck { fingerprint, .. } if fingerprint == fp => Some(()),
+            _ => None,
+        },
+    );
     // Settings go to a Node the site has a report from (its first comes just after it
     // joins: a fast build got here before it).
-    idn_common::testing::wait_for("the Node's first report", Duration::from_secs(10), || {
+    wait_for("the Node's first report", Duration::from_secs(10), || {
         authority.node_reports().iter().any(|r| r.fingerprint == fp)
     });
     authority
@@ -1106,22 +1020,24 @@ fn leaving_the_site_forgets_it() {
         )
         .unwrap();
     let ticket = r.attr("ticket").expect("a ticket").to_owned();
-    let end = Instant::now() + Duration::from_secs(10);
-    let kid = loop {
-        if let Some(AuthorityEvent::KeyRequested {
-            id,
-            client,
-            pin,
-            code_ok,
-            ..
-        }) = authority.recv(Duration::from_millis(200))
-            && client == "Presenter iPad"
-        {
-            assert!(pin && code_ok, "the site's own code, typed right");
-            break id;
-        }
-        assert!(Instant::now() < end, "no relayed pairing reached the site");
-    };
+    let kid = event(
+        &authority,
+        10,
+        "no relayed pairing reached the site",
+        |e| match e {
+            AuthorityEvent::KeyRequested {
+                id,
+                client,
+                pin,
+                code_ok,
+                ..
+            } if client == "Presenter iPad" => {
+                assert!(pin && code_ok, "the site's own code, typed right");
+                Some(id)
+            }
+            _ => None,
+        },
+    );
     let held = authority.key_requests();
     assert_eq!(held[0].pin.as_deref(), Some(code.as_str()));
     assert!(held[0].code_ok);
@@ -1142,17 +1058,16 @@ fn leaving_the_site_forgets_it() {
             },
         )
         .unwrap();
-    let end = Instant::now() + Duration::from_secs(10);
-    let got = loop {
+    let got = poll(Duration::from_secs(10), || {
         let a = node
             .request(Element::new("key_answer").with_attr("ticket", &ticket))
             .unwrap();
         if a.attr("waiting") != Some("true") {
-            break a;
+            Ok(a)
+        } else {
+            Err("no answer through the Node".to_owned())
         }
-        assert!(Instant::now() < end, "no answer through the Node");
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    });
     assert_eq!(
         (got.attr("approved"), got.attr("key_id"), got.attr("key")),
         (Some("true"), Some("abc123"), Some("idn1.x.y"))
@@ -1163,19 +1078,15 @@ fn leaving_the_site_forgets_it() {
     let s = node.status().unwrap();
     assert_eq!(s.attr("state"), Some("none"), "{s:?}");
     // The site was told: the machine left (not listed; it may join again).
-    let end = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(AuthorityEvent::Left { fingerprint, .. }) =
-            authority.recv(Duration::from_millis(200))
-            && fingerprint == fp
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < end,
-            "the site wasn't told the machine left"
-        );
-    }
+    event(
+        &authority,
+        10,
+        "the site wasn't told the machine left",
+        |e| match e {
+            AuthorityEvent::Left { fingerprint, .. } if fingerprint == fp => Some(()),
+            _ => None,
+        },
+    );
     assert!(
         !authority
             .devices()
@@ -1218,7 +1129,7 @@ impl TestSite {
             passphrase: None,
         })
         .unwrap();
-        let ds = DiscoveryServer::start(0, Some(authority.clone())).unwrap();
+        let ds = authority.discovery_server(0).unwrap();
         TestSite {
             _dir: dir,
             authority,
@@ -1236,51 +1147,38 @@ impl TestSite {
 
     /// Settings pushed to the machine once the site has it online again (just after it
     /// switched back, its new connection may not be there yet).
+    #[track_caller]
     fn push(&self, fp: &str, set: &[(&str, &str)]) -> Element {
-        let end = Instant::now() + Duration::from_secs(15);
-        loop {
-            match self.authority.set_node(fp, set, Duration::from_secs(5)) {
-                Ok(r) => return r,
-                Err(e) if Instant::now() < end => {
-                    let _ = e;
-                    std::thread::sleep(Duration::from_millis(200));
-                }
-                Err(e) => panic!("pushing {set:?}: {e}"),
-            }
-        }
+        poll_every(Duration::from_secs(15), Duration::from_millis(200), || {
+            self.authority
+                .set_node(fp, set, Duration::from_secs(5))
+                .map_err(|e| format!("pushing {set:?}: {e}"))
+        })
     }
 
     /// The Node asked to join: approved.
+    #[track_caller]
     fn approve(&self, fp: &str) {
         self.authority.open_pairing(Duration::from_secs(60));
-        let end = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(AuthorityEvent::JoinRequested(r)) =
-                self.authority.recv(Duration::from_millis(200))
-                && r.fingerprint == fp
-            {
-                self.authority.approve(r.id).unwrap();
-                return;
-            }
-            assert!(Instant::now() < end, "no join request");
-        }
+        let r = join_request(&self.authority, fp);
+        self.authority.approve(r.id, None).unwrap();
     }
 }
 
 /// The Node's status once in the site at `server` and connected.
+#[track_caller]
 fn in_site(node: &Node, server: &str) -> Element {
-    let end = Instant::now() + Duration::from_secs(20);
-    loop {
+    poll(Duration::from_secs(20), || {
         let s = node.status().unwrap();
         if s.attr("server") == Some(server)
             && s.attr("state") == Some("enrolled")
             && s.attr("connected") == Some("true")
         {
-            return s;
+            Ok(s)
+        } else {
+            Err(format!("never in the site at {server}: {s:?}"))
         }
-        assert!(Instant::now() < end, "never in the site at {server}: {s:?}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    })
 }
 
 fn remembered(node: &Node) -> Vec<Element> {
@@ -1344,8 +1242,7 @@ fn a_machine_remembers_its_sites() {
         Some("false"),
         "A's push left behind: {s:?}"
     );
-    let end = Instant::now() + Duration::from_secs(10);
-    loop {
+    poll(Duration::from_secs(10), || {
         let l = remembered(&node);
         if l.len() == 2
             && l.iter()
@@ -1353,16 +1250,15 @@ fn a_machine_remembers_its_sites() {
             && l.iter()
                 .any(|x| x.attr("id") == Some(b.id().as_str()) && x.attr("active") == Some("true"))
         {
-            break;
+            Ok(())
+        } else {
+            Err(format!(
+                "not both remembered (A {}, B {}): {l:?}",
+                a.id(),
+                b.id()
+            ))
         }
-        assert!(
-            Instant::now() < end,
-            "not both remembered (A {}, B {}): {l:?}",
-            a.id(),
-            b.id()
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    });
     // (The machine is still A's: it never left.)
     assert!(
         a.authority
@@ -1422,21 +1318,19 @@ fn a_machine_remembers_its_sites() {
     // (Tried: switched to by hand, it refuses the certificate.)
     node.request(Element::new("site_switch").with_attr("site", &a.id()))
         .unwrap();
-    let end = Instant::now() + Duration::from_secs(20);
-    loop {
+    poll_every(Duration::from_secs(20), Duration::from_millis(200), || {
         let l = remembered(&node);
         if l.iter()
             .any(|x| x.attr("id") == Some(a.id().as_str()) && x.attr("revoked") == Some("true"))
         {
-            break;
+            Ok(())
+        } else {
+            Err(format!(
+                "A not marked revoked: {l:?} {:?}",
+                node.status().unwrap().attrs
+            ))
         }
-        assert!(
-            Instant::now() < end,
-            "A not marked revoked: {l:?} {:?}",
-            node.status().unwrap().attrs
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    });
     assert!(
         node.request(Element::new("site_switch").with_attr("site", &a.id()))
             .is_err()
@@ -1524,15 +1418,12 @@ fn a_client_holds_the_auto_switch_and_reads_the_notices() {
     // A switch by hand: its notice, with the sites' ids.
     node.request(Element::new("site_switch").with_attr("site", &a.id()))
         .unwrap();
-    let end = Instant::now() + Duration::from_secs(10);
-    let n = loop {
+    let n = poll(Duration::from_secs(10), || {
         let (l, _, _) = node.notices_since(start).unwrap();
-        if let Some(n) = l.into_iter().find(|n| n.event == "site_switched") {
-            break n;
-        }
-        assert!(Instant::now() < end, "no site_switched notice");
-        std::thread::sleep(Duration::from_millis(100));
-    };
+        l.into_iter()
+            .find(|n| n.event == "site_switched")
+            .ok_or_else(|| "no site_switched notice".to_owned())
+    });
     assert!(n.seq > start);
     assert_eq!(n.fields["from"].as_str(), Some(b.id().as_str()));
     assert_eq!(n.fields["to"].as_str(), Some(a.id().as_str()));

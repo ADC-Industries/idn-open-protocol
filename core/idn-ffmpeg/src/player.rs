@@ -31,6 +31,7 @@ use crate::ffi::{
 };
 use ffmpeg_sys_next as ff;
 use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, PlanarFrame, Publisher};
+use idn_open_protocol::audio::pace::SiteRate;
 use idn_open_protocol::codec::{
     Codec, CodecOutput, CodedAudio, CodedPicture, EncoderConfig, EncoderFactory, VideoEncoder,
 };
@@ -46,9 +47,12 @@ use std::time::{Duration, Instant};
 mod convert;
 mod memory;
 mod passthrough;
+mod pick;
 pub use convert::*;
+use crate::Way;
 use memory::*;
 pub(crate) use passthrough::*;
+use pick::{Pick, fourcc_of};
 
 mod play_audio;
 mod play_control;
@@ -163,6 +167,9 @@ pub struct PlayerStatus {
     /// Times the decoder rested until a keyframe to keep up with the sound (a file with
     /// sound whose pictures came out over four frames late).
     pub caught_up: u64,
+    /// What its clock runs at: `"site"` (the site clock's rate, while this machine's is
+    /// usable) or `"own"` (this machine's).
+    pub paced_by: &'static str,
 }
 
 enum Cmd {
@@ -256,6 +263,7 @@ impl FilePlayer {
                 shifted: Duration::ZERO,
                 late_pictures: 0,
                 caught_up: 0,
+                paced_by: "own",
             }),
             stop: AtomicBool::new(false),
             #[cfg(feature = "gpu")]
@@ -350,8 +358,15 @@ struct Play {
     vdec: Option<FileDecoder>,
     /// The FFmpeg handle (its hardware device), to reopen the video decoder.
     ff: Arc<Ffmpeg>,
-    /// Choosing between the hardware and the software decoder by measured cost.
-    trial: Trial,
+    /// The video's codec as FFmpeg names it (`h264`), for the decoder's log lines.
+    vname: String,
+    /// Which decoder, the GPU's or software: the network decoders' measured choice,
+    /// started on what this machine measured before ([`Pick`]).
+    pick: Pick,
+    /// The way the choice moved to, taken at the next keyframe (a decoder starts at one).
+    want: Option<Way>,
+    /// The process's CPU at the last picture out of the decoder.
+    cpu_mark: Duration,
     /// Pictures decoded since the decoder was (re)opened.
     decoded: u32,
     /// Pictures decoded since the file started playing, whatever decoder: a switch of
@@ -359,15 +374,6 @@ struct Play {
     /// decided it: after the trial's switch back, the new decoder's first pictures pushed
     /// the whole input's clock back, sound and pictures gone for about 3 s, lab 451.)
     played: u64,
-    /// The decoder trial's window: pictures decoded and the clock's shift at its start;
-    /// the share hardware came late by.
-    window: (u32, Duration),
-    window_idle: bool,
-    late_once: bool,
-    hw_late: f64,
-    /// The process's CPU at the window's start, and hardware's per picture (ms).
-    window_cpu: Duration,
-    hw_cpu: f64,
     /// After a switch: the previous decoder, kept until its output reaches the switch
     /// keyframe's time, so the pictures before it (the leading pictures of an open GOP,
     /// which the new decoder skips) still come out. Lab item 62: ~5 frames were lost at
@@ -394,8 +400,10 @@ struct Play {
     /// What was last said about keeping pictures on the GPU.
     #[cfg(all(feature = "gpu", target_os = "linux"))]
     va_said: Option<bool>,
-    /// With the GPU chosen: downloads and conversions on helper threads.
-    downloads: Option<Downloads>,
+    /// With the GPU chosen: downloads and conversions on helper threads (the pool the
+    /// network decoders use too), by media time; a picture isn't handed over while an
+    /// earlier one is still on its way.
+    downloads: Option<play_video::PlayerDownloads>,
     resampler: Option<Resampler>,
     /// Decoded media by media time (µs), and compressed pictures waiting for theirs.
     queue: BTreeMap<(i64, u8), Item>,
@@ -408,8 +416,11 @@ struct Play {
     /// is AAC with its AudioSpecificConfig (§E.19.2).
     coded_audio: crate::coded::CodedByPts<CodedAudio>,
     aac_config: Option<Vec<u8>>,
-    /// The clock: media time `media0` (µs) is shown at `wall0`, once started.
-    wall0: Instant,
+    /// The clock: media time `media0` (µs) is shown at `wall0`, a time of `clock`, once
+    /// started. `clock` runs at the site clock's rate while this machine's is usable,
+    /// else at this machine's own ([`SiteRate`]): the file plays at the site's rate.
+    clock: SiteRate,
+    wall0: Duration,
     media0: i64,
     clock_started: bool,
     /// Looping: the file's times are continued, each pass offset by its duration, so
@@ -436,9 +447,6 @@ struct Play {
     stopped: bool,
     /// Resting to catch up with the sound ([`Play::picture_late`]).
     catch_up: Catch,
-    /// How late pictures came out in all, the clock pushed back for them or not: the
-    /// decoders' trials judge by it.
-    behind: Duration,
     /// This pass's pictures, and the last one; a file whose pass is one picture and no
     /// sound (a still) keeps it and sends it again each period, not decoded again.
     pass_pictures: usize,
@@ -456,44 +464,9 @@ enum Catch {
     Resting,
 }
 
-/// Hardware decoding of a big picture can be slower than software here: the picture
-/// has to come back from the GPU (a 4K download took 17 of 25 ms per frame), while
-/// software decoding with a few threads took 5 ms. The player watches the
-/// decoder it started with and, when its pictures come late (over 5% of the time), moves
-/// to the other one at a keyframe; if that comes late as much it moves back and stays.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Trial {
-    /// Measuring the first decoder (hardware when there is one).
-    First,
-    /// Switch to software at the next keyframe.
-    WantSoftware,
-    /// Measuring software, with hardware's lateness and CPU to beat (`Play::hw_late`, `hw_cpu`).
-    Software,
-    /// Switch back to hardware at the next keyframe.
-    WantHardware,
-    /// The choice remembered for this machine, watched: late in two windows running, it
-    /// is measured again (hardware VP9 4K60, remembered from an earlier
-    /// run, fell behind next to the switcher's GPU work and held the file to 3–7 fps).
-    Remembered,
-    /// Switch to hardware at the next keyframe, then measure it as at the start.
-    WantHardwareFirst,
-    Settled,
-}
-
+/// A decoder choice remembered for such files on this machine (`memory.rs`): `true`
+/// software.
 struct Remembered(bool);
-
-/// GPU pictures downloaded and converted ([`to_planar`]) on helper threads, a few at once,
-/// while the next ones decode ([`crate::DecoderChoice::Gpu`]). Results go into the
-/// queue by time; a picture isn't handed over while an earlier one is still on its way.
-struct Downloads {
-    jobs: std::sync::mpsc::Sender<(u64, Frame, i64, Option<CodedPicture>)>,
-    /// (generation, time, picture, seconds the helper spent on it).
-    done: std::sync::mpsc::Receiver<(u64, i64, io::Result<PlanarFrame>, f64)>,
-    /// Times of the pictures on their way.
-    pending: std::collections::BTreeSet<i64>,
-    /// Bumped by a seek or loop restart: results from before are dropped.
-    generation: u64,
-}
 
 impl Play {
     #[allow(clippy::too_many_arguments)]
@@ -525,37 +498,54 @@ impl Play {
             .as_ref()
             .map_or(ff::AVColorRange::AVCOL_RANGE_UNSPECIFIED, |s| s.color_range);
         let choice = cfg.decoder.unwrap_or_else(|| ff.decoding());
-        if choice == crate::DecoderChoice::Gpu && ff.hw_decode.is_none() {
-            idn_open_protocol::log::log(
-                "player: GPU decoding asked for, but no GPU decoder here; software decoding",
-            );
-        }
         let device = ff
             .hw_decode
             .as_deref()
             .filter(|_| choice != crate::DecoderChoice::Software);
+        let vname = vstream
+            .as_ref()
+            .map_or_else(|| "video".to_owned(), |s| codec_name(s.codec_id));
+        let what = crate::decoded_by(&vname);
+        // Automatic, with a GPU decoder: the way this machine measured before for such a
+        // file, if it remembers one (software, or not).
         let memory = vstream
             .as_ref()
-            .filter(|_| choice == crate::DecoderChoice::Auto && cfg.remember_decoder)
-            .and_then(|s| remembered(&decoder_key(s)));
-        let remembered = memory.is_some();
+            .filter(|_| {
+                choice == crate::DecoderChoice::Auto && cfg.remember_decoder && device.is_some()
+            })
+            .and_then(|s| Some((remembered(&decoder_key(s))?, decoder_key(s))));
+        let start_software = memory.as_ref().is_some_and(|m| m.0);
         let vdec = vstream.as_ref().and_then(|s| {
-            let device = match memory {
-                Some(software) if device.is_some() => {
-                    idn_open_protocol::log::log(&format!(
-                        "player: {} decoding for {}, as measured before on this machine",
-                        if software { "software" } else { "hardware" },
-                        decoder_key(s)
-                    ));
-                    device.filter(|_| !software)
-                }
-                _ => device,
-            };
-            FileDecoder::open(s, device)
+            FileDecoder::open(s, device.filter(|_| !start_software))
                 .or_else(|_| FileDecoder::open(s, None))
                 .map_err(|e| idn_open_protocol::log::log(&format!("player: video decoder: {e}")))
                 .ok()
         });
+        let on_gpu = vdec.as_ref().is_some_and(|d| d.uses_device());
+        // The choice, as the network decoders': the GPU first, measured against software
+        // when automatic; else fixed. (A remembered way is kept and watched.)
+        let pick = match &memory {
+            Some((software, key)) if *software || on_gpu => {
+                let way = if *software { Way::Software } else { Way::Gpu };
+                idn_open_protocol::log::log(&format!(
+                    "player: {vname} decoder: {way}, as measured before on this machine ({key})"
+                ));
+                Pick::remembered(way, what)
+            }
+            _ => {
+                if vdec.is_some() {
+                    idn_open_protocol::log::log(&format!(
+                        "player: {}",
+                        crate::line_opened(&vname, on_gpu, choice, ff.hw_decode.as_deref())
+                    ));
+                }
+                match (choice, on_gpu) {
+                    (crate::DecoderChoice::Auto, true) => Pick::measured(what),
+                    (_, true) => Pick::fixed(Way::Gpu, what),
+                    (_, false) => Pick::fixed(Way::Software, what),
+                }
+            }
+        };
         let adec = astream
             .as_ref()
             .and_then(|s| FileDecoder::open(s, None).ok());
@@ -571,7 +561,20 @@ impl Play {
         let paused = cfg.paused;
         // Download helpers whenever the GPU decodes, the automatic choice too (without
         // them its 4K60 pictures came 51% late and it moved to software decoding).
-        let gpu_downloads = device.is_some();
+        // (Helpers that won't start: downloaded on this thread, as without them.)
+        let downloads = match vstream.as_ref().filter(|_| device.is_some()) {
+            Some(_) => {
+                let what = format!("player: {vname} (GPU)");
+                play_video::start_downloads(rotation, range, what)
+                    .map_err(|e| {
+                        idn_open_protocol::log::log(&format!(
+                            "player: no download helpers ({e}); pictures downloaded here"
+                        ))
+                    })
+                    .ok()
+            }
+            None => None,
+        };
         let thin = cfg.picture_rate.and_then(Thin::new);
         Play {
             demux,
@@ -579,22 +582,12 @@ impl Play {
             astream,
             vdec,
             ff,
-            // Only the automatic choice measures and switches.
-            trial: if choice != crate::DecoderChoice::Auto {
-                Trial::Settled
-            } else if remembered {
-                Trial::Remembered
-            } else {
-                Trial::First
-            },
+            vname,
+            pick,
+            want: None,
+            cpu_mark: Duration::ZERO,
             decoded: 0,
             played: 0,
-            window: (0, Duration::ZERO),
-            window_idle: false,
-            late_once: false,
-            hw_late: 0.0,
-            window_cpu: Duration::ZERO,
-            hw_cpu: 0.0,
             retiring: None,
             parked_hw: None,
             adec,
@@ -610,7 +603,7 @@ impl Play {
             va: None,
             #[cfg(all(feature = "gpu", target_os = "linux"))]
             va_said: None,
-            downloads: gpu_downloads.then(|| Downloads::start(rotation, range)),
+            downloads,
             resampler: None,
             queue: BTreeMap::new(),
             coded: crate::coded::CodedByPts::new(32),
@@ -618,7 +611,8 @@ impl Play {
             late_run: 0,
             coded_audio: crate::coded::CodedByPts::new(64),
             aac_config,
-            wall0: Instant::now(),
+            clock: SiteRate::new(),
+            wall0: Duration::ZERO,
             media0: 0,
             clock_started: false,
             loop_offset: 0,
@@ -633,7 +627,6 @@ impl Play {
             grace_until: None,
             stopped: false,
             catch_up: Catch::No,
-            behind: Duration::ZERO,
             pass_pictures: 0,
             last_picture: None,
             still: None,
@@ -668,11 +661,14 @@ impl Play {
                 self.read_one()?;
             }
             if self.paused {
+                // The GPU's pictures reach the queue only from the download helpers: taken
+                // here too, or a player started paused never showed one (bug run 2026-12).
+                self.collect_downloads(None);
                 // Show the first picture when starting paused, or the one a seek moved to.
                 if (first_frame || self.show_next)
                     && let Some(k) = self.queue.keys().find(|k| k.1 == 0).copied()
                 {
-                    self.wall0 = Instant::now();
+                    self.wall0 = self.clock.elapsed();
                     self.media0 = k.0;
                     self.clock_started = true;
                     self.hand_over(k);
@@ -686,11 +682,7 @@ impl Play {
             }
             self.collect_downloads(None);
             let Some((&k, _)) = self.queue.iter().next() else {
-                if self
-                    .downloads
-                    .as_ref()
-                    .is_some_and(|d| !d.pending.is_empty())
-                {
+                if self.downloads.as_ref().is_some_and(|d| !d.is_empty()) {
                     self.collect_downloads(Some(Duration::from_millis(20)));
                     continue;
                 }
@@ -705,15 +697,15 @@ impl Play {
                 continue;
             };
             if first_frame {
-                self.wall0 = Instant::now();
+                self.wall0 = self.clock.elapsed();
                 self.media0 = k.0;
                 self.clock_started = true;
                 first_frame = false;
             }
-            let due = self.wall0 + Duration::from_micros((k.0 - self.media0).max(0) as u64);
-            let now = Instant::now();
-            if due > now {
-                std::thread::sleep((due - now).min(Duration::from_millis(20)));
+            let due = self.due_at(k.0);
+            let wait = self.clock.until(due);
+            if !wait.is_zero() {
+                std::thread::sleep(wait.min(Duration::from_millis(20)));
                 continue;
             }
             // An earlier picture still downloading goes first; sound goes at its time (held
@@ -729,7 +721,7 @@ impl Play {
             let period = self.vstream.as_ref().map_or(33_333, |s| {
                 1_000_000 * s.frame_rate.1.max(1) as i64 / s.frame_rate.0.max(1) as i64
             });
-            let now_media = self.media0 + self.wall0.elapsed().as_micros() as i64;
+            let now_media = self.now_media();
             if now_media - k.0 > 4 * period {
                 // With sound, the sound keeps time: a picture this late goes without its
                 // planes (the clock waiting for it left a gap as long in the sound) —
@@ -765,6 +757,17 @@ impl Play {
             self.hand_over(k);
         }
         Ok(())
+    }
+
+    /// The clock's time at which media time `t` (µs) is due.
+    fn due_at(&self, t: i64) -> Duration {
+        self.wall0 + Duration::from_micros((t - self.media0).max(0) as u64)
+    }
+
+    /// Media time now (µs), once the clock started: `media0` and the clock's time since
+    /// `wall0`.
+    fn now_media(&mut self) -> i64 {
+        self.media0 + self.clock.since(self.wall0).as_micros() as i64
     }
 
     fn read_one(&mut self) -> io::Result<()> {
@@ -894,6 +897,77 @@ mod tests {
         let shapes: Vec<_> = r.planes.iter().map(|p| (p.width, p.height)).collect();
         assert_eq!(shapes, [(21, 37), (11, 19), (11, 19)]);
         assert_eq!(r.planes[1], turn(&plane(19, 11), 1));
+        // With alpha (SHQ7: 4:2:2 and a full-size alpha plane): the alpha turns as luma
+        // does, the four planes kept (bug run 2026-12: three, every picture refused).
+        let pf = PlanarFrame {
+            layout: Fourcc::Shq7,
+            width: 37,
+            height: 20,
+            planes: Arc::new(vec![
+                plane(37, 20),
+                plane(19, 20),
+                plane(19, 20),
+                plane(37, 20),
+            ]),
+            timestamp: None,
+            timecode: None,
+            audio: None,
+            coded: None,
+        };
+        let r = rotated(pf, 90);
+        assert_eq!((r.layout, r.width, r.height), (Fourcc::Shq7, 20, 37));
+        assert_eq!(r.planes.len(), Fourcc::Shq7.plane_sizes(20, 37).len());
+        assert_eq!(r.planes[3], turn(&plane(37, 20), 1));
+        // 4:4:4 (SHQ4, SHQ9): every plane turns as luma does, the chroma kept full size
+        // (bug run 2026-12: halved as 4:2:2's).
+        for (layout, n) in [(Fourcc::Shq4, 3), (Fourcc::Shq9, 4)] {
+            let pf = PlanarFrame {
+                layout,
+                width: 37,
+                height: 20,
+                planes: Arc::new((0..n).map(|_| plane(37, 20)).collect()),
+                timestamp: None,
+                timecode: None,
+                audio: None,
+                coded: None,
+            };
+            let r = rotated(pf, 90);
+            assert_eq!(r.planes.len(), layout.plane_sizes(20, 37).len());
+            for (p, (w, h)) in r.planes.iter().zip(layout.plane_sizes(20, 37)) {
+                assert_eq!(*p, turn(&plane(37, 20), 1), "{layout:?}");
+                assert_eq!((p.width, p.height), (w, h), "{layout:?}");
+            }
+        }
+    }
+
+    /// A captured screen goes out opaque whatever its pixel format says: Windows gives
+    /// BGRA, which went out as SHQ7 with the desktop's fourth byte as alpha (owner
+    /// 2026-12-10). The same picture not from a screen keeps its alpha.
+    #[test]
+    fn a_screens_bgra_goes_out_opaque() {
+        let (w, h) = (8usize, 4usize);
+        let f = Frame::alloc(w, h, ff::AVPixelFormat::AV_PIX_FMT_BGRA).unwrap();
+        let (p, stride) = f.plane(0);
+        for y in 0..h {
+            for x in 0..w {
+                // SAFETY: the frame's own plane, `stride` × `h` bytes, 4 bytes a pixel.
+                unsafe {
+                    let px = p.add(y * stride + 4 * x);
+                    *px = 10;
+                    *px.add(1) = 200;
+                    *px.add(2) = 30;
+                    *px.add(3) = 7;
+                }
+            }
+        }
+        let (mut scaler, mut scaled) = (None, None);
+        let screen = screen_to_planar(FrameRef(f.0), &mut scaler, &mut scaled).unwrap();
+        assert_eq!(screen.layout, Fourcc::Shq2);
+        assert_eq!(screen.planes.len(), 3);
+        let other = to_planar(FrameRef(f.0), &mut scaler, &mut scaled, None).unwrap();
+        assert_eq!(other.layout, Fourcc::Shq7);
+        // The same picture apart from the alpha plane.
+        assert_eq!(screen.planes[..3], other.planes[..3]);
     }
 
     /// Above 1080p, 4:2:0 pictures go out 4:2:0 as NDI's senders send them, the same

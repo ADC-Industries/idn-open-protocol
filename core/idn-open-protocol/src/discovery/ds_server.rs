@@ -178,8 +178,6 @@ pub fn serve(listener: TcpListener) -> io::Result<()> {
 pub enum Trust {
     /// Nowhere: closed (devices fall back, §E.10.3).
     None,
-    /// To this site authority.
-    Authority(crate::trust::Authority),
     /// Handed on: the connection and its hello (as read, without the NUL), e.g. through
     /// the site link to the main site's authority (idn-remote.md X.12.2).
     Relay(Arc<dyn Fn(TcpStream, Vec<u8>) + Send + Sync>),
@@ -193,7 +191,9 @@ pub fn serve_with(
 ) -> io::Result<()> {
     use std::sync::atomic::Ordering;
     let state: Shared = Arc::default();
-    let clients: Arc<Mutex<BTreeMap<IpAddr, usize>>> = Arc::default();
+    // Counted by address as the web server counts them (IPv6 by its /64: one host has
+    // many addresses there).
+    let clients = crate::access::limits::ConnSlots::new(MAX_CONNECTIONS, MAX_PER_ADDRESS);
     // The connections open, so that stopping closes them too (a server stopped in a
     // process that goes on — a test, a restored Site Manager — would else keep serving
     // its sessions).
@@ -209,32 +209,9 @@ pub fn serve_with(
         // Notice peers that vanish without closing (sleep, power loss), so their sources
         // and devices are removed instead of listed forever.
         crate::transport::keepalive(&conn, Duration::from_secs(10));
-        // Counted by address as the web server counts them (IPv6 by its /64: one host
-        // has many addresses there).
-        let key = crate::web::limits::address_key(ip);
-        {
-            let mut c = clients.lock_ok();
-            let total: usize = c.values().sum();
-            let mine = c.entry(key).or_default();
-            if total >= MAX_CONNECTIONS || *mine >= MAX_PER_ADDRESS {
-                if *mine == 0 {
-                    c.remove(&key);
-                }
-                continue; // dropped: closed
-            }
-            *mine += 1;
-        }
-        let leave = {
-            let clients = clients.clone();
-            move || {
-                let mut c = clients.lock_ok();
-                if let Some(n) = c.get_mut(&key) {
-                    *n -= 1;
-                    if *n == 0 {
-                        c.remove(&key);
-                    }
-                }
-            }
+        // Over the caps: dropped (closed).
+        let Some(slot) = clients.take(ip) else {
+            continue;
         };
         next_conn += 1;
         let key = next_conn;
@@ -242,16 +219,16 @@ pub fn serve_with(
             open.lock_ok().insert(key, c);
         }
         let (state, trust, open2) = (state.clone(), trust.clone(), open.clone());
-        let leave2 = leave.clone();
         let spawned = std::thread::Builder::new().spawn(move || {
+            // Counted out as the thread ends.
+            let _slot = slot;
             let _ = handle(conn, state, trust);
             open2.lock_ok().remove(&key);
-            leave2();
         });
         if spawned.is_err() {
-            // Out of threads: refuse this client, keep serving the others.
+            // Out of threads: refuse this client, keep serving the others. (Its slot went
+            // with the thread that didn't start.)
             open.lock_ok().remove(&key);
-            leave();
             std::thread::sleep(Duration::from_millis(100));
         }
     }
@@ -279,7 +256,6 @@ fn handle(conn: TcpStream, state: Shared, trust: Trust) -> io::Result<()> {
     // is buffered. Without an authority, close: the device falls back (§E.10.3).
     if first.trim_start().starts_with("<idn_trust") {
         match trust {
-            Trust::Authority(a) => a.serve_hello(raw, &first),
             Trust::Relay(f) => f(raw, first.into_bytes()),
             Trust::None => {}
         }
@@ -527,7 +503,10 @@ fn receiver_protocol(
                     }
                     let xml = e.to_xml();
                     let is_monitor = e.name == "monitor_request";
-                    if let Some(a) = s.adverts.values_mut().find(|a| {
+                    // To every connection holding the id: a device that reconnected with
+                    // the same ids (§8.3.9) is on the newer one while the older, dead one
+                    // is not yet noticed gone (bug run 2026-12).
+                    for a in s.adverts.values_mut().filter(|a| {
                         a.subject == subject && a.items.iter().any(|x| id_of(x, subject) == target)
                     }) {
                         send_obf(&a.w, &xml);
@@ -552,8 +531,16 @@ fn receiver_protocol(
                 }
             }
         }
-    } else if let Some(a) = s.adverts.remove(&id) {
-        // Listeners of that type get the advertisements back in a removal (§8.3.8).
+    } else if let Some(mut a) = s.adverts.remove(&id) {
+        // Listeners of that type get the advertisements back in a removal (§8.3.8). Ids
+        // another connection still advertises (the device reconnected) stay listed.
+        let subj = a.subject;
+        a.items.retain(|x| {
+            let k = id_of(x, subj);
+            !s.adverts
+                .values()
+                .any(|o| o.subject == subj && o.items.iter().any(|y| id_of(y, subj) == k))
+        });
         if !a.items.is_empty() {
             let mut gone = Element::new(&format!("remove_{tag}s"));
             gone.children = a.items;
@@ -656,6 +643,45 @@ mod tests {
             total += n;
         }
         assert!(total < 20_000_000, "stalled finder got {total} bytes");
+    }
+
+    /// A device that reconnects with the same ids before its old connection is noticed
+    /// gone gets the requests for them, and they are not removed when the old one closes.
+    #[test]
+    fn a_reconnected_device_keeps_its_ids() {
+        use super::super::ds::{Role, Session};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || serve(l));
+        let t = Duration::from_secs(3);
+        let rid = || Element::new("receiver_id").with_text("RX1");
+        let advertise = || {
+            let mut a = Session::connect(addr, Subject::Receiver, Role::Advertiser, t).unwrap();
+            a.send(&Element::new("receiver").with_child(rid())).unwrap();
+            a
+        };
+        let mut listener = Session::connect(addr, Subject::Receiver, Role::Listener, t).unwrap();
+        let old = advertise();
+        std::thread::sleep(Duration::from_millis(200));
+        let mut new = advertise();
+        std::thread::sleep(Duration::from_millis(200));
+        listener
+            .send(&Element::new("control_receiver").with_child(rid()))
+            .unwrap();
+        new.set_timeout(Some(t)).unwrap();
+        let got = new.recv().expect("the newer connection gets the request");
+        assert!(got.unwrap().iter().any(|e| e.name == "control_receiver"));
+        drop(old);
+        listener
+            .set_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let heard: Vec<Element> = std::iter::from_fn(|| listener.recv().ok().flatten())
+            .flatten()
+            .collect();
+        assert!(
+            !heard.iter().any(|m| m.name == "remove_receivers"),
+            "still advertised on the newer connection"
+        );
     }
 
     #[test]

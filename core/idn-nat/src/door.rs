@@ -2,8 +2,9 @@
 //! ([`SharedUdp`]: QUIC, STUN answers, punching), one QUIC endpoint, and services told
 //! apart by ALPN, each with its own certificate and its own check of the client's.
 //!
-//! A service is added with [`Door::add`]: its ALPNs, a function giving its TLS pieces for
-//! each connection (a certificate resolver, and a client-certificate verifier or none), and
+//! A service is added with [`Door::add`]: its ALPNs, a function giving its TLS pieces (a
+//! certificate resolver, and a client-certificate verifier or none: asked for each
+//! connection, or once and again after each change the service tells, [`TlsChanges`]), and
 //! the QUIC limits it wants once the connection is known to be its own. Connections whose
 //! handshake finished arrive on the receiver [`Door::add`] returns.
 //!
@@ -19,6 +20,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -65,10 +67,40 @@ pub struct Limits {
 pub struct Service {
     /// For logs ("machine link", "voice"...).
     pub name: &'static str,
-    /// Its TLS, asked for each connection (a changed certificate counts from the next).
+    /// Its TLS (a changed certificate counts from the next connection): asked for each
+    /// connection, or, with [`tls_changes`](Self::tls_changes), once and kept until a change
+    /// is told.
     pub tls: Box<dyn Fn() -> io::Result<ServiceTls> + Send + Sync>,
+    /// How the service tells the door its TLS changed; `None`: `tls` asked for each
+    /// connection. With one, every change to what `tls` gives must be told
+    /// ([`TlsChanges::changed`]) once it is made; and what it gives is shared by the
+    /// connections until the next (no piece may hold one connection's state).
+    pub tls_changes: Option<TlsChanges>,
     /// Its limits, asked once the connection is its own.
     pub limits: Box<dyn Fn() -> Limits + Send + Sync>,
+}
+
+/// A service's TLS changes, told to the door (see [`Service::tls_changes`]); clones are the
+/// same signal.
+#[derive(Debug, Clone, Default)]
+pub struct TlsChanges(Arc<AtomicU64>);
+
+impl TlsChanges {
+    /// A signal no change was told on yet.
+    pub fn new() -> TlsChanges {
+        TlsChanges::default()
+    }
+
+    /// The service's TLS changed: asked again for the next connection. Call once the change
+    /// is made (what `tls` gives from now on is the new), never before.
+    pub fn changed(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The changes told so far.
+    fn count(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 /// The door's own settings.
@@ -126,10 +158,10 @@ pub struct Arrival {
 
 /// One connection counted against the door's limits (see [`Arrival::counted`]): the
 /// shared per-address counter's slot (an IPv6 address counted by its /64).
-pub type Counted = idn_open_protocol::web::limits::ConnSlot;
+pub type Counted = idn_web::limits::ConnSlot;
 
 /// What one address is counted as (the shared rule).
-pub use idn_open_protocol::web::limits::address_key;
+pub use idn_web::limits::address_key;
 
 struct Entry {
     service: Arc<Service>,
@@ -142,12 +174,30 @@ pub struct Door {
     socket: Arc<SharedUdp>,
     services: Arc<Mutex<Vec<Entry>>>,
     limits: DoorLimits,
-    /// The last QUIC config made: its retry-token key stays for the door's life.
+    /// The last QUIC config made (its retry-token key stays for the door's life), and the
+    /// services' TLS kept.
     base: Base,
 }
 
-/// The door's QUIC config as last made (`None` before the first service).
-type Base = Arc<Mutex<Option<quinn::ServerConfig>>>;
+/// What the door keeps from one connection's config to the next.
+#[derive(Default)]
+struct Made {
+    /// The QUIC config as last made (`None` before the first service).
+    quic: Option<quinn::ServerConfig>,
+    /// The TLS of the services that tell their changes, as last asked.
+    tls: Vec<KeptTls>,
+}
+
+/// One service's TLS, kept while its count of changes stays at `count`.
+struct KeptTls {
+    /// The service (held: while kept, no other can be at its address).
+    service: Arc<Service>,
+    /// Its count of changes read before its TLS was asked.
+    count: u64,
+    tls: Arc<ServiceTls>,
+}
+
+type Base = Arc<Mutex<Made>>;
 
 impl Door {
     /// Opens the door on UDP `addr` (`[::]:port` takes IPv4 too where the system allows).
@@ -272,8 +322,7 @@ async fn accepting(
     l: DoorLimits,
     base: Base,
 ) {
-    let busy =
-        idn_open_protocol::web::limits::ConnSlots::new(l.handshakes, l.handshakes_per_address);
+    let busy = idn_web::limits::ConnSlots::new(l.handshakes, l.handshakes_per_address);
     while let Some(incoming) = ep.accept().await {
         if !incoming.remote_address_validated() && incoming.may_retry() {
             let _ = incoming.retry();
@@ -350,8 +399,96 @@ async fn accepting(
 /// Each service's index among the entries, and the ALPNs it offered.
 type Offered = Vec<(usize, Vec<Vec<u8>>)>;
 
+/// Each live service's TLS for one connection, in the entries' order, with its index among
+/// them; a service whose TLS fails is left out (logged) and asked again at the next.
+///
+/// A service that tells its changes ([`Service::tls_changes`]) is asked once and its TLS
+/// kept until its count of changes moves; one that tells none is asked every time. The
+/// count is read before the asking: a change told after that read moves the count past the
+/// one kept with what was asked, so the next connection asks again.
+fn services_tls(
+    entries: &[(Arc<Service>, mpsc::Sender<Arrival>)],
+    base: &Base,
+) -> Vec<(usize, Arc<ServiceTls>)> {
+    /// One service's TLS: kept, or to be asked (with its count read, if it tells changes).
+    enum Got {
+        Kept(Arc<ServiceTls>),
+        Ask(Option<u64>),
+    }
+    let got: Vec<Got> = {
+        let mut made = base.lock_ok();
+        // Services gone or replaced: let go.
+        made.tls
+            .retain(|k| entries.iter().any(|(s, _)| Arc::ptr_eq(s, &k.service)));
+        entries
+            .iter()
+            .map(|(s, _)| {
+                let Some(changes) = &s.tls_changes else {
+                    return Got::Ask(None);
+                };
+                let now = changes.count();
+                match made
+                    .tls
+                    .iter()
+                    .find(|k| Arc::ptr_eq(&k.service, s) && k.count == now)
+                {
+                    Some(k) => Got::Kept(k.tls.clone()),
+                    None => Got::Ask(Some(now)),
+                }
+            })
+            .collect()
+    };
+    // (Asked with the lock let go: a service's function may take its own locks.)
+    let mut out = Vec::new();
+    let mut asked = Vec::new();
+    for (i, ((s, _), g)) in entries.iter().zip(got).enumerate() {
+        let t = match g {
+            Got::Kept(t) => t,
+            Got::Ask(count) => match (s.tls)() {
+                Ok(t) => {
+                    let t = Arc::new(t);
+                    if let Some(count) = count {
+                        asked.push((s.clone(), count, t.clone()));
+                    }
+                    t
+                }
+                Err(e) => {
+                    idn_common::log::log(&format!("door: {}: {e}", s.name));
+                    continue;
+                }
+            },
+        };
+        out.push((i, t));
+    }
+    if !asked.is_empty() {
+        let mut made = base.lock_ok();
+        for (service, count, tls) in asked {
+            match made
+                .tls
+                .iter_mut()
+                .find(|k| Arc::ptr_eq(&k.service, &service))
+            {
+                // (Kept meanwhile at a later count, by a connection asking at the same time.)
+                Some(k) if k.count > count => {}
+                Some(k) => {
+                    k.count = count;
+                    k.tls = tls;
+                }
+                None => made.tls.push(KeptTls {
+                    service,
+                    count,
+                    tls,
+                }),
+            }
+        }
+    }
+    out
+}
+
 /// One connection's QUIC config: every live service's TLS behind one resolver and one
-/// verifier that follow the ALPN the client chose; and which service offered which ALPNs.
+/// verifier that follow the ALPN the client chose (their choice in a cell of this
+/// connection's own: the rustls config is made for each connection, from the TLS kept);
+/// and which service offered which ALPNs.
 fn server_config(
     entries: &[(Arc<Service>, mpsc::Sender<Arrival>)],
     l: &DoorLimits,
@@ -359,14 +496,9 @@ fn server_config(
 ) -> io::Result<(quinn::ServerConfig, Offered)> {
     let mut tls_each = Vec::new();
     let mut offered = Vec::new();
-    for (i, (s, _)) in entries.iter().enumerate() {
-        match (s.tls)() {
-            Ok(t) => {
-                offered.push((i, t.alpns.clone()));
-                tls_each.push(t);
-            }
-            Err(e) => idn_common::log::log(&format!("door: {}: {e}", s.name)),
-        }
+    for (i, t) in services_tls(entries, base) {
+        offered.push((i, t.alpns.clone()));
+        tls_each.push(t);
     }
     if tls_each.is_empty() {
         return Err(io::Error::other("no service open"));
@@ -398,7 +530,7 @@ fn server_config(
     // One retry-token key for the door's life: a token handed out under one config
     // must still check under the next.
     let mut kept = base.lock_ok();
-    let mut c = match kept.as_ref() {
+    let mut c = match kept.quic.as_ref() {
         Some(b) => {
             let mut c = b.clone();
             c.crypto = crypto;
@@ -418,7 +550,7 @@ fn server_config(
     t.datagram_send_buffer_size(l.datagram_buffer);
     c.transport_config(Arc::new(t));
     c.migration(true);
-    *kept = Some(c.clone());
+    kept.quic = Some(c.clone());
     Ok((c, offered))
 }
 
@@ -426,7 +558,7 @@ fn server_config(
 /// (the same service rustls takes the ALPN of: the list is in service order).
 #[derive(Debug)]
 struct Certs {
-    each: Arc<Vec<ServiceTls>>,
+    each: Arc<Vec<Arc<ServiceTls>>>,
     chosen: Arc<Mutex<Option<usize>>>,
 }
 
@@ -459,7 +591,7 @@ impl ResolvesServerCert for Certs {
 /// The client check of the service chosen; none for a service that asks none.
 #[derive(Debug)]
 struct Clients {
-    each: Arc<Vec<ServiceTls>>,
+    each: Arc<Vec<Arc<ServiceTls>>>,
     chosen: Arc<Mutex<Option<usize>>>,
 }
 
@@ -550,8 +682,7 @@ mod tests {
             handshakes_per_address: 2,
             ..Default::default()
         };
-        let busy =
-            idn_open_protocol::web::limits::ConnSlots::new(l.handshakes, l.handshakes_per_address);
+        let busy = idn_web::limits::ConnSlots::new(l.handshakes, l.handshakes_per_address);
         let x: IpAddr = "2001:db8::1".parse().unwrap();
         let y: IpAddr = "2001:db8::2".parse().unwrap();
         let a = busy.take(x).unwrap();
@@ -562,5 +693,188 @@ mod tests {
         assert!(busy.take("192.0.2.2".parse().unwrap()).is_none(), "full");
         drop(a);
         assert!(busy.take("192.0.2.2".parse().unwrap()).is_some());
+    }
+
+    #[derive(Debug)]
+    struct NoCert;
+
+    impl ResolvesServerCert for NoCert {
+        fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            None
+        }
+    }
+
+    /// A service whose TLS offers the one ALPN `name-N`, N the times it was asked (`asked`).
+    fn service(
+        name: &'static str,
+        changes: Option<TlsChanges>,
+        asked: &Arc<AtomicU64>,
+    ) -> Arc<Service> {
+        let asked = asked.clone();
+        Arc::new(Service {
+            name,
+            tls: Box::new(move || {
+                let n = asked.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(ServiceTls {
+                    alpns: vec![format!("{name}-{n}").into_bytes()],
+                    certs: Arc::new(NoCert),
+                    clients: None,
+                })
+            }),
+            tls_changes: changes,
+            limits: Box::new(|| DoorLimits::default().start),
+        })
+    }
+
+    fn entries(services: &[&Arc<Service>]) -> Vec<(Arc<Service>, mpsc::Sender<Arrival>)> {
+        services
+            .iter()
+            .map(|s| ((*s).clone(), mpsc::channel(1).0))
+            .collect()
+    }
+
+    /// One connection's config made: the ALPNs offered, in order.
+    fn connect(entries: &[(Arc<Service>, mpsc::Sender<Arrival>)], base: &Base) -> Vec<String> {
+        let (_, offered) = server_config(entries, &DoorLimits::default(), base).unwrap();
+        offered
+            .into_iter()
+            .flat_map(|(_, a)| a)
+            .map(|a| String::from_utf8(a).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_service_telling_its_changes_is_asked_once_for_many_connections() {
+        let base = Base::default();
+        let asked = Arc::default();
+        let link = service("link", Some(TlsChanges::new()), &asked);
+        let e = entries(&[&link]);
+        for _ in 0..64 {
+            assert_eq!(connect(&e, &base), ["link-1"]);
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_change_told_counts_from_the_next_connection() {
+        let base = Base::default();
+        let asked = Arc::default();
+        let changes = TlsChanges::new();
+        let link = service("link", Some(changes.clone()), &asked);
+        let e = entries(&[&link]);
+        assert_eq!(connect(&e, &base), ["link-1"]);
+        changes.changed();
+        assert_eq!(connect(&e, &base), ["link-2"]);
+        assert_eq!(connect(&e, &base), ["link-2"]);
+        changes.changed();
+        changes.changed();
+        assert_eq!(connect(&e, &base), ["link-3"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_change_told_while_asked_is_asked_again() {
+        let base = Base::default();
+        let asked = Arc::new(AtomicU64::new(0));
+        let changes = TlsChanges::new();
+        // Its first asking tells a change: one made after the count was read.
+        let link = {
+            let (asked, told) = (asked.clone(), changes.clone());
+            Arc::new(Service {
+                name: "link",
+                tls: Box::new(move || {
+                    let n = asked.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        told.changed();
+                    }
+                    Ok(ServiceTls {
+                        alpns: vec![format!("link-{n}").into_bytes()],
+                        certs: Arc::new(NoCert),
+                        clients: None,
+                    })
+                }),
+                tls_changes: Some(changes.clone()),
+                limits: Box::new(|| DoorLimits::default().start),
+            })
+        };
+        let e = entries(&[&link]);
+        assert_eq!(connect(&e, &base), ["link-1"]);
+        assert_eq!(connect(&e, &base), ["link-2"]);
+        assert_eq!(connect(&e, &base), ["link-2"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_service_telling_no_changes_is_asked_for_each_connection() {
+        let base = Base::default();
+        let (asked, kept_asked) = (Arc::default(), Arc::default());
+        let voice = service("voice", None, &asked);
+        let link = service("link", Some(TlsChanges::new()), &kept_asked);
+        let e = entries(&[&voice, &link]);
+        assert_eq!(connect(&e, &base), ["voice-1", "link-1"]);
+        assert_eq!(connect(&e, &base), ["voice-2", "link-1"]);
+        assert_eq!(connect(&e, &base), ["voice-3", "link-1"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert_eq!(kept_asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_failed_asking_is_not_kept() {
+        let base = Base::default();
+        let asked = Arc::new(AtomicU64::new(0));
+        let link = {
+            let asked = asked.clone();
+            Arc::new(Service {
+                name: "link",
+                tls: Box::new(move || {
+                    let n = asked.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        return Err(io::Error::other("not yet"));
+                    }
+                    Ok(ServiceTls {
+                        alpns: vec![format!("link-{n}").into_bytes()],
+                        certs: Arc::new(NoCert),
+                        clients: None,
+                    })
+                }),
+                tls_changes: Some(TlsChanges::new()),
+                limits: Box::new(|| DoorLimits::default().start),
+            })
+        };
+        let e = entries(&[&link]);
+        assert!(server_config(&e, &DoorLimits::default(), &base).is_err());
+        assert_eq!(connect(&e, &base), ["link-2"]);
+        assert_eq!(connect(&e, &base), ["link-2"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn services_added_replaced_and_removed_count_at_once() {
+        let base = Base::default();
+        let (a_asked, b_asked, a2_asked) = (Arc::default(), Arc::default(), Arc::default());
+        let a = service("a", Some(TlsChanges::new()), &a_asked);
+        let b = service("b", Some(TlsChanges::new()), &b_asked);
+        assert_eq!(connect(&entries(&[&a]), &base), ["a-1"]);
+        // Added: asked, in the services' order; the one kept stays kept.
+        assert_eq!(connect(&entries(&[&a, &b]), &base), ["a-1", "b-1"]);
+        assert_eq!(connect(&entries(&[&a, &b]), &base), ["a-1", "b-1"]);
+        // Replaced (the same name, a new service): the new one asked, the old let go.
+        let a2 = service("a", Some(TlsChanges::new()), &a2_asked);
+        assert_eq!(connect(&entries(&[&b, &a2]), &base), ["b-1", "a-1"]);
+        assert_eq!(a2_asked.load(Ordering::SeqCst), 1);
+        assert!(
+            !base
+                .lock_ok()
+                .tls
+                .iter()
+                .any(|k| Arc::ptr_eq(&k.service, &a))
+        );
+        // Removed: let go, and asked again if it comes back.
+        assert_eq!(connect(&entries(&[&a2]), &base), ["a-1"]);
+        assert_eq!(base.lock_ok().tls.len(), 1);
+        assert_eq!(connect(&entries(&[&a2, &b]), &base), ["a-1", "b-2"]);
+        assert_eq!(a_asked.load(Ordering::SeqCst), 1);
+        assert_eq!(b_asked.load(Ordering::SeqCst), 2);
+        assert_eq!(a2_asked.load(Ordering::SeqCst), 1);
     }
 }

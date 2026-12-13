@@ -15,7 +15,10 @@
 //!
 //! A token lives 12 hours at most. A user's tokens issued before their "not before"
 //! (the site option `tokens.not_before.<id>`, [`not_before_key`]) are refused: removing a
-//! user, or changing their role or password, ends their tokens at once.
+//! user, or changing their role or password, ends their tokens at once. One token is
+//! revoked on its own by its id: the site option `tokens.revoked.<jti>` ([`revoked_key`]),
+//! its value the token's expiry. Both are checked by [`verify`] itself, and by
+//! [`withdrawn`] for claims taken earlier.
 
 use super::options::SiteOptions;
 use super::pki::KeyFile;
@@ -56,6 +59,9 @@ pub fn engine_ok(engine: &str) -> bool {
 }
 /// The site option prefix of the users' "not before" times (`tokens.not_before.<id>`).
 pub const NOT_BEFORE_PREFIX: &str = "tokens.not_before.";
+/// The site option prefix of the tokens revoked one by one (`tokens.revoked.<jti>`, the
+/// value the token's expiry in Unix seconds).
+pub const REVOKED_PREFIX: &str = "tokens.revoked.";
 /// The most a token may be (claims of a few hundred bytes): longer is refused unread.
 const MAX_LEN: usize = 4096;
 
@@ -198,12 +204,13 @@ pub enum TokenError {
     Expired,
     /// Living longer than 12 hours.
     TooLong,
-    /// Issued before the user's "not before" (removed, or their role or password changed).
+    /// Issued before the user's "not before" (removed, or their role or password changed),
+    /// or revoked on its own (its id marked, [`revoked_key`]).
     Revoked,
     /// This machine isn't in a site (no CA to check with).
     NoSite,
     /// For any machine of the site (`aud.machine` `*`) where a token for this machine
-    /// alone is required ([`crate::web::TokenCheck::pinned`]).
+    /// alone is required (`idn_web::TokenCheckBuilder::pinned`).
     NotPinned,
 }
 
@@ -219,7 +226,9 @@ impl fmt::Display for TokenError {
             TokenError::NotYet => "the token isn't valid yet (check the clocks)",
             TokenError::Expired => "the token expired",
             TokenError::TooLong => "the token lives longer than 12 hours",
-            TokenError::Revoked => "the token was withdrawn (the user changed or was removed)",
+            TokenError::Revoked => {
+                "the token was withdrawn (revoked, or the user changed or was removed)"
+            }
             TokenError::NoSite => "this machine isn't in a site: no tokens",
             TokenError::NotPinned => {
                 "the token is for any machine of the site; this one takes only its own"
@@ -359,12 +368,16 @@ fn signed_bytes(claims: &[u8]) -> Vec<u8> {
 }
 
 /// Signs `claims` with the site CA's key `key` (here, or held by another process): the
-/// token. Refused for claims living longer than 12 hours.
+/// token. Refused for claims living longer than [`Claims::max_life`].
 pub fn sign(claims: &Claims, key: &KeyFile) -> io::Result<String> {
     if claims.exp <= claims.iat || claims.exp - claims.iat > claims.max_life() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "a token lives 1 s to 12 hours",
+            if claims.key {
+                "a named API key lives 1 s to 10 years"
+            } else {
+                "a token lives 1 s to 12 hours"
+            },
         ));
     }
     let body = claims.to_json().to_string().into_bytes();
@@ -426,12 +439,16 @@ pub struct Expect<'a> {
 }
 
 /// Checks `token`: the site's signature, the version, the site, the engine, the machine
-/// (this one or `*`), the time (with [`SKEW`] either way) and the life; then the user's
-/// "not before" from `not_before` (given the user). Its claims, or why not.
+/// (this one or `*`), the time (with [`SKEW`] either way) and the life; then whether the
+/// site's options `site_options` (as resolved for `want.machine`) withdraw it
+/// ([`withdrawn`]: the user's "not before", or its id revoked). Its claims, or why not.
+///
+/// The options are taken whole, not a check of the caller's: every place that takes a
+/// token checks both withdrawals, and none can leave one out.
 pub fn verify(
     token: &str,
     want: &Expect,
-    not_before: impl Fn(&str) -> Option<u64>,
+    site_options: &SiteOptions,
 ) -> Result<Claims, TokenError> {
     let (body, sig) = split(token.trim())?;
     let key = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, want.ca_public);
@@ -457,10 +474,53 @@ pub fn verify(
     if c.exp + SKEW < want.now {
         return Err(TokenError::Expired);
     }
-    if not_before(&c.sub).is_some_and(|nb| c.iat < nb) {
+    if withdrawn_at(site_options, want.machine, &c, want.now) {
         return Err(TokenError::Revoked);
     }
     Ok(c)
+}
+
+/// Whether claims `c` are withdrawn in the site's options `opts` (as resolved for machine
+/// `fp`) now: issued before their subject's "not before" ([`not_before`]), or their id
+/// revoked ([`revoked`]). The one test [`verify`] makes; claims taken earlier and held
+/// (a push channel's, a link's) are checked again with it (`idn_web::TokenCheck::recheck`).
+pub fn withdrawn(opts: &SiteOptions, fp: &str, c: &Claims) -> bool {
+    withdrawn_at(opts, fp, c, idn_common::epoch::secs())
+}
+
+/// [`withdrawn`] at `now` (Unix seconds).
+fn withdrawn_at(opts: &SiteOptions, fp: &str, c: &Claims, now: u64) -> bool {
+    not_before(opts, fp, &c.sub).is_some_and(|nb| c.iat < nb)
+        || revoked_at(opts, fp, &c.jti, now)
+}
+
+/// The site option that marks the token with id `jti` revoked (`tokens.revoked.<jti>`; an
+/// id is 16 lower-case hex digits, so the key is a valid option key).
+pub fn revoked_key(jti: &str) -> String {
+    format!("{REVOKED_PREFIX}{jti}")
+}
+
+/// Whether the token with id `jti` is revoked in the site's options (as resolved for
+/// machine `fp`) now: its mark ([`revoked_key`]) is set, and the mark's value (the token's
+/// expiry) with the clock difference allowed ([`SKEW`]) hasn't passed. A mark past it
+/// stops nothing (the token itself has expired) and may be dropped. A value that isn't a
+/// number keeps the mark (refused rather than taken). A token without an id is never
+/// marked.
+pub fn revoked(opts: &SiteOptions, fp: &str, jti: &str) -> bool {
+    revoked_at(opts, fp, jti, idn_common::epoch::secs())
+}
+
+fn revoked_at(opts: &SiteOptions, fp: &str, jti: &str, now: u64) -> bool {
+    if jti.is_empty() {
+        return false;
+    }
+    let o = opts.for_device(fp);
+    o.get(&revoked_key(jti)).is_some_and(|v| {
+        v.trim()
+            .parse::<u64>()
+            .ok()
+            .is_none_or(|exp| exp.saturating_add(SKEW) >= now)
+    })
 }
 
 /// The site option holding `user`'s "not before" (`tokens.not_before.<id>`, the id the
@@ -470,11 +530,24 @@ pub fn not_before_key(user: &str) -> String {
     format!("{NOT_BEFORE_PREFIX}{}", idn_common::hex::hex(&h[..8]))
 }
 
-/// `user`'s "not before" in the site's options (as resolved for machine `fp`), if set.
+/// The site option holding every person's "not before" at once ([`not_before`]): set
+/// after a restore, whose backup can't know which tokens were withdrawn since it was made.
+/// (Not a user's key: those end in 16 hex digits.)
+pub const NOT_BEFORE_USERS: &str = "tokens.not_before.users";
+
+/// `user`'s "not before" in the site's options (as resolved for machine `fp`), if set:
+/// the later of their own and, for a person (not an API key, whose subject starts with
+/// `key:`), the one for every person ([`NOT_BEFORE_USERS`]).
 pub fn not_before(opts: &SiteOptions, fp: &str, user: &str) -> Option<u64> {
-    opts.for_device(fp)
-        .get(&not_before_key(user))
-        .and_then(|v| v.trim().parse().ok())
+    let o = opts.for_device(fp);
+    let at = |key: &str| o.get(key).and_then(|v| v.trim().parse::<u64>().ok());
+    let own = at(&not_before_key(user));
+    let all = if user.starts_with("key:") {
+        None
+    } else {
+        at(NOT_BEFORE_USERS)
+    };
+    own.max(all)
 }
 
 #[cfg(test)]
@@ -509,6 +582,16 @@ mod tests {
         }
     }
 
+    /// Site options with these site-wide entries (key, value).
+    fn opts(entries: &[(&str, u64)]) -> SiteOptions {
+        let mut o = SiteOptions::default();
+        for (k, v) in entries {
+            o.set(&super::super::OptionScope::Site, k, &v.to_string(), "")
+                .unwrap();
+        }
+        o
+    }
+
     /// A client with keys from several sites picks one by its `site` claim (§N.43).
     #[test]
     fn site_of_reads_the_site_unchecked() {
@@ -535,7 +618,7 @@ mod tests {
     fn api_keys_live_long_and_stop_one_by_one() {
         let s = site();
         let t0 = 1_763_450_000;
-        let none = |_: &str| None;
+        let none = &SiteOptions::default();
         let c = Claims::new_key(
             &s.id,
             "ab12",
@@ -552,11 +635,13 @@ mod tests {
         let got = verify(&tok, &expect(&s, "switcher", "fp1", t0 + 3 * year), none).unwrap();
         assert!(got.key);
         // Its own not-before stops it; another key's doesn't.
-        let nb = |sub: &str| (sub == "key:ab12").then_some(t0 + 10);
+        let nb = opts(&[(not_before_key("key:ab12").as_str(), t0 + 10)]);
         assert_eq!(
-            verify(&tok, &expect(&s, "switcher", "fp1", t0 + 20), nb).unwrap_err(),
+            verify(&tok, &expect(&s, "switcher", "fp1", t0 + 20), &nb).unwrap_err(),
             TokenError::Revoked
         );
+        let other = opts(&[(not_before_key("key:cd34").as_str(), t0 + 10)]);
+        assert!(verify(&tok, &expect(&s, "switcher", "fp1", t0 + 20), &other).is_ok());
         // A user's token stretched past 12 hours, or one saying "key" without a key's
         // subject: refused.
         let mut long = claims(&s, "switcher", "*", Scope::Control, t0);
@@ -577,7 +662,7 @@ mod tests {
     fn tokens_are_signed_by_the_site_and_checked_by_the_engine() {
         let s = site();
         let t0 = 1_763_450_000;
-        let none = |_: &str| None;
+        let none = &SiteOptions::default();
         let tok = sign(&claims(&s, "desk", "fp1", Scope::Control, t0), &s.key).unwrap();
         assert!(tok.starts_with("idn1."));
         let c = verify(&tok, &expect(&s, "desk", "fp1", t0 + 10), none).unwrap();
@@ -649,14 +734,27 @@ mod tests {
         assert!(verify(&tok, &expect(&s, "desk", "fp1", t0 - SKEW), none).is_ok());
         // Not before: issued before the user's, refused; after it, fine.
         assert_eq!(
-            verify(&tok, &expect(&s, "desk", "fp1", t0), |u| (u == "alice")
-                .then_some(t0 + 1)),
+            verify(
+                &tok,
+                &expect(&s, "desk", "fp1", t0),
+                &opts(&[(not_before_key("alice").as_str(), t0 + 1)])
+            ),
             Err(TokenError::Revoked)
         );
-        assert!(verify(&tok, &expect(&s, "desk", "fp1", t0), |_| Some(t0)).is_ok());
         assert!(
-            verify(&tok, &expect(&s, "desk", "fp1", t0), |u| (u == "bob")
-                .then_some(t0 + 1))
+            verify(
+                &tok,
+                &expect(&s, "desk", "fp1", t0),
+                &opts(&[(not_before_key("alice").as_str(), t0)])
+            )
+            .is_ok()
+        );
+        assert!(
+            verify(
+                &tok,
+                &expect(&s, "desk", "fp1", t0),
+                &opts(&[(not_before_key("bob").as_str(), t0 + 1)])
+            )
             .is_ok()
         );
     }
@@ -686,10 +784,62 @@ mod tests {
                     machine: "x",
                     now: t0
                 },
-                |_| None
+                &SiteOptions::default()
             ),
             Err(TokenError::TooLong)
         );
+    }
+
+    /// One token revoked by its id: refused, by `verify` and by `withdrawn` (what a held
+    /// token is checked with again); another token of the same user still taken; a mark
+    /// whose value (the token's expiry) has passed stops nothing; a named API key isn't
+    /// touched by another token's mark.
+    #[test]
+    fn a_token_revoked_by_its_id_is_refused_alone() {
+        let s = site();
+        let t0 = 1_763_450_000;
+        let one = claims(&s, "desk", "fp1", Scope::Control, t0);
+        let two = claims(&s, "desk", "fp1", Scope::Control, t0);
+        assert_ne!(one.jti, two.jti);
+        let (t1, t2) = (sign(&one, &s.key).unwrap(), sign(&two, &s.key).unwrap());
+        let key = Claims::new_key(&s.id, "ab12", "Deck", "desk", "*", Scope::Control, t0).unwrap();
+        let tk = sign(&key, &s.key).unwrap();
+        let marked = opts(&[(revoked_key(&one.jti).as_str(), one.exp)]);
+        assert_eq!(
+            revoked_key(&one.jti).len(),
+            REVOKED_PREFIX.len() + 16,
+            "a valid option key"
+        );
+        let at = |now| expect(&s, "desk", "fp1", now);
+        assert_eq!(verify(&t1, &at(t0 + 10), &marked), Err(TokenError::Revoked));
+        assert!(withdrawn_at(&marked, "fp1", &one, t0 + 10));
+        assert!(revoked_at(&marked, "fp1", &one.jti, t0 + 10));
+        // The user's other token, and an API key, still taken.
+        assert!(verify(&t2, &at(t0 + 10), &marked).is_ok());
+        assert!(!withdrawn_at(&marked, "fp1", &two, t0 + 10));
+        assert!(verify(&tk, &at(t0 + 10), &marked).is_ok());
+        // Within the clock difference past its expiry the mark still holds (as the token
+        // is still taken then); past that, it stops nothing.
+        assert_eq!(
+            verify(&t1, &at(one.exp + SKEW), &marked),
+            Err(TokenError::Revoked)
+        );
+        assert!(!revoked_at(&marked, "fp1", &one.jti, one.exp + SKEW + 1));
+        let stale = opts(&[(revoked_key(&two.jti).as_str(), t0 - 1000)]);
+        assert!(!revoked_at(&stale, "fp1", &two.jti, t0 + 10));
+        assert!(verify(&t2, &at(t0 + 10), &stale).is_ok());
+        // A mark whose value can't be read holds (refused rather than taken).
+        let mut odd = SiteOptions::default();
+        odd.set(
+            &super::super::OptionScope::Site,
+            &revoked_key(&one.jti),
+            "soon",
+            "",
+        )
+        .unwrap();
+        assert_eq!(verify(&t1, &at(t0 + 10), &odd), Err(TokenError::Revoked));
+        // No id: never marked.
+        assert!(!revoked_at(&marked, "fp1", "", t0));
     }
 
     #[test]

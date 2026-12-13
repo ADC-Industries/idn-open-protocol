@@ -69,8 +69,16 @@ impl Health {
         self.tx += 1;
     }
 
-    /// The report, once a second, to a receiver that takes them (`stats`).
-    pub(super) fn report(&mut self, cx: &Ctx, quality: u8) {
+    /// `pictures` of `bytes` the multicast stream sent while this receiver was on it: sent
+    /// to it, encoded by the stream, not for it.
+    pub(super) fn group_pictures(&mut self, pictures: u64, bytes: u64) {
+        self.bytes += bytes;
+        self.tx += pictures;
+    }
+
+    /// The report, once a second, to a receiver that takes them (`stats`): `quality` its
+    /// own, `group_quality` the multicast stream's while it is on it.
+    pub(super) fn report(&mut self, cx: &Ctx, quality: u8, group_quality: Option<u8>) {
         if !cx.client.ext.lock_ok().has("stats") || self.since.elapsed() < Duration::from_secs(1) {
             return;
         }
@@ -80,7 +88,10 @@ impl Health {
             v_skipped: cx.client.skipped.load(Ordering::Relaxed),
             enc_ms: self.enc * 1000.0 / self.frames.max(1) as f64,
             q: quality,
+            group_q: group_quality,
             mbps: self.bytes as f64 * 8.0 / secs / 1e6,
+            // (The source's own count, for all its receivers: seen at the receiver too.)
+            shq_encodes: Some(cx.cache.shq.encodes()),
         };
         let _ = send_text(cx.w, kind::CONTROL, &report.to_xml());
         (self.frames, self.enc, self.bytes, self.since) = (0, 0.0, 0, Instant::now());
@@ -97,6 +108,8 @@ pub(super) struct Rings<'a> {
     pub(super) ring_use: Option<RingUse<'a>>,
     pub(super) offered: Option<u64>,
     pub(super) switched: (u64, bool, bool),
+    /// Since when the receiver hasn't answered the rings' offer ([`rings_unjoined`]).
+    pub(super) waiting: Option<Instant>,
 }
 
 /// A receiver on this machine that took the rings (§E.26): the picture and the sound go
@@ -128,7 +141,7 @@ pub(super) fn through_rings<'a>(
         && !client.machine_refused.load(Ordering::Relaxed)
     {
         if rings.ring_use.is_none() {
-            rings.ring_use = Some(RingUse::new(cache));
+            rings.ring_use = Some(RingUse::new(&cache.machine));
         }
         let pic = if wn.video
             && !wn.low
@@ -138,18 +151,18 @@ pub(super) fn through_rings<'a>(
             && !f.interlaced
             && f.precise.is_none()
         {
-            cache.machine_picture(f)
+            cache.machine.picture(f)
         } else {
             InRing::No
         };
         let sound = if wn.audio && !f.audio.is_empty() && f.hx_audio.is_none() {
-            cache.machine_sound(f)
+            cache.machine.sound(f)
         } else {
             InRing::No
         };
         let written = matches!(pic, InRing::At(_)) || matches!(sound, InRing::At(_));
         if written
-            && let Some((generation, offer)) = cache.machine_offer()
+            && let Some((generation, offer)) = cache.machine.offer()
             && rings.offered != Some(generation)
         {
             send_text(w, kind::CONTROL, &offer)?;
@@ -162,7 +175,7 @@ pub(super) fn through_rings<'a>(
                 client.machine_ok.lock_ok().as_deref() == Some(generation.to_string().as_str());
             let mode = taken.then(|| client.machine_gpu.load(Ordering::Relaxed));
             if rings.take.as_ref().map(|t| t.gpu) != mode {
-                rings.take = mode.map(|gpu| Take::new(cache, gpu));
+                rings.take = mode.map(|gpu| Take::new(&cache.machine, gpu));
             }
             if taken {
                 if rings.switched.0 != generation {
@@ -204,31 +217,42 @@ pub(super) fn through_rings<'a>(
         }
     } else if client.machine_refused.load(Ordering::Relaxed) {
         // Refused (another account outside the trusted group, or not wanted): the rings
-        // aren't kept for it.
+        // aren't kept for it. Taken again later, they are handed over again with a new
+        // `x_idn_machine_from` (the old hand-over counted unnumbered sound, as a block
+        // held for joining, as in the rings, and it was lost; bug run 2026-12).
         rings.take = None;
         rings.ring_use = None;
+        rings.switched = (0, false, false);
     }
     Ok(via_machine)
 }
 
-/// What a path keeps between frames: UDP's message sequences, the link's abandoned
-/// frames seen, and since when UDP sends have been failing.
+/// What a path keeps between frames: UDP's message sequences and its packet buffers, the
+/// link's abandoned frames seen, and since when UDP sends have been failing.
 #[derive(Default)]
 pub(super) struct PathCounters {
     pub(super) vseq: u16,
     pub(super) aseq: u16,
+    /// UDP's packets, reused from message to message (no allocation per packet).
+    pub(super) udp_packets: udp::Packets,
     pub(super) abandoned_seen: u64,
     pub(super) udp_failing_since: Option<Instant>,
+    /// On multicast: where the stream's counts were when this receiver last looked
+    /// ([`group_share`]).
+    pub(super) mc_seen: Option<[[u64; 3]; 3]>,
 }
 
 /// One frame's messages sent on the receiver's path. Gives whether the picture got
-/// through (not skipped as the receiver is behind, §E.5 `v_skipped`).
+/// through (not skipped as the receiver is behind, §E.5 `v_skipped`). `regions_whole`:
+/// under changed regions, whether the picture is whole (§E.15.3).
+#[allow(clippy::too_many_arguments)] // one call site; a struct would add nothing
 pub(super) fn send_on_path(
     cx: &Ctx,
     path: &mut Path,
     f: &MediaFrame,
     msgs: Vec<(bool, Vec<u8>)>,
     has_video: bool,
+    regions_whole: Option<bool>,
     counters: &mut PathCounters,
     hx_started: &mut bool,
 ) -> io::Result<bool> {
@@ -262,43 +286,13 @@ pub(super) fn send_on_path(
                 crate::channel::video_trouble(trouble_fp.as_deref());
                 counters.abandoned_seen = gone;
             }
-            // A receiver that is behind skips frames (§E.5 `v_skipped`).
-            let mut skipped = false;
-            for (is_video, m2) in msgs {
-                if !m.send(is_video, m2) {
-                    if is_video {
-                        skipped = true;
-                    } else {
-                        client.audio_dropped.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-            through &= !skipped;
-            if skipped {
-                client.skipped.fetch_add(1, Ordering::Relaxed);
-                crate::channel::video_trouble(trouble_fp.as_deref()); // §E.12.5
-            }
+            through &= send_counted(msgs, client, trouble_fp.as_deref(), |v, b| m.send(v, b));
         }
         Path::Squic(s) => {
             if let Some(r) = s.failed() {
                 return Err(io::Error::other(format!("secure QUIC media: {r}")));
             }
-            // A receiver that is behind skips frames (§E.5 `v_skipped`).
-            let mut skipped = false;
-            for (is_video, m) in msgs {
-                if !s.send(is_video, m) {
-                    if is_video {
-                        skipped = true;
-                    } else {
-                        client.audio_dropped.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            }
-            through &= !skipped;
-            if skipped {
-                client.skipped.fetch_add(1, Ordering::Relaxed);
-                crate::channel::video_trouble(trouble_fp.as_deref()); // §E.12.5
-            }
+            through &= send_counted(msgs, client, trouble_fp.as_deref(), |v, b| s.send(v, b));
         }
         Path::Inline => {
             let mut s = w.lock_ok();
@@ -313,27 +307,32 @@ pub(super) fn send_on_path(
             // One item per frame: a receiver that is behind loses whole frames, never
             // parts of one (SE-10), and the loss is counted (§E.5 `v_skipped`).
             let hx_key = f.hx_video.as_ref().map(|h| h.1);
-            let frame = QuicFrame { msgs, hx_key };
+            let frame = QuicFrame {
+                msgs,
+                hx_key,
+                regions_whole,
+            };
             if tx.try_send(frame).is_err() && has_video {
                 through = false;
                 client.skipped.fetch_add(1, Ordering::Relaxed);
-                // HX: a lost frame breaks the stream until a keyframe (§7.1.4).
+                // HX: a lost frame breaks the stream until a keyframe (§7.1.4), which the
+                // shared encoder is asked for (nothing asked, and the receiver waited for
+                // the next one on the encoder's own interval; bug run 2026-12).
+                if *hx_started
+                    && hx_key.is_some()
+                    && let Some(slot) = client.slot.lock_ok().as_ref()
+                {
+                    slot.keyframe.store(true, Ordering::Relaxed);
+                }
                 *hx_started = *hx_started && hx_key.is_none();
             }
         }
+        // (Nothing made for it: the multicast stream carries the frame.)
         Path::Multicast => {}
         Path::Tcp { video, audio } => {
             for (is_video, m) in &msgs {
                 let (conns, seq) = if *is_video { &mut *video } else { &mut *audio };
-                // Stripe by the running chunk sequence, so single-chunk messages alternate too.
-                let first = *seq as usize;
-                for (i, c) in tcp::chunkify(m, seq).iter().enumerate() {
-                    conns[(first + i) % 2].write_all(c)?;
-                }
-                // One tick per media message on each connection (§6.2.2).
-                for c in conns.iter_mut() {
-                    c.write_all(&tcp::TICK)?;
-                }
+                tcp::write_striped(conns, m, seq)?;
             }
         }
         Path::Udp { sock, video, audio } => {
@@ -343,11 +342,10 @@ pub(super) fn send_on_path(
                 } else {
                     (*audio, &mut counters.aseq)
                 };
-                let packets = udp::packetize(m, id, seq);
                 // A transient error (ENOBUFS under load, a moment without a route)
                 // loses packets, which FEC or the next frame covers; only an error
                 // lasting UDP_FAILING ends the session.
-                match crate::transport::send_batch(sock, to, &packets) {
+                match counters.udp_packets.send_message(sock, to, m, id, seq) {
                     Ok(()) => counters.udp_failing_since = None,
                     Err(e) => {
                         let since = *counters.udp_failing_since.get_or_insert_with(Instant::now);
@@ -360,6 +358,33 @@ pub(super) fn send_on_path(
         }
     }
     Ok(through)
+}
+
+/// A frame's messages handed to `send` (false: not taken, the receiver is behind). A
+/// receiver that is behind skips frames (§E.5 `v_skipped`): a skipped picture is counted
+/// and reported as trouble with this receiver (§E.12.5), dropped sound counted. Gives
+/// whether the picture got through.
+fn send_counted(
+    msgs: Vec<(bool, Vec<u8>)>,
+    client: &ClientShared,
+    trouble_fp: Option<&str>,
+    mut send: impl FnMut(bool, Vec<u8>) -> bool,
+) -> bool {
+    let mut skipped = false;
+    for (is_video, m) in msgs {
+        if !send(is_video, m) {
+            if is_video {
+                skipped = true;
+            } else {
+                client.audio_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    if skipped {
+        client.skipped.fetch_add(1, Ordering::Relaxed);
+        crate::channel::video_trouble(trouble_fp);
+    }
+    !skipped
 }
 
 /// This receiver's video from the output's shared encoder (§E.18.2) or as SpeedHQ, chosen
@@ -471,7 +496,6 @@ pub(super) fn choose_codec(
                 hub.unsubscribe(&slot, &frames.0);
             }
             if let Some(k) = want {
-                crate::log::log(&format!("receiver {peer}: {} video", k.codec.name()));
                 // An NDI receiver is told it is getting HX (§7.1.2), once.
                 if wn.codecs.is_empty() && !std::mem::replace(&mut coding.told_hx, true) {
                     let _ = send_text(
@@ -480,7 +504,12 @@ pub(super) fn choose_codec(
                         r#"<ndi_capabilities q_change_slow="true"/>"#,
                     );
                 }
-                coding.coded = Some((hub.subscribe(k, frames.0.clone()), k));
+                coding.coded = hub.subscribe(k, frames.0.clone()).map(|s| (s, k));
+                // Said once it has its encoder: with none (no thread), this is tried again
+                // on every picture (bug run 2026-12: the line came with each).
+                if coding.coded.is_some() {
+                    crate::log::log(&format!("receiver {peer}: {} video", k.codec.name()));
+                }
                 coding.since = Instant::now();
                 *hx_started = false;
             }
@@ -502,8 +531,8 @@ pub(super) fn choose_codec(
 
 /// The receiver's media path opened again, when the transports it asked for changed: the
 /// link's streams or multicast (§E.11.5), secure QUIC or media inline (§E.8.4), or QUIC,
-/// UDP, TCP or multicast (§6). Gives the frame to go on with: after connecting securely,
-/// the newest.
+/// UDP, TCP or multicast (§6). Gives the frame to go on with (after connecting securely,
+/// the newest), and whether HX frames queued before it were dropped.
 pub(super) fn open_media(
     cx: &Ctx,
     wn: &Wants,
@@ -512,7 +541,7 @@ pub(super) fn open_media(
     mc_member: &mut Option<crate::mcast::Member>,
     mc_keys_sent: &mut u64,
     set_mc: &mut dyn FnMut(Option<bool>),
-) -> io::Result<Arc<MediaFrame>> {
+) -> io::Result<(Arc<MediaFrame>, bool)> {
     let Ctx {
         cfg,
         client,
@@ -600,10 +629,14 @@ pub(super) fn open_media(
         });
     }
     // Connecting may have taken up to 2 s: continue with the newest frame instead of
-    // sending the backlog as a burst.
-    let f = if secure {
+    // sending the backlog as a burst. (Not on a link, nor media inline without a secure
+    // QUIC offer: nothing was connected, and the queued sound must go; bug run 2026-12.)
+    // Whether HX was dropped so: the receiver's stream then starts again on a keyframe.
+    let mut dropped_hx = false;
+    let f = if secure && link_conn.is_none() && wn.squic.is_some() {
         let mut f = f;
         while let Some(n) = frames.0.recv_timeout(Duration::ZERO) {
+            dropped_hx |= f.hx_video.is_some();
             f = n;
         }
         f
@@ -628,5 +661,5 @@ pub(super) fn open_media(
             }
         });
     }
-    Ok(f)
+    Ok((f, dropped_hx))
 }

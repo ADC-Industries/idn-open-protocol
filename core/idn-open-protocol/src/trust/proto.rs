@@ -238,6 +238,28 @@ pub fn relayed_message(from: &str, at: &str, n: &[u8]) -> Vec<u8> {
     m
 }
 
+/// What a joining device signs with its own key to prove it holds it (§E.10.4,
+/// §E.10.10): `"IDN join key proof" ‖ f(device SPKI) ‖ f(CA SPKI) ‖ f(fresh) ‖ f(Nd)`,
+/// where `f(v)` is v's length as 4 bytes big-endian, then v. `fresh` is the authority's
+/// value of this one join (its commitment `c`, or `Na` of a code challenge), so a
+/// signature heard on the wire proves nothing in another join.
+pub fn join_proof(device_spki: &[u8], ca_spki: &[u8], fresh: &[u8], nd: &[u8]) -> Vec<u8> {
+    let mut m = b"IDN join key proof".to_vec();
+    for v in [device_spki, ca_spki, fresh, nd] {
+        m.extend_from_slice(&(v.len() as u32).to_be_bytes());
+        m.extend_from_slice(v);
+    }
+    m
+}
+
+/// Whether `sig` is the Ed25519 signature of `message` by the key of `device_spki`
+/// (a joining device's [`join_proof`]).
+pub fn join_proved(device_spki: &[u8], message: &[u8], sig: &[u8]) -> bool {
+    use ring::signature::{ED25519, UnparsedPublicKey};
+    crate::trust::pki::public_from_spki(device_spki)
+        .is_some_and(|public| UnparsedPublicKey::new(&ED25519, public).verify(message, sig).is_ok())
+}
+
 /// `hello` without any of the [`RELAYED_ATTRS`] its sender put in.
 pub fn unvouched(hello: &crate::xml::Element) -> crate::xml::Element {
     let mut e = hello.clone();

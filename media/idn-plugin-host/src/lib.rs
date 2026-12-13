@@ -19,8 +19,8 @@ use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 // Where plugins live (the desk loads only from these, or its last scan's list).
@@ -193,7 +193,7 @@ pub fn default_host_program() -> PathBuf {
 /// A running plugin host.
 pub struct Host {
     child: Mutex<Child>,
-    out: Sender<Msg>,
+    out: SyncSender<Msg>,
     pending: Arc<Mutex<HashMap<u64, Sender<Value>>>>,
     /// Audio results by block number (the last few), and a signal when one arrives.
     results: Results,
@@ -203,23 +203,47 @@ pub struct Host {
     /// moved in it).
     events: Arc<Mutex<Option<Sender<Value>>>>,
     /// The audio's shared memory, once the host has it mapped (else blocks go on the
-    /// pipe).
-    shm: Arc<Mutex<Option<Arc<idn_common::shm::Region>>>>,
+    /// pipe). Set once, as the host starts: read with no lock by the desk's clock thread
+    /// and the reader (code review).
+    shm: Arc<OnceLock<idn_common::shm::Region>>,
     /// The bytes of the block being submitted, kept: no allocation per block.
     block: Mutex<Vec<u8>>,
+    /// Blocks' results the desk is done with ([`Host::recycle`]), back to the reader to
+    /// be filled again.
+    spent: SyncSender<Vec<ChainAudio>>,
 }
 
 type Results = Arc<(Mutex<BTreeMap<u64, Vec<ChainAudio>>>, Condvar)>;
 
-/// Keeps a block's results (the last few).
+/// Blocks' results handed back and waiting to be filled again, at most.
+const SPENT_BLOCKS: usize = 4;
+
+/// Messages waiting for the host's input at most, their room made once: an unbounded
+/// queue made more on the desk's clock thread every 31 blocks (bug run 2026-12). Full,
+/// the host isn't reading: a block is dropped (late, as any), a request refused.
+const OUT_MSGS: usize = 1024;
+
+/// Keeps a block's results (the last few). Those too old are freed after the lock is let
+/// go: the desk's clock thread waits on it (code review).
 fn keep(results: &Results, seq: u64, chains: Vec<ChainAudio>) {
-    let mut res = results.0.lock_ok();
-    res.insert(seq, chains);
-    while res.len() > 8 {
-        let first = *res.keys().next().expect("non-empty");
-        res.remove(&first);
-    }
+    let stale = {
+        let mut res = results.0.lock_ok();
+        res.insert(seq, chains);
+        trim_oldest(&mut res, 8)
+    };
     results.1.notify_all();
+    drop(stale);
+}
+
+/// Takes the oldest entries out of `res` until `keep` are left: the last one taken, to be
+/// freed by the caller. (The map grows by one a block, so that is the only one; any
+/// before it is freed here.)
+fn trim_oldest<V>(res: &mut BTreeMap<u64, V>, keep: usize) -> Option<V> {
+    let mut last = None;
+    while res.len() > keep {
+        last = res.pop_first().map(|(_, v)| v);
+    }
+    last
 }
 
 impl Host {
@@ -236,12 +260,13 @@ impl Host {
         let stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
         let alive = Arc::new(AtomicBool::new(true));
-        let (tx, rx) = channel::<Msg>();
+        let (tx, rx) = sync_channel::<Msg>(OUT_MSGS);
         spawn_writer(stdin, rx, alive.clone())?;
         let pending: Arc<Mutex<HashMap<u64, Sender<Value>>>> = Arc::default();
         let results: Results = Arc::default();
         let events: Arc<Mutex<Option<Sender<Value>>>> = Arc::default();
-        let shm: Arc<Mutex<Option<Arc<idn_common::shm::Region>>>> = Arc::default();
+        let shm: Arc<OnceLock<idn_common::shm::Region>> = Arc::default();
+        let (spent, spent_rx) = sync_channel::<Vec<ChainAudio>>(SPENT_BLOCKS);
         {
             let (pending, results, alive, events, shm) = (
                 pending.clone(),
@@ -279,21 +304,26 @@ impl Host {
                             Ok(Msg::AudioShm { len, .. })
                                 if len as usize > protocol::SHM_ITEM_BYTES => {}
                             Ok(Msg::AudioShm { seq, slot, len }) => {
-                                let region = shm.lock_ok().clone();
                                 b.clear();
                                 b.resize(len as usize, 0);
-                                if let Some(r) = region
+                                if let Some(r) = shm.get()
                                     && (slot as usize) < protocol::SHM_SLOTS
                                     && protocol::shm_get(
-                                        &r,
+                                        r,
                                         protocol::shm_results(slot as usize),
                                         seq,
                                         &mut b,
                                     )
-                                    && let Ok((s, chains)) = protocol::parse_chains(&b)
-                                    && s == seq
                                 {
-                                    keep(&results, seq, chains);
+                                    // Into a block's results the desk handed back, if any
+                                    // (made new each block, they were freed on its clock
+                                    // thread; bug run 2026-12).
+                                    let mut chains = spent_rx.try_recv().unwrap_or_default();
+                                    if protocol::parse_chains_into(&b, &mut chains)
+                                        .is_ok_and(|s| s == seq)
+                                    {
+                                        keep(&results, seq, chains);
+                                    }
                                 }
                             }
                             Err(_) => break,
@@ -315,6 +345,7 @@ impl Host {
             events,
             shm,
             block: Mutex::default(),
+            spent,
         };
         // The audio through shared memory (idn-mixer.md §M.6), when the host maps it: no
         // copies through the pipe. Else the pipe, as before.
@@ -329,11 +360,12 @@ impl Host {
                     "name": r.name(),
                     "slots": protocol::SHM_SLOTS,
                     "slot_bytes": protocol::SHM_SLOT_BYTES,
+                    "busy_chains": protocol::SHM_BUSY_CHAINS,
                 }),
                 Duration::from_secs(10),
             );
             if asked.is_ok() {
-                *host.shm.lock_ok() = Some(Arc::new(r));
+                let _ = host.shm.set(r);
             }
         }
         Ok(host)
@@ -341,7 +373,21 @@ impl Host {
 
     /// The audio goes through shared memory (the host mapped it).
     pub fn shared_memory(&self) -> bool {
-        self.shm.lock_ok().is_some()
+        self.shm.get().is_some()
+    }
+
+    /// The plugins the host's chain threads are in now, as they noted them in the shared
+    /// memory ([`protocol::shm_busy`]). Read once the host has stopped: what was running
+    /// when it crashed (code review). Empty without shared memory.
+    pub fn running_plugins(&self) -> Vec<protocol::Running> {
+        let Some(r) = self.shm.get() else {
+            return Vec::new();
+        };
+        (0..protocol::SHM_BUSY_CHAINS)
+            .flat_map(|lane| [false, true].map(|main| protocol::shm_busy(lane, main)))
+            .filter_map(|at| r.atomic_u64(at).map(|a| a.load(Ordering::Acquire)))
+            .filter_map(protocol::busy_read)
+            .collect()
     }
 
     /// The host's events from now on (the last caller gets them): `{"event":
@@ -378,9 +424,14 @@ impl Host {
             self.pending.lock_ok().remove(&id);
             return Err("the plugin host isn't running".into());
         }
-        self.out
-            .send(Msg::Json(v))
-            .map_err(|_| "the plugin host isn't running".to_owned())?;
+        // (Never waiting for room: a host that stopped reading would hold the caller.)
+        if let Err(e) = self.out.try_send(Msg::Json(v)) {
+            self.pending.lock_ok().remove(&id);
+            return Err(match e {
+                TrySendError::Full(_) => "the plugin host isn't keeping up".into(),
+                TrySendError::Disconnected(_) => "the plugin host isn't running".into(),
+            });
+        }
         match rx.recv_timeout(timeout) {
             Ok(r) => match r["error"].as_str() {
                 Some(e) => Err(e.to_owned()),
@@ -397,22 +448,30 @@ impl Host {
         }
     }
 
+    /// Sends a request without waiting for its answer (dropped when it comes).
+    pub fn tell(&self, mut v: Value) {
+        if let Some(o) = v.as_object_mut() {
+            o.remove("id");
+        }
+        let _ = self.out.try_send(Msg::Json(v));
+    }
+
     /// Sends block `seq` of every chain's input; never blocks.
     pub fn submit(&self, seq: u64, chains: Vec<ChainAudio>) {
         self.submit_ref(seq, &chains);
     }
 
     /// [`submit`](Self::submit) from borrowed blocks: in shared memory nothing is
-    /// allocated (the desk's clock thread keeps its buffers); only the pipe copies them.
+    /// allocated (the desk's clock thread keeps its buffers, the queue its room); only the
+    /// pipe copies them. Never blocks.
     pub fn submit_ref(&self, seq: u64, chains: &[ChainAudio]) {
-        let region = self.shm.lock_ok().clone();
-        if let Some(r) = region {
+        if let Some(r) = self.shm.get() {
             let mut b = self.block.lock_ok();
             b.clear();
             protocol::put_chains(&mut b, seq, chains);
             let slot = (seq % protocol::SHM_SLOTS as u64) as usize;
-            if protocol::shm_put(&r, protocol::shm_inputs(slot), seq, &b) {
-                let _ = self.out.send(Msg::AudioShm {
+            if protocol::shm_put(r, protocol::shm_inputs(slot), seq, &b) {
+                let _ = self.out.try_send(Msg::AudioShm {
                     seq,
                     slot: slot as u32,
                     len: b.len() as u32,
@@ -420,10 +479,20 @@ impl Host {
                 return;
             }
         }
-        let _ = self.out.send(Msg::Audio {
+        let _ = self.out.try_send(Msg::Audio {
             seq,
             chains: chains.to_vec(),
         });
+    }
+
+    /// A block's results, read and done with, handed back: the reader fills them again
+    /// with a later block's, so the desk's clock thread frees nothing (bug run 2026-12).
+    /// Never blocks; dropped here only if enough wait already (or without shared memory,
+    /// where the reader takes none).
+    pub fn recycle(&self, results: Vec<ChainAudio>) {
+        if self.shm.get().is_some() {
+            let _ = self.spent.try_send(results);
+        }
     }
 
     /// Block `seq`'s results, if they have arrived.
@@ -473,6 +542,33 @@ fn spawn_writer(stdin: ChildStdin, rx: Receiver<Msg>, alive: Arc<AtomicBool>) ->
             }
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod results_tests {
+    use super::*;
+
+    /// Only the last few blocks' results are kept: the oldest go, the newest stay.
+    #[test]
+    fn the_oldest_results_go_first() {
+        let mut m: BTreeMap<u64, &str> = BTreeMap::new();
+        assert_eq!(trim_oldest(&mut m, 8), None);
+        for seq in 0..8 {
+            m.insert(seq, "x");
+        }
+        assert_eq!(trim_oldest(&mut m, 8), None, "eight: none too old");
+        m.insert(8, "y");
+        assert_eq!(trim_oldest(&mut m, 8), Some("x"));
+        assert_eq!(m.keys().copied().collect::<Vec<_>>(), (1..9).collect::<Vec<_>>());
+        // Blocks kept as they come: the last eight.
+        let results: Results = Arc::default();
+        for seq in 0..20 {
+            keep(&results, seq, Vec::new());
+        }
+        let res = results.0.lock_ok();
+        assert_eq!(res.len(), 8);
+        assert_eq!(res.keys().next(), Some(&12));
+    }
 }
 
 #[cfg(test)]

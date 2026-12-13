@@ -169,6 +169,10 @@ pub struct SyncStats {
     /// The spread of the offset samples used, in microseconds: the measurement's
     /// uncertainty.
     pub offset_spread_us: Option<i64>,
+    /// The last frame's timestamp was site time from the grandmaster this machine
+    /// follows (`<x_idn_clock>`, idn-clock.md §C.3): its offset was taken as zero, not
+    /// [`offset_us`](Self::offset_us) (§E.14.3).
+    pub site_clock: bool,
     /// What this display needs (auto mode's input), in milliseconds.
     pub need_ms: Option<f64>,
     /// Frames ready after their presentation time, dropped to stay in step.
@@ -279,6 +283,8 @@ pub(crate) struct Receiver {
     last_report: Instant,
     /// The last first field's timestamp, for the second field's half-frame offset.
     field1_ts: Option<i64>,
+    /// The last frame was timed on the site clock ([`Receiver::frame_offset`]).
+    site: bool,
 }
 
 impl Receiver {
@@ -297,6 +303,7 @@ impl Receiver {
             late: 0,
             last_report: Instant::now(),
             field1_ts: None,
+            site: false,
         }
     }
 
@@ -307,6 +314,7 @@ impl Receiver {
         self.samples.clear();
         self.announced_ms = None;
         self.field1_ts = None;
+        self.site = false;
     }
 
     /// The source's `ndi_version` said whether it does `sync/1`.
@@ -363,6 +371,23 @@ impl Receiver {
         Some((offs[offs.len() / 2], offs[offs.len() - 1] - offs[0]))
     }
 
+    /// The offset (sender minus this clock) for a frame with `metadata`: zero when it
+    /// says its timestamp is site time from the grandmaster this machine follows, while
+    /// site time is usable here (`<x_idn_clock gm>`, idn-clock.md §C.3): both ends stamp
+    /// with the same site time, and [`wall_us`] is that time here. Else the measured one
+    /// ([`offset`](Self::offset)). `None` while the source isn't clocked or nothing is
+    /// measured yet.
+    fn frame_offset(&mut self, metadata: Option<&str>) -> Option<i64> {
+        if !self.clocked() {
+            return None;
+        }
+        self.site = crate::node::clock::on_our_clock(metadata);
+        if self.site {
+            return Some(0);
+        }
+        self.offset().map(|(o, _)| o)
+    }
+
     /// The group's announced delay (auto mode, §E.14.4).
     pub(crate) fn announced(&mut self, group: &str, delay_ms: f64) {
         if group == self.cfg.group && delay_ms.is_finite() && delay_ms >= 0.0 {
@@ -402,10 +427,12 @@ impl Receiver {
     /// When a compressed picture should be on screen (§E.14.5 for hardware decoders):
     /// the instant on this machine's monotonic clock and on the frames' clock, worked out
     /// as [`schedule`](Self::schedule) does, but nothing is held or dropped. A moment
-    /// already past is the decoder's to skip; it counts as late here.
+    /// already past is the decoder's to skip; it counts as late here. `metadata`: the
+    /// picture's (its site clock's tag, if any).
     pub(crate) fn when(
         &mut self,
         timestamp: i64,
+        metadata: Option<&str>,
         frame_rate: Option<(u32, u32)>,
         received: Instant,
     ) -> (Instant, i64) {
@@ -415,8 +442,8 @@ impl Receiver {
         let now = Instant::now();
         let now_wall = wall_us();
         let delay_us = (self.delay_ms() * 1000.0) as i64;
-        match self.offset().filter(|_| self.clocked()) {
-            Some((offset, _)) => {
+        match self.frame_offset(metadata) {
+            Some(offset) => {
                 let local_ts = (timestamp / 10).saturating_sub(offset);
                 // (Plus the time it takes to the screen: the need is the delay that
                 // leaves it that.)
@@ -482,8 +509,13 @@ impl Receiver {
         }
         let now = Instant::now();
         let delay_us = (self.delay_ms() * 1000.0) as i64;
-        let at = match self.offset().filter(|_| self.clocked()) {
-            Some((offset, _)) => {
+        let metadata = match &event {
+            InputEvent::Video(v) => v.header.metadata.as_deref(),
+            InputEvent::Audio(a) => a.header.metadata.as_deref(),
+            _ => None,
+        };
+        let at = match self.frame_offset(metadata) {
+            Some(offset) => {
                 let now_wall = wall_us();
                 let mut local_ts = (timestamp / 10).saturating_sub(offset);
                 // The second field of a pair with one timestamp: half a frame later.
@@ -630,6 +662,7 @@ impl Receiver {
             delay_ms: self.delay_ms(),
             offset_us: offset.map(|o| o.0),
             offset_spread_us: offset.map(|o| o.1),
+            site_clock: self.clocked() && self.site,
             need_ms: self.need_ms(),
             late: self.late,
         }
@@ -856,8 +889,8 @@ mod tests {
     /// A media event the presentation instant is put on (an audio block: building one
     /// needs no picture; `schedule`'s `video` flag decides how it is treated).
     fn media() -> InputEvent {
-        InputEvent::Audio(crate::input::AudioIn {
-            header: crate::media::AudioHeader {
+        InputEvent::Audio(crate::input::AudioIn::new(
+            crate::media::AudioHeader {
                 fourcc: crate::media::AudioHeader::FOWT,
                 samples: 0,
                 channels: 0,
@@ -866,12 +899,10 @@ mod tests {
                 timestamp: 0,
                 metadata: None,
             },
-            channels: Vec::new(),
-            via: "test",
-            received: Instant::now(),
-            present_at: None,
-            present_site_us: None,
-        })
+            Vec::new(),
+            "test",
+            Instant::now(),
+        ))
     }
 
     fn presented(e: &InputEvent) -> (Option<Instant>, Option<i64>) {
@@ -920,14 +951,14 @@ mod tests {
         let mut r = system_clocked(SyncDelay::Millis(100), Duration::ZERO);
         let now_ts = wall_us() * 10;
         let before = Instant::now();
-        let (at, site) = r.when(now_ts, Some((30, 1)), before);
+        let (at, site) = r.when(now_ts, None, Some((30, 1)), before);
         assert_eq!(site, now_ts / 10 + 100_000, "the timestamp plus the delay");
         let ahead = at.saturating_duration_since(before);
         assert!(ahead > Duration::from_millis(80) && ahead <= Duration::from_millis(110));
         assert!(r.next_due().is_none(), "nothing held");
         // A second late: timed in the past and counted late, still handed back.
         let late_ts = (wall_us() - 1_000_000) * 10;
-        let (at, _) = r.when(late_ts, Some((30, 1)), Instant::now());
+        let (at, _) = r.when(late_ts, None, Some((30, 1)), Instant::now());
         assert!(at < Instant::now());
         assert_eq!(r.stats().late, 1);
     }
@@ -942,7 +973,7 @@ mod tests {
             });
             r.set_peer(true);
             for _ in 0..10 {
-                r.when(wall_us() * 10, Some((30, 1)), Instant::now());
+                r.when(wall_us() * 10, None, Some((30, 1)), Instant::now());
             }
             r.need_ms().unwrap_or(0.0)
         };
@@ -1151,6 +1182,83 @@ mod tests {
         let (o, spread) = r.offset().unwrap();
         assert!((o - 5_000).abs() < 50, "{o}");
         assert!(spread < 100, "{spread}");
+    }
+
+    /// A clocked receiver (100 ms, offset measured) whose measurement says the sender is
+    /// a second ahead: deliberately wrong for a sender on this machine's site clock.
+    fn measured_a_second_off() -> Receiver {
+        let mut r = Receiver::new(SyncConfig::new("g", SyncDelay::Millis(100)));
+        r.set_peer(true);
+        r.ping_sent(1);
+        let sent = r.pings[0].1;
+        r.pong(1, 400, sent + 200 + 1_000_000);
+        assert_eq!(r.offset().map(|o| o.0), Some(1_000_000));
+        r
+    }
+
+    #[test]
+    fn a_picture_on_our_grandmaster_is_timed_on_site_time_not_the_measured_offset() {
+        crate::node::clock::set_test("00-1d-00-00-00-00-5e-01");
+        let mut r = measured_a_second_off();
+        let ours = crate::ext::clock_metadata("00-1d-00-00-00-00-5e-01");
+        let now_ts = wall_us() * 10;
+        // Site time from our grandmaster: offset zero, the timestamp plus the delay.
+        let (_, site) = r.when(now_ts, Some(&ours), Some((30, 1)), Instant::now());
+        assert_eq!(site, now_ts / 10 + 100_000);
+        let st = r.stats();
+        assert!(st.site_clock);
+        assert_eq!(st.offset_us, Some(1_000_000), "the measurement is kept");
+        // No tag: the measured offset, as before.
+        let measured = now_ts / 10 - 1_000_000 + 100_000;
+        let (_, site) = r.when(now_ts, None, Some((30, 1)), Instant::now());
+        assert_eq!(site, measured);
+        assert!(!r.stats().site_clock);
+        // Another grandmaster's site time: the measured offset too.
+        let other = crate::ext::clock_metadata("00-1d-00-00-00-00-5e-02");
+        let (_, site) = r.when(now_ts, Some(&other), Some((30, 1)), Instant::now());
+        assert_eq!(site, measured);
+        assert!(!r.stats().site_clock);
+        // Our site clock not usable: the tag counts for nothing.
+        crate::node::clock::clear_here();
+        let (_, site) = r.when(now_ts, Some(&ours), Some((30, 1)), Instant::now());
+        assert_eq!(site, measured);
+        assert!(!r.stats().site_clock);
+    }
+
+    #[test]
+    fn a_tagged_block_is_timed_before_any_offset_is_measured() {
+        crate::node::clock::set_test("00-1d-00-00-00-00-5e-03");
+        let mut r = Receiver::new(SyncConfig::new("g", SyncDelay::Millis(100)));
+        r.set_peer(true);
+        let now_ts = wall_us() * 10;
+        // Tagged (with the channel list, as a block sent with a picture is): held until
+        // the timestamp plus the delay, though no ping has been answered.
+        let mut block = media();
+        if let InputEvent::Audio(a) = &mut block {
+            let ours = crate::ext::clock_metadata("00-1d-00-00-00-00-5e-03");
+            a.header.metadata = crate::ext::join_metadata(
+                Some(crate::ext::channels_metadata(&[0], 2)),
+                Some(&ours),
+            );
+        }
+        assert!(
+            r.schedule(block, false, now_ts, None, 0, Instant::now())
+                .is_none()
+        );
+        let held = &r.held.peek().expect("held").event;
+        assert_eq!(presented(held).1, Some(now_ts / 10 + 100_000));
+        assert!(r.stats().site_clock);
+        assert_eq!(r.stats().offset_us, None, "nothing measured");
+        // No tag and nothing measured: the delay from arrival, as before.
+        r.held.clear();
+        let arrived = Instant::now() - Duration::from_millis(50);
+        assert!(
+            r.schedule(media(), false, now_ts, None, 0, arrived)
+                .is_none()
+        );
+        assert_eq!(r.next_due(), Some(arrived + Duration::from_millis(100)));
+        assert!(!r.stats().site_clock);
+        crate::node::clock::clear_here();
     }
 
     #[test]

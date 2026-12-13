@@ -400,6 +400,8 @@ pub fn reconstruct(c: &CoefPicture) -> Picture {
 /// One row of 8 × 8 blocks of plane `p` reconstructed into `rows` (its rows from the
 /// block row's top).
 pub(super) fn reconstruct_row(p: &CoefPlane, by: usize, rows: &mut [u8]) {
+    // Looked up once for the row, not for each block (bug run 2026-12).
+    let precision = idct::idct_precision();
     for bx in 0..p.bw {
         let b = &p.blocks[3 * (by * p.bw + bx)..][..3];
         let mask = b[1] as u64 | (b[2] as u64) << 32;
@@ -415,7 +417,7 @@ pub(super) fn reconstruct_row(p: &CoefPlane, by: usize, rows: &mut [u8]) {
                     next += 1;
                 }
             }
-            idct::idct_8x8(&f, &mut out);
+            idct::idct_8x8_in(&f, &mut out, precision);
         }
         for y in 0..8 {
             let (py, px) = (8 * by + y, 8 * bx);

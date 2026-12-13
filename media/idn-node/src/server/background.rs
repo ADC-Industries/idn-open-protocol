@@ -92,6 +92,15 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
     // the report at once, as a new connection is (it waited up to 30 s, the site showing
     // the machine offline).
     let mut last_member: usize = 0;
+    // The network devices' changes being answered on threads of their own (below): this
+    // Node's, not the process's (two Nodes in one process, as tests run them, shared them).
+    let asking = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let settings_asking = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Crash reports already in the folder (the Node's own, copied at its start) noted with
+    // the site active now; each one kept later is noted as it is kept.
+    if let Some(core) = weak.upgrade() {
+        core.tag_crashes();
+    }
     loop {
         let Some(core) = weak.upgrade() else { return };
         if core.stop.load(Ordering::Relaxed) {
@@ -102,7 +111,6 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
         if settled.elapsed() >= Duration::from_secs(2) {
             settled = Instant::now();
             core.settle_site();
-            core.tag_crashes();
             core.auto_switch_turn(&mut next_switch_look, &mut unreachable);
         }
         // A site found on the network and asked: kept once it approves, else forgotten.
@@ -128,41 +136,38 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
                 // (R.32 stage 2: a rate change holds its place ~27 s, a read 4-6 s) have
                 // two places of their own, so they never make the matrix's subscriptions
                 // and the pool's routes "busy" (bug run 2026-11-26).
-                static ASKING: std::sync::atomic::AtomicUsize =
-                    std::sync::atomic::AtomicUsize::new(0);
-                static SETTINGS_ASKING: std::sync::atomic::AtomicUsize =
-                    std::sync::atomic::AtomicUsize::new(0);
                 let op = m
                     .children_named("netaudio_do")
                     .next()
                     .map(|d| d.attr("op").unwrap_or("").trim().to_owned());
                 let slow = op.is_some();
-                let (places, most): (&'static std::sync::atomic::AtomicUsize, usize) =
+                let (places, most): (Arc<std::sync::atomic::AtomicUsize>, usize) =
                     if op.as_deref().is_some_and(|o| {
                         o == "read_settings"
                             || idn_aoip_device::writes::Command::from_op(o).is_some()
                     }) {
-                        (&SETTINGS_ASKING, 2)
+                        (settings_asking.clone(), 2)
                     } else {
-                        (&ASKING, 4)
+                        (asking.clone(), 4)
                     };
                 if slow && places.fetch_add(1, Ordering::Relaxed) < most {
                     let (core2, e2) = (core.clone(), e.clone());
                     // (Kept here too: answered "busy" when no thread starts; bug run L1-8:
                     // moved into the closure, no answer at all.)
                     let id = m.attr("id").unwrap_or("0").to_owned();
+                    let given_back = places.clone();
                     let spawned = std::thread::Builder::new()
                         .name("idn-node-netaudio".into())
                         .spawn(move || {
                             // Given back however it ends (bug run N2-8: a panic kept the
                             // place; after four, every change was "busy" until a restart).
-                            struct Done(&'static std::sync::atomic::AtomicUsize);
+                            struct Done(Arc<std::sync::atomic::AtomicUsize>);
                             impl Drop for Done {
                                 fn drop(&mut self) {
                                     self.0.fetch_sub(1, Ordering::Relaxed);
                                 }
                             }
-                            let _done = Done(places);
+                            let _done = Done(given_back);
                             let reply = core2.apply_node_set(&m, &e2);
                             e2.send_to_authority(&reply);
                         });
@@ -193,7 +198,7 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
                 // (And the site clock's running numbers (its offset, delay, jitter and the
                 // map of site time, new at every read) count as a change only while a
                 // matrix watches: with them an idle Node sent its whole report, ~3.8 KB,
-                // every 2 s for good (lab 473(c)). The clock's state, leader and settings
+                // every 2 s for good (a lab check). The clock's state, leader and settings
                 // still count.)
                 let x = if core.matrix_watching() {
                     r.to_xml()
@@ -372,6 +377,8 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
             }
             _ => {}
         }
+        // (The automatic protocol's choice, idn-clock.md §C.8.)
+        core.clock_auto_tick();
         let id = core.identity();
         let state = format!(
             "{} {}",
@@ -476,6 +483,7 @@ mod tests {
                 rate: 1.000_001,
             },
             two_domains: false,
+            grandmaster_priority1: 128,
         };
         let report = |s: &Status, jitter: &str| {
             // The machine's running numbers differ at each read too.

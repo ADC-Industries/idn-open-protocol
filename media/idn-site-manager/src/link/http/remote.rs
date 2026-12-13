@@ -77,16 +77,16 @@ pub(super) struct UserSetBody {
 /// audited as the LAN API's `user` command is, a failure too.
 pub(super) async fn user_set(
     State(app): State<App>,
-    h: HeaderMap,
+    c: Caller,
     Json(b): Json<UserSetBody>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Admin) {
+    if let Err(e) = c.need(&app, Role::Admin) {
         return e;
     }
     let r = crate::site_api::role_of(Some(&b.role))
         .and_then(|role| crate::site_api::user_set(&app.sm, &b.username, Some(&b.password), role));
     app.sm.audit_result(
-        &who(&app, &h),
+        &c.name,
         "",
         "user",
         serde_json::json!({ "action": "set", "name": b.username, "role": b.role,
@@ -105,12 +105,13 @@ pub(super) async fn user_remove(
     h: HeaderMap,
     Path(name): Path<String>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Admin) {
-        return e;
-    }
+    let c = match require(&app, &h, Role::Admin) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     let r = crate::site_api::user_remove(&app.sm, &name);
     app.sm.audit_result(
-        &who(&app, &h),
+        &c.name,
         "",
         "user",
         serde_json::json!({ "action": "remove", "name": name }),
@@ -148,38 +149,37 @@ pub(super) async fn audit(
     }
 }
 
+/// `GET /api/screens` (viewers): [`crate::site_api::support::screens`].
 pub(super) async fn screens(State(app): State<App>, h: HeaderMap) -> Response {
     if let Err(e) = require(&app, &h, Role::Viewer) {
         return e;
     }
-    Json(app.sm.screens()).into_response()
+    Json(crate::site_api::support::screens(&app.sm)).into_response()
 }
 
+/// `POST /api/machines/{fp}/screen {control?, notify?, …}` (viewers; to control:
+/// operators): [`crate::site_api::support::screen_start`], answered with the viewer's page
+/// and its one-time ticket; refused at the machine: [`refused_at_machine`].
 pub(super) async fn screen_start(
     State(app): State<App>,
-    h: HeaderMap,
+    c: Caller,
     Path(fp): Path<String>,
-    Json(mut body): Json<serde_json::Value>,
+    Json(body): Json<serde_json::Value>,
 ) -> Response {
     // Controlling needs operator; watching needs viewer.
-    let wants_control = body
-        .get("control")
-        .and_then(|c| c.as_bool())
-        .unwrap_or(false);
+    let wants_control = crate::site_api::support::screen_control(&body);
     let need = if wants_control {
         Role::Operator
     } else {
         Role::Viewer
     };
-    if let Err(e) = require(&app, &h, need) {
+    if let Err(e) = c.need(&app, need) {
         return e;
     }
-    if !body.is_object() {
-        body = serde_json::json!({});
-    }
-    let user = who(&app, &h);
-    match app.sm.start_screen(&fp, body, &user).await {
-        Ok((session, w, hgt)) => {
+    let user = c.name;
+    match crate::site_api::support::screen_start(&app.sm, &fp, body, &user).await {
+        Ok(s) => {
+            let session = s.session;
             // The viewer's page with a one-time ticket for its WebSocket.
             let ticket = app.tickets.issue(&session, wants_control);
             let url = format!(
@@ -187,20 +187,21 @@ pub(super) async fn screen_start(
                 if wants_control { "&control=1" } else { "" }
             );
             Json(serde_json::json!({
-                "session": session, "width": w, "height": hgt, "ticket": ticket, "url": url,
+                "session": session, "width": s.width, "height": s.height, "ticket": ticket,
+                "url": url,
             }))
             .into_response()
         }
-        // Refused at the machine: 403 with its reason (it was a 500).
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => refused_at_machine(&e),
-        Err(e) => fail(e),
+        // Refused at the machine: 403 with its reason (it was a 500). (The operation's
+        // only Forbidden.)
+        Err(crate::site_api::ApiError::Forbidden(why)) => refused_at_machine(&why),
+        Err(e) => api_err(&e),
     }
 }
 
 /// A session the machine refused (the person there said no, nobody was there to ask,
 /// its remote support is off): 403, `{"ok": false, "refused": true, "error", "reason"}`.
-fn refused_at_machine(e: &std::io::Error) -> Response {
-    let why = e.to_string();
+fn refused_at_machine(why: &str) -> Response {
     (
         StatusCode::FORBIDDEN,
         Json(serde_json::json!({ "ok": false, "refused": true, "error": why, "reason": why })),
@@ -208,28 +209,22 @@ fn refused_at_machine(e: &std::io::Error) -> Response {
         .into_response()
 }
 
+/// `POST /api/screen/{session}/stop` (viewers; another's session: operators):
+/// [`crate::site_api::support::screen_stop`].
 pub(super) async fn screen_stop(
     State(app): State<App>,
     h: HeaderMap,
     Path(session): Path<String>,
 ) -> Response {
-    let role = match require(&app, &h, Role::Viewer) {
-        Ok(r) => r,
+    let (role, user) = match require(&app, &h, Role::Viewer) {
+        Ok(c) => (c.role, c.name),
         Err(e) => return e,
     };
-    let user = who(&app, &h);
-    if !app.sm.has_screen(&session) {
-        return err(StatusCode::NOT_FOUND, "no such screen session");
-    }
-    match app
-        .sm
-        .stop_screen_as(&session, &user, role >= Role::Operator)
+    match crate::site_api::support::screen_stop(&app.sm, &session, &user, role >= Role::Operator)
         .await
     {
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            err(StatusCode::FORBIDDEN, e.to_string())
-        }
-        _ => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
@@ -238,27 +233,20 @@ pub(super) struct ChatBody {
     text: String,
 }
 
+/// `POST /api/machines/{fp}/chat {text}` (operators):
+/// [`crate::site_api::support::chat_send`].
 pub(super) async fn chat_send(
     State(app): State<App>,
-    h: HeaderMap,
+    c: Caller,
     Path(fp): Path<String>,
     Json(b): Json<ChatBody>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Operator) {
+    if let Err(e) = c.need(&app, Role::Operator) {
         return e;
     }
-    // (Refused before it goes anywhere: a trust message over its cap would close the
-    // machine's connection, §SM.10.7.)
-    if let Err(m) = idn_open_protocol::trust::check_remote_text("the chat message", &b.text) {
-        return err(StatusCode::PAYLOAD_TOO_LARGE, m);
-    }
-    let from = who(&app, &h);
-    match app.sm.send_chat(&fp, &from, &b.text).await {
+    match crate::site_api::support::chat_send(&app.sm, &fp, &c.name, &b.text).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-            err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string())
-        }
-        Err(e) => fail(e),
+        Err(e) => api_err(&e),
     }
 }
 
@@ -283,7 +271,8 @@ pub(super) async fn screen_ws(
             "no such ticket, or used, or older than a minute",
         );
     };
-    let Some((rx, keyframe, control, _fp)) = app.sm.screen_watch(&session) else {
+    // (The latest keyframe kept isn't sent: a viewer starts at the next one.)
+    let Some((rx, _, control, _fp)) = app.sm.screen_watch(&session) else {
         return err(StatusCode::NOT_FOUND, "no such session");
     };
     let may_control = control && ticket_control;
@@ -291,7 +280,37 @@ pub(super) async fn screen_ws(
     // bigger is taken.
     ws.max_message_size(SCREEN_WS_MAX)
         .max_frame_size(SCREEN_WS_MAX)
-        .on_upgrade(move |socket| screen_socket(app, session, socket, rx, keyframe, may_control))
+        .on_upgrade(move |socket| screen_socket(app, session, socket, rx, may_control))
+}
+
+/// Which of a session's pictures go to a viewer: each leans on the ones before it back to
+/// a keyframe, so none until a keyframe when the viewer joins and again after it fell
+/// behind and lost some; then all of them. A record's first byte is its keyframe flag.
+struct FromKeyframe {
+    waiting: bool,
+}
+
+impl FromKeyframe {
+    /// A viewer joining waits for the next keyframe on the live stream: given the latest
+    /// one kept, it missed the pictures between that and its joining and smeared for up
+    /// to 2 s (bug run 2026-12).
+    fn joining() -> Self {
+        FromKeyframe { waiting: true }
+    }
+
+    /// Pictures were lost: none until the next keyframe (bug run 2026-12).
+    fn lost(&mut self) {
+        self.waiting = true;
+    }
+
+    /// Whether `rec` goes to the viewer.
+    fn pass(&mut self, rec: &[u8]) -> bool {
+        if self.waiting && rec.first() == Some(&0) {
+            return false;
+        }
+        self.waiting = false;
+        true
+    }
 }
 
 pub(super) async fn screen_socket(
@@ -299,7 +318,6 @@ pub(super) async fn screen_socket(
     session: String,
     socket: WebSocket,
     mut rx: tokio::sync::broadcast::Receiver<std::sync::Arc<Vec<u8>>>,
-    keyframe: Option<std::sync::Arc<Vec<u8>>>,
     may_control: bool,
 ) {
     use futures::{SinkExt, StreamExt};
@@ -307,23 +325,20 @@ pub(super) async fn screen_socket(
     // Count this viewer so the session ends when the last one leaves (idn-site-manager.md §SM.10.3).
     sm.viewer_joined(&session);
     let (mut tx, mut inbound) = socket.split();
-    // The latest keyframe first, so decoding can start before the next one.
-    if let Some(k) = keyframe
-        && tx.send(Message::Binary(k.to_vec().into())).await.is_err()
-    {
-        sm.viewer_left(&session).await;
-        return;
-    }
     let send = &mut tx;
+    let mut gate = FromKeyframe::joining();
     loop {
         tokio::select! {
             frame = rx.recv() => match frame {
                 Ok(rec) => {
-                    if send.send(Message::Binary(rec.to_vec().into())).await.is_err() {
+                    if !gate.pass(&rec) {
+                        continue;
+                    }
+                    if send.send(picture(rec)).await.is_err() {
                         break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => gate.lost(),
                 Err(_) => break,
             },
             msg = inbound.next() => match msg {
@@ -364,6 +379,18 @@ pub(super) async fn screen_socket(
     sm.viewer_left(&session).await;
 }
 
+/// A picture record every viewer shares, as a message: its bytes handed over as they are
+/// (each viewer copied each picture; bug run 2026-12).
+fn picture(rec: std::sync::Arc<Vec<u8>>) -> Message {
+    struct Shared(std::sync::Arc<Vec<u8>>);
+    impl AsRef<[u8]> for Shared {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    Message::Binary(axum::body::Bytes::from_owner(Shared(rec)))
+}
+
 pub(super) async fn screen_page() -> Response {
     (
         [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -373,3 +400,38 @@ pub(super) async fn screen_page() -> Response {
 }
 
 pub(super) const SCREEN: &str = include_str!("../ui/screen.html");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A picture goes to each viewer's socket as the bytes all share, not a copy each (bug
+    /// run 2026-12).
+    #[test]
+    fn a_picture_is_handed_over_without_a_copy() {
+        let rec = std::sync::Arc::new(vec![1u8, 0, 0, 0, 0, 0, 0, 0, 0, 7]);
+        let Message::Binary(b) = picture(rec.clone()) else {
+            panic!("a binary message");
+        };
+        assert_eq!(&b[..], &rec[..]);
+        assert_eq!(b.as_ptr(), rec.as_ptr());
+    }
+
+    /// A viewer that joins is sent nothing until the next keyframe on the live stream,
+    /// then every picture; after it lost some, again from the next keyframe (bug run
+    /// 2026-12: a joining viewer smeared until the keyframe after).
+    #[test]
+    fn a_joining_viewer_starts_at_the_next_keyframe() {
+        let delta = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 7];
+        let key = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 7];
+        let mut gate = FromKeyframe::joining();
+        assert!(!gate.pass(&delta), "a delta before any keyframe");
+        assert!(!gate.pass(&delta));
+        assert!(gate.pass(&key), "the next keyframe");
+        assert!(gate.pass(&delta), "the deltas after it");
+        gate.lost();
+        assert!(!gate.pass(&delta), "a delta after pictures were lost");
+        assert!(gate.pass(&key));
+        assert!(gate.pass(&delta));
+    }
+}

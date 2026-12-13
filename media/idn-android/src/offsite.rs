@@ -443,9 +443,9 @@ fn compressed(p: ViewerVideo) -> InputEvent {
 /// Sound as an input's: every channel of the source, in order (no channel metadata, so
 /// the player picks as for a whole source).
 fn audio(block: idn_open_protocol::api::AudioBlock) -> InputEvent {
-    let samples = block.channels.first().map_or(0, Vec::len) as u32;
-    InputEvent::Audio(AudioIn {
-        header: AudioHeader {
+    let samples = block.channels.first().map_or(0, |c| c.len()) as u32;
+    InputEvent::Audio(AudioIn::new(
+        AudioHeader {
             fourcc: AudioHeader::FOWT,
             samples,
             channels: block.channels.len() as u32,
@@ -454,12 +454,11 @@ fn audio(block: idn_open_protocol::api::AudioBlock) -> InputEvent {
             timestamp: 0,
             metadata: None,
         },
-        channels: block.channels,
-        via: "link",
-        received: Instant::now(),
-        present_at: None,
-        present_site_us: None,
-    })
+        // (Each taken without a copy: nothing else holds a decoded block.)
+        idn_open_protocol::api::Samples::into_vecs(block.channels),
+        "link",
+        Instant::now(),
+    ))
 }
 
 #[cfg(test)]
@@ -501,10 +500,7 @@ mod tests {
     /// Every channel comes, with no channel list: the player picks as for a whole source.
     #[test]
     fn sound_reads_as_a_whole_source() {
-        let InputEvent::Audio(a) = audio(AudioBlock {
-            sample_rate: 48_000,
-            channels: vec![vec![0.0; 480]; 6],
-        }) else {
+        let InputEvent::Audio(a) = audio(AudioBlock::new(48_000, vec![vec![0.0; 480]; 6])) else {
             panic!("not sound")
         };
         assert_eq!(

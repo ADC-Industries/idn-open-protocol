@@ -18,7 +18,7 @@
 //! - Each route's `state` and `words` (a device subscription's status as the device gives
 //!   it, [`net_status`]).
 
-use idn_open_protocol::trust::NodeReport;
+use idn_authority::NodeReport;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 

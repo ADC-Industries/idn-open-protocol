@@ -38,22 +38,29 @@ pub fn with_count(xml: &str, n: u32) -> Option<String> {
 
 /// The modes listed (width, height, refresh).
 pub fn modes_of(xml: &str) -> Vec<(u32, u32, u32)> {
+    resolutions(xml).into_iter().map(|(_, _, m)| m).collect()
+}
+
+/// Each `<resolution>` listed: where it starts and ends (after its `</resolution>`), and
+/// its mode.
+fn resolutions(xml: &str) -> Vec<(usize, usize, (u32, u32, u32))> {
     let num = |s: &str, tag: &str| -> Option<u32> {
         let a = s.find(&format!("<{tag}>"))? + tag.len() + 2;
         let b = s[a..].find(&format!("</{tag}>"))? + a;
         s[a..b].trim().parse().ok()
     };
     let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(a) = rest.find("<resolution>") {
-        let Some(b) = rest[a..].find("</resolution>") else {
+    let mut at = 0;
+    while let Some(a) = xml[at..].find("<resolution>").map(|a| a + at) {
+        let Some(b) = xml[a..].find("</resolution>").map(|b| b + a) else {
             break;
         };
-        let r = &rest[a..a + b];
+        let r = &xml[a..b];
         if let (Some(w), Some(h)) = (num(r, "width"), num(r, "height")) {
-            out.push((w, h, num(r, "refresh_rate").unwrap_or(60)));
+            let end = b + "</resolution>".len();
+            out.push((a, end, (w, h, num(r, "refresh_rate").unwrap_or(60))));
         }
-        rest = &rest[a + b..];
+        at = b;
     }
     out
 }
@@ -63,6 +70,14 @@ pub fn modes_of(xml: &str) -> Vec<(u32, u32, u32)> {
 pub fn with_mode(xml: &str, (w, h, hz): (u32, u32, u32)) -> Option<String> {
     let mut x = xml.to_owned();
     if modes_of(&x).first() != Some(&(w, h, hz)) {
+        // Listed further down: taken out there, so it is listed once, first (it was added
+        // again at every such add; bug run 2026-12).
+        for (a, b, m) in resolutions(&x).into_iter().rev() {
+            if m == (w, h, hz) {
+                let start = x[..a].trim_end().len();
+                x.replace_range(start..b, "");
+            }
+        }
         let a = x.find("<resolutions>")? + "<resolutions>".len();
         let entry = format!(
             "\r\n        <resolution>\r\n            <width>{w}</width>\r\n            <height>{h}</height>\r\n            <refresh_rate>{hz}</refresh_rate>\r\n        </resolution>"
@@ -122,12 +137,12 @@ pub fn ensure_settings() -> io::Result<()> {
     {
         std::fs::create_dir_all(settings_dir())?;
         idn_common::fsutil::lock_down_dir(&settings_dir())?;
-        let _ = std::process::Command::new("icacls")
+        // (Windows' own icacls by full path, at most ten seconds: code review.)
+        use idn_common::cmd::RunWithin;
+        let _ = std::process::Command::new(crate::service::system_tool("icacls.exe"))
             .arg(settings_dir())
             .args(["/grant", "*S-1-5-32-545:(OI)(CI)RX"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+            .output_within(std::time::Duration::from_secs(10));
     }
     let f = settings_file();
     if f.is_file() {
@@ -311,5 +326,10 @@ mod tests {
         // Already first: unchanged.
         assert_eq!(with_mode(&x, (3840, 2160, 120)).unwrap(), x);
         assert_eq!(count_of(&x), Some(3));
+        // Listed but not first: moved to the top, not listed twice (bug run 2026-12).
+        let y = with_mode(&x, (1920, 1080, 60)).unwrap();
+        let y = with_mode(&y, (3840, 2160, 120)).unwrap();
+        assert_eq!(modes_of(&y), vec![(3840, 2160, 120), (1920, 1080, 60), (800, 600, 30)]);
+        assert_eq!(with_mode(&y, (3840, 2160, 120)).unwrap(), y);
     }
 }

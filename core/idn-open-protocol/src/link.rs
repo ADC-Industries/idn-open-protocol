@@ -41,7 +41,7 @@ mod handoff;
 mod site_bytes;
 pub mod site_media;
 pub use handoff::*;
-use site_bytes::{Bytes, RecvWay, SendWay};
+use site_bytes::{Bytes, LastHandle, RecvWay, SendWay};
 mod verify;
 pub use media::{announce, offered};
 use verify::*;
@@ -102,8 +102,34 @@ pub struct Identity {
 #[derive(Debug)]
 pub struct KeyMemory {
     path: Option<PathBuf>,
-    keys: Mutex<BTreeMap<String, String>>,
+    keys: Arc<Mutex<Remembered>>,
+    /// The change count the file holds; held while the file is written (one at a time,
+    /// each writing the keys as they are then).
+    saved: Arc<Mutex<u64>>,
 }
+
+/// What a [`KeyMemory`] holds.
+#[derive(Debug, Default)]
+struct Remembered {
+    /// The key and when it was last seen (a [`Remembered::seen`] count), by peer name.
+    by_name: BTreeMap<String, (String, u64)>,
+    /// How often the keys changed (what a save has caught up with).
+    changes: u64,
+    /// Counts checks: the most recent check has the highest.
+    seen: u64,
+    /// A writer thread is on its way or writing: no other one is started.
+    writing: bool,
+    /// Writes of the file (for tests).
+    #[cfg(test)]
+    writes: u64,
+}
+
+/// Peer names a [`KeyMemory`] keeps; the one seen longest ago is dropped for a new one.
+/// A receiver names itself as it likes, as often as it likes (`ndi_identify`), so without
+/// a bound one connection could grow the memory and its file for ever. A site's peers
+/// are a few dozen; 512 leaves room for many, with a file of at most about 0.5 MB (a
+/// receiver's name is capped at 256 characters).
+const MAX_PEERS: usize = 512;
 
 /// The IDN link of a device (§E.11): its key for mode `open` and the keys of the peers
 /// it has seen. Encryption with a passphrase or site trust comes from the device's
@@ -227,9 +253,9 @@ pub struct LinkMedia {
     /// Audio bytes queued and not yet written to the connection.
     pending_audio: Arc<AtomicU64>,
     conn: quinn::Connection,
-    /// The lowest smoothed round trip seen on this connection (µs): the path's delay
-    /// without queueing, which [`queueing`] measures against.
-    min_rtt_us: AtomicU64,
+    /// The lowest smoothed round trip seen on this connection lately (µs): the path's
+    /// delay without queueing, which [`queueing`] measures against.
+    rtt_floor: Mutex<RttFloor>,
     /// Video skipping: the accumulated share of frames to skip, and when the last video
     /// message was accepted.
     pace: Mutex<(f64, Instant)>,
@@ -289,6 +315,8 @@ pub static SIMULATE_SLOW_MS: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone)]
 pub struct SiteConn {
     way: Arc<Bytes>,
+    /// Shared by the handles: the link ends as the last goes.
+    _last: Arc<LastHandle>,
     /// The peer's name, as its carrier knows it.
     pub peer_name: String,
     /// The peer's key fingerprint.

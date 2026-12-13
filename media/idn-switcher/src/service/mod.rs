@@ -74,6 +74,11 @@ fn saved_mixes(st: &Value) -> Value {
 struct Streams {
     #[cfg(feature = "ffmpeg")]
     gateway: Arc<idn_ffmpeg::gateway::Gateway>,
+    /// The program output's tap into `gateway`, held for its `Drop`: dropping it stops the
+    /// program's pictures and sound reaching its streams and recordings. (It was dropped
+    /// at the end of `Service::start`.)
+    #[cfg(feature = "ffmpeg")]
+    _program_tap: idn_open_protocol::api::Tap,
     #[cfg(feature = "ffmpeg")]
     ff: Arc<idn_ffmpeg::Ffmpeg>,
     /// ISO recordings by id (their file destination's id): each input's own encoder.
@@ -102,7 +107,7 @@ struct Streams {
     /// (§S.17a): as [`Media`]'s.
     roots: Vec<std::path::PathBuf>,
     /// The switcher's typed events (§S.37), shared with the service.
-    events: Arc<idn_open_protocol::web::problems::Events>,
+    events: Arc<idn_web::problems::Events>,
     /// Each destination's counters and typed reason at the last look (§S.37): dropped
     /// packets, skipped pictures, the reason said, failed.
     seen: Mutex<std::collections::BTreeMap<u64, StreamSeen>>,
@@ -157,6 +162,8 @@ enum IsoTaps {
     Mix { _tap: idn_open_protocol::api::Tap },
 }
 
+/// The switcher as a service ([`Service::start`]): the engine with its commands by name,
+/// its saved setup, show, files, streams and recordings, and the HTTP API's answers.
 pub struct Service {
     sw: Arc<Switcher>,
     /// Saved preset inputs and virtual shots whose camera isn't here yet (§S.21): made
@@ -171,13 +178,16 @@ pub struct Service {
     unplaced_globals: Mutex<std::collections::BTreeMap<u64, Value>>,
     streams: Streams,
     media: Media,
+    /// The streams' and media players' state as last looked at, shared by every long-poll
+    /// client.
+    outside: http::OutsideLook,
     /// Outputs full screen on this machine's displays (idn-display §D.3).
     displays: crate::displays::Displays,
     /// The show: the cue list and where it is (§S.27), and its last error.
     show: Mutex<crate::show::Runner>,
-    /// Errors from cues' actions, by cue (kept until that cue fires again), and a count
-    /// of the show's changes (the clients' long poll wakes on it).
+    /// Errors from cues' actions, by cue (kept until that cue fires again).
     show_errors: Arc<Mutex<ShowErrors>>,
+    /// A count of the show's changes (the clients' long poll wakes on it).
     show_version: Arc<std::sync::atomic::AtomicU64>,
     /// The CPU time last looked at: when, how much, and the % worked out then.
     cpu_seen: Mutex<Option<(Instant, Duration, f64)>>,
@@ -194,15 +204,15 @@ pub struct Service {
     setup_gen: std::sync::atomic::AtomicU64,
     /// The last change applied per client and control over HTTP (per-control sequence
     /// numbers, `X-IDN-Seq`).
-    seq: Mutex<idn_open_protocol::web::events::Sequencer>,
+    seq: Mutex<idn_web::events::Sequencer>,
     /// Every change, who made it and from where (`audit.jsonl` in its folder; §S.35).
-    audit: Arc<idn_open_protocol::web::audit::Audit>,
+    audit: Arc<idn_web::audit::Audit>,
     /// Site-signed tokens for the switcher on this machine, checked with its Node's site
     /// membership (idn-site-manager.md §SM.3.5); none without a Node.
-    tokens: Option<Arc<idn_open_protocol::web::TokenCheck>>,
+    tokens: Option<Arc<idn_web::TokenCheck>>,
     /// Typed failure events (§S.37): the push channel's, the Site Manager's log through
     /// the Node (rate-limited).
-    events: Arc<idn_open_protocol::web::problems::Events>,
+    events: Arc<idn_web::problems::Events>,
     /// The failure watch's memory between rounds (§S.37).
     watcher: Mutex<problems::Watcher>,
 }
@@ -266,21 +276,6 @@ struct UndoLog {
 
 /// Steps kept each way.
 const UNDO_STEPS: usize = 100;
-/// The commands undo covers.
-const UNDOABLE: &[&str] = &[
-    "add_input",
-    "remove_input",
-    "rename_input",
-    "title",
-    "scene_items",
-    "global_layer",
-    "filters",
-    "show_set",
-    "cue_add",
-    "cue_update",
-    "cue_delete",
-    "cue_move",
-];
 
 /// The scenes, kept in the state directory.
 const SCENES_FILE: &str = "scenes.json";
@@ -298,7 +293,9 @@ const SOURCES_FILE: &str = "sources.json";
 const FILTERS_FILE: &str = "filters.json";
 /// Cameras' control, by label (§S.21).
 const CAMERAS_FILE: &str = "cameras.json";
-/// Inputs' sound sync offsets (`audio_offset`, ms), by label (§S.28).
+/// Inputs' delays (`input_delay`: `{picture_ms, sound_ms}`), by label (§S.28). (The file
+/// keeps its name from when it held one number per input: a number alone is read as a
+/// sound delay.)
 const AUDIO_OFFSETS_FILE: &str = "audio-offsets.json";
 /// Scenes' desk snapshots recalled as they go live, by label.
 const SCENE_SNAPSHOTS_FILE: &str = "scene-snapshots.json";
@@ -309,6 +306,8 @@ const TIMERS_FILE: &str = "timers.json";
 const MONITOR_FILE: &str = "monitor.json";
 /// The compositor's chroma setting, "4:2:2 for graphics" and hold (§S.2a).
 const CHROMA_FILE: &str = "chroma.json";
+/// What the frame clock follows (`clock`).
+const CLOCK_FILE: &str = "clock.json";
 /// What each screen shows (idn-display §D.3).
 const SCREENS_FILE: &str = "screens.json";
 /// The show loaded, and the shows saved by name (§S.27).
@@ -336,7 +335,7 @@ const SETUP_CURRENT: &str = "setup-current.txt";
 const PCO_FILE: &str = "planning-center.json";
 
 /// The service's folder (its saved setup, shows, templates; [`ServiceConfig::dir`]), set
-/// at its start: one switcher service a process (the engine's rate is the process's too).
+/// at its start: one switcher service a process.
 static STATE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 fn state_dir() -> std::path::PathBuf {
@@ -364,6 +363,7 @@ struct Media {
     /// The program's rate: files' pictures above it aren't downloaded or converted.
     #[cfg(feature = "ffmpeg")]
     fps: (u32, u32),
+    /// The outputs files and lists play into: unlisted, in a group of their own.
     #[cfg(feature = "ffmpeg")]
     publisher: idn_open_protocol::api::Publisher,
     #[cfg(feature = "ffmpeg")]
@@ -390,8 +390,8 @@ struct Media {
     library: Mutex<
         Option<(
             std::time::Instant,
-            Arc<idn_open_protocol::library::Library>,
-            idn_open_protocol::library::Catalog,
+            Arc<idn_library::Library>,
+            idn_library::Catalog,
         )>,
     >,
 }

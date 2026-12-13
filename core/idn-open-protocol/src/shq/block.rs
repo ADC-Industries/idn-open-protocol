@@ -19,6 +19,8 @@ pub(super) struct BlockCtx {
     pub(super) hi: [u16; 64],
     /// Reconstruct 4 × 4 blocks for a half-size picture ([`idct::idct_half`]).
     pub(super) half: bool,
+    /// The inverse DCT's arithmetic, looked up once for all the blocks.
+    pub(super) precision: idct::Precision,
 }
 
 impl BlockCtx {
@@ -36,6 +38,7 @@ impl BlockCtx {
             precise: false,
             hi: [0; 64],
             half: false,
+            precision: idct::idct_precision(),
         }
     }
 
@@ -111,7 +114,7 @@ impl BlockCtx {
         } else if self.precise {
             idct::idct_8x8_hi(&f, out, &mut self.hi);
         } else {
-            idct::idct_8x8(&f, out);
+            idct::idct_8x8_in(&f, out, self.precision);
         }
         Ok(true)
     }

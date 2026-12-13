@@ -2,13 +2,16 @@
 
 use super::*;
 
+/// State changes kept for [`Enrollment::recv`] until taken.
+pub(super) const EVENTS_KEPT: usize = 64;
+
 impl Enrollment {
     /// The current state.
     pub fn state(&self) -> TrustState {
         self.state.lock_ok().clone()
     }
 
-    /// The next state change, waiting up to `timeout`.
+    /// The next state change, waiting up to `timeout` (the last 64 are kept).
     pub fn recv(&self, timeout: Duration) -> Option<TrustState> {
         let (q, cv) = &self.events;
         let mut q = q.lock_ok();
@@ -102,27 +105,35 @@ impl Enrollment {
     pub(super) fn apply_crl(&self, creds: &DeviceCreds, der: &[u8]) -> io::Result<bool> {
         if let Some(crl) = creds.anchor.accept_crl(der)? {
             if self.node.is_none() {
-                let _ = super::super::pki::write_private(&self.path("crl.der"), der);
+                let _ = idn_common::fsutil::write_private(&self.path("crl.der"), der);
             }
-            if creds
-                .anchor
-                .verify_with(&creds.cert_der, false)
-                .is_ok_and(|me| crl.serials.contains(&me.serial))
-            {
-                self.forget_creds();
-                self.set(TrustState::Revoked);
-                return Ok(false);
-            }
-            self.sessions.lock_ok().retain(|(serial, sock)| {
-                if crl.serials.contains(serial) {
-                    let _ = sock.shutdown(std::net::Shutdown::Both);
-                    false
-                } else {
-                    true
-                }
-            });
+            return Ok(self.crl_taken(creds, &crl));
         }
         Ok(true)
+    }
+
+    /// What a newer revocation list means here, however it came (the trust connection,
+    /// the Node, the folder's file): this device's own serial in it, revoked (false);
+    /// sessions with peers it revokes closed (§E.10.6).
+    pub(super) fn crl_taken(&self, creds: &DeviceCreds, crl: &super::super::pki::Crl) -> bool {
+        if creds
+            .anchor
+            .verify_with(&creds.cert_der, false)
+            .is_ok_and(|me| crl.serials.contains(&me.serial))
+        {
+            self.forget_creds();
+            self.set(TrustState::Revoked);
+            return false;
+        }
+        self.sessions.lock_ok().retain(|(serial, sock)| {
+            if crl.serials.contains(serial) {
+                let _ = sock.shutdown(std::net::Shutdown::Both);
+                false
+            } else {
+                true
+            }
+        });
+        true
     }
 
     /// TLS credentials, once enrolled.
@@ -133,7 +144,7 @@ impl Enrollment {
 
     /// This device's name in the site, once enrolled: its certificate's, which is the
     /// name it asked with or the one the operator gave as it was approved
-    /// ([`Authority::approve_as`](crate::trust::Authority::approve_as)).
+    /// ([`Authority::approve`](crate::trust::Authority::approve)).
     pub fn name_in_site(&self) -> Option<String> {
         let c = self.creds()?;
         c.anchor
@@ -152,7 +163,13 @@ impl Enrollment {
         if *cur != st {
             *cur = st.clone();
             let (q, cv) = &self.events;
-            q.lock_ok().push_back(st);
+            let mut q = q.lock_ok();
+            // Most holders only read `state` and never take these: the oldest go (bug run
+            // 2026-12: a link that dropped and came back grew the queue for good).
+            if q.len() >= EVENTS_KEPT {
+                q.pop_front();
+            }
+            q.push_back(st);
             cv.notify_all();
         }
     }
@@ -169,8 +186,17 @@ impl Enrollment {
             return;
         };
         let Ok(anchor) = Anchor::new(ca) else { return };
-        if let Ok(crl) = std::fs::read(self.path("crl.der")) {
-            let _ = anchor.accept_crl(&crl);
+        if let Ok(crl) = std::fs::read(self.path("crl.der"))
+            && let Ok(Some(crl)) = anchor.accept_crl(&crl)
+            && anchor
+                .verify_with(&cert, false)
+                .is_ok_and(|me| crl.serials.contains(&me.serial))
+        {
+            // Revoked while it was off (the list came by the link, which has no other
+            // way to say so): no credentials (bug run 2026-12: it started as enrolled).
+            self.forget_creds();
+            self.set(TrustState::Revoked);
+            return;
         }
         let key = match KeyFile::load_or_create(&self.path("device.key")) {
             Ok(k) => k,

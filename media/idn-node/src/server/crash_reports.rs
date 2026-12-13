@@ -20,6 +20,8 @@ impl NodeCore {
         let path = dir.join(name);
         if !path.exists() {
             std::fs::write(&path, text.as_bytes())?;
+            // Noted with the site active now: it goes to that site (§N.43.1).
+            self.crash_site(&path);
             self.log(&format!(
                 "{app} crashed: report {name} kept for the Site Manager"
             ));
@@ -114,8 +116,9 @@ impl NodeCore {
         id
     }
 
-    /// Notes the active site beside every crash report not noted yet (every 2 s, and
-    /// before a switch), so each goes to the site it was written in.
+    /// Notes the active site beside every crash report not noted yet (at the start, and
+    /// before a switch), so each goes to the site it was written in. (A report kept while
+    /// the Node runs is noted as it is kept: [`NodeCore::keep_crash`].)
     pub(super) fn tag_crashes(&self) {
         for e in std::fs::read_dir(self.crashes_dir())
             .into_iter()
@@ -133,23 +136,20 @@ impl NodeCore {
     /// that told it where its log is, the newest part of each (256 KB; 600 KB in all,
     /// under the trust messages' 1 MiB).
     pub(super) fn log_snapshot(&self) -> Vec<Element> {
-        let mut files: Vec<(String, PathBuf)> = Vec::new();
         let own = idn_open_protocol::diag::current();
-        if let Some((app, path)) = own.clone() {
-            files.push((app, path));
-        }
         // Checked again now, as they are (the file or its folder made a link to the
         // Node's key since it was named: read with the Node's rights, deep bug run
         // 2026-11-09).
-        files.extend(
-            self.log_files()
-                .into_iter()
-                .filter(|(_, p)| self.still_a_program_log(p)),
-        );
+        let programs: Vec<(String, PathBuf)> = self
+            .log_files()
+            .into_iter()
+            .filter(|(_, p)| self.still_a_program_log(p))
+            .collect();
+        let files = snapshot_order(own.clone(), programs);
         let mut left: u64 = 600 << 10;
         let mut out = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
-        for (app, path) in files.into_iter().rev() {
+        for (app, path) in files {
             if !seen.insert(path.clone()) || left == 0 {
                 continue;
             }
@@ -194,6 +194,16 @@ impl NodeCore {
     }
 }
 
+/// The order a log snapshot reads the logs in, each taking from what is left of its
+/// budget: the Node's own first (it was read last, and three large program logs left it
+/// nothing; bug run 2026-12), then the programs', the last to name its log first.
+fn snapshot_order(
+    own: Option<(String, PathBuf)>,
+    programs: Vec<(String, PathBuf)>,
+) -> Vec<(String, PathBuf)> {
+    own.into_iter().chain(programs.into_iter().rev()).collect()
+}
+
 /// A crash report's site when it was written in none.
 const NO_SITE: &str = "none";
 
@@ -219,6 +229,22 @@ fn to_send(all: bool, sent_here: Option<Instant>, sent_file: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Node's own log is read first, so programs' large logs can't use up the
+    /// snapshot's budget before it.
+    #[test]
+    fn a_log_snapshot_reads_the_nodes_own_log_first() {
+        let f = |a: &str| (a.to_owned(), PathBuf::from(format!("/logs/{a}.log")));
+        let order = snapshot_order(
+            Some(f("idn-node")),
+            vec![f("switcher"), f("mixer"), f("aoip")],
+        );
+        assert_eq!(
+            order.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(),
+            ["idn-node", "aoip", "mixer", "switcher"]
+        );
+        assert_eq!(snapshot_order(None, vec![f("mixer")]), [f("mixer")]);
+    }
 
     /// A report sent since the start is not sent again at the next look, even with its
     /// `.sent` file missing (it couldn't be written); on a new connection it is, within

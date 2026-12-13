@@ -13,7 +13,10 @@ use super::*;
 /// installations use [`with_file`](StickyStore::with_file).
 #[derive(Debug, Default)]
 pub struct StickyStore {
-    seen: Mutex<BTreeSet<(String, String)>>,
+    /// The devices, and how often they changed (what a save has caught up with).
+    seen: Arc<Mutex<(BTreeSet<(String, String)>, u64)>>,
+    /// The change count the file holds; held while the file is written or deleted.
+    saved: Arc<Mutex<u64>>,
     path: Option<PathBuf>,
 }
 
@@ -44,7 +47,8 @@ impl StickyStore {
             }
         };
         Arc::new(StickyStore {
-            seen: Mutex::new(seen),
+            seen: Arc::new(Mutex::new((seen, 0))),
+            saved: Default::default(),
             path: Some(path),
         })
     }
@@ -53,33 +57,86 @@ impl StickyStore {
     pub fn contains(&self, key_id: &str, peer: &str) -> bool {
         self.seen
             .lock_ok()
+            .0
             .contains(&(key_id.to_owned(), peer.to_owned()))
     }
 
+    /// Remembered at once in this process; the file is written behind it, never on the
+    /// caller's thread: this runs as a session starts, and a write with its sync took over
+    /// a second on a busy disk (a machine recording), holding that session's start (found
+    /// 2026-12-10).
     #[doc(hidden)]
     pub fn remember(&self, key_id: &str, peer: &str) {
         let mut s = self.seen.lock_ok();
-        if s.insert((key_id.to_owned(), peer.to_owned()))
-            && let Some(p) = &self.path
-        {
-            let text: String = s.iter().map(|(k, n)| format!("{k} {n}\n")).collect();
-            // Replaced whole or not at all (a power cut mid-write used to leave it empty).
-            if let Err(e) = crate::trust::pki::write_private(p, text.as_bytes()) {
-                crate::log::log(&format!(
-                    "secure: can't write the sticky file {}: {e}",
-                    p.display()
-                ));
+        if !s.0.insert((key_id.to_owned(), peer.to_owned())) {
+            return;
+        }
+        s.1 += 1;
+        drop(s);
+        let Some(p) = self.path.clone() else { return };
+        let (seen, saved) = (self.seen.clone(), self.saved.clone());
+        let started = std::thread::Builder::new()
+            .name("idn-sticky".into())
+            .spawn(move || Self::save(&p, &seen, &saved));
+        if started.is_err() {
+            self.flush();
+        }
+    }
+
+    /// Waits until the file holds the devices as they are now (a store dropped does so
+    /// itself).
+    pub fn flush(&self) {
+        if let Some(p) = &self.path {
+            Self::save(p, &self.seen, &self.saved);
+        }
+    }
+
+    /// Writes the devices as they are now, unless the file holds them already.
+    fn save(
+        p: &std::path::Path,
+        seen: &Mutex<(BTreeSet<(String, String)>, u64)>,
+        saved: &Mutex<u64>,
+    ) {
+        let mut saved = saved.lock_ok();
+        let (text, n) = {
+            let s = seen.lock_ok();
+            if s.1 == *saved {
+                return;
             }
+            let t: String = s.0.iter().map(|(k, n)| format!("{k} {n}\n")).collect();
+            (t, s.1)
+        };
+        // Replaced whole or not at all (a power cut mid-write used to leave it empty).
+        match idn_common::fsutil::write_private(p, text.as_bytes()) {
+            Ok(()) => *saved = n,
+            Err(e) => crate::log::log(&format!(
+                "secure: can't write the sticky file {}: {e}",
+                p.display()
+            )),
         }
     }
 
     /// Forgets every device (and deletes the file). Afterwards, devices that no longer
     /// encrypt are accepted again, and the next encrypted session is remembered anew.
     pub fn forget_all(&self) {
-        self.seen.lock_ok().clear();
+        // (After a write under way, and counted as saved: a save behind it finds nothing
+        // to write and does not bring the file back.)
+        let mut saved = self.saved.lock_ok();
+        let mut s = self.seen.lock_ok();
+        s.0.clear();
+        s.1 += 1;
+        *saved = s.1;
+        drop(s);
         if let Some(p) = &self.path {
             let _ = std::fs::remove_file(p);
         }
+    }
+}
+
+impl Drop for StickyStore {
+    /// What a save behind has not written yet is written now.
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 

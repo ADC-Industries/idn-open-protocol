@@ -58,13 +58,15 @@ pub(super) fn gpu_pictures() -> bool {
     idn_common::switches::on("IDN_SWITCHER_COEFS")
 }
 
-/// `f` through an input's filters: on the compositor's GPU when they all run there, else
+/// `f` through `slot`'s filters `c`: on its switcher's GPU when they all run there, else
 /// here.
-pub(super) fn filtered(c: &crate::filter::Chain, f: &Frame) -> Frame {
+pub(super) fn filtered(slot: &Slot, c: &crate::filter::Chain, f: &Frame) -> Frame {
     #[cfg(feature = "gpu")]
-    if let Some(out) = crate::gpu_filter::apply(c, f) {
+    if let Some(out) = slot.pics.gpu_filters.apply(c, f) {
         return out;
     }
+    #[cfg(not(feature = "gpu"))]
+    let _ = slot;
     c.apply(f, filter_time())
 }
 
@@ -76,7 +78,7 @@ pub(super) fn filter_time() -> f64 {
 
 /// The row a title's data shows now, with its place (`{row}`, from 1) and count.
 pub(super) fn data_row(sh: &Shared, id: u32) -> Option<(crate::data::Row, usize, usize)> {
-    let data = sh.title_data.lock_ok();
+    let data = sh.titling.title_data.lock_ok();
     let d = data.get(&id)?;
     Some((
         d.rows.get(d.row).cloned().unwrap_or_default(),
@@ -100,7 +102,7 @@ pub(super) fn row_value(
 
 /// Draws title `id` again now (its data moved).
 pub(super) fn redraw_title(sh: &Shared, id: u32) {
-    let title = sh.titles.lock_ok().get(&id).cloned();
+    let title = sh.titling.titles.lock_ok().get(&id).cloned();
     let slot = sh.inputs.lock_ok().get(&id).cloned();
     if let (Some(t), Some(slot)) = (title, slot) {
         let _ = draw_title(sh, &slot, &t);
@@ -127,10 +129,12 @@ pub(super) fn run_event(sh: &Arc<Shared>, ev: &TriggerEvent) {
 
 /// An input's newest picture for the frame being made, noting its timestamp as shown.
 pub(super) fn shown(slot: &Slot) -> Option<Arc<Frame>> {
-    let latest = slot.latest.lock_ok();
+    let latest = slot.pics.latest.lock_ok();
     let f = latest.clone()?;
-    slot.shown_ts
-        .store(slot.picture_ts.load(Ordering::Relaxed), Ordering::Relaxed);
+    slot.sound.shown_ts.store(
+        slot.sound.picture_ts.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
     Some(f)
 }
 
@@ -142,7 +146,7 @@ pub(super) fn heard_lately(at: Option<Instant>) -> bool {
 /// The GPU compositor for this switcher's format (on the device given, else the best one).
 #[cfg(feature = "gpu")]
 pub(super) fn make_gpu(sh: &Shared) -> Result<crate::gpu::Gpu, String> {
-    let seed = sh.gpu_seed.lock_ok();
+    let seed = sh.comp.gpu_seed.lock_ok();
     gpu_from(
         seed.as_ref(),
         sh.cfg.gpu_device.clone(),
@@ -174,13 +178,21 @@ pub(crate) fn gpu_from(
 
 /// The multiview's rate: about 15 fps, a whole fraction of the program's.
 pub(super) fn multiview_rate(fps: (u32, u32)) -> (u32, u32) {
-    let every = (fps.0 / fps.1.max(1) / 15).max(1);
-    (fps.0, fps.1 * every)
+    (fps.0, fps.1 * multiview_every(fps))
 }
 
-/// The program's planes to send, kept in the pool to be used again.
+/// The program frames to one of the multiview's ([`multiview_rate`]): by the program's
+/// whole frames a second, rounded (29.97 as 30, not 29: every frame drawn, twice the
+/// work; bug run 2026-12).
+pub(super) fn multiview_every(fps: (u32, u32)) -> u32 {
+    let den = u64::from(fps.1.max(1));
+    ((u64::from(fps.0) + den / 2) / den / 15).max(1) as u32
+}
+
+/// The program's planes to send, kept in the pool to be used again (once nothing else
+/// holds them: a composed frame may share them with a picture it was copied from).
 pub(super) fn to_planes(f: Frame, pool: &mut Vec<Arc<Vec<Plane>>>) -> Arc<Vec<Plane>> {
-    let planes = Arc::new(f.into_planes());
+    let planes = f.into_shared_planes();
     pool.push(planes.clone());
     if pool.len() > 4 {
         pool.remove(0);
@@ -190,12 +202,14 @@ pub(super) fn to_planes(f: Frame, pool: &mut Vec<Arc<Vec<Plane>>>) -> Arc<Vec<Pl
 
 /// The scenes as drawn now (§S.12): their layers with the fades under way applied (a layer
 /// fading is shown, its opacity by the fade's level); fades that have finished dropped.
-pub(super) fn effective_scenes(sh: &Shared) -> BTreeMap<u32, Vec<crate::scene::Item>> {
-    let mut defs = sh.scenes.lock_ok().clone();
-    let mut fades = sh.layer_fades.lock_ok();
+pub(super) fn effective_scenes(sh: &Shared) -> Arc<BTreeMap<u32, Vec<crate::scene::Item>>> {
+    let kept = sh.layers.scenes.lock_ok().clone();
+    let mut fades = sh.layers.layer_fades.lock_ok();
     if fades.is_empty() {
-        return defs;
+        return kept;
     }
+    // (Copied only while a layer fades.)
+    let mut defs = (*kept).clone();
     let now = Instant::now();
     fades.retain(|(scene, layer), f| {
         let (level, moving) = f.level(now);
@@ -209,7 +223,7 @@ pub(super) fn effective_scenes(sh: &Shared) -> BTreeMap<u32, Vec<crate::scene::I
         }
         moving
     });
-    defs
+    Arc::new(defs)
 }
 
 /// What a bus showing `id` takes its picture from (§S.12): a scene that only passes one
@@ -222,20 +236,33 @@ pub(super) fn resolve_bus(
     scenes: &BTreeMap<u32, Vec<crate::scene::Item>>,
     inputs: &BTreeMap<u32, Arc<Slot>>,
 ) -> Option<u32> {
+    resolve_with(
+        id,
+        scenes,
+        |src| inputs.contains_key(&src),
+        |scene| {
+            inputs
+                .get(&scene)
+                .is_some_and(|sl| sl.pics.filters.lock_ok().is_none())
+        },
+    )
+}
+
+/// [`resolve_bus`] by what it needs of the inputs: whether `src` is an input
+/// (`is_input`), and whether a scene has no filters (`plain`).
+pub(super) fn resolve_with(
+    id: Option<u32>,
+    scenes: &BTreeMap<u32, Vec<crate::scene::Item>>,
+    is_input: impl Fn(u32) -> bool,
+    plain: impl Fn(u32) -> bool,
+) -> Option<u32> {
     let mut id = id?;
     for _ in 0..=crate::scene::MAX_DEPTH {
         match scenes
             .get(&id)
             .and_then(|items| crate::scene::pass_through(items))
         {
-            Some(src)
-                if inputs.contains_key(&src)
-                    && inputs
-                        .get(&id)
-                        .is_some_and(|sl| sl.filters.lock_ok().is_none()) =>
-            {
-                id = src
-            }
+            Some(src) if is_input(src) && plain(id) => id = src,
             _ => return Some(id),
         }
     }

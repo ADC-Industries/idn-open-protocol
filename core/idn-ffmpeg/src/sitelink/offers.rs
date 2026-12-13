@@ -1,29 +1,54 @@
 //! What each side offers the other: the catalogue sent, offers taken in, outputs made for the far side's sources.
 
 use super::*;
+use idn_open_protocol::discovery::Source;
+
+/// The catalogue of `found`, each with the Discovery Server it was found on (`None`:
+/// mDNS). One source may be found twice: on the Discovery Server and on mDNS; the first
+/// kept, with where it was found. Those of `groups`, not routing, and not offered here on
+/// behalf of the far side (`offered`; names compared without case).
+pub(super) fn catalogue_of(
+    found: impl IntoIterator<Item = (Option<String>, Source)>,
+    offered: &HashSet<String>,
+    groups: &[String],
+) -> Catalogue {
+    let offered: HashSet<String> = offered.iter().map(|n| n.to_lowercase()).collect();
+    let mut seen = HashSet::new();
+    let mut now = Catalogue::new();
+    for (server, s) in found {
+        let key = s.name.to_lowercase();
+        if s.routing || offered.contains(&key) || !groups_match(&s.groups, groups) {
+            continue;
+        }
+        if seen.insert(key) {
+            let at = s.socket_addr().map(|a| a.to_string());
+            now.insert(
+                s.name,
+                Listed {
+                    groups: s.groups,
+                    at,
+                    server,
+                },
+            );
+        }
+    }
+    now
+}
 
 impl Session {
-    /// This side's sources that may cross, when the list changed.
-    pub(super) fn send_catalogue(&self, b: &Browser) {
+    /// This side's sources that may cross (from each of `browsers`, with the Discovery
+    /// Server each asks), when the list changed.
+    pub(super) fn send_catalogue(&self, browsers: &[(Option<String>, Arc<Browser>)]) {
         let offered = offered_here().lock_ok().clone();
-        let now: Catalogue = b
-            .sources()
-            .into_iter()
-            .filter(|s| {
-                !s.routing
-                    && !offered.contains(&s.name)
-                    && groups_match(&s.groups, &self.settings.groups)
-            })
-            .map(|s| {
-                let at = s.socket_addr().map(|a| a.to_string());
-                (s.name, (s.groups, at))
-            })
-            .collect();
+        let found = browsers.iter().flat_map(|(server, b)| {
+            b.sources().into_iter().map(move |s| (server.clone(), s))
+        });
+        let now = catalogue_of(found, &offered, &self.settings.groups);
         let mut last = self.catalogue.lock_ok();
         if *last != now {
             let list: Vec<Value> = now
                 .iter()
-                .map(|(n, (g, at))| json!({"name": n, "groups": g, "addr": at}))
+                .map(|(n, l)| json!({"name": n, "groups": l.groups, "addr": l.at}))
                 .collect();
             *last = now;
             drop(last);
@@ -107,6 +132,9 @@ impl Session {
                     let p = Publisher::new(PublisherConfig {
                         host_name: Some(host.to_owned()),
                         discovery_server: self.settings.discovery_server.clone(),
+                        // On mDNS as well as the server, where this machine's programs
+                        // look (`mdns_too`); else the publisher's own choice.
+                        mdns: self.settings.mdns_too.then_some(true),
                         secure: Some(self.settings.secure.clone()),
                         groups,
                         ..Default::default()

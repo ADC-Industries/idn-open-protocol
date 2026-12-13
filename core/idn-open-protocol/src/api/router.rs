@@ -119,12 +119,14 @@ impl RouterSet {
         self
     }
 
-    /// Starts, switches and ends routers to match `want`. A router renamed in case only
-    /// starts again: its network name is the old one until then.
-    pub fn apply(&mut self, want: &crate::node::bridges::RoutersSetting) {
+    /// Starts, switches and ends routers to match `want`: each router's name and the
+    /// source it sends its receivers to (empty: nowhere yet), in order (the Node's
+    /// `routers` setting, `idn_node_support::bridges::RoutersSetting::routers`). A router
+    /// renamed in case only starts again: its network name is the old one until then.
+    pub fn apply(&mut self, want: &[(String, String)]) {
         use idn_common::backoff::Backoff;
         let say = &self.say;
-        let wanted = |k: &str| want.routers.iter().find(|(n, _)| n.to_lowercase() == k);
+        let wanted = |k: &str| want.iter().find(|(n, _)| n.to_lowercase() == k);
         self.running.retain(|k, (r, _, _)| {
             let keep =
                 wanted(k.as_str()).is_some_and(|(n, _)| r.name().ends_with(&format!("({n})")));
@@ -134,8 +136,15 @@ impl RouterSet {
             keep
         });
         self.failed.retain(|k, _| wanted(k.as_str()).is_some());
-        for (name, source) in &want.routers {
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, source) in want {
             let key = name.to_lowercase();
+            // One router per name in any case, the first entry's (as `wanted` finds it): a
+            // later one of the same name ("É" and "é") switched it back and forth at every
+            // call (bug run 2026-12).
+            if !seen.insert(key.clone()) {
+                continue;
+            }
             if !self.running.contains_key(&key) {
                 // One that couldn't start waits longer each time (tried at every call,
                 // once a second, it filled the Node's log).

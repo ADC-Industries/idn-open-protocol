@@ -57,7 +57,7 @@ impl Enrollment {
     /// for the device key: once in a site and issued, while valid and of the site the
     /// machine is in now. Present it with the CA certificate
     /// ([`DeviceCreds::anchor`](super::super::pki::DeviceCreds)) as the chain
-    /// (`web::lan` does).
+    /// (`idn_web::lan` does).
     pub fn lan_cert(&self) -> Option<Arc<LanCert>> {
         let creds = self.creds()?;
         let held = self.lan.cert.read_ok();
@@ -65,9 +65,15 @@ impl Enrollment {
         (*ca == creds.anchor.ca_fp && c.valid_for(Duration::ZERO)).then(|| c.clone())
     }
 
-    /// The device key (the key of [`lan_cert`](Self::lan_cert)).
-    pub(crate) fn device_key(&self) -> &KeyFile {
-        &self.key
+    /// The device key (the key of [`lan_cert`](Self::lan_cert)) as rustls signs
+    /// handshakes with it, for the web server's network ports (`idn_web::lan`). The key
+    /// itself stays here.
+    #[doc(hidden)]
+    pub fn lan_signing_key(
+        &self,
+        provider: &rustls::crypto::CryptoProvider,
+    ) -> std::io::Result<Arc<dyn rustls::sign::SigningKey>> {
+        self.key.signing_key(provider)
     }
 
     fn set_lan(&self, creds: &DeviceCreds, der: &[u8]) -> io::Result<()> {
@@ -104,7 +110,7 @@ impl Enrollment {
         };
         match self.set_lan(creds, &der) {
             Ok(()) => {
-                let _ = super::super::pki::write_private(&self.path("lan.crt"), &der);
+                let _ = idn_common::fsutil::write_private(&self.path("lan.crt"), &der);
             }
             Err(e) => crate::log::log(&format!("trust: the site's HTTPS certificate: {e}")),
         }

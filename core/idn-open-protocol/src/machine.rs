@@ -360,16 +360,6 @@ pub fn picture_bytes(planes: &[Plane], metadata: Option<&str>) -> usize {
     PIC_HEAD + planes.iter().map(|p| p.data.len()).sum::<usize>() + metadata.map_or(0, str::len)
 }
 
-fn fourcc_code(f: Fourcc) -> [u8; 4] {
-    *match f {
-        Fourcc::Shq0 => b"SHQ0",
-        Fourcc::Shq2 => b"SHQ2",
-        Fourcc::Shq4 => b"SHQ4",
-        Fourcc::Shq7 => b"SHQ7",
-        Fourcc::Shq9 => b"SHQ9",
-    }
-}
-
 /// Writes picture `seq`; false if it doesn't fit or has too many planes.
 pub fn put_picture(ring: &Ring, seq: u64, s: &Parts) -> bool {
     let Some(h) = pic_header(s) else {
@@ -428,7 +418,7 @@ fn pic_header(s: &Parts) -> Option<Vec<u8>> {
     }
     let meta = s.metadata.unwrap_or("");
     let mut h = Vec::with_capacity(PIC_HEAD);
-    h.extend_from_slice(&fourcc_code(s.fourcc));
+    h.extend_from_slice(&s.fourcc.bytes());
     for v in [
         s.width as u32,
         s.height as u32,
@@ -473,22 +463,6 @@ struct PicHead {
 /// The widest and tallest picture a ring's header may describe.
 const MAX_PIC_SIDE: usize = 16384;
 
-/// The planes a picture of this layout has, (width, height) each: luma, two chroma
-/// subsampled as the fourcc says, and alpha the luma's size with SHQ7 and SHQ9 (as
-/// `send_planes` takes them).
-fn plane_sizes(fourcc: Fourcc, w: usize, h: usize) -> Vec<(usize, usize)> {
-    let chroma = match fourcc {
-        Fourcc::Shq0 => (w.div_ceil(2), h.div_ceil(2)),
-        Fourcc::Shq2 | Fourcc::Shq7 => (w.div_ceil(2), h),
-        Fourcc::Shq4 | Fourcc::Shq9 => (w, h),
-    };
-    let mut sizes = vec![(w, h), chroma, chroma];
-    if fourcc.has_alpha() {
-        sizes.push((w, h));
-    }
-    sizes
-}
-
 fn pic_head(r: &Region, at: usize, used: usize) -> Option<PicHead> {
     if used < PIC_HEAD {
         return None;
@@ -513,7 +487,7 @@ fn pic_head(r: &Region, at: usize, used: usize) -> Option<PicHead> {
     if width > MAX_PIC_SIDE || height > MAX_PIC_SIDE {
         return None;
     }
-    let sizes = plane_sizes(fourcc, width, height);
+    let sizes = fourcc.plane_sizes(width, height);
     if n != sizes.len() {
         return None;
     }
@@ -707,7 +681,7 @@ impl Shared {
     /// The video header a connection would have carried with it.
     pub fn header(&self) -> crate::media::VideoHeader {
         crate::media::VideoHeader {
-            fourcc: fourcc_code(self.fourcc),
+            fourcc: self.fourcc.bytes(),
             width: self.width as u32,
             height: self.height as u32,
             frame_rate_n: self.frame_rate.0,
@@ -752,8 +726,10 @@ pub struct Sound {
 }
 
 /// The bytes a block takes in a slot.
-pub fn sound_bytes(channels: &[Vec<f32>], metadata: Option<&str>) -> usize {
-    AUDIO_HEAD + channels.iter().map(|c| c.len() * 4).sum::<usize>() + metadata.map_or(0, str::len)
+pub fn sound_bytes<C: AsRef<[f32]>>(channels: &[C], metadata: Option<&str>) -> usize {
+    AUDIO_HEAD
+        + channels.iter().map(|c| c.as_ref().len() * 4).sum::<usize>()
+        + metadata.map_or(0, str::len)
 }
 
 fn f32_bytes(c: &[f32]) -> &[u8] {
@@ -762,17 +738,20 @@ fn f32_bytes(c: &[f32]) -> &[u8] {
 }
 
 /// Writes block `seq`; false if it doesn't fit or its channels differ in length.
-pub fn put_sound(
+pub fn put_sound<C: AsRef<[f32]>>(
     ring: &Ring,
     seq: u64,
     sample_rate: u32,
     timecode: i64,
     timestamp: i64,
-    channels: &[Vec<f32>],
+    channels: &[C],
     metadata: Option<&str>,
 ) -> bool {
-    let samples = channels.first().map_or(0, Vec::len);
-    if channels.is_empty() || channels.len() > 256 || channels.iter().any(|c| c.len() != samples) {
+    let samples = channels.first().map_or(0, |c| c.as_ref().len());
+    if channels.is_empty()
+        || channels.len() > 256
+        || channels.iter().any(|c| c.as_ref().len() != samples)
+    {
         return false;
     }
     let meta = metadata.unwrap_or("");
@@ -788,13 +767,22 @@ pub fn put_sound(
     h.extend_from_slice(&timecode.to_le_bytes());
     h.extend_from_slice(&timestamp.to_le_bytes());
     let mut parts: Vec<&[u8]> = vec![&h];
-    parts.extend(channels.iter().map(|c| f32_bytes(c)));
+    parts.extend(channels.iter().map(|c| f32_bytes(c.as_ref())));
     parts.push(meta.as_bytes());
     ring.write(seq, &parts)
 }
 
 /// Block `seq` from its ring.
 pub fn get_sound(ring: &Ring, seq: u64) -> Option<Sound> {
+    get_sound_in(ring, seq, None)
+}
+
+/// [`get_sound`] into `pool`'s buffers (an input's: none made per block).
+pub fn get_sound_in(
+    ring: &Ring,
+    seq: u64,
+    pool: Option<&crate::samples::SamplePool>,
+) -> Option<Sound> {
     ring.read(seq, |r, at, used| {
         if used < AUDIO_HEAD {
             return None;
@@ -826,7 +814,11 @@ pub fn get_sound(ring: &Ring, seq: u64) -> Option<Sound> {
         let mut p = at + AUDIO_HEAD;
         let mut channels = Vec::with_capacity(n);
         for _ in 0..n {
-            let mut c = vec![0f32; samples];
+            // (Every sample read over below.)
+            let mut c = match pool {
+                Some(p) => p.take(samples),
+                None => vec![0f32; samples],
+            };
             // SAFETY: `samples` f32s' room.
             let bytes =
                 unsafe { std::slice::from_raw_parts_mut(c.as_mut_ptr() as *mut u8, samples * 4) };

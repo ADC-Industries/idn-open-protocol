@@ -65,7 +65,7 @@ pub struct SendStats {
     pub packets: u64,
     /// Times the sender fell over 50 ms behind (the machine stalled) and skipped ahead.
     pub skips: u64,
-    /// Timed by the site clock (PTP) when the last packet went.
+    /// Timed by the site clock (PTP), as last looked at ([`PTP_STAT_EVERY`]).
     pub ptp: bool,
 }
 
@@ -88,6 +88,10 @@ pub struct Aes67Sender {
 
 /// How long a PTP clock may be lost before the stream is announced as on its own clock.
 const PTP_LOST_GRACE: Duration = Duration::from_secs(10);
+
+/// How often the sender looks whether the site clock times it, for its stats (not per
+/// packet: the clock's lock and a copy of its grandmaster's name; bug run 2026-12).
+const PTP_STAT_EVERY: Duration = Duration::from_secs(1);
 
 impl Aes67Sender {
     pub fn start(cfg: &SendConfig) -> io::Result<Aes67Sender> {
@@ -140,6 +144,8 @@ impl Aes67Sender {
                 let samples_at = |t: Ns| (t * d.rate as Ns / 1_000_000_000) as i64;
                 let mut next = samples_at(tai_now().0) / per * per + per;
                 let mut seq: u16 = (session_id as u16).wrapping_mul(31);
+                // When the stats' `ptp` was last looked at (none yet: at the first packet).
+                let mut ptp_looked: Option<Instant> = None;
                 while !s.load(Ordering::Relaxed) {
                     let due_site = next as Ns * 1_000_000_000 / d.rate as Ns;
                     let wait = mono_at(due_site) - idn_open_protocol::ptp::mono_ns();
@@ -169,9 +175,18 @@ impl Aes67Sender {
                     let _ = sock.send_to(&rtp_packet(d.payload, seq, ts, ssrc, &bytes), to);
                     seq = seq.wrapping_add(1);
                     next += per;
+                    let ptp = match ptp_looked {
+                        Some(t) if t.elapsed() < PTP_STAT_EVERY => None,
+                        _ => {
+                            ptp_looked = Some(Instant::now());
+                            Some(idn_open_protocol::node::clock::ptp_grandmaster().is_some())
+                        }
+                    };
                     let mut x = st.lock_ok();
                     x.packets += 1;
-                    x.ptp = idn_open_protocol::node::clock::ptp_grandmaster().is_some();
+                    if let Some(p) = ptp {
+                        x.ptp = p;
+                    }
                 }
             })?;
         // Owned at once: an announcer that fails to start stops the stream with it (else

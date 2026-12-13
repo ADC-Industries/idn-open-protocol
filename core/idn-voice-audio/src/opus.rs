@@ -294,16 +294,34 @@ impl Decoder {
         fec: bool,
         samples: usize,
     ) -> io::Result<&[f32]> {
+        self.decode_coded(packet, fec, samples).map_err(|e| bad("decode", e))
+    }
+
+    /// [`decode`](Self::decode) for an audio thread: a packet it can't decode is `None`,
+    /// no error made (its text was allocated there; bug run 2026-12).
+    pub fn decode_quiet(
+        &mut self,
+        packet: Option<&[u8]>,
+        fec: bool,
+        samples: usize,
+    ) -> Option<&[f32]> {
+        self.decode_coded(packet, fec, samples).ok()
+    }
+
+    /// [`decode`](Self::decode), its error Opus's own code (nothing allocated).
+    fn decode_coded(
+        &mut self,
+        packet: Option<&[u8]>,
+        fec: bool,
+        samples: usize,
+    ) -> Result<&[f32], opusic_c::ErrorCode> {
         let ch = if self.stereo { 2 } else { 1 };
         let room = match packet {
             // FEC and concealment give exactly the frame asked for.
             Some(_) if !fec => self.pcm.len(),
             _ => (samples * ch).min(self.pcm.len()),
         };
-        let n = self
-            .dec
-            .decode_float_to_slice(packet.unwrap_or(&[]), &mut self.pcm[..room], fec)
-            .map_err(|e| bad("decode", e))?;
+        let n = self.dec.decode_float_to_slice(packet.unwrap_or(&[]), &mut self.pcm[..room], fec)?;
         Ok(&self.pcm[..(n * ch).min(room)])
     }
 
@@ -484,6 +502,19 @@ mod tests {
         assert_eq!(packet_samples(&[0x03, 0x00]), None);
         // CELT 2.5 ms, two frames (code 1): 5 ms.
         assert_eq!(packet_samples(&[(16 << 3) | 1]), Some(240));
+    }
+
+    /// The audio thread's decode: a packet Opus can't take is `None` (no error made), a
+    /// good one its samples, as `decode` gives them (bug run 2026-12).
+    #[test]
+    fn a_quiet_decode_gives_none_for_a_bad_packet() {
+        let mut enc = Encoder::new(EncoderConfig::handset(48_000, 10)).unwrap();
+        let p = enc.encode(&[0.1f32; 480]).unwrap().to_vec();
+        let mut dec = Decoder::new(false).unwrap();
+        // Code 3 with 0 frames: not a packet.
+        assert!(dec.decode(Some(&[0x03, 0x00]), false, 480).is_err());
+        assert!(dec.decode_quiet(Some(&[0x03, 0x00]), false, 480).is_none());
+        assert_eq!(dec.decode_quiet(Some(&p), false, 480).map(<[f32]>::len), Some(480));
     }
 
     /// The feed's encoder changes its packet length mid-stream without a new stream: one

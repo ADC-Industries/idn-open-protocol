@@ -44,4 +44,4 @@ pub use idn_link::{config, punch, store, tls, token, transport, wire};
 /// The MQTT 5 broker (shared: `idn-mqtt`).
 pub use idn_mqtt as mqtt;
 /// The HTTP client, the library's (`web::httpc`).
-pub use idn_open_protocol::web::httpc;
+pub use idn_web::httpc;

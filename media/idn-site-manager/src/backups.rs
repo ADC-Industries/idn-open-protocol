@@ -104,13 +104,9 @@ pub(crate) fn voice_store_copy(vdir: &Path) -> io::Result<Option<Vec<u8>>> {
     let made = v
         .read(|r| {
             let copy = idn_store::Store::open_redb(&path)?;
-            idn_store::snapshot::copy_tables(
-                r,
-                &copy,
-                idn_voice::store::TABLES,
-                idn_store::snapshot::ROWS_PER_COMMIT,
-            )
-            .map(drop)
+            // One commit (a commit per table synced the file each time: lab 2026-12-12).
+            idn_store::snapshot::copy_tables_in_one(r, &copy, idn_voice::store::TABLES, &[])
+                .map(drop)
         })
         .and_then(|()| std::fs::read(&path));
     let _ = std::fs::remove_file(&path);
@@ -215,6 +211,71 @@ fn files_in(folder: &Path) -> Vec<(String, u64, u64)> {
     l
 }
 
+/// How this site's scheduled backups made on this host start: the host and the site's id,
+/// so a shared folder's other Site Managers' backups are never taken for ours (bug run
+/// 2026-12).
+fn own_prefix(host: &str, site: &str) -> String {
+    format!("{PREFIX}{host}-{site}-")
+}
+
+/// Whether `name` is one of ours by its whole name ([`own_counter`]).
+#[cfg(test)]
+fn is_own(name: &str, own: &str) -> bool {
+    own_counter(name, own).is_some()
+}
+
+/// `name`'s place among our backups made within the same second, when it is one of ours
+/// by its whole name: `own` ([`own_prefix`]), then `YYYYMMDD-HHMMSS`, then nothing (1) or
+/// a counter (`-2`, `-3`, …: [`free_name`]), and the suffix; nothing else (a host `a`
+/// never matches `a-b`'s).
+fn own_counter(name: &str, own: &str) -> Option<u32> {
+    let date = name.strip_prefix(own)?.strip_suffix(SUFFIX)?;
+    let b = date.as_bytes();
+    let digits = |s: &[u8]| !s.is_empty() && s.iter().all(u8::is_ascii_digit);
+    if !(b.len() >= 15 && b[8] == b'-' && digits(&b[..8]) && digits(&b[9..15])) {
+        return None;
+    }
+    match &b[15..] {
+        [] => Some(1),
+        [b'-', n @ ..] if digits(n) => date[16..].parse().ok(),
+        _ => None,
+    }
+}
+
+/// A new backup's file name in `folder` for `stamp` (our prefix and its time):
+/// `STAMP.idnsite`, or when that is taken (a second backup within the same second, which
+/// replaced the first) `STAMP-2.idnsite`, `STAMP-3.idnsite`, … (Backups are made one at
+/// a time: nothing takes the name between this look and its rename.)
+fn free_name(folder: &Path, stamp: &str) -> String {
+    let mut name = format!("{stamp}{SUFFIX}");
+    let mut n = 1u32;
+    while folder.join(&name).exists() {
+        n += 1;
+        name = format!("{stamp}-{n}{SUFFIX}");
+    }
+    name
+}
+
+/// Removes the oldest of our backups in `folder` beyond `keep` (by when they were made,
+/// then the counter of those of one second); no other file is touched.
+fn prune(folder: &Path, own: &str, keep: usize) {
+    let mut l: Vec<(u64, u32, String)> = files_in(folder)
+        .into_iter()
+        .filter_map(|(name, _, at)| Some((at, own_counter(&name, own)?, name)))
+        .collect();
+    l.sort();
+    for (_, _, old) in l.iter().take(l.len().saturating_sub(keep)) {
+        let _ = std::fs::remove_file(folder.join(old));
+    }
+}
+
+/// Whether a scheduled backup is due at `now` (seconds since 1970). A last run in the
+/// future (made while the clock was set ahead) counts as due: else none ran until the
+/// clock caught up with it (bug run 2026-12).
+fn is_due(s: &Schedule, now: u64) -> bool {
+    s.on && (s.last_at > now || now - s.last_at >= u64::from(s.every_hours) * 3600)
+}
+
 impl State {
     /// `backup_schedule {on?, every_hours?, keep?, folder?, passphrase?}` (admins): the
     /// fields given; a passphrase is needed (at least 8 characters) to turn it on.
@@ -313,24 +374,21 @@ impl State {
             }
             let b = make(&self.dir, &skip, &s.passphrase)?;
             let t = idn_open_protocol::localtime::now();
-            let name = format!(
-                "{PREFIX}{}-{:04}{:02}{:02}-{:02}{:02}{:02}{SUFFIX}",
-                idn_open_protocol::discovery::hostname().to_lowercase(),
-                t.year,
-                t.month,
-                t.day,
-                t.hour,
-                t.minute,
-                t.second
+            let own = own_prefix(
+                &idn_open_protocol::discovery::hostname().to_lowercase(),
+                &self.authority.site_id(),
             );
+            let stamp = format!(
+                "{own}{:04}{:02}{:02}-{:02}{:02}{:02}",
+                t.year, t.month, t.day, t.hour, t.minute, t.second
+            );
+            // Two within one second wrote one name, the second over the first.
+            let name = free_name(&folder, &stamp);
             let part = folder.join(format!("{name}.part"));
             idn_common::fsutil::write_private(&part, &b)?;
             std::fs::rename(&part, folder.join(&name))?;
-            // The oldest beyond `keep` (ours only, by name).
-            let l = files_in(&folder);
-            for (old, _, _) in l.iter().take(l.len().saturating_sub(s.keep as usize)) {
-                let _ = std::fs::remove_file(folder.join(old));
-            }
+            // The oldest beyond `keep` (ours only, by name: the folder may be shared).
+            prune(&folder, &own, s.keep as usize);
             Ok(name)
         })();
         // The schedule as it is now (changed meanwhile, perhaps: turned off, another
@@ -358,9 +416,7 @@ impl State {
         if on_postgres(&self.dir) {
             return;
         }
-        let s = load(&self.dir);
-        let now = idn_common::epoch::secs();
-        if s.on && now.saturating_sub(s.last_at) >= u64::from(s.every_hours) * 3600 {
+        if is_due(&load(&self.dir), idn_common::epoch::secs()) {
             let _ = self.backup_now();
         }
     }
@@ -391,16 +447,112 @@ impl State {
 mod tests {
     use super::*;
 
+    /// Oldest first by when they were made, the name only breaking a tie: named against
+    /// their age here (bug run 2026-12: the test passed on name order alone).
     #[test]
     fn only_backup_files_are_listed_oldest_first() {
         let d = idn_common::testing::TempDir::new("idn-sm-backups");
-        std::fs::write(d.join("site-backup-a-20261101-000000.idnsite"), b"1").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(d.join("site-backup-a-20261102-000000.idnsite"), b"22").unwrap();
+        let aged = |name: &str, data: &[u8], secs_ago: u64| {
+            let p = d.join(name);
+            std::fs::write(&p, data).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            let at = std::time::SystemTime::now() - std::time::Duration::from_secs(secs_ago);
+            f.set_modified(at).unwrap();
+        };
+        aged("site-backup-a-20261102-000000.idnsite", b"1", 120);
+        aged("site-backup-a-20261101-000000.idnsite", b"22", 60);
         std::fs::write(d.join("notes.txt"), b"x").unwrap();
         let l = files_in(&d);
         assert_eq!(l.len(), 2);
+        assert_eq!(l[0].0, "site-backup-a-20261102-000000.idnsite");
         assert_eq!(l[1].1, 2);
+    }
+
+    /// A last run in the future (the clock was ahead then) doesn't stop the schedule until
+    /// the clock gets there (bug run 2026-12).
+    #[test]
+    fn a_last_run_in_the_future_leaves_a_backup_due() {
+        let now = 1_765_000_000;
+        let s = |last_at| Schedule {
+            on: true,
+            last_at,
+            ..Schedule::default()
+        };
+        assert!(!is_due(&s(now - 3600), now), "made an hour ago");
+        assert!(is_due(&s(now - 24 * 3600), now), "a day ago");
+        assert!(is_due(&s(now + 180 * 24 * 3600), now), "half a year ahead");
+        let off = Schedule {
+            last_at: now + 3600,
+            ..Schedule::default()
+        };
+        assert!(!is_due(&off, now), "off is off");
+    }
+
+    /// A shared folder: only this site's own backups on this host are pruned, never another
+    /// host's, another site's, a hand-made download or anything else (bug run 2026-12).
+    #[test]
+    fn pruning_takes_only_our_own_backups() {
+        let d = idn_common::testing::TempDir::new("idn-sm-backups-prune");
+        let own = own_prefix("a", "0123456789abcdef");
+        let others = [
+            "site-backup-a-fedcba9876543210-20261101-000000.idnsite",
+            "site-backup-a-b-0123456789abcdef-20261101-000000.idnsite",
+            "site-backup-b-0123456789abcdef-20261101-000000.idnsite",
+            "site-backup-a-20261101-000000.idnsite",
+            "site-backup-a-20261101.idnsite",
+            "site-backup-a-0123456789abcdef-20261101-000000x.idnsite",
+        ];
+        for n in others {
+            std::fs::write(d.join(n), b"x").unwrap();
+        }
+        for day in 1..=4 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(d.join(format!("{own}2026110{day}-000000{SUFFIX}")), b"1").unwrap();
+        }
+        prune(&d, &own, 2);
+        for n in others {
+            assert!(d.join(n).exists(), "{n} kept");
+        }
+        let ours: Vec<String> = files_in(&d)
+            .into_iter()
+            .map(|(n, _, _)| n)
+            .filter(|n| is_own(n, &own))
+            .collect();
+        assert_eq!(
+            ours,
+            vec![
+                format!("{own}20261103-000000{SUFFIX}"),
+                format!("{own}20261104-000000{SUFFIX}")
+            ]
+        );
+    }
+
+    /// Two backups within one second get two names (the second's with a counter), both
+    /// ours, the second pruned last; the usual name is unchanged.
+    #[test]
+    fn two_backups_in_one_second_get_two_names() {
+        let d = idn_common::testing::TempDir::new("idn-sm-backups-same-second");
+        std::fs::create_dir_all(&*d).unwrap();
+        let own = own_prefix("a", "0123456789abcdef");
+        let stamp = format!("{own}20261212-101010");
+        let first = free_name(&d, &stamp);
+        assert_eq!(first, format!("{stamp}{SUFFIX}"), "the usual name");
+        std::fs::write(d.join(&first), b"1").unwrap();
+        let second = free_name(&d, &stamp);
+        assert_eq!(second, format!("{stamp}-2{SUFFIX}"));
+        std::fs::write(d.join(&second), b"2").unwrap();
+        assert_eq!(free_name(&d, &stamp), format!("{stamp}-3{SUFFIX}"));
+        assert_eq!(own_counter(&first, &own), Some(1));
+        assert_eq!(own_counter(&second, &own), Some(2));
+        assert!(!is_own(&format!("{stamp}-{SUFFIX}"), &own), "no counter after the dash");
+        // Made in the same second: the first goes first.
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(5);
+        for n in [&first, &second] {
+            let f = std::fs::File::options().write(true).open(d.join(n)).unwrap();
+            f.set_modified(at).unwrap();
+        }
+        prune(&d, &own, 1);
+        assert!(!d.join(&first).exists() && d.join(&second).exists());
     }
 
     #[test]

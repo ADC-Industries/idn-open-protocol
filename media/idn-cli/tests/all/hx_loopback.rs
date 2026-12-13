@@ -91,7 +91,7 @@ fn hx_h264_and_aac_decode_after_receipt() {
         .args([
             &format!("127.0.0.1:{port}"),
             "--seconds",
-            "3",
+            "4",
             "--transport",
             "inline",
             "--out",
@@ -139,6 +139,11 @@ fn hx_h264_and_aac_decode_after_receipt() {
             .encode(),
         )
         .unwrap();
+        // Paced, as a camera sends (faster: 20 ms a picture). In one burst, on a busy
+        // machine (the full run), the receiver's queue filled before its loop took from
+        // it and whole groups of pictures were dropped, as they should be: 11 of 30
+        // written, 5 of 7 debug runs.
+        std::thread::sleep(Duration::from_millis(20));
     }
     let ah = AudioHeader {
         fourcc: FOURCC_AAC,
@@ -170,6 +175,7 @@ fn hx_h264_and_aac_decode_after_receipt() {
             .encode(),
         )
         .unwrap();
+        std::thread::sleep(Duration::from_millis(10));
     }
     let child = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&child.stdout);
@@ -568,6 +574,93 @@ fn hx_keyframes_carry_parameter_sets_in_band() {
         let _ = snd.kill();
         let _ = snd.wait();
     }
+}
+
+/// `idn send --hx --pause`: the first frame after the pause is a keyframe. A P frame
+/// there can't be decoded by a receiver that kept its decoder, and the file loop answers
+/// no keyframe requests (bug run 2026-12).
+#[test]
+fn hx_resumes_on_a_keyframe_after_a_pause() {
+    let dir = idn_common::testing::TempDir::new("idn-hxpause");
+    let src = dir.join("v.h264");
+    // One keyframe only, at the start: a resume anywhere else lands on a P frame.
+    if !ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=160x120:rate=25",
+        "-frames:v",
+        "30",
+        "-c:v",
+        "libx264",
+        "-bf",
+        "0",
+        "-g",
+        "30",
+        "-pix_fmt",
+        "yuv420p",
+        "-x264-params",
+        "aud=1:scenecut=0",
+        src.to_str().unwrap(),
+    ]) {
+        skip("ffmpeg/libx264");
+        return;
+    }
+    // A thousand up in a release build: the debug and release runs can run at once.
+    let port: u16 = if cfg!(debug_assertions) { 16213 } else { 17213 };
+    let port_s = port.to_string();
+    let mut snd = idn("send")
+        .args([
+            "--name",
+            "HXPAUSE",
+            "--size",
+            "160x120",
+            "--fps",
+            "25",
+            "--seconds",
+            "5",
+            "--pause",
+            "2:1",
+            "--port",
+            &port_s,
+            "--no-mdns",
+            "--hx",
+            src.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    let mut s = common::connect_when_up(port);
+    for x in [
+        r#"<ndi_version text="3" video="7" audio="5" sdk="6.3.0" platform="LINUX"/>"#,
+        r#"<ndi_identify name="TEST (HXPAUSE)"/>"#,
+        r#"<ndi_video quality="high"/>"#,
+        r#"<ndi_enabled_streams video="true" audio="false" text="true"/>"#,
+    ] {
+        s.write_all(&Frame::text(kind::CONTROL, 0, x).encode())
+            .unwrap();
+    }
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut last: Option<u64> = None;
+    let resumed_on_key = loop {
+        let f = read_frame(&mut s, &Limits::default()).unwrap().unwrap();
+        if f.kind != kind::VIDEO {
+            continue;
+        }
+        let pkt = CompressedPacket::parse(&f.payload).unwrap();
+        // The pause is 25 frames: a gap of more than 10 is it.
+        if last.is_some_and(|l| pkt.counter > l + 10) {
+            break pkt.keyframe();
+        }
+        last = Some(pkt.counter);
+    };
+    let _ = snd.kill();
+    let _ = snd.wait();
+    assert!(
+        resumed_on_key,
+        "the first frame after the pause is a keyframe"
+    );
 }
 
 /// §7.1.2: with a sender that has no `x_idn_color` (every NDI|HX sender), the range and

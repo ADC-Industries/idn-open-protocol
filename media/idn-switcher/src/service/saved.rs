@@ -8,25 +8,25 @@ impl Service {
     /// Keeps the scenes in the state directory (`scenes.json`), each item's input named by
     /// its label so they come back after a restart (§S.12).
     pub(super) fn save_scenes(&self) {
-        let st = self.sw.state();
-        let inputs = st["inputs"].as_array().cloned().unwrap_or_default();
+        // (Read by type, each layer written as the state writes it:.)
+        let inputs = self.sw.input_names();
         let label = |id: u64| {
             inputs
                 .iter()
-                .find(|i| i["id"].as_u64() == Some(id))
-                .and_then(|i| i["label"].as_str())
-                .map(str::to_owned)
+                .find(|i| u64::from(i.id) == id)
+                .map(|i| i.label.clone())
         };
         let scenes: Vec<Value> = inputs
             .iter()
-            .filter(|i| i["source"]["scene"].is_object())
+            .filter(|i| i.scene)
             .map(|i| {
-                let items: Vec<Value> = i["source"]["scene"]["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                let items: Vec<Value> = self
+                    .sw
+                    .scene(i.id)
+                    .unwrap_or_default()
+                    .iter()
                     .filter_map(|it| {
-                        let mut it = it.clone();
+                        let mut it = serde_json::to_value(state_schema::Layer::from(it)).ok()?;
                         if let Some(src) = it["source"].as_u64() {
                             it["source"] = json!({"input": label(src)?});
                         }
@@ -34,13 +34,14 @@ impl Service {
                     })
                     .chain(
                         // Items saved for an input that wasn't here at the start.
-                        i["label"]
-                            .as_str()
-                            .and_then(|l| self.unplaced_items.lock_ok().get(l).cloned())
+                        self.unplaced_items
+                            .lock_ok()
+                            .get(&i.label)
+                            .cloned()
                             .unwrap_or_default(),
                     )
                     .collect();
-                json!({"label": i["label"], "items": items})
+                json!({"label": i.label, "items": items})
             })
             .collect();
         let dir = state_dir();
@@ -53,25 +54,18 @@ impl Service {
     /// §S.5), each one's input by its label (one that wasn't here at the start as it was
     /// saved, until the layer is set again).
     pub(super) fn save_globals(&self) {
-        let st = self.sw.state();
-        let label = |id: u64| {
-            st["inputs"]
-                .as_array()?
-                .iter()
-                .find(|i| i["id"].as_u64() == Some(id))?["label"]
-                .as_str()
-                .map(str::to_owned)
-        };
+        let label = |id: u64| u32::try_from(id).ok().and_then(|id| self.sw.label_of(id));
         let unplaced = self.unplaced_globals.lock_ok().clone();
-        let list: Vec<Value> = st["global_layers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|g| {
+        // (Read by type, each written as the state writes it:.)
+        let list: Vec<Value> = self
+            .sw
+            .global_layers()
+            .iter()
+            .filter_map(|g| serde_json::to_value(state_schema::Layer::from(g)).ok())
+            .filter_map(|mut g| {
                 if let Some(saved) = g["id"].as_u64().and_then(|id| unplaced.get(&id)) {
                     return Some(saved.clone());
                 }
-                let mut g = g.clone();
                 if let Some(src) = g["source"].as_u64() {
                     g["source"] = json!({"input": label(src)?});
                 }
@@ -92,18 +86,11 @@ impl Service {
         let Some(saved) = load_saved_list(GLOBALS_FILE) else {
             return;
         };
-        let st = self.sw.state();
         for g in saved {
             let mut v = g.clone();
             let mut missing = false;
             if let Some(l) = g["source"]["input"].as_str() {
-                match st["inputs"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|i| i["label"].as_str() == Some(l))
-                    .and_then(|i| i["id"].as_u64())
-                {
+                match self.sw.input_by_label(l) {
                     Some(id) => v["source"] = json!(id),
                     None => {
                         // Shows nothing until set again.
@@ -186,25 +173,20 @@ impl Service {
         let Some(saved) = load_saved_value(MULTIVIEW_FILE) else {
             return;
         };
-        let st = self.sw.state();
+        let mixes = self.sw.mix_names();
         let tiles = match &saved["tiles"] {
             Value::Array(list) => {
                 let mut out = Vec::new();
                 for t in list {
                     let mut t = t.clone();
+                    let name = t["id"].as_str();
                     let id = match t["kind"].as_str() {
-                        Some("input" | "scene") => st["inputs"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .find(|i| t["id"].is_string() && i["label"] == t["id"])
-                            .map(|i| i["id"].clone()),
-                        Some("mix") => st["mixes"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .find(|m| t["id"].is_string() && m["name"] == t["id"])
-                            .map(|m| m["id"].clone()),
+                        Some("input" | "scene") => name
+                            .and_then(|l| self.sw.input_by_label(l))
+                            .map(Value::from),
+                        Some("mix") => name
+                            .and_then(|n| mixes.iter().find(|(_, m)| m == n))
+                            .map(|(id, _)| Value::from(*id)),
                         _ => Some(Value::Null),
                     };
                     match id {
@@ -279,14 +261,10 @@ impl Service {
                     continue;
                 }
             };
-            let st = self.sw.state();
             let by_label = |l: &Value| {
-                st["inputs"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|i| l.is_string() && i["label"] == *l)
-                    .and_then(|i| i["id"].as_u64())
+                l.as_str()
+                    .and_then(|l| self.sw.input_by_label(l))
+                    .map(u64::from)
             };
             if let Some(p) = by_label(&m["program"]) {
                 let _ = self.sw.mix_program(id, p as u32);
@@ -434,7 +412,6 @@ impl Service {
         });
     }
 
-    /// An input's label (its id when it has none).
     /// The title templates saved by name (`templates.json`).
     pub(super) fn saved_templates(&self) -> serde_json::Map<String, Value> {
         load_saved_value(TEMPLATES_FILE)
@@ -442,14 +419,9 @@ impl Service {
             .unwrap_or_default()
     }
 
+    /// An input's label (its id when it has none).
     pub(super) fn label_of(&self, id: u32) -> String {
-        self.sw.state()["inputs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|i| i["id"] == id)
-            .and_then(|i| i["label"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| id.to_string())
+        self.sw.label_of(id).unwrap_or_else(|| id.to_string())
     }
 
     pub(super) fn write_state_file(name: &str, v: &Value) -> Result<(), String> {
@@ -549,6 +521,25 @@ impl Service {
         }
     }
 
+    /// Keeps the frame clock's setting in the state directory (`clock.json`).
+    pub(super) fn save_clock(&self) {
+        let v = json!({
+            "follow": if self.sw.frame_clock_own() { "own" } else { "auto" },
+            "frame_sync": self.sw.frame_sync(),
+        });
+        let _ = std::fs::create_dir_all(state_dir())
+            .and_then(|()| idn_common::fsutil::write(state_dir().join(CLOCK_FILE), v.to_string()));
+    }
+
+    /// Brings the frame clock's setting back.
+    pub(super) fn restore_clock(&self) {
+        if let Some(v) = load_saved_value(CLOCK_FILE) {
+            let _ = self.sw.set_frame_clock(v["follow"].as_str() == Some("own"));
+            // (A file from before the setting: on.)
+            let _ = self.sw.set_frame_sync(v["frame_sync"].as_bool().unwrap_or(true));
+        }
+    }
+
     /// Keeps the timers' names and modes in the state directory (`timers.json`).
     pub(super) fn save_timers(&self) {
         let timers: Vec<Value> = self.sw.state()["timers"]
@@ -627,25 +618,14 @@ impl Service {
                 Some((self.sw.add_input(label, Source::Scene).ok()?, &sc["items"]))
             })
             .collect();
-        let st = self.sw.state();
-        let by_label = |l: &str| {
-            st["inputs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|i| i["label"].as_str() == Some(l))
-                .and_then(|i| i["id"].as_u64())
-        };
+        let inputs = self.sw.input_names();
+        let by_label = |l: &str| inputs.iter().find(|i| i.label == l).map(|i| i.id);
         let globals: Vec<u32> = self.sw.global_layers().iter().map(|g| g.id).collect();
         for (id, items) in made {
-            let scene_label = st["inputs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|i| i["id"].as_u64() == Some(id as u64))
-                .and_then(|i| i["label"].as_str())
-                .unwrap_or("")
-                .to_owned();
+            let scene_label = inputs
+                .iter()
+                .find(|i| i.id == id)
+                .map_or(String::new(), |i| i.label.clone());
             let mut unplaced = Vec::new();
             let items: Vec<Value> = items
                 .as_array()
@@ -693,16 +673,7 @@ impl Service {
     /// whether it is now (made, or failed for good).
     pub(super) fn make_shot(&self, x: &Value) -> bool {
         let label = x["label"].as_str().unwrap_or("Shot");
-        let st = self.sw.state();
-        let by_label = |l: &Value| {
-            st["inputs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|i| l.is_string() && i["label"] == *l)
-                .and_then(|i| i["id"].as_u64())
-                .map(|i| i as u32)
-        };
+        let by_label = |l: &Value| l.as_str().and_then(|l| self.sw.input_by_label(l));
         let source = if x["ptz"].is_object() {
             by_label(&x["ptz"]["camera"]).map(|camera| Source::Ptz {
                 camera,

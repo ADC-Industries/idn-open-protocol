@@ -134,6 +134,8 @@ impl ApplicationHandler<Wake> for App {
             Wake::Quit => el.exit(),
             Wake::Command(c) => self.on_command(*c),
             Wake::Tick => self.commands_tick(),
+            // (Only a screen driven directly reads its refreshes.)
+            Wake::Refresh => {}
         }
     }
 

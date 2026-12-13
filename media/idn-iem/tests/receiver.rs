@@ -8,9 +8,7 @@ use idn_iem::receiver::{Config, Error, Event, Receiver, Transport, Trust};
 use idn_mixer::{Console, ConsoleConfig};
 use idn_open_protocol::trust::pki::KeyFile;
 use idn_open_protocol::trust::token::{self, Claims, Scope};
-use idn_open_protocol::web::{
-    self, Handler, PasswordGate, Request, Response, SiteKeys, TokenCheck,
-};
+use idn_web::{self as web, Handler, PasswordGate, Request, Response, SiteKeys, TokenCheck};
 use serde_json::{Value, json};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,7 +37,7 @@ struct Opts {
 
 /// A site in the test and the desk's machine in it.
 struct InSite {
-    _authority: idn_open_protocol::trust::Authority,
+    _authority: idn_authority::Authority,
     _ds: idn_open_protocol::discovery::DiscoveryServer,
     _member: Arc<idn_open_protocol::trust::Enrollment>,
     /// The site CA certificate (DER).
@@ -48,15 +46,14 @@ struct InSite {
 
 impl InSite {
     fn new(dir: &std::path::Path) -> InSite {
-        use idn_open_protocol::trust::{
-            Authority, AuthorityConfig, DeviceRole, Enrollment, EnrollmentConfig,
-        };
+        use idn_open_protocol::trust::{DeviceRole, Enrollment, EnrollmentConfig};
+        use idn_authority::{Authority, AuthorityConfig};
         let authority = Authority::open(AuthorityConfig {
             state_dir: dir.join("authority"),
             passphrase: Some("choir".into()),
         })
         .unwrap();
-        let ds = idn_open_protocol::discovery::DiscoveryServer::start(0, Some(authority.clone()))
+        let ds = authority.discovery_server(0)
             .unwrap();
         let member = Enrollment::start(EnrollmentConfig {
             discovery_server: format!("127.0.0.1:{}", ds.port()),
@@ -64,7 +61,6 @@ impl InSite {
             name: "DESK (App)".into(),
             role: DeviceRole::App,
             passphrase: Some("choir".into()),
-            admin_code: None,
         })
         .unwrap();
         wait_for(
@@ -111,14 +107,16 @@ impl Desk {
         let site = key.fingerprint()[..16].to_owned();
         let check = {
             let (public, s2) = (key.public, site.clone());
-            TokenCheck::new("desk", move || {
-                Some(SiteKeys {
-                    ca_public: public,
-                    site: s2.clone(),
-                    machine: "m1".into(),
-                    options: Default::default(),
+            TokenCheck::builder("desk")
+                .keys(move || {
+                    Some(SiteKeys {
+                        ca_public: public,
+                        site: s2.clone(),
+                        machine: "m1".into(),
+                        options: Default::default(),
+                    })
                 })
-            })
+                .build()
         };
         let mut cfg = ConsoleConfig {
             name: format!("IEM {tag}"),
@@ -861,7 +859,12 @@ fn multicast_and_auto() {
     let st = rx.status();
     eprintln!("auto: {:?}", st.transport);
     assert_eq!(st.asked, Transport::Auto);
-    // The phone picks unicast now.
+    // The phone picks unicast now: a switch only from multicast (auto already fell back
+    // to unicast here would make the switch a no-op that tests nothing; bug run 2026-12).
+    if st.transport != Transport::Multicast {
+        eprintln!("auto fell back to unicast on this host; the switch to unicast skipped");
+        return;
+    }
     rx.set_transport(Transport::Unicast).unwrap();
     wait_for("unicast at the desk", Duration::from_secs(4), || {
         d.c.state()["iem"]["phones"][0]["unicast"] == true
@@ -911,9 +914,11 @@ fn replacing_the_event_callback_waits_for_its_calls() {
     }
     d.c.iem_mix(&json!({"id": "drums", "master_db": -3.0}))
         .unwrap();
-    wait_for("the callback cleared from within", Duration::from_secs(3), || {
-        cleared.load(Ordering::SeqCst)
-    });
+    wait_for(
+        "the callback cleared from within",
+        Duration::from_secs(3),
+        || cleared.load(Ordering::SeqCst),
+    );
 }
 
 static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -934,7 +939,10 @@ fn meters_from_the_desk_and_the_phones_own() {
     let rx = Receiver::connect(d.config()).unwrap();
     let _p = play(&rx);
     let m = rx.meters();
-    assert!(!m.on && m.channels.is_empty() && m.received.is_none(), "{m:?}");
+    assert!(
+        !m.on && m.channels.is_empty() && m.received.is_none(),
+        "{m:?}"
+    );
     rx.set_meters(true);
     // Channel 1: its 0.25 tone, about −12 dB peak, −15 dB RMS.
     wait_for("the desk's meters", Duration::from_secs(5), || {
@@ -950,14 +958,21 @@ fn meters_from_the_desk_and_the_phones_own() {
         rx.channels().iter().map(|c| c.id).collect::<Vec<_>>()
     );
     assert!(
-        m.output.iter().any(|l| l.peak_db > -40.0 && l.rms_db < l.peak_db),
+        m.output
+            .iter()
+            .any(|l| l.peak_db > -40.0 && l.rms_db < l.peak_db),
         "{m:?}"
     );
     let seq = m.seq;
-    wait_for("more of them", Duration::from_secs(2), || rx.meters().seq > seq);
+    wait_for("more of them", Duration::from_secs(2), || {
+        rx.meters().seq > seq
+    });
     rx.set_meters(false);
     let m = rx.meters();
-    assert!(!m.on && m.channels.is_empty() && m.received.is_none(), "{m:?}");
+    assert!(
+        !m.on && m.channels.is_empty() && m.received.is_none(),
+        "{m:?}"
+    );
 }
 
 /// The C ABI from end to end: connect, render, change, read JSON, events, refusals.
@@ -1033,7 +1048,10 @@ fn the_c_abi() {
         assert_eq!(idn_iem_set_output_latency_ms(h, 12.0), IDN_IEM_OK);
         assert_eq!(take(idn_iem_status_json(h))["output_ms"], 12.0);
         assert_eq!(idn_iem_set_meters(h, 1), IDN_IEM_OK);
-        assert_eq!(idn_iem_set_meters(std::ptr::null(), 1), IDN_IEM_BAD_ARGUMENT);
+        assert_eq!(
+            idn_iem_set_meters(std::ptr::null(), 1),
+            IDN_IEM_BAD_ARGUMENT
+        );
         let m = take(idn_iem_meters_json(h));
         assert_eq!(m["on"], true, "{m}");
         assert!(m["output"][0][0].as_f64().unwrap() > -60.0, "{m}");
@@ -1126,9 +1144,15 @@ fn the_talkback_c_abi() {
         );
         assert!(h.is_null());
         assert_eq!(code, IDN_IEM_CONFIG);
-        assert!(CStr::from_ptr(err.as_ptr()).to_str().unwrap().contains("token"));
-        let off = CString::new(json!({"voice": {"enabled": false}, "token": "idn1.a.b"}).to_string())
-            .unwrap();
+        assert!(
+            CStr::from_ptr(err.as_ptr())
+                .to_str()
+                .unwrap()
+                .contains("token")
+        );
+        let off =
+            CString::new(json!({"voice": {"enabled": false}, "token": "idn1.a.b"}).to_string())
+                .unwrap();
         let h = idn_iem_talkback_connect(
             off.as_ptr(),
             None,
@@ -1151,7 +1175,10 @@ fn the_talkback_c_abi() {
         assert!(!h.is_null() && code == IDN_IEM_OK);
         assert_eq!(idn_iem_talkback_start(h), IDN_IEM_OK);
         let mic = [0.1f32; 882];
-        assert_eq!(idn_iem_talkback_feed(h, mic.as_ptr(), 441, 44_100, 2), IDN_IEM_OK);
+        assert_eq!(
+            idn_iem_talkback_feed(h, mic.as_ptr(), 441, 44_100, 2),
+            IDN_IEM_OK
+        );
         assert_eq!(
             idn_iem_talkback_feed(h, mic.as_ptr(), 441, 44_100, 0),
             IDN_IEM_BAD_ARGUMENT
@@ -1161,13 +1188,20 @@ fn the_talkback_c_abi() {
         let st: Value = serde_json::from_str(CStr::from_ptr(p).to_str().unwrap()).unwrap();
         idn_iem_string_free(p);
         assert_eq!(
-            (st["channel"].as_str(), st["held"].as_bool(), st["joined"].as_bool()),
+            (
+                st["channel"].as_str(),
+                st["held"].as_bool(),
+                st["joined"].as_bool()
+            ),
             (Some("Band talkback"), Some(true), Some(false)),
             "{st}"
         );
         assert_eq!(idn_iem_talkback_stop(h), IDN_IEM_OK);
         idn_iem_talkback_free(h);
-        assert_eq!(idn_iem_talkback_start(std::ptr::null()), IDN_IEM_BAD_ARGUMENT);
+        assert_eq!(
+            idn_iem_talkback_start(std::ptr::null()),
+            IDN_IEM_BAD_ARGUMENT
+        );
         assert!(idn_iem_talkback_status_json(std::ptr::null()).is_null());
     }
 }

@@ -10,7 +10,7 @@ impl Desk {
     // took 2% longer a block.)
     #[inline(always)]
     #[allow(clippy::needless_range_loop)] // parallel lists, as in `process`
-    pub(super) fn channel_mix(&mut self, active: &[bool], chain_tier: bool, ramp: f32) {
+    pub(super) fn channel_mix(&mut self, active: &[bool], chain_tier: bool, ramp: f32, quick: f32) {
         let s = &self.settings;
         let n = s.channels.len();
         let secs = self.block as f32 / rate();
@@ -23,10 +23,12 @@ impl Desk {
                 self.meters.channel_out[i] = Meter::default();
                 continue;
             }
-            let l = lead(s, i);
+            let l = s.lead_of(i);
             let c = &s.channels[l];
             let pair = c.link && i % 2 == 0 && i + 1 < n || l != i;
             let st = &mut self.strips[i];
+            // (The short ramp for a strip a change moved during a recall's fade.)
+            let ramp = if st.taken { quick } else { ramp };
             let x = &self.pre[i];
             // Its DCA groups: their faders added to its own, any one's mute muting it.
             let groups = || {

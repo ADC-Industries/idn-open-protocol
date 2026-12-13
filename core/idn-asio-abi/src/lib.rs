@@ -9,6 +9,12 @@
 
 #![allow(non_upper_case_globals)]
 
+// 32-bit Windows: the driver's methods are C++ member functions there (thiscall), which
+// `extern "system"` (stdcall) is not; a driver or host built so would crash in every
+// call. Only 64-bit Windows, where the two are one, is supported (code review).
+#[cfg(all(windows, target_pointer_width = "32"))]
+compile_error!("the ASIO interface is built for 64-bit Windows only (32-bit ASIO calls use thiscall)");
+
 use std::ffi::{c_char, c_long, c_ulong, c_void};
 
 /// `ASIOBool`, `ASIOError`, `ASIOSampleType`: C's `long` (32 bits on Windows).
@@ -264,7 +270,8 @@ pub struct Driver {
 }
 
 /// The driver's methods, in their order; `this` first, the platform's convention
-/// (`extern "system"`: stdcall on 32-bit Windows, C elsewhere).
+/// (`extern "system"`: on 64-bit Windows and Linux the one C convention; 32-bit Windows,
+/// where the methods are thiscall, is not built).
 #[repr(C)]
 pub struct DriverVtbl {
     pub query_interface: unsafe extern "system" fn(

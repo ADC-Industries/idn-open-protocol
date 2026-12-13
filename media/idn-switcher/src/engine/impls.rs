@@ -23,6 +23,8 @@ impl Default for SwitcherConfig {
             #[cfg(feature = "gpu")]
             gpu_device: None,
             hdr: idn_open_protocol::color::Transfer::Sdr,
+            rate: super::DEFAULT_RATE,
+            multicast_check: Duration::from_secs(1),
             data_access: crate::data::Access::default(),
         }
     }
@@ -114,7 +116,7 @@ impl Drop for InputTap {
         if let Some(sh) = self.shared.upgrade() {
             let slot = sh.inputs.lock_ok().get(&self.input).cloned();
             if let Some(slot) = slot {
-                slot.iso.lock_ok().retain(|(i, _, _)| *i != self.id);
+                slot.rec.iso.lock_ok().retain(|(i, _, _)| *i != self.id);
             }
         }
         // Its sender gone (or the input removed with it), the worker ends.
@@ -127,9 +129,12 @@ impl Drop for InputTap {
 impl Drop for TracksTap {
     fn drop(&mut self) {
         if let Some(sh) = self.shared.upgrade() {
-            sh.tracks.lock_ok().retain(|r| r.id != self.id);
+            sh.sound.tracks.lock_ok().retain(|r| r.id != self.id);
             for slot in sh.inputs.lock_ok().values() {
-                slot.track_lanes.lock_ok().retain(|(i, ..)| *i != self.id);
+                slot.sound
+                    .track_lanes
+                    .lock_ok()
+                    .retain(|(i, ..)| *i != self.id);
             }
         }
         if let Some(t) = self.worker.take() {
@@ -164,7 +169,7 @@ impl Default for Monitor {
 
 impl Meter {
     /// A block of sound (a mono one on both sides).
-    pub(super) fn add(&mut self, channels: &[Vec<f32>]) {
+    pub(super) fn add<C: AsRef<[f32]>>(&mut self, channels: &[C]) {
         if self
             .since
             .is_none_or(|t| t.elapsed() >= Duration::from_millis(150))
@@ -175,7 +180,7 @@ impl Meter {
         }
         for (side, peak) in self.now.iter_mut().enumerate() {
             if let Some(ch) = channels.get(side).or(channels.first()) {
-                *peak = ch.iter().fold(*peak, |m, v| m.max(v.abs()));
+                *peak = ch.as_ref().iter().fold(*peak, |m, v| m.max(v.abs()));
             }
         }
     }

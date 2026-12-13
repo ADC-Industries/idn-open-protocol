@@ -44,8 +44,9 @@ pub struct TappedFrame {
     pub timecode: i64,
     /// Timestamp, 100 ns since the Unix epoch.
     pub timestamp: i64,
-    /// Planar float audio sent with it (may be empty).
-    pub audio: Vec<Vec<f32>>,
+    /// Planar float audio sent with it (may be empty); shared with the output's
+    /// receivers, not a copy.
+    pub audio: Vec<Samples>,
     /// Audio sample rate.
     pub sample_rate: u32,
     /// Closed captions carried with the picture: A/53 `cc_data`
@@ -56,8 +57,9 @@ pub struct TappedFrame {
     /// samples. The tap's own copy.
     #[cfg(feature = "gpu")]
     pub gpu: Option<crate::gpu::GpuPicture>,
-    /// The picture above 8 bits, when the output sent one ([`VideoFrame::p216`]: HDR or
-    /// 10-bit): 16-bit Y, Cb, Cr (4:2:2, an 8-bit value v as v × 256), beside `planes`.
+    /// The picture above 8 bits, when the output sent one ([`Pixels::P216`] or
+    /// [`Pixels::P016`]: HDR or 10-bit): 16-bit Y, Cb, Cr (4:2:2, or 4:2:0 with
+    /// `layout` SHQ0; an 8-bit value v as v × 256), beside `planes`.
     /// What a recorder of an HDR program encodes in 10 bits (`Output::color_info` says its
     /// transfer).
     pub precise: Option<Arc<Vec<crate::shq::Plane16>>>,
@@ -96,8 +98,8 @@ impl TappedFrame {
 
     /// Sound alone (no picture), as an output sends its sound apart from its pictures:
     /// planar float, one `Vec` per channel.
-    pub fn sound(
-        audio: Vec<Vec<f32>>,
+    pub fn sound<S: Into<Samples>>(
+        audio: Vec<S>,
         sample_rate: u32,
         frame_rate: (u32, u32),
         timecode: i64,
@@ -115,9 +117,10 @@ impl TappedFrame {
         .with_audio(audio, sample_rate)
     }
 
-    /// The same frame with sound: planar float, one `Vec` per channel.
-    pub fn with_audio(mut self, audio: Vec<Vec<f32>>, sample_rate: u32) -> TappedFrame {
-        self.audio = audio;
+    /// The same frame with sound: planar float, one buffer per channel (`Vec<f32>`s,
+    /// wrapped without a copy, or [`Samples`] already shared).
+    pub fn with_audio<S: Into<Samples>>(mut self, audio: Vec<S>, sample_rate: u32) -> TappedFrame {
+        self.audio = audio.into_iter().map(Into::into).collect();
         self.sample_rate = sample_rate;
         self
     }
@@ -136,15 +139,44 @@ impl TappedFrame {
 /// of queued audio on the next frame is about 33 ms late at 30 fps). Audio from a frame
 /// that was replaced before sending keeps its own time. When audio and video come from
 /// separate clocks or queues, prefer [`Output::send_audio`] with the media timecode.
-#[derive(Debug, Clone)]
+///
+/// The default is empty (no channels, rate 0): what `std::mem::take` leaves of a block
+/// whose channels went on to be sent.
+#[derive(Debug, Clone, Default)]
 pub struct AudioBlock {
     /// Samples per second, e.g. 48000.
     pub sample_rate: u32,
-    /// One `Vec` per channel, all the same length. Up to 256 channels.
-    pub channels: Vec<Vec<f32>>,
+    /// One buffer per channel, all the same length. Up to 256 channels. Shared
+    /// ([`Samples`]): a block cloned or sent to several outputs copies no sound.
+    pub channels: Vec<Samples>,
 }
 
-/// A frame to send: RGBA (the usual case) or 16-bit Y'CbCr ([`VideoFrame::p216`]).
+impl AudioBlock {
+    /// A block from one buffer per channel (wrapped, not copied).
+    pub fn new(sample_rate: u32, channels: Vec<Vec<f32>>) -> Self {
+        AudioBlock {
+            sample_rate,
+            channels: Samples::share(channels),
+        }
+    }
+
+    /// A block of channels already shared (a [`SamplePool`](crate::samples::SamplePool)'s,
+    /// or another block's).
+    pub fn shared(sample_rate: u32, channels: Vec<Samples>) -> Self {
+        AudioBlock {
+            sample_rate,
+            channels,
+        }
+    }
+}
+
+/// A frame to send: its size, its time, sound to go with it, and its [`Pixels`]: RGBA
+/// (the usual case) or 16-bit Y'CbCr, 4:2:2 ([`Pixels::P216`]) or 4:2:0
+/// ([`Pixels::P016`]).
+///
+/// Build one with [`VideoFrame::rgba`], [`bgra`](VideoFrame::bgra),
+/// [`p216`](VideoFrame::p216) or [`p016`](VideoFrame::p016), or with
+/// [`VideoFrame::new`] and the [`Pixels`] spelled out (padded rows, say).
 ///
 /// Pixel buffers are `Arc`s, so sending the same buffer again (a static slide) copies
 /// nothing and is detected as a repeat.
@@ -154,14 +186,8 @@ pub struct VideoFrame {
     pub width: usize,
     /// Height in pixels, 1–8192.
     pub height: usize,
-    /// Bytes from one RGBA row to the next, at least `4 * width`. Unused for P216.
-    pub stride: usize,
-    /// RGBA (BGRA with [`bgr`](field@VideoFrame::bgr)), 8 bits per channel, sRGB-encoded
-    /// (as rendered). Unused for P216.
-    pub rgba: Arc<[u8]>,
-    /// How the RGBA's colour relates to its alpha: [`AlphaMode::Opaque`] (alpha
-    /// ignored), `Straight` or `Premultiplied` (as most GPU renderers produce).
-    pub alpha: AlphaMode,
+    /// The picture, in one of the layouts an output takes.
+    pub pixels: Pixels,
     /// When the frame was made, in 100 ns units since the Unix epoch. Receivers get it
     /// unchanged and can use it to line up sources. `None`: the time of `send`.
     pub timestamp: Option<i64>,
@@ -171,79 +197,119 @@ pub struct VideoFrame {
     pub timecode: Option<i64>,
     /// Audio to send with this frame, if any.
     pub audio: Option<AudioBlock>,
-    /// A 16-bit Y'CbCr 4:2:2 picture instead of RGBA, in the P216 layout: first
-    /// `width * height` Y samples, then `height` rows of `width` interleaved Cb, Cr
-    /// samples. Limited range; an 8-bit value `v` is `v << 8`. Width must be even. Use
-    /// [`VideoFrame::p216`] to build one.
-    pub p216: Option<Arc<[u16]>>,
-    /// The pixels are B, G, R, A in that order rather than R, G, B, A (a screen's BGRx,
-    /// as most desktops give it): converted as they are, with no reordered copy. Use
-    /// [`VideoFrame::bgra`] to build one.
-    pub bgr: bool,
+}
+
+/// A [`VideoFrame`]'s picture: one of the layouts an output takes.
+#[derive(Debug, Clone)]
+pub enum Pixels {
+    /// 8 bits per channel, four bytes a pixel: R, G, B, A (B, G, R, A with `bgr`),
+    /// sRGB-encoded (as rendered).
+    Rgba {
+        /// The pixels, row after row.
+        data: Arc<[u8]>,
+        /// Bytes from one row to the next, at least `4 * width`.
+        stride: usize,
+        /// How the colour relates to its alpha: [`AlphaMode::Opaque`] (alpha ignored),
+        /// `Straight` or `Premultiplied` (as most GPU renderers produce).
+        alpha: AlphaMode,
+        /// The pixels are B, G, R, A in that order rather than R, G, B, A (a screen's
+        /// BGRx, as most desktops give it): converted as they are, with no reordered copy.
+        bgr: bool,
+    },
+    /// 16-bit Y'CbCr 4:2:2 in the P216 layout: first `width * height` Y samples, then
+    /// `height` rows of `width` interleaved Cb, Cr samples. Limited range; an 8-bit value
+    /// `v` is `v << 8`. Width must be even. For 10-bit and HDR sources such as capture
+    /// cards: coded with extra precision, so smooth gradients keep about 11 bits.
+    /// Describe the source with [`OutputConfig::color_info`].
+    P216(Arc<[u16]>),
+    /// 16-bit Y'CbCr 4:2:0 in the P016 layout: first `width * height` Y samples, then
+    /// `ceil(height / 2)` rows of `width` interleaved Cb, Cr samples (each chroma row
+    /// serves two picture rows). Otherwise as [`Pixels::P216`]; sent as SpeedHQ 4:2:0
+    /// (SHQ0).
+    P016(Arc<[u16]>),
 }
 
 impl VideoFrame {
-    /// An RGBA frame with rows packed tightly (`stride = 4 * width`).
-    pub fn rgba(width: usize, height: usize, rgba: Arc<[u8]>, alpha: AlphaMode) -> Self {
+    /// A frame of `pixels`, with no time of its own (the output's clock) and no sound.
+    pub fn new(width: usize, height: usize, pixels: Pixels) -> Self {
         VideoFrame {
             width,
             height,
-            stride: width * 4,
-            rgba,
-            alpha,
+            pixels,
             timestamp: None,
             timecode: None,
             audio: None,
-            p216: None,
-            bgr: false,
         }
+    }
+
+    /// An RGBA frame with rows packed tightly (`stride = 4 * width`).
+    pub fn rgba(width: usize, height: usize, rgba: Arc<[u8]>, alpha: AlphaMode) -> Self {
+        let pixels = Pixels::Rgba {
+            data: rgba,
+            stride: width * 4,
+            alpha,
+            bgr: false,
+        };
+        VideoFrame::new(width, height, pixels)
     }
 
     /// A BGRA frame (a screen's BGRx: alpha ignored with [`AlphaMode::Opaque`]) with rows
-    /// packed tightly; set [`stride`](field@VideoFrame::stride) for padded rows. The
-    /// same as [`VideoFrame::rgba`] but for the byte order: the output converts it as it
-    /// is, without a reordered copy first.
+    /// packed tightly; for padded rows, build the [`Pixels::Rgba`] with its `stride` and
+    /// `bgr` set. The same as [`VideoFrame::rgba`] but for the byte order: the output
+    /// converts it as it is, without a reordered copy first.
     pub fn bgra(width: usize, height: usize, bgra: Arc<[u8]>, alpha: AlphaMode) -> Self {
-        VideoFrame {
+        let pixels = Pixels::Rgba {
+            data: bgra,
+            stride: width * 4,
+            alpha,
             bgr: true,
-            ..VideoFrame::rgba(width, height, bgra, alpha)
-        }
+        };
+        VideoFrame::new(width, height, pixels)
     }
 
-    /// A 16-bit Y'CbCr frame (see [`VideoFrame::p216`](field@VideoFrame::p216) for the
-    /// layout), for 10-bit and HDR sources such as capture cards. It is coded with
-    /// extra precision, so smooth gradients keep about 11 bits. Describe the source
-    /// with [`OutputConfig::color_info`].
+    /// A 16-bit Y'CbCr 4:2:2 frame ([`Pixels::P216`] has the layout), for 10-bit and HDR
+    /// sources such as capture cards.
     pub fn p216(width: usize, height: usize, data: Arc<[u16]>) -> Self {
-        VideoFrame {
-            width,
-            height,
-            stride: 0,
-            rgba: Arc::from(&[][..]),
-            alpha: AlphaMode::Opaque,
-            timestamp: None,
-            timecode: None,
-            audio: None,
-            p216: Some(data),
-            bgr: false,
-        }
+        VideoFrame::new(width, height, Pixels::P216(data))
+    }
+
+    /// A 16-bit Y'CbCr 4:2:0 frame ([`Pixels::P016`] has the layout): as
+    /// [`VideoFrame::p216`], with half the chroma rows (an HDR program composed in 4:2:0,
+    /// idn-switcher.md §S.2a).
+    pub fn p016(width: usize, height: usize, data: Arc<[u16]>) -> Self {
+        VideoFrame::new(width, height, Pixels::P016(data))
     }
 }
 
-/// Y, Cb, Cr planes from a P216 buffer.
-pub(super) fn p216_planes(d: &[u16], w: usize, h: usize) -> Vec<crate::shq::Plane16> {
+/// Y, Cb, Cr planes from a P216 buffer (`chroma_rows` = `h`) or a P016 one (4:2:0:
+/// `ceil(h / 2)` chroma rows): Y as it is, then each row's interleaved Cb, Cr pairs.
+pub(super) fn planes16(
+    d: &[u16],
+    w: usize,
+    h: usize,
+    chroma_rows: usize,
+) -> Vec<crate::shq::Plane16> {
     let y = crate::shq::Plane16 {
         width: w,
         height: h,
         data: d[..w * h].to_vec(),
     };
-    let c = &d[w * h..2 * w * h];
-    let plane = |o: usize| crate::shq::Plane16 {
+    let c = &d[w * h..w * h + w * chroma_rows];
+    // Both chroma planes in one pass over the pairs.
+    let (mut cb, mut cr) = (
+        Vec::with_capacity(c.len() / 2),
+        Vec::with_capacity(c.len() / 2),
+    );
+    for pair in c.chunks_exact(2) {
+        cb.push(pair[0]);
+        cr.push(pair[1]);
+    }
+    let plane = |data| crate::shq::Plane16 {
         width: w / 2,
-        height: h,
-        data: c.iter().skip(o).step_by(2).copied().collect(),
+        height: chroma_rows,
+        data,
     };
-    vec![y, plane(0), plane(1)]
+    vec![y, plane(cb), plane(cr)]
 }
 
 /// Why [`Output::send`] or [`Output::send_audio`] refused a frame.

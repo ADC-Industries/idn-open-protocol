@@ -32,7 +32,9 @@ pub(super) fn compose_mix(
             draw_scene(id, scenes, inputs, w, h, 0, &mut drawn, drawer);
             return drawn.get(&id).cloned();
         }
-        inputs.get(&id).and_then(|sl| sl.latest.lock_ok().clone())
+        inputs
+            .get(&id)
+            .and_then(|sl| sl.pics.latest.lock_ok().clone())
     };
     let moving = m.position > 0.0 && m.kind != Kind::Cut;
     let program = source(m.program, drawer);
@@ -138,7 +140,9 @@ fn compose_following(
     let mut drawn = BTreeMap::new();
     let mut at_program_size = |id: Option<u32>, drawer: &mut SceneDrawer| -> Option<Arc<Frame>> {
         let id = id?;
-        if let Some(p) = inputs.get(&id).and_then(|sl| sl.latest.lock_ok().clone())
+        if let Some(p) = inputs
+            .get(&id)
+            .and_then(|sl| sl.pics.latest.lock_ok().clone())
             && (p.width, p.height) == prog
         {
             return Some(p);
@@ -149,7 +153,7 @@ fn compose_following(
         }
         inputs
             .get(&id)
-            .and_then(|sl| sl.latest.lock_ok().clone())
+            .and_then(|sl| sl.pics.latest.lock_ok().clone())
             .map(|p| Arc::new(p.fitted(prog.0, prog.1)))
     };
     // The centre of the program's frame in the mix's shape.
@@ -232,9 +236,12 @@ pub(super) fn draw_scene(
         && inputs.contains_key(&src)
         && inputs
             .get(&id)
-            .is_some_and(|sl| sl.filters.lock_ok().is_none())
+            .is_some_and(|sl| sl.pics.filters.lock_ok().is_none())
     {
-        if let Some(p) = inputs.get(&src).and_then(|sl| sl.latest.lock_ok().clone()) {
+        if let Some(p) = inputs
+            .get(&src)
+            .and_then(|sl| sl.pics.latest.lock_ok().clone())
+        {
             drawn.insert(id, p);
         }
         return;
@@ -250,7 +257,9 @@ pub(super) fn draw_scene(
         if defs.contains_key(&src) {
             drawn.get(&src).cloned()
         } else {
-            inputs.get(&src).and_then(|sl| sl.latest.lock_ok().clone())
+            inputs
+                .get(&src)
+                .and_then(|sl| sl.pics.latest.lock_ok().clone())
         }
     });
     drawn.insert(id, f);
@@ -275,23 +284,25 @@ pub(super) fn scene_worker(shared: &std::sync::Weak<Shared>, mut drawer: SceneDr
         return;
     };
     let mut making = Duration::ZERO;
+    // (Read once: a lookup in the environment each frame otherwise.)
+    let gpu_inputs = idn_common::switches::on("IDN_SWITCHER_GPU_INPUTS");
     loop {
         let Some(sh) = shared.upgrade() else {
             return;
         };
-        if sh.stop.load(Ordering::Relaxed) || sh.clock_runs.load(Ordering::Relaxed) != run {
+        if sh.stop.load(Ordering::Relaxed) || sh.clock.clock_runs.load(Ordering::Relaxed) != run {
             return;
         }
         // No scenes: nothing to draw, looked at again a few times a second rather than
         // each frame.
-        if sh.scenes.lock_ok().is_empty() {
+        if sh.layers.scenes.lock_ok().is_empty() {
             drop(sh);
             std::thread::sleep(period.max(Duration::from_millis(100)));
             continue;
         }
-        let clock = *sh.frame_clock.lock_ok();
+        let clock = *sh.clock.frame_clock.lock_ok();
         let lead = (making + making / 4 + Duration::from_millis(2)).clamp(period / 2, period * 2);
-        let (_, wake) = next_frame(clock, period, lead, Instant::now());
+        let (_, wake, _) = next_frame(clock, period, lead, Instant::now());
         drop(sh);
         std::thread::sleep(wake.saturating_duration_since(Instant::now()));
         let Some(sh) = shared.upgrade() else {
@@ -299,7 +310,7 @@ pub(super) fn scene_worker(shared: &std::sync::Weak<Shared>, mut drawer: SceneDr
         };
         // (Looked at again after the sleep: a later run of the clock may have started
         // meanwhile, its own worker drawing.)
-        if sh.clock_runs.load(Ordering::Relaxed) != run {
+        if sh.clock.clock_runs.load(Ordering::Relaxed) != run {
             return;
         }
         let defs = effective_scenes(&sh);
@@ -308,47 +319,36 @@ pub(super) fn scene_worker(shared: &std::sync::Weak<Shared>, mut drawer: SceneDr
         }
         let t0 = Instant::now();
         let inputs = sh.inputs.lock_ok().clone();
-        let mut roots: Vec<u32> = {
-            let s = sh.state.lock_ok();
-            let mut r: Vec<u32> = [s.program, s.preview].into_iter().flatten().collect();
-            r.extend(s.stingers.iter().flatten().map(|st| st.input));
-            if let Kind::Luma { pattern, .. } = s.kind {
-                r.push(pattern);
-            }
-            r
+        // What to draw by the usage's rule, with the state as it is now: this
+        // draws ahead of the frame, and the last frame's usage could miss a cut made since.
+        let roots = {
+            let s = sh.state.lock_ok().clone();
+            drawn_scenes_of(&s, &facts_of(&sh, &inputs))
         };
-        for (id, slot) in &inputs {
-            if !slot.iso.lock_ok().is_empty() {
-                roots.push(*id);
-            }
-            if let Source::Delay { input, .. } = slot.source {
-                roots.push(input);
-            }
-        }
         let mut drawn: BTreeMap<u32, Arc<Frame>> = BTreeMap::new();
         drawer.timing = [0.0; 3];
         // In 4:2:0 on the CPU while the CPU compositor composes so (§S.2a): drawn in 4:2:2,
         // each scene was averaged down again by the compositor.
-        drawer.sampling = if sh.chroma.lock_ok().keep_420 {
+        drawer.sampling = if sh.comp.chroma.lock_ok().keep_420 {
             crate::frame::Sampling::S420
         } else {
             crate::frame::Sampling::S422
         };
         // Left on the GPU while the compositor takes them there, not while a delay input
         // holds pictures (each would hold a buffer there).
-        drawer.keep_scenes = sh.views_on_gpu.load(Ordering::Relaxed)
-            && idn_common::switches::on("IDN_SWITCHER_GPU_INPUTS")
+        drawer.keep_scenes = sh.comp.views_on_gpu.load(Ordering::Relaxed)
+            && gpu_inputs
             && !inputs
                 .values()
                 .any(|s| matches!(s.source, Source::Delay { .. }));
         for id in roots {
             draw_scene(id, &defs, &inputs, w, h, 0, &mut drawn, &mut drawer);
         }
-        for (slot, ms) in sh.scene_parts.iter().zip(drawer.timing) {
+        for (slot, ms) in sh.clock.scene_parts.iter().zip(drawer.timing) {
             slot.store((ms * 1000.0) as u64, Ordering::Relaxed);
         }
         if let Some(e) = drawer.failed.take() {
-            let mut c = sh.compositor.lock_ok();
+            let mut c = sh.comp.compositor.lock_ok();
             if let Some(at) = c.find(" · scenes on the GPU") {
                 c.truncate(at);
             }
@@ -363,8 +363,18 @@ pub(super) fn scene_worker(shared: &std::sync::Weak<Shared>, mut drawer: SceneDr
     }
 }
 
-/// Two pictures of one size mixed, `w` of `b` (0–256).
+/// Two pictures of one size mixed, `w` of `b` (0–256), their alpha too (a slideshow's
+/// fade: unlike a bus's mix, which drops it), in `a`'s chroma layout.
 pub(super) fn mix_frames(a: &Frame, b: &Frame, w: u32) -> Frame {
+    // (`b` taken to `a`'s chroma when it differs: zipped as they were, the shorter plane
+    // cut the other short; and the result was said 4:2:2 whatever it was.)
+    let converted;
+    let b = if b.sampling == a.sampling {
+        b
+    } else {
+        converted = b.clone().into_sampling(a.sampling);
+        &converted
+    };
     let lerp = |x: &[u8], y: &[u8]| -> Vec<u8> {
         x.iter()
             .zip(y)
@@ -381,17 +391,14 @@ pub(super) fn mix_frames(a: &Frame, b: &Frame, w: u32) -> Frame {
             ))
         }
     };
-    Frame {
-        width: a.width,
-        height: a.height,
-        y: lerp(&a.y, &b.y),
-        cb: lerp(&a.cb, &b.cb),
-        cr: lerp(&a.cr, &b.cr),
-        a: a_plane,
-        sampling: crate::frame::Sampling::S422,
-        coefs: None,
-        gpu: None,
-    }
+    let (y, cb, cr) = (
+        lerp(a.y(), b.y()),
+        lerp(a.cb(), b.cb()),
+        lerp(a.cr(), b.cr()),
+    );
+    let mut f = Frame::from_planes(a.width, a.height, a.sampling, y, cb, cr);
+    f.a = a_plane;
+    f
 }
 
 impl SceneDrawer {
@@ -477,12 +484,7 @@ impl SceneDrawer {
                 let (crop, (pw, ph)) = l
                     .crop
                     .unwrap_or(((0.0, 0.0, 1.0, 1.0), (p.width, p.height)));
-                let s = (w as f64 / pw.max(1) as f64).min(h as f64 / ph.max(1) as f64);
-                let (sw, sh) = (
-                    ((pw as f64 * s).round() as usize).clamp(1, w),
-                    ((ph as f64 * s).round() as usize).clamp(1, h),
-                );
-                let (ox, oy) = (((w - sw) / 2) & !1, (h - sh) / 2);
+                let (ox, oy, sw, sh) = crate::frame::fit_rect(pw, ph, w, h);
                 items.push(Item {
                     source: ItemSource::Input(pics.len() as u32),
                     rect: (
@@ -519,12 +521,7 @@ impl SceneDrawer {
         #[cfg(feature = "gpu")]
         if self.gpu.is_some() {
             use crate::scene::{Item, ItemSource};
-            let s = (w as f64 / p.width.max(1) as f64).min(h as f64 / p.height.max(1) as f64);
-            let (sw, sh) = (
-                ((p.width as f64 * s).round() as usize).clamp(1, w),
-                ((p.height as f64 * s).round() as usize).clamp(1, h),
-            );
-            let (ox, oy) = (((w - sw) / 2) & !1, (h - sh) / 2);
+            let (ox, oy, sw, sh) = crate::frame::fit_rect(p.width, p.height, w, h);
             let items = [
                 Item::default(),
                 Item {

@@ -3,7 +3,7 @@ name = "idn-display-proto"
 description = "The display service's screen protocol: a screen's settings, view and status, and the messages to and from a screen (spec/extensions/idn-display.md §D.8); shared by idn-display and idn-android"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.10"
+version.workspace = true
 edition = "2024"
 # Never published to crates.io.
 publish = false

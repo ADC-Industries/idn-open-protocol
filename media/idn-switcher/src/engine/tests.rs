@@ -35,7 +35,7 @@ fn a_virtual_move_runs_between_reachable_views() {
     for ms in [0u64, 10, 16, 17, 30, 49, 50, 1000] {
         let now = start + Duration::from_millis(ms);
         for lead in [p / 2, p * 3 / 2] {
-            let (due, wake) = next_frame(Some((start, p)), p, lead, now);
+            let (due, wake, _) = next_frame(Some((start, p, 0)), p, lead, now);
             assert!(
                 wake >= now && wake <= now + p,
                 "made within a period, at {ms} ms"
@@ -44,6 +44,17 @@ fn a_virtual_move_runs_between_reachable_views() {
             assert_eq!(due - wake, lead);
         }
     }
+    // The clock's own frame is the next while its making is still ahead, and the frames
+    // are numbered on from it (the frame clock gives the frame it waits for).
+    let lead = p / 2;
+    assert_eq!(
+        next_frame(Some((start + p, p, 7)), p, lead, start),
+        (start + p, start + p - lead, 7)
+    );
+    assert_eq!(
+        next_frame(Some((start + p, p, 7)), p, lead, start + p * 3 / 4),
+        (start + p * 2, start + p * 2 - lead, 8)
+    );
     assert!((at(0.0) - 0.25).abs() < 1e-3);
     assert!(at(0.2) > 0.25 + 1e-3, "it moves at once");
     assert!((at(1.0) - 0.5).abs() < 1e-3);
@@ -87,10 +98,11 @@ fn an_until_timer_counts_to_the_next_time_its_time_comes() {
 fn chroma_test_frame(w: usize, h: usize) -> Frame {
     let mut f = Frame::black(w, h);
     let cw = Frame::chroma_width(w);
+    let [_, cb, cr] = f.planes_mut();
     for r in 0..h {
         for x in 0..cw {
-            f.cb[r * cw + x] = (16 + (x * 7 + r * 3) % 200) as u8;
-            f.cr[r * cw + x] = (240 - (x + r * 5) % 200) as u8;
+            cb[r * cw + x] = (16 + (x * 7 + r * 3) % 200) as u8;
+            cr[r * cw + x] = (240 - (x + r * 5) % 200) as u8;
         }
     }
     f
@@ -103,7 +115,7 @@ fn a_420_program_passes_to_a_420_output_as_it_is() {
     use crate::frame::Sampling;
     let (w, h) = (64, 35);
     let f = chroma_test_frame(w, h).into_420();
-    let (cb_at, cb) = (f.cb.as_ptr(), f.cb.clone());
+    let (cb_at, cb) = (f.cb().as_ptr(), f.cb().to_vec());
     let mut pool = Vec::new();
     let mut shared = None;
     let (planes, sent) = program_planes(Composed::Owned(f), Sampling::S420, &mut pool, &mut shared);
@@ -144,7 +156,7 @@ fn the_program_feed_converts_once_to_what_its_output_takes() {
     for r in 0..h {
         assert_eq!(
             &planes[2].data[r * cw..][..cw],
-            &small.cr[(r / 2) * cw..][..cw],
+            &small.cr()[(r / 2) * cw..][..cw],
             "row {r} from 4:2:0 row {}",
             r / 2
         );
@@ -156,8 +168,8 @@ fn the_program_feed_converts_once_to_what_its_output_takes() {
         &mut shared,
     );
     assert_eq!(sent, Sampling::S420);
-    assert_eq!(planes[1].data, small.cb);
-    assert_eq!(planes[2].data, small.cr);
+    assert_eq!(planes[1].data, small.cb());
+    assert_eq!(planes[2].data, small.cr());
     // A 4:2:2 program to a 4:2:2 output: as it is.
     let (planes, sent) = program_planes(
         Composed::Owned(full.clone()),
@@ -166,7 +178,42 @@ fn the_program_feed_converts_once_to_what_its_output_takes() {
         &mut shared,
     );
     assert_eq!(sent, Sampling::S422);
-    assert_eq!(planes[1].data, full.cb);
+    assert_eq!(planes[1].data, full.cb());
+}
+
+/// A picture passed through to the program (shared, not composed) in the chroma its output
+/// takes goes with its own planes: the same memory, no copy, nothing kept for it,
+/// and the planes the old copy gave (`clone`, `into_planes`).
+#[test]
+fn a_passed_through_program_picture_is_sent_without_a_copy() {
+    use crate::frame::Sampling;
+    let (w, h) = (64, 35);
+    let pictures = [
+        (chroma_test_frame(w, h), Sampling::S422),
+        (chroma_test_frame(w, h).into_420(), Sampling::S420),
+    ];
+    for (pic, want) in pictures {
+        let pic = Arc::new(pic);
+        let own = pic.planes_shared(None).expect("its samples are here");
+        let (mut pool, mut shared) = (Vec::new(), None);
+        let (planes, sent) =
+            program_planes(Composed::Shared(pic.clone()), want, &mut pool, &mut shared);
+        assert_eq!(sent, want);
+        assert!(
+            Arc::ptr_eq(&planes, &own),
+            "{want:?}: the picture's own planes"
+        );
+        assert_eq!(planes[0].data.as_ptr(), pic.y().as_ptr());
+        assert!(
+            pool.is_empty() && shared.is_none(),
+            "{want:?}: nothing kept for it"
+        );
+        assert_eq!(*planes, (*pic).clone().into_planes());
+        assert_eq!(
+            (planes[1].width, planes[1].height),
+            (32, want.chroma_height(h))
+        );
+    }
 }
 
 /// The program bus's own picture (shared, not composed) in 4:2:0: converted once per
@@ -191,7 +238,7 @@ fn a_shared_program_picture_is_converted_once_per_chroma() {
     assert_eq!(c[1].height, h);
     // Sizes only (read from the GPU when sent): not converted.
     let mut sizes = Frame::black(w, h).into_420();
-    (sizes.y, sizes.cb, sizes.cr) = (Vec::new(), Vec::new(), Vec::new());
+    sizes.clear_planes(w, h, Sampling::S420);
     let (mut pool, mut shared) = (Vec::new(), None);
     let (p, s) = program_planes(
         Composed::Owned(sizes),
@@ -203,48 +250,923 @@ fn a_shared_program_picture_is_converted_once_per_chroma() {
     assert_eq!((p[1].height, p[1].data.len()), (18, 0));
 }
 
-/// The program goes out 4:2:0 (§S.2a) only composed so, not HDR, with no receiver on it:
-/// any receiver (multicast ones keep their sessions; encrypted multicast members asked as
-/// well) makes it 4:2:2; streams, recordings and GPU encoders alone take it as it is (they
-/// aren't asked about at all).
+/// The program goes out 4:2:0 (§S.2a) only composed so and with no receiver on it that
+/// needs 4:2:2: receivers that say they take 4:2:0 (IDN's, §E.16.4) don't count; an NDI
+/// one does, and so would an encrypted multicast member without a session; an HDR program
+/// follows the same rule; streams, recordings and GPU encoders alone take it as it is
+/// (they aren't asked about at all).
 #[test]
-fn the_program_goes_out_420_only_with_no_receiver() {
+fn the_program_goes_out_420_unless_a_receiver_needs_422() {
     use crate::frame::Sampling;
     let none = || 0;
-    assert!(takes_420(Sampling::S420, false, 0, none));
-    assert!(!takes_420(Sampling::S422, false, 0, none));
-    assert!(!takes_420(Sampling::S420, true, 0, none));
-    assert!(!takes_420(Sampling::S420, false, 1, none));
+    assert!(takes_420(Sampling::S420, 0, none));
+    assert!(!takes_420(Sampling::S422, 0, none));
+    assert!(!takes_420(Sampling::S420, 1, none), "an NDI receiver");
     assert!(
-        !takes_420(Sampling::S420, false, 0, || 2),
-        "on encrypted multicast"
+        !takes_420(Sampling::S420, 0, || 2),
+        "encrypted multicast members without sessions"
     );
     // Not asked for the multicast count when it can't change the answer.
-    assert!(!takes_420(Sampling::S422, false, 0, || unreachable!()));
+    assert!(!takes_420(Sampling::S422, 0, || unreachable!()));
+    assert!(!takes_420(Sampling::S420, 1, || unreachable!()));
 }
 
 /// The GPU compositor's output for the mode and the feed (§S.2a): 4:2:0 written as it is
-/// only for an output that takes it (and not straight into shared memory); else 4:2:2,
-/// from 4:2:0 in the same pass.
+/// for an output that takes it (straight into shared memory too: its readers take
+/// 4:2:0); else 4:2:2, from 4:2:0 in the same pass.
 #[cfg(feature = "gpu")]
 #[test]
 fn the_gpu_writes_420_only_for_a_420_feed() {
     use crate::frame::Sampling;
     use crate::gpu::OutChroma;
+    assert_eq!(out_chroma_of((Sampling::S422, false)), OutChroma::S422);
+    assert_eq!(out_chroma_of((Sampling::S422, true)), OutChroma::S422);
+    assert_eq!(out_chroma_of((Sampling::S420, true)), OutChroma::S420);
+    assert_eq!(out_chroma_of((Sampling::S420, false)), OutChroma::S420As422);
+}
+
+/// A mix's multiview tile (§S.11): a mix that follows the program shows the program's
+/// scene (its own buses are never set: the tile was black), others their own program bus
+/// (code review 2026-12).
+#[test]
+fn a_following_mix_tile_shows_the_programs_scene() {
+    let mix = |follow: bool, program: Option<u32>| MixState {
+        name: "Vertical".into(),
+        slot: 0,
+        width: 1080,
+        height: 1920,
+        program,
+        preview: None,
+        kind: Kind::Cut,
+        duration: 1.0,
+        position: 0.0,
+        running: false,
+        follow,
+    };
+    assert_eq!(mix(true, None).tile_bus(Some(7)), Some(7));
+    assert_eq!(mix(false, Some(3)).tile_bus(Some(7)), Some(3));
+    assert_eq!(mix(false, None).tile_bus(Some(7)), None);
+}
+
+/// A sound-track recording whose writer is behind (its queue full) gets a frame's sound
+/// with a later frame's, stamped from its own start; past 2 s behind, the oldest is
+/// dropped and counted, never lost without a word (code review 2026-12: each such frame
+/// was dropped, a gap in every track).
+#[test]
+fn a_slow_track_writer_gets_the_sound_later() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut reg = TracksReg {
+        id: 1,
+        mixers: Vec::new(),
+        tx,
+        carry: None,
+        dropped: 0,
+        said: idn_open_protocol::log::Throttle::new(Duration::from_secs(10)),
+    };
+    let (rate, fps) = (48_000, (30, 1));
+    let block = |v: f32| vec![vec![v; 1600], vec![-v; 1600]];
+    reg.send(block(0.1), rate, fps, (0, 100));
+    // The queue is full: these two are held, not dropped.
+    reg.send(block(0.2), rate, fps, (333_333, 333_433));
+    reg.send(block(0.3), rate, fps, (666_666, 666_766));
+    let first = rx.try_recv().unwrap();
+    assert_eq!(first.audio, block(0.1));
+    assert_eq!((first.timecode, first.timestamp), (0, 100));
+    reg.send(block(0.4), rate, fps, (1_000_000, 1_000_100));
+    let next = rx.try_recv().unwrap();
+    assert_eq!((next.timecode, next.timestamp), (333_333, 333_433));
+    let mut all = block(0.2);
+    for v in [0.3, 0.4] {
+        for (a, b) in all.iter_mut().zip(block(v)) {
+            a.extend(b);
+        }
+    }
+    assert_eq!(next.audio, all);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(reg.dropped, 0);
+
+    // A writer 61 frames behind: one frame (1600 samples) over 2 s is dropped, the rest
+    // stamped from the sound kept.
+    reg.send(block(0.5), rate, fps, (0, 0));
+    for k in 0..61 {
+        let t = 10_000_000 + k * 333_333;
+        reg.send(block(1.0), rate, fps, (t, t + 100));
+    }
+    assert_eq!(reg.dropped, 1600);
+    assert_eq!(rx.try_recv().unwrap().audio, block(0.5));
+    reg.send(vec![Vec::new(), Vec::new()], rate, fps, (0, 0));
+    let late = rx.try_recv().unwrap();
+    assert_eq!((late.timecode, late.timestamp), (10_333_333, 10_333_433));
+    assert_eq!(late.audio[0].len(), 96_000);
+    assert_eq!(late.audio[1].len(), 96_000);
+}
+
+/// An arriving picture's chroma (§S.2a): the codec its header names first (H.264 is 4:2:0
+/// whatever planes a decoder gives), then its planes (half the chroma rows is 4:2:0
+/// whatever the layout says), then its layout (code review 2026-12). (Gated on the
+/// feature only for the literal's `gpu` field: no GPU is used.)
+#[cfg(feature = "gpu")]
+#[test]
+fn an_inputs_chroma_is_its_codecs_then_its_planes() {
+    use crate::chroma::Native;
+    use idn_open_protocol::shq::{Format, Picture};
+    let video = |header: [u8; 4], fourcc: Fourcc, chroma_rows: usize| {
+        let plane = |width: usize, height: usize| Plane {
+            width,
+            height,
+            data: vec![128; width * height],
+        };
+        idn_open_protocol::input::VideoIn {
+            color: Default::default(),
+            header: idn_open_protocol::media::VideoHeader {
+                fourcc: header,
+                width: 8,
+                height: 4,
+                frame_rate_n: 30,
+                frame_rate_d: 1,
+                aspect_ratio: 2.0,
+                field_id: 0,
+                stream: 1,
+                timecode: 0,
+                timestamp: 0,
+                metadata: None,
+            },
+            picture: Picture {
+                fourcc,
+                width: 8,
+                height: 4,
+                format: Format::New,
+                quality: 99,
+                short_dc: false,
+                high_precision: false,
+                planes: vec![plane(8, 4), plane(4, chroma_rows), plane(4, chroma_rows)],
+                precise: None,
+                coefficients: None,
+            },
+            rgba: None,
+            rgb: Default::default(),
+            via: "local",
+            received: Instant::now(),
+            decode_cpu: Duration::ZERO,
+            decoder: "",
+            gpu: None,
+            present_at: None,
+            present_site_us: None,
+        }
+    };
+    // The codec in the header first.
+    assert_eq!(native_of(&video(*b"H264", Fourcc::Shq2, 4)), Native::S420);
+    assert_eq!(native_of(&video(*b"HEVC", Fourcc::Shq2, 4)), Native::S420);
     assert_eq!(
-        out_chroma_of((Sampling::S422, false), false),
-        OutChroma::S422
+        native_of(&video(Fourcc::Shq0.bytes(), Fourcc::Shq2, 4)),
+        Native::S420
     );
     assert_eq!(
-        out_chroma_of((Sampling::S420, true), false),
-        OutChroma::S420
+        native_of(&video(Fourcc::Shq2.bytes(), Fourcc::Shq0, 2)),
+        Native::S422
+    );
+    // No codec named: half the chroma rows is 4:2:0, else the layout says.
+    assert_eq!(native_of(&video(*b"UYVY", Fourcc::Shq2, 2)), Native::S420);
+    assert_eq!(native_of(&video(*b"UYVY", Fourcc::Shq2, 4)), Native::S422);
+    assert_eq!(native_of(&video(*b"UYVY", Fourcc::Shq9, 4)), Native::S444);
+}
+
+/// A title replaced while the titles' thread draws its old copy keeps the new one: the old
+/// drawing is not shown over it (bug run 2026-12: the old graphic stayed on air).
+#[test]
+fn an_old_titles_drawing_does_not_land_over_the_new_one() {
+    use crate::title::{Text, Title};
+    let sw = Switcher::start(SwitcherConfig {
+        name: "TitleRace".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let id = sw.add_input("Name", Source::Title).unwrap();
+    let title = |s: &str| {
+        let text = Text {
+            text: s.into(),
+            ..Default::default()
+        };
+        Title::text(text, (0.0, 0.75, 1.0, 0.25), None)
+    };
+    let old = title("Old");
+    sw.set_title(id, old.clone()).unwrap();
+    sw.set_title(id, title("New")).unwrap();
+    // The titles' thread, with its copy from before the change.
+    let slot = sw.slot(id).unwrap();
+    draw_title(&sw.shared, &slot, &old).unwrap();
+    let shown = sw.shared.titling.title_texts.lock_ok()[&id].clone();
+    assert_eq!(shown, vec!["New".to_owned()]);
+}
+
+/// A moving title whose picture can no longer be read is not read again at every tick of
+/// the titles' thread (bug run 2026-12: four times a second, for as long as it existed).
+#[test]
+fn a_moving_title_that_cannot_be_drawn_is_tried_again_later() {
+    use crate::title::{Layer, LayerKind, Text, Title};
+    use std::sync::atomic::AtomicU32;
+    let sw = Switcher::start(SwitcherConfig {
+        name: "TitleRetry".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    // The picture reads once, then is gone.
+    let reads = Arc::new(AtomicU32::new(0));
+    let r = reads.clone();
+    sw.set_picture_loader(Arc::new(move |_: &str| {
+        if r.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            Ok(Frame::solid(8, 8, Ycc::WHITE))
+        } else {
+            Err("gone".to_string())
+        }
+    }));
+    let id = sw.add_input("Clock", Source::Title).unwrap();
+    let text = Text {
+        text: "{clock:s}".into(),
+        ..Default::default()
+    };
+    let mut title = Title::text(text, (0.0, 0.75, 1.0, 0.25), None);
+    title.layers.push(Layer {
+        rect: (0.0, 0.0, 0.2, 0.2),
+        kind: LayerKind::Picture {
+            file: "logo.png".into(),
+            opacity: 1.0,
+        },
+        visible: true,
+    });
+    sw.set_title(id, title).unwrap();
+    // Its picture let go (as another title's edit may, meanwhile).
+    sw.shared.titling.title_pictures.lock_ok().clear();
+    std::thread::sleep(Duration::from_millis(2600));
+    // Read once more as the seconds moved (and failed), not at each tick since.
+    let n = reads.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(n <= 2, "{n} reads");
+}
+
+/// A restarted frame clock drops the Preview output's lanes an earlier run made, as it
+/// does the program's and the monitor's (bug run 2026-12: an input's sound stayed mixed
+/// into the Preview output under every later preview).
+#[test]
+fn a_restarted_clock_drops_earlier_preview_lanes() {
+    let sw = Switcher::start(SwitcherConfig {
+        name: "LaneTest".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let id = sw.add_input("Cam", Source::Colour(Ycc::BLACK)).unwrap();
+    let slot = sw.slot(id).unwrap();
+    let lane = sw.shared.sound.preview_mixer.lane(&LaneConfig::default());
+    *slot.sound.preview_lane.lock_ok() = Some((lane, SOUND_BUFFER_MS));
+    drop_earlier_lanes(&sw.shared);
+    assert!(slot.sound.preview_lane.lock_ok().is_none());
+}
+
+/// Desks' feeds are routed again after a route failed (in a while, not at once) and when
+/// a mix is made after the desk spoke, not only when a desk's list changes (bug run
+/// 2026-12: neither was ever routed).
+#[test]
+fn desks_feeds_are_routed_again_after_a_failure_and_for_a_new_mix() {
+    let t0 = Instant::now();
+    let program = vec![("HOST (Switcher)".to_owned(), 0)];
+    let mut due = FeedsDue::default();
+    assert!(due.due(true, &program, t0), "news from a desk");
+    assert!(!due.due(false, &program, t0), "nothing new");
+    due.failed(t0);
+    assert!(
+        !due.due(false, &program, t0 + FEED_ROUTE_RETRY / 2),
+        "not at once"
+    );
+    assert!(
+        due.due(false, &program, t0 + FEED_ROUTE_RETRY),
+        "tried again"
+    );
+    assert!(
+        !due.due(false, &program, t0 + FEED_ROUTE_RETRY * 2),
+        "it worked"
+    );
+    let mut with_mix = program.clone();
+    with_mix.push(("HOST (Switcher Vertical)".to_owned(), 2));
+    assert!(due.due(false, &with_mix, t0), "a mix made later");
+    assert!(!due.due(false, &with_mix, t0), "routed once");
+}
+
+/// A scene saved with a fading layer's visibility changed stops the fade; saved as read,
+/// it goes on (bug run 2026-12: a layer hidden while fading in kept rising, then popped).
+#[test]
+fn a_scene_edit_that_changes_a_fading_layer_stops_its_fade() {
+    let sw = Switcher::start(SwitcherConfig {
+        name: "FadeEdit".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let sc = sw.add_input("Scene", Source::Scene).unwrap();
+    let item = crate::scene::Item {
+        fade: 3.0,
+        visible: false,
+        ..Default::default()
+    };
+    sw.scene_items(sc, vec![item]).unwrap();
+    let layer = sw.shared.layers.scenes.lock_ok()[&sc][0].id;
+    sw.scene_layer_visible(sc, layer, true).unwrap();
+    let fading = || {
+        sw.shared
+            .layers
+            .layer_fades
+            .lock_ok()
+            .contains_key(&(sc, layer))
+    };
+    assert!(fading(), "fading in");
+    let mut read = sw.shared.layers.scenes.lock_ok()[&sc].clone();
+    sw.scene_items(sc, read.clone()).unwrap();
+    assert!(fading(), "saved as read");
+    read[0].visible = false;
+    sw.scene_items(sc, read).unwrap();
+    assert!(!fading(), "hidden by the edit");
+}
+
+/// A new global layer made after one with the highest id still gets an id that can be
+/// named (bug run 2026-12: it got one past the highest, refused from then on).
+#[test]
+fn a_new_global_layer_after_the_highest_id_can_be_named_again() {
+    let sw = Switcher::start(SwitcherConfig {
+        name: "GlobalIds".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let top = crate::scene::Item {
+        id: crate::scene::MAX_LAYER_ID,
+        ..Default::default()
+    };
+    assert_eq!(
+        sw.set_global_layer(top, false).unwrap(),
+        crate::scene::MAX_LAYER_ID
+    );
+    let id = sw
+        .set_global_layer(crate::scene::Item::default(), false)
+        .unwrap();
+    assert!(id >= 1 && id < crate::scene::MAX_LAYER_ID, "{id}");
+    let again = crate::scene::Item {
+        id,
+        ..Default::default()
+    };
+    assert_eq!(sw.set_global_layer(again, false).unwrap(), id);
+}
+
+/// A title refused (a picture that can't be read) leaves the title on air its data (bug
+/// run 2026-12: its data source was replaced or removed first, and its fields emptied).
+#[test]
+fn a_refused_title_leaves_the_old_ones_data() {
+    use crate::title::{Layer, LayerKind, Text, Title};
+    let sw = Switcher::start(SwitcherConfig {
+        name: "TitleData".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let id = sw.add_input("Names", Source::Title).unwrap();
+    let src = crate::data::Source::from_json(&json!({"from": "names.csv"})).unwrap();
+    let text = Text {
+        text: "{Name}".into(),
+        ..Default::default()
+    };
+    let old = Title {
+        data: Some(src.clone()),
+        ..Title::text(text, (0.0, 0.75, 1.0, 0.25), None)
+    };
+    sw.set_title(id, old).unwrap();
+    // No picture loader here: the picture can't be read.
+    let mut refused = Title {
+        data: None,
+        ..Default::default()
+    };
+    refused.layers.push(Layer {
+        rect: (0.0, 0.0, 0.2, 0.2),
+        kind: LayerKind::Picture {
+            file: "missing.png".into(),
+            opacity: 1.0,
+        },
+        visible: true,
+    });
+    assert!(sw.set_title(id, refused).is_err());
+    let data = sw.shared.titling.title_data.lock_ok();
+    assert_eq!(data.get(&id).map(|d| &d.source), Some(&src));
+}
+
+/// A data source given through the library with a negative or NaN time doesn't end the
+/// data thread (bug run 2026-12: it panicked, and every title's data stopped).
+#[test]
+fn a_data_source_with_bad_times_does_not_end_the_data_thread() {
+    use crate::title::{Text, Title};
+    let sw = Switcher::start(SwitcherConfig {
+        name: "BadTimes".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let id = sw.add_input("Scores", Source::Title).unwrap();
+    let text = Text {
+        text: "{Score}".into(),
+        ..Default::default()
+    };
+    let title = Title {
+        data: Some(crate::data::Source {
+            feed: String::new(),
+            from: "scores.csv".into(),
+            format: crate::data::Format::Auto,
+            every: f32::NAN,
+            advance: -1.0,
+        }),
+        ..Title::text(text, (0.0, 0.75, 1.0, 0.25), None)
+    };
+    sw.set_title(id, title).unwrap();
+    // A few of its turns (250 ms each).
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(!sw.data.as_ref().unwrap().is_finished());
+}
+
+/// Inputs still heard keep their lanes when the list changes (a reorder, another gone);
+/// only the one gone is dropped (bug run 2026-12: all were made again, silent until full).
+#[test]
+fn inputs_still_heard_keep_their_lanes() {
+    let sw = Switcher::start(SwitcherConfig {
+        name: "LaneKeep".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let a = sw.add_input("A", Source::Colour(Ycc::BLACK)).unwrap();
+    let b = sw.add_input("B", Source::Colour(Ycc::BLACK)).unwrap();
+    let inputs = sw.shared.inputs.lock_ok().clone();
+    let mixer = Mixer::new(48_000, 2, "follow test");
+    let lane_of: fn(&Slot) -> &InputLane = |sl| &sl.sound.preview_lane;
+    let latency = |id: u32| {
+        inputs[&id]
+            .sound
+            .preview_lane
+            .lock_ok()
+            .as_ref()
+            .map(|(l, _)| l.latency_ms())
+    };
+    let mut from = Vec::new();
+    follow(
+        &mixer,
+        &inputs,
+        lane_of,
+        vec![(a, 100), (b, 100)],
+        &mut from,
+    );
+    // Marked: a lane made again is back at 100.
+    if let Some((l, _)) = inputs[&a].sound.preview_lane.lock_ok().as_ref() {
+        l.set_latency(999);
+    }
+    follow(
+        &mixer,
+        &inputs,
+        lane_of,
+        vec![(b, 100), (a, 100)],
+        &mut from,
+    );
+    assert_eq!(latency(a), Some(999), "kept through a reorder");
+    follow(&mixer, &inputs, lane_of, vec![(a, 100)], &mut from);
+    assert_eq!(latency(a), Some(999), "kept when another went");
+    assert_eq!(latency(b), None, "the one gone dropped");
+}
+
+/// The multiview at about 15 fps: 29.97 and 59.94 as 30 and 60 (29.97 drew it every frame).
+#[test]
+fn the_multiview_runs_at_about_15_fps_at_ntsc_rates_too() {
+    for (fps, every) in [
+        ((30, 1), 2),
+        ((30_000, 1001), 2),
+        ((60, 1), 4),
+        ((60_000, 1001), 4),
+        ((25, 1), 1),
+        ((24_000, 1001), 1),
+        ((50, 1), 3),
+        ((0, 0), 1),
+    ] {
+        assert_eq!(multiview_every(fps), every, "{fps:?}");
+    }
+    assert_eq!(multiview_rate((30_000, 1001)), (30_000, 2002));
+}
+
+/// An input's delays (§S.28): its picture delay holds its pictures back
+/// (shown that much later, by the frame clock, their time moved with them) and its own
+/// sound with them; its sound delay above zero holds its sound back further, below zero
+/// its pictures instead. The delay of the sound that comes without pictures holds no
+/// picture and no input's sound.
+#[test]
+fn an_inputs_delays_hold_its_pictures_and_its_sound() {
+    let sw = Switcher::start(SwitcherConfig {
+        name: "SyncHold".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let id = sw.add_input("Cam", Source::Colour(Ycc::BLACK)).unwrap();
+    let slot = sw.slot(id).unwrap();
+    let state_delay = || {
+        let st = sw.state();
+        let d = st["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"].as_u64() == Some(u64::from(id)))
+            .unwrap()["delay"]
+            .clone();
+        (d["picture_ms"].as_i64(), d["sound_ms"].as_i64())
+    };
+    let sound = || slot.sound.audio_offset_ms.load(Ordering::Relaxed);
+    // The sound alone: no picture held.
+    sw.input_delays(id, 0, 80).unwrap();
+    assert_eq!(sw.input_delays_now(id), Ok((0, 80)));
+    assert_eq!((picture_hold_ms(&slot), sound()), (0, 80));
+    // Held to their ranges.
+    sw.input_delays(id, 9_000, -9_000).unwrap();
+    assert_eq!(state_delay(), (Some(2000), Some(-500)));
+    assert_eq!((picture_hold_ms(&slot), sound()), (2500, 2000));
+    sw.input_delays(id, 0, 9_000).unwrap();
+    assert_eq!(state_delay(), (Some(0), Some(2000)));
+    // A picture delay: the pictures, and the input's sound with them; a sound delay on
+    // top of it.
+    sw.input_delays(id, 300, 50).unwrap();
+    assert_eq!((picture_hold_ms(&slot), sound()), (300, 350));
+    assert_eq!(sound_latency_ms(&slot), SOUND_BUFFER_MS + 350);
+    // A sound delay below zero: the picture waits instead.
+    sw.input_delays(id, 100, -20).unwrap();
+    assert_eq!(state_delay(), (Some(100), Some(-20)));
+    assert_eq!((picture_hold_ms(&slot), sound()), (120, 100));
+    // A picture is not shown as it comes, but 120 ms later, without another coming.
+    let is_latest = |f: &Arc<Frame>| {
+        slot.pics
+            .latest
+            .lock_ok()
+            .as_ref()
+            .is_some_and(|l| Arc::ptr_eq(l, f))
+    };
+    let white = Arc::new(Frame::solid(320, 180, Ycc::WHITE));
+    let t0 = Instant::now();
+    store(&slot, white.clone(), Some(1_000_000));
+    let shown_at_once = is_latest(&white);
+    if t0.elapsed() < Duration::from_millis(100) {
+        assert!(!shown_at_once, "held back");
+    }
+    assert!(idn_common::testing::wait_until(
+        Duration::from_secs(5),
+        || is_latest(&white)
+    ));
+    assert!(
+        t0.elapsed() >= Duration::from_millis(120),
+        "{:?}",
+        t0.elapsed()
     );
     assert_eq!(
-        out_chroma_of((Sampling::S420, false), false),
-        OutChroma::S420As422
+        slot.sound.picture_ts.load(Ordering::Relaxed),
+        1_000_000 + 1_200_000,
+        "its time moved with it"
     );
-    assert_eq!(
-        out_chroma_of((Sampling::S420, true), true),
-        OutChroma::S420As422
+    // The delay of the sound without pictures: no picture held for it, nor this input's
+    // sound.
+    sw.audio(AudioSource::None, 0.0, 9_000).unwrap();
+    assert_eq!(sw.audio_trim().1, 2000);
+    assert_eq!(sw.state()["audio"]["delay_ms"].as_i64(), Some(2000));
+    assert_eq!((picture_hold_ms(&slot), sound()), (120, 100));
+    // At zero a picture is shown as it comes.
+    sw.input_delays(id, 0, 0).unwrap();
+    let grey = Arc::new(Frame::solid(320, 180, Ycc::from_rgb(90, 90, 90)));
+    store(&slot, grey.clone(), None);
+    assert!(is_latest(&grey));
+    // A long delay made short while a picture waits: the picture is shown by the new
+    // delay, not after the old one (the sound already had the new).
+    sw.input_delays(id, 2000, 0).unwrap();
+    let red = Arc::new(Frame::solid(320, 180, Ycc::from_rgb(200, 0, 0)));
+    let t0 = Instant::now();
+    store(&slot, red.clone(), None);
+    assert_eq!(held_now(&slot).0, 1);
+    assert!(held_now(&slot).1 >= red.bytes());
+    sw.input_delays(id, 50, 0).unwrap();
+    assert!(idn_common::testing::wait_until(
+        Duration::from_millis(1500),
+        || is_latest(&red)
+    ));
+    assert!(
+        t0.elapsed() < Duration::from_millis(1900),
+        "{:?}",
+        t0.elapsed()
     );
+    assert_eq!(held_now(&slot).0, 0);
+}
+
+/// An input's hold cut short by the most held (§S.28; a lab check): past 300 pictures the
+/// oldest is shown early, and the state says so plainly: the hold asked for and the one
+/// reached, what cuts it, the most memory an input may hold; once none has been sent on
+/// early for a while, it is over.
+#[test]
+fn a_hold_cut_short_is_said() {
+    let sw = Switcher::start(SwitcherConfig {
+        name: "CutShort".into(),
+        width: 64,
+        height: 36,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let id = sw.add_input("Cam", Source::Colour(Ycc::BLACK)).unwrap();
+    let slot = sw.slot(id).unwrap();
+    let delay = || {
+        sw.state()["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"].as_u64() == Some(u64::from(id)))
+            .unwrap()["delay"]
+            .clone()
+    };
+    sw.input_delays(id, 2000, 0).unwrap();
+    let d = delay();
+    assert_eq!((d["hold_ms"].as_u64(), d["cut_short"].is_null()), (Some(2000), true));
+    assert!(d["held_mb_most"].as_f64().unwrap() >= 64.0);
+    // 300 pictures fit (within a second: none due yet); the 301st sends the first on.
+    let t0 = Instant::now();
+    for _ in 0..HELD_MOST {
+        store(&slot, Arc::new(Frame::solid(16, 16, Ycc::WHITE)), None);
+    }
+    assert!(cut_by(&slot).is_none(), "300 held: not cut");
+    store(&slot, Arc::new(Frame::solid(16, 16, Ycc::WHITE)), None);
+    if t0.elapsed() < Duration::from_millis(1500) {
+        assert_eq!(cut_by(&slot), Some(CutBy::Pictures));
+        let d = delay();
+        assert_eq!(d["cut_short"], "pictures");
+        assert!(d["reached_ms"].as_u64().unwrap() < 2000, "{d}");
+        assert_eq!(d["held"].as_u64(), Some(HELD_MOST as u64));
+        // Not over while pictures are still sent on early.
+        cut_over(&slot, Instant::now());
+        assert!(cut_by(&slot).is_some());
+    }
+    // The delay taken back to 0: nothing sent on early from then; after a while, over.
+    sw.input_delays(id, 0, 0).unwrap();
+    cut_over(&slot, Instant::now() + Duration::from_secs(3));
+    assert!(cut_by(&slot).is_none());
+    assert!(delay()["cut_short"].is_null());
+}
+
+/// The frame clock's setting: `own` keeps it on this machine's clock,
+/// said in the state, and frames go on through the change.
+#[test]
+fn the_frame_clock_setting_is_taken_while_running() {
+    let sw = Switcher::start(SwitcherConfig {
+        name: "ClockSetting".into(),
+        width: 320,
+        height: 180,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(sw.state()["clock"], "auto");
+    // (No site clock in a test: it follows its own either way.)
+    assert_eq!(sw.state()["clock_source"], "own");
+    sw.set_frame_clock(true).unwrap();
+    assert!(sw.frame_clock_own());
+    assert_eq!(sw.state()["clock"], "own");
+    let beat = |sw: &Switcher| sw.shared.clock.frame_beat.alive(Duration::from_secs(1));
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(beat(&sw), "frames go on");
+    sw.set_frame_clock(false).unwrap();
+    assert_eq!(sw.state()["clock"], "auto");
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(beat(&sw), "frames go on");
+}
+
+/// The frame synchroniser's placing (§S.2, frame synchroniser): each picture is shown
+/// in the frame a fixed number of frames after its own, however early or late it came
+/// before that; the number is raised at once by a picture that needs more, and brought
+/// down only after two stretches that would have done with less.
+#[test]
+fn pictures_are_placed_by_their_time_not_by_when_they_came() {
+    const MS: i128 = 1_000_000;
+    let frame = |n: i128| n * 1_000_000_000 / 30;
+    let mut s = inputs::FrameSync::default();
+    s.set_fps_for_test((30, 1));
+    // Times 5 ms after the frames' moments; each comes 20 to 40 ms after its time,
+    // across a frame's moment: all shown two frames after their own, each in its own.
+    let mut shown = Vec::new();
+    for n in 100..400i128 {
+        let t = frame(n) + 5 * MS + (n % 3 - 1) * MS / 2;
+        let came = t + (20 + (n * 7919 % 21)) * MS;
+        let (at, changed) = s.place(t, came);
+        assert_eq!(changed.is_some(), n == 100 || changed == Some(2), "picture {n}");
+        assert!(at >= came, "picture {n}: shown before it came");
+        shown.push(at);
+    }
+    for (k, at) in shown.iter().enumerate() {
+        assert_eq!(*at, frame(100 + k as i128 + 2), "picture {k}");
+    }
+    // One comes 80 ms late: the number goes up at once, and that picture is still shown
+    // after it came.
+    let t = frame(400) + 5 * MS;
+    let (at, changed) = s.place(t, t + 80 * MS);
+    assert_eq!(changed, Some(3));
+    assert!(at >= t + 80 * MS);
+    // Back to 20–40 ms: down again after two stretches, not before.
+    let mut downs = Vec::new();
+    for n in 401..900i128 {
+        let t = frame(n) + 5 * MS;
+        if let (_, Some(lag)) = s.place(t, t + (20 + (n * 7919 % 21)) * MS) {
+            downs.push((n, lag));
+        }
+    }
+    assert_eq!(downs.len(), 1, "{downs:?}");
+    assert!(downs[0].0 >= 401 + 150 && downs[0].1 == 2, "{downs:?}");
+    // At 30000/1001 the frames' moments are exact an hour in (no drift from rounding).
+    let mut s = inputs::FrameSync::default();
+    s.set_fps_for_test((30000, 1001));
+    let due = |n: i128| n * 1001 * 1_000_000_000 / 30000;
+    for n in 108_000..108_100i128 {
+        let (at, _) = s.place(due(n), due(n) + 10 * MS);
+        assert_eq!(at, due(n + 1), "frame {n}");
+    }
+    // Whole frames apart: one frame, or two with one lost; a little off; not a faster
+    // or an unrelated rate.
+    let ns = |ms: f64| (ms * 1e6) as i128;
+    for (apart, whole) in [
+        (33.333, true),
+        (33.4, true),
+        (30.0, true),
+        (66.667, true),
+        (40.0, false),
+        (16.667, false),
+        (50.0, false),
+        (20.0, false),
+    ] {
+        assert_eq!(
+            inputs::whole_frames_apart(ns(1000.0), ns(1000.0 + apart), (30, 1)),
+            whole,
+            "{apart} ms"
+        );
+    }
+}
+
+/// An input whose pictures come right at the frames' moments (§S.2, frame synchroniser;
+/// a lab check): one just before a frame, the next just after the next. Taken as they
+/// come, every second frame showed the picture before again and the one after passed
+/// one over; placed by their times, every frame has the next picture.
+#[test]
+fn placed_by_their_times_every_frame_has_the_next_picture() {
+    let sw = Switcher::start(SwitcherConfig {
+        name: "FrameSync".into(),
+        width: 64,
+        height: 36,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let id = sw.add_input("Cam", Source::Colour(Ycc::BLACK)).unwrap();
+    let slot = sw.slot(id).unwrap();
+    let inputs = sw.shared.inputs.lock_ok().clone();
+    // Frames 100 ms apart (10 a second); picture `i`, of frame `i`'s time, comes 15 ms
+    // before frame `i + 1` (even) or after it.
+    let period = Duration::from_millis(100);
+    let t0 = Instant::now();
+    inputs::sync_on_for_test(&slot, t0, (10, 1));
+    let until = |t: Instant| std::thread::sleep(t.saturating_duration_since(Instant::now()));
+    let pictures: Vec<Arc<Frame>> = (0..30)
+        .map(|_| Arc::new(Frame::solid(16, 16, Ycc::WHITE)))
+        .collect();
+    let mut seen = Vec::new();
+    let jitter = Duration::from_millis(15);
+    for (i, p) in pictures.iter().enumerate() {
+        let frame = t0 + period * (i as u32 + 1);
+        let stamp = (period * i as u32).as_nanos() as i64 / 100;
+        if i % 2 == 0 {
+            until(frame - jitter);
+            store(&slot, p.clone(), Some(stamp));
+        }
+        until(frame);
+        release_held(&inputs);
+        let latest = slot.pics.latest.lock_ok().clone();
+        seen.push(pictures.iter().position(|q| latest.as_ref().is_some_and(|l| Arc::ptr_eq(l, q))));
+        if i % 2 == 1 {
+            until(frame + jitter);
+            store(&slot, p.clone(), Some(stamp));
+        }
+    }
+    assert_eq!(sw.state()["frame_sync"], true);
+    // Each frame shows the picture after the one before.
+    for w in seen[6..].windows(2) {
+        assert_eq!(w[0].map(|a| a + 1), w[1], "{seen:?}");
+    }
+}
+
+/// Pictures of site times `ts` (ns), picked for a program at `fps`: those kept.
+fn picked(ts: &[i128], fps: (u64, u64)) -> Vec<i128> {
+    let mut was = None;
+    ts.iter()
+        .copied()
+        .filter(|t| {
+            let keep = inputs::on_grid(was, *t, fps);
+            was = Some(*t);
+            keep
+        })
+        .collect()
+}
+
+/// A source at twice the program's rate, both on the site's time (§S.2, picked by the grid): the picture
+/// nearest each frame's moment is kept, the one between passed over, whatever the stamps'
+/// small errors and wherever in the run a switcher starts, so two switchers show the
+/// same ones.
+#[test]
+fn a_faster_sources_pictures_are_picked_by_the_sites_grid() {
+    const MS: i128 = 1_000_000;
+    // 60 a second into 30: a frame is due every 33.33 ms of site time; pictures stamped
+    // up to 2 ms early or late of their moments.
+    let base: i128 = 1_765_000_000 * 1_000_000_000;
+    let base = base - base.rem_euclid(1_000_000_000);
+    let jitter = [0, 2, -2, 1, -1, 2, 0, -2, 1, 0, -1, 2];
+    let ts: Vec<i128> = (0..120)
+        .map(|i| base + i * 1_000_000_000 / 60 + jitter[i as usize % jitter.len()] * MS)
+        .collect();
+    let kept = picked(&ts, (30, 1));
+    // (The first is taken whatever it is.)
+    assert_eq!(kept.len(), 60 + usize::from(kept[1] - kept[0] < 20 * MS));
+    let even = |t: &i128| ((*t - base + 4 * MS) * 60).div_euclid(1_000_000_000) % 2 == 0;
+    assert!(
+        kept.iter().skip(1).all(even),
+        "the pictures at the frames' moments"
+    );
+    // Another switcher, started a picture later: the same pictures from its second on.
+    let other = picked(&ts[1..], (30, 1));
+    assert_eq!(other[1..], kept[kept.len() - (other.len() - 1)..]);
+    // A source at the program's rate, or slower: every picture.
+    let same: Vec<i128> = (0..50)
+        .map(|i| base + 7 * MS + i * 1_000_000_000 / 30)
+        .collect();
+    assert_eq!(picked(&same, (30, 1)).len(), 50);
+    let slow: Vec<i128> = (0..50).map(|i| base + i * 40 * MS).collect();
+    assert_eq!(picked(&slow, (30, 1)).len(), 50);
+    // 59.94 into 29.97: every other one, steadily.
+    let ntsc: Vec<i128> = (0..600)
+        .map(|i| base + i * 1_001_000_000_000 / 60_000)
+        .collect();
+    let kept = picked(&ntsc, (30_000, 1001));
+    assert!((299..=301).contains(&kept.len()), "{}", kept.len());
+    assert!(kept.windows(2).skip(1).all(|w| w[1] - w[0] > 30 * MS));
+    // 60 into 50: not clearly faster, taken as they come.
+    let ts: Vec<i128> = (0..600).map(|i| base + i * 1_000_000_000 / 60).collect();
+    assert_eq!(picked(&ts, (50, 1)).len(), 600);
+    // A source at the program's rate whose stamps move a little: none passed over (two
+    // fell in one stretch, and a picture was repeated).
+    let moved: Vec<i128> = [169, 499, 834, 1166, 1503, 1831]
+        .iter()
+        .map(|t| base + t * MS / 10)
+        .collect();
+    assert_eq!(picked(&moved, (30, 1)).len(), 6);
+    // Its time stepped back: the next picture is taken, and the pick goes on from it.
+    assert!(inputs::on_grid(Some(base + 500 * MS), base, (30, 1)));
 }

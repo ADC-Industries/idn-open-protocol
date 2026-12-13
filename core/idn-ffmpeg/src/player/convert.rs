@@ -108,6 +108,35 @@ pub(crate) fn to_planar(
     to_planar_from(f, scaler, scaled, coded, false)
 }
 
+/// As [`to_planar`] for a captured screen: its packed RGB is opaque whatever its pixel
+/// format says (SHQ2, the fourth byte not read). A desktop is one composed picture; on
+/// Windows the capture's format is BGRA, which sent it as SHQ7 with a meaningless alpha
+/// plane and kept it off the GPU (a screen capture goes out opaque).
+pub(crate) fn screen_to_planar(
+    f: FrameRef,
+    scaler: &mut Option<Scaler>,
+    scaled: &mut Option<Frame>,
+) -> io::Result<PlanarFrame> {
+    let Some((data, stride, bgr)) = f.packed_rgb() else {
+        return to_planar(f, scaler, scaled, None);
+    };
+    use idn_open_protocol::color::{AlphaMode, ColorConfig, bgra_to_planes, rgba_to_planes};
+    let (w, h) = f.size();
+    let convert = if bgr { bgra_to_planes } else { rgba_to_planes };
+    let cfg = ColorConfig::default();
+    let planes = convert(data, w, h, stride, Fourcc::Shq2, AlphaMode::Opaque, &cfg);
+    Ok(PlanarFrame {
+        layout: Fourcc::Shq2,
+        width: w,
+        height: h,
+        planes: Arc::new(planes),
+        timestamp: None,
+        timecode: None,
+        audio: None,
+        coded: None,
+    })
+}
+
 /// Whether [`to_planar`] sends this picture as 4:2:0: above 1080p, from 4:2:0.
 pub(super) fn sends_420(f: &FrameRef) -> bool {
     let (w, h) = f.size();
@@ -255,8 +284,8 @@ pub fn still_rgba(path: impl AsRef<Path>) -> io::Result<(usize, usize, Vec<u8>)>
 
 /// A picture turned counter-clockwise by `ccw` degrees (90, 180, 270): what the file's
 /// display matrix asks for (a phone's portrait video went out lying on its side). 4:2:0
-/// turns as it is. 4:2:2's chroma after a quarter turn is full width and half height:
-/// averaged across and repeated down, back to 4:2:2.
+/// and 4:4:4 turn as they are. 4:2:2's chroma after a quarter turn is full width and half
+/// height: averaged across and repeated down, back to 4:2:2.
 pub(super) fn rotated(pf: PlanarFrame, ccw: u16) -> PlanarFrame {
     let q = (ccw / 90) % 4;
     if q == 0 || pf.planes.len() < 3 {
@@ -269,7 +298,8 @@ pub(super) fn rotated(pf: PlanarFrame, ccw: u16) -> PlanarFrame {
     };
     let chroma = |c: &idn_open_protocol::shq::Plane| {
         let t = turn(c, q);
-        if q == 2 || pf.layout == Fourcc::Shq0 {
+        // (Only 4:2:2's: 4:4:4's chroma was halved as if it were; bug run 2026-12.)
+        if q == 2 || !matches!(pf.layout, Fourcc::Shq2 | Fourcc::Shq7) {
             return t;
         }
         let (cw, rw, rh) = (w.div_ceil(2), t.width, t.height);
@@ -287,13 +317,20 @@ pub(super) fn rotated(pf: PlanarFrame, ccw: u16) -> PlanarFrame {
             data,
         }
     };
-    // The planes on threads of their own (luma is two thirds of the work).
-    let planes = std::thread::scope(|sc| {
-        let u = sc.spawn(|| chroma(&pf.planes[1]));
-        let v = sc.spawn(|| chroma(&pf.planes[2]));
-        let y = turn(&pf.planes[0], q);
-        vec![y, u.join().expect("turning"), v.join().expect("turning")]
+    // The planes on the shared worker pool (luma is two thirds of the work): no threads
+    // started for each picture (bug run 2026-12).
+    let mut out: [Option<idn_open_protocol::shq::Plane>; 3] = [None, None, None];
+    idn_open_protocol::pool::for_each(out.iter_mut().collect(), |i, slot| {
+        *slot = Some(if i == 0 {
+            turn(&pf.planes[0], q)
+        } else {
+            chroma(&pf.planes[i])
+        });
     });
+    let mut planes: Vec<_> = out.into_iter().map(|p| p.expect("turned")).collect();
+    // Alpha (SHQ7) turns as luma does (bug run 2026-12: it was left out, the layout
+    // still SHQ7's four planes, and every picture was refused).
+    planes.extend(pf.planes.get(3).map(|a| turn(a, q)));
     PlanarFrame {
         width: w,
         height: h,

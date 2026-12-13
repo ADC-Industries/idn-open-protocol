@@ -1,8 +1,8 @@
 //! The HDR program on the GPU (roadmap R.24 stages 1 and 2; idn-switcher.md §S.34): beside
 //! the 8-bit program (which the preview, multiview, monitor and receivers on this machine
 //! keep), a second pass of the same compositor (`compose.wgsl` built with `HDR`) composes
-//! the program in the HDR space from 16-bit pictures and writes it as P216, read back for
-//! the program's output. Each picture is lifted into that space once, when it comes into
+//! the program in the HDR space from 16-bit pictures and writes it as P216, or as P016
+//! while the program goes out 4:2:0 (§S.2a), read back for the program's output. Each picture is lifted into that space once, when it comes into
 //! its region (`lift.wgsl`: SDR as BT.2408 maps it). Any program size: the passes are
 //! dispatched over its width and height.
 
@@ -32,23 +32,29 @@ pub(crate) struct HdrPath {
     /// The 16-bit pictures (unified: one per set of pictures, as the 8-bit ones).
     pub pics: Vec<wgpu::Buffer>,
     pics_size: u64,
-    /// The P216 program and its two readback buffers (unified: the readbacks are written).
+    /// The P216 (or P016) program and its two readback buffers (unified: the readbacks
+    /// are written).
     pub out: wgpu::Buffer,
     pub readback: [crate::gpu::Mapped; 2],
     out_size: (usize, usize),
     /// The layers' table with border colours in the HDR space.
     pub layers: wgpu::Buffer,
+    /// The pass's globals: the 8-bit pass's, with the chroma it writes (P216 or P016).
+    pub globals: wgpu::Buffer,
     /// This frame's lifts, and its pictures that came with their own 16-bit planes.
     pub jobs: Vec<LiftJob>,
     pub direct: Vec<(LiftJob, std::sync::Arc<crate::frame::Hdr16>)>,
-    /// Frames submitted with an HDR pass: their readback index.
-    pub pending: std::collections::VecDeque<usize>,
-    /// The last HDR program read back (P216), for the program's output.
-    pub last: Option<Vec<u16>>,
+    /// Frames submitted with an HDR pass: their readback index, and whether written 4:2:0.
+    pub pending: std::collections::VecDeque<(usize, bool)>,
+    /// The last HDR program read back (P216, or P016 when 4:2:0), for the program's output.
+    pub last: Option<(Vec<u16>, bool)>,
     /// The 16-bit pictures fit the device's buffers (twice the 8-bit ones: 2160p
     /// pictures may not): else the program is made HDR on the CPU meanwhile.
     pub fits: bool,
 }
+
+/// A lift job's uniform (`lift.wgsl`'s `Job`: three vec4s).
+const JOB_BYTES: u64 = 48;
 
 /// The 16-bit pictures' size for an 8-bit one of `bytes`.
 fn pics16(bytes: u64) -> u64 {
@@ -94,7 +100,17 @@ impl HdrPath {
         let lift_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("lift"),
             entries: &[
-                entry(0, wgpu::BufferBindingType::Uniform),
+                // Every job of a frame in one buffer, each lift at its own offset.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(JOB_BYTES),
+                    },
+                    count: None,
+                },
                 entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
                 entry(2, wgpu::BufferBindingType::Storage { read_only: false }),
             ],
@@ -152,6 +168,12 @@ impl HdrPath {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
+            globals: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("globals hdr"),
+                size: crate::gpu::GLOBALS,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
             jobs: Vec::new(),
             direct: Vec::new(),
             pending: Default::default(),
@@ -199,7 +221,7 @@ impl HdrPath {
         true
     }
 
-    /// The P216 program's buffers for a `w` × `h` program.
+    /// The P216 program's buffers for a `w` × `h` program (a P016 one fits in them).
     pub fn ensure_out(&mut self, device: &wgpu::Device, w: usize, h: usize, unified: bool) {
         if self.out_size == (w, h) {
             return;
@@ -264,57 +286,72 @@ impl HdrPath {
         dst: &wgpu::Buffer,
         region: usize,
     ) {
+        if self.jobs.is_empty() {
+            return;
+        }
         let tf = match self.transfer {
             Transfer::Hlg => 1.0f32,
             _ => 0.0,
         };
-        for j in &self.jobs {
+        // One uniform buffer and one bind group for the frame's lifts, each job at its own
+        // aligned offset (one of each was made per lifted picture, so per camera per frame;
+        // bug run 2026-12).
+        let align = (device.limits().min_uniform_buffer_offset_alignment as u64).max(1);
+        let stride = JOB_BYTES.next_multiple_of(align);
+        let mut u = vec![0u8; (stride as usize) * self.jobs.len()];
+        for (j, at) in self.jobs.iter().zip(u.chunks_exact_mut(stride as usize)) {
+            let cw = Frame::chroma_width(j.w as usize) as u32;
+            let words = j
+                .offs
+                .into_iter()
+                .chain([j.w, j.h, cw, j.alpha as u32])
+                .map(u32::to_le_bytes)
+                .chain([tf, 203.0, j.raw as u32 as f32, 0.0].map(f32::to_le_bytes));
+            for (k, b) in words.enumerate() {
+                at[4 * k..4 * k + 4].copy_from_slice(&b);
+            }
+        }
+        use wgpu::util::DeviceExt;
+        let ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("lift jobs"),
+            contents: &u,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lift"),
+            layout: &self.lift_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &ub,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(JOB_BYTES),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: src.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: dst.as_entire_binding(),
+                },
+            ],
+        });
+        for (k, j) in self.jobs.iter().enumerate() {
             let at = j.base as u64 * 2;
             let size = (region as u64 * 2).min(dst.size().saturating_sub(at)) & !3;
             if size > 0 {
                 enc.clear_buffer(dst, at, Some(size));
             }
             let cw = Frame::chroma_width(j.w as usize) as u32;
-            let mut u = Vec::with_capacity(48);
-            for x in j.offs {
-                u.extend_from_slice(&x.to_le_bytes());
-            }
-            for x in [j.w, j.h, cw, j.alpha as u32] {
-                u.extend_from_slice(&x.to_le_bytes());
-            }
-            for x in [tf, 203.0, j.raw as u32 as f32, 0.0] {
-                u.extend_from_slice(&x.to_le_bytes());
-            }
-            use wgpu::util::DeviceExt;
-            let ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("lift job"),
-                contents: &u,
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("lift"),
-                layout: &self.lift_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: ub.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: src.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: dst.as_entire_binding(),
-                    },
-                ],
-            });
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("lift"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.lift);
-            pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(0, &bind, &[(k as u64 * stride) as u32]);
             pass.dispatch_workgroups(cw.div_ceil(64), j.h, 1);
         }
     }

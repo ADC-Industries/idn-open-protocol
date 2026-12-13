@@ -122,7 +122,6 @@ pub struct SecureArgs {
     pub sticky_file: Option<std::path::PathBuf>,
     /// Site trust (§E.10): this device's state directory; needs `--server`.
     pub trust_dir: Option<std::path::PathBuf>,
-    pub admin_code: Option<String>,
     /// Don't use the machine's IDN Node even when one runs.
     pub no_node: bool,
     /// Print the status lines (site trust, the IDN Node) to stderr, not stdout: for a
@@ -143,7 +142,7 @@ fn say(stderr: bool, msg: &str) {
 }
 
 impl SecureArgs {
-    pub const USAGE: &'static str = "[--passphrase TEXT | env IDN_PASSPHRASE] [--require-encryption] [--sticky-file PATH] [--trust-dir DIR [--admin-code CODE]] [--no-node]";
+    pub const USAGE: &'static str = "[--passphrase TEXT | env IDN_PASSPHRASE] [--require-encryption] [--sticky-file PATH] [--trust-dir DIR] [--no-node]";
 
     /// Handles `flag` if it is one of ours.
     pub fn take(&mut self, flag: &str, args: &mut Args) -> bool {
@@ -154,7 +153,6 @@ impl SecureArgs {
                 self.sticky_file = Some(args.value::<String>("--sticky-file").into())
             }
             "--trust-dir" => self.trust_dir = Some(args.value::<String>("--trust-dir").into()),
-            "--admin-code" => self.admin_code = Some(args.value("--admin-code")),
             "--no-node" => self.no_node = true,
             _ => return false,
         }
@@ -189,7 +187,6 @@ impl SecureArgs {
             name: name.to_owned(),
             role,
             passphrase: self.passphrase(),
-            admin_code: self.admin_code.clone(),
         })
         .unwrap_or_else(|e| args.fail(&format!("site trust: {e}")));
         let stderr = self.status_to_stderr;
@@ -232,12 +229,16 @@ impl SecureArgs {
         let h = match &self.node {
             Some(h) => h.clone(),
             None => {
-                let app = std::env::args()
+                // (`args_os`: `args` panics on a program name that isn't UTF-8; bug run
+                // 2026-12.)
+                let app = std::env::args_os()
                     .next()
                     .map(|a| {
-                        std::path::Path::new(&a)
-                            .file_stem()
-                            .map_or(a.clone(), |s| s.to_string_lossy().into_owned())
+                        let p = std::path::Path::new(&a);
+                        p.file_stem()
+                            .unwrap_or(p.as_os_str())
+                            .to_string_lossy()
+                            .into_owned()
                     })
                     .unwrap_or_else(|| "IDN tool".into());
                 match crate::node::Node::connect(&app) {

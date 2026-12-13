@@ -3,8 +3,8 @@
 use super::*;
 
 /// Places a routed block's channels on the device's (see [`Lane::push`]).
-pub(crate) fn route_channels_into(
-    src: &[Vec<f32>],
+pub(crate) fn route_channels_into<C: AsRef<[f32]>>(
+    src: &[C],
     frames: usize,
     n: usize,
     map: &[(usize, u16)],
@@ -23,7 +23,7 @@ pub(crate) fn route_channels_into(
             if o.is_empty() {
                 o.resize(frames, 0.0);
             }
-            for (o, v) in o.iter_mut().zip(s) {
+            for (o, v) in o.iter_mut().zip(s.as_ref()) {
                 *o += *v;
             }
         }

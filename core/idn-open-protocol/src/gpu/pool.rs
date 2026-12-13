@@ -187,14 +187,21 @@ pub fn open_device(label: &str, software: bool) -> Option<GpuHandIn> {
     .ok()
 }
 
+/// Calls to [`Buffers::get`] a size may go unasked for before its buffers are let go.
+const SIZE_KEPT_CALLS: u64 = 8;
+
 /// Buffers handed out (as pictures, in `Arc`s) and taken back once nothing holds them: one
-/// of the size asked for that is free, else a new one; `keep` of them kept for reuse, any
-/// more (a receiver holding many) made and let go. A new size lets the others go.
+/// of the size asked for that is free, else a new one; `keep` of each size kept for reuse,
+/// any more (a receiver holding many) made and let go. A size not asked for in 8 calls
+/// lets its buffers go (a new picture size); sizes asked for in turn (one shrink for
+/// receivers of two sizes) keep theirs (bug run 2026-12).
 pub struct Buffers {
     label: &'static str,
     usage: wgpu::BufferUsages,
     keep: usize,
-    list: Vec<Arc<wgpu::Buffer>>,
+    /// Each with the call its size was last asked for in.
+    list: Vec<(Arc<wgpu::Buffer>, u64)>,
+    calls: u64,
 }
 
 impl Buffers {
@@ -205,13 +212,25 @@ impl Buffers {
             usage,
             keep,
             list: Vec::new(),
+            calls: 0,
         }
     }
 
     /// A buffer of `size` bytes no one else holds.
     pub fn get(&mut self, device: &wgpu::Device, size: u64) -> Arc<wgpu::Buffer> {
-        self.list.retain(|b| b.size() == size);
-        if let Some(b) = self.list.iter().find(|b| Arc::strong_count(b) == 1) {
+        self.calls += 1;
+        let now = self.calls;
+        for (b, asked) in &mut self.list {
+            if b.size() == size {
+                *asked = now;
+            }
+        }
+        self.list.retain(|(_, asked)| now - *asked < SIZE_KEPT_CALLS);
+        if let Some((b, _)) = self
+            .list
+            .iter()
+            .find(|(b, _)| b.size() == size && Arc::strong_count(b) == 1)
+        {
             return b.clone();
         }
         let b = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
@@ -220,8 +239,8 @@ impl Buffers {
             usage: self.usage,
             mapped_at_creation: false,
         }));
-        if self.list.len() < self.keep {
-            self.list.push(b.clone());
+        if self.list.iter().filter(|(b, _)| b.size() == size).count() < self.keep {
+            self.list.push((b.clone(), now));
         }
         b
     }
@@ -267,7 +286,20 @@ impl Staging {
             list.iter()
                 .position(|s| s.0.size() >= size && s.1.load(Ordering::Acquire))
         };
-        let k = match free(&self.list) {
+        let mut k = free(&self.list);
+        if k.is_none() && self.list.len() >= 3 {
+            // All three in flight: the oldest's mapping waited for, then those too small
+            // let go (three too small in flight failed a larger upload; bug run 2026-12).
+            d.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(WAIT),
+            })
+            .map_err(|e| io::Error::other(format!("GPU: {e}")))?;
+            self.list
+                .retain(|(b, ready)| b.size() >= size || !ready.load(Ordering::Acquire));
+            k = free(&self.list);
+        }
+        let k = match k {
             Some(k) => k,
             None if self.list.len() < 3 => {
                 self.list.push((
@@ -282,16 +314,7 @@ impl Staging {
                 ));
                 self.list.len() - 1
             }
-            None => {
-                // All three in flight: the oldest's mapping waited for.
-                d.poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: Some(WAIT),
-                })
-                .map_err(|e| io::Error::other(format!("GPU: {e}")))?;
-                free(&self.list)
-                    .ok_or_else(|| io::Error::other("GPU: no staging buffer came back"))?
-            }
+            None => return Err(io::Error::other("GPU: no staging buffer came back")),
         };
         let (up, ready) = &self.list[k];
         {
@@ -315,5 +338,29 @@ impl Staging {
             }
         });
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffers_of_two_sizes_asked_in_turn_are_kept() {
+        let Some(hand) = open_device("test", true) else {
+            eprintln!("no GPU here: not tested");
+            return;
+        };
+        let mut p = Buffers::new("test", wgpu::BufferUsages::COPY_SRC, 2);
+        for _ in 0..4 {
+            assert_eq!(p.get(&hand.device, 256).size(), 256);
+            assert_eq!(p.get(&hand.device, 512).size(), 512);
+        }
+        assert_eq!(p.list.len(), 2, "one of each size, reused");
+        // A size no longer asked for is let go after a while.
+        for _ in 0..SIZE_KEPT_CALLS {
+            p.get(&hand.device, 512);
+        }
+        assert!(p.list.iter().all(|(b, _)| b.size() == 512));
     }
 }

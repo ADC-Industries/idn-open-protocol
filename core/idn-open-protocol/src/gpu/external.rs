@@ -69,6 +69,14 @@ pub fn exportable_buffer(
     use std::os::fd::FromRawFd;
     use wgpu::hal::api::Vulkan;
     let e = |m: &str| std::io::Error::other(format!("an exportable buffer: {m}"));
+    // The device must have the export's extension enabled: without it its calls aren't
+    // loaded, and ash's stand-in panics (bug run 2026-12).
+    if !vk_share::extension_enabled(&hand.device) {
+        return Err(unsupported(
+            "an exportable buffer: this GPU device can't export memory \
+             (not Vulkan, or VK_KHR_external_memory_fd not enabled)",
+        ));
+    }
     // SAFETY: a buffer and its memory made, bound and exported on this device; the wgpu
     // buffer made from it frees both when it goes (the callback), and nothing else holds
     // them.

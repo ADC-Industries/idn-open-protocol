@@ -25,7 +25,9 @@
 use idn_ffmpeg::Ffmpeg;
 use idn_ffmpeg::gateway::{Container, Destination, Gateway, StreamSettings};
 use idn_ffmpeg::player::{FilePlayer, PlayerConfig, PlayerState};
-use idn_open_protocol::api::{Output, OutputConfig, Publisher, PublisherConfig, VideoFrame};
+use idn_open_protocol::api::{
+    Output, OutputConfig, Publisher, PublisherConfig, VideoFrame, timestamp_now,
+};
 use idn_open_protocol::codec::{
     Codec, CodecInput, CodecOutput, CodecUse, DecoderFactory, EncoderFactory,
 };
@@ -151,8 +153,4 @@ pub(crate) fn probe() {
         .map(|c| c.name())
         .collect();
     println!("decoders: {}", d.join(", "));
-}
-
-pub(crate) fn now_100ns() -> i64 {
-    idn_common::epoch::now().as_nanos() as i64 / 100
 }

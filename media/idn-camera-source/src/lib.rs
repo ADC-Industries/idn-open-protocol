@@ -282,6 +282,43 @@ struct Stream {
     frame: Mutex<Vec<u8>>,
     /// Where a picture is read before it replaces `frame` (a torn one never shows).
     scratch: Mutex<Vec<u8>>,
+    /// Samples reused once their reader lets go (none: a fresh buffer per sample).
+    pool: Mutex<Option<IMFVideoSampleAllocator>>,
+}
+
+/// Samples in the pool; a request finding none free makes a fresh one.
+const POOL_SAMPLES: u32 = 10;
+
+/// A pool of system-memory samples of the stream's media type (no Direct3D manager is set).
+fn sample_pool() -> Result<IMFVideoSampleAllocator> {
+    // SAFETY: Media Foundation calls on objects made here.
+    unsafe {
+        let mut made: Option<IMFVideoSampleAllocator> = None;
+        MFCreateVideoSampleAllocatorEx(
+            &<IMFVideoSampleAllocator as windows::core::Interface>::IID,
+            (&raw mut made).cast(),
+        )?;
+        let pool = made.ok_or_else(|| err(E_FAIL))?;
+        pool.InitializeSampleAllocator(POOL_SAMPLES, &media_type()?)?;
+        Ok(pool)
+    }
+}
+
+/// `frame` into `buf`, its length set: an error if `buf` is too small.
+fn fill(buf: &IMFMediaBuffer, frame: &[u8]) -> Result<()> {
+    // SAFETY: Media Foundation calls; at most the buffer's `max` bytes are written.
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        let mut max = 0u32;
+        buf.Lock(&mut p, Some(&raw mut max), None)?;
+        if (max as usize) < frame.len() {
+            let _ = buf.Unlock();
+            return Err(err(E_FAIL));
+        }
+        std::ptr::copy_nonoverlapping(frame.as_ptr(), p, frame.len());
+        buf.Unlock()?;
+        buf.SetCurrentLength(frame.len() as u32)
+    }
 }
 
 impl Stream {
@@ -295,6 +332,7 @@ impl Stream {
             shm: Mutex::new(Shm::open().ok()),
             frame: Mutex::new(shm::black(shm::WIDTH, shm::HEIGHT)),
             scratch: Mutex::new(shm::black(shm::WIDTH, shm::HEIGHT)),
+            pool: Mutex::new(sample_pool().ok()),
         })
     }
 
@@ -303,6 +341,29 @@ impl Stream {
         let _ = unsafe { self.queue.Shutdown() };
         *self.source.lock_ok() = None;
         *self.shm.lock_ok() = None;
+        if let Some(pool) = self.pool.lock_ok().take() {
+            // SAFETY: Media Foundation call on our own pool.
+            let _ = unsafe { pool.UninitializeSampleAllocator() };
+        }
+    }
+
+    /// A sample holding `frame`: a pooled one when one is free (a 3 MB buffer was made
+    /// and dropped at every frame; bug run 2026-12), a fresh one otherwise.
+    fn sample(&self, frame: &[u8]) -> Result<IMFSample> {
+        // SAFETY: Media Foundation calls on objects made here.
+        unsafe {
+            let pooled = self.pool.lock_ok().as_ref().and_then(|p| p.AllocateSample().ok());
+            if let Some(sample) = pooled
+                && sample.GetBufferByIndex(0).and_then(|b| fill(&b, frame)).is_ok()
+            {
+                return Ok(sample);
+            }
+            let buf = MFCreateMemoryBuffer(frame.len() as u32)?;
+            fill(&buf, frame)?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buf)?;
+            Ok(sample)
+        }
     }
 }
 
@@ -375,20 +436,16 @@ impl IMFMediaStream_Impl for Stream_Impl {
                 frame.copy_from_slice(&BLACK);
             }
         }
-        // SAFETY: Media Foundation calls on a buffer of `len` bytes made here.
+        let sample = self.sample(&self.frame.lock_ok()[..len])?;
+        // SAFETY: Media Foundation calls on a sample made or pooled here.
         unsafe {
-            let buf = MFCreateMemoryBuffer(len as u32)?;
-            let mut p = std::ptr::null_mut();
-            buf.Lock(&mut p, None, None)?;
-            std::ptr::copy_nonoverlapping(self.frame.lock_ok().as_ptr(), p, len);
-            buf.Unlock()?;
-            buf.SetCurrentLength(len as u32)?;
-            let sample = MFCreateSample()?;
-            sample.AddBuffer(&buf)?;
             sample.SetSampleTime(MFGetSystemTime())?;
             sample.SetSampleDuration(10_000_000 / shm::FPS as i64)?;
             if let Some(t) = token.as_ref() {
                 sample.SetUnknown(&MFSampleExtension_Token, t)?;
+            } else {
+                // (A pooled sample may still carry an earlier request's token.)
+                let _ = sample.DeleteItem(&MFSampleExtension_Token);
             }
             self.queue
                 .QueueEventParamUnk(MEMediaSample.0 as u32, &GUID::zeroed(), S_OK, &sample)

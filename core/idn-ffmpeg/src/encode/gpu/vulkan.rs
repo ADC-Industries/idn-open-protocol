@@ -98,13 +98,20 @@ struct Shared {
     fence: vk::Fence,
     queue: vk::Queue,
     family: u32,
+    /// A copy submitted whose fence wasn't seen signalled (its wait timed out).
+    pending: bool,
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        // SAFETY: objects `shared` made on `dev`, destroyed once, after the device is idle.
+        // SAFETY: objects `shared` made on `dev`, destroyed once, after our own copy is
+        // done: only `cmd` uses them, and its fence says when. (Not the whole device
+        // idle: that needs every queue of FFmpeg's device, shared with other encoders'
+        // threads submitting, locked; bug run 2026-12.)
         unsafe {
-            let _ = self.dev.device_wait_idle();
+            if self.pending {
+                let _ = self.dev.wait_for_fences(&[self.fence], true, u64::MAX);
+            }
             self.dev.destroy_fence(self.fence, None);
             self.dev.destroy_command_pool(self.pool, None);
             self.dev.destroy_buffer(self.buf, None);
@@ -276,6 +283,7 @@ impl VkWriter {
                 fence,
                 queue,
                 family: fam,
+                pending: false,
             });
         }
         Ok(self.shared.as_ref().expect("made"))
@@ -323,6 +331,8 @@ impl VkWriter {
             let images: Vec<usize> = (0..8)
                 .take_while(|&i| (*vkf).img[i] != vk::Image::null())
                 .collect();
+            // (Whether a copy is still on the queue when this returns, for the drop.)
+            let mut pending = self.shared.as_ref().is_some_and(|s| s.pending);
             let result = (|| -> io::Result<()> {
                 let e = |r: vk::Result| err(format!("copying into the encoder's image ({r})"));
                 dev.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
@@ -435,6 +445,7 @@ impl VkWriter {
                     unlock(dcm, family, 0);
                 }
                 r.map_err(e)?;
+                pending = true;
                 // Submitted: the frame's semaphores will reach the values one on, and its
                 // layout is ours, whatever the wait below says. Said to FFmpeg now: after
                 // a timeout (the writer then retired) its next use of the frame would
@@ -446,11 +457,15 @@ impl VkWriter {
                 }
                 dev.wait_for_fences(&[fence], true, 2_000_000_000)
                     .map_err(e)?;
+                pending = false;
                 dev.reset_fences(&[fence]).map_err(e)?;
                 Ok(())
             })();
             if let Some(unlock) = vfc.unlock_frame {
                 unlock(fc, vkf);
+            }
+            if let Some(s) = self.shared.as_mut() {
+                s.pending = pending;
             }
             result
         }

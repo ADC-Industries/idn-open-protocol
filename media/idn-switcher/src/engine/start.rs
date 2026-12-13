@@ -7,6 +7,11 @@ impl Switcher {
     /// Starts: the program output appears on the network at once, black until an input
     /// is put on program.
     pub fn start(mut cfg: SwitcherConfig) -> io::Result<Switcher> {
+        // One of the rates the switcher runs at (`idn-node.md` §N.40), else the default.
+        if !idn_open_protocol::node::rate::valid(cfg.rate) {
+            cfg.rate = DEFAULT_RATE;
+        }
+        let rate = cfg.rate;
         // With the IDN Node's encryption, its Discovery Server unless one is set here, as
         // the protocol's inputs and outputs take it (idn-node.md §N.1): the desks and IDN
         // Data feeds of an enrolled site are listed there, not on mDNS.
@@ -86,182 +91,139 @@ impl Switcher {
             changed: Condvar::new(),
             inputs: Mutex::new(BTreeMap::new()),
             next_id: AtomicU64::new(1),
-            program_out,
-            program_hdr,
-            preview_out,
-            multiview_out: Mutex::new(multiview_out),
-            multiview_layout: Mutex::new(None),
-            multiview: Mutex::new((0, None)),
-            multiview_wanted: Mutex::new(Instant::now()),
-            thumbs_wanted: Mutex::new(BTreeMap::new()),
-            multiview_jpeg: Mutex::new(None),
-            mixer: Mixer::new(rate(), 2, "switcher"),
-            tracks: Mutex::new(Vec::new()),
-            scenes: Mutex::new(BTreeMap::new()),
-            globals: Mutex::new(BTreeMap::new()),
-            next_global: AtomicU64::new(1),
-            layer_fades: Mutex::new(BTreeMap::new()),
-            titles: Mutex::new(BTreeMap::new()),
-            title_texts: Mutex::new(BTreeMap::new()),
-            title_pictures: Mutex::new(BTreeMap::new()),
-            timers: Mutex::new(BTreeMap::new()),
-            timer_ticks: AtomicU64::new(0),
-            title_data: Mutex::new(BTreeMap::new()),
-            cameras: Mutex::new(BTreeMap::new()),
-            views: Mutex::new(BTreeMap::new()),
-            frame_clock: Mutex::new(None),
-            views_on_gpu: AtomicBool::new(false),
-            #[cfg(feature = "gpu")]
-            gpu_made: Mutex::new(None),
-            #[cfg(feature = "gpu")]
-            gpu_hand: Mutex::new(None),
-            #[cfg(feature = "gpu")]
-            gpu_seed: Mutex::new(None),
-            clock_runs: std::sync::atomic::AtomicU64::new(0),
-            mixes_on_gpu: AtomicBool::new(false),
-            hdr_path: std::sync::atomic::AtomicU8::new(0),
-            fonts: Mutex::new(None),
-            slides: Mutex::new(BTreeMap::new()),
-            loader: Mutex::new(None),
-            title_loader: Mutex::new(None),
-            on_stinger: Mutex::new(None),
-            publisher: publisher.clone(),
-            mix_outs: Mutex::new(BTreeMap::new()),
-            next_mix: AtomicU64::new(1),
-            routed: Arc::default(),
-            routed_on: Arc::new(AtomicBool::new(false)),
-            routed_delay: Arc::default(),
-            router: Mutex::new(None),
-            receiver: Mutex::new(None),
-            routed_mixer: Mixer::new(rate(), FEED_CHANNELS as u16, "switcher routed"),
-            feeds: Mutex::new(BTreeMap::new()),
-            desks: Mutex::new(BTreeMap::new()),
-            text_sources: Mutex::new(Vec::new()),
-            other_sources: Mutex::new(Vec::new()),
-            listed: Mutex::new(None),
-            captions: Mutex::new(Captions::default()),
             stop: AtomicBool::new(false),
-            #[cfg(feature = "card")]
-            card: Mutex::new(None),
-            monitor_mixer: Mixer::new(rate(), 2, "switcher monitor"),
-            monitor_net,
-            preview_mixer: Mixer::new(rate(), 2, "switcher preview"),
-            monitor_out: Mutex::new(MonitorOut::default()),
-            monitor_ready: Condvar::new(),
-            #[cfg(feature = "card")]
-            monitor_card: Mutex::new(None),
-            compositor: Mutex::new("CPU".into()),
-            chroma: Mutex::new(ChromaRun::default()),
-            frame_us: AtomicU64::new(0),
-            parts: Default::default(),
-            gpu_parts: Default::default(),
-            scene_parts: Default::default(),
-            heard: Mutex::new(Vec::new()),
-            late: AtomicU64::new(0),
-            frame_beat: idn_common::heartbeat::Heartbeat::new(),
-            worst: Mutex::new(Worst::default()),
+            captions: Mutex::new(Captions::default()),
+            outs: OutputParts {
+                program_out,
+                program_hdr,
+                preview_out,
+                publisher: publisher.clone(),
+                mix_outs: Mutex::new(BTreeMap::new()),
+                next_mix: AtomicU64::new(1),
+            },
+            mv: MultiviewParts {
+                multiview_out: Mutex::new(multiview_out),
+                multiview_layout: Mutex::new(None),
+                multiview: Mutex::new((0, None)),
+                multiview_wanted: Mutex::new(Instant::now()),
+                multiview_jpeg: Mutex::new(None),
+                thumbs_wanted: Mutex::new(BTreeMap::new()),
+            },
+            layers: LayerParts {
+                scenes: Mutex::new(Arc::new(BTreeMap::new())),
+                globals: Mutex::new(BTreeMap::new()),
+                next_global: AtomicU64::new(1),
+                layer_fades: Mutex::new(BTreeMap::new()),
+            },
+            titling: TitleParts {
+                titles: Mutex::new(BTreeMap::new()),
+                title_texts: Mutex::new(BTreeMap::new()),
+                title_pictures: Mutex::new(BTreeMap::new()),
+                title_set: Mutex::new(()),
+                title_data: Mutex::new(BTreeMap::new()),
+                fonts: Mutex::new(None),
+                title_loader: Mutex::new(None),
+                timers: Mutex::new(BTreeMap::new()),
+                timer_ticks: AtomicU64::new(0),
+            },
+            cams: CameraParts {
+                cameras: Mutex::new(BTreeMap::new()),
+                recalls: Mutex::new(BTreeMap::new()),
+                views: Mutex::new(BTreeMap::new()),
+            },
+            media: MediaParts {
+                slides: Mutex::new(BTreeMap::new()),
+                loader: Mutex::new(None),
+                on_stinger: Mutex::new(None),
+            },
+            comp: GpuParts {
+                #[cfg(feature = "gpu")]
+                gpu_made: Mutex::new(None),
+                #[cfg(feature = "gpu")]
+                gpu_hand: Mutex::new(None),
+                #[cfg(feature = "gpu")]
+                gpu_seed: Mutex::new(None),
+                #[cfg(feature = "gpu")]
+                gpu_filters: Arc::default(),
+                views_on_gpu: AtomicBool::new(false),
+                mixes_on_gpu: AtomicBool::new(false),
+                hdr_path: std::sync::atomic::AtomicU8::new(0),
+                compositor: Mutex::new("CPU".into()),
+                chroma: Mutex::new(ChromaRun::default()),
+            },
+            sound: SoundParts {
+                mixer: Mixer::new(rate, 2, "switcher"),
+                heard: Mutex::new(Vec::new()),
+                tracks: Mutex::new(Vec::new()),
+                preview_mixer: Mixer::new(rate, 2, "switcher preview"),
+                #[cfg(feature = "card")]
+                card: Mutex::new(None),
+            },
+            routing: RoutingParts {
+                routed: Arc::default(),
+                routed_on: Arc::new(AtomicBool::new(false)),
+                routed_delay: Arc::default(),
+                router: Mutex::new(None),
+                receiver: Mutex::new(None),
+                routed_mixer: Mixer::new(rate, FEED_CHANNELS as u16, "switcher routed"),
+                feeds: Mutex::new(BTreeMap::new()),
+                desks: Mutex::new(BTreeMap::new()),
+                node: Mutex::new(None),
+            },
+            sources: SourceLists {
+                text_sources: Mutex::new(Vec::new()),
+                other_sources: Mutex::new(Vec::new()),
+                listed: Mutex::new(None),
+            },
+            monitor: MonitorParts {
+                monitor_mixer: Mixer::new(rate, 2, "switcher monitor"),
+                monitor_net,
+                monitor_out: Mutex::new(MonitorOut::default()),
+                monitor_ready: Condvar::new(),
+                #[cfg(feature = "card")]
+                monitor_card: Mutex::new(None),
+            },
+            clock: ClockParts {
+                frame_clock: Mutex::new(None),
+                source: Mutex::new("own"),
+                own_clock: AtomicBool::new(false),
+                frame_sync: AtomicBool::new(true),
+                own_forced: own_clock_asked(),
+                clock_runs: std::sync::atomic::AtomicU64::new(0),
+                frame_beat: idn_common::heartbeat::Heartbeat::new(),
+                usage: Mutex::new(Arc::default()),
+                frame_us: AtomicU64::new(0),
+                late: AtomicU64::new(0),
+                parts: Default::default(),
+                gpu_parts: Default::default(),
+                scene_parts: Default::default(),
+                worst: Mutex::new(Worst::default()),
+            },
             cfg,
         });
         // The routable receiver: routes come from the Node, sound into lanes while chosen.
         if let Some(node) = &shared.cfg.node {
-            use idn_open_protocol::node::routing::{
-                AudioReceiver, ReceiverKind, Router, RouterConfig, RouterEvent,
-            };
-            let labels: Vec<String> = ["Program L", "Program R"]
-                .map(str::to_owned)
-                .into_iter()
-                .chain((1..=MIXES).flat_map(|k| [format!("Mix {k} L"), format!("Mix {k} R")]))
-                .collect();
-            match AudioReceiver::register_as(
-                node,
-                &shared.cfg.name,
-                FEED_CHANNELS as u16,
-                &labels,
-                ReceiverKind::Switcher,
-            ) {
-                Ok(rx) => {
-                    let rx = Arc::new(rx);
-                    *shared.receiver.lock_ok() = Some(rx.clone());
-                    let (lanes, on, mixer, delay) = (
-                        shared.routed.clone(),
-                        shared.routed_on.clone(),
-                        shared.routed_mixer.clone(),
-                        shared.routed_delay.clone(),
-                    );
-                    // In line with the site's other receivers of its sources (§A.14).
-                    rx.attach_mixer(&mixer);
-                    let r =
-                        Router::start(
-                            node.clone(),
-                            rx,
-                            RouterConfig::default(),
-                            move |ev| match ev {
-                                RouterEvent::Block(b) => {
-                                    let mut l = lanes.lock_ok();
-                                    if !on.load(Ordering::Relaxed) {
-                                        l.clear();
-                                        return;
-                                    }
-                                    // Its own, unless the site sets the receiver's (§A.12).
-                                    // Adapting to the path (R.30), from its start (at
-                                    // most the switcher's own), in line with its other
-                                    // sources; with a stream delay, held at it instead
-                                    // (the site's latency, too, plus the delay).
-                                    let d = delay.load(Ordering::Relaxed);
-                                    let lane = l.entry(b.tx.to_owned()).or_insert_with(|| {
-                                        mixer.lane(&LaneConfig {
-                                            latency_ms: if d > 0 {
-                                                SOUND_BUFFER_MS + d
-                                            } else {
-                                                b.latency_ms.unwrap_or(
-                                                    b.path.start_ms().min(SOUND_BUFFER_MS),
-                                                )
-                                            },
-                                            max_correction_ppm: 1000.0,
-                                            adaptive: d == 0,
-                                            ..Default::default()
-                                        })
-                                    });
-                                    lane.follow_site(b.latency_ms.map(|m| m + d));
-                                    let at = idn_open_protocol::audio::site_time(
-                                        b.audio.header.timestamp,
-                                        b.audio.header.metadata.as_deref(),
-                                    );
-                                    lane.push_timed(
-                                        b.audio.header.sample_rate,
-                                        &b.audio.channels,
-                                        Some(b.map),
-                                        at,
-                                    );
-                                }
-                                RouterEvent::Gone(tx) => {
-                                    lanes.lock_ok().remove(tx);
-                                }
-                                // Identify (not announced: this router leaves `identify` off) and later events.
-                                _ => {}
-                            },
-                        )?;
-                    *shared.router.lock_ok() = Some(r);
-                }
-                Err(e) => {
-                    idn_open_protocol::log::log(&format!("switcher: no routable receiver: {e}"))
-                }
-            }
+            *shared.routing.node.lock_ok() = Some(node.clone());
+            start_routing(&shared, node)?;
         }
         // The GPU compositor now, before any input opens: inputs keep their pictures on its
         // GPU (§E.27), and decoders decode there.
         #[cfg(feature = "gpu")]
         if shared.cfg.gpu {
             let made = make_gpu(&shared);
-            *shared.gpu_seed.lock_ok() = Some(match &made {
+            *shared.comp.gpu_seed.lock_ok() = Some(match &made {
                 Ok(g) => {
-                    *shared.gpu_hand.lock_ok() = Some(g.hand_in());
+                    *shared.comp.gpu_hand.lock_ok() = Some(g.hand_in());
                     Ok(g.seed())
                 }
                 Err(e) => Err(e.clone()),
             });
-            *shared.gpu_made.lock_ok() = Some(made);
+            *shared.comp.gpu_made.lock_ok() = Some(made);
         }
+        // A thread that can't start after the clock: the clock and the others started are
+        // stopped (else the clock ran on for the life of the process, its output on the
+        // network; bug run 2026-12).
+        let mut started = StopOnDrop(Some(shared.clone()));
         let clock = {
             let shared = shared.clone();
             std::thread::Builder::new()
@@ -272,7 +234,7 @@ impl Switcher {
                     idn_common::heartbeat::keep_running(
                         "the switcher's frame clock",
                         &shared.stop,
-                        &shared.frame_beat,
+                        &shared.clock.frame_beat,
                         || frame_clock(&shared),
                     )
                 })?
@@ -312,6 +274,7 @@ impl Switcher {
                 .name("idn-switcher-data".into())
                 .spawn(move || data_tick(&shared))?
         };
+        started.0 = None;
         Ok(Switcher {
             shared,
             _publisher: publisher,
@@ -323,4 +286,141 @@ impl Switcher {
             data: Some(data),
         })
     }
+}
+
+/// Sets `stop` (and wakes the threads waiting) when dropped still holding the switcher's
+/// state: [`Switcher::start`] failing after its frame clock started.
+struct StopOnDrop(Option<Arc<Shared>>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        if let Some(sh) = self.0.take() {
+            sh.stop.store(true, Ordering::Relaxed);
+            sh.changed.notify_all();
+        }
+    }
+}
+
+impl Switcher {
+    /// The machine's IDN Node, reached after the start (it wasn't running then; the
+    /// program looks for it again, `idn-switcher`): from now on the switcher is its
+    /// routable receiver (routes from the matrix and `idn route` come in), the desks'
+    /// feeds are routed through it (§S.26), and the frame clock follows the site's time
+    /// once the Node's clock is usable (the connection hears it), as with a Node at the
+    /// start. What the start made without it stays so until the next start: the outputs'
+    /// and inputs' site encryption, the site's tokens on the network port, the machine's
+    /// sound rate. False when it has a Node already (nothing done).
+    pub fn attach_node(&self, node: Arc<idn_open_protocol::node::Node>) -> bool {
+        {
+            let mut n = self.shared.routing.node.lock_ok();
+            if n.is_some() {
+                return false;
+            }
+            *n = Some(node.clone());
+        }
+        if let Err(e) = start_routing(&self.shared, &node) {
+            idn_open_protocol::log::log(&format!("switcher: no routable receiver: {e}"));
+        }
+        idn_open_protocol::log::log(
+            "switcher: the IDN Node is here now: the site clock and the desks' sound feeds through it (the site's encryption from the next start)",
+        );
+        true
+    }
+}
+
+/// The switcher as the Node's routable receiver, named like the program (§S.26): routes
+/// come from the Node, their sound into a lane per sender while the program or a mix takes
+/// it. `Err` when its router can't start; a receiver the Node refuses is said in the log.
+fn start_routing(
+    shared: &Arc<Shared>,
+    node: &Arc<idn_open_protocol::node::Node>,
+) -> io::Result<()> {
+    use idn_open_protocol::node::routing::{
+        AudioReceiver, ReceiverKind, Router, RouterConfig, RouterEvent,
+    };
+    let labels: Vec<String> = ["Program L", "Program R"]
+        .map(str::to_owned)
+        .into_iter()
+        .chain((1..=MIXES).flat_map(|k| [format!("Mix {k} L"), format!("Mix {k} R")]))
+        .collect();
+    let rx = match AudioReceiver::register_as(
+        node,
+        &shared.cfg.name,
+        FEED_CHANNELS as u16,
+        &labels,
+        ReceiverKind::Switcher,
+    ) {
+        Ok(rx) => Arc::new(rx),
+        Err(e) => {
+            idn_open_protocol::log::log(&format!("switcher: no routable receiver: {e}"));
+            return Ok(());
+        }
+    };
+    *shared.routing.receiver.lock_ok() = Some(rx.clone());
+    let (lanes, on, mixer, delay) = (
+        shared.routing.routed.clone(),
+        shared.routing.routed_on.clone(),
+        shared.routing.routed_mixer.clone(),
+        shared.routing.routed_delay.clone(),
+    );
+    // In line with the site's other receivers of its sources (§A.14).
+    rx.attach_mixer(&mixer);
+    // Each route's lane lock to the Node, for its status and the Site Manager's.
+    {
+        let lanes = lanes.clone();
+        rx.lanes_from(move |tx| lanes.lock_ok().get(tx).map(Lane::stats));
+    }
+    let r = Router::start(
+        node.clone(),
+        rx,
+        RouterConfig::default(),
+        move |ev| match ev {
+            RouterEvent::Block(b) => {
+                let mut l = lanes.lock_ok();
+                if !on.load(Ordering::Relaxed) {
+                    l.clear();
+                    return;
+                }
+                // Its own, unless the site sets the receiver's (§A.12). Adapting to the
+                // path (R.30), from its start (at most the switcher's own), in line with
+                // its other sources; a stream delay is held on top of that (the site's
+                // latency, too, plus the delay). (Held at the switcher's buffer plus the
+                // delay, 80 ms of delay added 51–60: the lane had adapted to more than
+                // the buffer; lab round 2026-12.)
+                let d = delay.load(Ordering::Relaxed);
+                let lane = l.entry(b.tx.to_owned()).or_insert_with(|| {
+                    mixer.lane(&LaneConfig {
+                        latency_ms: b
+                            .latency_ms
+                            .unwrap_or(b.path.start_ms().min(SOUND_BUFFER_MS)),
+                        max_correction_ppm: 1000.0,
+                        adaptive: true,
+                        extra_ms: d,
+                        ..Default::default()
+                    })
+                });
+                lane.follow_site(b.latency_ms.map(|m| m + d));
+                // Paced by the site clock, as a desk may be, while the frame clock is too
+                // (`set_site_paced`): passed through after two steady seconds (§C.4).
+                let (at, paced) = idn_open_protocol::audio::site_stamp(
+                    b.audio.header.timestamp,
+                    b.audio.header.metadata.as_deref(),
+                );
+                lane.push_timed_paced(
+                    b.audio.header.sample_rate,
+                    &b.audio.channels,
+                    Some(b.map),
+                    at,
+                    paced,
+                );
+            }
+            RouterEvent::Gone(tx) => {
+                lanes.lock_ok().remove(tx);
+            }
+            // Identify (not announced: this router leaves `identify` off) and later events.
+            _ => {}
+        },
+    )?;
+    *shared.routing.router.lock_ok() = Some(r);
+    Ok(())
 }

@@ -201,9 +201,9 @@ fn desktop_feed(monitor: Option<u32>, fps: u32, pointer: bool) -> io::Result<(Fe
     // Two pictures at most wait for the encoder; the stream repeats the last anyway.
     let (tx, rx) = std::sync::mpsc::sync_channel::<DesktopPicture>(2);
     let sink = |tx: std::sync::mpsc::SyncSender<DesktopPicture>| {
-        move |w: usize, h: usize, shot: wayland::Shot| {
+        move |w: usize, h: usize, shot: wayland::Shot, _taken: Option<i64>| {
             // (No device is given, so pictures come in memory; the GPU's arm is never
-            // taken.)
+            // taken. Remote sessions send pictures as they come: no capture time.)
             #[cfg_attr(not(feature = "gpu"), allow(clippy::infallible_destructuring_match))]
             let (data, stride, bgr) = match shot {
                 wayland::Shot::Memory { data, stride, bgr } => (data, stride, bgr),

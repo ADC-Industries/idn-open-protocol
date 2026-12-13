@@ -155,8 +155,12 @@ impl LinkHandle {
         commands
             .taking
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        let mut rx = commands.rx.lock().await;
+        // The wait counted from here, the turn behind another caller's included (it waited
+        // that caller's whole wait first; bug run 2026-12).
         let deadline = tokio::time::Instant::now() + wait;
+        let Ok(mut rx) = tokio::time::timeout_at(deadline, commands.rx.lock()).await else {
+            return Ok(None);
+        };
         loop {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Some(c)) if c.given_up() => continue,

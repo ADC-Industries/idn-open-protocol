@@ -161,7 +161,7 @@ impl YtDlp {
 
     /// The release on GitHub now: its tag (`…/releases/tag/TAG`).
     fn latest_tag(t: Duration) -> Result<String, String> {
-        let to = idn_open_protocol::web::httpc::redirect_of(LATEST, t)
+        let to = idn_web::httpc::redirect_of(LATEST, t)
             .map_err(|e| e.to_string())?
             .ok_or("no redirect to a release")?;
         let tag = to
@@ -183,10 +183,10 @@ impl YtDlp {
         let net = |what: &str, e: String| ("network", format!("{what}: {e}"));
         let tag = Self::latest_tag(t).map_err(|e| net("the latest release", e))?;
         let base = format!("{DOWNLOAD}{tag}/");
-        let sums = idn_open_protocol::web::httpc::get(&format!("{base}SHA2-256SUMS"), t)
+        let sums = idn_web::httpc::get(&format!("{base}SHA2-256SUMS"), t)
             .map_err(|e| net("the release's checksums", e.to_string()))?;
         // Signed by yt-dlp's own key (pinned), or nothing of this release is taken.
-        let signature = idn_open_protocol::web::httpc::get(&format!("{base}SHA2-256SUMS.sig"), t)
+        let signature = idn_web::httpc::get(&format!("{base}SHA2-256SUMS.sig"), t)
             .map_err(|e| net("the release's signature", e.to_string()))?;
         let signed = sig::verify(&sums, &signature).map_err(|e| {
             (
@@ -219,7 +219,7 @@ impl YtDlp {
         let have = std::fs::read(&path).ok().map(|b| sha256_hex(&b));
         if have.as_deref() != Some(want.as_str()) {
             let body =
-                idn_open_protocol::web::httpc::get_up_to(&format!("{base}{file}"), t, MAX_SIZE)
+                idn_web::httpc::get_up_to(&format!("{base}{file}"), t, MAX_SIZE)
                     .map_err(|e| net(file, e.to_string()))?;
             let got = sha256_hex(&body);
             if got != want {

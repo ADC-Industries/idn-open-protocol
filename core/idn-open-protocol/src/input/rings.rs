@@ -46,7 +46,7 @@ impl Worker {
             match m
                 .sound
                 .as_ref()
-                .and_then(|r| crate::machine::get_sound(r, seq))
+                .and_then(|r| crate::machine::get_sound_in(r, seq, Some(&self.sound_pool)))
             {
                 Some(snd) => self.machine_sound(snd),
                 None => self.stat(|s| s.dropped += 1),
@@ -116,6 +116,10 @@ impl Worker {
                     };
                     picked.push(v);
                 }
+                // (The channels not asked for: their buffers back for the next block.)
+                for c in src.into_iter().filter(|c| c.capacity() > 0) {
+                    self.sound_pool.give_back(c);
+                }
                 (picked, Some(crate::ext::channels_metadata(&kept, total)))
             }
             None => (snd.channels, None),
@@ -141,14 +145,13 @@ impl Worker {
             *s.via.entry("audio via machine".into()).or_default() += 1;
         });
         let ts = ah.timestamp;
-        let ev = InputEvent::Audio(AudioIn {
-            header: ah,
+        let ev = InputEvent::Audio(AudioIn::pooled(
+            ah,
             channels,
-            via: "machine",
+            "machine",
             received,
-            present_at: None,
-            present_site_us: None,
-        });
+            &self.sound_pool,
+        ));
         self.present(ev, false, ts, None, 0, received);
     }
 

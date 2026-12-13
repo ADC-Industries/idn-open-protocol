@@ -20,6 +20,25 @@ pub enum Note {
     Failed(io::Error),
 }
 
+impl Note {
+    /// The one line every program logs for it (its own name and the source before it).
+    pub fn line(&self) -> String {
+        match self {
+            Note::TooLarge(e) => {
+                format!("{e}; SpeedHQ pictures that large reconstructed on the CPU")
+            }
+            Note::Failed(e) => format!("{e}; SpeedHQ reconstructed on the CPU from now on"),
+        }
+    }
+
+    /// The GPU is gone for good. Every program then stops asking its input for
+    /// coefficients (`Input::set_coefficients(false)`): the input's own decoder, on all
+    /// the CPU's cores, makes the samples, not the receiving thread alone.
+    pub fn gpu_gone(&self) -> bool {
+        matches!(self, Note::Failed(_))
+    }
+}
+
 /// Where a picture's samples were made.
 pub enum Rebuilt {
     /// On the GPU, left there.
@@ -175,6 +194,17 @@ mod tests {
         assert_eq!(p.settle::<u8>(Err(io::Error::other("lost device"))), None);
         assert!(p.failed);
         assert!(matches!(p.note.take(), Some(Note::Failed(_))));
+    }
+
+    /// One line and one rule for every program: only a failure stops the coefficients.
+    #[test]
+    fn a_note_says_the_same_everywhere() {
+        let big = Note::TooLarge(io::Error::other("8K"));
+        let gone = Note::Failed(io::Error::other("lost device"));
+        assert!(!big.gpu_gone());
+        assert!(gone.gpu_gone());
+        assert!(big.line().starts_with("8K; "));
+        assert!(gone.line().contains("from now on"));
     }
 
     /// Without a reconstructor every picture is the CPU's, and nothing is noted.

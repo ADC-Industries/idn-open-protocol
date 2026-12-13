@@ -2,7 +2,7 @@
 //! reaches each packet, receive flows' packets written into it at their play-out time,
 //! keepalives both ways.
 //!
-//! What it costs is what it does per packet (lab 528(i): the first version made a system
+//! What it costs is what it does per packet (a lab check: the first version made a system
 //! call or more per packet and polled every socket every 0.25 ms, 36 % of a core for 64
 //! channels each way). So:
 //! - one socket sends every transmit flow; each wake gathers every packet now due (flows
@@ -34,7 +34,7 @@ const BATCH: usize = 32;
 const DATAGRAM: usize = 9000;
 /// How late past its play-out point a packet is still written: 2 ms, in samples at `rate`
 /// (bug run K2-9: a fixed 96 was 1 ms at 96 kHz). The rings are read a few milliseconds
-/// behind the clock, so a packet a little late still plays (lab 529(d): dropping at the
+/// behind the clock, so a packet a little late still plays (a lab check: dropping at the
 /// play-out point lost 3.6 times as many once the reading thread woke at most every
 /// 0.5 ms).
 fn late_taken(rate: u32) -> u64 {
@@ -54,7 +54,7 @@ pub trait Sound: Send + Sync {
     fn write(&self, rx_channel: usize, at: u64, samples: &[f32]);
 
     /// As [`Sound::read`], as left-justified 32-bit values (the wire's and the rings'
-    /// form): the engine's path, with no float in between (lab 528(i)).
+    /// form): the engine's path, with no float in between (a lab check).
     fn read_raw(&self, tx_channel: usize, at: u64, out: &mut [i32]) {
         let mut f = vec![0.0f32; out.len()];
         self.read(tx_channel, at, &mut f);
@@ -131,9 +131,10 @@ pub struct RxRun {
     pub bytes: usize,
     pub latency: u64,
     pub multicast: bool,
-    /// The transmitter's address, when known (a unicast flow: the device that set it up);
-    /// packets from elsewhere passed over (bug run N1-1: anyone's packets to the port were
-    /// played, and took its keepalives).
+    /// The transmitter's address, when known (a unicast flow: the device that set it up; a
+    /// multicast one: the device that advertises it); packets from elsewhere passed over
+    /// (bug run N1-1: anyone's packets to the port, or the group, were played, and took its
+    /// keepalives).
     pub source: Option<std::net::IpAddr>,
     /// Where its packets come from (its keepalives go there), once one came.
     from: Option<SocketAddr>,
@@ -833,12 +834,17 @@ mod tests {
         let sent_at = at - 96 + 24;
         let want = -((sent_at % 1000) as f32 / 1000.0);
         assert!((s[0] - want).abs() < 1e-4, "{} vs {want}", s[0]);
-        // Keepalives reached the sender (matched to each flow by where they came from).
-        std::thread::sleep(Duration::from_millis(100));
-        let t = sender.tx.lock_ok();
-        assert!(
-            t.values()
-                .all(|f| f.last_keepalive.elapsed() < Duration::from_secs(1))
-        );
+        // Keepalives reached the sender (matched to each flow by where they came from):
+        // each flow's mark moves past a point taken now, well before TX_EXPIRES, since
+        // the flows' own start time would pass an age check (bug run 2026-12).
+        let mark = Instant::now();
+        let deadline = mark + Duration::from_secs(2);
+        let fresh = |t: &BTreeMap<u16, TxRun>| {
+            t.len() == 2 && t.values().all(|f| f.last_keepalive > mark)
+        };
+        while !fresh(&*sender.tx.lock_ok()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(fresh(&*sender.tx.lock_ok()), "no keepalive matched to every flow");
     }
 }

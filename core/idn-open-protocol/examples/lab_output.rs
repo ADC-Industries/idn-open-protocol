@@ -13,6 +13,7 @@
 //! `send_audio` in 10 ms blocks; `<idn_lab_meta n="k" phase="p"/>` once a second. Prints
 //! phase changes, receiver count and metadata received.
 
+use idn_open_protocol::api::AudioOptions;
 use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, Publisher, PublisherConfig, VideoFrame,
 };
@@ -103,11 +104,8 @@ fn main() {
                         })
                         .collect()
                 };
-                let b = AudioBlock {
-                    sample_rate: rate,
-                    channels: vec![tone(440.0), tone(880.0)],
-                };
-                out.send_audio(b, None).expect("audio");
+                let b = AudioBlock::new(rate, vec![tone(440.0), tone(880.0)]);
+                out.send_audio(b, AudioOptions::default()).expect("audio");
                 t += block as u64;
                 sent += 1;
                 let due = start + Duration::from_millis(10 * sent as u64);

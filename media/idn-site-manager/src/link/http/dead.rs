@@ -8,6 +8,7 @@ pub(super) struct DeadQuery {
     all: bool,
 }
 
+/// `GET /api/dead-letters?all=` (any role): [`crate::site_api::messages::dead_letters`].
 pub(super) async fn dead_list(
     State(app): State<App>,
     h: HeaderMap,
@@ -16,27 +17,23 @@ pub(super) async fn dead_list(
     if let Err(e) = require(&app, &h, Role::Viewer) {
         return e;
     }
-    match app.sm.dead_letters(q.all) {
+    match crate::site_api::messages::dead_letters(&app.sm, q.all).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => fail(e),
+        Err(e) => api_err(&e),
     }
 }
 
+/// `GET /api/dead-letters/{n}` (any role): [`crate::site_api::messages::dead_letter`], a
+/// viewer's without the item (an operator's to read, §SM.3.2).
 pub(super) async fn dead_one(State(app): State<App>, h: HeaderMap, Path(n): Path<u64>) -> Response {
     let role = match require(&app, &h, Role::Viewer) {
-        Ok(r) => r,
+        Ok(c) => c.role,
         Err(e) => return e,
     };
-    match app.sm.dead_letter(n) {
-        // A viewer: the item left out (an operator's to read, §SM.3.2).
-        Ok(Some(mut v)) => {
-            if role < Role::Operator {
-                without_payload(&mut v);
-            }
-            Json(v).into_response()
-        }
-        Ok(None) => err(StatusCode::NOT_FOUND, "no such dead letter"),
-        Err(e) => fail(e),
+    let full = role >= Role::Operator;
+    match crate::site_api::messages::dead_letter(&app.sm, n, full).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
@@ -49,48 +46,38 @@ pub(super) struct RefuseBody {
     reason: String,
 }
 
-/// An application refusing an item over HTTP (as `idn/<machine>/nack/<id>` over MQTT).
+/// An application refusing an item over HTTP (as `idn/<machine>/nack/<id>` over MQTT):
+/// [`crate::site_api::messages::dead_refuse`].
 pub(super) async fn dead_refuse(
     State(app): State<App>,
-    h: HeaderMap,
+    c: Caller,
     Json(b): Json<RefuseBody>,
 ) -> Response {
     // The application (the API key) or an operator: not a viewer.
-    if let Err(e) = require(&app, &h, Role::Operator) {
+    if let Err(e) = c.need(&app, Role::Operator) {
         return e;
     }
-    let body = serde_json::json!({ "code": b.code, "reason": b.reason });
-    match app.sm.refuse(&b.id, &body, &who(&app, &h)) {
-        Ok(n) => Json(serde_json::json!({ "dead_letter": n })).into_response(),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-            err(StatusCode::BAD_REQUEST, e.to_string())
-        }
-        Err(e) => fail(e),
+    match crate::site_api::messages::dead_refuse(&app.sm, b.id, b.code, b.reason, c.name).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
+/// `POST /api/dead-letters/{n}/retry` (operators): [`crate::site_api::messages::dead_retry`].
 pub(super) async fn dead_retry(
     State(app): State<App>,
     h: HeaderMap,
     Path(n): Path<u64>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Operator) {
-        return e;
-    }
-    // A sidecar sends it again through the event stream (back into the inbox), not
-    // through MQTT.
-    let r = if app.sm.sidecar().is_some() {
-        app.sm.retry_dead_to_inbox(n, &who(&app, &h))
-    } else {
-        app.sm.retry_dead(n, &who(&app, &h))
+    let c = match require(&app, &h, Role::Operator) {
+        Ok(c) => c,
+        Err(e) => return e,
     };
-    match r {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => err(StatusCode::NOT_FOUND, "no such dead letter"),
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-            err(StatusCode::BAD_REQUEST, e.to_string())
-        }
-        Err(e) => fail(e),
+    // Where it goes is the dead letter's: down to its machine again, a sidecar's back into
+    // the inbox (the event stream), else the broker.
+    match crate::site_api::messages::dead_retry(&app.sm, n, c.name).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
@@ -100,43 +87,47 @@ pub(super) struct ResolveBody {
     note: String,
 }
 
+/// `POST /api/dead-letters/{n}/resolve {note}` (operators):
+/// [`crate::site_api::messages::dead_resolve`].
 pub(super) async fn dead_resolve(
     State(app): State<App>,
-    h: HeaderMap,
+    c: Caller,
     Path(n): Path<u64>,
     Json(b): Json<ResolveBody>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Operator) {
+    if let Err(e) = c.need(&app, Role::Operator) {
         return e;
     }
-    match app.sm.resolve_dead(n, &who(&app, &h), &b.note) {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => err(StatusCode::NOT_FOUND, "no such dead letter"),
-        Err(e) => fail(e),
+    match crate::site_api::messages::dead_resolve(&app.sm, n, c.name, b.note).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => api_err(&e),
     }
 }
 
+/// `GET /api/commands` (any role): [`crate::site_api::messages::commands_held`].
 pub(super) async fn held_commands(State(app): State<App>, h: HeaderMap) -> Response {
     if let Err(e) = require(&app, &h, Role::Viewer) {
         return e;
     }
-    Json(app.sm.held_commands()).into_response()
+    match crate::site_api::messages::commands_held(&app.sm).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => api_err(&e),
+    }
 }
 
-/// Cancels a held command (idn-site-manager.md §SM.6.3): an administrator's.
+/// Cancels a held command (idn-site-manager.md §SM.6.3): an administrator's
+/// ([`crate::site_api::messages::command_cancel`]).
 pub(super) async fn held_cancel(
     State(app): State<App>,
     h: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Admin) {
-        return e;
-    }
-    let (sm, by) = (app.sm.clone(), who(&app, &h));
-    match tokio::task::spawn_blocking(move || sm.cancel_command(&id, &by)).await {
-        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Ok(false)) => err(StatusCode::NOT_FOUND, "no such held command"),
-        Ok(Err(e)) => fail(e),
-        Err(e) => fail(idn_common::err::other(e)),
+    let c = match require(&app, &h, Role::Admin) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
+    match crate::site_api::messages::command_cancel(&app.sm, id, c.name).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => api_err(&e),
     }
 }

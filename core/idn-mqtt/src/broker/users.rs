@@ -10,7 +10,7 @@ impl Broker {
                 "a user name, and a password of 8 characters or more",
             ));
         }
-        let h = idn_open_protocol::web::hash_password(password)?;
+        let h = idn_web::hash_password(password)?;
         self.db_write(|w| w.insert(USERS, name, h.as_str()))?;
         self.log_out(name);
         Ok(())
@@ -54,12 +54,11 @@ impl Broker {
         // one: the time doesn't tell which names exist.
         static STAND_IN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         match hash {
-            Some(h) => idn_open_protocol::web::verify_password(&h, password),
+            Some(h) => idn_web::verify_password(&h, password),
             None => {
-                let h = STAND_IN.get_or_init(|| {
-                    idn_open_protocol::web::hash_password("stand-in").unwrap_or_default()
-                });
-                let _ = idn_open_protocol::web::verify_password(h, password);
+                let h =
+                    STAND_IN.get_or_init(|| idn_web::hash_password("stand-in").unwrap_or_default());
+                let _ = idn_web::verify_password(h, password);
                 false
             }
         }

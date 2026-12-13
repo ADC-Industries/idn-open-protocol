@@ -74,7 +74,9 @@ pub use rows::{chunks, group, iso_local, objects};
 pub use statement::read_only;
 pub use worker::{Fail, Job, Table};
 
-use cursor::{CursorRun, furthest_cursor, last_cursor, load_cursor, rand_u64, safe, save_cursor};
+use cursor::{CursorRun, chunk_cursors, cursor_file, load_cursor, rand_u64, save_cursor};
+#[cfg(test)]
+use cursor::{furthest_cursor, last_cursor};
 use rows::{envelope, key_of};
 use statement::placeholders;
 

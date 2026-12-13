@@ -113,6 +113,11 @@ pub const ALL: &[Switch] = &[
         "idn capture: pictures made planar on the GPU while receivers take them there (§E.27)",
     ),
     s(
+        "IDN_CAP_OWNER",
+        Script,
+        "capped.sh: the PIDs of the scripts running it (package.sh, test-all.sh, build-android.sh add their own); its build stops when one of them is gone",
+    ),
+    s(
         "IDN_CARD_ADMIN_PIN",
         Secret,
         "idn-release: the YubiKey's admin PIN",
@@ -127,6 +132,11 @@ pub const ALL: &[Switch] = &[
         "IDN_CLOCK",
         Default,
         "the Node: the site clock (PTP); off runs none (tests)",
+    ),
+    s(
+        "IDN_CLOCK_AUTO_BACK_S",
+        Value,
+        "the Node: with the clock's protocol automatic, seconds without a v1 leader heard before a bridge goes back to v2 (default 300; 4 to 86400, a value out of range not taken)",
     ),
     s(
         "IDN_CLOCK_CRASH_TEST",
@@ -201,6 +211,16 @@ pub const ALL: &[Switch] = &[
     ),
     s("IDN_DDNS_USER", Value, "Site Manager: dyndns2's user"),
     s(
+        "IDN_DEAD_MAX_DAYS",
+        Value,
+        "Site Manager: how many days a dead letter is kept after its last refusal (default 30, 1 to 3650)",
+    ),
+    s(
+        "IDN_DEAD_MAX_PER_MACHINE",
+        Value,
+        "Site Manager: the most dead letters kept for one machine (default 1000); past it the oldest are dropped",
+    ),
+    s(
         "IDN_DECODER",
         Value,
         "video decoders: auto, gpu or software",
@@ -209,6 +229,11 @@ pub const ALL: &[Switch] = &[
         "IDN_DESK_BLOCK",
         Value,
         "the IDN Mixer: this machine's default block for a desk with none saved (32, 64, 128 or 256)",
+    ),
+    s(
+        "IDN_DISPLAY_BY_TIME",
+        Default,
+        "idn-display: a wall's pictures shown each at the refresh nearest its moment, on screens driven directly (§D.8.7)",
     ),
     s(
         "IDN_DISPLAY_GPU_DECODE",
@@ -229,6 +254,11 @@ pub const ALL: &[Switch] = &[
         "IDN_DOWNLINK_RETRY_S",
         Value,
         "Site Manager: seconds before a message nothing on the machine took is sent down again (default 30)",
+    ),
+    s(
+        "IDN_DOWNLINK_TRIES",
+        Value,
+        "Site Manager: how often an item for a machine is tried again (a timeout, a link error) before it becomes a dead letter (default 10)",
     ),
     s(
         "IDN_ENDPOINT_API_KEY",
@@ -264,6 +294,31 @@ pub const ALL: &[Switch] = &[
         "IDN_FILE_FETCHES",
         Value,
         "Site Manager: large-file fetches at once per machine's link, each way (default 4)",
+    ),
+    s(
+        "IDN_FILE_INDEX_CHANGED",
+        Value,
+        "Site Manager: the most file ids changed between two looks at the file store's index kept to look at again; past it the folder is walked whole (default 4096, 16 to 1000000)",
+    ),
+    s(
+        "IDN_FILE_INDEX_NAMES",
+        Value,
+        "Site Manager: the most names the file store's index holds; a folder with more is walked at every look (default 100000, 100 to 5000000)",
+    ),
+    s(
+        "IDN_FILE_INDEX_REWALK_S",
+        Value,
+        "Site Manager: seconds between full walks of the file store's folder (default 60, 5 to 86400)",
+    ),
+    s(
+        "IDN_FILE_INDEX_STILL_MS",
+        Value,
+        "Site Manager: how long the file store's folder must be still before its time alone is trusted, ms (default 2000, 100 to 60000)",
+    ),
+    s(
+        "IDN_FILE_INDEX_WATCH",
+        Value,
+        "Site Manager: the file store's folder watched by the system: auto (default), on, off (Linux only so far)",
     ),
     s(
         "IDN_FILE_MAX_GB",
@@ -302,11 +357,31 @@ pub const ALL: &[Switch] = &[
         "outputs: SpeedHQ encoded on the GPU (§E.27)",
     ),
     s(
+        "IDN_HEAVY_LOCK",
+        Script,
+        "scripts/lock.sh: another heavy-build lock file than /tmp/heavy-build.lock (for trying the scripts out)",
+    ),
+    s(
         "IDN_HEAVY_LOCK_HELD",
         Script,
-        "build-android.sh, build-napi.sh: 1 when the caller (package.sh) holds the heavy-build lock already",
+        "scripts/lock.sh (package.sh, test-all.sh, build-napi.sh, build-android.sh): 1 when the caller holds the heavy-build lock already",
     ),
     s("IDN_HTTP", Value, "Site Manager: its web address"),
+    s(
+        "IDN_INBOX_MAX_ITEMS",
+        Value,
+        "Site Manager: the most items one machine may have waiting in the inbox (default 100000); past it the oldest become inbox_full dead letters",
+    ),
+    s(
+        "IDN_INBOX_MAX_MB",
+        Value,
+        "Site Manager: the most MiB one machine may have waiting in the inbox (default 512); past it the oldest become inbox_full dead letters",
+    ),
+    s(
+        "IDN_INPUT_OPEN_RETRY_S",
+        Value,
+        "idn-display, OBS plugin: the longest wait in seconds between tries to open an input whose local ports couldn't be opened (default 30)",
+    ),
     s(
         "IDN_INPUT_RECORD",
         Test,
@@ -336,6 +411,16 @@ pub const ALL: &[Switch] = &[
         "IDN_LINK_IDLE_S",
         Value,
         "the machine link (Node and Site Manager): seconds a QUIC link may hear nothing before it counts as lost, so a machine cut off is offline this long after (3-300; default 10; keep-alives at a third of it; both sides' shorter holds)",
+    ),
+    s(
+        "IDN_LINK_IPV6_BLOCK",
+        Value,
+        "Site Manager: the prefix length an IPv6 address is counted by for IDN_LINK_PER_ADDRESS (32-128; default 64: one /64 counts as one address; 128: each address alone); IPv4 addresses are counted alone",
+    ),
+    s(
+        "IDN_LINK_PER_ADDRESS",
+        Value,
+        "Site Manager: machine links open at once from one remote address, an IPv6 one with its block (IDN_LINK_IPV6_BLOCK) (default 128, room for a large site behind one router; 0: no limit; loopback isn't limited); one more is closed, logged once a minute per address or block",
     ),
     s(
         "IDN_LINK_QUIC_RETRY_S",
@@ -371,6 +456,11 @@ pub const ALL: &[Switch] = &[
         "IDN_MACHINE",
         Default,
         "machine/1: shared memory between programs on one machine (§E.26)",
+    ),
+    s(
+        "IDN_MACHINE_NUMBERS",
+        Value,
+        "machine/1: frames' numbers an output keeps for its rings (64-16384; default 1024); a receiver's thread further behind leaves its frame out of the rings. This process's memory only, not the rings' shared layout",
     ),
     s(
         "IDN_MALLOC_ARENAS",
@@ -415,6 +505,11 @@ pub const ALL: &[Switch] = &[
         "idn-node set KEY=-: the secret value read instead of standard input (a LAN password, a site password)",
     ),
     s(
+        "IDN_NODE_SILENT_S",
+        Value,
+        "Site Manager: seconds a Node's trust connection may go without a report and still count as reaching it; past that, settings, commands and updates go by its link and the machine list leaves `trust` out (default 75, at least 10; Nodes report at least every 30 s; §SM.7.6)",
+    ),
+    s(
         "IDN_NO_LINUX_TEST",
         Script,
         "package.sh: 1 skips the Linux test run",
@@ -435,6 +530,11 @@ pub const ALL: &[Switch] = &[
         "IDN_ODBC_LIB",
         Build,
         "The Node with the odbc feature: where libodbc is",
+    ),
+    s(
+        "IDN_OSC_PUSH_MS",
+        Value,
+        "the IDN Mixer: the shortest time between two pushes of changes to an OSC subscriber, in ms (10-1000, default 50)",
     ),
     s(
         "IDN_PACKAGE_FRESH",
@@ -505,6 +605,11 @@ pub const ALL: &[Switch] = &[
         "Site Manager: sidecar: machine links wait after each start until the application applies its revocations (on/off, default on)",
     ),
     s("IDN_ROUTING_LOG", Opt, "routing: log each route's notes"),
+    s(
+        "IDN_SETTINGS_RETRY_S",
+        Value,
+        "Site Manager: seconds between tries of settings a machine hasn't taken yet, while it is reached either way (default 15, at least 1; §SM.5.3)",
+    ),
     s(
         "IDN_SHARE_DIRECT",
         Default,
@@ -642,6 +747,11 @@ pub const ALL: &[Switch] = &[
         "set by the IDN Node's supervisor for the programs it runs: a program ending with 75 (supervisor::AGAIN_NOW) is started again at once (a desk moved to a new sample rate)",
     ),
     s(
+        "IDN_SWITCHER_CLOCK",
+        Value,
+        "switcher: what its frame clock follows: auto (the site's time while usable, the default) or own",
+    ),
+    s(
         "IDN_SWITCHER_COEFS",
         Default,
         "switcher: SpeedHQ cameras reconstructed on its GPU",
@@ -667,6 +777,16 @@ pub const ALL: &[Switch] = &[
         "switcher: mixes sent from the GPU while taken there",
     ),
     s(
+        "IDN_SWITCHER_GRID_PICK",
+        Default,
+        "switcher: a faster source's pictures picked by the site's grid while both are on the site's time (off: taken as they come)",
+    ),
+    s(
+        "IDN_SWITCHER_HELD_MB",
+        Value,
+        "switcher: the memory an input's delayed pictures may take at most, MiB, here and on the GPU (default 2048, 64 to 65536); past it the oldest are shown early",
+    ),
+    s(
         "IDN_SWITCHER_LOCAL",
         Default,
         "switcher: its own file players in-process",
@@ -690,6 +810,11 @@ pub const ALL: &[Switch] = &[
         "IDN_SYNC_MAX_NEED_MS",
         Value,
         "sync: the most a receiver may ask to wait",
+    ),
+    s(
+        "IDN_TEMP_LEFTOVER_S",
+        Value,
+        "every program: seconds after which a temporary file a write left behind (its process died mid-write) is removed from the state folder at start (default 3600, at least 600)",
     ),
     s(
         "IDN_TENANTS",
@@ -718,6 +843,16 @@ pub const ALL: &[Switch] = &[
         "idn iem listen: the desk token when --token isn't given",
     ),
     s(
+        "IDN_TOKENS_KEPT_DAYS",
+        Value,
+        "Site Manager: days a join token is kept after it ran out (default 30; 0 to 3650)",
+    ),
+    s(
+        "IDN_TOKENS_PER_USER",
+        Value,
+        "Site Manager: one user's most login tokens in the record revoked one by one; past it that user's soonest ending leave it (default 200; 10 to 10000; §SM.3.5)",
+    ),
+    s(
         "IDN_TRUST_PROXY",
         Value,
         "Site Manager: addresses of tunnels or proxies whose forwarded-address headers are believed (comma-separated; loopback too); with IDN_TENANTS, the default of a tenant that names none",
@@ -741,6 +876,11 @@ pub const ALL: &[Switch] = &[
         "IDN_UPDATE_INSTALL_TIMEOUT_S",
         Value,
         "the Node: seconds a carrier's install may stay `installing` before it is recorded failed (default 3600)",
+    ),
+    s(
+        "IDN_UPDATE_SENDS",
+        Value,
+        "Site Manager: update offers sent at once in a rollout (default 16; 1 to 256)",
     ),
     s("IDN_VAAPI_DEVICE", Value, "VA-API: the render node"),
     s(

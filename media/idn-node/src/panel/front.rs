@@ -8,8 +8,7 @@
 //! What stays the API's own (panel.rs, panel/api.rs): sessions, logging in and out on the
 //! LAN, the other GETs (`status`, `levels`, `logs`, …). The push channel is the shared one
 //! (`{"type": "state", "version", "state"}` when the status changes, the Node's typed
-//! events, commands answered in order, `denied`); it was `{"type": "status"}` each
-//! second until 2026-11-19.
+//! events, commands answered in order, `denied`).
 
 use super::*;
 use web::engine::{Engine, Refusal};
@@ -86,30 +85,26 @@ fn differ_but_version(a: &Value, b: &Value) -> bool {
 impl State {
     /// The status as it is now, with its `version` (moved on when something other than its
     /// running numbers changed since the last look, or when only they did, at most every
-    /// [`LIVE_EVERY`]), made again at most every [`STATUS_FRESH`] and after any change.
+    /// [`LIVE_EVERY`]), made again at most every [`STATUS_FRESH`] and after any change
+    /// made through the panel; by one caller at a time, the others given what it made.
     pub(super) fn versioned_status(&self) -> (Value, u64) {
-        let mut g = self.status_cache.lock_ok();
-        if let Some((at, v, ver)) = g.as_ref()
-            && at.elapsed() < STATUS_FRESH
-        {
-            return (v.clone(), *ver);
-        }
-        let mut v = self.status();
-        let ver = {
-            let h = version_hash(&v);
-            let mut seen = self.status_seen.lock_ok();
-            let (last_ver, last_h, last, at) = &*seen;
-            if version_moves(*last_h, h, at.elapsed(), || differ_but_version(last, &v)) {
-                let ver = last_ver + 1;
-                let mut moved = v.clone();
-                moved["version"] = ver.into();
-                *seen = (ver, h, moved, std::time::Instant::now());
-            }
-            seen.0
-        };
-        v["version"] = ver.into();
-        *g = Some((std::time::Instant::now(), v.clone(), ver));
-        (v, ver)
+        self.status_cache.get(STATUS_FRESH, || {
+            let mut v = self.status();
+            let ver = {
+                let h = version_hash(&v);
+                let mut seen = self.status_seen.lock_ok();
+                let (last_ver, last_h, last, at) = &*seen;
+                if version_moves(*last_h, h, at.elapsed(), || differ_but_version(last, &v)) {
+                    let ver = last_ver + 1;
+                    let mut moved = v.clone();
+                    moved["version"] = ver.into();
+                    *seen = (ver, h, moved, std::time::Instant::now());
+                }
+                seen.0
+            };
+            v["version"] = ver.into();
+            (v, ver)
+        })
     }
 
     /// The status as it was when its version last moved (its running numbers as they were
@@ -142,7 +137,7 @@ fn status_of(s: &str) -> &'static str {
 
 impl Engine for State {
     fn change_header(&self) -> &'static str {
-        "X-IDN-Node"
+        idn_web::guard::NODE.header
     }
 
     fn audit(&self) -> &audit::Audit {
@@ -157,10 +152,20 @@ impl Engine for State {
         self.versioned_status().1
     }
 
+    /// Looks again whenever a status was made (a push channel's look made it: not made
+    /// again here), a change was made through the panel (at once, not at the next tick),
+    /// and otherwise every [`STATUS_FRESH`] (a change elsewhere: a program, a service).
     fn wait_change(&self, after: u64, timeout: std::time::Duration) {
         let end = std::time::Instant::now() + timeout;
-        while self.version() <= after && std::time::Instant::now() < end {
-            std::thread::sleep(STATUS_FRESH);
+        loop {
+            if self.version() > after {
+                return;
+            }
+            let left = end.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            self.status_cache.wait_news(left.min(STATUS_FRESH));
         }
     }
 
@@ -200,9 +205,8 @@ impl Engine for State {
 
     fn run_for(&self, who: &Who, cmd: &str, body: &Value) -> Result<Value, Refusal> {
         let limited = who.via == web::Via::Local && who.user == LIMITED;
-        let lan = who.via != web::Via::Local;
-        let resp = self.command(cmd, body.to_string().as_bytes(), limited, lan);
-        *self.status_cache.lock_ok() = None;
+        let resp = self.command(cmd, body.to_string().as_bytes(), limited);
+        self.status_cache.changed();
         let answer: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
         let error = (!resp.status.starts_with('2')).then(|| {
             answer["error"]
@@ -258,7 +262,8 @@ mod tests {
             "version": 3,
             "name": "BOOTH",
             "uptime_s": 61,
-            "clock": {"state": "slave", "locked": true, "offset_ns": 120.0, "delay_ns": 40.0},
+            "clock": {"state": "slave", "locked": true, "offset_ns": 120.0, "delay_ns": 40.0,
+                      "rate_ppm": 12.3},
             "services": [{"id": "display", "state": "running", "for_s": 11}],
         });
         let mut b = a.clone();
@@ -266,6 +271,7 @@ mod tests {
         b["uptime_s"] = 62.into();
         b["clock"]["offset_ns"] = (-85.0).into();
         b["clock"]["delay_ns"] = 41.0.into();
+        b["clock"]["rate_ppm"] = 12.4.into();
         b["services"][0]["for_s"] = 12.into();
         assert_eq!(version_hash(&a), version_hash(&b));
         b["clock"]["locked"] = false.into();
@@ -296,6 +302,16 @@ mod tests {
             &a, &a
         )));
         assert!(version_moves(1, 2, Duration::ZERO, || false));
+    }
+
+    /// The commands refused to a session a program opened are commands (a name misspelt
+    /// there refused nothing).
+    #[test]
+    fn the_commands_refused_to_programs_are_commands() {
+        for c in super::commands::NOT_FROM_PROGRAMS {
+            assert!(super::commands::COMMANDS.contains(c), "{c} isn't a command");
+        }
+        assert!(!super::commands::NOT_FROM_PROGRAMS.contains(&"site/confirm"));
     }
 
     /// Every command listed has its branch, and every branch is listed.

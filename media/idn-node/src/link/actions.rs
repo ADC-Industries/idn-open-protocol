@@ -286,9 +286,10 @@ pub fn run(actions: &[Action], body: &serde_json::Value) -> io::Result<serde_jso
 fn restart_argv(svc: &str) -> Vec<String> {
     #[cfg(windows)]
     {
-        // The service name as a quoted PowerShell string (quotes doubled).
+        // The service name as a quoted PowerShell string (quotes doubled). Windows' own
+        // programs by full path (code review).
         vec![
-            "powershell.exe".into(),
+            crate::service::powershell().to_string_lossy().into_owned(),
             "-NoProfile".into(),
             "-NonInteractive".into(),
             "-Command".into(),
@@ -310,7 +311,9 @@ fn reboot_argv() -> Vec<String> {
     #[cfg(windows)]
     {
         vec![
-            "shutdown.exe".into(),
+            crate::service::system_tool("shutdown.exe")
+                .to_string_lossy()
+                .into_owned(),
             "/r".into(),
             "/t".into(),
             "30".into(),

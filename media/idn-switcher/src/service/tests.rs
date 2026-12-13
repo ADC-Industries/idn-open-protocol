@@ -35,6 +35,15 @@ fn passwords_are_hidden() {
         super::hide_password("rtmp://0.0.0.0:1935/live/key"),
         "rtmp://0.0.0.0:1935/live/key"
     );
+    // Other secret keys, any case, each of them (bug run 2026-12).
+    assert_eq!(
+        super::hide_password("rtsp://10.0.0.5/live?token=abc123"),
+        "rtsp://10.0.0.5/live?token=***"
+    );
+    assert_eq!(
+        super::hide_password("srt://h:9000?passphrase=a&Password=b&passphrase=c&mode=caller"),
+        "srt://h:9000?passphrase=***&Password=***&passphrase=***&mode=caller"
+    );
 }
 
 #[test]
@@ -134,7 +143,7 @@ fn recordings_only_in_the_allowed_folders() {
 /// commands as before (consistency round 2026-12-02).
 #[test]
 fn admin_settings_need_more_than_a_token() {
-    use idn_open_protocol::web::{Request, Via, Who};
+    use idn_web::{Request, Via, Who};
     let r = Request {
         method: "POST".into(),
         path: "/api/v1/destination_save".into(),
@@ -159,4 +168,72 @@ fn admin_settings_need_more_than_a_token() {
     }
     assert_eq!(super::http::admin_permits(&token, "cut"), Ok(()));
     assert_eq!(super::http::admin_permits(&token, "stream_add"), Ok(()));
+}
+
+/// Undo covers the setup's edits and nothing of the live show (§S.28), as each command's
+/// entry in the table says (one list of names apart from the table before).
+#[test]
+fn undo_covers_the_setups_edits() {
+    let names: Vec<&str> = super::commands::undoable_names().collect();
+    for n in [
+        "add_input",
+        "remove_input",
+        "rename_input",
+        "title",
+        "scene_items",
+        "global_layer",
+        "filters",
+        "show_set",
+        "cue_add",
+        "cue_update",
+        "cue_delete",
+        "cue_move",
+    ] {
+        assert!(names.contains(&n), "{n}");
+    }
+    for n in [
+        "cut",
+        "auto",
+        "program",
+        "preview",
+        "transition",
+        "scene_layer_visible",
+    ] {
+        assert!(!names.contains(&n), "{n}");
+    }
+    assert_eq!(names.len(), 12);
+}
+
+/// The long poll's look at the streams and media players: taken at most every
+/// `EVERY`, shared by every client asking meanwhile; its count moves only when what is
+/// seen changes.
+#[test]
+fn the_outside_look_is_shared_and_counts_changes() {
+    use std::cell::Cell;
+    let look = super::http::OutsideLook::default();
+    let every = super::http::OutsideLook::EVERY;
+    let looks = Cell::new(0u32);
+    let position = Cell::new(0u64);
+    let seen = || {
+        looks.set(looks.get() + 1);
+        (json!([]), json!([{"id": 1, "position": position.get()}]))
+    };
+    let t0 = Instant::now();
+    // The first look; then, within `EVERY`, the same count without a look, however many
+    // clients ask.
+    assert_eq!(look.version(t0, seen), 0);
+    for _ in 0..10 {
+        assert_eq!(look.version(t0 + every / 2, seen), 0);
+    }
+    assert_eq!(looks.get(), 1);
+    // Looked at again once it is older: nothing changed, the same count.
+    assert_eq!(look.version(t0 + every, seen), 0);
+    assert_eq!(looks.get(), 2);
+    // A file plays on: the next look counts it, once.
+    position.set(1);
+    assert_eq!(look.version(t0 + every + every / 2, seen), 0);
+    assert_eq!(look.version(t0 + every * 2, seen), 1);
+    assert_eq!(look.version(t0 + every * 2, seen), 1);
+    assert_eq!(look.version(t0 + every * 3, seen), 1);
+    assert_eq!(looks.get(), 4);
 }

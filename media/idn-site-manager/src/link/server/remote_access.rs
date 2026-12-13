@@ -73,7 +73,8 @@ pub struct RemoteAccess {
     pub site_media: SiteMedia,
 }
 
-/// DDNS and tunnel as set through the API, kept on the volume; once there, they take the
+/// DDNS and tunnel as set through the API, kept with the link's settings (their tokens in
+/// [`REMOTE_TOKENS`]); once there, they take the
 /// place of `IDN_DDNS…` and `IDN_TUNNEL…` (remote access saved through the API wins over
 /// the start settings, idn-site-manager.md §SM.2.6).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -230,7 +231,7 @@ impl TunnelAccess {
 impl SiteManager {
     /// The remote access setting now (tokens left out).
     pub fn remote_access(&self) -> RemoteAccess {
-        let s = load_settings(&self.0.cfg.data_dir);
+        let s = self.saved_settings();
         let r = self.reach();
         let (ddns, tunnel) = self.remote_saved_or_env(&s);
         RemoteAccess {
@@ -244,10 +245,18 @@ impl SiteManager {
     }
 
     /// Changes the remote access setting as a whole (checked first: nothing changes when
-    /// any part is wrong), kept on the volume; each part takes effect at once. A DDNS or
-    /// tunnel token left out keeps the one there is.
+    /// any part is wrong), kept in one write of the settings to the site's store (the
+    /// tokens in their own private file first); each part takes effect at once, once kept.
+    /// A DDNS or tunnel token left out keeps the one there is. (It was applied part by
+    /// part: a write error half way left some parts changed and the caller told it failed,
+    /// code review 2026-12.)
     pub fn set_remote_access(&self, mut ra: RemoteAccess) -> io::Result<()> {
-        let saved = load_settings(&self.0.cfg.data_dir);
+        // One change at a time, from the tokens there are read to the change taken up: two
+        // at once kept one's tokens beside the other's settings, and a token then went to
+        // another provider (bug run 2026-12).
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock_ok();
+        let saved = self.saved_settings();
         let (old_ddns, old_tunnel) = self.remote_saved_or_env(&saved);
         // A DDNS token left out is kept only for the same provider, server and user: one
         // given for another provider, or sent to another server, would give it out.
@@ -272,37 +281,53 @@ impl SiteManager {
             .unwrap_or_else(|| ([127, 0, 0, 1], idn_common::ports::SITE_MANAGER_HTTP).into());
         let tunnel = ra.tunnel.as_ref().map(|t| t.settings(http)).transpose()?;
         ra.site_media.check()?;
-        if let Some(p) = ra
-            .quic_public
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            && !idn_nat::punch::valid_public(p)
-        {
-            return Err(idn_common::err::invalid_input(
-                "quic_public: a host:port, as forwarded on the router",
-            ));
-        }
-        // Then applied.
-        self.set_quic_public(ra.quic_public.as_deref())?;
-        self.set_stun_servers(&ra.stun)?;
-        self.set_portmap(ra.portmap)?;
+        let public =
+            machine_links::quic_public_checked(ra.quic_public.as_deref()).map_err(|_| {
+                idn_common::err::invalid_input(
+                    "quic_public: a host:port, as forwarded on the router",
+                )
+            })?;
+        let stun = machine_links::stun_checked(&ra.stun)?;
+        // Then kept: the tokens (their own private file), then the settings in one write.
+        // The settings not written, the tokens before are put back: a token never stays
+        // beside settings it wasn't given for.
+        let tokens_at = self.0.cfg.data_dir.join(REMOTE_TOKENS);
+        let tokens_before = std::fs::read(&tokens_at).ok();
         let t = RemoteTokens {
             ddns: ra.ddns.as_ref().and_then(|d| d.token.clone()),
             tunnel: ra.tunnel.as_ref().and_then(|t| t.token.clone()),
         };
-        idn_common::fsutil::write_private(
-            &self.0.cfg.data_dir.join(REMOTE_TOKENS),
-            &serde_json::to_vec(&t).unwrap_or_default(),
-        )?;
-        let mut s = load_settings(&self.0.cfg.data_dir);
-        s.remote = Some(SavedRemote {
-            ddns: ra.ddns.clone(),
-            tunnel: ra.tunnel.clone(),
+        idn_common::fsutil::write_private(&tokens_at, &serde_json::to_vec(&t).unwrap_or_default())?;
+        let mut media_changed = false;
+        let kept = self.update_settings(|s| {
+            s.quic_public = Some(public.clone().unwrap_or_default());
+            s.stun = Some(stun.clone());
+            s.portmap = Some(ra.portmap);
+            s.remote = Some(SavedRemote {
+                ddns: ra.ddns.clone(),
+                tunnel: ra.tunnel.clone(),
+            });
+            media_changed = s.site_media.as_ref() != Some(&ra.site_media);
+            s.site_media = Some(ra.site_media.clone());
         });
-        self.save_settings(&s)?;
-        if s.site_media.as_ref() != Some(&ra.site_media) {
-            self.set_site_media(ra.site_media)?;
+        if let Err(e) = kept {
+            let back = match &tokens_before {
+                Some(b) => idn_common::fsutil::write_private(&tokens_at, b),
+                None => std::fs::remove_file(&tokens_at),
+            };
+            if let Err(b) = back {
+                idn_open_protocol::log::log(&format!(
+                    "site manager: the remote access tokens not put back: {b}"
+                ));
+            }
+            return Err(e);
+        }
+        // Then taken up, all of it (nothing here can fail).
+        self.quic_public_now(public);
+        self.stun_servers_now(stun);
+        self.portmap_now(ra.portmap);
+        if media_changed {
+            self.0.site_media_now.notify_one();
         }
         self.run_ddns(ddns);
         self.run_tunnel(tunnel);
@@ -311,7 +336,7 @@ impl SiteManager {
 
     /// DDNS and tunnel as saved through the API, else as the start settings say (the API's
     /// win, §SM.2.6).
-    fn remote_saved_or_env(&self, s: &SiteSettings) -> (Option<DdnsAccess>, Option<TunnelAccess>) {
+    fn remote_saved_or_env(&self, s: &SavedSettings) -> (Option<DdnsAccess>, Option<TunnelAccess>) {
         match s
             .remote
             .as_ref()
@@ -325,10 +350,70 @@ impl SiteManager {
         }
     }
 
-    /// The DDNS and tunnel settings to start with: the API's saved ones over the start
-    /// settings'. A saved one that no longer reads (a provider gone) is logged and off.
+    /// The start settings' DDNS updater and tunnel taken into the saved settings, once:
+    /// at the first start that has either while none has been saved.
+    /// From then on they are the API's, as if set there: shown, changed and switched off
+    /// there, and a save of another part keeps them (the API's page sends back what it
+    /// read). Before, they ran only while nothing was saved and were kept nowhere: the
+    /// first save of anything else, sent without them, switched them off (lab round
+    /// 2026-12). The tokens go to their private file first, as when set through the API;
+    /// not kept (a write error), they run from the start settings this once, and the next
+    /// start tries again.
+    fn import_remote_once(&self) {
+        let cfg = &self.0.cfg;
+        let (ddns, tunnel) = (
+            cfg.ddns.as_ref().map(DdnsAccess::of),
+            cfg.tunnel.as_ref().map(TunnelAccess::of),
+        );
+        let tokens = RemoteTokens {
+            ddns: ddns.as_ref().and_then(|d| d.token.clone()),
+            tunnel: tunnel.as_ref().and_then(|t| t.token.clone()),
+        };
+        let kept = idn_common::fsutil::write_private(
+            &cfg.data_dir.join(REMOTE_TOKENS),
+            &serde_json::to_vec(&tokens).unwrap_or_default(),
+        )
+        .and_then(|()| {
+            self.update_settings(|s| {
+                if s.remote.is_none() {
+                    s.remote = Some(SavedRemote {
+                        ddns: ddns.clone(),
+                        tunnel: tunnel.clone(),
+                    });
+                }
+            })
+        });
+        idn_open_protocol::log::log(&match kept {
+            Ok(_) => format!(
+                "site manager: remote access: the start settings'{}{} taken into the saved \
+                 settings, once: changed through the API from here on (IDN_DDNS…, \
+                 IDN_TUNNEL… are no longer read for them)",
+                if ddns.is_some() { " DDNS updater" } else { "" },
+                match (ddns.is_some(), tunnel.is_some()) {
+                    (true, true) => " and tunnel",
+                    (false, true) => " tunnel",
+                    _ => "",
+                },
+            ),
+            Err(e) => format!(
+                "site manager: remote access: the start settings' DDNS updater and tunnel \
+                 not taken into the saved settings ({e}): run from the start settings \
+                 this once"
+            ),
+        });
+    }
+
+    /// The DDNS and tunnel settings to start with: the saved ones; none saved yet, the
+    /// start settings', taken into the saved settings first
+    /// ([`import_remote_once`](Self::import_remote_once)). A saved one that no longer reads
+    /// (a provider gone) is logged and off.
     pub(super) fn remote_at_start(&self) -> (Option<ddns::Settings>, Option<tunnel::Settings>) {
-        let s = load_settings(&self.0.cfg.data_dir);
+        let cfg = &self.0.cfg;
+        if self.saved_settings().remote.is_none() && (cfg.ddns.is_some() || cfg.tunnel.is_some())
+        {
+            self.import_remote_once();
+        }
+        let s = self.saved_settings();
         let Some(r) = s.remote.map(|r| r.with_tokens(&self.0.cfg.data_dir)) else {
             return (self.0.cfg.ddns.clone(), self.0.cfg.tunnel.clone());
         };
@@ -362,6 +447,7 @@ impl SiteManager {
         let me = std::sync::Arc::downgrade(&self.0);
         let h = self.0.rt.spawn(crate::link::ddns::run(
             d,
+            self.0.store.clone(),
             self.0.cfg.data_dir.clone(),
             self.0.ddns.clone(),
             move || {

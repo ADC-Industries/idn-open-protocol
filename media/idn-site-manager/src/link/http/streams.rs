@@ -14,9 +14,10 @@ pub(super) async fn machine_stream(
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Operator) {
-        return e;
-    }
+    let c = match require(&app, &h, Role::Operator) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     let class = match q.get("class") {
         None => idn_link::stream::Class::Normal,
         Some(c) => match idn_link::stream::class_in(&serde_json::json!({ "class": c })) {
@@ -24,7 +25,7 @@ pub(super) async fn machine_stream(
             None => return err(StatusCode::BAD_REQUEST, "class: realtime, normal or bulk"),
         },
     };
-    let user = who(&app, &h);
+    let user = c.name;
     let mut st = match app.sm.open_stream_by(&fp, &service, &user, class).await {
         Ok(s) => s,
         Err(e) => return err(stream_refused(&e), e),
@@ -48,12 +49,13 @@ const DISPLAY_HEADERS: &[&str] = &["content-type", "accept", "x-idn-client", "x-
 pub(super) async fn machine_display(
     State(app): State<App>,
     method: axum::http::Method,
+    c: Caller,
     h: HeaderMap,
     Path((fp, path)): Path<(String, String)>,
     uri: axum::http::Uri,
     body: axum::body::Bytes,
 ) -> Response {
-    if let Err(e) = require(&app, &h, Role::Operator) {
+    if let Err(e) = c.need(&app, Role::Operator) {
         return e;
     }
     // A WebSocket can't cross this way (one request, one answer).
@@ -77,7 +79,7 @@ pub(super) async fn machine_display(
         headers,
         peer: request_from().0,
     };
-    let user = who(&app, &h);
+    let user = c.name;
     let mut st = match app
         .sm
         .open_stream_by(&fp, "display.api", &user, idn_link::stream::Class::Normal)

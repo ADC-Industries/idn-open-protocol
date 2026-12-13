@@ -178,13 +178,14 @@ fn filters_key_an_input_wherever_it_shows() {
     // The camera: green, a grey person in the middle.
     let green = Ycc::from_rgb(0, 200, 0);
     let mut f = Frame::solid(W, H, green);
+    let [fy, fcb, fcr] = f.planes_mut();
     for y in H / 4..H * 3 / 4 {
         for x in W / 4..W * 3 / 4 {
-            f.y[y * W + x] = 180;
+            fy[y * W + x] = 180;
         }
         for c in W / 8..W * 3 / 8 {
-            f.cb[y * W / 2 + c] = 128;
-            f.cr[y * W / 2 + c] = 128;
+            fcb[y * W / 2 + c] = 128;
+            fcr[y * W / 2 + c] = 128;
         }
     }
     sw.set_filters(
@@ -324,6 +325,55 @@ fn title_fields_and_timers() {
     assert!(sw.timer("bad:name", TimerAction::Start).is_err());
     sw.timer("start", TimerAction::Remove).unwrap();
     assert!(sw.state()["timers"].as_array().unwrap().is_empty());
+}
+
+/// Score changes sent at the same time each count (bug run 2026-12: each copied the title,
+/// changed the copy and put it back, so two at once lost one).
+#[test]
+fn score_changes_at_the_same_time_all_count() {
+    use idn_switcher::title::Title;
+    const THREADS: usize = 4;
+    const EACH: usize = 10;
+    let sw = Switcher::start(SwitcherConfig {
+        name: "ScoreTest".into(),
+        width: W,
+        height: H,
+        fps: (30, 1),
+        mdns: Some(false),
+        gpu: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let t = sw.add_input("Board", Source::Title).unwrap();
+    sw.set_title(
+        t,
+        Title::from_json(&serde_json::json!({
+            "layers": [{"type": "text", "text": "{home}", "rect": [0, 0.8, 1, 0.2]}],
+            "fields": {"home": 0},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::thread::scope(|s| {
+        for _ in 0..THREADS {
+            s.spawn(|| {
+                for _ in 0..EACH {
+                    sw.add_title_field(t, "home", 1.0).unwrap();
+                }
+            });
+        }
+    });
+    let state = sw.state();
+    let me = state["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == t)
+        .unwrap();
+    assert_eq!(
+        me["source"]["title"]["fields"]["home"],
+        (THREADS * EACH).to_string()
+    );
 }
 
 /// A title's data (§S.20): a CSV file's rows fill `{Column}`, moved on by hand and by

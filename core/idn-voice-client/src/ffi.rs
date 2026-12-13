@@ -79,7 +79,8 @@ unsafe fn text<'a>(s: *const c_char) -> Option<&'a str> {
 /// Starts a client (returns at once; it connects in the background). `config_json`: see
 /// `Config::from_json`. Events go to `callback` (may be null: none). On a configuration
 /// that can't work: null, and the callback is called once, before this returns, with
-/// `{"event": "error", "what": "config", "error": "…"}`.
+/// `{"event": "error", "what": "config", "error": "…"}`; when the client can't start
+/// (its threads): the same with `"what": "start"`.
 ///
 /// # Safety
 /// `config_json` NUL-terminated; `callback` null or a function that may be called from
@@ -107,14 +108,28 @@ pub unsafe extern "C" fn idn_voice_connect(
                 return std::ptr::null_mut();
             }
         };
+        // (Shared: the events get it, and a start that fails still says why.)
+        let cb = cb.map(std::sync::Arc::new);
+        let ev_cb = cb.clone();
         let events = move |e: crate::Event| {
-            if let Some(cb) = &cb {
+            if let Some(cb) = &ev_cb {
                 cb.call(&e.to_json().to_string());
             }
         };
         match Client::connect(cfg, events) {
             Ok(client) => Box::into_raw(Box::new(IdnVoiceClient { client })),
-            Err(_) => std::ptr::null_mut(),
+            Err(e) => {
+                if let Some(cb) = &cb {
+                    let what = if e.kind() == std::io::ErrorKind::InvalidInput {
+                        "config"
+                    } else {
+                        "start"
+                    };
+                    let ev = serde_json::json!({"event": "error", "what": what, "error": e.to_string()});
+                    cb.call(&ev.to_string());
+                }
+                std::ptr::null_mut()
+            }
         }
     }));
     r.unwrap_or(std::ptr::null_mut())

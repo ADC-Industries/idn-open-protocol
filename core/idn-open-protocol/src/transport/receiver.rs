@@ -56,6 +56,8 @@ fn udp_loop(
     generation: Option<Arc<std::sync::atomic::AtomicU64>>,
     // Unicast: the identifiers, renewed with each session (`which`: 0 video, 1 audio).
     live: Option<(crate::quic::server::StreamIds, usize)>,
+    // Unicast: the session's sender (not checked: see where datagrams are read).
+    _sender: Option<Allowed>,
 ) {
     let mut id = id;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(100)));
@@ -89,6 +91,10 @@ fn udp_loop(
                 continue;
             }
         };
+        // (Not held to the session sender's address, as multi-TCP is: a sender with more
+        // than one address sends its datagrams from another than its control connection's
+        // (this was tried, code review 2026-12, and lost every picture between two
+        // addresses of one machine). The session's random identifier is the check.)
         let d = &buf[..n];
         // A new control session: its sequence starts again (§6.5); nothing of the last
         // session's groups may be mixed in (R1-76), nor anything sent with its identifier.
@@ -137,8 +143,16 @@ pub struct UdpUnicast {
 impl UdpUnicast {
     /// Binds the video and audio ports (0 = ephemeral) with fresh random identifiers.
     /// The identifiers are renewed for each session through [`UdpUnicast::ids`] (before
-    /// the generation is counted on).
-    pub fn start(video_port: u16, audio_port: u16, limits: Limits, sink: Sink) -> io::Result<Self> {
+    /// the generation is counted on). Datagrams are taken from any address (`allowed` is
+    /// not checked: a sender with several addresses sends from another than its control
+    /// connection's); the session's random identifiers are the check.
+    pub fn start(
+        video_port: u16,
+        audio_port: u16,
+        limits: Limits,
+        allowed: Allowed,
+        sink: Sink,
+    ) -> io::Result<Self> {
         // The endpoint first: a failure half-way stops the threads already started (R1-75).
         let mut endpoint = Endpoint::new();
         let stop = endpoint.stop.clone();
@@ -161,7 +175,7 @@ impl UdpUnicast {
             let id = if which == 0 { ids.get().0 } else { ids.get().1 };
             adv.push((sock.local_addr()?.port(), id));
             let (sink, stop, session) = (sink.clone(), stop.clone(), generation.clone());
-            let live = (ids.clone(), which);
+            let (live, allowed) = ((ids.clone(), which), allowed.clone());
             endpoint.threads.push(std::thread::spawn(move || {
                 udp_loop(
                     sock,
@@ -175,6 +189,7 @@ impl UdpUnicast {
                     None,
                     Some(session),
                     Some(live),
+                    Some(allowed),
                 )
             }));
         }
@@ -295,6 +310,7 @@ pub fn start_multicast(
                 sink,
                 stop,
                 sealed,
+                None,
                 None,
                 None,
             )
@@ -525,6 +541,7 @@ mod tests {
                     None,
                     Some(g),
                     Some(live),
+                    None,
                 )
             })
         };

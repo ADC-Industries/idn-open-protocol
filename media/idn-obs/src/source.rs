@@ -25,10 +25,6 @@ const ID: &CStr = c"idn_source";
 const ID_GPU: &CStr = c"idn_source_gpu";
 const S_SOURCE: &CStr = c"source";
 const S_ADDRESS: &CStr = c"address";
-const S_PASSPHRASE: &CStr = c"passphrase";
-const S_SERVER: &CStr = c"server";
-const S_TRUST_DIR: &CStr = c"trust_dir";
-const S_USE_NODE: &CStr = c"use_node";
 const S_LOW: &CStr = c"low_bandwidth";
 const S_RECEIVER: &CStr = c"receiver_name";
 /// How OBS times the source's frames. Automatic is buffered for every sender:
@@ -144,11 +140,8 @@ static WATCHING: AtomicBool = AtomicBool::new(false);
 #[derive(Clone, PartialEq, Eq)]
 struct Settings {
     source: String,
-    passphrase: Option<String>,
-    server: Option<String>,
-    trust_dir: Option<String>,
-    /// Encryption and identity from the machine's IDN Node.
-    use_node: bool,
+    /// Encryption, identity and the Discovery Server.
+    net: crate::net_settings::NetSettings,
     low: bool,
     receiver_name: String,
     timing: Timing,
@@ -198,10 +191,7 @@ impl Settings {
             });
             Settings {
                 source: picked,
-                passphrase: setting_opt(settings, S_PASSPHRASE),
-                server: setting_opt(settings, S_SERVER),
-                trust_dir: setting_opt(settings, S_TRUST_DIR),
-                use_node: ffi::obs_data_get_bool(settings, S_USE_NODE.as_ptr()),
+                net: crate::net_settings::read(settings),
                 low: ffi::obs_data_get_bool(settings, S_LOW.as_ptr()),
                 receiver_name,
                 timing: match setting_opt(settings, S_TIMING).as_deref() {

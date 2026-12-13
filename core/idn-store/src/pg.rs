@@ -136,8 +136,7 @@ const PROGRAM: &str = "idn-store";
 /// The note that `sslmode` doesn't apply to a Unix socket has been logged (once a run).
 static SOCKET_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The warning about a database reached over the network unchecked, logged once.
-static UNCHECKED_SAID: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static UNCHECKED_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Where the store is, in Postgres.
 #[derive(Clone)]
@@ -242,8 +241,7 @@ fn schema_chars_ok(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 63
         && !s.starts_with(|c: char| c.is_ascii_digit())
-        && s
-            .bytes()
+        && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         && !s.starts_with("pg_")
 }
@@ -381,7 +379,9 @@ impl Worker {
             ));
         }
         let mut client = if plan != pgtls::Plan::AsAsked {
-            c.ssl_mode(SslMode::Disable).connect(NoTls).map_err(pg_err)?
+            c.ssl_mode(SslMode::Disable)
+                .connect(NoTls)
+                .map_err(pg_err)?
         } else {
             let t = pgtls::Tls::new(tls.mode, tls.ca.as_deref())?;
             c.ssl_mode(t.ssl_mode()).connect(t).map_err(pg_err)?
@@ -431,7 +431,12 @@ impl Worker {
         // the server to end that session, and keeps trying for longer.
         let again = self.backend;
         let start = std::time::Instant::now();
-        let until = start + if again.is_some() { LOCK_WAIT_AGAIN } else { LOCK_WAIT };
+        let until = start
+            + if again.is_some() {
+                LOCK_WAIT_AGAIN
+            } else {
+                LOCK_WAIT
+            };
         let mut pause = LOCK_RETRY;
         let mut longer = idn_common::backoff::Backoff::new(LOCK_RETRY, LOCK_RETRY_MAX);
         longer.next();
@@ -749,7 +754,11 @@ impl Session {
         self.conn.call(move |w| {
             w.run(|c, st| {
                 let (cond, keys) = bounds_sql(&lo, &hi, 2);
-                let s = prep(c, st, &format!("SELECT count(*) FROM kv WHERE tbl = $1{cond}"))?;
+                let s = prep(
+                    c,
+                    st,
+                    &format!("SELECT count(*) FROM kv WHERE tbl = $1{cond}"),
+                )?;
                 let mut p: Vec<&(dyn ToSql + Sync)> = vec![&tbl];
                 for k in &keys {
                     p.push(k);
@@ -798,7 +807,11 @@ impl Session {
     pub(super) fn remove(&self, tbl: &'static str, k: Vec<u8>) -> io::Result<Option<Vec<u8>>> {
         self.conn.call(move |w| {
             w.run(|c, st| {
-                let s = prep(c, st, "DELETE FROM kv WHERE tbl = $1 AND k = $2 RETURNING v")?;
+                let s = prep(
+                    c,
+                    st,
+                    "DELETE FROM kv WHERE tbl = $1 AND k = $2 RETURNING v",
+                )?;
                 c.query_opt(&s, &[&tbl, &k])?
                     .map(|r| r.try_get::<_, Vec<u8>>(0))
                     .transpose()
@@ -913,11 +926,27 @@ impl Drop for ReadingMark {
     }
 }
 
+/// The `meta` rows that are notes ([`Pg::notes`]): this, then the note's own key.
+const NOTE: &str = "note.";
+
+/// What a store opened beside its program refuses ([`Pg::open_beside`]).
+fn refused_beside() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "store: opened beside its program: reads and notes only",
+    )
+}
+
 /// The store's connections.
 pub(crate) struct Pg {
     id: usize,
     cfg: Arc<PgConfig>,
+    /// The writer; opened beside the program ([`Pg::open_beside`]), a connection for the
+    /// notes only, which takes no lock.
     writer: Mutex<Conn>,
+    /// Opened beside the program that owns the schema: every write, the files and the
+    /// restore mark refused.
+    beside: bool,
     readers: Mutex<Vec<Conn>>,
     reader_free: Condvar,
     /// The reader for reads inside a write: only the thread holding the writer uses it,
@@ -947,7 +976,71 @@ impl Pg {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             cfg,
             writer: Mutex::new(writer),
+            beside: false,
             readers: Mutex::new(readers),
+            reader_free: Condvar::new(),
+            in_write,
+            files_seen: Mutex::new(HashMap::new()),
+            files_cap: crate::files::MAX_FILE.into(),
+        })
+    }
+
+    /// The store opened beside the program that owns the schema, running or not (that
+    /// program's own command line): one reader and one connection for the notes, neither
+    /// taking the schema's lock, so the program's start and its writes go on as if it
+    /// weren't there. Reads and the notes only; every write, the files and the restore
+    /// mark are refused. The schema must have the store's tables at this build's version
+    /// (nothing is made here).
+    pub(crate) fn open_beside(cfg: &PgConfig) -> io::Result<Pg> {
+        let cfg = Arc::new(cfg.clone());
+        let notes = Conn::spawn(cfg.clone(), false, 0)?;
+        let schema = cfg.schema.clone();
+        let have: Option<i64> = notes.call(move |w| {
+            w.ensure()?;
+            w.run(move |c, _| {
+                let has_meta: bool = c
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM information_schema.tables \
+                         WHERE table_schema = $1 AND table_name = 'meta')",
+                        &[&schema],
+                    )?
+                    .try_get(0)?;
+                if !has_meta {
+                    return Ok(None);
+                }
+                let v: Option<String> = c
+                    .query_opt("SELECT value FROM meta WHERE key = 'schema_version'", &[])?
+                    .map(|r| r.try_get(0))
+                    .transpose()?;
+                Ok(Some(v.and_then(|v| v.trim().parse().ok()).unwrap_or(0)))
+            })
+        })?;
+        // (Not made yet: `NotFound`, so the program's command line can tell it from a
+        // database it can't reach.)
+        if have.is_none_or(|v| v == 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "database: the schema {:?} has no store tables yet: start {} once first",
+                    cfg.schema, cfg.program
+                ),
+            ));
+        }
+        if have != Some(SCHEMA_VERSION) {
+            return Err(idn_common::err::other(format!(
+                "database: the schema {:?} is not this {}'s version ({SCHEMA_VERSION})",
+                cfg.schema, cfg.program
+            )));
+        }
+        let reader = Conn::spawn(cfg.clone(), false, 1)?;
+        reader.call(|w| w.ensure())?;
+        let in_write = Conn::spawn(cfg.clone(), false, READERS)?;
+        Ok(Pg {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            cfg,
+            writer: Mutex::new(notes),
+            beside: true,
+            readers: Mutex::new(vec![reader]),
             reader_free: Condvar::new(),
             in_write,
             files_seen: Mutex::new(HashMap::new()),
@@ -1015,6 +1108,9 @@ impl Pg {
     }
 
     pub(super) fn write<T>(&self, f: impl FnOnce(&Session) -> io::Result<T>) -> io::Result<T> {
+        if self.beside {
+            return Err(refused_beside());
+        }
         let conn = self.writer.lock_ok();
         conn.call(|w| w.begin(true))?;
         WRITING.with(|w| w.borrow_mut().push(self.id));
@@ -1035,6 +1131,18 @@ impl Pg {
         &self,
         f: impl FnOnce(&mut Client) -> Result<R, postgres::Error> + Send + 'static,
     ) -> io::Result<R> {
+        if self.beside {
+            return Err(refused_beside());
+        }
+        self.on_own(f)
+    }
+
+    /// [`on_writer`](Self::on_writer), or opened beside the program, on the connection
+    /// for the notes: for the notes alone.
+    fn on_own<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Client) -> Result<R, postgres::Error> + Send + 'static,
+    ) -> io::Result<R> {
         let conn = self.writer.lock_ok();
         conn.call(move |w| {
             w.ensure()?;
@@ -1042,11 +1150,57 @@ impl Pg {
         })
     }
 
+    /// The notes whose keys start with `prefix` (each key without [`NOTE`]), in the
+    /// order of their keys.
+    pub(super) fn notes(&self, prefix: &str) -> io::Result<Vec<(String, String)>> {
+        let p = format!("{NOTE}{prefix}");
+        let rows = self.on_own(move |c| {
+            c.query(
+                "SELECT key, value FROM meta WHERE starts_with(key, $1) ORDER BY key",
+                &[&p],
+            )?
+            .iter()
+            .map(|r| Ok((r.try_get::<_, String>(0)?, r.try_get::<_, String>(1)?)))
+            .collect::<Result<Vec<(String, String)>, postgres::Error>>()
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(k, v)| Some((k.strip_prefix(NOTE)?.to_owned(), v)))
+            .collect())
+    }
+
+    /// Sets the note `key` to `value`.
+    pub(super) fn set_note(&self, key: &str, value: &str) -> io::Result<()> {
+        let (key, value) = (format!("{NOTE}{key}"), value.to_owned());
+        self.on_own(move |c| {
+            c.execute(
+                "INSERT INTO meta (key, value) VALUES ($1, $2) \
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                &[&key, &value],
+            )
+            .map(drop)
+        })
+    }
+
+    /// Takes the note `key` away if it is still `value`; whether it was.
+    pub(super) fn take_note(&self, key: &str, value: &str) -> io::Result<bool> {
+        let (key, value) = (format!("{NOTE}{key}"), value.to_owned());
+        self.on_own(move |c| {
+            c.execute(
+                "DELETE FROM meta WHERE key = $1 AND value = $2",
+                &[&key, &value],
+            )
+            .map(|n| n > 0)
+        })
+    }
+
     pub(super) fn meta_get(&self, key: &str) -> io::Result<Option<String>> {
         let key = key.to_owned();
         self.on_writer(move |c| {
-            Ok(c.query_opt("SELECT value FROM meta WHERE key = $1", &[&key])?
-                .map(|r| r.get::<_, String>(0)))
+            Ok(
+                c.query_opt("SELECT value FROM meta WHERE key = $1", &[&key])?
+                    .map(|r| r.get::<_, String>(0)),
+            )
         })
     }
 
@@ -1064,14 +1218,18 @@ impl Pg {
 
     pub(super) fn restored(&self) -> io::Result<bool> {
         self.on_writer(|c| {
-            Ok(c
-                .query_opt("SELECT 1 FROM meta WHERE key = 'restored'", &[])?
-                .is_some())
+            Ok(
+                c.query_opt("SELECT 1 FROM meta WHERE key = 'restored'", &[])?
+                    .is_some(),
+            )
         })
     }
 
     pub(super) fn clear_restored(&self) -> io::Result<()> {
-        self.on_writer(|c| c.execute("DELETE FROM meta WHERE key = 'restored'", &[]).map(drop))
+        self.on_writer(|c| {
+            c.execute("DELETE FROM meta WHERE key = 'restored'", &[])
+                .map(drop)
+        })
     }
 }
 

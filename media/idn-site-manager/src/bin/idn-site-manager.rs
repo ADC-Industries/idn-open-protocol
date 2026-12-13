@@ -10,8 +10,8 @@
 //!
 //! Each setting comes from the command line (`--http-port`, `--quic-port`), else the
 //! environment, else `<folder>/settings.env` (`KEY=value` lines: a service's settings
-//! where it has no environment, as on Windows), else its default; below them are the
-//! files the API writes (`mqtt.json`, `settings.json`). The start line says where each
+//! where it has no environment, as on Windows), else its default; below them is what the
+//! API saved (`mqtt.json`, the link's settings in the site's store). The start line says where each
 //! came from (`idn_site_manager::config`, §SM.2.6).
 //!
 //! The link component is configured by these variables:
@@ -62,14 +62,37 @@
 //!
 //! - `healthcheck`: 0 if `/healthz` answers on `IDN_HTTP` (Docker's HEALTHCHECK: the image
 //!   has no curl).
-//! - `backup FILE` and `restore FILE [--replace]` (idn-site-manager.md §SM.8): the folder in one
+//! - `backup FILE` and `restore FILE [--replace] [--keep-api-keys] [--keep-login-tokens]` (idn-site-manager.md §SM.8): the folder in one
 //!   file, locked with a passphrase (`IDN_BACKUP_PASSPHRASE`, else asked). A restore goes
 //!   into an empty folder (`--replace` over one).
-//! - `restore-snapshot DIR [--replace]`: a sidecar's snapshot back into `IDN_DATA`
+//! - `restore-snapshot DIR [--replace] [--keep-api-keys] [--keep-login-tokens]`: a sidecar's snapshot back into `IDN_DATA`
 //!   (idn-site-manager-sidecar.md). With tenants, one tenant at a time, its folder as
 //!   `IDN_DATA`; `backup` and `restore` too.
-//! - `admin-password`: the site password (the administrator's) from `IDN_SITE_PASSWORD`,
-//!   else the first line typed.
+//! - `admin-password [--keep-tokens | --remove-tokens | --revoke-tokens ID,ID…]`: the site
+//!   password (the administrator's) from `IDN_SITE_PASSWORD`, else the first line typed.
+//!   The administrator's tokens are kept unless `--remove-tokens` (a person at a terminal
+//!   is asked: keep, remove, or advanced: their live tokens listed, numbered, to choose
+//!   which to revoke). `--revoke-tokens` revokes the administrator's tokens named, the rest
+//!   kept; it and the advanced choice need the Site Manager stopped, and the tokens are
+//!   revoked at its next start. A running Site Manager (with its panel or not, a sidecar
+//!   or tenant too) follows a reset within 5 seconds, else its next start does. With the
+//!   state in Postgres (`IDN_STORE`) the password and the choice go into the database too
+//!   (a note the Site Manager takes at its start, or running within 5 seconds), and the
+//!   advanced choice works while it runs. A flag not understood: the usage, nothing done.
+//! - `tokens [--user NAME]`: the live login tokens (not expired, withdrawn or revoked) of
+//!   every user, or of one: id, user, issued, expires, engine, machine, scope
+//!   (idn-site-manager.md §SM.3.5).
+//! - `revoke-token ID [ID…]`: those login tokens revoked, each on its own (ids from
+//!   `tokens`; an id not in the record, or expired, is refused and nothing is written).
+//!   Marked in the folder, revoked at the next start before anything is served; every
+//!   machine refuses them from then on. With the built-in database (`site.redb`), `tokens`
+//!   and `revoke-token` need the Site Manager stopped; with the state in Postgres
+//!   (`IDN_STORE`, `IDN_STORE_SCHEMA`) they connect to its database as it does, running or
+//!   not, and the marks are notes there: revoked at its next start, or by a running one
+//!   within 5 seconds (a sidecar or tenant too). With tenants, one tenant at a time, its
+//!   folder as `IDN_DATA` (its schema as `IDN_STORE_SCHEMA`). Run as root, the marks
+//!   written in the folder are given the folder's owner (the service's), as `restore`
+//!   gives the files it puts back.
 //! - `service` (Windows): as the service.
 
 use idn_common::switches;
@@ -81,6 +104,159 @@ use std::process::ExitCode;
 
 /// The program's name, in its lines, its JSON log lines and its Windows service.
 const NAME: &str = "idn-site-manager";
+
+/// What a password reset does with the administrator's login tokens.
+enum TokensChoice {
+    /// All kept.
+    Keep,
+    /// All withdrawn.
+    Remove,
+    /// These revoked (at the next start), the rest kept.
+    Revoke(Vec<idn_site_manager::IssuedToken>),
+}
+
+/// When login tokens marked at the command line are revoked.
+fn revoked_when() -> &'static str {
+    if idn_store::Backend::env_is_postgres() {
+        "by the running Site Manager within 5 seconds, else at its next start"
+    } else {
+        "at the Site Manager's next start"
+    }
+}
+
+/// One line typed at the terminal (empty when none can be read).
+fn typed_line() -> String {
+    use std::io::{BufRead as _, Write as _};
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    line.trim().to_owned()
+}
+
+/// What a password reset by a person at a terminal does with the administrator's tokens:
+/// asked, and keeping them is the answer when they just press Enter, or when nobody can be
+/// asked. "Advanced" lists their live tokens in the stopped Site Manager's folder `data`,
+/// numbered, and asks which to revoke (none: all kept). `Err`: the tokens can't be listed
+/// (the Site Manager running on its built-in database, or a Postgres store that can't be
+/// reached), or a number that isn't one listed; nothing is written then.
+fn tokens_choice_asked(data: &std::path::Path) -> std::io::Result<TokensChoice> {
+    use std::io::IsTerminal as _;
+    if !std::io::stdin().is_terminal() {
+        return Ok(TokensChoice::Keep);
+    }
+    print!(
+        "The administrator's login tokens: keep them, remove them (everything signed in \
+         as the administrator signs in again), or advanced (choose which to revoke)? \
+         [K/r/a] "
+    );
+    match typed_line().to_ascii_lowercase().as_str() {
+        "r" | "remove" => return Ok(TokensChoice::Remove),
+        "a" | "advanced" => {}
+        _ => return Ok(TokensChoice::Keep),
+    }
+    let live = idn_site_manager::live_tokens_stopped(data, Some(idn_site_manager::users::ADMIN))?;
+    if live.is_empty() {
+        println!("The administrator has no live login tokens: nothing to revoke.");
+        return Ok(TokensChoice::Keep);
+    }
+    println!("The administrator's live login tokens:");
+    for l in idn_site_manager::token_lines(&live, true) {
+        println!("{l}");
+    }
+    print!("Revoke which? Numbers, separated by commas or spaces (Enter: none) ");
+    let line = typed_line();
+    let mut picks: Vec<idn_site_manager::IssuedToken> = Vec::new();
+    for n in line
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|n| !n.is_empty())
+    {
+        let t = n
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| live.get(i))
+            .ok_or_else(|| {
+                idn_common::err::invalid_input(format!(
+                    "{n:?}: not a number listed (1 to {}); nothing changed",
+                    live.len()
+                ))
+            })?;
+        if !picks.iter().any(|p| p.jti == t.jti) {
+            picks.push(t.clone());
+        }
+    }
+    Ok(if picks.is_empty() {
+        TokensChoice::Keep
+    } else {
+        TokensChoice::Revoke(picks)
+    })
+}
+
+/// `admin-password`'s flags: `--keep-tokens`, `--remove-tokens`, `--revoke-tokens
+/// ID,ID…` (or `--revoke-tokens=ID,ID…`). `None` for anything else, and for
+/// `--revoke-tokens` without its ids (the command's usage is said).
+fn admin_password_flags(rest: &[String]) -> Option<(bool, bool, Option<Vec<String>>)> {
+    let (mut keep, mut remove, mut revoke) = (false, false, None::<Vec<String>>);
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].as_str();
+        let ids = if a == "--keep-tokens" {
+            keep = true;
+            None
+        } else if a == "--remove-tokens" {
+            remove = true;
+            None
+        } else if a == "--revoke-tokens" {
+            i += 1;
+            Some(rest.get(i)?.as_str())
+        } else if let Some(v) = a.strip_prefix("--revoke-tokens=") {
+            Some(v)
+        } else {
+            return None;
+        };
+        if let Some(ids) = ids {
+            revoke.get_or_insert_with(Vec::new).extend(
+                ids.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+        i += 1;
+    }
+    Some((keep, remove, revoke))
+}
+
+/// `restore`'s and `restore-snapshot`'s flags.
+const RESTORE_FLAGS: &[&str] = &["--replace", "--keep-api-keys", "--keep-login-tokens"];
+
+/// `backup`'s flags: none.
+const NO_FLAGS: &[&str] = &[];
+
+/// A folder command's arguments (`backup FILE`, `restore FILE …`, `restore-snapshot DIR
+/// …`): its one path (not a flag), then only flags among `allowed`. `None` for anything
+/// else (a path missing, a flag not understood: a typo isn't taken for no flag).
+fn path_and_flags<'a>(rest: &'a [String], allowed: &[&str]) -> Option<(&'a str, Vec<&'a str>)> {
+    let (path, flags) = rest.split_first()?;
+    if path.is_empty() || path.starts_with("--") {
+        return None;
+    }
+    let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+    flags
+        .iter()
+        .all(|f| allowed.contains(f))
+        .then_some((path.as_str(), flags))
+}
+
+/// Token ids as given on the command line: each argument, split at commas.
+fn token_ids(args: &[String]) -> Vec<String> {
+    args.iter()
+        .flat_map(|a| a.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
 
 /// The folder: `IDN_DATA`, else the service's.
 fn data_dir() -> std::path::PathBuf {
@@ -170,9 +346,25 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             };
         }
-        [cmd, file, rest @ ..] if cmd == "backup" || cmd == "restore" => {
-            let replace = rest.iter().any(|a| a == "--replace");
-            return match backup_or_restore(cmd == "backup", file, replace) {
+        // A folder command's path and flags, or its usage: never a Site Manager started
+        // in its place (bug run 2026-12b B7).
+        [cmd, rest @ ..] if cmd == "backup" || cmd == "restore" => {
+            let (usage, allowed) = if cmd == "backup" {
+                ("backup FILE", NO_FLAGS)
+            } else {
+                (
+                    "restore FILE [--replace] [--keep-api-keys] [--keep-login-tokens]",
+                    RESTORE_FLAGS,
+                )
+            };
+            let Some((file, flags)) = path_and_flags(rest, allowed) else {
+                eprintln!("{NAME}: {usage}");
+                return ExitCode::FAILURE;
+            };
+            let replace = flags.contains(&"--replace");
+            let keep_keys = flags.contains(&"--keep-api-keys");
+            let keep_logins = flags.contains(&"--keep-login-tokens");
+            return match backup_or_restore(cmd == "backup", file, replace, keep_keys, keep_logins) {
                 Ok(m) => {
                     println!("{m}");
                     ExitCode::SUCCESS
@@ -185,7 +377,31 @@ fn main() -> ExitCode {
         }
         // The site password (the administrator's), once (an installer's step): from
         // IDN_SITE_PASSWORD, else the first line typed.
-        [cmd] if cmd == "admin-password" => {
+        // A flag not understood, or one without its value: the usage, never a Site Manager
+        // started in its place (bug run 2026-12b B7).
+        [cmd, rest @ ..] if cmd == "admin-password" => {
+            let Some((keep, remove, revoke)) = admin_password_flags(rest) else {
+                eprintln!(
+                    "{NAME}: admin-password [--keep-tokens | --remove-tokens | \
+                     --revoke-tokens ID,ID…]"
+                );
+                return ExitCode::FAILURE;
+            };
+            if revoke.as_ref().is_some_and(Vec::is_empty) {
+                eprintln!("{NAME}: --revoke-tokens ID,ID… (the ids `tokens --user admin` lists)");
+                return ExitCode::FAILURE;
+            }
+            if keep && remove {
+                eprintln!("{NAME}: --keep-tokens or --remove-tokens, not both");
+                return ExitCode::FAILURE;
+            }
+            if remove && revoke.is_some() {
+                eprintln!(
+                    "{NAME}: --revoke-tokens or --remove-tokens, not both (--remove-tokens \
+                     withdraws them all)"
+                );
+                return ExitCode::FAILURE;
+            }
             let pw = idn_site_manager::env_site_password()
                 .or_else(|| {
                     let mut l = String::new();
@@ -194,11 +410,55 @@ fn main() -> ExitCode {
                 })
                 .unwrap_or_default();
             let data = data_dir();
-            let r = std::fs::create_dir_all(&data)
-                .and_then(|_| idn_site_manager::set_password(&data, &pw));
+            // The administrator's tokens: kept unless asked otherwise;
+            // the ones named or chosen revoked, each checked before anything is written.
+            let choice = if remove {
+                Ok(TokensChoice::Remove)
+            } else if let Some(ids) = &revoke {
+                idn_site_manager::chosen_tokens(&data, ids, Some(idn_site_manager::users::ADMIN))
+                    .map(TokensChoice::Revoke)
+            } else if keep {
+                Ok(TokensChoice::Keep)
+            } else {
+                tokens_choice_asked(&data)
+            };
+            let choice = match choice {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("{NAME}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let r = std::fs::create_dir_all(&data).and_then(|_| match &choice {
+                TokensChoice::Keep => idn_site_manager::set_password_choosing(&data, &pw, true),
+                TokensChoice::Remove => idn_site_manager::set_password_choosing(&data, &pw, false),
+                TokensChoice::Revoke(picks) => {
+                    idn_site_manager::set_password_revoking(&data, &pw, picks)
+                }
+            });
             return match r {
                 Ok(()) => {
-                    println!("the administrator password is set");
+                    println!(
+                        "the administrator password is set; the administrator's tokens are {}",
+                        match &choice {
+                            TokensChoice::Keep => "kept".to_owned(),
+                            TokensChoice::Remove => {
+                                "withdrawn (by the running Site Manager within 5 seconds, else \
+                                 at its next start)"
+                                    .to_owned()
+                            }
+                            TokensChoice::Revoke(picks) => format!(
+                                "kept but {} revoked {} ({})",
+                                picks.len(),
+                                revoked_when(),
+                                picks
+                                    .iter()
+                                    .map(|t| t.jti.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        }
+                    );
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -207,18 +467,110 @@ fn main() -> ExitCode {
                 }
             };
         }
-        [cmd, dir, rest @ ..] if cmd == "restore-snapshot" => {
-            let replace = rest.iter().any(|a| a == "--replace");
+        // The live login tokens (§SM.3.5), of every user or of one; the Site Manager
+        // stopped, or its state in Postgres.
+        [cmd, rest @ ..] if cmd == "tokens" => {
+            let user = match rest {
+                [] => None,
+                [flag, name] if flag == "--user" => Some(name.as_str()),
+                [flag] if flag.starts_with("--user=") => Some(flag.trim_start_matches("--user=")),
+                _ => {
+                    eprintln!("{NAME}: tokens [--user NAME]");
+                    return ExitCode::FAILURE;
+                }
+            };
+            return match idn_site_manager::live_tokens_stopped(&data_dir(), user) {
+                Ok(live) if live.is_empty() => {
+                    println!(
+                        "no live login tokens{}",
+                        user.map(|u| format!(" of {u}")).unwrap_or_default()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Ok(live) => {
+                    for l in idn_site_manager::token_lines(&live, false) {
+                        println!("{l}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    fatal(&e.to_string());
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        // Login tokens revoked one by one (§SM.3.5): marked now, revoked at the next start
+        // (the Site Manager stopped), or in Postgres by a running one too.
+        [cmd, ids @ ..] if cmd == "revoke-token" => {
+            let ids = token_ids(ids);
+            if ids.is_empty() {
+                eprintln!("{NAME}: revoke-token ID [ID…] (the ids `tokens` lists)");
+                return ExitCode::FAILURE;
+            }
+            return match idn_site_manager::revoke_tokens_stopped(&data_dir(), &ids, None) {
+                Ok(picks) => {
+                    for l in idn_site_manager::token_lines(&picks, false) {
+                        println!("{l}");
+                    }
+                    println!(
+                        "{} login token(s) marked: revoked {}, before anything is served \
+                         (every machine refuses them from then on)",
+                        picks.len(),
+                        revoked_when()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    fatal(&e.to_string());
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        [cmd, rest @ ..] if cmd == "restore-snapshot" => {
+            let Some((dir, flags)) = path_and_flags(rest, RESTORE_FLAGS) else {
+                eprintln!(
+                    "{NAME}: restore-snapshot DIR [--replace] [--keep-api-keys] \
+                     [--keep-login-tokens]"
+                );
+                return ExitCode::FAILURE;
+            };
+            let replace = flags.contains(&"--replace");
+            let keep_keys = flags.contains(&"--keep-api-keys");
+            let keep_logins = flags.contains(&"--keep-login-tokens");
             let data = data_dir();
             return match folder_commands_only_on_redb("restore-snapshot").and_then(|()| {
-                idn_site_manager::link::server::sidecar::restore_snapshot(
+                let keep_keys = idn_site_manager::keep_api_keys_asked(keep_keys);
+                let keep_logins = idn_site_manager::keep_login_tokens_asked(keep_logins);
+                let n = idn_site_manager::link::server::sidecar::restore_snapshot(
                     std::path::Path::new(dir),
                     &data,
                     replace,
-                )
+                )?;
+                let off = if keep_keys {
+                    0
+                } else {
+                    idn_site_manager::switch_off_api_keys(&data)?
+                };
+                if !keep_logins {
+                    idn_site_manager::mark_logins_off(&data)?;
+                }
+                // Restored by root into a service's folder: the files (the marks too)
+                // belong to the folder's owner, so the service can open them, as `restore`
+                // gives them (bug run 2026-12b B3).
+                #[cfg(unix)]
+                same_owner_as_dir(&data)?;
+                Ok((n, off, !keep_logins))
             }) {
-                Ok(n) => {
+                Ok((n, off, logins_off)) => {
                     println!("restored {n} files of {dir} into {}", data.display());
+                    if logins_off {
+                        println!(
+                            "its login tokens are switched off at the next start (people sign in again)"
+                        );
+                    }
+                    if off > 0 {
+                        println!("its {off} API keys switched off (make new ones)");
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -357,8 +709,11 @@ async fn link_only(stop: Option<tokio::sync::oneshot::Receiver<()>>) -> std::io:
     // A password refused (too short) is said, not a reason to stop, as the full Site
     // Manager: a container would only start again and again.
     if let Some(pw) = idn_site_manager::env_site_password() {
+        let replaced = idn_site_manager::users::replaces_another(sm.data_dir(), &pw);
         match sm.set_admin_password(&pw) {
-            Ok(()) => idn_open_protocol::log::log("site password set"),
+            Ok(()) => idn_open_protocol::log::log(
+                idn_site_manager::users::env_password_set_line(replaced),
+            ),
             Err(e) => idn_open_protocol::log::log(&format!("site password not taken: {e}")),
         }
     }
@@ -443,7 +798,7 @@ fn healthy() -> bool {
     };
     let url = format!("http://{}/healthz", SocketAddr::new(ip, a.port()));
     matches!(
-        idn_open_protocol::web::httpc::request("GET", &url, &[], None, false, WAIT),
+        idn_web::httpc::request("GET", &url, &[], None, false, WAIT),
         Ok((200, _))
     )
 }
@@ -464,7 +819,13 @@ fn folder_commands_only_on_redb(cmd: &str) -> std::io::Result<()> {
 
 /// `backup FILE` / `restore FILE` (idn-site-manager.md §SM.8), with the server stopped: the
 /// Site Manager's folder, as the console's `backup` and `--restore` make and take it.
-fn backup_or_restore(backup: bool, file: &str, replace: bool) -> std::io::Result<String> {
+fn backup_or_restore(
+    backup: bool,
+    file: &str,
+    replace: bool,
+    keep_keys: bool,
+    keep_logins: bool,
+) -> std::io::Result<String> {
     folder_commands_only_on_redb(if backup { "backup" } else { "restore" })?;
     let data = data_dir();
     let pass = switches::secret_or_ask(
@@ -493,10 +854,23 @@ fn backup_or_restore(backup: bool, file: &str, replace: bool) -> std::io::Result
                 m.kind
             )));
         }
+        // Asked before anything is written: the backup's API keys are switched off unless
+        // the person keeps them (§SM.8).
+        let keep_keys = idn_site_manager::keep_api_keys_asked(keep_keys);
+        let keep_logins = idn_site_manager::keep_login_tokens_asked(keep_logins);
         idn_open_protocol::backup::restore(&files, &data, replace)?;
         // A new stream id and the tokens unused at the backup's moment voided, as after a
         // snapshot's restore (idn-site-manager-sidecar.md).
         let voided = idn_site_manager::link::server::sidecar::renew_after_restore(&data)?;
+        let keys_off = if keep_keys {
+            0
+        } else {
+            idn_site_manager::switch_off_api_keys(&data)?
+        };
+        // Every person's tokens too, at the next start (it needs the site authority).
+        if !keep_logins {
+            idn_site_manager::mark_logins_off(&data)?;
+        }
         // Restored by root into a service's folder: the files belong to the folder's
         // owner, so the service can open them.
         #[cfg(unix)]
@@ -511,7 +885,15 @@ fn backup_or_restore(backup: bool, file: &str, replace: bool) -> std::io::Result
             } else {
                 String::new()
             }
-        ))
+        ) + &if keys_off > 0 {
+            format!("; its {keys_off} API keys switched off (make new ones)")
+        } else {
+            String::new()
+        } + if keep_logins {
+            ""
+        } else {
+            "; its login tokens are switched off at the next start (people sign in again)"
+        })
     }
 }
 
@@ -545,10 +927,10 @@ fn same_owner_as_dir(dir: &std::path::Path) -> std::io::Result<()> {
 /// each.
 mod tenants {
     use super::*;
-    use idn_open_protocol::web::TrustedProxies;
     use idn_site_manager::link::kept_api_key;
     use idn_site_manager::link::private_volume;
     use idn_site_manager::link::tenants::{TenantOptions, Tenants, normal_host};
+    use idn_web::TrustedProxies;
     use std::collections::BTreeSet;
     use std::io;
     use std::net::IpAddr;

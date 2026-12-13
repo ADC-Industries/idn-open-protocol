@@ -49,7 +49,7 @@ pub(crate) fn changes_socket(ip: Ipv4Addr) -> std::io::Result<UdpSocket> {
 }
 
 /// A device's channel-change notification on the notification port (idn-aoip-device.md §4.7:
-/// protocol 0xFFFF, a 32-byte header, its length right, type `07 xx 01 02`; lab 522(b):
+/// protocol 0xFFFF, a 32-byte header, its length right, type `07 xx 01 02`; a lab check:
 /// devices send the change in this form, not the ARC one). Only that type: board,
 /// product, network and clock status go to the same port whenever a controller asks
 /// (bug run I3-7: a controller polling the clock had every device read every second).

@@ -140,6 +140,23 @@ pub fn wrap_with_peer(
         .peer_certificates()
         .and_then(|c| c.first())
         .map(|c| c.as_ref().to_vec());
+    // What the peer sent right after its last handshake flight may have come in the same
+    // read, decrypted by rustls already: handed on first, or it waited for the peer's next
+    // bytes (bug run 2026-12). `Ok(0)`: its close_notify came too.
+    let (mut early, mut early_closed) = (Vec::new(), false);
+    {
+        let mut tmp = [0u8; 16 * 1024];
+        loop {
+            match conn.reader().read(&mut tmp) {
+                Ok(0) => {
+                    early_closed = true;
+                    break;
+                }
+                Ok(k) => early.extend_from_slice(&tmp[..k]),
+                Err(_) => break, // WouldBlock: nothing more for now
+            }
+        }
+    }
     // A connected loopback pair: `app` goes back to the caller, `pipe` is ours.
     let (app, pipe) = loopback_pair()?;
     let _ = app.set_nodelay(true);
@@ -155,6 +172,10 @@ pub fn wrap_with_peer(
             pipe.try_clone()?,
         );
         std::thread::spawn(move || {
+            if (!early.is_empty() && pipe_w.write_all(&early).is_err()) || early_closed {
+                let _ = pipe_w.shutdown(Shutdown::Both);
+                return;
+            }
             let mut buf = vec![0u8; 64 * 1024];
             let mut plain = Vec::with_capacity(64 * 1024);
             let mut out = Vec::new();

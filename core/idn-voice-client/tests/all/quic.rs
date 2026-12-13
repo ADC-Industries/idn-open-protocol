@@ -193,7 +193,7 @@ async fn serve(
                "handset": {"id": "h1", "name": "Truck 9"}, "driver": null},
         "channels": [{"id": 3, "name": "Crew", "jitter_start_ms": 60, "jitter_max_ms": 2000}],
         "joined": [{"channel": 3, "may_talk": true}],
-        "link": {"ping_s": 1, "idle_timeout_s": 30, "resume_s": 120,
+        "link": {"ping_s": 2, "idle_timeout_s": 30, "resume_s": 120,
                  "jitter_start_ms": 60, "jitter_max_ms": 2000, "quic": quic,
                  "link_connect_ms": 2000, "link_retry_s": 60, "link_keepalive_ms": 5000},
         "resume": "fake-token",
@@ -317,7 +317,7 @@ fn a_path_that_dies_without_a_word_is_left_in_seconds_not_at_the_idle_timeout() 
     ev.wait("connected", 0, S5, |e| {
         matches!(e, Event::Connected(Transport::Quic))
     });
-    // The fake's hello: ping_s 1, link_connect_ms 2000, idle 30 s (QUIC's own timeout too).
+    // The fake's hello: ping_s 2, link_connect_ms 2000, idle 30 s (QUIC's own timeout too).
     let n = ev.all().len();
     f.mute.store(true, Ordering::SeqCst);
     let t0 = std::time::Instant::now();

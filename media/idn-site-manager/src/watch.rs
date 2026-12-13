@@ -6,7 +6,7 @@
 
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::discovery::{Device, DeviceKind, Monitor};
-use idn_open_protocol::trust::{Authority, NodeReport};
+use idn_authority::{Authority, NodeReport};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -50,8 +50,9 @@ struct WatchState {
     unlocked_since: BTreeMap<String, Instant>,
     /// What was alerted as wrong and not yet as right: key → (fingerprint, text).
     alerted: Conditions,
-    /// The roll-up's problems last round (idn-site-manager.md §SM.7.4), as `fingerprint/problem`.
-    attention: std::collections::BTreeSet<String>,
+    /// The roll-up's problems last round (idn-site-manager.md §SM.7.4), as
+    /// `fingerprint/problem`, with the machine's name and since when: its ending says both.
+    attention: BTreeMap<String, (Value, Instant)>,
     /// The machines' typed events already put on the push channel: the newest one's time,
     /// and those of that second; and whether the alerts were read once (those kept before
     /// the start aren't pushed).
@@ -189,6 +190,31 @@ impl Watch {
                 st.alerted.remove(&k);
             }
         }
+        // Nor has a stream not measured now: held while its receiver is still listed (its
+        // counters still, too few pictures), let go quietly once it has left the channel
+        // (its machine off). Only one measured below the line is right again (bug run
+        // 2026-12: a lossy stream whose machine went off was told "right again").
+        let streams: Vec<(String, (String, String))> = st
+            .alerted
+            .iter()
+            .filter(|(k, (fp, _))| fp.is_empty() && k.starts_with("stream/"))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, v) in streams {
+            let name = &k["stream/".len()..];
+            let receiver = devices
+                .iter()
+                .find(|d| d.kind == DeviceKind::Receiver && d.name == name);
+            match receiver {
+                None => {
+                    st.alerted.remove(&k);
+                }
+                Some(d) if st.samples.get(&d.id).and_then(loss_share).is_none() => {
+                    now_wrong.entry(k).or_insert(v);
+                }
+                Some(_) => {}
+            }
+        }
         // Started: alerted as warnings; ended: as ok, with what it was. Each also a typed
         // event (§N.41) on the push channel (the alert is its log line).
         for (k, (fp, text)) in &now_wrong {
@@ -221,7 +247,12 @@ impl Watch {
     }
 
     /// The roll-up's problems starting and ending (idn-site-manager.md §SM.7.4) as typed events, but the
-    /// clock's (the conditions above say it) and the Node's own (its Node sent them).
+    /// clock's (the conditions above say it), the Node's own (its Node sent them) and
+    /// `offline`: a machine's going and coming back are its `offline` / `online` events,
+    /// the link's for a machine with a link record, else the trust connection's
+    /// (`crate::mqtt_site`). Told here too, one outage was two offline events ("Lobby:
+    /// offline", "Lobby isn't reporting…") and an online one with an "over" (lab round
+    /// 2026-12); the problem stays in the roll-up, for the status.
     fn attention_events(&self, st: &mut WatchState, a: &Authority, reports: &[NodeReport]) {
         if self.started.elapsed() < SETTLE {
             return;
@@ -233,30 +264,30 @@ impl Watch {
             &crate::attention::own_version(),
             &Value::Null,
         );
-        let mut now = std::collections::BTreeSet::new();
-        let mut first = std::collections::BTreeMap::new();
+        let mut now = BTreeMap::new();
+        let mut first = BTreeMap::new();
         for m in roll["attention"].as_array().into_iter().flatten() {
             let fp = m["fingerprint"].as_str().unwrap_or("");
             for p in m["problems"].as_array().into_iter().flatten() {
                 let name = p["problem"].as_str().unwrap_or("");
                 if !matches!(
                     name,
-                    "offline"
-                        | "service_failed"
-                        | "update_failed"
-                        | "update_rolled_back"
-                        | "version_mismatch"
+                    "service_failed" | "update_failed" | "update_rolled_back" | "version_mismatch"
                 ) {
                     continue;
                 }
                 let key = format!("{fp}/{name}");
-                if !st.attention.contains(&key) {
-                    first.insert(
-                        key.clone(),
-                        (fp.to_owned(), m["machine"].clone(), p.clone()),
-                    );
-                }
-                now.insert(key);
+                let since = match st.attention.get(&key) {
+                    Some((_, since)) => *since,
+                    None => {
+                        first.insert(
+                            key.clone(),
+                            (fp.to_owned(), m["machine"].clone(), p.clone()),
+                        );
+                        Instant::now()
+                    }
+                };
+                now.insert(key, (m["machine"].clone(), since));
             }
         }
         for (_, (fp, machine, p)) in first {
@@ -275,13 +306,19 @@ impl Watch {
                 f,
             );
         }
-        for key in st.attention.difference(&now) {
+        // Ended: with the machine, as its start was (it read "offline: over", no machine;
+        // lab 2026-12-12).
+        for (key, (machine, since)) in &st.attention {
+            if now.contains_key(key) {
+                continue;
+            }
             let (fp, name) = key.split_once('/').unwrap_or(("", key));
+            let who = machine.as_str().filter(|m| !m.is_empty()).unwrap_or(fp);
             self.events.emit(
                 name,
                 "ok",
-                &format!("{name}: over"),
-                json!({"fingerprint": fp, "over": true}),
+                &problem_over_text(name, who, since.elapsed().as_secs()),
+                json!({"fingerprint": fp, "machine": machine, "over": true}),
             );
         }
         st.attention = now;
@@ -321,9 +358,8 @@ impl Watch {
             f["fingerprint"] = json!(x.fingerprint);
             f["app"] = json!(x.app);
             f["at"] = json!(x.at);
-            self.events.put(idn_open_protocol::web::problems::event(
-                &x.event, &x.level, &x.text, f,
-            ));
+            self.events
+                .put(idn_web::problems::event(&x.event, &x.level, &x.text, f));
             if x.at > *since {
                 *since = x.at;
                 seen.clear();
@@ -489,7 +525,28 @@ fn condition_event(key: &str, fp: &str, level: &str, text: &str, over: bool) -> 
     if over {
         f["over"] = json!(true);
     }
-    idn_open_protocol::web::problems::event(&name.replace('-', "_"), level, text, f)
+    idn_web::problems::event(&name.replace('-', "_"), level, text, f)
+}
+
+/// The text of a roll-up problem `name` of machine `who` ending after `secs` seconds:
+/// "Lobby: online again after 12 s", "Lobby: the failed update cleared after 3 min".
+fn problem_over_text(name: &str, who: &str, secs: u64) -> String {
+    let after = if secs < 120 {
+        format!("{secs} s")
+    } else if secs < 2 * 3600 {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{} h", secs / 3600)
+    };
+    let what = match name {
+        "offline" => return format!("{who}: online again after {after}"),
+        "service_failed" => "the failed service",
+        "update_failed" => "the failed update",
+        "update_rolled_back" => "the rolled-back update",
+        "version_mismatch" => "the version that doesn't work with this Site Manager",
+        other => other,
+    };
+    format!("{who}: {what} cleared after {after}")
 }
 
 /// A device's whole-number property.
@@ -673,6 +730,24 @@ impl Metrics {
 mod tests {
     use super::*;
     use idn_open_protocol::xml::Element;
+
+    /// A roll-up problem's ending names the machine and reads plainly (lab 2026-12-12:
+    /// "offline: over", no machine).
+    #[test]
+    fn a_problem_ending_names_the_machine() {
+        assert_eq!(
+            problem_over_text("offline", "Lobby", 12),
+            "Lobby: online again after 12 s"
+        );
+        assert_eq!(
+            problem_over_text("update_failed", "Lobby", 180),
+            "Lobby: the failed update cleared after 3 min"
+        );
+        assert_eq!(
+            problem_over_text("service_failed", "ab12", 3 * 3600),
+            "ab12: the failed service cleared after 3 h"
+        );
+    }
 
     #[test]
     fn a_clock_far_off_or_long_unlocked_is_wrong() {

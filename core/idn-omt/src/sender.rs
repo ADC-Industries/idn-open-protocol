@@ -340,7 +340,7 @@ fn accept_loop(listener: TcpListener, sh: &Arc<Shared>) {
 }
 
 /// Receivers served at once (more are refused): each holds two connections (video and metadata, and
-/// audio), so the limit is twice this in connections (lab 527(b): 64 connections served
+/// audio), so the limit is twice this in connections (a lab check: 64 connections served
 /// only about 32 receivers).
 const MAX_RECEIVERS: usize = 64;
 const MAX_CONNECTIONS: usize = 2 * MAX_RECEIVERS;

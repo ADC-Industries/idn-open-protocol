@@ -21,10 +21,10 @@ pub struct SimpleMode {
     file: PathBuf,
     node: Option<Arc<Node>>,
     local: Mutex<Local>,
-    /// The Node's last answer, and when it was asked.
-    asked: Mutex<Option<(Instant, Option<NodeLock>)>>,
+    /// The Node's last answer (or why it couldn't be asked), and when it was asked.
+    asked: Mutex<Option<(Instant, Result<Option<NodeLock>, String>)>>,
     /// Wrong local PINs in a row.
-    fails: crate::web::PinLock,
+    fails: crate::access::limits::PinLock,
 }
 
 /// The Node's PIN: (one is set, only the site changes it).
@@ -64,7 +64,7 @@ impl SimpleMode {
                     .map(str::to_owned),
             }),
             asked: Mutex::default(),
-            fails: crate::web::PinLock::default(),
+            fails: crate::access::limits::PinLock::default(),
         }
     }
 
@@ -74,28 +74,33 @@ impl SimpleMode {
     }
 
     /// The Node's PIN: (one is set, only the site changes it); `None` without a Node, or
-    /// an older one (the program's own PIN then). Asked at most every 2 s.
-    fn node_lock(&self) -> Option<NodeLock> {
-        let node = self.node.as_ref()?;
+    /// an older one (the program's own PIN then); `Err` when the Node couldn't be asked.
+    /// Asked at most every 2 s.
+    fn node_lock(&self) -> Result<Option<NodeLock>, String> {
+        let Some(node) = self.node.as_ref() else {
+            return Ok(None);
+        };
         let mut a = self.asked.lock_ok();
-        if let Some((t, v)) = *a
+        if let Some((t, v)) = &*a
             && t.elapsed() < Duration::from_secs(2)
         {
-            return v;
+            return v.clone();
         }
-        let v = node.panel_lock().ok();
-        *a = Some((Instant::now(), v));
+        let v = lock_answer(node.panel_lock());
+        *a = Some((Instant::now(), v.clone()));
         v
     }
 
     /// For the panel: `{"on", "pin": a PIN is needed to leave, "site": the Site Manager
-    /// holds it, "where": "node" or "here"}`.
+    /// holds it, "where": "node" or "here"}`; with `"error"` when the Node can't be asked
+    /// (leaving and setting the PIN are refused then).
     pub fn state(&self) -> Value {
         let on = self.is_on();
         match self.node_lock() {
-            Some((pin, site)) => json!({"on": on, "pin": pin, "site": site, "where": "node"}),
-            None => json!({"on": on, "pin": self.local.lock_ok().pin.is_some(),
-                           "site": false, "where": "here"}),
+            Ok(Some((pin, site))) => json!({"on": on, "pin": pin, "site": site, "where": "node"}),
+            Ok(None) => json!({"on": on, "pin": self.local.lock_ok().pin.is_some(),
+                               "site": false, "where": "here"}),
+            Err(e) => json!({"on": on, "pin": true, "site": false, "where": "node", "error": e}),
         }
     }
 
@@ -107,7 +112,7 @@ impl SimpleMode {
 
     /// Out of simple mode, with the PIN if one is set.
     pub fn leave(&self, pin: &str) -> Result<(), String> {
-        if self.node_lock().is_some() {
+        if self.node_lock()?.is_some() {
             self.node
                 .as_ref()
                 .expect("a Node")
@@ -126,7 +131,7 @@ impl SimpleMode {
         };
         // Five wrong in a row: a minute's wait (as the Node's PIN).
         self.fails
-            .check(|| crate::web::verify_password(&hash, pin.trim()))
+            .check(|| crate::access::verify_password(&hash, pin.trim()))
     }
 
     /// Sets the PIN (`None` or empty wipes it), from the full panel only; refused while the
@@ -141,7 +146,7 @@ impl SimpleMode {
         {
             return Err("the PIN: 4 to 32 characters".into());
         }
-        if self.node_lock().is_some() {
+        if self.node_lock()?.is_some() {
             *self.asked.lock_ok() = None;
             return self
                 .node
@@ -151,7 +156,7 @@ impl SimpleMode {
                 .map_err(|e| e.to_string());
         }
         let hash = match pin {
-            Some(p) => Some(crate::web::hash_password(p).map_err(|e| e.to_string())?),
+            Some(p) => Some(crate::access::hash_password(p).map_err(|e| e.to_string())?),
             None => None,
         };
         let wiped = hash.is_none();
@@ -177,9 +182,37 @@ impl SimpleMode {
     }
 }
 
+/// What the Node's answer to `panel_lock` means for the PIN (see [`SimpleMode::node_lock`]).
+fn lock_answer(r: io::Result<NodeLock>) -> Result<Option<NodeLock>, String> {
+    match r {
+        Ok(l) => Ok(Some(l)),
+        // Answered, without a PIN of its own (an older Node): the program's own.
+        Err(e) if e.kind() == io::ErrorKind::Other => Ok(None),
+        // Not reached (down, restarting, too slow): whether it holds a PIN is unknown, so
+        // nothing goes by the program's own (bug run 2026-12: read as "no PIN", leaving
+        // needed none).
+        Err(e) => Err(format!(
+            "the IDN Node can't be asked for the simple-mode PIN ({e}): try again"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_node_that_cant_be_asked_is_not_read_as_no_pin() {
+        assert_eq!(lock_answer(Ok((true, false))), Ok(Some((true, false))));
+        // An older Node: it answered, without the PIN.
+        let older = io::Error::other("this IDN Node keeps no simple-mode PIN");
+        assert_eq!(lock_answer(Err(older)), Ok(None));
+        // Down or too slow: refused, not the program's own (none) PIN.
+        for kind in [io::ErrorKind::NotConnected, io::ErrorKind::TimedOut] {
+            let e = lock_answer(Err(io::Error::new(kind, "x"))).unwrap_err();
+            assert!(e.contains("can't be asked"), "{e}");
+        }
+    }
 
     #[test]
     fn a_button_without_a_pin_and_a_pin_when_set() {

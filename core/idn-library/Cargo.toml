@@ -1,0 +1,20 @@
+[package]
+name = "idn-library"
+description = "The site's media library (R.23): the index, the server on a channel and the client with its cache"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version.workspace = true
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+# Above the protocol library (until 2026-12-09 a module of it, code review 2026-12 section
+# 5): a media-only program builds without it.
+[dependencies]
+idn-common = { path = "../idn-common" }
+idn-open-protocol = { path = "../idn-open-protocol" }
+# (Site tokens: who may change the library's folders and settings.)
+idn-web = { path = "../idn-web" }
+serde = "1"
+serde_json = "1"
+sha2 = "0.11"

@@ -245,7 +245,10 @@ impl TextSource {
                         waited += step;
                         if waited >= REPEAT {
                             waited = Duration::ZERO;
-                            if let Some(x) = sh.last.lock_ok().clone() {
+                            // Taken out of the lock first: a send to a slow receiver must
+                            // not hold up send_data/send_caption (bug run 2026-12).
+                            let last = sh.last.lock_ok().clone();
+                            if let Some(x) = last {
                                 let _ = sh.out.send_metadata(&x);
                             }
                         }
@@ -293,6 +296,19 @@ impl Drop for TextSource {
 
 /// The caption lines a receiver keeps.
 const CAPTION_LINES_KEPT: usize = 8;
+
+/// The final lines a receiver keeps for [`TextReceiver::new_finals`]: the oldest go. One
+/// read for its data only never takes them, and they grew for its whole life (bug run
+/// 2026-12).
+const FINALS_KEPT: usize = 64;
+
+/// `c` kept among the final lines not yet taken, at most [`FINALS_KEPT`].
+fn keep_final(finals: &mut Vec<CaptionLine>, c: CaptionLine) {
+    if finals.len() >= FINALS_KEPT {
+        finals.remove(0);
+    }
+    finals.push(c);
+}
 
 /// A connection to a text-only source that keeps its newest data message and its newest
 /// caption lines.
@@ -342,7 +358,7 @@ impl TextReceiver {
                 let was_final = l.iter().any(|x| x.line == c.line && x.is_final);
                 l.retain(|x| x.line != c.line);
                 if c.is_final && !was_final {
-                    self.finals.lock_ok().push(c.clone());
+                    keep_final(&mut self.finals.lock_ok(), c.clone());
                 }
                 l.push_back(c);
                 while l.len() > CAPTION_LINES_KEPT {
@@ -421,6 +437,23 @@ mod tests {
         };
         assert_eq!(CaptionLine::from_xml(&c.to_xml()).unwrap(), c);
         assert!(CaptionLine::from_xml("<idn_data seq=\"1\"/>").is_none());
+    }
+
+    /// Final lines nobody takes are kept to the newest [`FINALS_KEPT`], in order.
+    #[test]
+    fn final_lines_not_taken_are_bounded() {
+        let mut finals = Vec::new();
+        for line in 1..=1000 {
+            let c = CaptionLine {
+                line,
+                is_final: true,
+                ..Default::default()
+            };
+            keep_final(&mut finals, c);
+        }
+        assert_eq!(finals.len(), FINALS_KEPT);
+        assert_eq!(finals[0].line, 1000 - FINALS_KEPT as u64 + 1);
+        assert_eq!(finals.last().unwrap().line, 1000);
     }
 
     /// Over the network: a receiver has the rows; one that joins later has them by the

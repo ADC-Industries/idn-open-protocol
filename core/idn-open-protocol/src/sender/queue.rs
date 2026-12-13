@@ -15,16 +15,16 @@ impl MachineRing {
 }
 
 impl<'a> RingUse<'a> {
-    pub(super) fn new(cache: &'a EncodeCache) -> Self {
-        cache.machine.lock_ok().users += 1;
-        cache.machine_live.store(true, Ordering::Relaxed);
-        RingUse(cache)
+    pub(super) fn new(machine: &'a MachineRings) -> Self {
+        machine.rings.lock_ok().users += 1;
+        machine.live.store(true, Ordering::Relaxed);
+        RingUse(machine)
     }
 }
 
 impl Drop for RingUse<'_> {
     fn drop(&mut self) {
-        let mut m = self.0.machine.lock_ok();
+        let mut m = self.0.rings.lock_ok();
         m.users = m.users.saturating_sub(1);
         if m.users == 0 {
             // Freed; the generation keeps counting, so a new set is offered as new.
@@ -33,27 +33,27 @@ impl Drop for RingUse<'_> {
                 generation,
                 ..Default::default()
             };
-            self.0.machine_live.store(false, Ordering::Relaxed);
+            self.0.live.store(false, Ordering::Relaxed);
             self.0.numbers.lock_ok().1.clear();
         }
     }
 }
 
 impl<'a> Take<'a> {
-    pub(super) fn new(cache: &'a EncodeCache, gpu: bool) -> Self {
-        let mut m = cache.machine.lock_ok();
+    pub(super) fn new(machine: &'a MachineRings, gpu: bool) -> Self {
+        let mut m = machine.rings.lock_ok();
         if gpu {
             m.gpu_takers += 1;
         } else {
             m.cpu_takers += 1;
         }
-        Take { cache, gpu }
+        Take { machine, gpu }
     }
 }
 
 impl Drop for Take<'_> {
     fn drop(&mut self) {
-        let mut m = self.cache.machine.lock_ok();
+        let mut m = self.machine.rings.lock_ok();
         if self.gpu {
             m.gpu_takers = m.gpu_takers.saturating_sub(1);
         } else {
@@ -72,24 +72,14 @@ impl InRing {
 pub(crate) fn audio_part(old: &MediaFrame) -> Option<Arc<MediaFrame>> {
     (!old.audio.is_empty() || old.hx_audio.is_some()).then(|| {
         Arc::new(MediaFrame {
-            captions: Vec::new(),
             fourcc: old.fourcc,
-            width: 0,
-            height: 0,
-            planes: Arc::default(),
             frame_rate: old.frame_rate,
             audio: old.audio.clone(),
             sample_rate: old.sample_rate,
             timecode: old.timecode,
             timestamp: old.timestamp,
-            metadata: None,
-            interlaced: false,
-            hx_video: None,
             hx_audio: old.hx_audio.clone(),
-            content_id: None,
-            precise: None,
-            #[cfg(feature = "gpu")]
-            gpu: None,
+            ..Default::default()
         })
     })
 }
@@ -105,7 +95,17 @@ impl FrameQueue {
 
     /// Queues `f`; returns the number of frames dropped to make room, or `None` once the
     /// receiver's thread has ended.
-    pub(super) fn push(&self, mut f: Arc<MediaFrame>) -> Option<u64> {
+    pub(super) fn push(&self, f: Arc<MediaFrame>) -> Option<u64> {
+        self.push_keeping(f, &|_, _| {})
+    }
+
+    /// As [`push`](Self::push), telling `kept(frame, sound)` of each frame whose picture
+    /// was dropped and whose sound stays as `sound`.
+    pub(super) fn push_keeping(
+        &self,
+        mut f: Arc<MediaFrame>,
+        kept: &dyn Fn(&Arc<MediaFrame>, &Arc<MediaFrame>),
+    ) -> Option<u64> {
         let mut g = self.q.lock_ok();
         let (q, closed, hx_need_key) = &mut *g;
         if *closed {
@@ -118,6 +118,7 @@ impl FrameQueue {
             dropped += 1;
             // Keep the audio that came with the picture.
             if let Some(a) = audio_part(&old) {
+                kept(&old, &a);
                 q.insert(i, a);
             }
         }
@@ -138,7 +139,7 @@ impl FrameQueue {
                 .drain(..)
                 .filter_map(|m| {
                     if m.hx_video.is_some() {
-                        audio_part(&m)
+                        audio_part(&m).inspect(|a| kept(&m, a))
                     } else {
                         Some(m)
                     }
@@ -153,7 +154,10 @@ impl FrameQueue {
             } else if *hx_need_key {
                 dropped += 1;
                 match audio_part(&f) {
-                    Some(a) => f = a,
+                    Some(a) => {
+                        kept(&f, &a);
+                        f = a;
+                    }
                     None => return Some(dropped),
                 }
             }
@@ -170,6 +174,11 @@ impl FrameQueue {
     /// The receiving side is gone: nothing pushed here is ever taken.
     pub(super) fn is_closed(&self) -> bool {
         self.q.lock_ok().1
+    }
+
+    /// Whether its HX waits for a keyframe (cut for being far behind).
+    pub(super) fn needs_key(&self) -> bool {
+        self.q.lock_ok().2
     }
 
     /// Closed from the sending side (its encoder stopped): the receiver's session ends, and

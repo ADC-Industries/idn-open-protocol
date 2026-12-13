@@ -14,10 +14,10 @@
 //! Site Manager as a message (`audit.modbus`, `audit.action`).
 
 use crate::link::client::{Command, LinkClient};
-use idn_open_protocol::node::command::Command as NodeCommand;
 use idn_common::sync::LockOk as _;
 /// The settings' types (shared with the Site Manager, which checks what it pushes).
 pub use idn_link::config::{MqttConfig, OutboxConfig, RemoteConfig, Settings};
+use idn_open_protocol::node::command::Command as NodeCommand;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -351,9 +351,18 @@ pub struct Supervisor {
     started: Settings,
     /// What was last reported as needing a restart (`node/restart_needed`).
     restart_said: Mutex<Option<Vec<&'static str>>>,
+    /// The Node runs as the system's service (an update's helper stops and starts it so):
+    /// [`Supervisor::set_service`].
+    service: AtomicBool,
 }
 
 impl Supervisor {
+    /// Says whether the Node runs as the system's service (for the updates offered over
+    /// the link: the Node's own word, as its core has it, not a fact of the process).
+    pub fn set_service(&self, on: bool) {
+        self.service.store(on, Ordering::Relaxed);
+    }
+
     /// Starts the modules from the files in `state` (the Node's state folder), restarted when
     /// they change or the Site Manager pushes others.
     pub fn start(node: LinkClient, state: PathBuf) -> Arc<Supervisor> {
@@ -375,6 +384,7 @@ impl Supervisor {
             station,
             started,
             restart_said: Mutex::new(None),
+            service: AtomicBool::new(false),
         });
         s.reload();
         // Updates over the link (idn-site-manager.md §SM.9): the new Node's check-in, and where an update is,
@@ -427,7 +437,10 @@ impl Supervisor {
         *self.warnings.lock_ok() = loaded.warnings.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let s = &loaded.settings;
-        if let Some(old) = self.running.lock_ok().take() {
+        // The old set is stopped but stays in place until the new one replaces it: its
+        // settings stay in force meanwhile, so a command or webhook during the reload isn't
+        // refused as unknown (bug run 2026-12).
+        if let Some(old) = self.running.lock_ok().as_ref() {
             old.stop.store(true, Ordering::Relaxed);
         }
         // Each module only when on (§N.47: off by default).
@@ -445,19 +458,23 @@ impl Supervisor {
                 stop.clone(),
             );
         }
-        let sql = s.sql.as_ref().filter(|c| c.enabled && !c.query.is_empty()).map(|c| {
-            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("idn-node"));
-            let workers = crate::link::sql::Workers::new(c, &loaded.secrets, &exe);
-            let e = crate::link::sql::Engine::new(
-                c.clone(),
-                loaded.secrets.clone(),
-                Arc::new(workers),
-                Arc::new(self.node.clone()),
-                self.state.join("sql"),
-            );
-            e.start(stop.clone());
-            e
-        });
+        let sql = s
+            .sql
+            .as_ref()
+            .filter(|c| c.enabled && !c.query.is_empty())
+            .map(|c| {
+                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("idn-node"));
+                let workers = crate::link::sql::Workers::new(c, &loaded.secrets, &exe);
+                let e = crate::link::sql::Engine::new(
+                    c.clone(),
+                    loaded.secrets.clone(),
+                    Arc::new(workers),
+                    Arc::new(self.node.clone()),
+                    self.state.join("sql"),
+                );
+                e.start(stop.clone());
+                e
+            });
         self.remote
             .set_enabled(s.remote.as_ref().is_some_and(|r| r.enabled));
         // Live streams (idn-link.md §L.9.3): the limits, the services, the forwards
@@ -600,17 +617,18 @@ impl Supervisor {
             return None;
         }
         // Updates over the link (idn-site-manager.md §SM.9).
-        if c.kind == "idn.update.offer" || c.kind == "idn.update.rollback" {
-            let (node, state) = (
+        if c.kind == idn_link::update::OFFER || c.kind == idn_link::update::ROLLBACK {
+            let (node, state, service) = (
                 self.node.clone(),
                 self.state.clone(),
+                self.service.load(Ordering::Relaxed),
             );
             let kind = c.kind.clone();
             let r = tokio::task::spawn_blocking(move || {
-                if kind == "idn.update.offer" {
-                    crate::link::update::offer(&node, &state, &body)
+                if kind == idn_link::update::OFFER {
+                    crate::link::update::offer(&node, &state, &body, service)
                 } else {
-                    crate::link::update::rollback(&state)
+                    crate::link::update::rollback(&state, service)
                 }
             })
             .await
@@ -625,7 +643,10 @@ impl Supervisor {
         // change anything).
         if c.kind == "sql.query" {
             let Some(e) = self.sql() else {
-                c.answer(false, b"the SQL module is off or has no queries on this machine".to_vec());
+                c.answer(
+                    false,
+                    b"the SQL module is off or has no queries on this machine".to_vec(),
+                );
                 return None;
             };
             let id = c.id.clone();
@@ -644,18 +665,23 @@ impl Supervisor {
                 "audit.modbus",
                 // Only to a device that is on.
                 crate::link::modbus::write(
-                    &s.modbus.iter().filter(|d| d.enabled).cloned().collect::<Vec<_>>(),
+                    &s.modbus
+                        .iter()
+                        .filter(|d| d.enabled)
+                        .cloned()
+                        .collect::<Vec<_>>(),
                     &body,
                 )
-                    .await
-                    .map(serde_json::Value::String),
+                .await
+                .map(serde_json::Value::String),
             ),
             "action.run" => {
                 let actions = s.action.clone();
                 let b = body.clone();
-                let r = tokio::task::spawn_blocking(move || crate::link::actions::run(&actions, &b))
-                    .await
-                    .unwrap_or_else(|e| Err(idn_common::err::other(e)));
+                let r =
+                    tokio::task::spawn_blocking(move || crate::link::actions::run(&actions, &b))
+                        .await
+                        .unwrap_or_else(|e| Err(idn_common::err::other(e)));
                 ("audit.action", r)
             }
             _ => return Some(c),
@@ -727,10 +753,7 @@ pub fn recent_logs(state: &Path) -> serde_json::Value {
 
 /// Takes the node's commands: the modules' answered here, the rest out of the receiver
 /// returned (for the local API).
-pub fn dispatch(
-    node: &LinkClient,
-    sup: Arc<Supervisor>,
-) -> tokio::sync::mpsc::Receiver<Command> {
+pub fn dispatch(node: &LinkClient, sup: Arc<Supervisor>) -> tokio::sync::mpsc::Receiver<Command> {
     dispatch_to(node, sup, None)
 }
 
@@ -875,5 +898,56 @@ mod tests {
         // Withdrawn by the Site Manager: removed.
         assert!(write_pushed(&d, &serde_json::json!({"modules": {}})).unwrap());
         assert!(load(&d).settings.modbus.iter().all(|m| m.name != "pump"));
+    }
+
+    #[test]
+    fn the_settings_stay_in_force_while_the_modules_reload() {
+        let d = idn_common::testing::TempDir::new("modules-reload");
+        std::fs::create_dir_all(d.join("modules")).unwrap();
+        let action = "[[action]]\nname = \"restart-sql\"\nrun = [\"true\"]\n";
+        std::fs::write(d.join("modules/a.toml"), action).unwrap();
+        let node = LinkClient::start(crate::link::client::LinkConfig {
+            state_dir: d.to_path_buf(),
+            name: "reload".into(),
+            version: "test".into(),
+            sites: None,
+            settings: None,
+            carrier: None,
+        })
+        .unwrap();
+        let sup = Supervisor::start(node.clone(), d.to_path_buf());
+        assert_eq!(sup.settings().action.len(), 1);
+        // A service the streams refuse: its warning is added after the old set was stopped
+        // and before the new one is in place, so seeing it puts the reload in that window.
+        std::fs::write(
+            d.join("modules/a.toml"),
+            format!("{action}[[service]]\nname = \"idn.bad\"\ntarget = \"127.0.0.1:1\"\n"),
+        )
+        .unwrap();
+        // Held here, the reload waits at its end (`node/restart_needed`).
+        let said = sup.restart_said.lock_ok();
+        let reload = {
+            let sup = sup.clone();
+            std::thread::spawn(move || sup.reload())
+        };
+        let mut n = 0;
+        while !sup.warnings().iter().any(|w| w.contains("not idn.")) {
+            n += 1;
+            assert!(n < 3000, "the reload never got to its streams");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            sup.settings()
+                .action
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            ["restart-sql"],
+            "the old settings, not none"
+        );
+        drop(said);
+        reload.join().unwrap();
+        assert_eq!(sup.settings().service.len(), 1);
+        node.stop();
     }
 }

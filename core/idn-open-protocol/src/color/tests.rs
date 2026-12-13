@@ -94,6 +94,25 @@ fn hlg_reference_white_is_75_percent() {
     );
 }
 
+/// An SDR white of a few nits (the setting takes 1 and up): HLG's gain is large, and a
+/// bright pixel's product overflowed i32 (a panic in a debug build, wrapped in release).
+#[test]
+fn hlg_at_a_very_low_sdr_white_clips_to_white() {
+    for white in [1.0, 5.0] {
+        let cfg = ColorConfig {
+            transfer: Transfer::Hlg,
+            primaries: Primaries::Bt709,
+            matrix: Matrix::Bt2020,
+            sdr_white_nits: white,
+            ..Default::default()
+        };
+        for v in [1.0, 0.5] {
+            let rgb = &planes_to_rgba(&flat(v, 8, 2), 8, 2, AlphaMode::Opaque, &cfg)[..3];
+            assert_eq!(rgb, [255, 255, 255], "{v} at {white} nits");
+        }
+    }
+}
+
 /// The straightforward per-pixel conversion the fast one must match exactly.
 fn planes_to_rgba_reference(
     planes: &[Plane],

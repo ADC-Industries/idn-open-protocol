@@ -25,8 +25,6 @@ pub struct RememberedSite {
     pub server: String,
     /// The address it was last reached at.
     pub last_address: Option<String>,
-    /// This machine holds the site's administrator role.
-    pub admin: bool,
     /// Active now.
     pub active: bool,
     /// Its Site Manager was found on the network at the last look.
@@ -85,7 +83,6 @@ impl Sites {
                     name: a(x, "name"),
                     server: a(x, "server"),
                     last_address: Some(a(x, "last_address")).filter(|v| !v.is_empty()),
-                    admin: x.attr("role") == Some("admin"),
                     active: t(x, "active"),
                     found: t(x, "found"),
                     locked: t(x, "locked"),
@@ -199,11 +196,11 @@ mod tests {
             r#"<sites auto_switch="off" switch_after="300" max="4">
                  <hold app="Presenter" reason="service running"/>
                  <site slot="site-1" id="0123456789abcdef" name="St Mark" server="10.0.0.2:5959"
-                   last_address="10.0.0.2" role="admin" active="true" found="true"
+                   last_address="10.0.0.2" active="true" found="true"
                    locked="false" revoked="false" joined="true" last_active="1764000000"/>
                  <site slot="site-2" id="" name="hall" server="hall:5959" last_address=""
-                   role="member" active="false" found="false" locked="false"
-                   revoked="false" joined="false" last_active="0"/>
+                   active="false" found="false" locked="false" revoked="false"
+                   joined="false" last_active="0"/>
                </sites>"#,
         )
         .unwrap();
@@ -216,9 +213,9 @@ mod tests {
         );
         assert_eq!(s.sites.len(), 2);
         let a = s.active().unwrap();
-        assert_eq!((a.slot.as_str(), a.admin, a.joined), ("site-1", true, true));
+        assert_eq!((a.slot.as_str(), a.joined), ("site-1", true));
         assert_eq!(a.last_address.as_deref(), Some("10.0.0.2"));
         assert_eq!(s.sites[1].last_address, None);
-        assert!(!s.sites[1].joined && !s.sites[1].admin);
+        assert!(!s.sites[1].joined);
     }
 }

@@ -48,6 +48,16 @@ pub enum Event {
     },
 }
 
+/// The most wheel notches one event turns, each way.
+const WHEEL_MAX: i32 = 100;
+
+/// A wheel value from a viewer, bounded on every system (Linux injected it as sent; bug
+/// run 2026-12).
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+fn wheel_notches(v: i32) -> i32 {
+    v.clamp(-WHEEL_MAX, WHEEL_MAX)
+}
+
 /// What viewers have held down on this machine (keys, mouse buttons, gamepads), to let go
 /// of when they go: a viewer whose connection dropped while holding Backspace or Ctrl left
 /// it held here, the key repeating or every click a shortcut (bug round E, E3-1).
@@ -493,14 +503,14 @@ mod win {
                     // the viewers' wheel scrolled the wrong way on Windows).
                     // (Values from the viewer: bounded.)
                     if *dy != 0 {
-                        v.push(mouse(MOUSEEVENTF_WHEEL, 0, 0, (*dy).clamp(-100, 100) * 120));
+                        v.push(mouse(MOUSEEVENTF_WHEEL, 0, 0, super::wheel_notches(*dy) * 120));
                     }
                     if *dx != 0 {
                         v.push(mouse(
                             MOUSEEVENTF_HWHEEL,
                             0,
                             0,
-                            (*dx).clamp(-100, 100) * 120,
+                            super::wheel_notches(*dx) * 120,
                         ));
                     }
                     if !v.is_empty() {
@@ -940,10 +950,10 @@ mod uinput {
                 }
                 Event::Wheel { dx, dy } => {
                     if *dy != 0 {
-                        self.emit(EV_REL, REL_WHEEL, *dy)?;
+                        self.emit(EV_REL, REL_WHEEL, super::wheel_notches(*dy))?;
                     }
                     if *dx != 0 {
-                        self.emit(EV_REL, REL_HWHEEL, *dx)?;
+                        self.emit(EV_REL, REL_HWHEEL, super::wheel_notches(*dx))?;
                     }
                     self.syn()?;
                 }
@@ -1034,6 +1044,14 @@ mod tests {
         let j = serde_json::to_string(&e).unwrap();
         assert_eq!(serde_json::from_str::<Event>(&j).unwrap(), e);
         assert!(j.contains("\"t\":\"key\""));
+    }
+
+    /// A viewer's wheel is bounded the same on every system (Linux took 2e9 notches).
+    #[test]
+    fn wheel_values_are_bounded() {
+        assert_eq!(wheel_notches(2_000_000_000), WHEEL_MAX);
+        assert_eq!(wheel_notches(i32::MIN), -WHEEL_MAX);
+        assert_eq!(wheel_notches(-3), -3);
     }
 
     #[test]

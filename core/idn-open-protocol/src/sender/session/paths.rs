@@ -57,7 +57,9 @@ pub(in crate::sender) fn open_path(
         }
     }
     if let Some((video, audio)) = w.udp {
-        match open_udp(ip, video, audio) {
+        // (An IDN receiver answers every probe; what NDI receivers do isn't known.)
+        let idn = !client.plain_ndi.load(Ordering::Relaxed);
+        match open_udp(ip, video, audio, idn) {
             Ok(p) => return Ok(p),
             Err(e) => skip("UDP", e),
         }
@@ -81,45 +83,47 @@ pub(in crate::sender) fn open_quic(
     let (tx, rx) = sync_channel::<QuicFrame>(8);
     let failed: Arc<Mutex<Option<String>>> = Default::default();
     let stop = Arc::new(AtomicBool::new(false));
+    let broken = Arc::new(AtomicBool::new(false));
     {
-        let (failed, stop) = (failed.clone(), stop.clone());
+        let (failed, stop, broken) = (failed.clone(), stop.clone(), broken.clone());
         std::thread::spawn(move || {
             use std::sync::mpsc::RecvTimeoutError;
-            // After HX video was skipped, skip it until a keyframe (§7.1.4).
-            let mut hx_need_key = false;
+            // After HX video was skipped, skip it until a keyframe (§7.1.4); likewise
+            // region updates until a whole picture (§E.15.3).
+            let mut need_key = false;
             while !stop.load(Ordering::Relaxed) {
                 match rx.recv_timeout(Duration::from_millis(50)) {
                     Ok(frame) => {
-                        // Bound the backlog: while the receiver is behind, skip new
-                        // video once about two frames are waiting (at least 512 kB),
-                        // so latency stays at a few frames instead of growing to
-                        // seconds (16 MB of 1 MB frames was 5–10 s under load). A
-                        // frame's video goes whole or not at all. Audio is small and
-                        // skipped only far behind.
                         let video: u64 = frame
                             .msgs
                             .iter()
                             .filter(|m| m.0)
                             .map(|m| m.1.len() as u64)
                             .sum();
-                        let limit = (2 * video).clamp(512 << 10, 16 << 20);
-                        let mut send_video = video == 0 || c.unacked() < limit;
-                        if let Some(key) = frame.hx_key {
-                            if key {
-                                hx_need_key = false;
-                            }
-                            send_video &= !hx_need_key;
-                            hx_need_key |= !send_video;
-                        }
+                        let was = need_key;
+                        let key = frame.hx_key.or(frame.regions_whole);
+                        let send_video = video_goes(video, c.unacked(), key, &mut need_key);
                         if video > 0 && !send_video {
                             client.skipped.fetch_add(1, Ordering::Relaxed);
+                            // The session had counted it as the receiver's picture: the
+                            // next one is whole (bug run 2026-12). An HX stream broken
+                            // here asks the shared encoder for a keyframe, once.
+                            if frame.regions_whole.is_some() {
+                                broken.store(true, Ordering::Relaxed);
+                            } else if frame.hx_key.is_some()
+                                && !was
+                                && let Some(slot) = client.slot.lock_ok().as_ref()
+                            {
+                                slot.keyframe.store(true, Ordering::Relaxed);
+                            }
                         }
-                        for (is_video, m) in &frame.msgs {
-                            if *is_video && !send_video {
+                        // (Each message's buffer handed on, not copied.)
+                        for (is_video, m) in frame.msgs {
+                            if is_video && !send_video {
                                 continue;
                             }
-                            if *is_video || c.unacked() < 16 << 20 {
-                                c.send_message(if *is_video { v } else { a }, m);
+                            if is_video || c.unacked() < 16 << 20 {
+                                c.send_message_owned(if is_video { v } else { a }, m);
                             }
                         }
                     }
@@ -134,23 +138,66 @@ pub(in crate::sender) fn open_quic(
             c.close();
         });
     }
-    Ok(Path::Quic { tx, failed, stop })
+    Ok(Path::Quic {
+        tx,
+        failed,
+        stop,
+        broken,
+    })
 }
 
-/// UDP unicast (§6.3): probes the receiver's ports, then sends from a fresh socket.
+/// Whether the QUIC driver sends a frame's `video` bytes with `unacked` bytes still
+/// waiting. Bounds the backlog: while the receiver is behind, new video is skipped once
+/// about two frames are waiting (at least 512 kB), so latency stays at a few frames instead
+/// of growing to seconds (16 MB of 1 MB frames was 5–10 s under load). A frame's video goes
+/// whole or not at all; audio is small and skipped only far behind. A picture based on the
+/// one before (`key` `Some(false)`: HX, or a region update) is skipped too after one was
+/// (`need_key`), until a whole one (`Some(true)`) goes.
+pub(in crate::sender) fn video_goes(
+    video: u64,
+    unacked: u64,
+    key: Option<bool>,
+    need_key: &mut bool,
+) -> bool {
+    let limit = (2 * video).clamp(512 << 10, 16 << 20);
+    let mut send_video = video == 0 || unacked < limit;
+    if let Some(key) = key {
+        if key {
+            *need_key = false;
+        }
+        send_video &= !*need_key;
+        *need_key |= !send_video;
+    }
+    send_video
+}
+
+/// How long a probe's reply is waited for (§6.3.1).
+const PROBE_WAIT: Duration = Duration::from_millis(300);
+
+/// UDP unicast (§6.3): probes the receiver's ports, then sends from a fresh socket. With
+/// `need_reply` (an IDN receiver, which answers every probe), a port that answered
+/// neither probe is an `Err`: UDP doesn't get through (a firewall between), and the
+/// control connection carries the media instead of nothing arriving.
 pub(in crate::sender) fn open_udp(
     ip: IpAddr,
     (vp, vid): (u16, u32),
     (ap, aid): (u16, u32),
+    need_reply: bool,
 ) -> io::Result<Path> {
     // Probe each port twice from one socket (§6.3.1), then send media from another.
     let probe = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
-    probe.set_read_timeout(Some(Duration::from_millis(300)))?;
     for (port, id) in [(vp, vid), (ap, aid)] {
+        let reply = udp::probe_reply(&udp::probe(id));
+        let mut answered = false;
         for _ in 0..2 {
             probe.send_to(&udp::probe(id), SocketAddr::new(ip, port))?;
-            let mut b = [0u8; 16];
-            let _ = probe.recv_from(&mut b);
+            answered |= probe_answered(&probe, &reply);
+        }
+        if need_reply && !answered {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no reply to the probes of UDP port {port}"),
+            ));
         }
     }
     let sock = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
@@ -160,6 +207,24 @@ pub(in crate::sender) fn open_udp(
         video: (SocketAddr::new(ip, vp), vid, 0),
         audio: (SocketAddr::new(ip, ap), aid, 0),
     })
+}
+
+/// Whether `reply` arrives on `sock` within [`PROBE_WAIT`]; other datagrams (a late reply
+/// to an earlier probe) are passed over.
+fn probe_answered(sock: &UdpSocket, reply: &[u8; 7]) -> bool {
+    let end = std::time::Instant::now() + PROBE_WAIT;
+    let mut b = [0u8; 16];
+    loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() || sock.set_read_timeout(Some(left)).is_err() {
+            return false;
+        }
+        match sock.recv_from(&mut b) {
+            Ok((n, _)) if b[..n] == reply[..] => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 /// Opens the two connections of one multi-TCP media type (§6.2.1): connect to the
@@ -294,10 +359,13 @@ pub(in crate::sender) fn start_multicast(
         am.0,
         am.1
     );
+    let sent = Arc::new(McSent::default());
     let offer = McOffer {
         xml,
         mode: mc.mode,
         group: group.clone(),
+        sent: sent.clone(),
+        quality,
     };
     let sock = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
     sock.set_multicast_ttl_v4(1)?;
@@ -305,6 +373,8 @@ pub(in crate::sender) fn start_multicast(
     let rx = FrameRx(tx.clone());
     std::thread::spawn(move || {
         let mut seqs = [0u16; 3];
+        // Unencrypted messages' packets, reused from message to message.
+        let mut packets = udp::Packets::default();
         while !stop.load(Ordering::Relaxed) {
             if let Some(g) = &group {
                 g.tick();
@@ -354,15 +424,19 @@ pub(in crate::sender) fn start_multicast(
                     all.push((1, m));
                 }
             }
+            // (Each stream that carried any of this frame.)
+            let mut carried = [false; 3];
             for (i, m) in all {
                 let (to, id) = [hq, lq, am][i];
-                match &group {
-                    None => {
-                        for p in udp::packetize(&m, id, &mut seqs[i]) {
-                            let _ = sock.send_to(&p, to);
-                        }
-                    }
-                    // Signed, packetised a little smaller, then sealed (§E.17.3, §E.17.4).
+                // In batches, as unicast's (a datagram a system call was about 800 calls
+                // a 1080p picture).
+                let ok = match &group {
+                    // Each data packet sent from its header and its slice of the message.
+                    None => packets
+                        .send_message(&sock, to, &m, id, &mut seqs[i])
+                        .map(|()| m.len()),
+                    // Signed, packetised a little smaller, then sealed (§E.17.3, §E.17.4):
+                    // sealing needs each packet whole.
                     Some(g) => {
                         let stream = i as u8;
                         let m = g.sign_message(stream, &m);
@@ -370,15 +444,90 @@ pub(in crate::sender) fn start_multicast(
                             continue;
                         }
                         let size = udp::NDI_DATA_PACKET - crate::mcast::OVERHEAD;
-                        for p in udp::packetize_sized(&m, id, &mut seqs[i], size) {
-                            let _ = sock.send_to(&g.seal(stream, &p), to);
-                        }
+                        let sealed: Vec<Vec<u8>> = udp::packetize_sized(&m, id, &mut seqs[i], size)
+                            .iter()
+                            .map(|p| g.seal(stream, p))
+                            .collect();
+                        crate::transport::send_batch(&sock, to, &sealed)
+                            .map(|()| m.len())
                     }
+                };
+                // Counted for the receivers on the stream as it went out (bug run 2026-12:
+                // each had a message made for it alone, thrown away, and counted).
+                if let Ok(bytes) = ok {
+                    sent.message(i, bytes);
+                    carried[i] = true;
                 }
             }
+            sent.frame(carried);
         }
     });
     Ok((tx, offer))
+}
+
+impl McSent {
+    /// A message of stream `i` put on the wire, of `bytes`.
+    pub(in crate::sender) fn message(&self, i: usize, bytes: usize) {
+        let s = &self.0[i];
+        s.messages.fetch_add(1, Ordering::Relaxed);
+        s.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// A frame sent: each stream that carried any of it (`carried`) counts it.
+    pub(in crate::sender) fn frame(&self, carried: [bool; 3]) {
+        for (s, carried) in self.0.iter().zip(carried) {
+            if carried {
+                s.frames.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Stream `i`'s messages, frames and bytes so far.
+    pub(in crate::sender) fn so_far(&self, i: usize) -> [u64; 3] {
+        let s = &self.0[i];
+        [
+            s.messages.load(Ordering::Relaxed),
+            s.frames.load(Ordering::Relaxed),
+            s.bytes.load(Ordering::Relaxed),
+        ]
+    }
+}
+
+/// A receiver's share of what the multicast stream put on the wire (§6.4).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::sender) struct GroupShare {
+    pub(in crate::sender) video_messages: u64,
+    /// Frames with a picture.
+    pub(in crate::sender) pictures: u64,
+    pub(in crate::sender) video_bytes: u64,
+    pub(in crate::sender) audio_messages: u64,
+    pub(in crate::sender) audio_bytes: u64,
+}
+
+/// What the multicast stream sent since a receiver on it last looked (`seen`: each
+/// stream's messages, frames and bytes then), on the streams it takes: the full picture,
+/// or the proxy (`low`), if it wants video, and the sound if it wants sound. Its first look
+/// only notes where the streams are.
+pub(in crate::sender) fn group_share(
+    sent: &McSent,
+    seen: &mut Option<[[u64; 3]; 3]>,
+    wn: &Wants,
+) -> GroupShare {
+    let now = [sent.so_far(0), sent.so_far(1), sent.so_far(2)];
+    let Some(before) = seen.replace(now) else {
+        return GroupShare::default();
+    };
+    let since = |i: usize, k: usize| now[i][k].saturating_sub(before[i][k]);
+    let mut share = GroupShare::default();
+    if wn.video {
+        let i = usize::from(wn.low);
+        (share.video_messages, share.pictures, share.video_bytes) =
+            (since(i, 0), since(i, 1), since(i, 2));
+    }
+    if wn.audio {
+        (share.audio_messages, share.audio_bytes) = (since(2, 0), since(2, 2));
+    }
+    share
 }
 
 /// A routing source's session (§1.8): `ndi_routing` naming the target (kind 1, then kind
@@ -471,7 +620,7 @@ pub(in crate::sender) fn routing_placeholder() -> Vec<u8> {
         },
     );
     let vh = VideoHeader {
-        fourcc: fourcc_bytes(Fourcc::Shq2),
+        fourcc: Fourcc::Shq2.bytes(),
         width: w as u32,
         height: h as u32,
         frame_rate_n: 30000,

@@ -35,7 +35,7 @@ impl Worker {
         let mut udp_session = None;
         let (mut udp_ids, mut quic_ids) = (None, None);
         let udp = if want(Transport::Udp) {
-            let u = trx::UdpUnicast::start(0, 0, limits, sink.clone())?;
+            let u = trx::UdpUnicast::start(0, 0, limits, sender_ip.clone(), sink.clone())?;
             log(format!(
                 "UDP unicast on ports {} / {} (ids {} / {})",
                 u.video.0, u.audio.0, u.video.1, u.audio.1
@@ -135,27 +135,32 @@ impl Worker {
         }
         .to_xml();
         // On a link: no transports, except multicast if this input takes it (§E.11.5);
-        // one stream per frame if asked for (§E.13.1).
-        let link_streams_xml = control::EnabledStreams {
-            video: cfg.receive_video,
-            audio: true,
-            text: true,
-            shq_new: !cfg.legacy,
-            multicast: want(Transport::Multicast),
-            x_idn: [
-                cfg.wants_lossless()
-                    .then(|| ("x_idn_audio".to_owned(), "f32".to_owned())),
-                cfg.frame_streams
-                    .then(|| ("x_idn_frames".to_owned(), "1".to_owned())),
-                // Encrypted multicast is taken where offered (§E.17.2).
-                want(Transport::Multicast).then(|| ("x_idn_mc".to_owned(), "1".to_owned())),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-            ..Default::default()
-        }
-        .to_xml();
+        // one stream per frame if asked for (§E.13.1). (Without multicast for a while after
+        // a join failed.)
+        let link_streams = |multicast: bool| {
+            control::EnabledStreams {
+                video: cfg.receive_video,
+                audio: true,
+                text: true,
+                shq_new: !cfg.legacy,
+                multicast,
+                x_idn: [
+                    cfg.wants_lossless()
+                        .then(|| ("x_idn_audio".to_owned(), "f32".to_owned())),
+                    cfg.frame_streams
+                        .then(|| ("x_idn_frames".to_owned(), "1".to_owned())),
+                    // Encrypted multicast is taken where offered (§E.17.2).
+                    multicast.then(|| ("x_idn_mc".to_owned(), "1".to_owned())),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+                ..Default::default()
+            }
+            .to_xml()
+        };
+        let link_streams_xml = link_streams(want(Transport::Multicast));
+        let link_streams_unicast_xml = link_streams(false);
         // The test switch's plain NDI receiver has no link (§E.18.8).
         let plain_ndi = cfg.secure.is_none() && crate::ext::test_plain_ndi();
         let link_cfg =
@@ -214,6 +219,7 @@ impl Worker {
             squic,
             secure_session: false,
             require_checked: Instant::now(),
+            decoder_polled: Instant::now(),
             squic_offered: false,
             fallback_reported: false,
             monitor,
@@ -258,6 +264,7 @@ impl Worker {
             dec_time: 0.0,
             dec_n: 0,
             decode_cpu: Duration::ZERO,
+            next_decoder: "",
             #[cfg(feature = "gpu")]
             next_gpu: None,
             #[cfg(feature = "gpu")]
@@ -281,6 +288,7 @@ impl Worker {
             mc_keys: None,
             mc_seq: Default::default(),
             aac: None,
+            sound_pool: crate::samples::SamplePool::new(SOUND_POOL_KEEP),
             decoder: None,
             link_cfg,
             link_hint: None,
@@ -294,6 +302,8 @@ impl Worker {
             last_upgrade: None,
             retiring: None,
             link_streams_xml,
+            link_streams_unicast_xml,
+            mc_failed: None,
             channels_requested: None,
             size_requested: None,
             identify_logged: None,
@@ -589,9 +599,13 @@ impl Worker {
             ));
             self.fast_until = None;
             *retry_at = Some(Instant::now() + wait);
-        } else if self.ext.has("resume") {
+        } else if self.ext.has("resume") && self.routed_at.is_none() {
             // resume/1: retry the last address every 250 ms for 10 s, from
             // `retry_ms` after a planned restart; not after a shutdown (§E.4).
+            // Not when the source is a routing source: the last address is its target's,
+            // and a session made there directly would never hear a later route; the
+            // normal reconnect starts again from the routing source (§1.8)
+            // (bug run 2026-12).
             let start = match self.bye {
                 Some(crate::ext::Departure::Shutdown) => None,
                 Some(
@@ -668,6 +682,9 @@ impl Worker {
                 self.emit(InputEvent::Error(
                     "secure QUIC: media with a wrong session token (possible attack): session closed".into(),
                 ));
+                // Ended for real, as for the other losses: the reconnect waits for no open
+                // connections, so the suspect session ran on (bug run 2026-12).
+                self.end_session();
                 return Some("secure QUIC media with a wrong session token".into());
             }
             Incoming::Media(k, via, Err(e), _) => {
@@ -675,6 +692,16 @@ impl Worker {
                 return None;
             }
             Incoming::Quic(QEvent::Connected(a)) => {
+                // Only the session's sender is watched for going silent: any host can
+                // open a QUIC connection here, and its idle timeout ended the real session
+                // (bug run 2026-12). Others are left alone (their streams need the
+                // session's ids, and they idle out).
+                if !trx::is_allowed(&self.sender_ip, a.ip()) {
+                    self.log(format!(
+                        "<- quic: connection from {a}, not the session's sender"
+                    ));
+                    return None;
+                }
                 self.log(format!("<- quic: sender connected from {a}"));
                 self.quic_peer = Some(a);
                 return None;

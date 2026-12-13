@@ -15,14 +15,16 @@ mod vst3;
 mod window;
 
 use idn_plugin_host::protocol::{
-    ChainAudio, Msg, SHM_BYTES, SHM_ITEM_BYTES, SHM_SLOT_BYTES, SHM_SLOTS, parse_chains,
-    put_chains, read_msg, shm_get, shm_inputs, shm_put, shm_results, write_msg,
+    ChainAudio, Msg, SHM_BUSY_CHAINS, SHM_BYTES, SHM_ITEM_BYTES, SHM_SLOT_BYTES, SHM_SLOTS,
+    busy_mark, parse_chains, put_chains, read_msg, shm_busy, shm_get, shm_inputs, shm_put,
+    shm_results, write_msg,
 };
 use runloop::{Fired, RunLoop};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{BufReader, BufWriter, Write};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -84,6 +86,47 @@ pub trait Processor: Send {
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize);
 }
 
+/// Parameter changes waiting for a plugin's audio side, from the desk and from the
+/// plugin's own window (both formats). The newest value of each parameter only: a
+/// bypassed plugin isn't processed, and its queue grew with every change until the
+/// bypass ended, then all came in one block (code review).
+#[derive(Clone, Default)]
+pub struct ToAudio(Arc<Mutex<Vec<(u32, f64)>>>);
+
+impl ToAudio {
+    /// `value` for parameter `id` at the next block, in place of one still waiting.
+    pub fn set(&self, id: u32, value: f64) {
+        let mut q = self.0.lock_ok();
+        match q.iter_mut().find(|e| e.0 == id) {
+            Some(e) => e.1 = value,
+            None => q.push((id, value)),
+        }
+    }
+
+    /// What waits, onto the end of `pending` (on the audio side: never waits for the
+    /// main thread; held there, it is taken at the next block).
+    pub fn take_into(&self, pending: &mut Vec<(u32, f64)>) {
+        if let Some(mut q) = self.0.try_lock_ok() {
+            pending.append(&mut q);
+        }
+    }
+}
+
+/// The chain's `chans` channels onto a plugin's inputs: a mono chain feeds every input
+/// of a stereo plugin. One rule for both formats (code review).
+pub fn copy_in(io: &[Vec<f32>], chans: usize, inbuf: &mut [Vec<f32>], frames: usize) {
+    for (j, b) in inbuf.iter_mut().enumerate() {
+        b[..frames].copy_from_slice(&io[j % chans][..frames]);
+    }
+}
+
+/// A plugin's outputs onto the chain's `chans` channels: a mono plugin's on every one.
+pub fn copy_out(outbuf: &[Vec<f32>], io: &mut [Vec<f32>], chans: usize, frames: usize) {
+    for (c, o) in io.iter_mut().enumerate().take(chans) {
+        o[..frames].copy_from_slice(&outbuf[c % outbuf.len()][..frames]);
+    }
+}
+
 /// What a chain's main thread gets when a plugin is made: its run loop and its number.
 pub struct Ui {
     pub runloop: Rc<RunLoop>,
@@ -141,6 +184,31 @@ impl Chain {
 /// for the panel's per-slot meters.
 type Levels = Arc<Mutex<Vec<f32>>>;
 
+/// Where one of a chain's threads notes the plugin it is in, in the desk's shared memory
+/// (`protocol::shm_busy`): the desk reads it when the host crashes, to tell which plugin
+/// did it (code review).
+struct Note {
+    region: Arc<idn_common::shm::Region>,
+    at: usize,
+    /// Its place's token: the place is free again once no thread holds one.
+    _lane: Arc<()>,
+}
+
+impl Note {
+    /// The note's u64.
+    fn cell(&self) -> Option<&AtomicU64> {
+        self.region.atomic_u64(self.at)
+    }
+}
+
+/// Writes `mark` (`busy_mark`; 0: in no plugin) in a thread's note, if it has one: one
+/// store, nothing locked or allocated (the audio thread does it for each plugin).
+fn mark_busy(cell: Option<&AtomicU64>, mark: u64) {
+    if let Some(c) = cell {
+        c.store(mark, Ordering::Release);
+    }
+}
+
 /// Work for a chain's audio thread.
 enum AudioJob {
     /// Block `seq` of its sound, its result to the thread that gathers them.
@@ -150,21 +218,30 @@ enum AudioJob {
     Bypass(usize, bool),
 }
 
-/// Starts a chain's audio thread.
-fn audio_worker(id: u32, done: Sender<(u64, ChainAudio)>, levels: Levels) -> Sender<AudioJob> {
+/// Starts a chain's audio thread; it notes the plugin it processes in `note`.
+fn audio_worker(
+    id: u32,
+    done: Sender<(u64, ChainAudio)>,
+    levels: Levels,
+    note: Option<Note>,
+) -> Sender<AudioJob> {
     let (tx, rx): (Sender<AudioJob>, Receiver<AudioJob>) = channel();
     std::thread::Builder::new()
         .name(format!("chain {id} audio"))
         .spawn(move || {
             priority::audio_this_thread();
             priority::flush_denormals();
+            let cell = note.as_ref().and_then(Note::cell);
             let mut channels = 0usize;
             let mut procs: Vec<(Box<dyn Processor>, bool)> = Vec::new();
             let mut buf: Vec<Vec<f32>> = Vec::new();
             while let Ok(job) = rx.recv() {
                 match job {
                     AudioJob::Install(ch, p, ack) => {
+                        // (The old processors are dropped here: their plugins' code runs.)
+                        mark_busy(cell, busy_mark(id, None, false));
                         procs = p;
+                        mark_busy(cell, 0);
                         channels = ch;
                         buf = vec![Vec::new(); ch];
                         *levels.lock_ok() = vec![0.0; procs.len()];
@@ -179,7 +256,7 @@ fn audio_worker(id: u32, done: Sender<(u64, ChainAudio)>, levels: Levels) -> Sen
                         let out = if procs.is_empty() {
                             b
                         } else {
-                            process(channels, &mut procs, &mut buf, b, &levels)
+                            process(channels, &mut procs, &mut buf, b, &levels, cell)
                         };
                         let _ = done.send((seq, out));
                     }
@@ -190,15 +267,17 @@ fn audio_worker(id: u32, done: Sender<(u64, ChainAudio)>, levels: Levels) -> Sen
     tx
 }
 
-/// A block through its chain.
+/// A block through its chain, each plugin noted in `cell` while it runs.
 fn process(
     channels: usize,
     procs: &mut [(Box<dyn Processor>, bool)],
     buf: &mut [Vec<f32>],
     b: ChainAudio,
     levels: &Levels,
+    cell: Option<&AtomicU64>,
 ) -> ChainAudio {
     let frames = b.frames as usize;
+    let chain = b.chain;
     // The block into the chain's buffers (missing channels silent).
     for (ch, x) in buf.iter_mut().enumerate() {
         x.clear();
@@ -209,13 +288,17 @@ fn process(
         }
     }
     // Each plugin's output peak, kept until read (never waiting for the reader: a busy
-    // lock skips this block's).
-    let mut held = levels.try_lock_ok();
+    // lock skips this block's). Taken after each plugin, never held while one runs: a
+    // plugin hung in its processing held it, and the chain's main thread waited for it
+    // for good at the next "levels" (bug run 2026-12).
     for (i, (p, bypass)) in procs.iter_mut().enumerate() {
         if !*bypass {
+            mark_busy(cell, busy_mark(chain, Some(i), false));
             p.process(buf, frames);
         }
-        if let Some(l) = held.as_mut().and_then(|l| l.get_mut(i)) {
+        if let Some(mut held) = levels.try_lock_ok()
+            && let Some(l) = held.get_mut(i)
+        {
             let peak = buf
                 .iter()
                 .flat_map(|x| x[..frames].iter())
@@ -223,7 +306,7 @@ fn process(
             *l = l.max(peak);
         }
     }
-    drop(held);
+    mark_busy(cell, 0);
     // Into the block's own buffer (no allocation per block when the channels match).
     let mut data = b.data;
     data.clear();
@@ -243,12 +326,14 @@ fn process(
 type Job = (Value, Value);
 
 /// Starts a chain's main thread; it ends (closing windows, dropping its plugins there,
-/// after their audio sides) when its sender is dropped.
+/// after their audio sides) when its sender is dropped. It notes the plugin it calls in
+/// `note`.
 fn main_worker(
     id: u32,
     audio: Sender<AudioJob>,
     events: Sender<Msg>,
     levels: Levels,
+    note: Option<Note>,
 ) -> Sender<Job> {
     let (tx, rx): (Sender<Job>, Receiver<Job>) = channel();
     std::thread::Builder::new()
@@ -257,6 +342,7 @@ fn main_worker(
             // Plugins' windows draw here: below the audio threads, so a busy interface
             // never keeps them waiting for a CPU.
             priority::lower_this_thread();
+            let cell = note.as_ref().and_then(Note::cell);
             let rl = Rc::new(RunLoop::default());
             let mut chain: Option<Chain> = None;
             let mut next_owner = 1u64;
@@ -280,21 +366,33 @@ fn main_worker(
                     }
                 };
                 if let Some((v, request)) = job {
-                    let mut r =
-                        match command(&v, &mut chain, &rl, &mut next_owner, &audio, id, &levels) {
-                            Ok(r) => r,
-                            Err(e) => json!({"error": e}),
-                        };
+                    let plugin = v["index"].as_u64().map(|i| i as usize);
+                    mark_busy(cell, busy_mark(id, plugin, true));
+                    let mut r = match command(
+                        &v,
+                        &mut chain,
+                        &rl,
+                        &mut next_owner,
+                        &audio,
+                        id,
+                        &levels,
+                        cell,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => json!({"error": e}),
+                    };
+                    mark_busy(cell, 0);
                     r["id"] = request;
                     let _ = events.send(Msg::Json(r));
                 }
                 if let Some(c) = chain.as_mut() {
-                    service(id, c, &rl, &events);
+                    service(id, c, &rl, &events, cell);
                 }
             }
             // The audio side goes first, then the plugins (CLAP deactivates with it back).
             // An audio thread stuck in a plugin still holds their processors: they are
             // kept for good then, never unloaded under a running call.
+            mark_busy(cell, busy_mark(id, None, true));
             let (ack, done) = channel();
             let freed = audio.send(AudioJob::Install(0, Vec::new(), ack)).is_err()
                 || done.recv_timeout(Duration::from_secs(2)).is_ok();
@@ -303,30 +401,55 @@ fn main_worker(
             } else {
                 std::mem::forget(chain);
             }
+            mark_busy(cell, 0);
         })
         .expect("a thread for a chain");
     tx
 }
 
-/// Timers, descriptors, windows closed or resized, and parameters moved in windows.
-fn service(id: u32, c: &mut Chain, rl: &RunLoop, events: &Sender<Msg>) {
+/// Timers, descriptors, windows closed or resized, and parameters moved in windows; the
+/// plugin called noted in `cell` (the chain's main thread's note).
+fn service(
+    id: u32,
+    c: &mut Chain,
+    rl: &RunLoop,
+    events: &Sender<Msg>,
+    cell: Option<&AtomicU64>,
+) {
     for f in rl.due() {
         match f {
-            Fired::Func(f) => f(),
+            Fired::Func(f) => {
+                mark_busy(cell, busy_mark(id, None, true));
+                f();
+            }
             Fired::Timer(owner, t) => {
-                if let Some(s) = c.plugins.iter_mut().find(|s| s.owner == owner) {
+                if let Some((i, s)) = c
+                    .plugins
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, s)| s.owner == owner)
+                {
+                    mark_busy(cell, busy_mark(id, Some(i), true));
                     s.plugin.on_timer(t);
                 }
             }
             Fired::Fd(owner, fd, flags) => {
-                if let Some(s) = c.plugins.iter_mut().find(|s| s.owner == owner) {
+                if let Some((i, s)) = c
+                    .plugins
+                    .iter_mut()
+                    .enumerate()
+                    .find(|(_, s)| s.owner == owner)
+                {
+                    mark_busy(cell, busy_mark(id, Some(i), true));
                     s.plugin.on_fd(fd, flags);
                 }
             }
         }
     }
+    mark_busy(cell, busy_mark(id, None, true));
     window::pump();
     for (i, s) in c.plugins.iter_mut().enumerate() {
+        mark_busy(cell, busy_mark(id, Some(i), true));
         if let Some(w) = s.window.as_mut() {
             if w.closed() || s.plugin.editor_gone() {
                 s.plugin.close_editor();
@@ -344,6 +467,7 @@ fn service(id: u32, c: &mut Chain, rl: &RunLoop, events: &Sender<Msg>) {
             ));
         }
     }
+    mark_busy(cell, 0);
 }
 
 /// How long a block may take before its slow chains are left out of the answer: the desk
@@ -422,7 +546,11 @@ fn main() {
     let (done_tx, done_rx) = channel::<(u64, ChainAudio)>();
     let mut workers: BTreeMap<u32, (Sender<Job>, Sender<AudioJob>)> = BTreeMap::new();
     // The desk's shared memory for the audio, once it offers one (`shm`).
-    let mut shm: Option<idn_common::shm::Region> = None;
+    let mut shm: Option<Arc<idn_common::shm::Region>> = None;
+    // Each place for notes in it (`Note`), free once no chain's thread holds its token: a
+    // removed chain's threads keep it until they end (bug run 2026-12: it went to the next
+    // chain at once, and the old threads' last notes wrote over the new one's).
+    let lanes: Vec<Arc<()>> = (0..SHM_BUSY_CHAINS).map(|_| Arc::new(())).collect();
     // Chains that missed a block's limit, with that block: sent nothing until it's back.
     let mut stuck: BTreeMap<u32, u64> = BTreeMap::new();
     let mut shm_buf: Vec<u8> = Vec::new();
@@ -436,10 +564,28 @@ fn main() {
                     Some(n) => {
                         if cmd == "chain" && !workers.contains_key(&n) {
                             let levels = Levels::default();
-                            let audio = audio_worker(n, done_tx.clone(), levels.clone());
-                            let main = main_worker(n, audio.clone(), out_tx.clone(), levels);
+                            // Its place for notes, if one is free (and shared memory is in
+                            // use): else a crash in it isn't tied to a plugin.
+                            let lane = lanes.iter().position(|t| Arc::strong_count(t) == 1);
+                            let note_for = |main: bool| {
+                                shm.clone().zip(lane).map(|(region, l)| Note {
+                                    region,
+                                    at: shm_busy(l, main),
+                                    _lane: lanes[l].clone(),
+                                })
+                            };
+                            let audio =
+                                audio_worker(n, done_tx.clone(), levels.clone(), note_for(false));
+                            let main = main_worker(
+                                n,
+                                audio.clone(),
+                                out_tx.clone(),
+                                levels,
+                                note_for(true),
+                            );
                             workers.insert(n, (main, audio));
                             stuck.remove(&n);
+                            forget_told(n);
                         }
                         match workers.get(&n) {
                             None => json!({"error": "no such chain"}),
@@ -451,6 +597,7 @@ fn main() {
                                 if cmd == "remove" {
                                     workers.remove(&n);
                                     stuck.remove(&n);
+                                    forget_told(n);
                                 }
                                 if sent {
                                     continue;
@@ -463,13 +610,14 @@ fn main() {
                         // The audio through the desk's shared memory (protocol.rs).
                         "shm" => {
                             let fits = v["slots"].as_u64() == Some(SHM_SLOTS as u64)
-                                && v["slot_bytes"].as_u64() == Some(SHM_SLOT_BYTES as u64);
+                                && v["slot_bytes"].as_u64() == Some(SHM_SLOT_BYTES as u64)
+                                && v["busy_chains"].as_u64() == Some(SHM_BUSY_CHAINS as u64);
                             match idn_common::shm::Region::open(
                                 v["name"].as_str().unwrap_or(""),
                                 SHM_BYTES,
                             ) {
                                 Ok(r) if fits => {
-                                    shm = Some(r);
+                                    shm = Some(Arc::new(r));
                                     json!({"ok": true})
                                 }
                                 Ok(_) => json!({"error": "another layout of shared memory"}),
@@ -533,6 +681,24 @@ fn main() {
     }
 }
 
+// What the desk was told of each chain: "stuck" at most once a second, "running" only
+// after a "stuck" (one just too slow for the block said both every block).
+thread_local! {
+    static TOLD: std::cell::RefCell<BTreeMap<u32, Instant>> = Default::default();
+}
+// (Told "stuck" since it last ran: the desk is to hear it runs again.)
+thread_local! {
+    static SAID_STUCK: std::cell::RefCell<std::collections::BTreeSet<u32>> = Default::default();
+}
+
+/// Chain `chain` removed, or made again under its number: what the desk was told of it
+/// forgotten, so the next chain of that number that hangs is told "stuck" (it was never
+/// told while the old one's "stuck" was remembered; bug run 2026-12).
+fn forget_told(chain: u32) {
+    TOLD.with(|t| t.borrow_mut().remove(&chain));
+    SAID_STUCK.with(|s| s.borrow_mut().remove(&chain));
+}
+
 /// Every chain's block to its audio thread at once, then the results gathered (within
 /// [`BLOCK_LIMIT`]; a chain late past it is left out, and plays dry). Chains in `stuck`
 /// get nothing until their late result arrives; both changes are told to the desk
@@ -545,11 +711,6 @@ fn run_block(
     stuck: &mut BTreeMap<u32, u64>,
     events: &Sender<Msg>,
 ) -> Vec<ChainAudio> {
-    // What the desk was told of each chain: "stuck" at most once a second, "running" only
-    // after a "stuck" (one just too slow for the block said both every block).
-    thread_local! {
-        static TOLD: std::cell::RefCell<BTreeMap<u32, Instant>> = Default::default();
-    }
     let tell_stuck = |chain: u32| {
         TOLD.with(|t| {
             let mut t = t.borrow_mut();
@@ -562,10 +723,6 @@ fn run_block(
             due
         })
     };
-    // (Told "stuck" since it last ran: the desk is to hear it runs again.)
-    thread_local! {
-        static SAID_STUCK: std::cell::RefCell<std::collections::BTreeSet<u32>> = Default::default();
-    }
     let back = |chain: u32, stuck: &mut BTreeMap<u32, u64>| {
         if stuck.remove(&chain).is_some() && SAID_STUCK.with(|s| s.borrow_mut().remove(&chain)) {
             eprintln!("idn-plugin-host: chain {chain} answers again");
@@ -588,11 +745,27 @@ fn run_block(
     let mut waiting = Vec::new();
     for b in blocks {
         let chain = b.chain;
-        if !stuck.contains_key(&chain)
-            && let Some((_, a)) = workers.get(&chain)
-            && a.send(AudioJob::Block(seq, b)).is_ok()
-        {
+        if stuck.contains_key(&chain) {
+            continue;
+        }
+        let Some((_, a)) = workers.get(&chain) else {
+            continue;
+        };
+        if a.send(AudioJob::Block(seq, b)).is_ok() {
             waiting.push(chain);
+            continue;
+        }
+        // Its audio thread ended (a plugin panicked in it): left out from now on, and
+        // the desk told once, as for a chain that stopped answering (code review: left
+        // out of every block with no word, the panel showing it running).
+        stuck.insert(chain, seq);
+        if SAID_STUCK.with(|s| s.borrow_mut().insert(chain)) {
+            eprintln!("idn-plugin-host: chain {chain}'s audio thread ended: left out");
+            let _ = events.send(Msg::Json(json!({
+                "event": "failed",
+                "chain": chain,
+                "error": "a plugin crashed this strip's audio: it plays without its plugins",
+            })));
         }
     }
     let mut done = Vec::with_capacity(waiting.len());
@@ -611,20 +784,27 @@ fn run_block(
     for chain in waiting {
         if !done.iter().any(|c| c.chain == chain) {
             stuck.insert(chain, seq);
-            if !SAID_STUCK.with(|s| s.borrow().contains(&chain)) && tell_stuck(chain) {
-                SAID_STUCK.with(|s| s.borrow_mut().insert(chain));
-                eprintln!(
-                    "idn-plugin-host: chain {chain} missed block {seq}: left out until it answers"
-                );
-                let _ = events.send(Msg::Json(json!({"event": "stuck", "chain": chain})));
-            }
+        }
+    }
+    // Every chain left out and not told of yet: told now, or once the last "stuck" told
+    // of it is a second old (only a chain just left out was looked at: one that answered
+    // and hung again within the second was left out for good with no word; bug run
+    // 2026-12).
+    for (&chain, &since) in stuck.iter() {
+        if !SAID_STUCK.with(|s| s.borrow().contains(&chain)) && tell_stuck(chain) {
+            SAID_STUCK.with(|s| s.borrow_mut().insert(chain));
+            eprintln!(
+                "idn-plugin-host: chain {chain} missed block {since}: left out until it answers"
+            );
+            let _ = events.send(Msg::Json(json!({"event": "stuck", "chain": chain})));
         }
     }
     done.sort_by_key(|c| c.chain);
     done
 }
 
-/// A chain's command on its main thread.
+/// A chain's command on its main thread (`cell`: its note, for the plugin being made).
+#[allow(clippy::too_many_arguments)]
 fn command(
     v: &Value,
     chain: &mut Option<Chain>,
@@ -633,6 +813,7 @@ fn command(
     audio: &Sender<AudioJob>,
     id: u32,
     levels: &Levels,
+    cell: Option<&AtomicU64>,
 ) -> Result<Value, String> {
     let index = || {
         v["index"]
@@ -658,6 +839,7 @@ fn command(
             let mut plugins = Vec::new();
             for p in v["plugins"].as_array().cloned().unwrap_or_default() {
                 let key = p["key"].as_str().ok_or("plugins: each with a key")?;
+                mark_busy(cell, busy_mark(id, Some(plugins.len()), true));
                 let owner = *next_owner;
                 *next_owner += 1;
                 let mut plug = open(
@@ -684,6 +866,7 @@ fn command(
                     window: None,
                 });
             }
+            mark_busy(cell, busy_mark(id, None, true));
             let procs: Vec<(Box<dyn Processor>, bool)> = plugins
                 .iter_mut()
                 .map(|s| (s.plugin.processor(), s.bypass))
@@ -830,4 +1013,119 @@ fn params_json(ps: Vec<Param>) -> Value {
             .map(|p| json!({"id": p.id, "name": p.name, "min": p.min, "max": p.max, "default": p.default, "value": p.value, "text": p.text}))
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Changes for a plugin that isn't processed (bypassed) keep one value a parameter,
+    /// the newest, not every change (code review).
+    #[test]
+    fn a_waiting_parameter_keeps_its_newest_value_only() {
+        let q = ToAudio::default();
+        for k in 0..10_000 {
+            q.set(3, f64::from(k) / 10_000.0);
+            q.set(7, 0.5);
+        }
+        let mut pending = Vec::new();
+        q.take_into(&mut pending);
+        assert_eq!(pending, vec![(3, 0.9999), (7, 0.5)]);
+        q.take_into(&mut pending);
+        assert_eq!(pending.len(), 2, "taken once");
+    }
+
+    /// The levels aren't held while a plugin processes: one hung in its processing kept
+    /// them, and the chain's main thread waited for them for good (bug run 2026-12).
+    #[test]
+    fn the_levels_are_free_while_a_plugin_processes() {
+        struct Waits(std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>);
+        impl Processor for Waits {
+            fn process(&mut self, _io: &mut [Vec<f32>], _frames: usize) {
+                let _ = self.1.send(());
+                let _ = self.0.recv();
+            }
+        }
+        let (go, wait) = channel::<()>();
+        let (inside, entered) = channel::<()>();
+        let levels: Levels = Arc::new(Mutex::new(vec![0.0]));
+        let l = levels.clone();
+        let t = std::thread::spawn(move || {
+            let p: Box<dyn Processor> = Box::new(Waits(wait, inside));
+            let mut procs = vec![(p, false)];
+            let mut buf: Vec<Vec<f32>> = vec![Vec::new()];
+            let b = ChainAudio {
+                chain: 1,
+                channels: 1,
+                frames: 4,
+                data: vec![0.5; 4],
+            };
+            process(1, &mut procs, &mut buf, b, &l, None)
+        });
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(levels.try_lock().is_ok(), "held while the plugin runs");
+        go.send(()).unwrap();
+        let out = t.join().unwrap();
+        assert_eq!(out.data, vec![0.5; 4]);
+        assert_eq!(levels.lock().unwrap()[0], 0.5);
+    }
+
+    /// A mono chain feeds both inputs of a stereo plugin; a mono plugin's output goes on
+    /// both channels of a stereo chain.
+    #[test]
+    fn channels_wrap_between_chain_and_plugin() {
+        let io = vec![vec![1.0f32; 4]];
+        let mut inbuf = vec![vec![0.0f32; 4]; 2];
+        copy_in(&io, 1, &mut inbuf, 4);
+        assert!(inbuf.iter().all(|b| b == &[1.0; 4]));
+        let mut io = vec![vec![0.0f32; 4]; 2];
+        copy_out(&[vec![2.0f32; 4]], &mut io, 2, 3);
+        assert!(io.iter().all(|b| b == &[2.0, 2.0, 2.0, 0.0]));
+    }
+
+    /// A chain that answers once and hangs again within the second is told "stuck" once
+    /// the second is up; one removed while told "stuck" and made again under its number
+    /// is told "stuck" when it hangs (bug run 2026-12: both left out for good, no word).
+    #[test]
+    fn a_hung_chain_is_always_told_stuck() {
+        let (done_tx, done_rx) = channel::<(u64, ChainAudio)>();
+        let (events, heard) = channel::<Msg>();
+        // Chain 3's threads: nothing ever answers (its jobs are kept, never read).
+        let (main, _jobs) = channel::<Job>();
+        let (audio, _blocks) = channel::<AudioJob>();
+        let workers = BTreeMap::from([(3u32, (main, audio))]);
+        let block = || {
+            vec![ChainAudio {
+                chain: 3,
+                channels: 1,
+                frames: 32,
+                data: vec![0.0; 32],
+            }]
+        };
+        let told = || -> Vec<String> {
+            heard
+                .try_iter()
+                .filter_map(|m| match m {
+                    Msg::Json(v) => v["event"].as_str().map(str::to_owned),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut stuck = BTreeMap::new();
+        run_block(1, block(), &workers, &done_rx, &mut stuck, &events);
+        assert_eq!(told(), ["stuck"]);
+        // Its late result comes: it runs again, and misses the next block, within the
+        // second (told then only if the second was up already).
+        done_tx.send((1, block().remove(0))).unwrap();
+        run_block(2, block(), &workers, &done_rx, &mut stuck, &events);
+        std::thread::sleep(Duration::from_millis(1100));
+        // Left out of every block since: told once the second is up.
+        run_block(3, block(), &workers, &done_rx, &mut stuck, &events);
+        assert_eq!(told(), ["running", "stuck"]);
+        // Removed while stuck, made again under its number, and it hangs: told.
+        stuck.remove(&3);
+        forget_told(3);
+        run_block(4, block(), &workers, &done_rx, &mut stuck, &events);
+        assert_eq!(told(), ["stuck"]);
+    }
 }

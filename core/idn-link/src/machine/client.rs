@@ -10,6 +10,19 @@
 //! changes (a switch, a join, a leave), and has one outbox for the machine, emptied when
 //! the active site changes to another (what waits was for the site it was queued under;
 //! what is queued while no site is active waits for the next one).
+//!
+//! The link's parts, a file each: `site` (following the active site, the outbox's site,
+//! joining by token, leaving), `session` (the connect loop, one connection, the outbox
+//! drained, the Site Manager's streams served, pings), `upgrade` (a WebSocket link moved
+//! to QUIC, directly or by hole punching), `config` (the Site Manager's settings handed
+//! over, its addresses and revocation list kept) and `commands` (what the Site Manager
+//! sends down, and its commands claimed and run).
+
+mod commands;
+mod config;
+mod session;
+mod site;
+mod upgrade;
 
 use crate::machine::sites::{Joined, LinkSite, SiteStore};
 use crate::punch::{self, LinkTimings, Offer, Retry};
@@ -29,9 +42,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc, oneshot};
 
-/// Items sent together on one stream, in order.
-const BATCH: usize = 64;
-const BATCH_BYTES: usize = 4 << 20;
 /// How long the Node's program has to answer a request from the Site Manager: under the
 /// Site Manager's own 60 s wait, so its answer (not a cut connection) is what arrives; it
 /// was 30 s, under an action's own 60 s and SQL's 40 s (deep bug run 2026-11-09).
@@ -41,37 +51,10 @@ pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(55);
 pub const SCREEN_START_TIMEOUT: Duration = Duration::from_secs(80);
 /// How often the active site is looked at (a switch, join or leave made elsewhere).
 const SITE_LOOK: Duration = Duration::from_secs(2);
-/// The outbox's note of the site its items were queued for.
-const OUTBOX_SITE: &str = "outbox.site";
 /// The link request telling the Site Manager this machine leaves its site (§N.43.3).
 pub const LEAVE: &str = "idn.link.leave";
 /// How long leaving waits for the Site Manager's answer to [`LEAVE`].
 pub const LEAVE_WAIT: Duration = Duration::from_secs(3);
-/// While on the WebSocket, QUIC is tried again after the first of these, the wait
-/// doubling up to the last (`IDN_LINK_QUIC_RETRY_S`, idn-link.md §L.4.3).
-const QUIC_RECHECK_FIRST: Duration = Duration::from_secs(10);
-const QUIC_RETRY_DEFAULT: Duration = Duration::from_secs(300);
-const QUIC_RETRY_RANGE: (u64, u64) = (10, 3600);
-
-/// The longest wait between QUIC tries while on the WebSocket: `IDN_LINK_QUIC_RETRY_S`
-/// (seconds, 10-3600) or [`QUIC_RETRY_DEFAULT`].
-fn quic_retry_max() -> Duration {
-    quic_retry_from(idn_common::switches::value("IDN_LINK_QUIC_RETRY_S").as_deref())
-}
-
-fn quic_retry_from(v: Option<&str>) -> Duration {
-    v.and_then(|v| v.trim().parse::<u64>().ok())
-        .map(|s| Duration::from_secs(s.clamp(QUIC_RETRY_RANGE.0, QUIC_RETRY_RANGE.1)))
-        .unwrap_or(QUIC_RETRY_DEFAULT)
-}
-
-/// The wait before QUIC try `n` (0: the first) while on the WebSocket: 10 s, doubling,
-/// at most `max`. A try missed while the network came back is made again within seconds.
-fn quic_recheck_wait(n: u32, max: Duration) -> Duration {
-    QUIC_RECHECK_FIRST
-        .saturating_mul(1u32 << n.min(16))
-        .min(max)
-}
 /// How long QUIC gets before the WebSocket is tried.
 const QUIC_FIRST: Duration = Duration::from_secs(2);
 /// What the Site Manager is told when the Node closes its link to stop.
@@ -221,6 +204,10 @@ pub struct Status {
 /// Someone waiting for a running command's answer.
 type Answering = oneshot::Sender<(u8, Vec<u8>)>;
 
+/// The link's state, shared by its tasks. Locks are taken in this order when more than
+/// one is held: `site.refreshing`, then `config.one`, then `site.now`, then `config.keys`
+/// or `config.now` (each alone after that); `site.urls_keeping` before `site.urls_to_keep`;
+/// `site.crl_keeping` before `site.now`.
 struct Shared {
     cfg: LinkConfig,
     sites: Arc<dyn SiteStore>,
@@ -229,41 +216,82 @@ struct Shared {
     wake: Notify,
     /// The site changed (joined or left): reconnect.
     kick: Notify,
-    /// The active site with link addresses, as last looked at.
-    site: Mutex<Option<LinkSite>>,
-    /// Held through each [`LinkClient::refresh_site`].
-    refreshing: Mutex<()>,
     status: Mutex<Status>,
     commands: mpsc::Sender<Command>,
     commands_rx: Mutex<Option<mpsc::Receiver<Command>>>,
     link: Mutex<Option<Link>>,
     stop: std::sync::atomic::AtomicBool,
-    /// Takes what the Site Manager sends down (local MQTT, idn-site-manager.md §SM.6.4); `false`: not taken.
-    downlink: Mutex<Option<Downlink>>,
+    /// The active site, and the outbox's and addresses' state that follows it.
+    site: SiteState,
+    /// The Site Manager's settings for this machine, and who wants them.
+    config: ConfigState,
+    /// What the Site Manager sends down, and its commands running.
+    down: DownState,
+    /// Moving a WebSocket link to QUIC, and the pings.
+    upgrade: UpgradeState,
+    /// Live streams over the link (idn-link.md §L.9.3).
+    streams: crate::machine::streams::Streams,
+    /// Large files over the link (idn-link.md §L.9.2).
+    files: Arc<crate::machine::files::NodeFiles>,
+}
+
+/// The active site ([`Shared::site`]).
+struct SiteState {
+    /// The active site with link addresses, as last looked at.
+    now: Mutex<Option<LinkSite>>,
+    /// Held through each [`LinkClient::refresh_site`].
+    refreshing: Mutex<()>,
+    /// The outbox still holds items queued for another site (they couldn't be deleted
+    /// when the site changed): nothing is sent from it until they are gone.
+    outbox_foreign: std::sync::atomic::AtomicBool,
+    /// The address the link in use was reached at (a QUIC link a WebSocket link moved
+    /// to: the WebSocket's); kept beside the Site Manager's new list (idn-link.md §L.4.5).
+    url_now: Mutex<Option<String>>,
+    /// The Site Manager's latest addresses still to keep in a slot, and held while they
+    /// are kept ([`LinkClient::apply_config`]).
+    urls_to_keep: Mutex<Option<(String, Vec<String>)>>,
+    urls_keeping: Mutex<()>,
+    /// Held while a revocation list is kept in a slot ([`LinkClient::apply_config`]).
+    crl_keeping: Mutex<()>,
+}
+
+/// The Site Manager's settings for this machine ([`Shared::config`]).
+struct ConfigState {
+    /// The latest (idn-node.md §N.44).
+    now: Mutex<serde_json::Value>,
+    /// Who wants them.
+    on_config: Mutex<Option<OnConfig>>,
+    /// What the site's tokens are checked with, from its settings' `options`
+    /// (idn-link.md §L.4.8): for a machine with no trust connection to the site.
+    keys: Mutex<Option<idn_web::SiteKeys>>,
+    /// Held while the settings are handed to `on_config` and while a site change clears
+    /// them for `on_site`: one at a time, so a late hand-over of the last site's settings
+    /// can't follow the change and put them back.
+    one: Mutex<()>,
+    /// Called when the active site changes (another, or none).
+    on_site: Mutex<Option<OnSite>>,
+}
+
+/// What the Site Manager sends down ([`Shared::down`]).
+struct DownState {
+    /// Takes what the Site Manager sends down (local MQTT, idn-site-manager.md §SM.6.4).
+    taker: Mutex<Option<Downlink>>,
     /// A taker for what is sent down is coming (the local MQTT endpoint is on in the
     /// machine's settings and not started yet): items sent down meanwhile wait for it.
-    downlink_expected: std::sync::atomic::AtomicBool,
+    expected: std::sync::atomic::AtomicBool,
     /// A taker was set, or none is coming after all.
-    downlink_set: Notify,
+    set: Notify,
     /// Ids of items taken lately (the Site Manager sends again after a lost answer).
     seen: Mutex<std::collections::VecDeque<[u8; 16]>>,
     /// Ids of items being handed over now (claimed at the duplicate check, until taken or
     /// not): the same item sent again meanwhile isn't handed over a second time.
-    downlink_claims: Mutex<std::collections::HashSet<[u8; 16]>>,
+    claims: Mutex<std::collections::HashSet<[u8; 16]>>,
     /// Commands running now, by id, with whoever waits for the same command's answer.
     running: Mutex<HashMap<[u8; 16], Vec<Answering>>>,
-    /// The Site Manager's latest settings for this machine (idn-node.md §N.44), and who wants them.
-    config: Mutex<serde_json::Value>,
-    on_config: Mutex<Option<OnConfig>>,
-    /// What the site's tokens are checked with, from its settings' `options`
-    /// (idn-link.md §L.4.8): for a machine with no trust connection to the site.
-    keys: Mutex<Option<idn_open_protocol::web::SiteKeys>>,
-    /// Held while the settings are handed to `on_config` and while a site change clears
-    /// them for `on_site`: one at a time, so a late hand-over of the last site's settings
-    /// can't follow the change and put them back.
-    config_one: Mutex<()>,
-    /// Called when the active site changes (another, or none).
-    on_site: Mutex<Option<OnSite>>,
+}
+
+/// Moving to QUIC ([`Shared::upgrade`]).
+struct UpgradeState {
     /// The Site Manager's latest QUIC offer on this WebSocket link (idn-link.md §L.4.4).
     offer: tokio::sync::watch::Sender<Option<Offer>>,
     /// When QUIC is tried again; kept from one link to the next.
@@ -272,17 +300,6 @@ struct Shared {
     ping_s: std::sync::atomic::AtomicU64,
     /// Held while a batch is on its way: a move to QUIC waits for its answer.
     sending: tokio::sync::Mutex<()>,
-    /// Live streams over the link (idn-link.md §L.9.3).
-    streams: crate::machine::streams::Streams,
-    /// Large files over the link (idn-link.md §L.9.2).
-    files: Arc<crate::machine::files::NodeFiles>,
-    /// The address the link in use was reached at (a QUIC link a WebSocket link moved
-    /// to: the WebSocket's); kept beside the Site Manager's new list (idn-link.md §L.4.5).
-    url_now: Mutex<Option<String>>,
-    /// The Site Manager's latest addresses still to keep in a slot, and held while they
-    /// are kept ([`LinkClient::apply_config`]).
-    urls_to_keep: Mutex<Option<(String, Vec<String>)>>,
-    urls_keeping: Mutex<()>,
 }
 
 type Downlink = Arc<dyn Fn(&Item) -> bool + Send + Sync>;
@@ -292,16 +309,6 @@ type OnSite = Arc<dyn Fn() + Send + Sync>;
 /// The Node's link to its Site Manager. Cheap to clone.
 #[derive(Clone)]
 pub struct LinkClient(Arc<Shared>);
-
-/// An item sent down being handed over ([`LinkClient::downlink`]): its claim goes when
-/// this drops (taken, refused, not taken, or the stream gone).
-struct DownlinkClaim<'a>(&'a LinkClient, [u8; 16]);
-
-impl Drop for DownlinkClaim<'_> {
-    fn drop(&mut self) {
-        self.0.0.downlink_claims.lock_ok().remove(&self.1);
-    }
-}
 
 use idn_common::text::base64 as b64;
 
@@ -351,32 +358,42 @@ impl LinkClient {
             outbox,
             wake: Notify::new(),
             kick: Notify::new(),
-            site: Mutex::new(site.clone()),
-            refreshing: Mutex::new(()),
             commands: tx,
             commands_rx: Mutex::new(Some(rx)),
             link: Mutex::new(None),
             stop: Default::default(),
-            downlink: Mutex::new(None),
-            downlink_expected: downlink_expected.into(),
-            downlink_set: Notify::new(),
-            seen: Mutex::new(std::collections::VecDeque::new()),
-            downlink_claims: Mutex::new(std::collections::HashSet::new()),
-            running: Mutex::new(HashMap::new()),
-            config: Mutex::new(serde_json::Value::Null),
-            on_config: Mutex::new(None),
-            keys: Mutex::new(None),
-            config_one: Mutex::new(()),
-            on_site: Mutex::new(None),
-            offer: tokio::sync::watch::channel(None).0,
-            retry: Mutex::new(Retry::new(&LinkTimings::default())),
-            ping_s: LinkTimings::default().ping_s.into(),
-            sending: tokio::sync::Mutex::new(()),
+            site: SiteState {
+                now: Mutex::new(site.clone()),
+                refreshing: Mutex::new(()),
+                outbox_foreign: false.into(),
+                url_now: Mutex::new(None),
+                urls_to_keep: Mutex::new(None),
+                urls_keeping: Mutex::new(()),
+                crl_keeping: Mutex::new(()),
+            },
+            config: ConfigState {
+                now: Mutex::new(serde_json::Value::Null),
+                on_config: Mutex::new(None),
+                keys: Mutex::new(None),
+                one: Mutex::new(()),
+                on_site: Mutex::new(None),
+            },
+            down: DownState {
+                taker: Mutex::new(None),
+                expected: downlink_expected.into(),
+                set: Notify::new(),
+                seen: Mutex::new(std::collections::VecDeque::new()),
+                claims: Mutex::new(std::collections::HashSet::new()),
+                running: Mutex::new(HashMap::new()),
+            },
+            upgrade: UpgradeState {
+                offer: tokio::sync::watch::channel(None).0,
+                retry: Mutex::new(Retry::new(&LinkTimings::default())),
+                ping_s: LinkTimings::default().ping_s.into(),
+                sending: tokio::sync::Mutex::new(()),
+            },
             streams: Default::default(),
             files,
-            url_now: Mutex::new(None),
-            urls_to_keep: Mutex::new(None),
-            urls_keeping: Mutex::new(()),
         }));
         node.follow_outbox(site.as_ref());
         // Copies in `files/out/` no offer in the outbox is for (the Node stopped between
@@ -409,7 +426,7 @@ impl LinkClient {
             let weak = Arc::downgrade(&node.0);
             node.0.sites.set_link_state(Arc::new(move || {
                 let shared = weak.upgrade()?;
-                let slot = shared.site.lock_ok().as_ref().map(|s| s.slot.clone())?;
+                let slot = shared.site.now.lock_ok().as_ref().map(|s| s.slot.clone())?;
                 let st = shared.status.lock_ok();
                 Some(crate::machine::sites::LinkNow {
                     slot,
@@ -442,253 +459,10 @@ impl LinkClient {
         Ok(node)
     }
 
-    /// The active site looked at again: when it changed (another site, other addresses or
-    /// certificates, or none), the link ends and starts again on it, the outbox follows
-    /// ([`Self::follow_outbox`]) and whoever wants to know is told. A newer revocation list
-    /// alone is just kept.
-    pub fn refresh_site(&self) {
-        // One at a time, from the read of the active site on: the 2 s refresh and a
-        // join's or leave's, interleaved, put back the site read before the other's
-        // change (and deleted the new site's outbox).
-        let _one = self.0.refreshing.lock_ok();
-        let now = linked(self.0.sites.active());
-        let changed = {
-            let mut cur = self.0.site.lock_ok();
-            let changed = match (cur.as_ref(), now.as_ref()) {
-                (Some(a), Some(b)) => !a.same_link(b),
-                (None, None) => false,
-                _ => true,
-            };
-            // A newer revocation list or new addresses: kept for the next connections,
-            // the link as it is.
-            if changed
-                || cur.as_ref().map(|s| (&s.crl, &s.urls))
-                    != now.as_ref().map(|s| (&s.crl, &s.urls))
-            {
-                *cur = now.clone();
-            }
-            changed
-        };
-        if !changed {
-            return;
-        }
-        {
-            let mut st = self.0.status.lock_ok();
-            st.enrolled = now.is_some();
-            st.site = now.as_ref().and_then(site_id);
-            st.connected = false;
-            st.transport = None;
-            st.quic_via = None;
-            st.quic_error = None;
-            st.last_error = None;
-        }
-        idn_open_protocol::log::log(&match &now {
-            Some(s) => format!(
-                "link: the active site is {} ({})",
-                s.slot,
-                s.urls.join(", ")
-            ),
-            None => "link: no active site with link addresses: the link is off".to_owned(),
-        });
-        self.follow_outbox(now.as_ref());
-        // The new site's settings arrive at its hello, whatever the last site's were.
-        // (Under `config_one`: a hand-over of the last site's settings running now ends
-        // first; one waiting reads them cleared.)
-        {
-            let _one = self.0.config_one.lock_ok();
-            *self.0.config.lock_ok() = serde_json::Value::Null;
-            *self.0.keys.lock_ok() = None;
-            let f = self.0.on_site.lock_ok().clone();
-            if let Some(f) = f {
-                f();
-            }
-        }
-        self.drop_link("the active site changed");
-        self.0.kick.notify_one();
-    }
-
-    /// Whether `site` is still the active site's link (a session started for it).
-    fn still_site(&self, site: &LinkSite) -> bool {
-        self.0
-            .site
-            .lock_ok()
-            .as_ref()
-            .is_some_and(|s| s.same_link(site))
-    }
-
-    /// The outbox is the active site's: when the site its items were queued under (noted
-    /// in `outbox.site`) is no longer the active one, they are deleted. Items queued while
-    /// no site was active go to the next one.
-    fn follow_outbox(&self, site: Option<&LinkSite>) {
-        let id = site
-            .and_then(|s| crate::machine::sites::ca_id(&s.ca))
-            .unwrap_or_default();
-        let path = self.0.cfg.state_dir.join(OUTBOX_SITE);
-        let was = std::fs::read_to_string(&path)
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
-        if was == id {
-            return;
-        }
-        if !was.is_empty() {
-            let mut gone = 0usize;
-            loop {
-                match self.0.outbox.peek(0, 1000) {
-                    Ok(b) if !b.is_empty() => {
-                        let seqs: Vec<u64> = b.iter().map(|(s, _)| *s).collect();
-                        if let Err(e) = self.0.outbox.remove_all(&seqs) {
-                            idn_open_protocol::log::log(&format!("link: emptying the outbox: {e}"));
-                            break;
-                        }
-                        // A file offer deleted: the copy kept for it in `files/out/` too.
-                        for (_, it) in &b {
-                            self.0.files.offer_settled(it);
-                        }
-                        gone += seqs.len();
-                    }
-                    Ok(_) => break,
-                    Err(e) => {
-                        idn_open_protocol::log::log(&format!("link: emptying the outbox: {e}"));
-                        break;
-                    }
-                }
-            }
-            if gone > 0 {
-                idn_open_protocol::log::log(&format!(
-                    "link: {gone} item(s) in the outbox were for site {was}, no longer the active site: deleted"
-                ));
-            }
-        }
-        if let Err(e) = idn_common::fsutil::write_atomic(&path, id.as_bytes()) {
-            idn_open_protocol::log::log(&format!("link: {}: {e}", path.display()));
-        }
-    }
-
-    /// Joins the site a token names (idn-site-manager.md §SM.4.4): kept as a remembered site of the Node and made
-    /// the active one (§N.43; the site active before stays remembered).
-    pub fn enrol(&self, token_text: &str) -> io::Result<Status> {
-        let token = crate::token::Token::decode(token_text)?;
-        // Refused here, before the token is used (it is single use): a join the Node
-        // would refuse after (a machine its site locked, one running its Site Manager, one
-        // with no room for another site).
-        self.0.sites.may_join(&token.ca_fingerprint)?;
-        let me = self.clone();
-        let joined = runtime().block_on(async move { me.join(&token).await })?;
-        self.0.sites.join(&joined)?;
-        self.refresh_site();
-        Ok(self.status())
-    }
-
-    async fn join(&self, token: &crate::token::Token) -> io::Result<Joined> {
-        let seen = Arc::new(Mutex::new(None));
-        let tls = crate::tls::join_config(token.ca_fingerprint, seen.clone())?;
-        let link = connect_any(&token.urls, tls).await?;
-        let (mut s, mut r) = link.open().await?;
-        let spki = self.0.sites.key().spki();
-        let ca_der = seen
-            .lock_ok()
-            .clone()
-            .ok_or_else(|| err("the Site Manager's CA wasn't seen"))?;
-        let ca_spki = idn_open_protocol::trust::pki::Anchor::new(ca_der.clone())?.ca_der_spki()?;
-        let body = serde_json::json!({
-            "token": token.id_hex(),
-            "name": self.0.cfg.name,
-            "key": b64(&spki),
-            "mac": b64(token.mac("device", &spki, &ca_spki)),
-        });
-        let it = Item::new(
-            wire::OP_JOIN,
-            "idn.join",
-            serde_json::to_vec(&body).map_err(err)?,
-        );
-        wire::write_item(&mut s, &it).await?;
-        let (status, answer) = wire::read_answer(&mut r).await?;
-        link.close("joined");
-        if status != wire::ST_OK {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("joining refused: {}", String::from_utf8_lossy(&answer)),
-            ));
-        }
-        let a: serde_json::Value = serde_json::from_slice(&answer).map_err(err)?;
-        let field = |k: &str| a.get(k).and_then(|v| v.as_str()).unwrap_or("").to_owned();
-        // The Site Manager proves it knows the token too.
-        let theirs = unb64(&field("mac"))?;
-        if !crate::token::same(&theirs, &token.mac("authority", &spki, &ca_spki)) {
-            return Err(err("the Site Manager's proof didn't match the token"));
-        }
-        let cert = unb64(&field("cert"))?;
-        // The certificate must be for this key, from this CA.
-        let info = idn_open_protocol::trust::pki::Anchor::new(ca_der.clone())?
-            .verify_with(&cert, false)?;
-        if info.fingerprint != self.0.sites.key().fingerprint() {
-            return Err(err("the certificate isn't for this machine's key"));
-        }
-        let tags = a
-            .get("tags")
-            .and_then(|t| serde_json::from_value(t.clone()).ok())
-            .unwrap_or_default();
-        Ok(Joined {
-            urls: token.urls.clone(),
-            ca: ca_der,
-            cert,
-            crl: unb64(&field("crl")).unwrap_or_default(),
-            name: info.name,
-            site_name: Some(field("site")).filter(|s| !s.is_empty()),
-            tags,
-        })
-    }
-
-    /// Leaves the active site (the Node forgets it, §N.43.3; the Site Manager told first
-    /// when connected) and ends the link.
-    pub fn leave(&self) -> io::Result<()> {
-        self.0.sites.leave()?;
-        self.refresh_site();
-        Ok(())
-    }
-
-    /// Tells the Site Manager this machine leaves its site (`idn.link.leave`, a link
-    /// request: it drops the machine from its list), when the link is up; waits at most
-    /// [`LEAVE_WAIT`] for its answer. Called by the site store just before the active site
-    /// is left; never in the way of leaving.
-    fn tell_leaving(&self) {
-        let Some(link) = self.0.link.lock_ok().clone() else {
-            idn_open_protocol::log::log(
-                "link: leaving the site while not connected: its Site Manager isn't told (it shows the machine offline)",
-            );
-            return;
-        };
-        let it = Item::new(wire::OP_LINK, LEAVE, b"{}".to_vec());
-        let (tx, rx) = std::sync::mpsc::channel();
-        // (On a thread of its own: the caller may be on a runtime's thread.)
-        let spawned = std::thread::Builder::new()
-            .name("idn-link-leave".into())
-            .spawn(move || {
-                let r = runtime().block_on(async move { ask(&link, &it, LEAVE_WAIT).await });
-                let _ = tx.send(r);
-            });
-        if spawned.is_err() {
-            return;
-        }
-        let said = match rx.recv_timeout(LEAVE_WAIT + Duration::from_secs(1)) {
-            Ok(Ok((wire::ST_OK, _))) => "told".to_owned(),
-            Ok(Ok((st, p))) => format!(
-                "it answered {st} ({})",
-                String::from_utf8_lossy(&p)
-                    .chars()
-                    .take(200)
-                    .collect::<String>()
-            ),
-            Ok(Err(e)) => format!("not told: {e}"),
-            Err(_) => "no answer in time".to_owned(),
-        };
-        idn_open_protocol::log::log(&format!("link: leaving the site: its Site Manager {said}"));
-    }
-
     /// Called whenever the active site changes (another, or none): the pushed settings
     /// and what follows from them are the new site's.
     pub fn set_on_site(&self, f: impl Fn() + Send + Sync + 'static) {
-        *self.0.on_site.lock_ok() = Some(Arc::new(f));
+        *self.0.config.on_site.lock_ok() = Some(Arc::new(f));
     }
 
     /// The Node's sites (its core, or the link's own store without a Node): the Node's
@@ -699,84 +473,41 @@ impl LinkClient {
 
     /// The active site's slot (`site-N`), when the link has one.
     pub fn site_slot(&self) -> Option<String> {
-        self.0.site.lock_ok().as_ref().map(|s| s.slot.clone())
+        self.0.site.now.lock_ok().as_ref().map(|s| s.slot.clone())
     }
 
     /// Where items the Site Manager sends down go (the local MQTT bridge).
     pub fn set_downlink(&self, f: impl Fn(&Item) -> bool + Send + Sync + 'static) {
-        *self.0.downlink.lock_ok() = Some(Arc::new(f));
-        self.0.downlink_set.notify_waiters();
+        *self.0.down.taker.lock_ok() = Some(Arc::new(f));
+        self.0.down.set.notify_waiters();
     }
 
     /// No taker for what is sent down is coming after all (the local MQTT endpoint
     /// couldn't start): items waiting for one are answered that nothing takes them.
     pub fn no_downlink(&self) {
         self.0
-            .downlink_expected
+            .down
+            .expected
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        self.0.downlink_set.notify_waiters();
+        self.0.down.set.notify_waiters();
     }
 
-    /// Called with the Site Manager's settings for this machine whenever they change.
-    pub fn set_on_config(&self, f: impl Fn(&serde_json::Value) + Send + Sync + 'static) {
-        let f: OnConfig = Arc::new(f);
-        let now = self.0.config.lock_ok().clone();
-        if !now.is_null() {
-            f(&now);
-        }
-        *self.0.on_config.lock_ok() = Some(f);
-    }
-
-    /// Settings the active site's Site Manager pushed another way (the machine's LAN
-    /// trust connection: `site_settings`, idn-node.md §N.45): the same settings as its
-    /// link's (`modules`, `remote_unattended`; no revocation list, addresses or options:
-    /// the trust connection carries those itself), handed to whoever wants them on a
-    /// change, as the link's are. `{}`: the site's are gone (the machine left it).
-    pub fn take_settings(&self, settings: serde_json::Value) {
-        let changed = {
-            let mut c = self.0.config.lock_ok();
-            let changed = *c != settings;
-            *c = settings;
-            changed
-        };
-        if changed {
-            self.hand_over_config();
-        }
-    }
-
-    /// Hands the latest settings to `on_config`, if set.
-    fn hand_over_config(&self) {
-        let Some(f) = self.0.on_config.lock_ok().clone() else {
-            return;
-        };
-        // On a thread of its own, the latest settings, one at a time: a reload restarts
-        // modules and waits for the outbox's disk, and ran on one of the link's two
-        // runtime threads (bug run 2026-11-25).
-        let me = self.0.clone();
-        let _ = std::thread::Builder::new()
-            .name("idn-config".into())
-            .spawn(move || {
-                let _one = me.config_one.lock_ok();
-                let latest = me.config.lock_ok().clone();
-                f(&latest);
-            });
-    }
-
-    /// The Site Manager's latest settings for this machine.
-    pub fn site_config(&self) -> serde_json::Value {
-        self.0.config.lock_ok().clone()
-    }
-
-    /// What the site's tokens are checked with, as its link last said (the CA, the site,
-    /// this machine, the site's options): for a machine with no trust connection to the
-    /// site, e.g. one joined by token from elsewhere. `None` until the first settings come.
-    pub fn site_keys(&self) -> Option<idn_open_protocol::web::SiteKeys> {
-        self.0.keys.lock_ok().clone()
-    }
-
-    /// The machine's name the link runs with (its hello's): its own, set at the start.
+    /// The machine's name the link started with: its own, set at the start (what a
+    /// change of its files' name is measured against).
     pub fn machine_name(&self) -> String {
         self.0.cfg.name.clone()
+    }
+
+    /// The machine's name offered now, at a join and at each hello ([`name_to_offer`]):
+    /// a Node renamed while the link runs (`idn-node set name=U4`, then `idn-node join
+    /// --token …`) joined under the name it started with, its host name (lab
+    /// 2026-12-12). The link's status says it from then on.
+    pub(crate) fn name_now(&self) -> String {
+        let files = self.0.cfg.settings.as_ref().and_then(|s| s.name.clone());
+        let node = self.0.sites.machine_name();
+        let name = name_to_offer(files.as_deref(), node.as_deref(), &self.0.cfg.name);
+        self.0.status.lock_ok().name = name.clone();
+        name
     }
 
     /// The link's live streams: the cap, the services (idn-link.md §L.9.3).
@@ -819,7 +550,7 @@ impl LinkClient {
             let _ = rx.recv_timeout(CLOSE_WAIT + Duration::from_millis(200));
         }
         self.0.kick.notify_one();
-        self.0.downlink_set.notify_waiters();
+        self.0.down.set.notify_waiters();
     }
 
     fn drop_link(&self, why: &str) {
@@ -920,6 +651,7 @@ impl LinkClient {
     /// The STUN servers of the Site Manager's last offer (none: no offer yet, or none set).
     pub fn stun_servers(&self) -> Vec<String> {
         self.0
+            .upgrade
             .offer
             .borrow()
             .as_ref()
@@ -942,18 +674,8 @@ impl LinkClient {
             .clone()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "not connected"))?;
         let it = Item::new(wire::OP_REQUEST, kind, payload);
-        runtime().block_on(async move {
-            let work = async {
-                let (mut s, mut r) = link.open().await?;
-                wire::write_item(&mut s, &it).await?;
-                tokio::io::AsyncWriteExt::shutdown(&mut s).await?;
-                wire::read_answer(&mut r).await
-            };
-            let (st, p) = tokio::time::timeout(timeout, work)
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer in time"))??;
-            Ok((st == wire::ST_OK, p))
-        })
+        let (st, p) = runtime().block_on(async move { ask(&link, &it, timeout).await })?;
+        Ok((st == wire::ST_OK, p))
     }
 
     /// The requests from the Site Manager, for the machine's program (taken once).
@@ -975,6 +697,7 @@ impl LinkClient {
     pub fn tags(&self) -> BTreeMap<String, String> {
         self.0
             .site
+            .now
             .lock_ok()
             .as_ref()
             .map(|s| s.tags.clone())
@@ -987,790 +710,19 @@ impl LinkClient {
         st.connected = false;
         st.transport = None;
     }
+}
 
-    async fn run(self) {
-        // 1 s doubling to 30 s while it keeps failing; each wait up to a quarter shorter at
-        // random, so the machines a restarted Site Manager dropped don't all come back in
-        // the same instant.
-        let mut backoff =
-            Backoff::new(Duration::from_secs(1), Duration::from_secs(30)).jitter(0.25);
-        // A QUIC link a WebSocket link moved to, how it was reached, and for which site
-        // (its certificates too: a re-join by token gives a new one).
-        let mut next: Option<(Link, &'static str, LinkSite)> = None;
-        while !self.0.stop.load(std::sync::atomic::Ordering::Relaxed) {
-            let site = self.0.site.lock_ok().clone();
-            let Some(site) = site else {
-                let _ = tokio::time::timeout(Duration::from_secs(5), self.0.kick.notified()).await;
-                continue;
-            };
-            let creds = match self.creds(&site) {
-                Ok(c) => c,
-                Err(e) => {
-                    self.set_error(format!("the site's certificates: {e}"));
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(30), self.0.kick.notified()).await;
-                    continue;
-                }
-            };
-            // The QUIC link a WebSocket link just moved to, or a new connection.
-            let (link, via) = match next.take() {
-                Some((l, via, was)) if was.same_link(&site) && !self.stopped() => {
-                    (Ok(l), Some(via))
-                }
-                Some((l, _, _)) => {
-                    l.close("the site changed");
-                    continue;
-                }
-                None => {
-                    let tls =
-                        crate::tls::client_config(&creds).unwrap_or_else(|_| unreachable_cfg());
-                    // Every address in turn can take minutes (a dead one costs 2 s for
-                    // QUIC, 10 s for a WebSocket): a site change or a stop cuts it short.
-                    let r = tokio::select! {
-                        r = connect_any_at(&site.urls, tls) => r,
-                        _ = self.0.kick.notified() => continue,
-                    };
-                    let r = r.map(|(l, u)| {
-                        *self.0.url_now.lock_ok() = Some(u);
-                        l
-                    });
-                    (r, None)
-                }
-            };
-            match link {
-                Ok(link) => {
-                    let began = std::time::Instant::now();
-                    self.0.status.lock_ok().quic_via = via;
-                    let (why, moved) = self.session(link, &site, &creds, via).await;
-                    if let Some((l, via)) = moved {
-                        next = Some((l, via, site.clone()));
-                        backoff.reset();
-                        continue;
-                    }
-                    // Ended by a site change (or a stop): not a failure; the next site's
-                    // link starts at once.
-                    // (Its error, cleared by the change, stays so.)
-                    if self.stopped() || !self.still_site(&site) {
-                        let mut st = self.0.status.lock_ok();
-                        st.connected = false;
-                        st.transport = None;
-                        st.quic_via = None;
-                        drop(st);
-                        backoff.reset();
-                        continue;
-                    }
-                    let lasted = began.elapsed();
-                    if via.is_some() {
-                        // The QUIC link moved to ended: back on the WebSocket, QUIC is
-                        // tried again later.
-                        self.0
-                            .retry
-                            .lock_ok()
-                            .ended(lasted, std::time::Instant::now());
-                        self.0.status.lock_ok().quic_error = Some(format!(
-                            "the QUIC link ended after {} s: {why}",
-                            lasted.as_secs()
-                        ));
-                    }
-                    self.0.status.lock_ok().quic_via = None;
-                    // A session that ended at once (the Site Manager couldn't store what
-                    // was sent, a store error here) waits before the next, growing: it
-                    // was connected again at once, over and over (deep bug run 2026-11-09).
-                    if lasted < Duration::from_secs(10) {
-                        self.set_error(why);
-                        // (Not cut short by new items: each would start it again; a site
-                        // change or a stop does.)
-                        let _ = tokio::time::timeout(backoff.next(), self.0.kick.notified()).await;
-                    } else {
-                        // One that worked a while and then closed (a tunnel closes idle
-                        // WebSockets, and restarts its edges): reopened at once, quietly;
-                        // if the Site Manager is gone, the next connection says so.
-                        let mut st = self.0.status.lock_ok();
-                        st.connected = false;
-                        st.transport = None;
-                        drop(st);
-                        backoff.reset();
-                    }
-                }
-                Err(e) => {
-                    self.set_error(e);
-                    let _ = tokio::time::timeout(backoff.next(), self.0.kick.notified()).await;
-                }
-            }
-        }
-    }
-
-    fn creds(&self, site: &LinkSite) -> io::Result<Arc<DeviceCreds>> {
-        crate::tls::creds(
-            self.0.sites.key().clone(),
-            site.cert.clone(),
-            site.ca.clone(),
-            Some(&site.crl),
-        )
-    }
-
-    /// One connection, until it ends; returns why, and the QUIC link it moved to (and
-    /// how it was reached) if it did. `via`: how this one was reached, if it is a QUIC
-    /// link a WebSocket link moved to.
-    async fn session(
-        &self,
-        link: Link,
-        site: &LinkSite,
-        creds: &Arc<DeviceCreds>,
-        via: Option<&'static str>,
-    ) -> (String, Option<(Link, &'static str)>) {
-        let on_ws = link.transport == "websocket";
-        // Hello: the Site Manager answers with the settings; and, for the
-        // machine's status there, how QUIC went (idn-link.md §L.4.4). The machine's own
-        // name, which its record takes (a token's name is only the enrolment's label).
-        let hello = serde_json::json!({
-            "name": self.0.cfg.name,
-            "version": self.0.cfg.version,
-            // For the Site Manager's clock check (idn-link.md §L.6.3).
-            "time_ms": wire::now_ms(),
-            "quic_via": via,
-            "quic_error": self.0.status.lock_ok().quic_error.clone().filter(|_| on_ws),
-            // The application carrying IDN here: the Site Manager offers its releases only
-            // (idn-site-manager.md §SM.9; a change while linked follows as `node/carrier`).
-            "carrier": self.0.cfg.carrier.as_ref().and_then(|f| f()),
-        });
-        let r = async {
-            let (mut s, mut r) = link.open().await?;
-            let it = Item::new(
-                wire::OP_HELLO,
-                "idn.hello",
-                serde_json::to_vec(&hello).map_err(err)?,
-            );
-            wire::write_item(&mut s, &it).await?;
-            tokio::time::timeout(Duration::from_secs(10), wire::read_answer(&mut r))
-                .await
-                .map_err(|_| err("no answer to hello"))?
-        }
-        .await;
-        // The active site changed while this one connected (a switch, a join, a leave):
-        // its settings and its outbox aren't this site's any more.
-        if !self.still_site(site) {
-            link.close("the active site changed");
-            return ("the active site changed".to_owned(), None);
-        }
-        match r {
-            Ok((wire::ST_OK, cfg)) => self.apply_config(&cfg, creds, site, true),
-            Ok((_, why)) => {
-                link.close("refused");
-                return (format!("refused: {}", String::from_utf8_lossy(&why)), None);
-            }
-            Err(e) => {
-                link.close("hello failed");
-                return (format!("hello: {e}"), None);
-            }
-        }
-        {
-            let mut st = self.0.status.lock_ok();
-            st.connected = true;
-            st.transport = Some(link.transport);
-            st.address = Some(link.remote.clone());
-            st.last_error = None;
-        }
-        idn_open_protocol::log::log(&format!(
-            "link: connected ({:?}, {})",
-            link.transport, link.remote
-        ));
-        {
-            // A stop meanwhile (it sets its flag before it takes the link): this one closed
-            // here rather than left up until the process ends.
-            let mut slot = self.0.link.lock_ok();
-            if self.stopped() {
-                drop(slot);
-                link.close(STOP_REASON);
-                return (STOP_REASON.to_owned(), None);
-            }
-            // (`refresh_site` closes only a stored link: one stored after it ran is
-            // checked here.)
-            if !self.still_site(site) {
-                drop(slot);
-                link.close("the active site changed");
-                return ("the active site changed".to_owned(), None);
-            }
-            *slot = Some(link.clone());
-        }
-        // Files offered to this machine while it was away are fetched now, not at the
-        // worker's next retry.
-        self.0.files.wake();
-        let quic_url = site.urls.iter().find(|u| u.starts_with("idn://")).cloned();
-        // This link's offer is still to come.
-        self.0.offer.send_replace(None);
-        let creds2 = creds.clone();
-        let (why, moved) = tokio::select! {
-            e = self.drain(&link) => (format!("sending: {e}"), None),
-            e = self.serve(&link, creds, site) => (format!("receiving: {e}"), None),
-            e = ping(&link, &self.0.ping_s) => (format!("ping: {e}"), None),
-            m = self.upgrade(&link, creds), if on_ws => ("moved to QUIC".to_owned(), Some(m)),
-            _ = async {
-                // On the WebSocket, QUIC again now and then: when it answers, this link
-                // ends and the next one is QUIC.
-                let Some(u) = quic_url.filter(|_| on_ws) else {
-                    return std::future::pending().await;
-                };
-                let max = quic_retry_max();
-                for n in 0u32.. {
-                    tokio::time::sleep(quic_recheck_wait(n, max)).await;
-                    let Ok(cfg) = crate::tls::client_config(&creds2) else { continue };
-                    if let Ok(Ok(l)) = tokio::time::timeout(QUIC_FIRST, transport::connect_quic(&u[6..], cfg)).await {
-                        l.close("probe");
-                        return;
-                    }
-                }
-            } => ("QUIC reachable again".to_owned(), None),
-            _ = link.closed() => ("the link ended".to_owned(), None),
-        };
-        link.close(&why);
-        *self.0.link.lock_ok() = None;
-        (why, moved)
-    }
-
-    /// The Site Manager's offer arrived (idn-link.md §L.4.4): its timings taken, its addresses tried.
-    fn offered(&self, payload: &[u8]) -> (u8, Vec<u8>) {
-        let Ok(offer) = serde_json::from_slice::<Offer>(payload) else {
-            return (wire::ST_ERROR, b"not an offer".to_vec());
-        };
-        let t = offer.timings.clamped();
-        self.0
-            .ping_s
-            .store(t.ping_s, std::sync::atomic::Ordering::Relaxed);
-        self.0
-            .retry
-            .lock_ok()
-            .offered(&offer, std::time::Instant::now());
-        self.0.offer.send_replace(Some(offer));
-        (wire::ST_OK, Vec::new())
-    }
-
-    /// Moves this WebSocket link to QUIC when the offer's addresses answer: tried when an
-    /// offer comes, again after a growing wait when they don't. Returns the QUIC link and
-    /// how it was reached once one works, after the batch on its way has its answer (so a
-    /// batch isn't sent on both); never otherwise.
-    async fn upgrade(&self, link: &Link, creds: &Arc<DeviceCreds>) -> (Link, &'static str) {
-        let mut offers = self.0.offer.subscribe();
-        let mut said: Option<String> = None;
-        loop {
-            let offer = offers.borrow_and_update().clone().filter(Offer::any);
-            let due = offer
-                .as_ref()
-                .and_then(|_| self.0.retry.lock_ok().due_in(std::time::Instant::now()));
-            let (Some(offer), Some(due)) = (offer, due) else {
-                if offers.changed().await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-                continue;
-            };
-            if !due.is_zero() {
-                tokio::select! {
-                    _ = tokio::time::sleep(due) => {}
-                    r = offers.changed() => {
-                        if r.is_err() {
-                            std::future::pending::<()>().await;
-                        }
-                    }
-                }
-                continue;
-            }
-            match self.try_quic(link, &offer, creds).await {
-                Ok((q, via)) => {
-                    self.0.retry.lock_ok().succeeded();
-                    self.0.status.lock_ok().quic_error = None;
-                    idn_open_protocol::log::log(&format!(
-                        "link: the link moved to QUIC ({via}, {})",
-                        q.remote
-                    ));
-                    let _ =
-                        tokio::time::timeout(Duration::from_secs(10), self.0.sending.lock()).await;
-                    return (q, via);
-                }
-                Err(why) => {
-                    self.0.retry.lock_ok().failed(std::time::Instant::now());
-                    self.0.status.lock_ok().quic_error = Some(why.clone());
-                    if said.as_ref() != Some(&why) {
-                        idn_open_protocol::log::log(&format!(
-                            "link: staying on the WebSocket: {why}"
-                        ));
-                        said = Some(why.clone());
-                    }
-                    let body = serde_json::json!({ "ok": false, "why": why });
-                    let it = Item::new(
-                        wire::OP_LINK,
-                        punch::RESULT,
-                        serde_json::to_vec(&body).unwrap_or_default(),
-                    );
-                    let _ = ask(link, &it, Duration::from_secs(10)).await;
-                }
-            }
-        }
-    }
-
-    /// One attempt at the offer: each forwarded address, then hole punching.
-    async fn try_quic(
-        &self,
-        link: &Link,
-        offer: &Offer,
-        creds: &Arc<DeviceCreds>,
-    ) -> Result<(Link, &'static str), String> {
-        let t = offer.timings.clamped();
-        let mut whys = Vec::new();
-        for a in &offer.quic {
-            let tls = crate::tls::client_config(creds).map_err(|e| e.to_string())?;
-            match tokio::time::timeout(t.quic_timeout(), transport::connect_quic(a, tls)).await {
-                Ok(Ok(l)) => return Ok((l, "direct")),
-                Ok(Err(e)) => whys.push(format!("QUIC at {a}: {e}")),
-                Err(_) => whys.push(format!(
-                    "QUIC at {a}: no answer (the port isn't forwarded, or UDP is blocked)"
-                )),
-            }
-        }
-        // One address per family the Site Manager could learn, IPv4 first.
-        for p in &offer.punch {
-            match self.punch(link, p, offer, creds).await {
-                Ok(l) => return Ok((l, "punched")),
-                Err(e) => whys.push(e),
-            }
-        }
-        Err(whys.join("; "))
-    }
-
-    /// Hole punching (idn-link.md §L.4.4): this machine's public address learned by STUN from the
-    /// socket QUIC will use, sent to the Site Manager (which punches towards it from its
-    /// QUIC socket and answers with its own address as of now), a few packets sent
-    /// towards the Site Manager, then QUIC from the same socket.
-    async fn punch(
-        &self,
-        link: &Link,
-        sm: &str,
-        offer: &Offer,
-        creds: &Arc<DeviceCreds>,
-    ) -> Result<Link, String> {
-        let sm: SocketAddr = sm
-            .parse()
-            .map_err(|_| format!("hole punching failed: {sm} isn't an address"))?;
-        let stun = idn_nat::StunOptions {
-            servers: offer.stun.clone(),
-            timeout: Duration::from_secs(3),
-            ..Default::default()
-        };
-        let prepared = idn_nat::punch::prepare(&stun, sm).await?;
-        let body = serde_json::json!({ "addr": prepared.public.to_string() });
-        let it = Item::new(
-            wire::OP_LINK,
-            punch::PUNCH,
-            serde_json::to_vec(&body).unwrap_or_default(),
-        );
-        // Longer than the Site Manager may take to check its own address (`PUNCH_WAIT`).
-        let (st, answer) = ask(link, &it, punch::PUNCH_WAIT)
-            .await
-            .map_err(|e| format!("hole punching failed: asking the Site Manager: {e}"))?;
-        if st != wire::ST_OK {
-            return Err(format!(
-                "hole punching failed: the Site Manager said {}",
-                String::from_utf8_lossy(&answer)
-            ));
-        }
-        // Its address now (the router may have moved it since the offer), if it is one.
-        let now = serde_json::from_slice::<serde_json::Value>(&answer)
-            .ok()
-            .and_then(|a| a.get("addr")?.as_str()?.parse::<SocketAddr>().ok())
-            .filter(|a| idn_nat::stun::usable(a) && a.is_ipv6() == sm.is_ipv6())
-            .unwrap_or(sm);
-        let sock = idn_nat::punch::open_towards(prepared, now, &idn_nat::PunchOptions::default())
-            .await
-            .map_err(|e| format!("hole punching failed: {e}"))?;
-        let tls = crate::tls::client_config(creds).map_err(|e| e.to_string())?;
-        transport::connect_quic_from(sock, now, tls, offer.timings.quic_timeout())
-            .await
-            .map_err(|e| {
-                format!(
-                    "hole punching failed: no QUIC answer from {now} ({e}): a symmetric NAT \
-                     or a firewall on the way"
-                )
-            })
-    }
-
-    /// The settings `site` pushed (at its hello: `hello`, or later on its link). Dropped when `site`
-    /// is no longer the active site's link: a stream task of the last site's link can end
-    /// after a switch, and its settings and revocation list aren't the new site's. (The
-    /// check and the write under the site's lock: a switch clears the settings after it
-    /// changes the site, so settings written just before it are cleared.)
-    fn apply_config(&self, cfg: &[u8], creds: &Arc<DeviceCreds>, site: &LinkSite, hello: bool) {
-        let Ok(v) = serde_json::from_slice::<serde_json::Value>(cfg) else {
-            return;
-        };
-        // The settings (all but the revocation list and the addresses) to whoever wants
-        // them, on a change.
-        let mut settings = v.clone();
-        let mut options = None;
-        if let Some(o) = settings.as_object_mut() {
-            o.remove("crl");
-            o.remove("urls");
-            options = o.remove("options");
-        }
-        let keys = options
-            .as_ref()
-            .and_then(|o| o.as_str())
-            .and_then(SiteOptions::from_xml)
-            .and_then(|o| site_keys(creds, o));
-        let changed = {
-            let cur = self.0.site.lock_ok();
-            if !cur.as_ref().is_some_and(|s| s.same_link(site)) {
-                return;
-            }
-            // The site's options: never back to an older version than held on one link
-            // (a late push); a hello's are the Site Manager's as it is now, whatever
-            // their version (one restored from a backup counts from where it was).
-            if let Some(k) = keys {
-                let mut held = self.0.keys.lock_ok();
-                if hello
-                    || held
-                        .as_ref()
-                        .is_none_or(|h| h.site != k.site || h.options.version <= k.options.version)
-                {
-                    *held = Some(k);
-                }
-            }
-            let mut c = self.0.config.lock_ok();
-            let changed = *c != settings;
-            *c = settings.clone();
-            changed
-        };
-        if changed {
-            self.hand_over_config();
-        }
-        // The Site Manager's addresses now (idn-link.md §L.4.5): kept in the site's slot
-        // for the next connections (the 2 s look at the site takes them up), so a machine
-        // taken elsewhere reaches it at its new address.
-        // (With the address this link was reached at kept last when the list lacks it: a
-        // list that doesn't reach it from here can't take away the one that does.)
-        let url_now = self.0.url_now.lock_ok().clone();
-        if let Some(urls) = v
-            .get("urls")
-            .and_then(link_urls)
-            .map(|u| merged_urls(u, url_now.as_deref()))
-            && urls != site.urls
-            && self.still_site(site)
-        {
-            // Off the runtime's threads (it waits for the Node's settings lock and the
-            // disk); the latest list only, if several come before one is kept.
-            *self.0.urls_to_keep.lock_ok() = Some((site.slot.clone(), urls));
-            let me = self.0.clone();
-            // (Not awaited: it finishes on its own.)
-            drop(runtime().spawn_blocking(move || {
-                let _one = me.urls_keeping.lock_ok();
-                let latest = me.urls_to_keep.lock_ok().take();
-                if let Some((slot, urls)) = latest {
-                    me.sites.keep_urls(&slot, &urls);
-                }
-            }));
-        }
-        // A newer revocation list: kept in the site's slot for the next connections.
-        if let Some(crl) = v
-            .get("crl")
-            .and_then(|c| c.as_str())
-            .filter(|c| !c.is_empty())
-            && let Ok(der) = unb64(crl)
-            && creds.anchor.accept_crl(&der).ok().flatten().is_some()
-        {
-            let slot = {
-                let mut cur = self.0.site.lock_ok();
-                cur.as_mut().filter(|s| s.same_link(site)).map(|s| {
-                    s.crl = der.clone();
-                    s.slot.clone()
-                })
-            };
-            if let Some(slot) = slot {
-                self.0.sites.keep_crl(&slot, &der);
-            }
-        }
-    }
-
-    /// Sends the outbox in order, a batch at a time (up to [`BATCH`] items or
-    /// [`BATCH_BYTES`] on one stream; the Site Manager stores them in that order and
-    /// answers for each), and forgets each item once stored. Returns only on a failure.
-    async fn drain(&self, link: &Link) -> io::Error {
-        loop {
-            let batch = match self.0.outbox.peek(0, BATCH) {
-                Ok(b) => b,
-                Err(e) => return e,
-            };
-            if batch.is_empty() {
-                self.0.wake.notified().await;
-                continue;
-            }
-            // Within the byte budget (at least one, however large).
-            let mut bytes = 0;
-            let take = batch
-                .iter()
-                .take_while(|(_, it)| {
-                    bytes += it.payload.len() + 32;
-                    bytes <= BATCH_BYTES
-                })
-                .count()
-                .max(1);
-            let batch = &batch[..take];
-            // Held until the answer is handled: a move to QUIC waits for it.
-            let _sending = self.0.sending.lock().await;
-            let statuses = match send_batch(link, batch).await {
-                Ok(s) => s,
-                Err(e) => return e,
-            };
-            // The items the Site Manager has (or refused for good) forgotten in one commit,
-            // off the runtime's threads; up to the first it couldn't store now.
-            let mut done = Vec::with_capacity(batch.len());
-            let mut failed = None;
-            for ((seq, it), st) in batch.iter().zip(statuses) {
-                match st {
-                    wire::ST_OK => {}
-                    // (A file offered that the Site Manager has whole already: the copy
-                    // kept for it goes.)
-                    wire::ST_DUPLICATE => self.0.files.offer_settled(it),
-                    // The Site Manager couldn't store it now: the rest again later.
-                    wire::ST_ERROR => {
-                        failed = Some(err(format!("the Site Manager couldn't store {}", it.kind)));
-                        break;
-                    }
-                    // Refused for good: logged and dropped, so one bad item can't stop
-                    // the queue.
-                    _ => {
-                        idn_open_protocol::log::log(&format!(
-                            "link: {} {} refused by the Site Manager ({st}); dropped",
-                            it.kind,
-                            it.id_hex()
-                        ));
-                        // A file offered: the copy kept for it goes too.
-                        self.0.files.offer_settled(it);
-                    }
-                }
-                done.push(*seq);
-            }
-            let me = self.clone();
-            let removed = tokio::task::spawn_blocking(move || me.0.outbox.remove_all(&done))
-                .await
-                .unwrap_or_else(|e| Err(idn_common::err::other(e)));
-            if let Err(e) = removed {
-                return e;
-            }
-            if let Some(e) = failed {
-                return e;
-            }
-        }
-    }
-
-    /// Streams the Site Manager opens: requests for the program, settings, pings.
-    async fn serve(&self, link: &Link, creds: &Arc<DeviceCreds>, site: &LinkSite) -> io::Error {
-        loop {
-            let (mut s, mut r) = match link.accept().await {
-                Ok(x) => x,
-                Err(e) => return e,
-            };
-            let me = self.clone();
-            let creds = creds.clone();
-            let site = site.clone();
-            tokio::spawn(async move {
-                let Ok(Ok(it)) =
-                    tokio::time::timeout(Duration::from_secs(30), wire::read_item(&mut r)).await
-                else {
-                    return;
-                };
-                // A live stream (idn-link.md §L.9.3): answered, then bytes both ways.
-                if it.op == wire::OP_STREAM {
-                    me.0.streams.accepted(it, s, r).await;
-                    return;
-                }
-                // A fetch of a file this machine offered (idn-link.md §L.9.2).
-                if it.op == wire::OP_FETCH {
-                    me.0.files.serve(s, r, &it).await;
-                    return;
-                }
-                let (st, p) = match it.op {
-                    wire::OP_PING => (wire::ST_OK, Vec::new()),
-                    wire::OP_CONFIG => {
-                        me.apply_config(&it.payload, &creds, &site, false);
-                        (wire::ST_OK, Vec::new())
-                    }
-                    wire::OP_LINK if it.kind == punch::OFFER => me.offered(&it.payload),
-                    wire::OP_REQUEST => me.command(it).await,
-                    wire::OP_MESSAGE if it.kind == crate::files::OFFER => {
-                        me.0.files.offered(&it.payload)
-                    }
-                    wire::OP_MESSAGE if it.kind == crate::files::TAKEN => {
-                        me.0.files.taken(&it.payload)
-                    }
-                    wire::OP_MESSAGE => me.downlink(&it).await,
-                    _ => (wire::ST_UNKNOWN, Vec::new()),
-                };
-                let _ = wire::write_answer(&mut s, st, &p).await;
-            });
-        }
-    }
-
-    /// An item sent down: to the handler, once (by id). While a handler is expected and
-    /// not set yet (the Node starting), it waits for it: the Site Manager waits for the
-    /// answer and sends the rest in order after it.
-    async fn downlink(&self, it: &Item) -> (u8, Vec<u8>) {
-        // Claimed at the check (under the `seen` lock): one sent again while this one is
-        // still being handed over (waiting for the taker) isn't handed over twice. It is
-        // answered as an error, so the Site Manager sends it again later: by then it was
-        // taken (a duplicate) or not (the claim let go, handed over then).
-        let _claim = {
-            let seen = self.0.seen.lock_ok();
-            if seen.contains(&it.id) {
-                return (wire::ST_DUPLICATE, Vec::new());
-            }
-            if !self.0.downlink_claims.lock_ok().insert(it.id) {
-                return (wire::ST_ERROR, b"this item is being taken already".to_vec());
-            }
-            DownlinkClaim(self, it.id)
-        };
-        let f = loop {
-            // (Listening before looking: a handler set in between still wakes this.)
-            let set = self.0.downlink_set.notified();
-            tokio::pin!(set);
-            set.as_mut().enable();
-            let f = self.0.downlink.lock_ok().clone();
-            if f.is_some()
-                || !self
-                    .0
-                    .downlink_expected
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                || self.stopped()
-            {
-                break f;
-            }
-            set.await;
-        };
-        let id = short_id(&it.id);
-        let Some(f) = f else {
-            static NONE: Mutex<idn_open_protocol::log::Throttle> = Mutex::new(
-                idn_open_protocol::log::Throttle::new(Duration::from_secs(1)),
-            );
-            NONE.lock_ok().log(
-                &format!(
-                    "link: down {id} ({}): nothing on this machine takes it",
-                    it.kind
-                ),
-                "not taken",
-            );
-            return (
-                wire::ST_UNKNOWN,
-                b"nothing on this machine takes it".to_vec(),
-            );
-        };
-        if !f(it) {
-            idn_open_protocol::log::log(&format!("link: down {id} ({}): refused", it.kind));
-            return (wire::ST_REFUSED, Vec::new());
-        }
-        // Each taken one said, at most one line a second (a plant's setpoints).
-        static TAKEN: Mutex<idn_open_protocol::log::Throttle> = Mutex::new(
-            idn_open_protocol::log::Throttle::new(Duration::from_secs(1)),
-        );
-        TAKEN
-            .lock_ok()
-            .log(&format!("link: down {id} ({}): taken", it.kind), "taken");
-        // Seen before the claim goes (as `_claim` drops): no moment where it is neither.
-        let mut seen = self.0.seen.lock_ok();
-        seen.push_back(it.id);
-        if seen.len() > 10_000 {
-            seen.pop_front();
-        }
-        (wire::ST_OK, Vec::new())
-    }
-
-    /// A command, claimed by its id first (idn-site-manager.md §SM.6.3): one sent again (a retry, a Site
-    /// Manager restart) gets the first one's answer, waits for it while it runs, or is
-    /// said to have been cut short by a restart of the Node; never run twice.
-    async fn command(&self, it: Item) -> (u8, Vec<u8>) {
-        let id = it.id;
-        // Running here now: wait for that run's answer.
-        let waiting = {
-            let mut r = self.0.running.lock_ok();
-            r.get_mut(&id).map(|w| {
-                let (tx, rx) = oneshot::channel();
-                w.push(tx);
-                rx
-            })
-        };
-        if let Some(rx) = waiting {
-            return rx
-                .await
-                .unwrap_or((wire::ST_ERROR, b"the first run ended".to_vec()));
-        }
-        // Remote support (mouse and keys, the screen, chat) isn't claimed on disk: a
-        // session's many inputs pushed the plant's commands out of the claims kept, and a
-        // held plant command sent again would then run twice (deep bug run 2026-11-09).
-        // Sent again, an input is at worst repeated.
-        // (A direct link's offer alike: a path asked again is a new one.)
-        if it.kind.starts_with("remote.") || it.kind == crate::punch::DIRECT_OFFER {
-            return self.run_command(it).await;
-        }
-        match self.0.outbox.claim(&id) {
-            Ok(crate::store::Claim::Answered(st, p)) => return (st, p),
-            Ok(crate::store::Claim::CutShort) => {
-                return (
-                    wire::ST_ERROR,
-                    b"this command started before the Node restarted and may have run; it isn't run again"
-                        .to_vec(),
-                );
-            }
-            Ok(crate::store::Claim::New) => {}
-            Err(e) => {
-                return (
-                    wire::ST_ERROR,
-                    format!("claiming the command: {e}").into_bytes(),
-                );
-            }
-        }
-        self.0.running.lock_ok().insert(id, Vec::new());
-        let kind = it.kind.clone();
-        let a = self.run_command(it).await;
-        // Not kept: a resend of this command finds it claimed but unanswered (cut short),
-        // and isn't run again.
-        if let Err(e) = self.0.outbox.answered(&id, a.0, &a.1) {
-            idn_open_protocol::log::log(&format!(
-                "link: command {} ({}): its answer wasn't kept: {e}",
-                short_id(&id),
-                kind
-            ));
-        }
-        for w in self.0.running.lock_ok().remove(&id).unwrap_or_default() {
-            let _ = w.send(a.clone());
-        }
-        a
-    }
-
-    async fn run_command(&self, it: Item) -> (u8, Vec<u8>) {
-        let c_kind_is_screen_start = it.kind == "remote.screen.start";
-        let (tx, rx) = oneshot::channel();
-        let c = Command {
-            kind: it.kind,
-            payload: it.payload,
-            id: idn_common::hex::hex(&it.id),
-            reply: tx,
-        };
-        if self.0.commands.try_send(c).is_err() {
-            return (
-                wire::ST_UNKNOWN,
-                b"no program takes commands on this machine".to_vec(),
-            );
-        }
-        let wait = if c_kind_is_screen_start {
-            SCREEN_START_TIMEOUT
-        } else {
-            ANSWER_TIMEOUT
-        };
-        match tokio::time::timeout(wait, rx).await {
-            Ok(Ok(a)) => a,
-            Ok(Err(_)) => (wire::ST_UNKNOWN, Vec::new()),
-            Err(_) => (
-                wire::ST_TIMEOUT,
-                b"the program didn't answer in time".to_vec(),
-            ),
-        }
-    }
+/// The name a join or a hello offers: the machine's own files' name (`files`, as the link
+/// started: it wins, as it did at the start), else the Node's name now (`node`), else the
+/// one the link started with (`started`). Blank ones don't count.
+fn name_to_offer(files: Option<&str>, node: Option<&str>, started: &str) -> String {
+    [files, node]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|n| !n.is_empty())
+        .unwrap_or(started)
+        .to_owned()
 }
 
 /// The active site, when the link can reach it (it has link addresses).
@@ -1796,37 +748,10 @@ fn sanitize(name: &str) -> String {
         .collect()
 }
 
-/// A configuration that fails every handshake (certificates that don't load end in a
-/// connection error, not a panic).
-fn unreachable_cfg() -> rustls::ClientConfig {
-    rustls::ClientConfig::builder_with_provider(idn_open_protocol::secure::crypto_provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3")
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth()
-}
-
-/// A batch on one stream, then the end of the stream; the answer is a status per item.
-async fn send_batch(link: &Link, batch: &[(u64, Item)]) -> io::Result<Vec<u8>> {
-    use tokio::io::AsyncWriteExt;
-    let (mut s, mut r) = link.open().await?;
-    for (_, it) in batch {
-        wire::write_item(&mut s, it).await?;
-    }
-    s.shutdown().await?;
-    let (st, statuses) = tokio::time::timeout(Duration::from_secs(120), wire::read_answer(&mut r))
-        .await
-        .map_err(|_| err("no answer"))??;
-    if st != wire::ST_OK || statuses.len() != batch.len() {
-        return Err(err(format!(
-            "the Site Manager answered a batch with {st} ({})",
-            String::from_utf8_lossy(&statuses)
-        )));
-    }
-    Ok(statuses)
-}
-
-/// A request on the link, answered: (status, payload).
+/// A request on the link, answered: (status, payload). Every exchange of one item and
+/// its answer goes through here (a request, a ping, the hello, a join), so none waits
+/// without a limit: one stream opened, the item written, the send side shut, the answer
+/// read, all within `timeout` (`TimedOut` past it).
 async fn ask(link: &Link, it: &Item, timeout: Duration) -> io::Result<(u8, Vec<u8>)> {
     tokio::time::timeout(timeout, async {
         let (mut s, mut r) = link.open().await?;
@@ -1836,27 +761,6 @@ async fn ask(link: &Link, it: &Item, timeout: Duration) -> io::Result<(u8, Vec<u
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer in time"))?
-}
-
-/// Pings every `every` seconds while connected: a WebSocket through a tunnel must not
-/// look idle (Cloudflare closes one after about 100 s).
-async fn ping(link: &Link, every: &std::sync::atomic::AtomicU64) -> io::Error {
-    loop {
-        let s = every.load(std::sync::atomic::Ordering::Relaxed).max(1);
-        tokio::time::sleep(Duration::from_secs(s)).await;
-        let r = tokio::time::timeout(Duration::from_secs(15), async {
-            let (mut s, mut r) = link.open().await?;
-            wire::write_item(&mut s, &Item::new(wire::OP_PING, "idn.ping", Vec::new())).await?;
-            tokio::io::AsyncWriteExt::shutdown(&mut s).await?;
-            wire::read_answer(&mut r).await
-        })
-        .await;
-        match r {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => return e,
-            Err(_) => return err("no answer in 15 s"),
-        }
-    }
 }
 
 /// Connects to the first address that answers: QUIC (`idn://`) first, briefly, then the
@@ -1896,123 +800,5 @@ fn short_id(id: &[u8; 16]) -> String {
     id[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The most addresses taken from a Site Manager's hello, and the longest.
-const MAX_URLS: usize = 16;
-const MAX_URL_LEN: usize = 512;
-
-/// A hello's `urls` (idn-link.md §L.4.5) when they are a usable list: 1 to [`MAX_URLS`]
-/// `idn://`, `wss://` or `ws://` addresses with a host, none too long. Anything else:
-/// `None` (the addresses kept as they are).
-pub(crate) fn link_urls(v: &serde_json::Value) -> Option<Vec<String>> {
-    let a = v.as_array()?;
-    if a.is_empty() || a.len() > MAX_URLS {
-        return None;
-    }
-    a.iter()
-        .map(|u| {
-            let u = u.as_str()?.trim();
-            let rest = ["idn://", "wss://", "ws://"]
-                .iter()
-                .find_map(|p| u.strip_prefix(p))?;
-            let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-            let ok = u.len() <= MAX_URL_LEN
-                && !host.is_empty()
-                && !host.starts_with(':')
-                && !u.chars().any(|c| c.is_whitespace() || c.is_control());
-            ok.then(|| u.to_owned())
-        })
-        .collect()
-}
-
-/// The Site Manager's new list `urls`, with `now` (the address the link in use was
-/// reached at) last when the list lacks it, [`MAX_URLS`] at most (the list's own cut to
-/// make room).
-pub(crate) fn merged_urls(mut urls: Vec<String>, now: Option<&str>) -> Vec<String> {
-    if let Some(n) = now
-        && !urls.iter().any(|u| u == n)
-    {
-        urls.truncate(MAX_URLS - 1);
-        urls.push(n.to_owned());
-    }
-    urls
-}
-
-/// The keys a site's tokens are checked with here: the CA and site from the link's
-/// credentials, `options` as the site sent them.
-fn site_keys(
-    creds: &DeviceCreds,
-    options: SiteOptions,
-) -> Option<idn_open_protocol::web::SiteKeys> {
-    idn_open_protocol::web::SiteKeys::from_creds(
-        &creds.anchor,
-        creds.key.fingerprint(),
-        Arc::new(options),
-    )
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_address_in_use_is_kept_beside_a_new_list() {
-        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(merged_urls(v(&["wss://new/l"]), None), v(&["wss://new/l"]));
-        assert_eq!(
-            merged_urls(v(&["wss://new/l"]), Some("wss://new/l")),
-            v(&["wss://new/l"])
-        );
-        assert_eq!(
-            merged_urls(
-                v(&["idn://new:1", "wss://new/l"]),
-                Some("ws://10.0.0.2:8080/l")
-            ),
-            v(&["idn://new:1", "wss://new/l", "ws://10.0.0.2:8080/l"])
-        );
-        let full: Vec<String> = (0..MAX_URLS).map(|i| format!("wss://h{i}/l")).collect();
-        let m = merged_urls(full.clone(), Some("wss://old/l"));
-        assert_eq!(m.len(), MAX_URLS);
-        assert_eq!(m[..MAX_URLS - 1], full[..MAX_URLS - 1]);
-        assert_eq!(m[MAX_URLS - 1], "wss://old/l");
-    }
-
-    #[test]
-    fn quic_is_tried_again_soon_after_falling_back_then_less_often() {
-        let max = quic_retry_from(None);
-        assert_eq!(max, Duration::from_secs(300));
-        let waits: Vec<u64> = (0..7)
-            .map(|n| quic_recheck_wait(n, max).as_secs())
-            .collect();
-        assert_eq!(waits, [10, 20, 40, 80, 160, 300, 300]);
-        assert_eq!(quic_recheck_wait(u32::MAX, max), max);
-        assert_eq!(quic_retry_from(Some("60")), Duration::from_secs(60));
-        assert_eq!(quic_retry_from(Some("1")), Duration::from_secs(10));
-        assert_eq!(quic_retry_from(Some("99999")), Duration::from_secs(3600));
-        assert_eq!(quic_retry_from(Some("soon")), max);
-    }
-
-    #[test]
-    fn a_hellos_addresses_are_taken_only_when_usable() {
-        use serde_json::json;
-        assert_eq!(
-            link_urls(&json!([
-                "idn://sm.example.org:29201",
-                "wss://sm.example.org/link"
-            ])),
-            Some(vec![
-                "idn://sm.example.org:29201".to_owned(),
-                "wss://sm.example.org/link".to_owned()
-            ])
-        );
-        assert_eq!(link_urls(&json!([])), None);
-        assert_eq!(link_urls(&json!("idn://a:1")), None);
-        assert_eq!(link_urls(&json!(["https://a"])), None);
-        assert_eq!(link_urls(&json!(["idn://"])), None);
-        assert_eq!(link_urls(&json!(["idn://:29201"])), None);
-        assert_eq!(link_urls(&json!(["idn://a b"])), None);
-        assert_eq!(link_urls(&json!(["idn://a", 5])), None);
-        assert_eq!(link_urls(&json!(vec!["idn://a"; MAX_URLS + 1])), None);
-        let long = format!("idn://{}", "a".repeat(MAX_URL_LEN));
-        assert_eq!(link_urls(&json!([long])), None);
-    }
-}
+mod tests;

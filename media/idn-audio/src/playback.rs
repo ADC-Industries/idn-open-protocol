@@ -26,6 +26,12 @@ pub struct PlaybackConfig {
     /// The device's buffer in frames, instead of a quarter of the latency (at least
     /// 5 ms); for the ultra-low mode (idn-routing.md §A.12) on a device that keeps up.
     pub device_buffer: Option<u32>,
+    /// The rate to run the device at where it offers it (the rate its sound comes at:
+    /// then nothing is converted); default: the device's own.
+    pub sample_rate: Option<u32>,
+    /// The channels to open the device with where it offers them at its rate (a
+    /// multichannel card whose default is stereo); default: the device's own.
+    pub channels: Option<u16>,
 }
 
 impl Default for PlaybackConfig {
@@ -35,6 +41,8 @@ impl Default for PlaybackConfig {
             latency_ms: 60,
             max_correction_ppm: 1000.0,
             device_buffer: None,
+            sample_rate: None,
+            channels: None,
         }
     }
 }
@@ -130,8 +138,8 @@ impl Playback {
     pub fn start(cfg: &PlaybackConfig) -> io::Result<Playback> {
         let device = crate::find_device(cfg.device.as_deref(), false)?;
         let default = device.default_output_config().map_err(crate::cpal_err)?;
-        let dev_rate = default.sample_rate();
-        let dev_ch = default.channels().max(1);
+        let (dev_rate, dev_ch) =
+            crate::pick_format(&device, false, &default, cfg.sample_rate, cfg.channels);
         let mixer = Mixer::new(dev_rate, dev_ch, &crate::name_of(&device));
         let health = crate::health::SharedHealth::default();
         // A device buffer of about a quarter of the latency: ALSA otherwise opens some

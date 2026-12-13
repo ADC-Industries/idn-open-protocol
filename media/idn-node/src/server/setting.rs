@@ -3,6 +3,9 @@
 use super::requests::Req;
 use super::*;
 
+/// The settings' one table: their names in each notation (code review 2026-12).
+pub(super) mod table;
+
 /// A change of settings checked, its slow parts done (the Argon2 hashes, the passphrase
 /// stretched): put on a copy of the settings by [`apply_to`], the active ones and, for a
 /// change made on this machine, its own (§N.43.1).
@@ -34,7 +37,7 @@ impl Prepared {
                         "the PIN: 4 to 32 characters",
                     ));
                 }
-                Some(Some(idn_open_protocol::web::hash_password(p)?))
+                Some(Some(idn_web::hash_password(p)?))
             }
             (Some(_), _) => Some(None),
             (None, Some(h)) => Some(h.filter(|h| h.starts_with("$argon2"))),
@@ -46,9 +49,9 @@ impl Prepared {
             (Some(Some(p)), _) if !p.is_empty() => {
                 // The one minimum for a new password (consistency round 2026-12-02); a
                 // hash already set keeps working.
-                idn_open_protocol::web::PasswordGate::check_password_rules(&p)
+                idn_web::PasswordGate::check_password_rules(&p)
                     .map_err(idn_common::err::invalid_input)?;
-                Some(Some(idn_open_protocol::web::hash_password(&p)?))
+                Some(Some(idn_web::hash_password(&p)?))
             }
             (Some(_), _) => Some(None),
             (None, Some(h)) => Some(h.filter(|h| h.starts_with("$argon2"))),
@@ -70,50 +73,33 @@ impl Prepared {
     }
 
     /// The Site Manager's settings-message attributes this change sets: the active site's
-    /// pushed values for them give way to it (§N.43.1).
+    /// pushed values for them give way to it (§N.43.1). The settings' table names them.
     fn keys(&self) -> Vec<String> {
         let c = &self.c;
-        let mut k: Vec<String> = Vec::new();
-        let mut one = |on: bool, name: &str| {
-            if on {
-                k.push(name.to_owned());
-            }
-        };
-        one(c.name.is_some(), "name");
-        one(c.interface.is_some(), "interface");
-        one(c.require.is_some(), "require");
-        one(self.lan_hash.is_some(), "lan_password");
-        one(self.pin_hash.is_some(), "panel_pin");
-        one(c.panel_site_only.is_some(), "panel_site_only");
-        one(c.services_off.is_some(), "services_off");
-        one(c.approve_programs.is_some(), "approve_programs");
-        one(c.clock.is_some(), "clock");
-        one(c.clock_domain.is_some(), "clock_domain");
-        one(c.clock_protocol.is_some(), "clock_protocol");
-        one(c.clock_priority.is_some(), "clock_priority");
-        one(c.audio_rate.is_some(), "audio_rate");
-        for (prefix, edits) in [
-            ("video.", &c.video),
-            ("audio.", &c.audio),
-            ("capture.", &c.capture),
-            ("sitelink.", &c.sitelink),
-            ("aes67.", &c.aes67),
-            ("listen.", &c.listen),
-            ("data.", &c.data),
-            ("omt.", &c.omt),
-            ("captions.", &c.captions),
-            ("netaudio.", &c.netaudio),
-            ("routers.", &c.routers),
-            ("apps.", &c.apps),
-        ] {
-            k.extend(edits.iter().map(|(x, _)| format!("{prefix}{x}")));
-        }
-        if c.service.is_some() || c.service_auto.is_some() {
-            k.push("service_on".into());
-            k.push("service_off".into());
+        let mut k = table::pushed_keys(self);
+        // A service switched here: the site's word on that service only (kept per service,
+        // code review 2026-12).
+        for (id, _) in c.service.iter().chain(c.service_auto.iter()) {
+            k.push(super::sites::pushed_service_key(id));
         }
         k
     }
+}
+
+/// What [`NodeCore::commit`] does besides what the change of the settings calls for.
+#[derive(Default)]
+pub(super) struct Commit<'a> {
+    /// The membership already runs on the new settings (a site being asked approved this
+    /// machine): not restarted, which would drop the connection just approved.
+    pub member_runs: bool,
+    /// A slot deleted once the settings are saved (the site this machine ran, left).
+    pub drop: Option<String>,
+    /// A slot let go once the settings are saved, if its join never finished (the site
+    /// switched away from).
+    pub let_go: Option<String>,
+    /// Done once the settings are saved, while the membership is still the old one
+    /// (leaving: the site told).
+    pub saved: Option<&'a dyn Fn()>,
 }
 
 /// Puts a prepared change on `s` (a copy: kept only if all of it is good). True when it
@@ -301,7 +287,10 @@ pub(crate) fn apply_to(s: &mut Settings, p: &Prepared) -> io::Result<bool> {
                 "program: no control characters in its path or name",
             ));
         }
-        s.programs.retain(|r| r.path != *path);
+        // The program's rule however its path is written, as the approval finds it
+        // (Windows: any letter case): an old allow kept ahead of a new block still decided
+        // (bug run 2026-12).
+        s.programs.retain(|r| !same_path(&r.path, path));
         match action.as_str() {
             "allow" | "block" => s.programs.push(ProgramRule {
                 path: path.clone(),
@@ -319,64 +308,13 @@ pub(crate) fn apply_to(s: &mut Settings, p: &Prepared) -> io::Result<bool> {
     Ok(leaving_own)
 }
 
-/// A Site Manager's settings message (§N.11.2) as a change of settings (`from_site`).
-pub(crate) fn change_from_message(m: &Element) -> Change {
-    Change {
-        name: m.attr("name").map(str::to_owned),
-        interface: m
-            .attr("interface")
-            .map(|v| Some(v.to_owned()).filter(|v| !v.is_empty())),
-        require: m
-            .attr("require")
-            .map(|v| idn_common::text::parse_on_off(v) == Some(true)),
-        lan_password_hash: m
-            .attr("lan_password")
-            .map(|v| Some(v.to_owned()).filter(|v| !v.is_empty())),
-        panel_pin_hash: m
-            .attr("panel_pin")
-            .map(|v| Some(v.to_owned()).filter(|v| !v.is_empty())),
-        panel_site_only: m
-            .attr("panel_site_only")
-            .map(|v| idn_common::text::parse_on_off(v) == Some(true)),
-        from_site: true,
-        site_lock: m
-            .attr("site_lock")
-            .map(|v| idn_common::text::parse_on_off(v) == Some(true)),
-        services_off: m.attr("services_off").map(str::to_owned),
-        approve_programs: m
-            .attr("approve_programs")
-            .map(|v| idn_common::text::parse_on_off(v) == Some(true)),
-        video: video_edits(m),
-        audio: audio_edits(m),
-        capture: capture_edits(m),
-        sitelink: sitelink_edits(m),
-        aes67: aes67_edits(m),
-        listen: listen_edits(m),
-        data: data_edits(m),
-        omt: omt_edits(m),
-        captions: captions_edits(m),
-        netaudio: netaudio_edits(m),
-        routers: routers_edits(m),
-        // Not from the site: running a Site Manager is this machine's own choice.
-        sitemanager: Vec::new(),
-        apps: apps_edits(m),
-        service: service_switch(m),
-        clock: m.attr("clock").map(|v| !idn_common::switches::says_off(v)),
-        clock_domain: m.attr("clock_domain").and_then(|v| v.parse().ok()),
-        clock_protocol: m
-            .attr("clock_protocol")
-            .and_then(idn_open_protocol::ptp::Protocol::parse),
-        clock_priority: m.attr("clock_priority").map(|v| v.parse().ok()),
-        audio_rate: m
-            .attr("audio_rate")
-            .map(idn_open_protocol::node::rate::parse),
-        ..Default::default()
-    }
-}
+// A Site Manager's settings message (§N.11.2) as a change of settings, read by the
+// settings' table.
+pub(crate) use table::change_from_message;
 
 impl NodeCore {
     /// Changes settings (§N.4.2). Restarts the membership when the name, server, active
-    /// site or passphrase changed, or an admin code was given. A server set switches to
+    /// site or passphrase changed. A server set switches to
     /// the remembered site there, or starts joining a new one with the active site kept
     /// remembered (§N.43.2).
     pub fn set(&self, c: Change) -> io::Result<()> {
@@ -406,14 +344,17 @@ impl NodeCore {
                     "the Site Manager's password: use at least 8 characters",
                 ));
             }
-            Some(p) => Some(idn_open_protocol::web::hash_password(p)?),
+            Some(p) => Some(idn_web::hash_password(p)?),
             None => None,
         };
-        let admin_code = c.admin_code.take();
         let from_site = c.from_site;
-        if c.service.is_some() || c.service_auto.is_some() || c.service_now.is_some() {
-            self.service_changes.fetch_add(1, Ordering::Relaxed);
-        }
+        // The services this change switches: counted once it is made (a restart's "on
+        // again" skipped for any change, of any service or refused, left the restarted one
+        // off for good; bug run 2026-12).
+        let switched: Vec<String> = [&c.service, &c.service_auto, &c.service_now]
+            .into_iter()
+            .filter_map(|x| x.as_ref().map(|(id, _)| id.clone()))
+            .collect();
         // A new server: the base it goes on is that site's (remembered) or a new slot's.
         let server = if from_site { None } else { c.server.take() };
         let sitemanager_given = !c.sitemanager.is_empty();
@@ -455,8 +396,8 @@ impl NodeCore {
         if s.sitemanager.on || sitemanager_hash.is_some() {
             let dir = self.make_site_manager_dir().map_err(undo_slots)?;
             if let Some(h) = &sitemanager_hash {
-                idn_open_protocol::trust::pki::write_private(
-                    &dir.join(idn_open_protocol::web::SITE_PASSWORD_FILE),
+                idn_common::fsutil::write_private(
+                    &dir.join(idn_web::SITE_PASSWORD_FILE),
                     h.as_bytes(),
                 )
                 .map_err(undo_slots)?;
@@ -464,8 +405,13 @@ impl NodeCore {
         }
         // The machine's own settings (§N.43.1): a change made here is its own too, and the
         // active site's pushed values for it give way. (One from the site is the site's.)
+        // Both as they were kept, to put back if the save below fails (the change said
+        // to have failed took effect at the next site switch; bug run 2026-12).
+        let mut own_before = None;
+        let mut pushed_before = None;
         if !from_site {
             let mut own = self.own_settings();
+            own_before = Some(own.clone());
             let mut p_own = p;
             // (Not the site's: its server and passphrase stay in its record.)
             if s.site.is_some() {
@@ -483,51 +429,109 @@ impl NodeCore {
                 Err(e) => self.log(&format!("settings: the machine's own: {e}")),
             }
             if before.site.is_some() && before.site == s.site {
-                self.drop_pushed(&p_own.keys());
+                pushed_before = self.drop_pushed(&p_own.keys());
             }
         }
-        {
-            let mut held = self.settings.lock_ok();
-            s.save(&self.dir.join(SETTINGS_FILE)).map_err(undo_slots)?;
-            *held = s.clone();
-        }
-        if leaving_own && let Some(slot) = &before.site {
+        let (drop, let_go) = if leaving_own {
             // That site's membership goes with its Site Manager switched off.
-            self.drop_slot(slot);
+            (before.site.clone(), None)
         } else if s.site != before.site {
             // The slot left, if a join there never finished.
-            self.let_go_unjoined(before.site.as_deref());
+            (None, before.site.clone())
+        } else {
+            (None, None)
+        };
+        self.commit(
+            &before,
+            s,
+            Commit {
+                drop,
+                let_go,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| {
+            if let Some(own) = &own_before {
+                let _ = self.save_own(own);
+            }
+            if let Some((slot, r)) = &pushed_before {
+                self.save_record(slot, r);
+            }
+            undo_slots(e)
+        })?;
+        {
+            let mut n = self.service_changes.lock_ok();
+            for id in switched {
+                *n.entry(id).or_default() += 1;
+            }
         }
+        self.log("settings changed");
+        Ok(())
+    }
+
+    /// Puts new settings in place, `changing` held: `node.toml` saved, the settings
+    /// held swapped; then what the difference from `before` calls for, the same way for
+    /// every change (four copies of this went their own ways, code review 2026-12): a
+    /// site being asked ends once a site or server is set or the search is off; the
+    /// membership restarts when the name, server, active site or passphrase changed (or
+    /// the site being asked ended); then the slots
+    /// left go; the routes of the active site, the media library, the site clock when its
+    /// settings, the interface or hosting the server changed; and the programs told. A
+    /// save that fails changes nothing (what the caller made for the change is its own to
+    /// undo).
+    pub(super) fn commit(
+        &self,
+        before: &Settings,
+        s: Settings,
+        opts: Commit<'_>,
+    ) -> io::Result<()> {
+        {
+            let mut held = self.settings.lock_ok();
+            s.save(&self.dir.join(SETTINGS_FILE))?;
+            *held = s.clone();
+        }
+        if let Some(f) = opts.saved {
+            f();
+        }
+        // A site being asked to join isn't any more once a site or an address is set, or
+        // the search is off ("Not now"). Taken before the membership restarts, which would
+        // otherwise ask it again.
+        let trial = if s.site.is_some() || s.server.is_some() || !s.auto_site {
+            self.trial_site.lock_ok().take()
+        } else {
+            None
+        };
         let site_changed = s.site != before.site;
-        if site_changed {
-            *self.routes.lock_ok() = RouteTable::load(&self.site_file("routes.xml"));
-        }
-        let clock_changed = s.clock != before.clock
-            || s.interface != before.interface
-            || hosts_server(&s) != hosts_server(&before);
         let restart = s.name != before.name
             || s.server != before.server
             || site_changed
             || s.psk != before.psk
-            || admin_code.is_some();
+            || trial.is_some();
+        if restart && !opts.member_runs {
+            self.rebuild_member();
+        }
+        // (The membership first: the one that ran in a slot may write a last file there as
+        // it ends.) The site being asked keeps its slot if that is now the active site's,
+        // or its site approved meanwhile.
+        if let Some(slot) = trial.and_then(|t| t.slot)
+            && s.site.as_deref() != Some(slot.as_str())
+        {
+            self.let_go_unjoined(Some(&slot));
+        }
+        if let Some(slot) = &opts.drop {
+            self.drop_slot(slot);
+        }
+        if opts.let_go.is_some() {
+            self.let_go_unjoined(opts.let_go.as_deref());
+        }
+        if site_changed {
+            *self.routes.lock_ok() = RouteTable::load(&self.site_file("routes.xml"));
+        }
         self.apply_library();
-        self.log("settings changed");
-        // "Not now" (no search) or an address typed in: a site being asked isn't any more.
-        if (!s.auto_site || s.server.is_some()) && self.trial_site().is_some() {
-            if let Some(t) = self.trial_site.lock_ok().take()
-                && let Some(slot) = t.slot
-                && s.site.as_deref() != Some(slot.as_str())
-            {
-                self.drop_slot(&slot);
-            }
-            if !restart {
-                self.rebuild_member(None);
-            }
-        }
-        if restart {
-            self.rebuild_member(admin_code);
-        }
-        if clock_changed {
+        if s.clock != before.clock
+            || s.interface != before.interface
+            || hosts_server(&s) != hosts_server(before)
+        {
             self.restart_clock();
             let _ = self.events.send(self.clock_element().to_xml());
         }
@@ -572,13 +576,14 @@ impl NodeCore {
             ..Default::default()
         })
         .map_err(|e| e.to_string())?;
-        // (On again unless something else switched services meanwhile: someone
-        // switched it off, or the Node stopped.)
-        let at = self.service_changes.load(Ordering::Relaxed);
+        // (On again unless this service was switched meanwhile: someone switched it off,
+        // or restarted it again. Another service's change is not this one's.)
+        let changes = |me: &NodeCore, id: &str| me.service_changes.lock_ok().get(id).copied();
+        let at = changes(self, &id);
         let me = self.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(1));
-            if me.service_changes.load(Ordering::Relaxed) != at {
+            if changes(&me, &id) != at {
                 return;
             }
             let _ = me.set(super::Change {
@@ -599,21 +604,9 @@ impl NodeCore {
     ) -> Element {
         let mut reply =
             Element::new("idn_node_set_result").with_attr("id", m.attr("id").unwrap_or("0"));
-        if let Some(v) = m.attr("clock_protocol")
-            && idn_open_protocol::ptp::Protocol::parse(v).is_none()
-        {
-            return reply
-                .with_attr("ok", "false")
-                .with_attr("error", "clock_protocol: v2, v1 or both");
-        }
-        if let Some(v) = m.attr("audio_rate")
-            && !v.is_empty()
-            && idn_open_protocol::node::rate::parse(v).is_none()
-        {
-            return reply.with_attr("ok", "false").with_attr(
-                "error",
-                "audio_rate: 44100, 48000 or 96000 (empty: the site's)",
-            );
+        // A value the settings' table refuses (the clock's protocol, the rate).
+        if let Err(e) = table::refused(m) {
+            return reply.with_attr("ok", "false").with_attr("error", e);
         }
         // A command from the site (a client's Site page: identify, restart a service, the
         // logs; `idn_open_protocol::node::command`): the one handler, as over the link.
@@ -675,7 +668,7 @@ impl NodeCore {
                     );
                 }
             };
-            *self.update.lock_ok() = None;
+            crate::update::forget_fetching(&self.dir);
             return match crate::update::rollback(&self.dir, self.service.load(Ordering::Relaxed)) {
                 Ok(()) => reply.with_attr("ok", "true"),
                 Err(e) => reply
@@ -723,10 +716,12 @@ impl NodeCore {
                 .with_attr("ok", "true")
                 .with_child(self.levels_element());
         }
-        // Route changes ride in the same message (idn-routing.md §A.4), all or none: the
-        // whole message read and checked first, the settings (what a Node may refuse) put
-        // in before the routes, floors and latencies (applied first, routes stayed in force
-        // while the answer said the message failed; bug round F, F6-10).
+        // Route changes ride in the same message (idn-routing.md §A.4): the whole message
+        // read and checked first, the settings tried on a copy (what a Node may refuse),
+        // then put in, then the routes and latencies together (one save) and the floors.
+        // What can still fail after the settings are in is a save of `routes.xml`: the
+        // answer then says the settings were applied (it said only "failed" with them in
+        // force and kept; code review 2026-12).
         let parsed = (|| -> io::Result<_> {
             let routes: Vec<RouteChange> = m
                 .children_named("route")
@@ -757,11 +752,25 @@ impl NodeCore {
                 ));
             }
             if settings {
-                self.set_held(change_from_message(m))?;
+                let c = change_from_message(m);
+                // (On a copy first: a value refused here leaves everything as it was.)
+                let mut trial = self.settings();
+                let p = Prepared::new(c.clone(), &trial)?;
+                apply_to(&mut trial, &p)?;
+                self.set_held(c)?;
                 self.keep_pushed(m);
             }
-            if !routes.is_empty() {
-                self.apply_routes(&routes, true)?;
+            // Receivers' latencies (idn-routing.md §A.12) with the routes: `ms` empty
+            // clears one.
+            if let Err(e) = self.put_routes(&routes, &latencies) {
+                return Err(if settings {
+                    io::Error::new(
+                        e.kind(),
+                        format!("the settings were applied; the routes and latencies not: {e}"),
+                    )
+                } else {
+                    e
+                });
             }
             // Receivers' sync-group floors (§A.14): `ms` empty clears one.
             for f in m.children_named("receiver_floor") {
@@ -769,10 +778,6 @@ impl NodeCore {
                     f.attr("receiver").unwrap_or(""),
                     f.attr("ms").and_then(|v| v.parse().ok()),
                 );
-            }
-            // Receivers' latencies (idn-routing.md §A.12): `ms` empty clears one.
-            for (receiver, ms) in latencies {
-                self.set_receiver_latency(&receiver, ms, true)?;
             }
             Ok(())
         });
@@ -800,101 +805,23 @@ impl NodeCore {
         // passphrase: with the LAN password set, a pending program logged in to the
         // LAN panel and turned approval off; F6-1.)
         // (And the site's Site Manager: its password is the site administrator's;
-        // bug review 3.)
-        let approvals = m.attr("approve_programs").is_some()
-            || ["allow", "block", "forget"]
-                .iter()
-                .any(|a| m.attr(&format!("program_{a}")).is_some())
-            || m.attrs.iter().any(|(k, _)| k.starts_with("sitemanager."))
-            || (self.settings().approve_programs
-                && ["lan_password", "passphrase", "server"]
-                    .iter()
-                    .any(|k| m.attr(k).is_some()));
+        // bug review 3.) The settings' table says which (its gates).
+        let approvals = table::needs_admin(m, || self.settings().approve_programs);
         if approvals && !self.clients.lock_ok().get(&cid).is_some_and(|c| c.admin) {
             return rq.error(
                 "denied",
                 "which programs may use the Node is set in the panel, or as root / an elevated administrator",
             );
         }
-        if let Some(v) = m.attr("clock_protocol")
-            && idn_open_protocol::ptp::Protocol::parse(v).is_none()
-        {
-            return rq.error("bad_value", "clock_protocol: v2, v1 or both");
+        if let Err(e) = table::refused(m) {
+            return rq.error("bad_value", e);
         }
-        if let Some(v) = m.attr("audio_rate")
-            && !v.is_empty()
-            && idn_open_protocol::node::rate::parse(v).is_none()
-        {
-            return rq.error(
-                "bad_value",
-                "audio_rate: 44100, 48000 or 96000 (empty: the site's)",
-            );
+        let mut c = table::change_from_request(m);
+        // A program rule carries the name the program gave.
+        if let Some((_, path, app)) = &mut c.program {
+            *app = self.app_of(path);
         }
-        let opt = |k: &str| {
-            m.attr(k)
-                .map(|v| Some(v.to_owned()).filter(|v| !v.is_empty()))
-        };
-        let r = self.set(Change {
-            name: m.attr("name").map(str::to_owned),
-            server: opt("server"),
-            interface: opt("interface"),
-            passphrase: opt("passphrase"),
-            require: m
-                .attr("require")
-                .map(|v| idn_common::text::parse_on_off(v) == Some(true)),
-            admin_code: m
-                .attr("admin_code")
-                .filter(|c| !c.is_empty())
-                .map(str::to_owned),
-            lan_password: opt("lan_password"),
-            lan_password_hash: None,
-            panel_pin: m.attr("panel_pin").map(|v| Some(v.to_owned())),
-            panel_pin_hash: None,
-            panel_site_only: None,
-            from_site: false,
-            site_lock: None,
-            services_off: None,
-            auto_site: m
-                .attr("auto_site")
-                .map(|v| !idn_common::switches::says_off(v)),
-            video: video_edits(m),
-            audio: audio_edits(m),
-            capture: capture_edits(m),
-            sitelink: sitelink_edits(m),
-            aes67: aes67_edits(m),
-            listen: listen_edits(m),
-            data: data_edits(m),
-            omt: omt_edits(m),
-            captions: captions_edits(m),
-            netaudio: netaudio_edits(m),
-            routers: routers_edits(m),
-            sitemanager: sitemanager_edits(m),
-            apps: apps_edits(m),
-            sites: sites_edits(m),
-            service: service_switch(m),
-            service_now: service_now_switch(m),
-            service_auto: None,
-            keep_awake: None,
-            clock: m.attr("clock").map(|v| !idn_common::switches::says_off(v)),
-            clock_domain: m.attr("clock_domain").and_then(|v| v.parse().ok()),
-            clock_protocol: m
-                .attr("clock_protocol")
-                .and_then(idn_open_protocol::ptp::Protocol::parse),
-            clock_priority: m.attr("clock_priority").map(|v| v.parse().ok()),
-            audio_rate: m
-                .attr("audio_rate")
-                .map(idn_open_protocol::node::rate::parse),
-            approve_programs: m
-                .attr("approve_programs")
-                .map(|v| idn_common::text::parse_on_off(v) == Some(true)),
-            link_requests: m
-                .attr("link_requests")
-                .map(|v| idn_common::text::parse_on_off(v) == Some(true)),
-            program: ["allow", "block", "forget"].iter().find_map(|a| {
-                let path = m.attr(&format!("program_{a}"))?;
-                Some((a.to_string(), path.to_owned(), self.app_of(path)))
-            }),
-        });
+        let r = self.set(c);
         match r {
             Ok(()) => rq.ok(),
             Err(e) => rq.error("bad", &e.to_string()),
@@ -965,69 +892,8 @@ pub(crate) fn changes_from_document(now: &Settings, part: &toml::Table) -> io::R
     }
     let want =
         Settings::read_over(now.clone(), &part, true).map_err(idn_common::err::invalid_input)?;
-    if want.name != now.name {
-        c.name = Some(want.name.clone());
-    }
-    if want.server != now.server {
-        c.server = Some(want.server.clone());
-    }
-    if want.interface != now.interface {
-        c.interface = Some(want.interface.clone());
-    }
-    let flag = |a: bool, b: bool| (a != b).then_some(b);
-    c.require = flag(now.require, want.require);
-    c.auto_site = flag(now.auto_site, want.auto_site);
-    c.keep_awake = flag(now.keep_awake, want.keep_awake);
-    c.approve_programs = flag(now.approve_programs, want.approve_programs);
-    c.link_requests = flag(now.link_requests, want.link_requests);
-    if want.audio_rate != now.audio_rate {
-        c.audio_rate = Some(want.audio_rate);
-    }
-    if want.services_off != now.services_off {
-        c.services_off = Some(want.services_off.text());
-    }
-    c.clock = flag(now.clock.on, want.clock.on);
-    if want.clock.domain != now.clock.domain {
-        c.clock_domain = Some(want.clock.domain);
-    }
-    if want.clock.protocol != now.clock.protocol {
-        c.clock_protocol = Some(want.clock.protocol);
-    }
-    if want.clock.priority1 != now.clock.priority1 {
-        c.clock_priority = Some(want.clock.priority1);
-    }
-    let on_off = |b: bool| if b { "on" } else { "off" }.to_owned();
-    if want.sites.auto_switch != now.sites.auto_switch {
-        c.sites
-            .push(("auto_switch".into(), on_off(want.sites.auto_switch)));
-    }
-    if want.sites.switch_after != now.sites.switch_after {
-        c.sites
-            .push(("switch_after".into(), want.sites.switch_after.to_string()));
-    }
-    if want.sites.max != now.sites.max {
-        c.sites.push(("max".into(), want.sites.max.to_string()));
-    }
-    {
-        use idn_open_protocol::node::bridges as br;
-        c.video = table_edits(
-            &now.video,
-            &want.video,
-            &idn_open_protocol::node::video::KEYS,
-        );
-        c.audio = table_edits(&now.audio, &want.audio, &br::AUDIO_KEYS);
-        c.capture = table_edits(&now.capture, &want.capture, &["screens", "webcams"]);
-        c.sitelink = table_edits(&now.sitelink, &want.sitelink, &br::SITELINK_KEYS);
-        c.aes67 = table_edits(&now.aes67, &want.aes67, &br::AES67_KEYS);
-        c.listen = table_edits(&now.listen, &want.listen, &br::LISTEN_KEYS);
-        c.data = table_edits(&now.data, &want.data, &br::DATA_KEYS);
-        c.omt = table_edits(&now.omt, &want.omt, &br::OMT_KEYS);
-        c.captions = table_edits(&now.captions, &want.captions, &br::CAPTIONS_KEYS);
-        c.netaudio = table_edits(&now.netaudio, &want.netaudio, &br::NETAUDIO_KEYS);
-        c.routers = table_edits(&now.routers, &want.routers, &br::ROUTERS_KEYS);
-        c.sitemanager = table_edits(&now.sitemanager, &want.sitemanager, &br::SITE_MANAGER_KEYS);
-        c.apps = table_edits(&now.apps, &want.apps, &br::APPS_KEYS);
-    }
+    // Every other setting that differs, as the settings' table reads the document.
+    table::document_diff(now, &want, &mut c);
     // (A change with nothing in it isn't made: it would log and tell the programs.)
     let empty = format!("{:?}", Change::default());
     let mut out: Vec<Change> = Vec::new();
@@ -1066,16 +932,31 @@ impl NodeCore {
         if self.site_locked() {
             return Err(locked());
         }
-        let mut trial = now;
-        for c in &changes {
-            let p = Prepared::new(c.clone(), &trial)?;
-            apply_to(&mut trial, &p)?;
-        }
-        for c in changes {
+        for c in tried(now, changes)? {
             self.set(c)?;
         }
         Ok(())
     }
+}
+
+/// `changes` tried in turn on a copy of `now` (one refused: its error), each as it is to
+/// be made then: a new LAN password or PIN given in clear as the hash just made, not
+/// hashed with Argon2 again when it is made (bug run 2026-12).
+fn tried(now: Settings, changes: Vec<Change>) -> io::Result<Vec<Change>> {
+    let mut trial = now;
+    let mut out = Vec::with_capacity(changes.len());
+    for mut c in changes {
+        let p = Prepared::new(c.clone(), &trial)?;
+        apply_to(&mut trial, &p)?;
+        if p.lan_hash.is_some() {
+            (c.lan_password, c.lan_password_hash) = (None, p.lan_hash.clone());
+        }
+        if p.pin_hash.is_some() {
+            (c.panel_pin, c.panel_pin_hash) = (None, p.pin_hash.clone());
+        }
+        out.push(c);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1095,11 +976,45 @@ mod lan_password_tests {
         // Empty: turned off, as before.
         assert!(Prepared::new(with(""), &now).is_ok());
         // A hash already made (an older, shorter password's) is still taken.
-        let old = idn_open_protocol::web::hash_password("door").unwrap();
+        let old = idn_web::hash_password("door").unwrap();
         let c = Change {
             lan_password_hash: Some(Some(old)),
             ..Default::default()
         };
         assert!(Prepared::new(c, &now).is_ok());
+    }
+
+    /// A document's new LAN password and PIN, tried first, are made with the hashes the
+    /// try made (each was hashed twice; bug run 2026-12); one too short still refused.
+    #[test]
+    fn a_documents_password_is_hashed_once() {
+        let now = Settings::defaults();
+        let c = Change {
+            lan_password: Some(Some("eight888".to_owned())),
+            panel_pin: Some(Some("1234".to_owned())),
+            ..Default::default()
+        };
+        let out = tried(now.clone(), vec![c]).unwrap();
+        assert!(out[0].lan_password.is_none() && out[0].panel_pin.is_none());
+        let lan = out[0].lan_password_hash.clone().flatten().unwrap();
+        let pin = out[0].panel_pin_hash.clone().flatten().unwrap();
+        assert!(idn_web::verify_password(&lan, "eight888"));
+        assert!(idn_web::verify_password(&pin, "1234"));
+        // Made from the hash, it is the one kept.
+        let mut s = now.clone();
+        apply_to(&mut s, &Prepared::new(out[0].clone(), &now).unwrap()).unwrap();
+        assert_eq!(s.lan_password.as_deref(), Some(lan.as_str()));
+        // Turned off: still off.
+        let off = Change {
+            lan_password: Some(None),
+            ..Default::default()
+        };
+        let out = tried(now.clone(), vec![off]).unwrap();
+        assert_eq!(out[0].lan_password_hash, Some(None));
+        let short = Change {
+            lan_password: Some(Some("door".to_owned())),
+            ..Default::default()
+        };
+        assert!(tried(now, vec![short]).is_err());
     }
 }

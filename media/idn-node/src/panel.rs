@@ -7,13 +7,14 @@ mod api;
 mod changes;
 mod commands;
 mod front;
+mod status_cache;
 mod status_json;
 
-use crate::server::{Change, LAN_PANEL_PORT, NodeCore};
+use crate::server::{Change, NodeCore};
 use idn_common::cmd::RunWithin as _;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::discovery::{Browser, BrowserConfig};
-use idn_open_protocol::web::{self, Logins, Request, Response, Sessions};
+use idn_web::{self as web, Logins, Request, Response, Sessions};
 use serde_json::{Value, json};
 use std::io;
 use std::net::TcpListener;
@@ -69,8 +70,8 @@ struct State {
     /// The status's version, the hash of the status it was given for (without its running
     /// numbers), that status as it was then, and when (panel/front.rs).
     status_seen: Mutex<(u64, u64, Value, Instant)>,
-    /// The status last made, when, and its version.
-    status_cache: Mutex<Option<(std::time::Instant, Value, u64)>>,
+    /// The status last made, when, and its version; made by one caller at a time.
+    status_cache: status_cache::StatusCache,
     /// The drivers and virtual screens as the status shows them (`vsound`, `vscreens`),
     /// and when read: read again after a change to them here, else every
     /// [`DEVICES_FRESH`] (on Windows each read enumerates the devices; on Linux it reads
@@ -81,6 +82,9 @@ struct State {
 /// How long the drivers' and virtual screens' state is shown before it is read again,
 /// when nothing here changed them (an install from the command line, a reboot pending).
 const DEVICES_FRESH: Duration = Duration::from_secs(30);
+
+/// How long after a network browser failed to start it is tried again.
+const BROWSER_RETRY: Duration = Duration::from_secs(10);
 
 /// A search for announced AES67 streams: `idn audio aes67 list --tsv`, 30 s.
 #[derive(Default)]
@@ -115,12 +119,14 @@ impl Panel {
             aes67_found: Arc::default(),
             tokens: {
                 let core = core.clone();
-                web::TokenCheck::new("node", move || web::SiteKeys::of(&*core.enrollment()?))
+                web::TokenCheck::builder(web::guard::NODE.token())
+                    .keys(move || web::SiteKeys::of(&*core.enrollment()?))
+                    .build()
             },
             audit: web::audit::Audit::for_engine(Some(core.state_dir())),
             seq: Mutex::default(),
             status_seen: Mutex::new((0, 0, Value::Null, Instant::now())),
-            status_cache: Mutex::new(None),
+            status_cache: status_cache::StatusCache::default(),
             devices: Mutex::new(None),
         });
         // The one status: the local API's `GET /status` answers what the panel gives
@@ -133,9 +139,8 @@ impl Panel {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let s2 = st.clone();
-        let served = web::serve_until(
+        let served = web::Server::default().start(
             l,
-            None,
             Arc::new(move |r| {
                 // The push channel on this machine: the tab's session as a header, or (a
                 // browser's WebSocket can't send one) as `?session=`; then the shared front
@@ -167,8 +172,6 @@ impl Panel {
                 s2.loopback(r)
             }),
             stop.clone(),
-            &[],
-            None,
         )?;
         // Start searching now, so the list is there when the panel is first opened.
         let early = st.clone();
@@ -305,9 +308,12 @@ fn start_lan(st: &Arc<State>) -> io::Result<(Arc<AtomicBool>, std::thread::JoinH
         .map_err(|e| io::Error::new(e.kind(), format!("port {port}: {e}")))?;
     let stop = Arc::new(AtomicBool::new(false));
     let s2 = st.clone();
-    let served = web::serve_until(
+    let served = web::Server {
+        tls: Some(tls),
+        ..Default::default()
+    }
+    .start(
         l,
-        Some(tls),
         Arc::new(move |r| {
             // The push channel on the network: the login's cookie, or a site token (in
             // the header, `?token=`, or its first message; idn-site-manager.md §SM.3.5); then the shared front.
@@ -318,10 +324,10 @@ fn start_lan(st: &Arc<State>) -> io::Result<(Arc<AtomicBool>, std::thread::JoinH
                 let who = match s2.tokens.who(&r) {
                     Some(Ok(w)) => w,
                     Some(Err(e)) => return web::auth::refused(&e),
-                    None if s2.lan.valid(r.cookie("idn_node_lan")) => {
+                    None if s2.lan.valid(r.cookie(web::guard::NODE.session())) => {
                         // Open only while its login is (the LAN password changed, its
                         // sessions ended, and the channel went on; bug run 4).
-                        let cookie = r.cookie("idn_node_lan").map(str::to_owned);
+                        let cookie = r.cookie(web::guard::NODE.session()).map(str::to_owned);
                         let w = Arc::downgrade(&s2);
                         let still: web::StillAllowed = Arc::new(move || {
                             w.upgrade().is_some_and(|s| s.lan.valid(cookie.as_deref()))
@@ -337,8 +343,6 @@ fn start_lan(st: &Arc<State>) -> io::Result<(Arc<AtomicBool>, std::thread::JoinH
             s2.lan(r)
         }),
         stop.clone(),
-        &[],
-        None,
     )?;
     st.core.log(&format!(
         "LAN panel on https://<this machine>:{port}/ (certificate SHA-256 {fp})"
@@ -394,13 +398,13 @@ impl State {
             }
             None => self
                 .lan
-                .valid(r.cookie("idn_node_lan"))
+                .valid(r.cookie(web::guard::NODE.session()))
                 .then(|| web::Who::lan_password(&r)),
         };
         let ok = who.is_some();
         match (r.method.as_str(), r.path.as_str()) {
             ("POST", "/api/v1/login") => {
-                if let Some(why) = r.change_refused("X-IDN-Node") {
+                if let Some(why) = r.change_refused(idn_web::guard::NODE.header) {
                     return Response::json_err("403 Forbidden", &why);
                 }
                 let pw = serde_json::from_slice::<Value>(&r.body)
@@ -424,8 +428,8 @@ impl State {
                     Ok(()) => {
                         let sid = self.lan.create();
                         self.core.log(&format!("LAN panel: login from {}", r.peer));
-                        Response::json(r#"{"ok":true}"#)
-                            .with("Set-Cookie", &self.lan.cookie("idn_node_lan", &sid, true))
+                        let cookie = self.lan.cookie(web::guard::NODE.session(), &sid, true);
+                        Response::json(r#"{"ok":true}"#).with("Set-Cookie", &cookie)
                     }
                     Err(web::LoginRefused::Wrong) => {
                         self.core
@@ -434,8 +438,8 @@ impl State {
                     }
                 }
             }
-            ("POST", "/api/v1/logout") if r.may_change("X-IDN-Node") => {
-                self.lan.end(r.cookie("idn_node_lan"));
+            ("POST", "/api/v1/logout") if r.may_change(idn_web::guard::NODE.header) => {
+                self.lan.end(r.cookie(web::guard::NODE.session()));
                 Response::json(r#"{"ok":true}"#)
             }
             // Logged in (or a token): the shared API front (panel/front.rs: a read-only
@@ -507,12 +511,18 @@ impl State {
         });
     }
 
-    /// The sources on the network, from browsers kept for the current settings.
+    /// The sources on the network, from browsers kept for the current settings (a browser
+    /// that failed to start is tried again every [`BROWSER_RETRY`]).
     fn sources(&self) -> Value {
         let s = self.core.settings();
         let key = (s.server.clone(), s.interface.clone());
         let mut b = self.browser.lock_ok();
-        if b.as_ref().is_none_or(|(k, _, _)| *k != key) {
+        // Made again for new settings, and a while after one failed to start (the network
+        // not up yet at boot, the Discovery Server away): its error stayed until the
+        // settings changed or the Node restarted (bug run 2026-12).
+        if b.as_ref().is_none_or(|(k, v, at)| {
+            *k != key || (v.iter().any(Result::is_err) && at.elapsed() >= BROWSER_RETRY)
+        }) {
             let interface = s.interface.as_deref().and_then(|i| i.parse().ok());
             let mut v = vec![
                 idn_open_protocol::discovery::shared(BrowserConfig {

@@ -9,7 +9,7 @@
 use crate::reach::{LinkSeen, Purpose, Way};
 use crate::site_api::ApiError;
 use idn_open_protocol::node::command::Command;
-use idn_open_protocol::trust::Authority;
+use idn_authority::Authority;
 use serde_json::{Value, json};
 use std::io;
 use std::sync::Arc;
@@ -72,7 +72,8 @@ impl Ways<'_> {
                 ..Default::default()
             })
             .collect();
-        crate::reach::presence(&a.devices(), |f| a.node_online(f), &seen)
+        // (A Node silent on its trust connection for long doesn't count: a lab check.)
+        crate::reach::presence(&a.devices(), |f| crate::reach::node_reporting(a, f), &seen)
             .into_iter()
             .find(|r| r.fingerprint == fp)
     }
@@ -216,7 +217,7 @@ mod tests {
     #[test]
     fn one_handler_takes_the_way_the_rule_says() {
         let dir = idn_common::testing::TempDir::new("idn-sm-machine-ops");
-        let a = Authority::open(idn_open_protocol::trust::AuthorityConfig {
+        let a = Authority::open(idn_authority::AuthorityConfig {
             state_dir: dir.path().to_owned(),
             passphrase: None,
         })

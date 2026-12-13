@@ -297,11 +297,10 @@ impl Display {
         hub.player.offsite(Some(offsite.clone()));
         let w = Arc::downgrade(&site);
         let w2 = w.clone();
-        let tokens = idn_open_protocol::web::TokenCheck::following_or(
-            "display",
-            move || w.upgrade()?.enrollment(),
-            move || w2.upgrade()?.link_keys(),
-        );
+        let tokens = idn_web::TokenCheck::builder("display")
+            .membership(move || w.upgrade()?.enrollment())
+            .keys(move || w2.upgrade()?.link_keys())
+            .build();
         let service = idn_display_service::Service::new(
             &config.state_dir.join("display"),
             Some(cache),
@@ -566,7 +565,8 @@ pub fn probe(source: &str) -> io::Result<()> {
 
 mod jni_api {
     //! `org.idn.android.IdnDisplay`'s native methods. A display is a pointer held by the
-    //! Kotlin object as a `long`, made by `nativeStart` and freed by `nativeStop`.
+    //! Kotlin object as a `long`, made by `nativeStart` and freed by `nativeStop`. Each
+    //! runs in [`guard`]: a panic can't cross into the JVM (it would end the whole app).
 
     use super::{Config, Display, VERSION};
     use jni::JNIEnv;
@@ -576,6 +576,28 @@ mod jni_api {
 
     fn throw(env: &mut JNIEnv, msg: &str) {
         let _ = env.throw_new("java/lang/IllegalStateException", msg);
+    }
+
+    /// `f` with a panic caught: logged, thrown to the app as an `IllegalStateException`,
+    /// and `default` returned, so one failed call doesn't end the signage app mid-service.
+    fn guard<'l, T>(
+        env: &mut JNIEnv<'l>,
+        default: T,
+        f: impl FnOnce(&mut JNIEnv<'l>) -> T,
+    ) -> T {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *env))) {
+            Ok(t) => t,
+            Err(p) => {
+                let why = p
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                idn_open_protocol::log::log(&format!("idn-android: a call failed: {why}"));
+                throw(env, &format!("IDN display: an internal error ({why})"));
+                default
+            }
+        }
     }
 
     fn string(env: &mut JNIEnv, s: &JString) -> Option<String> {
@@ -609,7 +631,9 @@ mod jni_api {
         mut env: JNIEnv<'l>,
         _class: JClass<'l>,
     ) -> jstring {
-        out(&mut env, Some(VERSION.to_owned()))
+        guard(&mut env, std::ptr::null_mut(), |env| {
+            out(env, Some(VERSION.to_owned()))
+        })
     }
 
     #[unsafe(no_mangle)]
@@ -618,10 +642,12 @@ mod jni_api {
         _class: JClass<'l>,
         source: JString<'l>,
     ) -> jboolean {
-        let Some(source) = string(&mut env, &source) else {
-            return 0;
-        };
-        super::probe(&source).is_ok() as jboolean
+        guard(&mut env, 0, |env| {
+            let Some(source) = string(env, &source) else {
+                return 0;
+            };
+            super::probe(&source).is_ok() as jboolean
+        })
     }
 
     #[unsafe(no_mangle)]
@@ -630,33 +656,37 @@ mod jni_api {
         _class: JClass<'l>,
         config: JString<'l>,
     ) -> jlong {
-        let Some(json) = string(&mut env, &config) else {
-            throw(&mut env, "no config");
-            return 0;
-        };
-        let started = serde_json::from_str::<Config>(&json)
-            .map_err(|e| e.to_string())
-            .and_then(|c| Display::start(c).map_err(|e| e.to_string()));
-        match started {
-            Ok(d) => Box::into_raw(Box::new(d)) as jlong,
-            Err(e) => {
-                throw(&mut env, &format!("IDN display: {e}"));
-                0
+        guard(&mut env, 0, |env| {
+            let Some(json) = string(env, &config) else {
+                throw(env, "no config");
+                return 0;
+            };
+            let started = serde_json::from_str::<Config>(&json)
+                .map_err(|e| e.to_string())
+                .and_then(|c| Display::start(c).map_err(|e| e.to_string()));
+            match started {
+                Ok(d) => Box::into_raw(Box::new(d)) as jlong,
+                Err(e) => {
+                    throw(env, &format!("IDN display: {e}"));
+                    0
+                }
             }
-        }
+        })
     }
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeStop<'l>(
-        _env: JNIEnv<'l>,
+        mut env: JNIEnv<'l>,
         _class: JClass<'l>,
         h: jlong,
     ) {
-        if h != 0 {
-            // SAFETY: a handle from `nativeStart`, given back once (the Kotlin object
-            // clears its copy first).
-            drop(unsafe { Box::from_raw(h as *mut Display) });
-        }
+        guard(&mut env, (), |_| {
+            if h != 0 {
+                // SAFETY: a handle from `nativeStart`, given back once (the Kotlin object
+                // clears its copy first).
+                drop(unsafe { Box::from_raw(h as *mut Display) });
+            }
+        })
     }
 
     /// `command(name, bodyJson)`: a display service command; its answer as JSON (throws
@@ -669,21 +699,23 @@ mod jni_api {
         name: JString<'l>,
         body: JString<'l>,
     ) -> jstring {
-        // SAFETY: the Kotlin object's live handle.
-        let Some(d) = (unsafe { display(h) }) else {
-            return std::ptr::null_mut();
-        };
-        let (Some(name), body) = (string(&mut env, &name), string(&mut env, &body)) else {
-            throw(&mut env, "no command");
-            return std::ptr::null_mut();
-        };
-        match d.command(&name, body.as_deref().unwrap_or("")) {
-            Ok(v) => out(&mut env, Some(v.to_string())),
-            Err(e) => {
-                throw(&mut env, &e);
-                std::ptr::null_mut()
+        guard(&mut env, std::ptr::null_mut(), |env| {
+            // SAFETY: the Kotlin object's live handle.
+            let Some(d) = (unsafe { display(h) }) else {
+                return std::ptr::null_mut();
+            };
+            let (Some(name), body) = (string(env, &name), string(env, &body)) else {
+                throw(env, "no command");
+                return std::ptr::null_mut();
+            };
+            match d.command(&name, body.as_deref().unwrap_or("")) {
+                Ok(v) => out(env, Some(v.to_string())),
+                Err(e) => {
+                    throw(env, &e);
+                    std::ptr::null_mut()
+                }
             }
-        }
+        })
     }
 
     /// `join(how, value)`: `code`, `token` or `approval`.
@@ -695,15 +727,17 @@ mod jni_api {
         how: JString<'l>,
         value: JString<'l>,
     ) {
-        // SAFETY: the Kotlin object's live handle.
-        let Some(d) = (unsafe { display(h) }) else {
-            return;
-        };
-        let how = string(&mut env, &how).unwrap_or_default();
-        let value = string(&mut env, &value).unwrap_or_default();
-        if let Err(e) = d.join(&how, &value) {
-            throw(&mut env, &e.to_string());
-        }
+        guard(&mut env, (), |env| {
+            // SAFETY: the Kotlin object's live handle.
+            let Some(d) = (unsafe { display(h) }) else {
+                return;
+            };
+            let how = string(env, &how).unwrap_or_default();
+            let value = string(env, &value).unwrap_or_default();
+            if let Err(e) = d.join(&how, &value) {
+                throw(env, &e.to_string());
+            }
+        })
     }
 
     #[unsafe(no_mangle)]
@@ -712,13 +746,15 @@ mod jni_api {
         _class: JClass<'l>,
         h: jlong,
     ) {
-        // SAFETY: the Kotlin object's live handle.
-        let Some(d) = (unsafe { display(h) }) else {
-            return;
-        };
-        if let Err(e) = d.leave() {
-            throw(&mut env, &e.to_string());
-        }
+        guard(&mut env, (), |env| {
+            // SAFETY: the Kotlin object's live handle.
+            let Some(d) = (unsafe { display(h) }) else {
+                return;
+            };
+            if let Err(e) = d.leave() {
+                throw(env, &e.to_string());
+            }
+        })
     }
 
     /// `state()`: `{site, service, status}` as JSON.
@@ -728,16 +764,18 @@ mod jni_api {
         _class: JClass<'l>,
         h: jlong,
     ) -> jstring {
-        // SAFETY: the Kotlin object's live handle.
-        let Some(d) = (unsafe { display(h) }) else {
-            return std::ptr::null_mut();
-        };
-        let j = serde_json::json!({
-            "site": d.site_state(),
-            "service": d.service_state(),
-            "status": d.status(),
-        });
-        out(&mut env, Some(j.to_string()))
+        guard(&mut env, std::ptr::null_mut(), |env| {
+            // SAFETY: the Kotlin object's live handle.
+            let Some(d) = (unsafe { display(h) }) else {
+                return std::ptr::null_mut();
+            };
+            let j = serde_json::json!({
+                "site": d.site_state(),
+                "service": d.service_state(),
+                "status": d.status(),
+            });
+            out(env, Some(j.to_string()))
+        })
     }
 
     #[unsafe(no_mangle)]
@@ -747,12 +785,14 @@ mod jni_api {
         h: jlong,
         timeout_ms: jint,
     ) -> jstring {
-        // SAFETY: the Kotlin object's live handle.
-        let Some(d) = (unsafe { display(h) }) else {
-            return std::ptr::null_mut();
-        };
-        let ev = d.next_event(Duration::from_millis(timeout_ms.clamp(0, 10_000) as u64));
-        out(&mut env, ev)
+        guard(&mut env, std::ptr::null_mut(), |env| {
+            // SAFETY: the Kotlin object's live handle.
+            let Some(d) = (unsafe { display(h) }) else {
+                return std::ptr::null_mut();
+            };
+            let ev = d.next_event(Duration::from_millis(timeout_ms.clamp(0, 10_000) as u64));
+            out(env, ev)
+        })
     }
 
     #[unsafe(no_mangle)]
@@ -765,66 +805,75 @@ mod jni_api {
         jpeg: JByteArray<'l>,
         error: JString<'l>,
     ) {
-        // SAFETY: the Kotlin object's live handle.
-        let Some(d) = (unsafe { display(h) }) else {
-            return;
-        };
-        let bytes = if jpeg.is_null() {
-            None
-        } else {
-            env.convert_byte_array(&jpeg).ok()
-        };
-        let error = string(&mut env, &error);
-        d.thumbnail(id as u64, width.max(1) as u32, bytes.as_deref(), error);
+        guard(&mut env, (), |env| {
+            // SAFETY: the Kotlin object's live handle.
+            let Some(d) = (unsafe { display(h) }) else {
+                return;
+            };
+            let bytes = if jpeg.is_null() {
+                None
+            } else {
+                env.convert_byte_array(&jpeg).ok()
+            };
+            let error = string(env, &error);
+            d.thumbnail(id as u64, width.max(1) as u32, bytes.as_deref(), error);
+        })
     }
 
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeSetSurface<'l>(
-        env: JNIEnv<'l>,
+        mut env: JNIEnv<'l>,
         _class: JClass<'l>,
         h: jlong,
         surface: JObject<'l>,
         width: jint,
         height: jint,
     ) {
-        // SAFETY: the Kotlin object's live handle.
-        let Some(d) = (unsafe { display(h) }) else {
-            return;
-        };
-        #[cfg(target_os = "android")]
-        {
-            let window = if surface.is_null() {
-                None
-            } else {
-                // SAFETY: a live android.view.Surface from the app, on this thread's env.
-                unsafe {
-                    ndk::native_window::NativeWindow::from_surface(env.get_raw(), surface.as_raw())
-                }
+        guard(&mut env, (), |env| {
+            // SAFETY: the Kotlin object's live handle.
+            let Some(d) = (unsafe { display(h) }) else {
+                return;
             };
-            d.video.set_window(window);
-        }
-        #[cfg(not(target_os = "android"))]
-        let _ = (env, surface, d);
-        // (The view's size is not the screen's: the app lays the view out as `place`
-        // says, larger than the screen for a wall's tile. The screen's size comes from
-        // the display mode, `nativeScreenSize`.)
-        let _ = (width, height);
+            #[cfg(target_os = "android")]
+            {
+                let window = if surface.is_null() {
+                    None
+                } else {
+                    // SAFETY: a live android.view.Surface from the app, on this thread's env.
+                    unsafe {
+                        ndk::native_window::NativeWindow::from_surface(
+                            env.get_raw(),
+                            surface.as_raw(),
+                        )
+                    }
+                };
+                d.video.set_window(window);
+            }
+            #[cfg(not(target_os = "android"))]
+            let _ = (env, &surface, d);
+            // (The view's size is not the screen's: the app lays the view out as `place`
+            // says, larger than the screen for a wall's tile. The screen's size comes from
+            // the display mode, `nativeScreenSize`.)
+            let _ = (width, height);
+        })
     }
 
     /// `screenSize(width, height)`: the display's mode changed.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_idn_android_IdnDisplay_nativeScreenSize<'l>(
-        _env: JNIEnv<'l>,
+        mut env: JNIEnv<'l>,
         _class: JClass<'l>,
         h: jlong,
         width: jint,
         height: jint,
     ) {
-        // SAFETY: the Kotlin object's live handle.
-        let Some(d) = (unsafe { display(h) }) else {
-            return;
-        };
-        d.surface_size(width.max(0) as u32, height.max(0) as u32);
+        guard(&mut env, (), |_| {
+            // SAFETY: the Kotlin object's live handle.
+            let Some(d) = (unsafe { display(h) }) else {
+                return;
+            };
+            d.surface_size(width.max(0) as u32, height.max(0) as u32);
+        })
     }
 }
 

@@ -161,13 +161,7 @@ impl Driver for Programs {
         let said = Arc::new(Mutex::new(String::new()));
         if let Some(err) = child.stderr.take() {
             let said = said.clone();
-            std::thread::spawn(move || {
-                for line in BufReader::new(err).lines().map_while(Result::ok) {
-                    if let Some(l) = line.strip_prefix("idn-display: ") {
-                        *said.lock_ok() = l.to_owned();
-                    }
-                }
-            });
+            std::thread::spawn(move || read_said(BufReader::new(err), &said));
         }
         Ok(Box::new(Proc {
             child: Some(child),
@@ -175,6 +169,26 @@ impl Driver for Programs {
             rx,
             said,
         }))
+    }
+}
+
+/// A screen's process's error output read to its end, its last `idn-display: ` line kept
+/// in `said`. Read as bytes, each line made text however it is (a native library's line
+/// that wasn't UTF-8 ended the reading, and the process then blocked on a full pipe; bug
+/// run 2026-12).
+fn read_said(mut r: impl BufRead, said: &Mutex<String>) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end_matches(['\n', '\r']);
+        if let Some(l) = line.strip_prefix("idn-display: ") {
+            *said.lock_ok() = l.to_owned();
+        }
     }
 }
 
@@ -244,5 +258,14 @@ mod tests {
         assert_eq!(l.len(), 2);
         assert_eq!((l[0].name.as_str(), l[0].refresh_hz), ("DP-2", 59.94));
         assert_eq!((l[1].name.as_str(), l[1].x, l[1].width), ("2", 1920, 3840));
+    }
+
+    /// The error output is read past a line that isn't UTF-8 (a driver's), to its end.
+    #[test]
+    fn the_error_output_is_read_past_a_bad_line() {
+        let said = std::sync::Mutex::new(String::new());
+        let out: &[u8] = b"idn-display: first\nGPU \xff\xfe says\r\nidn-display: last \xff\n";
+        super::read_said(out, &said);
+        assert_eq!(*said.lock().unwrap(), "last \u{fffd}");
     }
 }

@@ -113,6 +113,32 @@ fn a_ducker_brings_the_music_down_while_someone_speaks() {
     assert!(auto(&d) > -0.1);
 }
 
+/// A send turned off by a recall's fade: its aux bus keeps its processing while the send
+/// fades out (bug run 2026-12: the bus went out without it, here its compressor's 6 dB of
+/// makeup, until the fade ended).
+#[test]
+fn a_send_fading_out_keeps_its_bus_processing() {
+    let mut d = Desk::new(1);
+    let mut s = plain(&d);
+    s.channels[0].sends[0] = SendTo {
+        on: true,
+        level: 0.0,
+        ..Default::default()
+    };
+    s.aux[0].comp.on = true;
+    (s.aux[0].comp.threshold, s.aux[0].comp.makeup) = (0.0, 6.0);
+    d.set(s.clone(), false);
+    let tone = |b: usize| vec![sine(500.0, 0.1, b * BLOCK)];
+    let steady = peak(&run(&mut d, 100, tone)[2]);
+    assert!((steady - 0.2).abs() < 0.02, "{steady}");
+    s.channels[0].sends[0].on = false;
+    d.next_fade(1.0);
+    d.set(s, true);
+    let mut out = vec![vec![0.0; BLOCK]; OUTPUTS];
+    d.process(&tone(100), &mut out);
+    assert!(peak(&out[2]) > 0.18, "fading from its level: {}", peak(&out[2]));
+}
+
 /// Audio follows video (§M.12): a following channel up while its input is on air,
 /// off when not; nothing heard from the switcher: up.
 #[test]
@@ -238,6 +264,22 @@ fn levels_out_of_range_are_held_to_the_desks() {
     assert!(out.iter().flatten().all(|v| v.is_finite()));
 }
 
+/// A channel's send to the stream bus is held to the desk's range as its other sends are:
+/// a level of 1000 (an API call) put infinity and NaN on the stream bus (bug run 2026-12).
+#[test]
+fn a_stream_send_out_of_range_is_held_to_the_desks() {
+    let mut d = Desk::new(1);
+    let mut s = plain(&d);
+    s.channels[0].stream.level = 1000.0;
+    s.channels[0].stream.pan = Some(-7.0);
+    d.set(s, false);
+    let st = &d.settings().channels[0].stream;
+    assert_eq!((st.level, st.pan), (10.0, Some(-1.0)));
+    let out = run(&mut d, 20, |b| vec![sine(1000.0, 0.5, b * BLOCK)]);
+    assert!(out[STREAM].iter().all(|v| v.is_finite()));
+    assert!(peak(&out[STREAM]) > 0.1, "the stream bus sounds");
+}
+
 /// A source's NaN, infinity or absurd level (IDF3 float carries them as they are; a
 /// fowt scale of 1e38 is finite) must not stay in a channel's filters: one bad block,
 /// then the channel carries on.
@@ -286,12 +328,12 @@ fn sends_pre_and_post_and_solo() {
     let a2 = to_db(peak(&out[4])) - to_db(0.5);
     assert!((a2 + 26.0).abs() < 0.2, "{a2}");
     // Monitor follows main without solo; with channel 2 soloed (silent), silence.
-    assert_eq!(peak(&out[bus_out(MONITOR)]), peak(&out[0]));
+    assert_eq!(peak(&out[MONITOR]), peak(&out[0]));
     let mut s = d.settings().clone();
     s.channels[1].solo = true;
     d.set(s, false);
     let out = run(&mut d, 5, |b| vec![sine(500.0, 0.5, b * BLOCK)]);
-    assert!(peak(&out[bus_out(MONITOR)]) < 1e-6);
+    assert!(peak(&out[MONITOR]) < 1e-6);
     assert!(peak(&out[0]) > 0.01, "solo never changes the main mix");
 }
 
@@ -366,4 +408,59 @@ fn a_channel_coming_on_fades_in() {
         .fold(l[0].abs(), f32::max);
     assert!(step < 0.01, "largest step {step}");
     assert!(l[l.len() - 1] > 0.3, "then on");
+}
+
+/// A mute made by hand while a recall fades the levels over 10 s takes a block, as any
+/// mute; the level the recall moves keeps fading (bug run 2026-12: the mute took the rest
+/// of the fade, a channel feeding back sounded for seconds).
+#[test]
+fn a_mute_during_a_slow_recall_is_quick() {
+    let mut d = Desk::new(2);
+    let mut s = plain(&d);
+    s.channels[0].fader = -40.0;
+    s.channels[1].pan = 1.0;
+    d.set(s.clone(), false);
+    let tone = |b: usize| vec![sine(500.0, 0.5, b * BLOCK), sine(700.0, 0.5, b * BLOCK)];
+    let out = run(&mut d, 20, tone);
+    assert!(peak(&out[1]) > 0.4, "channel 2 on the right");
+    // A recall over 10 s: channel 1 from −40 dB up to 0.
+    s.channels[0].fader = 0.0;
+    d.next_fade(10.0);
+    d.set(s.clone(), true);
+    let _ = run(&mut d, 20, tone);
+    // Channel 2 muted by hand: silent after its 2 ms (two blocks at the most).
+    s.channels[1].mute = true;
+    d.set(s, false);
+    let mut out = vec![vec![0.0; BLOCK]; OUTPUTS];
+    for b in 0..5 {
+        d.process(&tone(40 + b), &mut out);
+        if b >= 2 {
+            assert!(peak(&out[1]) < 1e-6, "block {b}: {}", peak(&out[1]));
+        }
+    }
+    // Channel 1 still on its way up, not cut short.
+    assert!(peak(&out[0]) < 0.1, "{}", peak(&out[0]));
+    assert!(peak(&out[0]) > 0.001, "{}", peak(&out[0]));
+}
+
+/// A channel parked (its input unrouted) and brought back plays nothing of what it
+/// carried before: its delay line starts silent (bug run 2026-12: the last 5 ms before it
+/// was parked came out first, at full level).
+#[test]
+fn a_parked_channel_comes_back_without_its_old_sound() {
+    let mut d = Desk::new(1);
+    let mut s = plain(&d);
+    s.channels[0].delay = 5.0;
+    d.set(s, false);
+    let tone = |b: usize| vec![sine(440.0, 0.5, b * BLOCK)];
+    assert!(peak(&run(&mut d, 50, tone)[0]) > 0.1);
+    d.set_routed(vec![false]);
+    let silence = |_: usize| vec![vec![0.0; BLOCK]];
+    let _ = run(&mut d, 20, silence);
+    d.set_routed(vec![true]);
+    let mut out = vec![vec![0.0; BLOCK]; OUTPUTS];
+    for b in 0..10 {
+        d.process(&silence(b), &mut out);
+        assert!(peak(&out[0]) < 1e-4, "block {b}: {}", peak(&out[0]));
+    }
 }

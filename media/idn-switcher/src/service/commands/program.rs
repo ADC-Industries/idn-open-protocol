@@ -47,13 +47,22 @@ impl Service {
         done(c.sw.transition(kind, c.f("duration", 1.0)))
     }
 
-    /// A stinger slot (§S.14): {"n": 1–8, "input": id, "duration": s, "cut": s}, or
-    /// {"n": …, "input": null} to empty it.
+    /// A stinger slot (§S.14): {"n": 1–8, "input": id or label, "duration": s, "cut": s},
+    /// or {"n": …, "input": null} to empty it.
     pub(super) fn cmd_stinger(&self, c: &Call<'_>) -> Result<Value, String> {
         let v = c.v;
         let n = v["n"].as_u64().ok_or("n: 1 to 8")? as usize;
-        let slot = v["input"].as_u64().map(|i| crate::Stinger {
-            input: i as u32,
+        // By id or label, as the other commands take an input (a cue's label comes as the
+        // `id`); one that names no input is an error, not an emptied slot (bug run
+        // 2026-12).
+        let input = match &v["input"] {
+            Value::Null if v["id"].is_null() => None,
+            Value::Number(_) => Some(c.id("input")?),
+            Value::Null | Value::String(_) => Some(c.id("id")?),
+            _ => return Err("input: an input's id or label, or null to empty the slot".into()),
+        };
+        let slot = input.map(|input| crate::Stinger {
+            input,
             duration: c.f("duration", 1.0),
             cut: c.f("cut", 0.5),
         });
@@ -73,14 +82,22 @@ impl Service {
     /// Closed captions on the program (§S.29): on/off and when they clear.
     pub(super) fn cmd_captions(&self, c: &Call<'_>) -> Result<Value, String> {
         let (sw, v) = (c.sw, c.v);
-        sw.captions(v["on"].as_bool(), v["clear_after"].as_f64());
         // The visible captions with them (one CC button): a global layer
-        // shown or hidden in every scene as the closed captions go on or off.
-        if let (Some(on), Some(g)) = (v["on"].as_bool(), v["layer"].as_u64()) {
-            sw.global_layer_visible(
-                u32::try_from(g).map_err(|_| "layer: a global layer's id")?,
-                on,
-            )?;
+        // shown or hidden in every scene as the closed captions go on or off. Checked
+        // first: a bad one changes nothing (bug run 2026-12).
+        let layer = match (v["on"].as_bool(), v["layer"].as_u64()) {
+            (Some(on), Some(g)) => {
+                let g = u32::try_from(g).map_err(|_| "layer: a global layer's id")?;
+                if !sw.global_layers().iter().any(|l| l.id == g) {
+                    return Err(format!("no global layer {g}"));
+                }
+                Some((g, on))
+            }
+            _ => None,
+        };
+        sw.captions(v["on"].as_bool(), v["clear_after"].as_f64());
+        if let Some((g, on)) = layer {
+            sw.global_layer_visible(g, on)?;
             self.save_scenes();
         }
         // From a captions source (G2), or "" for none.

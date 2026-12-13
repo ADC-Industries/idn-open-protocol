@@ -152,7 +152,7 @@ impl KeyFile {
             Ok(b) => Self::from_pkcs8(b),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let k = Self::generate()?;
-                write_private(path, k.pkcs8())?;
+                idn_common::fsutil::write_private(path, k.pkcs8())?;
                 Ok(k)
             }
             Err(e) => Err(e),
@@ -217,15 +217,10 @@ impl rustls::sign::Signer for RemoteSign {
     }
 }
 
-/// Writes a secret file readable by this user only, creating parent directories
-/// ([`idn_common::fsutil::write_private`]).
-pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
-    idn_common::fsutil::write_private(path, data)
-}
-
 /// Whether `n` may be a DNS name in a certificate: letters, digits, `-` and `.` in
 /// labels of 1–63, at most 253 in all, no wildcards.
-pub(crate) fn dns_name_ok(n: &str) -> bool {
+#[doc(hidden)]
+pub fn dns_name_ok(n: &str) -> bool {
     !n.is_empty()
         && n.len() <= 253
         && n.split('.').all(|l| {
@@ -272,8 +267,6 @@ pub struct CertInfo {
     pub name: String,
     /// `output`, `input`, `app` or `authority`.
     pub kind: String,
-    /// Carries `urn:idn:role:admin`.
-    pub admin: bool,
 }
 
 /// The site certificate authority, inside the Discovery Server (§E.10.1).
@@ -332,23 +325,19 @@ impl Ca {
     }
 
     /// Issues a device certificate (§E.10.5): random 128-bit serial, CN = name, SAN URIs
-    /// for fingerprint, kind and (optionally) admin role, valid from now until 9999.
+    /// for fingerprint and kind, valid from now until 9999.
     pub fn issue(
         &self,
         device_spki: &[u8],
         name: &str,
         kind: &str,
-        admin: bool,
     ) -> io::Result<(Vec<u8>, CertInfo)> {
         let public = public_from_spki(device_spki).ok_or_else(|| err("not an Ed25519 key"))?;
         let fp = fingerprint(device_spki);
         let mut serial = crate::random::secure_random::<16>();
         serial[0] &= 0x7f; // positive INTEGER
         serial[0] |= 0x01; // and no leading zero byte to strip
-        let mut sans = vec![format!("urn:idn:fp:{fp}"), format!("urn:idn:kind:{kind}")];
-        if admin {
-            sans.push("urn:idn:role:admin".into());
-        }
+        let sans = vec![format!("urn:idn:fp:{fp}"), format!("urn:idn:kind:{kind}")];
         let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).map_err(err)?;
         p.subject_alt_names = sans
             .into_iter()
@@ -376,7 +365,6 @@ impl Ca {
             fingerprint: fp,
             name: name.to_owned(),
             kind: kind.to_owned(),
-            admin,
         };
         Ok((der, info))
     }
@@ -657,7 +645,6 @@ impl Anchor {
                 .unwrap_or("")
                 .to_owned(),
             kind: String::new(),
-            admin: false,
         };
         if let Ok(Some(san)) = c.subject_alternative_name() {
             for n in &san.value.general_names {
@@ -666,8 +653,6 @@ impl Anchor {
                         info.fingerprint = fp.to_owned();
                     } else if let Some(k) = u.strip_prefix("urn:idn:kind:") {
                         info.kind = k.to_owned();
-                    } else if *u == "urn:idn:role:admin" {
-                        info.admin = true;
                     }
                 }
             }
@@ -911,7 +896,7 @@ mod tests {
         assert!(anchor.verify(&der).is_err());
         // A device certificate isn't one for HTTPS either (it carries no names): it
         // passes this check (server authentication) but names nothing.
-        let (dev_der, _) = ca.issue(&dev.spki(), "BOOTH", "app", false).unwrap();
+        let (dev_der, _) = ca.issue(&dev.spki(), "BOOTH", "app").unwrap();
         let d = anchor.verify_lan(&dev_der, &dev.public).unwrap();
         assert!(d.names.is_empty() && d.ips.is_empty());
         // By the machine's fingerprint (a pinned client): its LAN certificate
@@ -943,16 +928,16 @@ mod tests {
 
         let dev = KeyFile::generate().unwrap();
         let (der, info) = ca
-            .issue(&dev.spki(), "SANCTUARY (Program)", "app", true)
+            .issue(&dev.spki(), "SANCTUARY (Program)", "app")
             .unwrap();
         let anchor = Anchor::new(ca.cert_der()).unwrap();
         let got = anchor.verify(&der).unwrap();
         assert_eq!(got, info);
-        assert!(got.admin && got.kind == "app" && got.fingerprint == dev.fingerprint());
+        assert!(got.kind == "app" && got.fingerprint == dev.fingerprint());
 
         // A certificate from another CA is refused.
         let other = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
-        let (bad, _) = other.issue(&dev.spki(), "X", "app", false).unwrap();
+        let (bad, _) = other.issue(&dev.spki(), "X", "app").unwrap();
         assert!(anchor.verify(&bad).is_err());
 
         // Revocation by CRL; older or equal numbers are ignored; forged CRLs refused.
@@ -984,7 +969,7 @@ mod tests {
         let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
         let creds = |name: &str| {
             let k = KeyFile::generate().unwrap();
-            let (der, _) = ca.issue(&k.spki(), name, "app", false).unwrap();
+            let (der, _) = ca.issue(&k.spki(), name, "app").unwrap();
             Arc::new(DeviceCreds {
                 key: k,
                 cert_der: der,
@@ -1009,7 +994,7 @@ mod tests {
         // A device from another site is refused by the server.
         let other_ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
         let k = KeyFile::generate().unwrap();
-        let (der, _) = other_ca.issue(&k.spki(), "EVIL", "app", false).unwrap();
+        let (der, _) = other_ca.issue(&k.spki(), "EVIL", "app").unwrap();
         let evil = Arc::new(DeviceCreds {
             key: k,
             cert_der: der,
@@ -1036,7 +1021,7 @@ mod tests {
         let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
         let creds = |name: &str, kind: &str| {
             let k = KeyFile::generate().unwrap();
-            let (der, _) = ca.issue(&k.spki(), name, kind, false).unwrap();
+            let (der, _) = ca.issue(&k.spki(), name, kind).unwrap();
             Arc::new(DeviceCreds {
                 key: k,
                 cert_der: der,
@@ -1076,7 +1061,8 @@ mod tests {
                 let p = dir.join(format!("server.{ext}"));
                 std::thread::spawn(move || {
                     for i in 0..200 {
-                        write_private(&p, format!("{ext} {i}").as_bytes()).unwrap();
+                        idn_common::fsutil::write_private(&p, format!("{ext} {i}").as_bytes())
+                            .unwrap();
                         let got = std::fs::read_to_string(&p).unwrap();
                         assert!(got.starts_with(ext), "server.{ext} holds {got:?}");
                     }

@@ -34,7 +34,6 @@ impl Enrollment {
                 name: identity.attr("name").unwrap_or("").to_owned(),
                 role: DeviceRole::App,
                 passphrase: None,
-                admin_code: None,
             },
             key,
             site: RwLock::new(None),
@@ -47,9 +46,6 @@ impl Enrollment {
             options: Mutex::new(Arc::new(Default::default())),
             options_ca: Mutex::new(String::new()),
             options_cv: Condvar::new(),
-            admin_code_refused: AtomicBool::new(false),
-            admin_replies: Default::default(),
-            admin_next: Default::default(),
             key_answers: Mutex::new((1, Default::default())),
             pairing_codes: Default::default(),
             key_code_wrong: Default::default(),
@@ -63,6 +59,7 @@ impl Enrollment {
             confirmation: Default::default(),
             typed_code: Mutex::new(None),
             code_in_use: Mutex::new(None),
+            code_tried: AtomicBool::new(false),
             site_mode: Mutex::new(None),
             lan: Default::default(),
         });
@@ -140,68 +137,6 @@ impl Enrollment {
         Some(cur.clone())
     }
 
-    /// Sends an administration request (§E.10.8, §E.20.5) over the trust connection and
-    /// waits up to `timeout` for the answer. Needs the admin role and an enrolled,
-    /// connected device; the authority answers `ok="false"` otherwise or not at all.
-    pub fn admin(
-        &self,
-        request: &crate::xml::Element,
-        timeout: Duration,
-    ) -> io::Result<crate::xml::Element> {
-        if request.name != "idn_admin" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "not an idn_admin element",
-            ));
-        }
-        if !matches!(self.state(), TrustState::Enrolled { connected: true }) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "not enrolled and connected to the authority",
-            ));
-        }
-        if let Some(h) = &self.node {
-            return h.request(Element::new("admin").with_child(request.clone()), timeout);
-        }
-        // Numbered, and only its own answer taken (bug run 2026-11-25: two callers at once,
-        // or an answer arriving after its caller gave up, got each other's). An authority
-        // from before echoes no number: its answers are taken in order, as they were.
-        let n = self.admin_next.fetch_add(1, Ordering::Relaxed) + 1;
-        // (Unnumbered answers, an older authority's, left from a caller that gave up:
-        // dropped, as before, so this call doesn't take one; bug run B.)
-        self.admin_replies
-            .0
-            .lock_ok()
-            .retain(|r| r.attr("req").is_some());
-        let request = request.clone().with_attr("req", &n.to_string());
-        self.trust_send(&request.to_xml());
-        let end = Instant::now() + timeout;
-        let (q, cv) = &self.admin_replies;
-        let mut q = q.lock_ok();
-        loop {
-            let mine = q.iter().position(|r| {
-                r.attr("req")
-                    .is_none_or(|x| x.parse::<u64>().ok() == Some(n))
-            });
-            if let Some(i) = mine {
-                return Ok(q.remove(i).expect("found"));
-            }
-            // Answers nobody waits for any more (their callers gave up): the old ones go.
-            q.retain(|r| {
-                r.attr("req")
-                    .and_then(|x| x.parse::<u64>().ok())
-                    .is_none_or(|x| x + 64 > n)
-            });
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time"));
-            }
-            q = cv
-                .wait_timeout(q, left)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
-        }
-    }
 
     /// The next settings message the authority sent for the IDN Node (idn-node.md
     /// §N.11.2), waiting up to `timeout`.
@@ -362,12 +297,25 @@ impl Enrollment {
                     .creds()
                     .is_some_and(|c| c.cert_der == cert && c.anchor.ca_der == ca);
                 if !same && let Ok(anchor) = Anchor::new(ca) {
+                    // Another site's CA (the Node switched sites): live sessions with
+                    // the old site's peers end, as when it leaves one (§E.10.6). Kept,
+                    // no revocation list could close them any more: the new site's says
+                    // nothing of the old one's machines (bug run 2026-12). The sessions
+                    // held until the new credentials are in: a session tracked meanwhile
+                    // is checked against them, not listed under the old site's.
+                    let mut sessions = self.sessions.lock_ok();
+                    if self.creds().is_some_and(|c| c.anchor.ca_der != anchor.ca_der) {
+                        for (_, s) in sessions.drain(..) {
+                            let _ = s.shutdown(std::net::Shutdown::Both);
+                        }
+                    }
                     let creds = Arc::new(DeviceCreds {
                         key: self.key.clone(),
                         cert_der: cert,
                         anchor: Arc::new(anchor),
                     });
                     *self.creds.write_ok() = Some(creds);
+                    drop(sessions);
                 }
                 if let (Some(c), Some(crl)) = (self.creds(), id.attr("crl").and_then(unb64)) {
                     let _ = self.apply_crl(&c, &crl);

@@ -160,8 +160,9 @@ impl SiteManager {
     }
 
     /// The application refuses inbox item `seq`: it becomes a dead letter (idn-site-manager.md §SM.6.5, the
-    /// item kept with it), leaves the inbox, and the journal says so. Returns the dead
-    /// letter's number.
+    /// item kept with it), leaves the inbox in the same write (a stop between the two no
+    /// longer leaves both: code review 2026-12), and the journal says so. Returns the
+    /// dead letter's number.
     pub fn reject_item(
         &self,
         seq: u64,
@@ -169,21 +170,30 @@ impl SiteManager {
         reason: &str,
         by: &str,
     ) -> io::Result<u64> {
+        let waiting = || {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("item {seq} isn't waiting (acknowledged already?)"),
+            )
+        };
         let Some((_, fp, at, it)) = self
             .inbox(seq.saturating_sub(1), 1)?
             .into_iter()
             .next()
             .filter(|(s, ..)| *s == seq)
         else {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("item {seq} isn't waiting (acknowledged already?)"),
-            ));
+            return Err(waiting());
         };
         let body = serde_json::json!({ "code": code, "reason": reason });
-        // The item as it is in the inbox: no search for it by id.
-        let n = self.refuse_found(it.id, Some((fp, at, it)), &body, by)?;
-        self.stream_ack(&[seq])?;
+        // The item as it is in the inbox: no search for it by id. Still there when the
+        // dead letter is written (acknowledged meanwhile: nothing kept).
+        let n = self.refuse_with(it.id, Some((fp, at, it)), &body, by, |w| {
+            if w.get(INBOX, &seq)?.is_none() {
+                return Err(waiting());
+            }
+            self.inbox_done_in(w, &[seq])
+        })?;
+        self.forget_retries(&[seq]);
         Ok(n)
     }
 
@@ -212,66 +222,6 @@ impl SiteManager {
         self.journal(d);
     }
 
-    /// Sends a dead letter's item again through the stream: back into the inbox, as it
-    /// was (its id, times and tags), with `retry` = n. `Ok(false)`: no such dead letter.
-    pub fn retry_dead_to_inbox(&self, n: u64, by: &str) -> io::Result<bool> {
-        let gone = || {
-            idn_common::err::invalid_input(
-                "the item isn't kept any more; ask the machine's program to send it again",
-            )
-        };
-        let done = self.0.store.write(|w| {
-            let Some(raw) = w.get(DEAD, &n)? else {
-                return Ok(None);
-            };
-            let mut d: serde_json::Value = serde_json::from_slice(&raw).map_err(err)?;
-            let fp = d["fingerprint"].as_str().unwrap_or("").to_owned();
-            let payload = d["payload"].as_str().and_then(unb64).ok_or_else(gone)?;
-            let op = d["op"].as_u64().ok_or_else(gone)? as u8;
-            if !fingerprint_ok(&fp) {
-                return Err(gone());
-            }
-            let m = self
-                .machine(&fp)
-                .ok_or_else(|| idn_common::err::invalid_input("the machine is gone"))?;
-            let mut it = Item::new(op, d["kind"].as_str().unwrap_or("x"), payload);
-            let id = d["id"].as_str().unwrap_or("").to_owned();
-            if let Some(b) = idn_common::hex::unhex(&id).filter(|b| b.len() == 16) {
-                it.id.copy_from_slice(&b);
-            }
-            it.time_ms = d["time_ms"].as_i64().unwrap_or(0);
-            let retries = d["retries"].as_u64().unwrap_or(0) + 1;
-            d["retries"] = retries.into();
-            w.insert(DEAD, &n, serde_json::to_vec(&d).map_err(err)?.as_slice())?;
-            let tags = d["tags"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| tags_text(&m.tags));
-            let arrived = d["arrived_ms"].as_i64().unwrap_or_else(wire::now_ms);
-            let last = w.last(INBOX)?.map_or(0, |(k, _)| k);
-            let seq = w.get(COUNTS, "inbox")?.unwrap_or(0).max(last) + 1;
-            w.insert(COUNTS, "inbox", &seq)?;
-            let mut rec = fp.as_bytes().to_vec();
-            rec.extend_from_slice(&arrived.to_le_bytes());
-            rec.extend_from_slice(&store::encode(&it));
-            w.insert(INBOX, &seq, rec.as_slice())?;
-            w.insert(INBOX_TAGS, &seq, tags.as_str())?;
-            w.insert(STREAM_RETRIES, &seq, &(retries.min(u32::MAX as u64) as u32))?;
-            Ok(Some((seq, fp, id, retries)))
-        })?;
-        let Some((seq, fp, id, retries)) = done else {
-            return Ok(false);
-        };
-        self.emit(Event::Stored(seq));
-        self.audit(
-            by,
-            &fp,
-            "dead_letter.retry",
-            serde_json::json!({ "dead_letter": n, "id": id, "retry": retries }),
-        );
-        Ok(true)
-    }
-
     /// The Site Manager's events into the journal as they happen (a sidecar's task), from
     /// [`emit`](SiteManager::emit)'s own channel: none is lost however many items arrive.
     pub(super) async fn journal_events(self, mut rx: tokio::sync::mpsc::UnboundedReceiver<Event>) {
@@ -282,6 +232,11 @@ impl SiteManager {
                 me.journal(v)
             })
             .await;
+            // (Written: a stop waiting for the queue to drain sees it.)
+            self.0
+                .life
+                .journal_queued
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -294,11 +249,39 @@ impl SiteManager {
             Event::Stored(_) => ("stored", ""),
         };
         let m = self.machine(fp);
+        // Its name by the machine list's one rule (`crate::machines::name_now`): its Node's
+        // as it reports on the LAN, else its record's, else as enrolled; every event about
+        // a machine names it so (lab round 2026-12: a renamed machine's events mixed its names).
+        let name = if fp.is_empty() {
+            None
+        } else {
+            let a = &self.0.authority;
+            let reported = a
+                .node_reports()
+                .into_iter()
+                .find(|r| r.fingerprint == fp)
+                .and_then(|r| r.report.attr("name").map(str::to_owned));
+            let enrolled = a
+                .devices()
+                .into_iter()
+                .find(|d| d.fingerprint == fp)
+                .map(|d| d.name)
+                .unwrap_or_default();
+            Some(
+                crate::machines::name_now(
+                    reported.as_deref(),
+                    m.as_ref().map(|m| m.name.as_str()),
+                    &enrolled,
+                )
+                .to_owned(),
+            )
+            .filter(|n| !n.is_empty())
+        };
         let mut v = serde_json::json!({
             "event": what,
             "fingerprint": fp,
             "machine": m.as_ref().map(|m| m.topic.clone()),
-            "name": m.as_ref().map(|m| m.name.clone()),
+            "name": name,
             "tags": m.as_ref().map(|m| m.tags.clone()),
             "version": m.as_ref().map(|m| m.version.clone()),
         });

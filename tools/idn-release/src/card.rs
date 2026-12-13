@@ -27,8 +27,12 @@ pub fn list() -> io::Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     for b in PcscBackend::card_backends(None).map_err(err)?.flatten() {
         let Ok(mut c) = Card::new(b) else { continue };
-        let tx = c.transaction().map_err(err)?;
-        let aid = tx.application_identifier().map_err(err)?;
+        // One card that can't be read (busy) is left out, not the whole list failed (bug
+        // run 2026-12).
+        let Ok(tx) = c.transaction() else { continue };
+        let Ok(aid) = tx.application_identifier() else {
+            continue;
+        };
         out.push((aid.ident(), aid.manufacturer_name().to_owned()));
     }
     Ok(out)
@@ -40,7 +44,9 @@ fn open(ident: Option<&str>) -> io::Result<Card<openpgp_card::state::Open>> {
     match ident {
         Some(i) => Card::open_by_ident(cards, i).map_err(err),
         None => {
-            let all: Vec<_> = cards.flatten().collect();
+            // OpenPGP cards only: another smart card (a PIV or bank card in a laptop's
+            // reader) is not one to choose from (bug run 2026-12).
+            let mut all: Vec<_> = cards.flatten().filter_map(|b| Card::new(b).ok()).collect();
             if all.len() != 1 {
                 return Err(err(if all.is_empty() {
                     "no YubiKey (OpenPGP card) plugged in".to_owned()
@@ -51,7 +57,7 @@ fn open(ident: Option<&str>) -> io::Result<Card<openpgp_card::state::Open>> {
                     )
                 }));
             }
-            Card::new(all.into_iter().next().expect("one")).map_err(err)
+            Ok(all.pop().expect("one"))
         }
     }
 }
@@ -121,9 +127,15 @@ pub fn status(ident: Option<&str>) -> io::Result<String> {
     ))
 }
 
-/// Firmware 5.2.3 or later (Ed25519 in the OpenPGP card).
+/// Firmware 5.2.3 or later (Ed25519 in the OpenPGP card). One not said (fewer than 3
+/// numbers) is refused too: the key would be replaced unchecked (bug run 2026-12).
 fn check_firmware(fw: &[u8]) -> io::Result<()> {
-    if fw.len() >= 3 && (fw[0], fw[1], fw[2]) < (5, 2, 3) {
+    if fw.len() < 3 {
+        return Err(err(
+            "the card's firmware can't be read: signing needs a YubiKey with 5.2.3 or later",
+        ));
+    }
+    if (fw[0], fw[1], fw[2]) < (5, 2, 3) {
         return Err(err(format!(
             "this YubiKey's firmware is {}.{}.{}: Ed25519 signing needs 5.2.3 or later",
             fw[0], fw[1], fw[2]
@@ -137,6 +149,7 @@ fn check_firmware(fw: &[u8]) -> io::Result<()> {
 pub fn keygen(ident: Option<&str>, admin_pin: String) -> io::Result<[u8; 32]> {
     let mut c = open(ident)?;
     let mut tx = c.transaction().map_err(err)?;
+    // (Unread: refused by the check, before the card's key is touched.)
     check_firmware(&tx.firmware_version().unwrap_or_default())?;
     let mut admin = tx
         .as_admin_card(SecretString::from(admin_pin))
@@ -199,6 +212,9 @@ mod tests {
         assert!(check_firmware(&[5, 7, 1]).is_ok());
         assert!(check_firmware(&[5, 1, 2]).is_err());
         assert!(check_firmware(&[4, 4, 5]).is_err());
+        // Unread (an error read as none) or cut short: refused, not let through.
+        assert!(check_firmware(&[]).is_err());
+        assert!(check_firmware(&[5, 2]).is_err());
         // RFC 4880's fingerprint shape: 20 bytes, the same for the same key and time.
         use openpgp_card::ocard::algorithm::{AlgorithmAttributes, Curve, EccAttributes};
         use openpgp_card::ocard::crypto::EccType;

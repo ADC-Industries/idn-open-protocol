@@ -10,13 +10,13 @@
 S=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); source "$S/common.sh"
 set -u
 # One heavy build or test run on this host at a time, shared with the other projects'
-# (since 2026-11-20): wait for the lock, hold it to the end (freed if the
-# run dies). /tmp is RAM here: the lock file goes at reboot, as it should.
-exec 9>/tmp/heavy-build.lock
-if ! flock -n 9; then
-  echo "test-all: waiting for another heavy build (/tmp/heavy-build.lock)" >&2
-  flock 9
-fi
+# (since 2026-11-20): wait for the lock, hold it to the end (freed if the run dies;
+# scripts/lock.sh).
+# shellcheck source=../lock.sh
+source "$S/../lock.sh"
+heavy_lock test-all
+# Its capped builds and test runs stop when this script is gone (capped.sh).
+export IDN_CAP_OWNER="${IDN_CAP_OWNER:+$IDN_CAP_OWNER }$$"
 mode=${1:-seq}
 out=$(workdir test-all)
 cap=$S/capped.sh

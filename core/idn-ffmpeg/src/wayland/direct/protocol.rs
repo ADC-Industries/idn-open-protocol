@@ -40,6 +40,9 @@ pub(super) struct St {
     /// The transform the desktop applied to the buffer's contents (wl_output's: a
     /// rotated or flipped monitor), this frame's.
     pub(super) transform: u32,
+    /// When the desktop says this frame's picture was captured (its presentation time,
+    /// ns on its presentation clock: the monotonic one), if it said.
+    pub(super) presented: Option<i64>,
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for St {
@@ -176,6 +179,17 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for St {
     ) {
         match e {
             frame_v1::Event::Ready => st.frame = FrameState::Ready,
+            frame_v1::Event::PresentationTime {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            } => {
+                let secs = ((tv_sec_hi as u64) << 32) | tv_sec_lo as u64;
+                st.presented = i64::try_from(secs)
+                    .ok()
+                    .and_then(|s| s.checked_mul(1_000_000_000))
+                    .and_then(|ns| ns.checked_add(tv_nsec as i64));
+            }
             frame_v1::Event::Transform { transform } => {
                 st.transform = match transform {
                     WEnum::Value(t) => u32::from(t),

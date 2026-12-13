@@ -47,7 +47,7 @@ impl Switcher {
         let id = sh.next_id.fetch_add(1, Ordering::Relaxed) as u32;
         if let Source::Virtual { view, .. } = &source {
             let v = view.clamped();
-            sh.views.lock_ok().insert(
+            sh.cams.views.lock_ok().insert(
                 id,
                 ViewRun {
                     from: v,
@@ -100,45 +100,70 @@ impl Switcher {
             id,
             label: Mutex::new(label.to_owned()),
             source,
-            input: Mutex::new(None),
-            input_cfg,
-            keep_active: AtomicBool::new(false),
             on_air_snapshot: Mutex::new(None),
-            used_at: Mutex::new(None),
-            use_changed: Condvar::new(),
-            active: AtomicBool::new(false),
-            tile_small: Mutex::new(None),
-            latest: Mutex::new(None),
-            raw: Mutex::new(None),
-            filters: Mutex::new(None),
-            ptz_capable: AtomicBool::new(false),
-            decode_path: std::sync::atomic::AtomicU8::new(0),
-            chroma_in: std::sync::atomic::AtomicU8::new(0),
-            last_error: Mutex::new(None),
-            lost: Mutex::new(None),
-            seq: AtomicU64::new(0),
-            fps: std::sync::atomic::AtomicU32::new(0),
-            fitted: Mutex::new(None),
-            fitted_420: Mutex::new(None),
-            connected: AtomicBool::new(false),
-            running: AtomicBool::new(false),
-            lane: Mutex::new(None),
-            gain: std::sync::atomic::AtomicU32::new(1f32.to_bits()),
-            picture_ts: std::sync::atomic::AtomicI64::new(0),
-            audio_tail: Mutex::new(None),
-            shown_ts: std::sync::atomic::AtomicI64::new(0),
-            told: Mutex::new(None),
-            tile: Mutex::new(None),
-            audio_offset_ms: std::sync::atomic::AtomicU32::new(0),
-            iso: Mutex::new(Vec::new()),
-            iso_audio: Mutex::new(Vec::new()),
-            iso_rate: std::sync::atomic::AtomicU32::new(0),
-            track_lanes: Mutex::new(Vec::new()),
-            monitor_lane: Mutex::new(None),
-            preview_lane: Mutex::new(None),
-            meter: Mutex::new(Meter::default()),
-            stop: AtomicBool::new(false),
-            thread: Mutex::new(None),
+            link: SlotLink {
+                input: Mutex::new(None),
+                input_cfg,
+                told: Mutex::new(None),
+                keep_active: AtomicBool::new(false),
+                used_at: Mutex::new(None),
+                use_changed: Condvar::new(),
+                active: AtomicBool::new(false),
+                stop: AtomicBool::new(false),
+                thread: Mutex::new(None),
+            },
+            status: SlotStatus {
+                connected: AtomicBool::new(false),
+                running: AtomicBool::new(false),
+                fps: std::sync::atomic::AtomicU32::new(0),
+                arrived: AtomicU64::new(0),
+                off_grid: AtomicU64::new(0),
+                ptz_capable: AtomicBool::new(false),
+                decode_path: std::sync::atomic::AtomicU8::new(0),
+                decoder: Mutex::new(""),
+                chroma_in: std::sync::atomic::AtomicU8::new(0),
+                last_error: Mutex::new(None),
+                lost: Mutex::new(None),
+            },
+            pics: SlotPictures {
+                seq: AtomicU64::new(0),
+                latest: Mutex::new(None),
+                raw: Mutex::new(None),
+                delay_ms: std::sync::atomic::AtomicU32::new(0),
+                hold_ms: std::sync::atomic::AtomicU32::new(0),
+                held: Mutex::default(),
+                holding: AtomicBool::new(false),
+                reached_ms: std::sync::atomic::AtomicU32::new(0),
+                cut: Mutex::new(None),
+                cut_short: AtomicBool::new(false),
+                sync: Mutex::default(),
+                sync_us: std::sync::atomic::AtomicU32::new(0),
+                filters: Mutex::new(None),
+                #[cfg(feature = "gpu")]
+                gpu_filters: sh.comp.gpu_filters.clone(),
+                fitted: Mutex::new(None),
+                fitted_420: Mutex::new(None),
+                tile: Mutex::new(None),
+                tile_small: Mutex::new(None),
+            },
+            sound: SlotSound {
+                lane: Mutex::new(None),
+                gain: std::sync::atomic::AtomicU32::new(1f32.to_bits()),
+                picture_ts: std::sync::atomic::AtomicI64::new(0),
+                audio_tail: Mutex::new(None),
+                shown_ts: std::sync::atomic::AtomicI64::new(0),
+                sound_delay_ms: std::sync::atomic::AtomicI32::new(0),
+                audio_offset_ms: std::sync::atomic::AtomicU32::new(0),
+                track_lanes: Mutex::new(Vec::new()),
+                monitor_lane: Mutex::new(None),
+                preview_lane: Mutex::new(None),
+                meter: Mutex::new(Meter::default()),
+            },
+            rec: SlotIso {
+                iso: Mutex::new(Vec::new()),
+                iso_audio: Mutex::new(Vec::new()),
+                iso_rate: std::sync::atomic::AtomicU32::new(0),
+            },
         });
         let fixed = match &slot.source {
             Source::Colour(c) => Some(Arc::new(Frame::solid(sh.cfg.width, sh.cfg.height, *c))),
@@ -157,7 +182,7 @@ impl Switcher {
         };
         if let Some(f) = fixed {
             store(&slot, f, None);
-            slot.connected.store(true, Ordering::Relaxed);
+            slot.status.connected.store(true, Ordering::Relaxed);
         } else {
             let (s2, sh2) = (slot.clone(), Arc::downgrade(sh));
             let ctl = match &slot.source {
@@ -168,25 +193,29 @@ impl Switcher {
                         run.order = slide_order(show.pictures.len(), show.shuffle, id as u64);
                         run.playing = show.every > 0.0;
                     }
-                    sh.slides.lock_ok().insert(id, ctl.clone());
+                    sh.media.slides.lock_ok().insert(id, ctl.clone());
                     Some(ctl)
                 }
                 _ => None,
             };
-            *slot.thread.lock_ok() = Some(
-                std::thread::Builder::new()
-                    .name("idn-switcher-in".into())
-                    .spawn(move || match (&s2.source, ctl) {
-                        (Source::Delay { .. }, _) => delay_worker(&s2, &sh2),
-                        (Source::Ptz { .. } | Source::Virtual { .. }, _) => {
-                            follow_worker(&s2, &sh2)
-                        }
-                        (Source::Slideshow(show), Some(ctl)) => {
-                            slideshow_worker(&s2, &sh2, &ctl, show)
-                        }
-                        _ => connection(&s2, &sh2),
-                    })?,
-            );
+            let worker = std::thread::Builder::new()
+                .name("idn-switcher-in".into())
+                .spawn(move || match (&s2.source, ctl) {
+                    (Source::Delay { .. }, _) => delay_worker(&s2, &sh2),
+                    (Source::Ptz { .. } | Source::Virtual { .. }, _) => follow_worker(&s2, &sh2),
+                    (Source::Slideshow(show), Some(ctl)) => slideshow_worker(&s2, &sh2, &ctl, show),
+                    _ => connection(&s2, &sh2),
+                });
+            match worker {
+                Ok(t) => *slot.link.thread.lock_ok() = Some(t),
+                Err(e) => {
+                    // Its slideshow and virtual shot go with it (they were left behind for
+                    // an input never added; bug run 2026-12).
+                    sh.media.slides.lock_ok().remove(&id);
+                    sh.cams.views.lock_ok().remove(&id);
+                    return Err(e);
+                }
+            }
         }
         let scene = matches!(slot.source, Source::Scene);
         {
@@ -195,6 +224,7 @@ impl Switcher {
                 Source::Scene => {
                     // A copy of every global layer, in their order (§S.5).
                     let mut items: Vec<crate::scene::Item> = sh
+                        .layers
                         .globals
                         .lock_ok()
                         .values()
@@ -208,10 +238,10 @@ impl Switcher {
                         })
                         .collect();
                     crate::scene::assign_ids(&[], &mut items);
-                    sh.scenes.lock_ok().insert(id, items);
+                    Arc::make_mut(&mut *sh.layers.scenes.lock_ok()).insert(id, items);
                 }
                 Source::Title => {
-                    sh.titles.lock_ok().insert(id, Default::default());
+                    sh.titling.titles.lock_ok().insert(id, Default::default());
                 }
                 _ => {}
             }
@@ -234,10 +264,10 @@ impl Switcher {
     /// stays connected), or lets it disconnect when unused (the default).
     pub fn keep_active(&self, id: u32, on: bool) -> Result<(), String> {
         let slot = self.slot(id)?;
-        slot.keep_active.store(on, Ordering::Relaxed);
+        slot.link.keep_active.store(on, Ordering::Relaxed);
         if on {
-            *slot.used_at.lock_ok() = Some(Instant::now());
-            slot.use_changed.notify_all();
+            *slot.link.used_at.lock_ok() = Some(Instant::now());
+            slot.link.use_changed.notify_all();
         }
         self.edit(|_| Ok(()))
     }
@@ -263,23 +293,24 @@ impl Switcher {
             .remove(&id)
             .ok_or("no such input")?;
         // A scene's items go with it; scenes showing this input show nothing there.
-        self.shared.scenes.lock_ok().remove(&id);
+        Arc::make_mut(&mut *self.shared.layers.scenes.lock_ok()).remove(&id);
         self.shared
+            .layers
             .layer_fades
             .lock_ok()
             .retain(|(s, _), _| *s != id);
-        self.shared.titles.lock_ok().remove(&id);
-        self.shared.title_texts.lock_ok().remove(&id);
-        self.shared.title_data.lock_ok().remove(&id);
-        self.shared.thumbs_wanted.lock_ok().remove(&id);
-        self.shared.cameras.lock_ok().remove(&id);
-        self.shared.views.lock_ok().remove(&id);
-        slot.stop.store(true, Ordering::Relaxed);
+        self.shared.titling.titles.lock_ok().remove(&id);
+        self.shared.titling.title_texts.lock_ok().remove(&id);
+        self.shared.titling.title_data.lock_ok().remove(&id);
+        self.shared.mv.thumbs_wanted.lock_ok().remove(&id);
+        self.shared.cams.cameras.lock_ok().remove(&id);
+        self.shared.cams.views.lock_ok().remove(&id);
+        slot.link.stop.store(true, Ordering::Relaxed);
         slot.wake_unused();
-        if let Some(ctl) = self.shared.slides.lock_ok().remove(&id) {
+        if let Some(ctl) = self.shared.media.slides.lock_ok().remove(&id) {
             ctl.wake.notify_all();
         }
-        if let Some(t) = slot.thread.lock_ok().take() {
+        if let Some(t) = slot.link.thread.lock_ok().take() {
             let _ = t.join();
         }
         self.edit(|s| {
@@ -318,14 +349,14 @@ impl Switcher {
         }
         let was = crate::scene::ItemSource::Input(old);
         let now = crate::scene::ItemSource::Input(new);
-        for def in sh.globals.lock_ok().values_mut() {
+        for def in sh.layers.globals.lock_ok().values_mut() {
             if def.source == was {
                 def.source = now.clone();
             }
         }
         {
-            let mut scenes = sh.scenes.lock_ok();
-            let mut trial = scenes.clone();
+            let mut scenes = sh.layers.scenes.lock_ok();
+            let mut trial = (**scenes).clone();
             for it in trial.values_mut().flatten() {
                 if it.source == was {
                     it.source = now.clone();
@@ -334,7 +365,7 @@ impl Switcher {
             // (A scene made again is shown where it was: that held no loop then, and
             // can't now unless its own layers changed meanwhile.)
             if crate::scene::check_nesting(&trial).is_ok() {
-                *scenes = trial;
+                *scenes = Arc::new(trial);
             }
         }
         self.edit(|s| {
@@ -383,7 +414,7 @@ impl Switcher {
         // has the request for full size: those pictures are not recorded (the recording
         // starts at full size, not with a file of a few small pictures),
         // for 2 s at most (a source no bigger than its tile).
-        let small = slot.told.lock_ok().and_then(|t| t.2);
+        let small = slot.link.told.lock_ok().and_then(|t| t.2);
         let since = Instant::now();
         let worker = std::thread::Builder::new()
             .name("idn-switcher-iso".into())
@@ -413,7 +444,7 @@ impl Switcher {
                         if alpha { Fourcc::Shq7 } else { Fourcc::Shq2 },
                         w,
                         h,
-                        Arc::new(frame.into_planes()),
+                        frame.into_shared_planes(),
                         fps,
                         tc,
                         ts,
@@ -423,7 +454,7 @@ impl Switcher {
                 }
             })
             .map_err(|e| e.to_string())?;
-        slot.iso.lock_ok().push((tap, tx, Vec::new()));
+        slot.rec.iso.lock_ok().push((tap, tx, Vec::new()));
         Ok(InputTap {
             shared: Arc::downgrade(&self.shared),
             input: id,
@@ -455,12 +486,11 @@ impl Switcher {
             .collect::<Result<Vec<_>, _>>()?;
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let global = SOUND_BUFFER_MS + self.shared.state.lock_ok().delay_ms;
         let mixers: Vec<Arc<Mixer>> = slots
             .iter()
             .map(|slot| {
-                let m = Mixer::new(rate(), 2, "switcher track");
-                let lat = global + slot.audio_offset_ms.load(Ordering::Relaxed);
+                let m = Mixer::new(self.shared.rate(), 2, "switcher track");
+                let lat = sound_latency_ms(slot);
                 let lane = m.lane(&LaneConfig {
                     latency_ms: lat,
                     max_correction_ppm: 1000.0,
@@ -469,7 +499,7 @@ impl Switcher {
                     keep_start_level: true,
                     ..Default::default()
                 });
-                slot.track_lanes.lock_ok().push((id, lane, lat));
+                slot.sound.track_lanes.lock_ok().push((id, lane, lat));
                 m
             })
             .collect();
@@ -482,10 +512,14 @@ impl Switcher {
                 }
             })
             .map_err(|e| e.to_string())?;
-        self.shared
-            .tracks
-            .lock_ok()
-            .push(TracksReg { id, mixers, tx });
+        self.shared.sound.tracks.lock_ok().push(TracksReg {
+            id,
+            mixers,
+            tx,
+            carry: None,
+            dropped: 0,
+            said: idn_open_protocol::log::Throttle::new(Duration::from_secs(10)),
+        });
         Ok(TracksTap {
             shared: Arc::downgrade(&self.shared),
             id,
@@ -493,8 +527,6 @@ impl Switcher {
         })
     }
 
-    /// An input's newest picture as a JPEG `width` wide (its shape kept; at most 1920), over
-    /// a grey chequerboard where it is transparent: a title designer's preview.
     /// A scene's picture as a JPEG `width` wide (the program's shape), drawn now whether
     /// it is on a bus or not: a client UI's scene cards. Its inputs come into use (at a
     /// thumbnail's size) for 5 s, so asking again shows them live.
@@ -504,7 +536,8 @@ impl Switcher {
         if !matches!(slot.source, Source::Scene) {
             return Err(format!("input {id} is not a scene"));
         }
-        sh.thumbs_wanted
+        sh.mv
+            .thumbs_wanted
             .lock_ok()
             .insert(id, Instant::now() + Duration::from_secs(5));
         let w = width.clamp(64, 1280) & !1;
@@ -525,9 +558,11 @@ impl Switcher {
         Ok(f.fitted(w, h).jpeg(75))
     }
 
+    /// An input's newest picture as a JPEG `width` wide (its shape kept; at most 1920), over
+    /// a grey chequerboard where it is transparent: a title designer's preview.
     pub fn input_jpeg(&self, id: u32, width: usize) -> Result<Vec<u8>, String> {
         let slot = self.slot(id)?;
-        let f = slot.latest.lock_ok().clone().ok_or("no picture yet")?;
+        let f = slot.pics.latest.lock_ok().clone().ok_or("no picture yet")?;
         // At most 1920 × 2160: a tall, narrow picture is fitted by its height (64 × 8192
         // at 1920 wide was 245 760 tall, 1.4 GB, and wrapped the JPEG's 16-bit height).
         let mut w = width.clamp(64, 1920) & !1;
@@ -539,16 +574,17 @@ impl Switcher {
         let mut p = f.fitted(w, h);
         if let Some(a) = p.a.take() {
             let cw = Frame::chroma_width(w);
+            let [luma, pcb, pcr] = p.planes_mut();
             for y in 0..h {
                 for x in 0..w {
                     let k = a[y * w + x] as u32;
                     let check = if (x / 16 + y / 16) % 2 == 0 { 90 } else { 130 };
-                    let v = &mut p.y[y * w + x];
+                    let v = &mut luma[y * w + x];
                     *v = ((*v as u32 * k + check * (255 - k) + 127) / 255) as u8;
                 }
                 for c in 0..cw {
                     let k = a[y * w + (2 * c).min(w - 1)] as i32;
-                    for v in [&mut p.cb[y * cw + c], &mut p.cr[y * cw + c]] {
+                    for v in [&mut pcb[y * cw + c], &mut pcr[y * cw + c]] {
                         *v = (128 + (*v as i32 - 128) * k / 255) as u8;
                     }
                 }
@@ -557,13 +593,31 @@ impl Switcher {
         Ok(p.jpeg(80))
     }
 
-    /// An input's sound sync offset (ms, 0–500, OBS-style per-source sync): while its sound
-    /// is the stream's (`Input`, or `FollowProgram` with it on program) it is delayed by
-    /// this on top of the stream's delay, to put a camera's sound back with its picture.
-    pub fn input_audio_offset(&self, id: u32, ms: u32) -> Result<(), String> {
+    /// An input's delays, for lip sync (§S.28). `picture_ms` (0 to 2000): its pictures
+    /// are shown that much later wherever the input shows, and its own sound goes with
+    /// them, so a source faster than the others is evened out and stays in sync with
+    /// itself. `sound_ms` (−500 to 2000): above zero its own sound waits that much longer
+    /// than its picture (a feed whose sound runs ahead of its picture); below zero its
+    /// picture waits that much longer instead. Held pictures cost about a picture's
+    /// memory each ([`held`](InputState) in the state).
+    pub fn input_delays(&self, id: u32, picture_ms: u32, sound_ms: i32) -> Result<(), String> {
         let slot = self.slot(id)?;
-        slot.audio_offset_ms.store(ms.min(500), Ordering::Relaxed);
+        let picture = picture_ms.min(PICTURE_DELAY_MOST);
+        let sound = sound_ms.clamp(SOUND_DELAY_LEAST, SOUND_DELAY_MOST);
+        slot.pics.delay_ms.store(picture, Ordering::Relaxed);
+        slot.sound.sound_delay_ms.store(sound, Ordering::Relaxed);
+        slot.pics
+            .hold_ms
+            .store(picture + (-sound).max(0) as u32, Ordering::Relaxed);
+        slot.sound
+            .audio_offset_ms
+            .store(picture + sound.max(0) as u32, Ordering::Relaxed);
         self.edit(|_| Ok(()))
+    }
+
+    /// An input's picture delay and sound delay now ([`input_delays`](Self::input_delays)).
+    pub fn input_delays_now(&self, id: u32) -> Result<(u32, i32), String> {
+        Ok(delays_of(&*self.slot(id)?))
     }
 
     /// Sets an input's filters (§S.17), as a whole, in order (an empty list: none). They
@@ -591,14 +645,14 @@ impl Switcher {
                 *file = found.to_string_lossy().into_owned();
             }
         }
-        let loader = self.shared.loader.lock_ok().clone();
+        let loader = self.shared.media.loader.lock_ok().clone();
         let load = loader.as_ref().map(|l| l.as_ref() as crate::filter::Load);
         let chain = crate::filter::Chain::new(items, load)?;
         let keep = !chain.items().is_empty();
-        *slot.filters.lock_ok() = keep.then(|| Arc::new(chain));
+        *slot.pics.filters.lock_ok() = keep.then(|| Arc::new(chain));
         // The last picture again, through the new filters (a still has no next one); a
         // scene is drawn again each frame anyway.
-        let last = slot.raw.lock_ok().clone();
+        let last = slot.pics.raw.lock_ok().clone();
         if !matches!(slot.source, Source::Scene)
             && let Some((f, _)) = last
         {
@@ -611,13 +665,13 @@ impl Switcher {
     /// camera) or VISCA; `None` forgets it.
     pub fn set_camera(&self, id: u32, control: Option<crate::ptz::Control>) -> Result<(), String> {
         let slot = self.slot(id)?;
-        let mut cams = self.shared.cameras.lock_ok();
+        let mut cams = self.shared.cams.cameras.lock_ok();
         match control {
             None => {
                 cams.remove(&id);
             }
             Some(c) => {
-                if c == crate::ptz::Control::Network && slot.input_cfg.is_none() {
+                if c == crate::ptz::Control::Network && slot.link.input_cfg.is_none() {
                     return Err(format!(
                         "input {id} has no network connection to move it by"
                     ));
@@ -675,7 +729,7 @@ impl Switcher {
 
     /// Moves a virtual shot to `view` over `secs` seconds (0: at once), eased in and out.
     pub fn virtual_view(&self, id: u32, view: View, secs: f32) -> Result<(), String> {
-        let mut views = self.shared.views.lock_ok();
+        let mut views = self.shared.cams.views.lock_ok();
         let run = views
             .get_mut(&id)
             .ok_or_else(|| format!("input {id} is not a virtual shot"))?;
@@ -712,10 +766,10 @@ impl Switcher {
         if !matches!(slot.source, Source::Feed) {
             return Err(format!("input {id} is not a live feed"));
         }
-        slot.running.store(true, Ordering::Relaxed);
+        slot.status.running.store(true, Ordering::Relaxed);
         store(&slot, picture, None);
         // The first picture connects the input; the state shows that.
-        if !slot.connected.swap(true, Ordering::Relaxed) {
+        if !slot.status.connected.swap(true, Ordering::Relaxed) {
             let mut s = self.shared.state.lock_ok();
             bump(&mut s, &self.shared.changed);
         }
@@ -725,12 +779,75 @@ impl Switcher {
     /// The sources on the network that aren't data feeds, by name ("HOST (name)"), to
     /// pick a network input from.
     pub fn network_sources(&self) -> Vec<String> {
-        self.shared.other_sources.lock_ok().clone()
+        self.shared.sources.other_sources.lock_ok().clone()
     }
 
     /// Every source listed on the network with its address (`IP:port`, "" unknown);
     /// `None` until the list was first read (§S.37: a source gone or renamed).
     pub fn listed_sources(&self) -> Option<Vec<(String, String)>> {
-        self.shared.listed.lock_ok().clone()
+        self.shared.sources.listed.lock_ok().clone()
+    }
+
+    /// Every input's id, label and whether it is a scene, in id order (as the state lists
+    /// them): read without building the whole state.
+    pub fn input_names(&self) -> Vec<InputName> {
+        self.shared
+            .inputs
+            .lock_ok()
+            .values()
+            .map(|sl| InputName {
+                id: sl.id,
+                label: sl.label.lock_ok().clone(),
+                scene: matches!(sl.source, Source::Scene),
+            })
+            .collect()
+    }
+
+    /// The first input, in id order, labelled `label` exactly.
+    pub fn input_by_label(&self, label: &str) -> Option<u32> {
+        self.shared
+            .inputs
+            .lock_ok()
+            .values()
+            .find(|sl| *sl.label.lock_ok() == label)
+            .map(|sl| sl.id)
+    }
+
+    /// Input `id`'s label, if it is here.
+    pub fn label_of(&self, id: u32) -> Option<String> {
+        self.shared
+            .inputs
+            .lock_ok()
+            .get(&id)
+            .map(|sl| sl.label.lock_ok().clone())
+    }
+
+    /// The mixes' ids and names, in id order (§S.15).
+    pub fn mix_names(&self) -> Vec<(u32, String)> {
+        self.shared
+            .state
+            .lock_ok()
+            .mixes
+            .iter()
+            .map(|(id, m)| (*id, m.name.clone()))
+            .collect()
+    }
+
+    /// The timers' names, in the state's order.
+    pub fn timer_names(&self) -> Vec<String> {
+        self.shared
+            .titling
+            .timers
+            .lock_ok()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// The program's format as it runs: width, height and frame rate (numerator,
+    /// denominator), as the state's `format`.
+    pub fn program_format(&self) -> (usize, usize, (u32, u32)) {
+        let c = &self.shared.cfg;
+        (c.width, c.height, c.fps)
     }
 }

@@ -1,6 +1,7 @@
 //! A group: one encode (video and audio) and the destinations it feeds.
 
 use super::*;
+use std::borrow::Cow;
 
 impl Group {
     /// Sound is to be waited for at a file's start: the source has some, or it is too soon
@@ -11,16 +12,45 @@ impl Group {
     }
 }
 
+/// A frame's sound as its group encodes it: the frame's own, or converted to 48 kHz for a
+/// group with streams. The frame itself is shared with the gateway's other groups, so
+/// it isn't changed.
+struct Sound<'a> {
+    /// Planar float, one buffer per channel (may be empty); the frame's own, shared.
+    audio: Cow<'a, [Samples]>,
+    /// Its sample rate.
+    rate: u32,
+    /// The sound's own time against the frame's, 100 ns (K7-3).
+    shift: i64,
+}
+
+/// `f` with its picture dropped and its sound kept (the encoder fell behind): changed in
+/// place when no other group shares it, else a frame of the sound alone in its place.
+fn drop_picture_keep_sound(f: &mut Arc<TappedFrame>) {
+    if let Some(only) = Arc::get_mut(f) {
+        only.planes = Arc::default();
+        only.width = 0;
+    } else {
+        let sound = TappedFrame::sound(
+            f.audio.clone(),
+            f.sample_rate,
+            f.frame_rate,
+            f.timecode,
+            f.timestamp,
+        );
+        *f = Arc::new(sound);
+    }
+}
+
 impl Group {
-    pub(super) fn push(&self, f: TappedFrame) {
+    pub(super) fn push(&self, f: Arc<TappedFrame>) {
         let mut q = self.input.lock_ok();
         if !f.planes.is_empty()
             && q.iter().filter(|x| !x.planes.is_empty()).count() >= MAX_WAITING_PICTURES
         {
             // Keep the oldest picture's audio, drop its picture.
             if let Some(old) = q.iter_mut().find(|x| !x.planes.is_empty()) {
-                old.planes = Arc::default();
-                old.width = 0;
+                drop_picture_keep_sound(old);
                 self.skipped.fetch_add(1, Ordering::Relaxed);
                 *self.last_skip.lock_ok() = Some(Instant::now());
             }
@@ -63,21 +93,23 @@ impl Group {
             let Some(live) = self.live_dests(&mut st.idle_since) else {
                 return;
             };
-            let Some(mut f) = self.next_frame() else {
+            let Some(f) = self.next_frame() else {
                 continue;
             };
-            let audio_shift = self.to_48k(&mut st, &mut f);
+            let sound = self.to_48k(&mut st, &f);
             if !live {
                 self.keyframe.store(true, Ordering::Relaxed);
+                // Nobody to encode for: no stop of the output's to take out after it.
+                st.latest = None;
                 continue;
             }
-            let t0 = *st.t0.get_or_insert(f.timestamp);
+            let t0 = st.origin(&f, self.settings.cut_stops, Instant::now());
             // A second's grace before silence stands in: the sound may come apart from
             // the pictures, and a little after them.
             let heard = *st.last_audio.get_or_insert_with(Instant::now);
-            let rate = self.sound_rate(&mut st, &f);
+            let rate = self.sound_rate(&mut st, &sound);
             self.open_sound_early(&mut st, &f, rate);
-            if !self.encode_audio(&mut st, &f, audio_shift, t0, heard, rate) {
+            if !self.encode_audio(&mut st, &f, &sound, t0, heard, rate) {
                 continue;
             }
             if f.planes.is_empty() {
@@ -98,7 +130,7 @@ impl Group {
             if !self.open_video(&ff, &mut st, &f, (w, h)) {
                 continue;
             }
-            self.encode_picture(&mut st, f, (w, h), t0, ff.cpu_fallback());
+            self.encode_picture(&mut st, &f, (w, h), t0, ff.cpu_fallback());
         }
     }
 
@@ -125,7 +157,7 @@ impl Group {
     }
 
     /// The next frame waiting, after up to 200 ms for one when none is.
-    fn next_frame(&self) -> Option<TappedFrame> {
+    fn next_frame(&self) -> Option<Arc<TappedFrame>> {
         let mut q = self.input.lock_ok();
         if q.is_empty() {
             // A poisoned lock waits on (consistency round 2026-12-02).
@@ -139,11 +171,15 @@ impl Group {
         q.pop_front()
     }
 
-    /// A group with streams sends 48 kHz (with recordings only while the sound is at
-    /// 48 kHz, K7-1): `f`'s sound converted when it comes at another rate. Returns the
-    /// sound's own time against the frame's, 100 ns (K7-3).
-    fn to_48k(&self, st: &mut EncodeState, f: &mut TappedFrame) -> i64 {
-        let mut audio_shift: i64 = 0;
+    /// `f`'s sound as this group encodes it. A group with streams sends 48 kHz (with
+    /// recordings only while the sound is at 48 kHz, K7-1): the sound converted when it
+    /// comes at another rate, with its own time against the frame's (K7-3).
+    fn to_48k<'a>(&self, st: &mut EncodeState, f: &'a TappedFrame) -> Sound<'a> {
+        let mut sound = Sound {
+            audio: Cow::Borrowed(f.audio.as_slice()),
+            rate: f.sample_rate,
+            shift: 0,
+        };
         if self.streams.load(Ordering::Relaxed) && f.sample_rate != 48_000 && f.sample_rate > 0 {
             if !f.audio.is_empty() {
                 // The block out starts where its sound was taken: before the input's end by
@@ -151,21 +187,21 @@ impl Group {
                 // the input, 0–480 frames read as drift, eased, and the sound settled ~5 ms
                 // late).
                 let (out, shift) = st.to_48k.convert(&f.audio, f.sample_rate);
-                audio_shift = shift;
-                f.audio = out;
+                sound.shift = shift;
+                sound.audio = Cow::Owned(Samples::share(out));
             }
-            f.sample_rate = 48_000;
+            sound.rate = 48_000;
         }
-        audio_shift
+        sound
     }
 
     /// The rate the sound comes at: a picture's own (48 kHz when it has no sound) says
     /// nothing, so pictures and silence keep the sound's (bug run K7-2: the first picture
     /// opened AAC at 48 kHz and the first sound reopened both encoders; a silence split a
     /// 96 kHz recording at 48 and back).
-    fn sound_rate(&self, st: &mut EncodeState, f: &TappedFrame) -> u32 {
-        if !f.audio.is_empty() && f.sample_rate >= 8000 {
-            st.sound_rate = Some(f.sample_rate);
+    fn sound_rate(&self, st: &mut EncodeState, sound: &Sound<'_>) -> u32 {
+        if !sound.audio.is_empty() && sound.rate >= 8000 {
+            st.sound_rate = Some(sound.rate);
         }
         st.sound_rate.unwrap_or_else(|| {
             if self.streams.load(Ordering::Relaxed) {
@@ -204,19 +240,19 @@ impl Group {
         }
     }
 
-    /// Audio: AAC, lined up with the video by timestamp; silence when the output has
-    /// sent no sound for a second, so platforms get audio. `false` when the frame goes
-    /// no further (the AAC encoder failed to open).
+    /// Audio (`sound`, `f`'s as this group has it): AAC, lined up with the video by
+    /// timestamp; silence when the output has sent no sound for a second, so platforms
+    /// get audio. `false` when the frame goes no further (the AAC encoder failed to open).
     fn encode_audio(
         &self,
         st: &mut EncodeState,
         f: &TappedFrame,
-        audio_shift: i64,
+        sound: &Sound<'_>,
         t0: i64,
         heard: Instant,
         rate: u32,
     ) -> bool {
-        let due = !f.audio.is_empty()
+        let due = !sound.audio.is_empty()
             || (!f.planes.is_empty() && heard.elapsed() > Duration::from_secs(1));
         if !due {
             return true;
@@ -234,18 +270,27 @@ impl Group {
                 }
             }
         }
-        let pts = (f.timestamp + audio_shift - t0).max(0) * rate as i64 / 10_000_000;
+        let pts = (f.timestamp + sound.shift - t0).max(0) * rate as i64 / 10_000_000;
         // No sound from the output for a second: silence, so platforms get audio.
         let silence;
         let mut eased: Vec<Vec<f32>> = Vec::new();
-        let channels: Vec<&[f32]> = if f.audio.is_empty() {
+        let channels: Vec<&[f32]> = if sound.audio.is_empty() {
             let a = st.aenc.as_mut().unwrap();
-            a.sync_to(pts, rate as i64 / 10);
-            for e in &mut st.extra {
-                e.sync_to(pts, rate as i64 / 10);
-            }
             let fps = f.frame_rate.0 as f64 / f.frame_rate.1.max(1) as f64;
-            silence = vec![0f32; silence_len(rate, fps, a.drift(pts))];
+            // The sound stopped a second ago and silence starts now: that second is
+            // silence too. (The clock jumped over it instead: a hole of a second in
+            // the sound's timestamps, which a file doesn't keep. An input's own
+            // recording had its sound 0.98 s ahead of its pictures from a loss of the
+            // input to the file's end: lab round 2026-12.) A longer hole (the
+            // pictures stopped too, and their stamps went on) is jumped as before.
+            let missed = gap_to_fill(a.synced(), a.drift(pts), rate);
+            if missed == 0 {
+                a.sync_to(pts, rate as i64 / 10);
+                for e in &mut st.extra {
+                    e.sync_to(pts, rate as i64 / 10);
+                }
+            }
+            silence = vec![0f32; missed + silence_len(rate, fps, a.drift(pts) + missed as i64)];
             // The 48 kHz conversion started again with the sound (bug run M7-5: what
             // it held came out ahead of the sound's new start).
             st.to_48k.reset();
@@ -259,10 +304,10 @@ impl Group {
             // 17 cents was heard on held notes): 1 ms a second.
             if st.easing != 0
                 && !realigned
-                && let Some(n) = f.audio.first().map(Vec::len).filter(|&n| n >= 100)
+                && let Some(n) = sound.audio.first().map(|c| c.len()).filter(|&n| n >= 100)
             {
                 let m = (n as i64 + st.easing * (n as i64 / 1000).max(1)) as usize;
-                eased = f.audio.iter().map(|ch| stretch(ch, m)).collect();
+                eased = sound.audio.iter().map(|ch| stretch(ch, m)).collect();
             }
             // Each later track: aligned or kept in step exactly as the first.
             for e in &mut st.extra {
@@ -273,7 +318,11 @@ impl Group {
                 }
             }
             if eased.is_empty() {
-                f.audio.iter().map(|c| &c[skip.min(c.len())..]).collect()
+                sound
+                    .audio
+                    .iter()
+                    .map(|c| &c[skip.min(c.len())..])
+                    .collect()
             } else {
                 eased.iter().map(Vec::as_slice).collect()
             }
@@ -341,7 +390,7 @@ impl Group {
         // A 10-bit encoder takes only 16-bit planes: a picture without them (the source
         // stopped sending them) opens an 8-bit one, or every picture from here on was
         // dropped.
-        if st.venc_hdr && st.venc.is_some() && f.precise.is_none() {
+        if st.enc.open_is_hdr() && st.venc.is_some() && f.precise.is_none() {
             log("gateway: pictures without 16-bit planes: the encoder opened again in 8 bits");
             st.venc = None;
         }
@@ -366,26 +415,20 @@ impl Group {
         };
         // An HDR output's pictures (16-bit beside the 8-bit): 10 bits, BT.2100.
         let hdr = (*self.hdr.lock_ok())
-            .filter(|_| f.precise.is_some() && !self.sdr_only && !st.hdr_failed);
+            .filter(|_| f.precise.is_some() && !self.sdr_only && st.enc.ten_bit_allowed());
         // Pictures on the application's GPU: an encoder on that device where
         // there is one (Windows: Direct3D 12), else the usual one (§E.27).
         #[cfg(feature = "gpu")]
         let on_gpu = f
             .gpu
             .as_ref()
-            .filter(|_| hdr.is_none() && st.on_cpu != Some(true))
+            .filter(|_| st.enc.may_open_on_gpu(hdr.is_some()))
             .and_then(|_| self.gpu.lock_ok().as_ref().and_then(|g| g()))
             .and_then(|hand| crate::open_encoder_for_files_on_gpu(&cfg, &hand));
         #[cfg(not(feature = "gpu"))]
         let on_gpu = None;
-        // Once on the CPU, kept there; a new rate for a GPU encoder only on the GPU (the
-        // destinations keep their header).
-        let side = match (st.on_cpu, rate_only) {
-            (Some(true), _) => crate::Side::Cpu,
-            (_, true) => crate::Side::Gpu,
-            _ => crate::Side::Any,
-        };
-        let mut cpu = st.on_cpu == Some(true);
+        let side = st.enc.side(rate_only);
+        let mut cpu = st.enc.on_cpu();
         let opened = match (on_gpu, hdr) {
             (_, Some(t)) => crate::open_encoder_for_files_hdr(ff, &cfg, t),
             (Some(e), None) => {
@@ -398,15 +441,9 @@ impl Group {
             }),
         };
         let opened_hdr = hdr.is_some();
-        if opened.is_ok() {
-            if !opened_hdr {
-                st.on_cpu = Some(cpu);
-            }
-            if st.open_failures > 0 {
-                st.open_failures = 0;
-                for d in self.dests.lock_ok().iter() {
-                    d.encoder_trouble(None);
-                }
+        if opened.is_ok() && st.enc.opened(opened_hdr, cpu) {
+            for d in self.dests.lock_ok().iter() {
+                d.encoder_trouble(None);
             }
         }
         match opened {
@@ -418,7 +455,7 @@ impl Group {
                 let new = e.parameters().map(|p| p.extradata()).unwrap_or_default();
                 st.headers = (old.as_deref() != Some(&new[..]) && annex_b(&new)).then_some(new);
                 st.venc = Some((e.encoder, (w, h), wanted));
-                st.venc_hdr = opened_hdr;
+                st.enc.installed(opened_hdr);
                 self.keyframe.store(true, Ordering::Relaxed);
                 st.pending_pts.clear();
             }
@@ -449,7 +486,7 @@ impl Group {
                     version: st.version,
                 }));
                 st.venc = Some((e.encoder, (w, h), wanted));
-                st.venc_hdr = opened_hdr;
+                st.enc.installed(opened_hdr);
                 st.headers = None;
                 self.keyframe.store(true, Ordering::Relaxed);
                 st.pending_pts.clear();
@@ -459,7 +496,7 @@ impl Group {
                     "gateway: no 10-bit encoder for the HDR program ({e}): {} in 8 bits, SDR",
                     self.settings.codec.name()
                 ));
-                st.hdr_failed = true;
+                st.enc.ten_bit_open_failed();
                 return false;
             }
             Err(e) => {
@@ -467,8 +504,7 @@ impl Group {
                     "gateway: {} encoder failed: {e}",
                     self.settings.codec.name()
                 ));
-                st.open_failures += 1;
-                if st.open_failures >= 3 {
+                if st.enc.open_failed() {
                     let why = e.to_string();
                     for d in self.dests.lock_ok().iter() {
                         d.encoder_trouble(Some(&why));
@@ -486,7 +522,7 @@ impl Group {
     fn encode_picture(
         &self,
         st: &mut EncodeState,
-        f: TappedFrame,
+        f: &TappedFrame,
         (w, h): (usize, usize),
         t0: i64,
         ff_cpu_fallback: bool,
@@ -501,8 +537,8 @@ impl Group {
         let (e, _, _) = st.venc.as_mut().unwrap();
         // Closed captions with the picture, into the video (switcher §S.29).
         e.captions_next(&f.captions);
-        if st.venc_hdr {
-            self.encode_hdr(st, &f, pts, force, (w, h));
+        if st.enc.open_is_hdr() {
+            self.encode_hdr(st, f, pts, force, (w, h));
             return;
         }
         self.encode_sdr(st, f, pts, force, (w, h), ff_cpu_fallback);
@@ -540,20 +576,14 @@ impl Group {
         };
         match r {
             Ok(out) => {
-                // (Only packets out show the encoder works: a fresh one holds the
-                // first pictures, and failing after them it reopened for ever.)
-                if !out.is_empty() {
-                    st.hdr_errors = 0;
-                }
+                st.enc.ten_bit_encoded(!out.is_empty());
                 self.send_video(st, out);
             }
             Err(err) => {
-                st.hdr_errors += 1;
-                if st.hdr_errors >= 3 {
+                if st.enc.ten_bit_encode_failed() {
                     log(&format!(
                         "gateway: video encode (10-bit): {err}; 8 bits, SDR, from now"
                     ));
-                    st.hdr_failed = true;
                 } else {
                     log(&format!(
                         "gateway: video encode (10-bit): {err}; the encoder opened again"
@@ -570,13 +600,18 @@ impl Group {
     fn encode_sdr(
         &self,
         st: &mut EncodeState,
-        f: TappedFrame,
+        f: &TappedFrame,
         pts: i64,
         force: bool,
         (w, h): (usize, usize),
         ff_cpu_fallback: bool,
     ) {
         let (e, _, _) = st.venc.as_mut().unwrap();
+        // An HDR output in 8 bits (an RTMP H.264 stream, no 10-bit encoder): its 8-bit
+        // planes are PQ/HLG-coded, so tone-mapped to SDR BT.709 first, as SDR screens
+        // show it. Such a picture is never drawn into the encoder on the GPU
+        // (`Encoding::may_draw_on_gpu`).
+        let hdr_now = (*self.hdr.lock_ok()).filter(|_| f.precise.is_some());
         #[cfg(feature = "gpu")]
         let hand = f
             .gpu
@@ -584,7 +619,9 @@ impl Group {
             .and_then(|_| self.gpu.lock_ok().as_ref().and_then(|g| g()));
         #[cfg(feature = "gpu")]
         let on_gpu = match (&f.gpu, &hand) {
-            (Some(pic), Some(hand)) => e.encode_gpu(pic, hand, pts, force),
+            (Some(pic), Some(hand)) if Encoding::may_draw_on_gpu(hdr_now.is_some()) => {
+                e.encode_gpu(pic, hand, pts, force)
+            }
             _ => None,
         };
         #[cfg(not(feature = "gpu"))]
@@ -592,13 +629,15 @@ impl Group {
         let result = match on_gpu {
             Some(r) => r,
             None => {
+                // The picture's samples (only its planes are copied or made: the frame
+                // is shared with the gateway's other groups).
                 #[cfg(feature = "gpu")]
-                let f = match (&f.gpu, &hand) {
+                let planes = match (&f.gpu, &hand) {
                     (Some(pic), Some(hand))
                         if f.planes.first().is_some_and(|p| p.data.is_empty()) =>
                     {
-                        match read_back(&f, pic, hand) {
-                            Ok(r) => r,
+                        match read_back(f, pic, hand) {
+                            Ok(r) => Arc::new(r),
                             Err(e) => {
                                 log(&format!("gateway: reading a picture back: {e}"));
                                 self.drop_picture(&mut st.pending_pts, force);
@@ -612,25 +651,18 @@ impl Group {
                         self.drop_picture(&mut st.pending_pts, force);
                         return;
                     }
-                    _ => f,
+                    _ => f.planes.clone(),
                 };
-                // An HDR output in 8 bits (an RTMP H.264 stream, no 10-bit encoder):
-                // its 8-bit planes are PQ/HLG-coded, so tone-mapped to SDR BT.709
-                // first, as SDR screens show it.
-                let hdr_now = (*self.hdr.lock_ok()).filter(|_| f.precise.is_some());
-                let f = match hdr_now {
-                    Some(t) => {
-                        let mut g = f.clone();
-                        g.planes = Arc::new(hdr_to_sdr(&f, t));
-                        g.precise = None;
-                        std::borrow::Cow::Owned(g)
-                    }
-                    None => std::borrow::Cow::Borrowed(&f),
+                #[cfg(not(feature = "gpu"))]
+                let planes = f.planes.clone();
+                let planes = match hdr_now {
+                    Some(t) => Arc::new(hdr_to_sdr(&planes, f.width, f.height, f.layout, t)),
+                    None => planes,
                 };
                 let planes = if (w, h) == (f.width, f.height) {
-                    f.planes.clone()
+                    planes
                 } else {
-                    match scale(&f, w, h, &mut st.scaler, &mut st.scaled) {
+                    match scale_planes(&planes, f.layout, w, h, &mut st.scaler, &mut st.scaled) {
                         Ok(p) => Arc::new(p),
                         Err(e) => {
                             log(&format!("gateway: scaling: {e}"));
@@ -646,21 +678,14 @@ impl Group {
         };
         match result {
             Ok(out) => {
-                st.gpu_errors = 0;
+                st.enc.eight_bit_encoded();
                 self.send_video(st, out)
             }
             Err(err) => {
                 log(&format!("gateway: video encode: {err}"));
                 st.venc = None;
-                // A GPU encoder that opens but fails on every picture (a size its
-                // driver won't take): the CPU's after three, not reopened each picture.
-                if st.on_cpu == Some(false) {
-                    st.gpu_errors += 1;
-                    if st.gpu_errors >= 3 && ff_cpu_fallback {
-                        log("gateway: the GPU's encoder keeps failing: the CPU's instead");
-                        st.on_cpu = Some(true);
-                        st.gpu_errors = 0;
-                    }
+                if st.enc.eight_bit_encode_failed(ff_cpu_fallback) {
+                    log("gateway: the GPU's encoder keeps failing: the CPU's instead");
                 }
             }
         }
@@ -680,7 +705,18 @@ impl Group {
     /// rate.
     fn send_video(&self, st: &mut EncodeState, out: Vec<idn_open_protocol::codec::Encoded>) {
         for p in out {
-            let pts = st.pending_pts.pop_front().unwrap_or(st.last_vpts);
+            let pts = match p.pts {
+                // The encoder says which picture it is of: those before it gave nothing
+                // (taken in order, a picture the encoder dropped shifted every later
+                // time by one picture).
+                Some(t) => {
+                    while st.pending_pts.front().is_some_and(|&q| q <= t) {
+                        st.pending_pts.pop_front();
+                    }
+                    t
+                }
+                None => st.pending_pts.pop_front().unwrap_or(st.last_vpts),
+            };
             let data = match st.headers.take_if(|_| p.keyframe) {
                 Some(mut hd) => {
                     hd.extend_from_slice(&p.data);
@@ -697,6 +733,19 @@ impl Group {
                 key: p.keyframe,
             });
         }
+    }
+}
+
+/// Silence starting where the sound stopped a while ago: the samples missed since, to
+/// fill in before it (the sample clock `drift` samples ahead of the silence's time: behind
+/// it by more than the 100 ms its timestamps may jitter, and by 3 s at most), else 0 (the
+/// clock not lined up yet, in step, or further off: lined up by a jump).
+fn gap_to_fill(synced: bool, drift: i64, rate: u32) -> usize {
+    let behind = -drift;
+    if synced && behind > rate as i64 / 10 && behind <= 3 * rate as i64 {
+        behind as usize
+    } else {
+        0
     }
 }
 
@@ -736,6 +785,13 @@ struct EncodeState {
     last_audio: Option<Instant>,
     last_vpts: i64,
     t0: Option<i64>,
+    /// The latest picture's stamp (100 ns), to catch the stamps stepping back.
+    last_picture_ts: Option<i64>,
+    /// The latest stamp of any frame (100 ns) and when it came, to catch the stamps
+    /// stepping forward.
+    latest: Option<(i64, Instant)>,
+    /// The latest stamp of a frame with sound.
+    sound_ts: Option<i64>,
     /// (And for an HDR output's 16-bit pictures.)
     scaled16: Option<Frame>,
     scaler16: Option<Scaler>,
@@ -748,22 +804,203 @@ struct EncodeState {
     /// After a change of bit rate: the new encoder's parameter sets, to go in front of
     /// its first keyframe (the destinations keep their connection and header).
     headers: Option<Vec<u8>>,
-    /// 10-bit encode errors in a row: the encoder reopened each time, 8 bits at three.
-    hdr_errors: u32,
-    /// The video encoder is the CPU's: kept there (a GPU that failed isn't tried again
-    /// at each new size or rate, nor swapped in under a running stream). `None`: not
-    /// opened yet.
-    on_cpu: Option<bool>,
-    /// Encoder opens failed in a row (the destinations shown as retrying from 3).
-    open_failures: u32,
-    /// GPU encode errors in a row: the CPU's encoder from 3, where it may be used.
-    gpu_errors: u32,
-    /// No 10-bit encoder here (or it failed): the HDR output recorded or streamed in
-    /// 8 bits, SDR (its 8-bit program is SDR), rather than not at all.
-    hdr_failed: bool,
-    /// The encoder open is 10-bit (an HDR output's 16-bit pictures, R.24).
-    venc_hdr: bool,
+    /// Which video encoder opens and how it falls back.
+    enc: Encoding,
     venc: Option<OpenEncoder>,
+}
+
+/// Encode errors in a row (or failed opens in a row) that move the video on: 10 bits to
+/// 8, the GPU's encoder to the CPU's, the destinations shown as retrying.
+const ERRORS_IN_A_ROW: u32 = 3;
+
+/// A step back in the pictures' stamps (100 ns) past which the output's time carries on
+/// from its latest instead ([`EncodeState::origin`]): the sound's own tolerance (a tenth
+/// of a second), past which it was moved back and dropped.
+const STEP_BACK: i64 = 1_000_000;
+
+/// A step forward in the stamps (100 ns) past which it is looked at
+/// ([`EncodeState::origin`]): half a second. Under it, a busy machine's late frames.
+const STEP_FORWARD: i64 = 5_000_000;
+
+/// Which video encoder a group opens and how it falls back: each change allowed is one
+/// of the methods below.
+///
+/// - An HDR output's 16-bit pictures go to a 10-bit encoder ([`TenBit`]) until it fails
+///   to open or fails [`ERRORS_IN_A_ROW`] encodes in a row; then 8 bits, SDR, for good.
+/// - 8 bits go to the GPU's encoder or the CPU's ([`EightBit`]). Once on the CPU it stays
+///   there; the GPU's moves to the CPU's after [`ERRORS_IN_A_ROW`] encode errors in a
+///   row, where the CPU's may be used.
+/// - Opens that failed in a row are counted: from [`ERRORS_IN_A_ROW`] the destinations
+///   show the output as retrying.
+///
+/// An HDR picture never goes to the GPU encoder path ([`Encoding::may_open_on_gpu`],
+/// [`Encoding::may_draw_on_gpu`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Encoding {
+    ten_bit: TenBit,
+    eight_bit: EightBit,
+    /// The encoder open is 10-bit (an HDR output's 16-bit pictures, R.24).
+    open_is_hdr: bool,
+    /// Encoder opens failed in a row.
+    open_failures: u32,
+}
+
+/// The 10-bit path of an HDR output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TenBit {
+    /// Used while the output is HDR; `errors`: 10-bit encode errors in a row (the
+    /// encoder opened again after each).
+    Allowed { errors: u32 },
+    /// No 10-bit encoder here, or it kept failing: the HDR output recorded or streamed in
+    /// 8 bits, SDR (its 8-bit program is SDR), rather than not at all.
+    Failed,
+}
+
+/// Where the 8-bit encoder runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EightBit {
+    /// None opened yet.
+    NotOpened,
+    /// A GPU's encoder; `errors`: encode errors in a row (they last across its reopens).
+    Gpu { errors: u32 },
+    /// The CPU's, kept: a GPU that failed isn't tried again at each new size or rate, nor
+    /// swapped in under a running stream.
+    Cpu,
+}
+
+impl Encoding {
+    /// Nothing opened yet: 10 bits allowed, the 8-bit side still to be chosen.
+    fn new() -> Self {
+        Encoding {
+            ten_bit: TenBit::Allowed { errors: 0 },
+            eight_bit: EightBit::NotOpened,
+            open_is_hdr: false,
+            open_failures: 0,
+        }
+    }
+
+    /// Whether an HDR output's 16-bit pictures may still open a 10-bit encoder.
+    fn ten_bit_allowed(&self) -> bool {
+        matches!(self.ten_bit, TenBit::Allowed { .. })
+    }
+
+    /// Whether the encoder in use is 10-bit.
+    fn open_is_hdr(&self) -> bool {
+        self.open_is_hdr
+    }
+
+    /// Whether the 8-bit encoder is the CPU's (kept there).
+    fn on_cpu(&self) -> bool {
+        self.eight_bit == EightBit::Cpu
+    }
+
+    /// Whether an encoder may be opened on the application's GPU for pictures there
+    /// (§E.27): never for a 10-bit encoder (`hdr`), never once on the CPU.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    fn may_open_on_gpu(&self, hdr: bool) -> bool {
+        !hdr && self.eight_bit != EightBit::Cpu
+    }
+
+    /// Whether a picture may be drawn into the encoder on the GPU: never an HDR
+    /// picture (`hdr_picture`). In 8 bits it must be tone-mapped first, which only the
+    /// read-back path does; drawn on the GPU it went out PQ/HLG-coded, tagged BT.709:
+    /// washed out.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    fn may_draw_on_gpu(hdr_picture: bool) -> bool {
+        !hdr_picture
+    }
+
+    /// Where an 8-bit encoder may open: on the CPU once there; on the GPU alone for a new
+    /// bit rate (`rate_only`: the destinations keep their header); else either.
+    fn side(&self, rate_only: bool) -> crate::Side {
+        match (self.eight_bit, rate_only) {
+            (EightBit::Cpu, _) => crate::Side::Cpu,
+            (_, true) => crate::Side::Gpu,
+            _ => crate::Side::Any,
+        }
+    }
+
+    /// An encoder opened: a 10-bit one (`hdr`: the 8-bit side unchanged), else an 8-bit
+    /// one on the CPU (`cpu`) or a GPU (keeping that GPU's errors in a row). Returns
+    /// whether opens had failed before it (the destinations to be told it works again).
+    fn opened(&mut self, hdr: bool, cpu: bool) -> bool {
+        if !hdr {
+            self.eight_bit = match (cpu, self.eight_bit) {
+                (true, _) => EightBit::Cpu,
+                (false, EightBit::Gpu { errors }) => EightBit::Gpu { errors },
+                (false, _) => EightBit::Gpu { errors: 0 },
+            };
+        }
+        std::mem::take(&mut self.open_failures) > 0
+    }
+
+    /// The encoder just opened (10-bit: `hdr`) is the one in use now.
+    fn installed(&mut self, hdr: bool) {
+        self.open_is_hdr = hdr;
+    }
+
+    /// An encoder failed to open (not a new bit rate's, not a 10-bit one). Returns
+    /// whether that makes [`ERRORS_IN_A_ROW`] or more in a row (the destinations shown
+    /// as retrying).
+    fn open_failed(&mut self) -> bool {
+        self.open_failures += 1;
+        self.open_failures >= ERRORS_IN_A_ROW
+    }
+
+    /// A 10-bit encoder failed to open: 8 bits, SDR, from now.
+    fn ten_bit_open_failed(&mut self) {
+        self.ten_bit = TenBit::Failed;
+    }
+
+    /// A picture went to the 10-bit encoder. Only packets out (`packets`) show that it
+    /// works and clear its errors: a fresh one holds the first pictures, and failing
+    /// after them it opened again for ever.
+    fn ten_bit_encoded(&mut self, packets: bool) {
+        if packets && self.ten_bit_allowed() {
+            self.ten_bit = TenBit::Allowed { errors: 0 };
+        }
+    }
+
+    /// A 10-bit encode failed (the encoder is opened again). Returns whether that made
+    /// [`ERRORS_IN_A_ROW`] in a row: 8 bits, SDR, from now.
+    fn ten_bit_encode_failed(&mut self) -> bool {
+        let TenBit::Allowed { errors } = self.ten_bit else {
+            return true;
+        };
+        let errors = errors + 1;
+        if errors >= ERRORS_IN_A_ROW {
+            self.ten_bit = TenBit::Failed;
+            true
+        } else {
+            self.ten_bit = TenBit::Allowed { errors };
+            false
+        }
+    }
+
+    /// A picture encoded in 8 bits: a GPU's errors in a row cleared.
+    fn eight_bit_encoded(&mut self) {
+        if let EightBit::Gpu { .. } = self.eight_bit {
+            self.eight_bit = EightBit::Gpu { errors: 0 };
+        }
+    }
+
+    /// An 8-bit encode failed (the encoder is opened again). A GPU's encoder that opens
+    /// but fails on every picture (a size its driver won't take) gives way to the CPU's
+    /// after [`ERRORS_IN_A_ROW`] in a row where `cpu_fallback` allows it, rather than being
+    /// opened again for each picture. Returns whether it moved to the CPU.
+    fn eight_bit_encode_failed(&mut self, cpu_fallback: bool) -> bool {
+        let EightBit::Gpu { errors } = self.eight_bit else {
+            return false;
+        };
+        let errors = errors + 1;
+        if errors >= ERRORS_IN_A_ROW && cpu_fallback {
+            self.eight_bit = EightBit::Cpu;
+            true
+        } else {
+            self.eight_bit = EightBit::Gpu { errors };
+            false
+        }
+    }
 }
 
 impl EncodeState {
@@ -780,6 +1017,9 @@ impl EncodeState {
             last_audio: None,
             last_vpts: -1,
             t0: None,
+            last_picture_ts: None,
+            latest: None,
+            sound_ts: None,
             scaled16: None,
             scaler16: None,
             scaled: None,
@@ -788,14 +1028,88 @@ impl EncodeState {
             extra: Vec::new(),
             aenc: None,
             headers: None,
-            hdr_errors: 0,
-            on_cpu: None,
-            open_failures: 0,
-            gpu_errors: 0,
-            hdr_failed: false,
-            venc_hdr: false,
+            enc: Encoding::new(),
             venc: None,
         }
+    }
+
+    /// The output's time origin (100 ns) for `f`: the first frame's stamp, moved when the
+    /// pictures' stamps step back by over [`STEP_BACK`] (the site clock came or went, the
+    /// system clock was set back) so that the output's time carries on a picture after
+    /// the last. Kept, the next pictures were squeezed into a few ms and the sound
+    /// dropped until the old time was passed again (bug run 2026-12). Sound alone moves
+    /// nothing: it may come well behind the pictures (a writer holding it back).
+    ///
+    /// A step forward by over [`STEP_FORWARD`] (pictures or sound):
+    /// - what the stamps moved on beyond the time that passed here (`now`, a clock nobody
+    ///   sets) is a jump of the clock, and is taken out: it left a hole of its length in
+    ///   the recording, and players of a stream stalled;
+    /// - with `cut_stops`, where the output's sound was coming until then, the whole step
+    ///   is taken out (the output stopped and came back): time carries on a picture after
+    ///   the last. Not where no sound was coming: an output may send a still picture only
+    ///   when it changes, and its pauses are the programme.
+    ///
+    /// Each cut is logged with its length, and the sound lined up afresh.
+    fn origin(&mut self, f: &TappedFrame, cut_stops: bool, now: Instant) -> i64 {
+        let mut t0 = *self.t0.get_or_insert(f.timestamp);
+        let ts = f.timestamp;
+        let period = if f.frame_rate.0 == 0 {
+            0
+        } else {
+            10_000_000 * f.frame_rate.1.max(1) as i64 / f.frame_rate.0 as i64
+        };
+        match self.latest {
+            Some((last, at)) if ts > last + STEP_FORWARD => {
+                let step = ts - last;
+                let real = i64::try_from(now.saturating_duration_since(at).as_nanos() / 100)
+                    .unwrap_or(i64::MAX);
+                let stopped = cut_stops && self.sound_ts.is_some_and(|s| last - s < STEP_FORWARD);
+                let keep = if stopped {
+                    period
+                } else if step - real > STEP_FORWARD {
+                    real.max(period)
+                } else {
+                    step
+                };
+                if keep < step {
+                    t0 += step - keep;
+                    self.t0 = Some(t0);
+                    self.realign = true;
+                    log(&format!(
+                        "gateway: {:.1} s taken out of the time line ({})",
+                        (step - keep) as f64 / 1e7,
+                        if stopped {
+                            "the output stopped and came back"
+                        } else {
+                            "the clock jumped forward"
+                        }
+                    ));
+                }
+                self.latest = Some((ts, now));
+            }
+            Some((last, _)) if ts < last => {}
+            _ => self.latest = Some((ts, now)),
+        }
+        if !f.audio.is_empty() {
+            self.sound_ts = Some(self.sound_ts.map_or(ts, |s| s.max(ts)));
+        }
+        if f.planes.is_empty() {
+            return t0;
+        }
+        let latest = match self.last_picture_ts {
+            Some(last) if ts < last - STEP_BACK => {
+                t0 -= last - ts + period;
+                self.t0 = Some(t0);
+                // The new clock's stamps from here.
+                self.latest = Some((ts, now));
+                self.sound_ts = None;
+                ts
+            }
+            Some(last) => last.max(ts),
+            None => ts,
+        };
+        self.last_picture_ts = Some(latest);
+        t0
     }
 
     /// The first sound (and after silence) exactly where its timestamp puts it; then the
@@ -840,10 +1154,14 @@ impl EncodeState {
     }
 }
 
-/// An HDR picture's 8-bit planes (PQ or HLG, BT.2020) as SDR BT.709 planes: tone-mapped
-/// as the library does for SDR screens (BT.2408's 203 nits as white).
+/// An HDR picture's 8-bit planes (PQ or HLG, BT.2020; `width` × `height` in `layout`) as
+/// SDR BT.709 planes: tone-mapped as the library does for SDR screens (BT.2408's 203
+/// nits as white).
 fn hdr_to_sdr(
-    f: &TappedFrame,
+    planes: &[idn_open_protocol::shq::Plane],
+    width: usize,
+    height: usize,
+    layout: idn_open_protocol::shq::Fourcc,
     t: idn_open_protocol::color::Transfer,
 ) -> Vec<idn_open_protocol::shq::Plane> {
     use idn_open_protocol::color::{self, AlphaMode, ColorConfig, Matrix, Primaries};
@@ -854,13 +1172,13 @@ fn hdr_to_sdr(
         sdr_white_nits: 203.0,
         ..ColorConfig::default()
     };
-    let rgba = color::planes_to_rgba(&f.planes, f.width, f.height, AlphaMode::Opaque, &hdr);
+    let rgba = color::planes_to_rgba(planes, width, height, AlphaMode::Opaque, &hdr);
     color::rgba_to_planes(
         &rgba,
-        f.width,
-        f.height,
-        f.width * 4,
-        f.layout,
+        width,
+        height,
+        width * 4,
+        layout,
         AlphaMode::Opaque,
         &ColorConfig::default(),
     )
@@ -868,7 +1186,285 @@ fn hdr_to_sdr(
 
 #[cfg(test)]
 mod tests {
-    use super::{fit, silence_len};
+    use super::{
+        EightBit, EncodeState, Encoding, TenBit, drop_picture_keep_sound, fit, gap_to_fill,
+        silence_len,
+    };
+    use idn_open_protocol::api::TappedFrame;
+    use idn_open_protocol::shq::{Fourcc, Plane};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// A 4 × 2 picture with two channels of sound and a caption byte.
+    fn frame() -> TappedFrame {
+        let plane = |width| Plane {
+            width,
+            height: 2,
+            data: vec![128; width * 2],
+        };
+        let planes = Arc::new(vec![plane(4), plane(2), plane(2)]);
+        let mut f = TappedFrame::picture(Fourcc::Shq2, 4, 2, planes, (30, 1), 7, 9)
+            .with_audio(vec![vec![0.25; 1600], vec![-0.25; 1600]], 96_000);
+        f.captions = vec![0xfc];
+        f
+    }
+
+    /// A picture dropped from a group's queue (the encoder behind) keeps its sound, its
+    /// rate and its times; a frame shared with another group is left as it is for that
+    /// group (code review: one frame shared by every group).
+    #[test]
+    fn a_dropped_picture_keeps_its_sound_and_spares_other_groups() {
+        // Only this group has it: changed in place.
+        let mut only = Arc::new(frame());
+        drop_picture_keep_sound(&mut only);
+        assert!(only.planes.is_empty());
+        assert_eq!(only.width, 0);
+        assert_eq!(only.audio, frame().audio);
+        assert_eq!(only.sample_rate, 96_000);
+        assert_eq!((only.timecode, only.timestamp), (7, 9));
+
+        // Shared: this group's entry becomes the sound alone; the other's keeps its
+        // picture.
+        let other = Arc::new(frame());
+        let mut mine = other.clone();
+        drop_picture_keep_sound(&mut mine);
+        assert!(!Arc::ptr_eq(&mine, &other));
+        assert!(mine.planes.is_empty());
+        assert_eq!(mine.width, 0);
+        assert_eq!(mine.audio, frame().audio);
+        assert_eq!(mine.sample_rate, 96_000);
+        assert_eq!(mine.frame_rate, (30, 1));
+        assert_eq!((mine.timecode, mine.timestamp), (7, 9));
+        assert_eq!(other.planes.len(), 3);
+        assert_eq!(other.width, 4);
+        assert_eq!(other.captions, [0xfc]);
+    }
+
+    /// 8 bits: the side is chosen by the first open; a GPU's encoder gives way to the
+    /// CPU's after three encode errors in a row (they last across reopens, a picture
+    /// encoded clears them), only where the CPU's may be used; once on the CPU, kept.
+    #[test]
+    fn the_8_bit_encoder_falls_back_to_the_cpu() {
+        let mut e = Encoding::new();
+        assert_eq!(e.eight_bit, EightBit::NotOpened);
+        assert_eq!(e.side(false), crate::Side::Any);
+        assert!(e.may_open_on_gpu(false));
+        // An error before anything opened changes nothing.
+        assert!(!e.eight_bit_encode_failed(true));
+        assert_eq!(e.eight_bit, EightBit::NotOpened);
+
+        assert!(!e.opened(false, false));
+        e.installed(false);
+        assert_eq!(e.eight_bit, EightBit::Gpu { errors: 0 });
+        assert!(!e.open_is_hdr());
+        assert_eq!(e.side(true), crate::Side::Gpu, "a new rate: the GPU alone");
+        assert!(!e.eight_bit_encode_failed(true));
+        assert!(!e.eight_bit_encode_failed(true));
+        e.eight_bit_encoded();
+        assert_eq!(e.eight_bit, EightBit::Gpu { errors: 0 });
+        assert!(!e.eight_bit_encode_failed(true));
+        // Reopened on the GPU after an error: its errors kept.
+        assert!(!e.opened(false, false));
+        assert!(!e.eight_bit_encode_failed(true));
+        assert_eq!(e.eight_bit, EightBit::Gpu { errors: 2 });
+
+        // Where the CPU's encoder may not be used: the GPU's, still counting.
+        let mut no_cpu = e;
+        assert!(!no_cpu.eight_bit_encode_failed(false));
+        assert_eq!(no_cpu.eight_bit, EightBit::Gpu { errors: 3 });
+
+        assert!(e.eight_bit_encode_failed(true));
+        assert!(e.on_cpu());
+        assert_eq!(
+            (e.side(false), e.side(true)),
+            (crate::Side::Cpu, crate::Side::Cpu)
+        );
+        assert!(!e.may_open_on_gpu(false));
+        // Kept there: errors and a picture encoded change nothing.
+        assert!(!e.eight_bit_encode_failed(true));
+        e.eight_bit_encoded();
+        assert!(!e.opened(false, true));
+        assert_eq!(e.eight_bit, EightBit::Cpu);
+    }
+
+    /// 10 bits: three encode errors in a row, or a failed open, and 8 bits for good;
+    /// packets out clear the errors, a picture held doesn't. A 10-bit open leaves the
+    /// 8-bit side as it was.
+    #[test]
+    fn the_10_bit_encoder_falls_back_to_8_bits() {
+        let mut e = Encoding::new();
+        assert!(e.ten_bit_allowed());
+        assert!(!e.opened(true, false));
+        e.installed(true);
+        assert!(e.open_is_hdr());
+        assert_eq!(e.eight_bit, EightBit::NotOpened);
+        assert!(!e.ten_bit_encode_failed());
+        assert!(!e.ten_bit_encode_failed());
+        e.ten_bit_encoded(false);
+        assert_eq!(e.ten_bit, TenBit::Allowed { errors: 2 });
+        e.ten_bit_encoded(true);
+        assert_eq!(e.ten_bit, TenBit::Allowed { errors: 0 });
+        assert!(!e.ten_bit_encode_failed());
+        assert!(!e.ten_bit_encode_failed());
+        assert!(e.ten_bit_encode_failed());
+        assert!(!e.ten_bit_allowed());
+        e.ten_bit_encoded(true);
+        assert_eq!(e.ten_bit, TenBit::Failed, "for good");
+        // An 8-bit encoder in its place.
+        assert!(!e.opened(false, true));
+        e.installed(false);
+        assert!(!e.open_is_hdr() && e.on_cpu());
+
+        let mut e = Encoding::new();
+        e.ten_bit_open_failed();
+        assert!(!e.ten_bit_allowed());
+        assert_eq!(e.eight_bit, EightBit::NotOpened);
+    }
+
+    /// An HDR picture never goes to the GPU encoder path: no encoder opened on the GPU
+    /// for 10 bits, and none drawn into on the GPU (it isn't tone-mapped there).
+    #[test]
+    fn hdr_pictures_never_take_the_gpu_path() {
+        let mut e = Encoding::new();
+        assert!(!e.may_open_on_gpu(true));
+        assert!(e.may_open_on_gpu(false));
+        e.opened(false, false);
+        assert!(!e.may_open_on_gpu(true));
+        assert!(!Encoding::may_draw_on_gpu(true));
+        assert!(Encoding::may_draw_on_gpu(false));
+    }
+
+    /// Failed opens in a row: the destinations shown as retrying from the third; the
+    /// next open that works says it is over and starts the count again.
+    #[test]
+    fn failed_opens_are_counted_until_one_works() {
+        let mut e = Encoding::new();
+        assert!(!e.open_failed());
+        assert!(!e.open_failed());
+        assert!(e.open_failed());
+        assert!(e.open_failed());
+        assert!(e.opened(false, true), "the trouble is over");
+        assert!(!e.opened(false, true));
+        assert!(!e.open_failed());
+        // A 10-bit open that works ends it too.
+        assert!(e.opened(true, false));
+        assert!(e.on_cpu(), "the 8-bit side kept");
+    }
+
+    /// Pictures whose stamps step back (the site clock came or went) carry the output's
+    /// time on a picture after the last one, not squeezed into a few ms; a small step back
+    /// and sound alone, however far behind, move nothing.
+    #[test]
+    fn a_step_back_in_the_stamps_carries_the_time_on() {
+        let mut st = EncodeState::new(1);
+        let at = |ts: i64| {
+            let mut f = frame();
+            f.timestamp = ts;
+            f
+        };
+        let s = 10_000_000i64; // a second, in 100 ns
+        let period = s / 30;
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        assert_eq!(st.origin(&at(5 * s), false, now), 5 * s);
+        assert_eq!(st.origin(&at(6 * s), false, later), 5 * s);
+        // 2 s back: this picture comes a picture after the last (1 s in).
+        let t0 = st.origin(&at(4 * s), false, later);
+        assert_eq!(4 * s - t0, s + period);
+        // The new clock's time goes on from there.
+        assert_eq!(st.origin(&at(4 * s + period), false, later), t0);
+        // 20 ms back: left alone (the pts rule keeps it rising).
+        assert_eq!(st.origin(&at(4 * s + period - 200_000), false, later), t0);
+        // Sound alone, 3 s behind: left alone.
+        let mut sound = at(s);
+        sound.planes = Arc::default();
+        assert_eq!(st.origin(&sound, false, later), t0);
+        assert_eq!(st.origin(&at(4 * s + 2 * period), false, later), t0);
+    }
+
+    /// Stamps stepping forward: a jump of the clock is taken out,
+    /// whatever the setting; a stop of an output whose sound was coming is taken out
+    /// with `cut_stops`, and kept without it; the pauses of an output without sound (a
+    /// still sent when it changes) are kept; sound that comes first after a jump moves
+    /// the time, and the picture after it nothing more.
+    #[test]
+    fn a_step_forward_in_the_stamps_is_taken_out() {
+        let s = 10_000_000i64;
+        let period = s / 30;
+        let at = |ts: i64, sound: bool| {
+            let mut f = frame();
+            f.timestamp = ts;
+            f.audio = if sound {
+                idn_open_protocol::api::Samples::share(vec![vec![0.0; 480]; 2])
+            } else {
+                Vec::new()
+            };
+            f
+        };
+        let now = Instant::now();
+        let after = |ms: u64| now + Duration::from_millis(ms);
+
+        // The clock jumps 40 s ahead between two pictures a period apart: no hole, and
+        // only what passed here is kept (off and on alike; no sound here).
+        for cut in [false, true] {
+            let mut st = EncodeState::new(1);
+            assert_eq!(st.origin(&at(5 * s, false), cut, now), 5 * s);
+            let t0 = st.origin(&at(45 * s, false), cut, after(33));
+            assert_eq!(45 * s - t0, period, "a picture on: what passed here");
+            assert!(st.realign, "the sound lined up afresh");
+            assert_eq!(st.origin(&at(45 * s + period, false), cut, after(66)), t0);
+        }
+
+        // A jump of 40 s over a real 2 s without pictures: the 2 s kept.
+        let mut st = EncodeState::new(1);
+        st.origin(&at(5 * s, false), false, now);
+        let t0 = st.origin(&at(47 * s, false), false, after(2000));
+        assert_eq!(47 * s - t0, 2 * s);
+
+        // An output with sound stops for 3 s and comes back: taken out with the setting.
+        let mut st = EncodeState::new(1);
+        st.origin(&at(5 * s, true), true, now);
+        let t0 = st.origin(&at(8 * s, true), true, after(3000));
+        assert_eq!(8 * s - t0, period, "a picture after the last");
+        // Without the setting: kept.
+        let mut st = EncodeState::new(1);
+        st.origin(&at(5 * s, true), false, now);
+        assert_eq!(st.origin(&at(8 * s, true), false, after(3000)), 5 * s);
+
+        // Without sound, a still sent 3 s after the last: its pause kept.
+        let mut st = EncodeState::new(1);
+        st.origin(&at(5 * s, false), true, now);
+        assert_eq!(st.origin(&at(8 * s, false), true, after(3000)), 5 * s);
+        // And under half a second, nothing is looked at.
+        assert_eq!(
+            st.origin(&at(8 * s + 4_000_000, false), true, after(3000)),
+            5 * s
+        );
+
+        // Sound whose pictures stopped keeps the time running: no stretch to take out.
+        let mut st = EncodeState::new(1);
+        st.origin(&at(5 * s, true), true, now);
+        let mut sound = at(5 * s + 4_000_000, true);
+        sound.planes = Arc::default();
+        assert_eq!(st.origin(&sound, true, after(400)), 5 * s);
+        assert_eq!(
+            st.origin(&at(5 * s + 8_000_000, true), true, after(800)),
+            5 * s
+        );
+
+        // After a jump the sound comes first: it moves the time, the picture after it
+        // nothing more.
+        let mut st = EncodeState::new(1);
+        st.origin(&at(5 * s, false), false, now);
+        let mut sound = at(45 * s, true);
+        sound.planes = Arc::default();
+        let t0 = st.origin(&sound, false, after(33));
+        assert_eq!(45 * s - t0, period);
+        assert_eq!(
+            st.origin(&at(45 * s + 100_000, false), false, after(34)),
+            t0
+        );
+    }
 
     /// Odd sizes go to an encoder rounded down to even (4:2:0 takes no odd size).
     #[test]
@@ -880,6 +1476,24 @@ mod tests {
 
     /// Silence for pictures at 59.94 a second keeps to their timestamps over an hour
     /// (truncated blocks fell 48 samples a second behind).
+    /// The second before silence stands in is filled, not jumped (a lab check).
+    #[test]
+    fn the_second_before_silence_is_silence_too() {
+        let rate = 48_000;
+        // A second and a picture behind the silence's time: all of it filled.
+        assert_eq!(gap_to_fill(true, -49_600, rate), 49_600);
+        // In step, within the timestamps' jitter, or ahead: nothing.
+        assert_eq!(gap_to_fill(true, -4_800, rate), 0);
+        assert_eq!(gap_to_fill(true, 0, rate), 0);
+        assert_eq!(gap_to_fill(true, 2_000, rate), 0);
+        // Not lined up yet (a source with no sound at all), or far off: a jump as before.
+        assert_eq!(gap_to_fill(false, -49_600, rate), 0);
+        assert_eq!(gap_to_fill(true, -200_000, rate), 0);
+        // With it filled the picture's own silence follows in step.
+        let missed = gap_to_fill(true, -49_600, rate) as i64;
+        assert_eq!(silence_len(rate, 30.0, -49_600 + missed), 1600);
+    }
+
     #[test]
     fn silence_keeps_to_the_pictures_timestamps() {
         let rate = 48_000u32;

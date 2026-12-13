@@ -196,7 +196,7 @@ impl State {
                     "new" => {
                         let token = idn_open_protocol::random::token_hex(24);
                         let hash = idn_open_protocol::hash::sha256_hex(token.as_bytes());
-                        match idn_open_protocol::trust::pki::write_private(&path, hash.as_bytes()) {
+                        match idn_common::fsutil::write_private(&path, hash.as_bytes()) {
                             Ok(()) => {
                                 crate::files::changed(&self.dir);
                                 self.log("panel: a new metrics token");
@@ -393,7 +393,7 @@ impl State {
                 // (Cleaned as the certificate's: the Node gets the same name; bug run
                 // 2026-11-24.)
                 let named = field(b, "name")
-                    .map(|n| idn_open_protocol::trust::Authority::clean_name(&n))
+                    .map(|n| idn_authority::Authority::clean_name(&n))
                     .filter(|n| !n.is_empty());
                 let fp = a
                     .pending()
@@ -402,7 +402,7 @@ impl State {
                     .map(|p| p.fingerprint);
                 // The certificate carries the name (the site's records and the machine's
                 // own); its Node, if it has one, is named too.
-                a.approve_as(id, named.as_deref())?;
+                a.approve(id, named.as_deref())?;
                 if let (Some(name), Some(fp)) = (named, fp) {
                     let a2 = a.clone();
                     std::thread::spawn(move || {
@@ -483,7 +483,7 @@ impl State {
                 if let Some(v) = field(b, "clock_protocol") {
                     let v = v.trim().to_owned();
                     if !v.is_empty() && idn_open_protocol::ptp::Protocol::parse(&v).is_none() {
-                        return Err("clock_protocol: v2, v1 or both".into());
+                        return Err("clock_protocol: auto, v2, v1 or both".into());
                     }
                     attrs.push(("clock_protocol".into(), v));
                 }
@@ -667,7 +667,12 @@ impl State {
             "password" => {
                 // (One way: users::set_site_password, the administrator's tokens
                 // withdrawn too.)
-                let r = users::set_site_password(&self.authority, &self.dir, &s("password"));
+                let r = users::set_site_password(
+                    &self.authority,
+                    &self.dir,
+                    self.settings.store(),
+                    &s("password"),
+                );
                 if r.is_ok() {
                     self.sessions.end_all();
                     self.log("panel: site password changed; everyone logs in again");

@@ -7,7 +7,7 @@ impl Desk {
     /// Muted by itself, a DCA or a mute group (as the channel mix takes it).
     pub(super) fn muted(&self, i: usize) -> bool {
         let s = &self.settings;
-        let c = &s.channels[lead(s, i)];
+        let c = &s.channels[s.lead_of(i)];
         c.mute
             || s.dca.iter().zip(&c.dca).any(|(g, on)| *on && g.mute)
             || s.mute_groups
@@ -36,9 +36,11 @@ impl Desk {
             let mut t = std::mem::take(&mut self.tapped.1);
             t.clear();
             t.resize(n, false);
-            for o in &self.settings.outputs {
+            // (The output patch as parsed with the settings: code review, parsed again
+            // here on the clock thread before.)
+            for tap in &self.patch.1 {
                 if let Tap::Pre(c) | Tap::Input(c) | Tap::PreEq(c) | Tap::PostEq(c) | Tap::Post(c) =
-                    Tap::parse(o)
+                    *tap
                     && let Some(x) = t.get_mut(c.wrapping_sub(1))
                 {
                     *x = true;
@@ -55,6 +57,15 @@ impl Desk {
             for d in self.settings.duckers.iter().filter(|d| d.on) {
                 for (x, k) in t.iter_mut().zip(&d.keys) {
                     *x |= *k;
+                }
+            }
+            // So does a gate's or a compressor's key (§M.28): a muted kick keying a gate
+            // went silent with its bank after half a second (code review).
+            for c in &self.settings.channels {
+                for (on, key) in [(c.gate.on, c.gate.key), (c.comp.on, c.comp.key)] {
+                    if on && let Some(x) = t.get_mut(key.wrapping_sub(1)) {
+                        *x = true;
+                    }
                 }
             }
             self.tapped = (self.settings_gen, t);
@@ -84,7 +95,7 @@ impl Desk {
         for bank in (0..n).step_by(BANK) {
             let chans = bank..(bank + BANK).min(n);
             let rests = chans.clone().all(|i| {
-                let l = lead(&s, i);
+                let l = s.lead_of(i);
                 if self.tapped.1[i]
                     || self.tapped.1.get(l).is_some_and(|t| *t)
                     || self.analyze == Some(i)
@@ -110,18 +121,18 @@ impl Desk {
                 } else if self.resting[i] && (self.rest_stale[i] || self.ch_muted[i] > 0) {
                     // Waking with old sound in its strip, or muted (its gains, frozen at
                     // rest, would let the first moment through): afresh, faded in.
-                    let mut st = fresh_strip(&s.channels[lead(&s, i)]);
+                    // (In place: its lists and delay lines kept, nothing made or freed here;
+                    // code review.)
+                    let st = &mut self.strips[i];
+                    st.start_afresh(&s.channels[s.lead_of(i)]);
                     st.fade_in = channel_fade();
                     // Its suppressor kept, not made again on the clock thread (bug run
                     // K6-2: two sinc converters and the suppressor's state a channel, in
                     // one block); what it still holds is waited out, silent.
-                    st.denoise = self.strips[i].denoise.take();
                     if st.nr_on && st.denoise.is_some() {
                         st.nr_gain = 0.0;
-                        st.nr_wait = idn_dsp::denoise::latency(rate_hz())
-                            + idn_dsp::denoise::FRAME * rate_hz() as usize / 48_000;
+                        st.nr_wait = denoise_wait();
                     }
-                    self.strips[i] = st;
                 }
                 if !rests {
                     self.rested_muted[i] = false;

@@ -106,9 +106,10 @@ impl Mic {
 }
 
 /// i16 samples as −1…+1.
-pub(crate) fn to_f32(pcm: &[i16], out: &mut Vec<f32>) {
-    out.clear();
-    out.extend(pcm.iter().map(|&s| f32::from(s) / 32_768.0));
+pub(crate) fn to_f32(pcm: &[i16], out: &mut [f32]) {
+    for (o, &s) in out.iter_mut().zip(pcm) {
+        *o = f32::from(s) / 32_768.0;
+    }
 }
 
 #[cfg(test)]
@@ -144,7 +145,7 @@ mod tests {
         }
         assert!((49..=50).contains(&at44), "{at44} frames");
         assert!(m.push(&[0.0; 10], 0, |_| {}).is_err());
-        let mut f = Vec::new();
+        let mut f = [9.0; 3];
         to_f32(&[i16::MIN, 0, 16_384], &mut f);
         assert_eq!(f, [-1.0, 0.0, 0.5]);
     }

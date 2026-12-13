@@ -39,7 +39,8 @@ type BmcaPort<'a> = Port<
 /// The PTP versions the clock's ports speak, in port order.
 pub(super) fn versions(protocol: Protocol) -> &'static [ProtocolVersion] {
     match protocol {
-        Protocol::V2 => &[ProtocolVersion::PTPv2],
+        // (Automatic: v2 until the Node starts it as a bridge.)
+        Protocol::V2 | Protocol::Auto => &[ProtocolVersion::PTPv2],
         Protocol::V1 => &[ProtocolVersion::PTPv1],
         Protocol::Both => &[ProtocolVersion::PTPv1, ProtocolVersion::PTPv2],
     }
@@ -292,6 +293,7 @@ fn publish(
     let mut s = status.lock_ok();
     s.state = state;
     s.grandmaster = instance.parent_ds().grandmaster_identity.0;
+    s.grandmaster_priority1 = instance.parent_ds().grandmaster_priority_1;
     s.offset_ns = estimate.map_or(0.0, |e| e.0);
     s.delay_ns = estimate.map_or(0.0, |e| e.1);
     s.two_domains = two_domains;

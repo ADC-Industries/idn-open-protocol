@@ -9,16 +9,30 @@ use super::*;
 /// What the mixes keep from frame to frame, by mix id.
 #[derive(Default)]
 pub(super) struct Mixes {
-    /// The planes made from a mix's last shared picture (reused while it is shown).
+    /// The planes made from a mix's last shared picture of the other chroma (4:2:0, made
+    /// 4:2:2 once and reused while it is shown; one in 4:2:2 is sent as it is).
     planes: BTreeMap<u32, (std::sync::Weak<Frame>, Arc<Vec<Plane>>)>,
     /// The mixes' outputs given the compositor's GPU (§E.27).
     #[cfg(feature = "gpu")]
     pub(super) gpu: std::collections::BTreeSet<u32>,
     /// Each mix's sending thread, for its output as it is now.
     send: BTreeMap<u32, MixSender>,
+    /// `IDN_SWITCHER_GPU_MIXES`: mixes' pictures kept on the GPU (read once, at the clock's
+    /// start: a lookup in the environment each frame otherwise).
+    #[cfg(feature = "gpu")]
+    keep_on_gpu: bool,
 }
 
 impl Mixes {
+    /// For a run of the clock, its switches read.
+    pub(super) fn new() -> Self {
+        Mixes {
+            #[cfg(feature = "gpu")]
+            keep_on_gpu: idn_common::switches::on("IDN_SWITCHER_GPU_MIXES"),
+            ..Mixes::default()
+        }
+    }
+
     /// This frame of every mix: `tick`, its due time and its stamps (timecode, timestamp).
     pub(super) fn frame(
         &mut self,
@@ -29,12 +43,15 @@ impl Mixes {
         drawer: &mut SceneDrawer,
         tick: (Instant, (i64, i64)),
     ) {
+        use crate::frame::Sampling::S422;
         let (due, stamps) = tick;
         self.planes.retain(|id, _| s.mixes.contains_key(id));
-        sh.mixes_on_gpu.store(drawer.on_gpu(), Ordering::Relaxed);
+        sh.comp
+            .mixes_on_gpu
+            .store(drawer.on_gpu(), Ordering::Relaxed);
         if !s.mixes.is_empty() {
-            let views = sh.views.lock_ok().clone();
-            let outs: BTreeMap<u32, Arc<Output>> = sh.mix_outs.lock_ok().clone();
+            let views = sh.cams.views.lock_ok().clone();
+            let outs: BTreeMap<u32, Arc<Output>> = sh.outs.mix_outs.lock_ok().clone();
             #[cfg(feature = "gpu")]
             self.gpu.retain(|id| outs.contains_key(id));
             self.send
@@ -51,12 +68,12 @@ impl Mixes {
                 #[cfg(feature = "gpu")]
                 if drawer.on_gpu() {
                     if !self.gpu.contains(id)
-                        && let Some(hand) = sh.gpu_hand.lock_ok().clone()
+                        && let Some(hand) = sh.comp.gpu_hand.lock_ok().clone()
                     {
                         o.use_gpu(Some(hand));
                         self.gpu.insert(*id);
                     }
-                    drawer.keep_mix = idn_common::switches::on("IDN_SWITCHER_GPU_MIXES");
+                    drawer.keep_mix = self.keep_on_gpu;
                 }
                 let composed = compose_mix(m, inputs, scene_defs, drawer, &views, at);
                 drawer.keep_mix = false;
@@ -67,17 +84,27 @@ impl Mixes {
                         continue;
                     }
                     // (In 4:2:2 always: a mix goes to receivers, §S.2a.)
-                    Composed::Owned(f) => Arc::new(f.into_422().into_planes()),
-                    // The same picture as last frame: the same planes.
-                    Composed::Shared(f) => match self.planes.get(id) {
-                        Some((last, p)) if last.upgrade().is_some_and(|l| Arc::ptr_eq(&l, &f)) => {
-                            p.clone()
-                        }
-                        _ => {
-                            let p = Arc::new((*f).clone().into_422().into_planes());
-                            self.planes.insert(*id, (Arc::downgrade(&f), p.clone()));
-                            p
-                        }
+                    Composed::Owned(f) => f.into_422().into_shared_planes(),
+                    // Passed through as it is: its own planes, shared.
+                    Composed::Shared(f) => match f.planes_shared(Some(S422)) {
+                        Some(p) => p,
+                        // The same picture as last frame: the same planes.
+                        None => match self.planes.get(id) {
+                            Some((last, p))
+                                if last.upgrade().is_some_and(|l| Arc::ptr_eq(&l, &f)) =>
+                            {
+                                p.clone()
+                            }
+                            _ => {
+                                // Converted once, straight into the planes.
+                                let p = match f.planes_copied(Some(S422)) {
+                                    Some(p) => Arc::new(p),
+                                    None => (*f).clone().into_422().into_shared_planes(),
+                                };
+                                self.planes.insert(*id, (Arc::downgrade(&f), p.clone()));
+                                p
+                            }
+                        },
                     },
                 };
                 let mut pf = planar(planes, m.width, m.height);
@@ -142,7 +169,7 @@ fn send_gpu(o: &Output, f: Frame, w: usize, h: usize, stamps: (i64, i64)) {
     let from = g.picture.planes.clone();
     let wanted = o.samples_wanted();
     let planes = if wanted {
-        Arc::new(f.pixels().into_planes())
+        f.pixels().into_shared_planes()
     } else {
         Arc::new(
             from.iter()

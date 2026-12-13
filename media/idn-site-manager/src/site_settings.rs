@@ -207,6 +207,20 @@ impl SiteSettings {
         })
     }
 
+    /// The settings on the site's store `store` for reading only (nothing made: a table
+    /// never made reads as empty): the command line's, beside a Site Manager whose state
+    /// is in Postgres.
+    pub(crate) fn reading(store: &Store) -> SiteSettings {
+        SiteSettings {
+            store: store.clone(),
+        }
+    }
+
+    /// The site's store these settings are on.
+    pub(crate) fn store(&self) -> &Store {
+        &self.store
+    }
+
     /// Every entry, in the store's order (kind, name, scope); the options' version row
     /// left out.
     pub fn entries(&self) -> io::Result<Vec<Entry>> {

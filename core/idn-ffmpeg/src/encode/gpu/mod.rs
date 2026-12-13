@@ -17,6 +17,86 @@ mod vaapi;
 #[cfg(target_os = "linux")]
 mod vulkan;
 
+/// The sampling every writer's shader shares (nv12.rs's is tested against the CPU's
+/// scaler): `at`, one byte of a plane in the picture's buffer (`src`, which each shader
+/// declares: a storage array of words), `off` its offset and `row` its row bytes;
+/// `sample`, a plane of `w` × `h` sampled bilinear at (`fx`, `fy`), 0–255; `byte`, that
+/// rounded into a byte. Each shader's parameter block starts with [`sample_params`]'s
+/// words: `yoff, yrow, sw, sh, cboff, croff, crow, scw, sch, dw, dh`.
+pub(super) const SAMPLE_WGSL: &str = r#"
+fn at(off: u32, row: u32, x: u32, y: u32) -> f32 {
+    let i = off + y * row + x;
+    return f32((src[i >> 2u] >> ((i & 3u) * 8u)) & 255u);
+}
+
+// Bilinear at (fx, fy) in a plane of w × h.
+fn sample(off: u32, row: u32, w: u32, h: u32, fx: f32, fy: f32) -> f32 {
+    let x = clamp(fx, 0.0, f32(w - 1u));
+    let y = clamp(fy, 0.0, f32(h - 1u));
+    let x0 = u32(floor(x));
+    let y0 = u32(floor(y));
+    let x1 = min(x0 + 1u, w - 1u);
+    let y1 = min(y0 + 1u, h - 1u);
+    let ax = x - f32(x0);
+    let ay = y - f32(y0);
+    let top = mix(at(off, row, x0, y0), at(off, row, x1, y0), ax);
+    let bot = mix(at(off, row, x0, y1), at(off, row, x1, y1), ax);
+    return mix(top, bot, ay);
+}
+
+fn byte(v: f32) -> u32 { return u32(round(clamp(v, 0.0, 255.0))); }
+"#;
+
+/// A writer's shader: its own parameter block, bindings and entry points, with
+/// [`SAMPLE_WGSL`].
+pub(super) fn shader(own: &str) -> String {
+    format!("{own}\n{SAMPLE_WGSL}")
+}
+
+/// The first words of every writer's parameter block for `pic` drawn at `dw` × `dh`: Y's
+/// offset, row bytes, width and height; Cb's and Cr's offsets, their row bytes, width and
+/// height; the size drawn.
+pub(super) fn sample_params(
+    pic: &idn_open_protocol::gpu::GpuPicture,
+    (dw, dh): (u32, u32),
+) -> io::Result<[u32; 11]> {
+    let [y, cb, cr] = &pic.planes[..] else {
+        return Err(crate::gpu_convert::err("a picture without three planes"));
+    };
+    Ok([
+        y.offset as u32,
+        y.row_bytes,
+        y.width,
+        y.height,
+        cb.offset as u32,
+        cr.offset as u32,
+        cb.row_bytes,
+        cb.width,
+        cb.height,
+        dw,
+        dh,
+    ])
+}
+
+/// `words` as the bytes of a uniform buffer.
+pub(super) fn param_bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// Waits (2 s at most) for the GPU to finish `sub`.
+pub(super) fn wait(
+    hand: &idn_open_protocol::gpu::GpuHandIn,
+    sub: wgpu::SubmissionIndex,
+) -> io::Result<()> {
+    hand.device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(sub),
+            timeout: Some(std::time::Duration::from_secs(2)),
+        })
+        .map_err(crate::gpu_convert::err)?;
+    Ok(())
+}
+
 /// Pictures on the application's GPU put into an encoder's input there: VA-API's
 /// surfaces drawn into (Linux), Direct3D 12's textures copied into (Windows).
 // One per encoder: its size doesn't matter.

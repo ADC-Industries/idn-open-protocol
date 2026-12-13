@@ -13,7 +13,9 @@
 //! return). Rendering offline (faster than real time) neither sends nor returns.
 
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, Publisher, PublisherConfig};
+use idn_open_protocol::api::{
+    AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig, SamplePool, Samples,
+};
 use idn_open_protocol::audio::{Lane, LaneConfig, Mixer};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::node::routing::{AudioReceiver, Router, RouterConfig, RouterEvent};
@@ -35,6 +37,9 @@ const PUMP: Duration = Duration::from_millis(2);
 const PUMP_QUIET: Duration = Duration::from_millis(4);
 /// No sound into the ring for this long: the pump looks less often ([`PUMP_QUIET`]).
 const QUIET_AFTER: Duration = Duration::from_millis(500);
+/// The pump's blocks a send's pool keeps buffers for (64 ms of 2 ms blocks: those the
+/// output and its receivers still hold).
+const POOL_BLOCKS: usize = 32;
 
 /// A return's latency unless the site sets the receiver's (§A.12): a DAW takes its sound
 /// in its own buffer's steps (often 512 frames, 10.7 ms), which the lane must ride over.
@@ -287,6 +292,9 @@ impl Engine {
     /// [`PUMP_QUIET`], 4 ms, while no sound has come for half a second: the host stopped).
     fn pump(&self, stop: &AtomicBool) {
         let mut buf: Vec<f32> = Vec::new();
+        // The blocks' buffers, back from the output once it has sent them (shared sound
+        // buffers: two were made for every block).
+        let pool = SamplePool::new(POOL_BLOCKS * CHANNELS);
         let mut last_sound = std::time::Instant::now();
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(if last_sound.elapsed() >= QUIET_AFTER {
@@ -307,13 +315,11 @@ impl Engine {
             let Some(out) = self.output.lock_ok().clone() else {
                 continue;
             };
-            let block = AudioBlock {
-                sample_rate: self.rate.load(Ordering::Relaxed),
-                channels: (0..CHANNELS)
-                    .map(|c| buf.iter().skip(c).step_by(CHANNELS).copied().collect())
-                    .collect(),
-            };
-            let _ = out.send_audio(block, None);
+            let block = AudioBlock::shared(
+                self.rate.load(Ordering::Relaxed),
+                split(&pool, &buf, frames),
+            );
+            let _ = out.send_audio(block, AudioOptions::default());
         }
     }
 
@@ -359,10 +365,18 @@ impl Engine {
         // In line with the site's other receivers of its sources (§A.14).
         rx.attach_mixer(&mixer);
         let lanes: Arc<Mutex<BTreeMap<String, Lane>>> = Arc::default();
+        // Each route's lane lock to the Node, for its status and the Site Manager's.
+        {
+            let lanes = lanes.clone();
+            rx.lanes_from(move |tx| lanes.lock_ok().get(tx).map(Lane::stats));
+        }
         let router = Router::start(
             node,
             rx.clone(),
-            RouterConfig { lossless: true, ..Default::default() },
+            RouterConfig {
+                lossless: true,
+                ..Default::default()
+            },
             move |ev| match ev {
                 RouterEvent::Block(b) => {
                     let mut l = lanes.lock_ok();
@@ -460,6 +474,21 @@ impl Drop for Engine {
     }
 }
 
+/// `frames` interleaved frames of the ring (`buf`) as one buffer per channel, each the
+/// pool's: it goes back to the pool when the output has sent the block.
+fn split(pool: &SamplePool, buf: &[f32], frames: usize) -> Vec<Samples> {
+    (0..CHANNELS)
+        .map(|c| {
+            // (Every sample written.)
+            let mut v = pool.take(frames);
+            for (i, s) in v.iter_mut().enumerate() {
+                *s = buf[i * CHANNELS + c];
+            }
+            pool.share(v)
+        })
+        .collect()
+}
+
 /// The plugin's state as saved in a project: its number, as 4 bytes (little-endian).
 pub fn save_state(slot: u32) -> [u8; 4] {
     slot.to_le_bytes()
@@ -500,6 +529,25 @@ mod tests {
         for n in SLOTS {
             assert_eq!(normalized_to_slot(slot_to_normalized(n)), n);
         }
+    }
+
+    /// The pump's blocks: each channel apart, in buffers of the pool's that come back once
+    /// sent and are used for the next block (none made per block).
+    #[test]
+    fn the_pumps_blocks_use_the_pools_buffers_again() {
+        let pool = SamplePool::new(POOL_BLOCKS * CHANNELS);
+        let buf: Vec<f32> = (0..8).map(|i| i as f32).collect();
+        let block = split(&pool, &buf, 4);
+        assert_eq!(block[0].to_vec(), [0.0, 2.0, 4.0, 6.0]);
+        assert_eq!(block[1].to_vec(), [1.0, 3.0, 5.0, 7.0]);
+        let at: Vec<*const f32> = block.iter().map(|c| c.as_ptr()).collect();
+        drop(block);
+        assert_eq!(pool.spare(), CHANNELS);
+        // A shorter block in the same buffers, every sample its own.
+        let again = split(&pool, &buf[..4], 2);
+        assert!(again.iter().all(|c| at.contains(&c.as_ptr())));
+        assert_eq!(again[0].to_vec(), [0.0, 2.0]);
+        assert_eq!(again[1].to_vec(), [1.0, 3.0]);
     }
 
     /// The audio thread's cost per block (a profile): `cargo test --release -p idn-audio-plugins

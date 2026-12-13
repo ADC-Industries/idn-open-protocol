@@ -90,7 +90,7 @@ pub fn addrs<'a>(port: u16, urls: impl IntoIterator<Item = &'a str>) -> Vec<Stri
             .or_else(|| u.strip_prefix("http://"))
             .unwrap_or(u);
         let authority = rest.split('/').next().unwrap_or_default();
-        let (host, _) = idn_open_protocol::web::split_host(authority);
+        let (host, _) = idn_web::split_host(authority);
         if host.is_empty() {
             continue;
         }
@@ -174,6 +174,9 @@ impl Voice {
                     clients: None,
                 })
             }),
+            // The same every time (one resolver, asked at each handshake: a certificate it
+            // renews counts there), so asked once.
+            tls_changes: Some(idn_nat::door::TlsChanges::new()),
             // One stream both ways (no one-way streams), bytes ahead each way, and the
             // site's idle timeout (`idle_timeout_s`: roaming handsets stay silent longer
             // than the door's own allows; the handsets keep alive at `link_keepalive_ms`).
@@ -288,46 +291,20 @@ impl Voice {
             )
             .await;
         }
-        let credential = auth["credential"].as_str().unwrap_or_default().trim();
-        let who = if credential.starts_with(crate::hub::CREDENTIAL_PREFIX) {
-            match self.hub.handset_by_credential(credential) {
-                Some(h) => self.hub.handset_who(&h),
-                None => {
-                    let why = "not an enrolled handset (revoked, or enrolled again)";
-                    return refuse(&conn, &mut send, why).await;
-                }
-            }
-        } else if let Some(u) = crate::is_site_token(credential)
-            .then(|| self.hub.host.site_token(credential))
-            .flatten()
-        {
-            // A Site Manager site token for Voice (an app's, `app:voice`): that site
-            // user, checked again while the session lasts.
-            crate::hub::Who {
-                site_token: Some(crate::hub::SiteToken(credential.to_owned())),
-                ..crate::http::who_of(&u)
-            }
-        } else {
-            // The site's program (the Site Manager's API key), as its Bearer on the WebSocket.
-            // No cookies or guests over the link.
-            let mut h = axum::http::HeaderMap::new();
-            let user = match axum::http::HeaderValue::from_str(&format!("Bearer {credential}")) {
-                Ok(b) if !credential.is_empty() => {
-                    h.insert(axum::http::header::AUTHORIZATION, b);
-                    self.hub.host.session_user(&h)
-                }
-                _ => None,
-            };
-            match user {
-                // The password's stamp as the WebSocket's login takes it: without it, the
-                // hub's check of changed passwords signs a person out at its next pass.
-                Some(u) => crate::hub::Who {
-                    api: self.hub.host.is_program(&h),
-                    password_stamp: self.hub.host.password_stamp(&u.name),
-                    ..crate::http::who_of(&u)
-                },
-                None => return refuse(&conn, &mut send, "not a credential of this site").await,
-            }
+        let credential = auth["credential"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        // Who it is as the WebSocket takes a Bearer (no cookies or guests over the link),
+        // asked off the runtime (the store, the host's users: a round trip on Postgres).
+        let v = self.clone();
+        let who = tokio::task::spawn_blocking(move || crate::http::identify(&v, &credential))
+            .await
+            .unwrap_or(Err(crate::http::NOT_OURS));
+        let who = match who {
+            Ok((_, who)) => who,
+            Err(why) => return refuse(&conn, &mut send, why).await,
         };
         let resume = auth["resume"]
             .as_str()

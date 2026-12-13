@@ -5,7 +5,7 @@
 //! [`FALL_AFTER`] (the group's need came down, not a moment's dip).
 
 use idn_open_protocol::node::routing::{group_floors, sync_members};
-use idn_open_protocol::trust::Authority;
+use idn_authority::Authority;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 

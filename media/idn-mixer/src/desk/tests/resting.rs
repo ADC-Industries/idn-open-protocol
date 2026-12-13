@@ -86,6 +86,10 @@ fn a_muted_bank_rests_meters_and_comes_back() {
         d.meters.channel_in[5].peak
     );
     let muted_level = peak(&with_mute[0]);
+    // Its strip's lists and delay line as they are at rest: kept when it wakes afresh
+    // (code review: a new strip made, and the old one freed, on the clock thread).
+    let held = |d: &Desk| (d.strips[5].gains.as_ptr(), d.strips[5].delay.buf.as_ptr());
+    let at_rest = held(&d);
     let mut s = d.settings().clone();
     for c in &mut s.channels[4..8] {
         c.mute = false;
@@ -93,10 +97,54 @@ fn a_muted_bank_rests_meters_and_comes_back() {
     d.set(s, false);
     let out = run(&mut d, 50, all);
     assert_eq!(d.resting_banks(), 0);
+    assert!(held(&d) == at_rest, "the strip woke in place");
     assert!(
         peak(&out[0]) > muted_level * 1.5,
         "unmuted heard: {} vs {muted_level}",
         peak(&out[0])
+    );
+}
+
+/// A muted channel that keys another's gate keeps its bank awake (code review): the
+/// music still ducks under the muted voice long after the half second a muted bank
+/// waits before it rests.
+#[test]
+fn a_muted_gate_key_keeps_its_bank_awake() {
+    let music = |b: usize| sine(300.0, 0.3, b * BLOCK);
+    let feed = move |voice: bool| {
+        move |b: usize| {
+            (0..8)
+                .map(|c| match c {
+                    0 => music(b),
+                    4 if voice => sine(1000.0, 0.3, b * BLOCK),
+                    _ => vec![0.0; BLOCK],
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    let mut d = Desk::new(8);
+    let mut s = d.settings().clone();
+    s.channels[0].gate = Gate {
+        on: true,
+        threshold: -30.0,
+        range: 12.0,
+        attack: 1.0,
+        release: 50.0,
+        mode: GateMode::Ducker,
+        key: 5,
+        ..Default::default()
+    };
+    for c in &mut s.channels[4..8] {
+        c.mute = true;
+    }
+    d.set(s, false);
+    let quiet = peak(&run(&mut d, 60, feed(false))[0]);
+    let ducked = peak(&run(&mut d, MUTE_REST as usize + 100, feed(true))[0]);
+    assert!(!d.resting[4], "the key's bank stays awake");
+    let down = to_db(quiet) - to_db(ducked);
+    assert!(
+        (down - 12.0).abs() < 1.0,
+        "still ducked by its range past the mute rest: {down}"
     );
 }
 
@@ -280,4 +328,51 @@ fn a_delay_change_has_no_gap_or_jump() {
     x[0] = 1.0;
     d.run(&mut x, 100);
     assert_eq!(x.iter().position(|v| *v == 1.0), Some(100));
+}
+
+/// A delay line with its room made ahead (at set-up, or mid-run where a setting asks for
+/// it), or restarted, plays exactly what one grown as it goes plays, sample for sample;
+/// with its room made it makes nothing more (code review).
+#[test]
+fn a_delay_with_room_made_ahead_plays_the_same() {
+    use super::super::Delay;
+    // Lengths growing past the ring's first size and back; no two samples alike.
+    let lens = [0usize, 300, 2000, 5000, 100, 4000, 9000, 0, 9000];
+    let play = |d: &mut Delay, reserve_at: Option<usize>| {
+        let mut out = Vec::new();
+        let mut t = 0usize;
+        for (k, &len) in lens.iter().enumerate() {
+            if reserve_at == Some(k) {
+                d.reserve(9000);
+            }
+            for _ in 0..40 {
+                let mut x: Vec<f32> = (t..t + 128)
+                    .map(|i| (i as f32 * 0.37).sin() + i as f32 * 1e-4)
+                    .collect();
+                t += 128;
+                d.run(&mut x, len);
+                out.extend_from_slice(&x);
+            }
+        }
+        out
+    };
+    let same = |a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len());
+        let at = a
+            .iter()
+            .zip(b)
+            .position(|(x, y)| x.to_bits() != y.to_bits());
+        assert_eq!(at, None, "the first sample that differs");
+    };
+    let grown = play(&mut Delay::default(), None);
+    same(&grown, &play(&mut Delay::with_room(9000), None));
+    same(&grown, &play(&mut Delay::default(), Some(3)));
+    same(&grown, &play(&mut Delay::with_room(0), Some(6)));
+    // Restarted: as a new one, in the same ring.
+    let mut d = Delay::with_room(9000);
+    play(&mut d, None);
+    let ring = (d.buf.as_ptr(), d.buf.len());
+    d.restart();
+    same(&grown, &play(&mut d, None));
+    assert!((d.buf.as_ptr(), d.buf.len()) == ring, "nothing made");
 }

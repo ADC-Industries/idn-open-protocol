@@ -25,7 +25,18 @@ pub struct AudioReceiver {
     /// The mixer its lanes play on, when the program says (its need reported, the
     /// floor applied by the router).
     mixer: Mutex<Option<std::sync::Weak<crate::audio::Mixer>>>,
+    /// Each transmitter's lane figures, when the program says ([`lanes_from`]): its
+    /// routes' lock goes to the Node with their states.
+    ///
+    /// [`lanes_from`]: Self::lanes_from
+    lanes: Mutex<Option<LanesOf>>,
 }
+
+/// A transmitter's lane figures (`HOST (name)` → its lane's [`LaneStats`], `None` while
+/// it has none).
+///
+/// [`LaneStats`]: crate::audio::LaneStats
+type LanesOf = Box<dyn Fn(&str) -> Option<crate::audio::LaneStats> + Send + Sync>;
 
 impl std::fmt::Debug for AudioReceiver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -128,7 +139,33 @@ impl AudioReceiver {
             latency,
             floor,
             mixer: Mutex::new(None),
+            lanes: Mutex::new(None),
         })
+    }
+
+    /// Where its [`Router`](super::Router) finds each transmitter's lane figures: each
+    /// route's lock (passing through or the drift corrected, [`LaneLock`]) and its lane's
+    /// cost ([`LaneCost`]) then go to the Node with its state, for the Node's and the Site
+    /// Manager's pages. `f` is called on the router's thread at most every 250 ms per
+    /// transmitter: it must not block long.
+    ///
+    /// [`LaneLock`]: crate::audio::LaneLock
+    /// [`LaneCost`]: crate::audio::LaneCost
+    pub fn lanes_from(
+        &self,
+        f: impl Fn(&str) -> Option<crate::audio::LaneStats> + Send + Sync + 'static,
+    ) {
+        *self.lanes.lock_ok() = Some(Box::new(f));
+    }
+
+    /// Transmitter `tx`'s lane lock and cost, when the program said where its lanes are.
+    pub(super) fn lane_of(
+        &self,
+        tx: &str,
+    ) -> Option<(crate::audio::LaneLock, crate::audio::LaneCost)> {
+        let lanes = self.lanes.lock_ok();
+        let f = lanes.as_ref()?;
+        f(tx).map(|st| (st.lock_state(), st.cost))
     }
 
     /// The mixer this receiver's lanes play on (roadmap R.30): its router then tells the
@@ -205,16 +242,19 @@ impl AudioReceiver {
     /// Tells the Node how each routed channel is doing (shown in the Site Manager).
     pub fn report(&self, states: &[(u16, RouteState)]) {
         let states: Vec<_> = states.iter().map(|&(ch, st)| (ch, st, false, "")).collect();
-        self.report_need(&states, None);
+        self.report_need(&states, None, &BTreeMap::new());
     }
 
     /// [`report`](Self::report) with what its adapting lanes need (§A.14) and which routes
     /// have a signal arriving (§A.15).
-    /// Each state with the transport its sound came by (§A.16; `""`: none yet).
+    /// Each state with the transport its sound came by (§A.16; `""`: none yet), and the
+    /// lock and cost of the channels whose lane is known ([`with_lock`](super::with_lock),
+    /// [`with_cost`](super::with_cost)).
     pub(super) fn report_need(
         &self,
         states: &[(u16, RouteState, bool, &'static str)],
         need_ms: Option<u32>,
+        locks: &BTreeMap<u16, (crate::audio::LaneLock, crate::audio::LaneCost)>,
     ) {
         let mut e = Element::new("route_state").with_attr("receiver", &self.name);
         if let Some(n) = need_ms {
@@ -229,6 +269,9 @@ impl AudioReceiver {
             }
             if !via.is_empty() {
                 c = c.with_attr("via", via);
+            }
+            if let Some((l, cost)) = locks.get(ch) {
+                c = super::with_cost(super::with_lock(c, l), cost);
             }
             e = e.with_child(c);
         }

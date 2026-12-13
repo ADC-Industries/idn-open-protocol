@@ -54,7 +54,7 @@ pub(super) fn listen(mut args: idn_open_protocol::cli::Args) {
     );
     // Listeners dropped (§N.41): a typed event to the Site Manager's log through the
     // Node, once a minute at most per channel.
-    let log = idn_open_protocol::web::problems::LogForward::default();
+    let log = idn_web::problems::LogForward::default();
     if let Some(n) = &node {
         log.to_node(n.clone());
     }
@@ -65,7 +65,7 @@ pub(super) fn listen(mut args: idn_open_protocol::cli::Args) {
         let (drops, now) = v.drops_since(seen);
         seen = now;
         for d in drops {
-            log.offer(&idn_open_protocol::web::problems::event(
+            log.offer(&idn_web::problems::event(
                 "listener_dropped",
                 "info",
                 &format!("a listener of {} dropped ({})", d.channel, d.why),

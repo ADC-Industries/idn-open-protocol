@@ -239,8 +239,8 @@ pub fn command_from_template(
 /// stopping the service ends its whole control group. Without systemd (a container) the
 /// command is started itself. (An unprivileged Node's command is in the service's group: the
 /// carrier's command hands the install to something outside it, see idn-node.md §N.12.)
-/// The child started (`systemd-run` itself in the unit's case, which ends once the unit
-/// started), for the caller to wait on.
+/// The child started (`systemd-run` in the unit's case, which ends when the unit ends,
+/// with its exit status: [`in_unit`]), for the caller to wait on.
 pub fn spawn_detached(
     state: &Path,
     program: &str,
@@ -264,17 +264,16 @@ pub fn spawn_detached(
     let systemd = std::path::Path::new("/run/systemd/system").is_dir();
     let unit = cfg!(target_os = "linux") && service && as_root && systemd;
     let mut c = if unit {
-        let mut c = Command::new("systemd-run");
-        c.arg("--collect")
-            .arg(format!(
-                "--unit=idn-carrier-update-{}-{}-{}",
+        in_unit(
+            &format!(
+                "idn-carrier-update-{}-{}-{}",
                 std::process::id(),
                 idn_common::epoch::secs(),
                 UNITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ))
-            .arg(program)
-            .args(args);
-        c
+            ),
+            program,
+            args,
+        )
     } else {
         let mut c = Command::new(program);
         c.args(args);
@@ -305,6 +304,25 @@ pub fn spawn_detached(
     let started = if unit { "systemd-run" } else { program };
     c.spawn()
         .map_err(|e| io::Error::new(e.kind(), format!("starting {started}: {e}")))
+}
+
+/// `program` with `args` run as the service unit `name`, through a `systemd-run` that
+/// waits for it (`--wait`: its exit status the unit's) and hands it its own output
+/// (`--pipe`: `carrier.log`), itself in the scope `name` (`--scope`: out of the Node's
+/// control group, so stopping the service, as an install may, doesn't end the wait and
+/// read as the install failing). Without them `systemd-run` ended once the unit started:
+/// a failing install was never noticed, and its output went to the journal (bug run
+/// 2026-12).
+fn in_unit(name: &str, program: &str, args: &[String]) -> Command {
+    let mut c = Command::new("systemd-run");
+    c.args(["--scope", "--quiet", "--collect"])
+        .arg(format!("--unit={name}"))
+        .arg("systemd-run")
+        .args(["--wait", "--pipe", "--collect"])
+        .arg(format!("--unit={name}"))
+        .arg(program)
+        .args(args);
+    c
 }
 
 // ---- What is being installed, and how it went.
@@ -498,6 +516,16 @@ fn keep(state: &Path, version: &str, package: &Path, proof: &Value) -> io::Resul
     let name = package
         .file_name()
         .ok_or_else(|| bad("the package has no file name"))?;
+    // Never the record's own name: the record was written over the package, and the
+    // install handed the record (bug run 2026-12).
+    let name = if name
+        .to_str()
+        .is_some_and(|n| n.eq_ignore_ascii_case("release.json"))
+    {
+        std::ffi::OsStr::new("package")
+    } else {
+        name
+    };
     let to = to_dir.join(name);
     let was = load(&to_dir.join("release.json")).unwrap_or_default();
     if package != to {
@@ -732,6 +760,34 @@ mod tests {
     use super::*;
     use idn_common::testing::TempDir;
 
+    /// An install in a unit of its own is waited for, its exit status and output its own,
+    /// the wait out of the Node's control group (bug run 2026-12).
+    #[test]
+    fn an_install_in_a_unit_is_waited_for_with_its_output() {
+        let c = in_unit("idn-carrier-update-1-2-3", "/opt/app/install", &["a b".into()]);
+        assert_eq!(c.get_program(), "systemd-run");
+        let args: Vec<String> = c
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--unit=idn-carrier-update-1-2-3",
+                "systemd-run",
+                "--wait",
+                "--pipe",
+                "--collect",
+                "--unit=idn-carrier-update-1-2-3",
+                "/opt/app/install",
+                "a b",
+            ]
+        );
+    }
+
     #[test]
     fn where_an_update_is_and_how_an_install_went() {
         let state = TempDir::new("update");
@@ -788,6 +844,20 @@ mod tests {
         install_failed(&state, "4.0.0", "no such program").unwrap();
         let p = from_files(&state).unwrap();
         assert_eq!((p.state.as_str(), p.error.as_str()), ("failed", "no such program"));
+    }
+
+    /// A package named as the kept record (`release.json`) is kept under another name:
+    /// the install gets the package, not the record written over it.
+    #[test]
+    fn a_package_named_as_the_record_is_kept_apart_from_it() {
+        let state = TempDir::new("update-record-name");
+        let pkg = state.join("release.json");
+        std::fs::write(&pkg, b"the package").unwrap();
+        let at = begin_install(&state, "1.0.0", &pkg, &Value::Null, "app 0.9", false).unwrap();
+        assert_eq!(std::fs::read(&at).unwrap(), b"the package");
+        let record = at.with_file_name("release.json");
+        assert_ne!(at, record);
+        assert_eq!(load(&record).unwrap()["version"], "1.0.0");
     }
 
     /// The installed version offered again and not going in: its kept package (the one

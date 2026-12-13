@@ -3,8 +3,9 @@
 
 use super::*;
 
-/// The preview output: its picture as last sent and which input picture it was, and the
-/// inputs whose sound it carries.
+/// The preview output: the planes last sent (the input's picture's own, shared with it)
+/// and which input picture they are, so the picture is looked up once per new one;
+/// and the inputs whose sound it carries.
 #[derive(Default)]
 #[allow(clippy::type_complexity)]
 pub(super) struct PreviewOut {
@@ -26,18 +27,25 @@ impl PreviewOut {
         sound: Option<u32>,
     ) {
         let (w, h) = (sh.cfg.width, sh.cfg.height);
-        // Converted once per new picture of the preview input, sent again as it is
-        // until the next (a copy of the whole picture every frame before: a still
-        // source's, or a 30p camera's every other frame at 60p).
+        // Taken once per new picture of the preview input, sent again as it is until the
+        // next (a copy of the whole picture every frame before: a still source's, or a 30p
+        // camera's every other frame at 60p).
         let seq = s
             .preview
             .and_then(|i| inputs.get(&i))
-            .map(|slot| slot.seq.load(Ordering::Relaxed));
+            .map(|slot| slot.pics.seq.load(Ordering::Relaxed));
         let key = (s.preview, seq, w, h);
         let planes = match &self.sent {
             Some((k, p)) if *k == key => p.clone(),
             _ => {
-                let p = Arc::new((*pic(s.preview)).clone().into_planes());
+                // The picture's own planes, shared; else copied once, straight into
+                // the planes.
+                let f = pic(s.preview);
+                let p = f.planes_shared(None).unwrap_or_else(|| {
+                    f.planes_copied(None)
+                        .map(Arc::new)
+                        .unwrap_or_else(|| (*f).clone().into_shared_planes())
+                });
                 self.sent = Some((key, p.clone()));
                 p
             }
@@ -46,39 +54,42 @@ impl PreviewOut {
         let want: Vec<(u32, u32)> = sound
             .filter(|_| po.receivers() > 0)
             .and_then(|i| Some((i, inputs.get(&i)?)))
-            .map(|(i, slot)| {
-                (
-                    i,
-                    SOUND_BUFFER_MS + slot.audio_offset_ms.load(Ordering::Relaxed),
-                )
-            })
+            .map(|(i, slot)| (i, sound_latency_ms(slot)))
             .into_iter()
             .collect();
         follow(
-            &sh.preview_mixer,
+            &sh.sound.preview_mixer,
             inputs,
-            |sl| &sl.preview_lane,
+            |sl| &sl.sound.preview_lane,
             want,
             &mut self.from,
         );
         let mut frame = planar(planes, w, h);
         if !self.from.is_empty() {
             let mut buf = vec![0f32; n * 2];
-            sh.preview_mixer.fill(&mut buf);
-            frame.audio = Some(AudioBlock {
-                sample_rate: rate(),
-                channels: (0..2)
+            sh.sound.preview_mixer.fill(&mut buf);
+            frame.audio = Some(AudioBlock::new(
+                sh.rate(),
+                (0..2)
                     .map(|c| buf.iter().skip(c).step_by(2).copied().collect())
                     .collect(),
-            });
+            ));
         }
         let _ = po.send_planes(frame);
     }
 }
 
+impl MixState {
+    /// The scene a mix's multiview tile shows (§S.11): its program bus's, or for a mix
+    /// that follows the program (its own buses are not set) the program's.
+    pub(super) fn tile_bus(&self, program: Option<u32>) -> Option<u32> {
+        if self.follow { program } else { self.program }
+    }
+}
+
 /// Whether the multiview is drawn: sent, or looked at through the API lately.
 pub(super) fn multiview_wanted(sh: &Shared) -> bool {
-    sh.multiview_out.lock_ok().is_some() || Instant::now() < *sh.multiview_wanted.lock_ok()
+    sh.mv.multiview_out.lock_ok().is_some() || Instant::now() < *sh.mv.multiview_wanted.lock_ok()
 }
 
 /// The multiview's layout now (§S.7): the one set, else the default for these inputs
@@ -87,7 +98,7 @@ pub(super) fn layout_of(
     sh: &Shared,
     inputs: &BTreeMap<u32, Arc<Slot>>,
 ) -> Vec<crate::multiview::TileSpec> {
-    if let Some(l) = sh.multiview_layout.lock_ok().as_ref() {
+    if let Some(l) = sh.mv.multiview_layout.lock_ok().as_ref() {
         return l.clone();
     }
     let ids: Vec<(u32, bool)> = inputs
@@ -100,15 +111,15 @@ pub(super) fn layout_of(
 /// An input's newest picture shrunk to `size` (stretched: a scene's layer places it), for
 /// the multiview's scene tiles; made once per new picture and size.
 fn small_of(slot: &Slot, size: (usize, usize)) -> Option<Arc<Frame>> {
-    let seq = slot.seq.load(Ordering::Relaxed);
-    let mut t = slot.tile_small.lock_ok();
+    let seq = slot.pics.seq.load(Ordering::Relaxed);
+    let mut t = slot.pics.tile_small.lock_ok();
     if let Some((s, z, f)) = t.as_ref()
         && *s == seq
         && *z == size
     {
         return Some(f.clone());
     }
-    let raw = slot.latest.lock_ok().clone()?;
+    let raw = slot.pics.latest.lock_ok().clone()?;
     let f = if (raw.width, raw.height) == size && !raw.deferred() {
         raw
     } else {
@@ -121,11 +132,11 @@ fn small_of(slot: &Slot, size: (usize, usize)) -> Option<Arc<Frame>> {
 /// An input's newest picture fitted to a multiview tile of `size` (over black where it is
 /// transparent), once per new picture and size.
 fn input_tile(slot: &Slot, size: (usize, usize)) -> Option<Arc<Frame>> {
-    let seq = slot.seq.load(Ordering::Relaxed);
-    let mut c = slot.tile.lock_ok();
+    let seq = slot.pics.seq.load(Ordering::Relaxed);
+    let mut c = slot.pics.tile.lock_ok();
     match c.as_ref() {
         Some((q, z, f)) if *q == seq && *z == size => Some(f.clone()),
-        _ => slot.latest.lock_ok().clone().map(|raw| {
+        _ => slot.pics.latest.lock_ok().clone().map(|raw| {
             let f = Arc::new(over_black(raw.fitted(size.0, size.1)));
             *c = Some((seq, size, f.clone()));
             f
@@ -149,7 +160,7 @@ fn scene_tile(
         && !scenes.contains_key(&src)
         && inputs
             .get(&id)
-            .is_some_and(|sl| sl.filters.lock_ok().is_none())
+            .is_some_and(|sl| sl.pics.filters.lock_ok().is_none())
     {
         return inputs.get(&src).and_then(|sl| input_tile(sl, size));
     }
@@ -185,31 +196,29 @@ fn scene_small(
 pub(super) fn multiview_frame(
     sh: &Shared,
     job: &MultiviewJob,
-    out: &Frame,
+    out: Arc<Frame>,
     pic: &dyn Fn(Option<u32>) -> Arc<Frame>,
     mv_preview: &mut Option<PreviewTile>,
 ) {
     use crate::multiview::{Drawn, Tally, TileKind, picture_size};
-    let (s, inputs, scenes) = (&job.state, &job.inputs, &job.scenes);
+    let (s, inputs, scenes) = (&job.state, &job.inputs, &*job.scenes);
     let label = |id: Option<u32>| {
         id.and_then(|i| inputs.get(&i))
             .map(|x| x.label.lock_ok().clone())
             .unwrap_or_default()
     };
-    // Tally: what is on air (through scenes too) and what preview shows.
-    let on_air = on_air(s, inputs, scenes);
-    let mut on_preview = shown_through(s.preview, inputs, scenes);
-    on_preview.extend(s.preview);
+    // Tally: what is on air (through scenes too) and what preview shows, as the frame
+    // clock's tally has them.
     let tally_of = |id: u32| {
-        if on_air.contains(&id) {
+        if job.usage.on_air.contains(&id) {
             Tally::Program
-        } else if on_preview.contains(&id) {
+        } else if job.usage.on_preview.contains(&id) {
             Tally::Preview
         } else {
             Tally::Off
         }
     };
-    let program = Arc::new(out.clone());
+    let program = out;
     let mut n = 0;
     let mut drawn = Vec::with_capacity(job.layout.len());
     for t in &job.layout {
@@ -227,12 +236,12 @@ pub(super) fn multiview_frame(
                 // times a second, then scaled again).
                 let p = match s.preview.and_then(|i| inputs.get(&i).map(|sl| (i, sl))) {
                     Some((id, slot)) => {
-                        let seq = slot.seq.load(Ordering::Relaxed);
+                        let seq = slot.pics.seq.load(Ordering::Relaxed);
                         match &*mv_preview {
                             Some((i, q, z, f)) if (*i, *q, *z) == (id, seq, size) => {
                                 Some(f.clone())
                             }
-                            _ => slot.latest.lock_ok().clone().map(|raw| {
+                            _ => slot.pics.latest.lock_ok().clone().map(|raw| {
                                 let f = Arc::new(over_black(raw.fitted(size.0, size.1)));
                                 *mv_preview = Some((id, seq, size, f.clone()));
                                 f
@@ -261,7 +270,7 @@ pub(super) fn multiview_frame(
             TileKind::Mix(id) => {
                 let m = s.mixes.get(&id);
                 let p = m
-                    .and_then(|m| m.program)
+                    .and_then(|m| m.tile_bus(s.program))
                     .and_then(|bus| scene_tile(bus, size, scenes, inputs));
                 (
                     p,
@@ -278,14 +287,24 @@ pub(super) fn multiview_frame(
         });
     }
     let mv = crate::multiview::render(&drawn);
-    let output = sh.multiview_out.lock_ok().clone();
+    let output = sh.mv.multiview_out.lock_ok().clone();
     if let Some(o) = output {
+        // (Its planes shared with the picture kept for the API's JPEG, not copied.)
         let _ = o.send_planes(planar(
-            Arc::new(mv.clone().into_planes()),
+            mv.clone().into_shared_planes(),
             crate::multiview::WIDTH,
             crate::multiview::HEIGHT,
         ));
     }
-    let mut m = sh.multiview.lock_ok();
+    let mut m = sh.mv.multiview.lock_ok();
     *m = (m.0 + 1, Some(Arc::new(mv)));
+}
+
+/// Whether a virtual shot's own picture is needed whole, every frame: where the CPU takes
+/// it (a drawn scene, a stinger or pattern, a mix, an ISO, a delay, the preview output),
+/// rather than only the GPU's bus (which crops the camera itself, through a scene that
+/// passes it through) and the multiview. From the last frame's usage ([`Usage::whole`]),
+/// its own ISO as it is now.
+pub(super) fn wanted_whole(sh: &Shared, slot: &Slot) -> bool {
+    !slot.rec.iso.lock_ok().is_empty() || sh.clock.usage.lock_ok().whole.contains(&slot.id)
 }

@@ -146,19 +146,30 @@ pub(super) fn online_now(a: &Authority) -> std::collections::BTreeMap<String, (S
 }
 
 /// A device that connected or lost its connection since `was`: `device_online` /
-/// `device_offline` on the push channel (not the log: the machines' Nodes and the
-/// roll-up's `offline` say it there).
+/// `device_offline` on the push channel (not the log: the link and the trust connection's
+/// `online` / `offline` say it there). Each named as the machine list names it
+/// (`crate::machines::name_now`: its Node's report, else `record_name`, its link record's,
+/// else as enrolled), not by the name it was enrolled by (lab round 2026-12).
 pub(super) fn online_events(
     a: &Authority,
     ev: &crate::journal::Journal,
     was: &mut std::collections::BTreeMap<String, (String, bool)>,
+    record_name: impl Fn(&str) -> Option<String>,
 ) {
-    use idn_open_protocol::web::problems::event;
+    use idn_web::problems::event;
     let now = online_now(a);
-    for (fp, (name, on)) in &now {
+    for (fp, (enrolled, on)) in &now {
         let before = was.get(fp).map(|(_, o)| *o);
         // (A device that just joined is told by `device_joined`; it comes online after.)
         if before.is_some_and(|b| b != *on) || (before.is_none() && *on) {
+            let reported = a
+                .node_reports()
+                .into_iter()
+                .find(|r| &r.fingerprint == fp)
+                .and_then(|r| r.report.attr("name").map(str::to_owned));
+            let record = record_name(fp);
+            let name =
+                crate::machines::name_now(reported.as_deref(), record.as_deref(), enrolled);
             let (name_ev, text) = if *on {
                 ("device_online", format!("{name} is connected"))
             } else {
@@ -183,7 +194,7 @@ pub(super) fn typed_event(
     p: Option<&crate::SiteManagerPanel>,
     e: &AuthorityEvent,
 ) {
-    use idn_open_protocol::web::problems::event;
+    use idn_web::problems::event;
     use serde_json::json;
     match e {
         AuthorityEvent::JoinRequested(r) => ev.put(event(
@@ -351,12 +362,7 @@ pub(super) fn event_line(e: AuthorityEvent) -> String {
             product,
             version,
         } => format!("{fingerprint} ({product} {version}) asked for its newest release"),
-        AuthorityEvent::Approved(d) => format!(
-            "approved {:?} {}{}",
-            d.name,
-            d.fingerprint,
-            if d.admin { " (admin)" } else { "" }
-        ),
+        AuthorityEvent::Approved(d) => format!("approved {:?} {}", d.name, d.fingerprint),
         AuthorityEvent::Denied { name, fingerprint } => format!("denied {name:?} {fingerprint}"),
         AuthorityEvent::Revoked(d) => format!("revoked {:?} {}", d.name, d.fingerprint),
         AuthorityEvent::Withdrawn { name, fingerprint } => format!(
@@ -386,5 +392,178 @@ pub(super) fn event_line(e: AuthorityEvent) -> String {
         AuthorityEvent::Refused { name, fingerprint } => format!(
             "refused {name:?} (denied or revoked fingerprint {fingerprint}; \"clear {fingerprint}\" to allow it again)"
         ),
+    }
+}
+
+/// The events thread's parts: the authority's events, as they happen (looked at each
+/// second for the stop); and the devices' comings and goings, and their reports kept.
+pub(super) struct EventsThread {
+    pub(super) a: Authority,
+    pub(super) stop: Arc<AtomicBool>,
+    /// Its lines (also into the API's log).
+    pub(super) say: Arc<dyn Fn(String) + Send + Sync>,
+    pub(super) api: Option<Arc<crate::SiteManagerPanel>>,
+    /// The site's one event log.
+    pub(super) journal: crate::journal::Journal,
+    /// Each machine's last report.
+    pub(super) seen: Arc<crate::host_api::LastSeen>,
+    /// The link component's Site Manager side and its runtime, when it runs.
+    pub(super) link_sm: Option<crate::link::server::WeakSiteManager>,
+    pub(super) link_rt: Option<tokio::runtime::Handle>,
+    /// The Site Manager's folder (the store's copy told of the CA's lists changing).
+    pub(super) dir: PathBuf,
+    /// The site's store (what the command line leaves there for a Site Manager running
+    /// without its panel, [`super::CommandLineFollow`]).
+    pub(super) store: idn_store::Store,
+}
+
+impl EventsThread {
+    /// Started on a thread of its own (`idn-site-events`), until `stop` is set.
+    pub(super) fn spawn(self) -> io::Result<std::thread::JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name("idn-site-events".into())
+            .spawn(move || self.run())
+    }
+
+    fn run(self) {
+        let EventsThread {
+            a,
+            stop,
+            say,
+            api,
+            journal: ev,
+            seen,
+            link_sm,
+            link_rt,
+            dir,
+            store,
+        } = self;
+        // Without the panel (`--no-panel`, or it didn't start), what the command line
+        // leaves while it runs is followed here, every 5 s (the panel's own look does it
+        // otherwise; bug run 2026-12b B2).
+        let mut follow = super::CommandLineFollow::default();
+        let mut followed = std::time::Instant::now();
+        let mut online = online_now(&a);
+        // Machines that typed a join code, until their join is told (its method).
+        let mut by_code = std::collections::BTreeSet::new();
+        // The site's options' version as last sent: on a change (from the API, the
+        // console or a host) every machine is sent its settings again, each the way
+        // it is connected (one push, §SM.5.3: they carry unattended remote support,
+        // and over the link the options, which a machine with no trust connection
+        // checks tokens with; idn-link.md §L.4.8).
+        let mut options_v = a.options().version;
+        // The Nodes reporting on their trust connection as last looked at, and the names
+        // they gave.
+        let mut reporting = std::collections::BTreeSet::new();
+        let mut names = std::collections::BTreeMap::<String, String>::new();
+        while !stop.load(Ordering::Relaxed) {
+            let e = a.recv(Duration::from_secs(1));
+            let reports = a.node_reports();
+            seen.note(&reports);
+            // Each reporting Node's name as it says it now.
+            let reported_names: std::collections::BTreeMap<String, String> = reports
+                .iter()
+                .filter_map(|r| Some((r.fingerprint.clone(), r.report.attr("name")?.to_owned())))
+                .collect();
+            let now: std::collections::BTreeSet<String> =
+                reports.into_iter().map(|r| r.fingerprint).collect();
+            if let (Some(sm), Some(rt)) = (link_sm.as_ref().and_then(|w| w.upgrade()), &link_rt) {
+                let v = a.options().version;
+                if v != options_v {
+                    options_v = v;
+                    let sm = sm.clone();
+                    rt.spawn(async move { sm.push_site_settings().await });
+                }
+                // A Node that started reporting on the LAN: its settings there (one
+                // on the link gets them at its hello).
+                for fp in now.difference(&reporting) {
+                    let (sm, fp) = (sm.clone(), fp.clone());
+                    rt.spawn(async move { sm.push_machine_settings(&fp).await });
+                }
+                // A machine renamed on its panel: its link record follows (looked at when
+                // the name it reports changes; `follow_name`), so it keeps one name once
+                // it stops reporting too.
+                for (fp, name) in &reported_names {
+                    if names.get(fp) != Some(name) {
+                        sm.follow_name(fp, name);
+                    }
+                }
+            }
+            reporting = now;
+            names = reported_names;
+            if api.is_none() && followed.elapsed() >= Duration::from_secs(5) {
+                followed = std::time::Instant::now();
+                follow.look(&a, &dir, &store);
+            }
+            // Relayed pairings past their life: their relays told, the host too.
+            a.expire_key_requests();
+            // Keys made for pairings taken back as they were sent: nobody holds
+            // them, so they go (bug run 2026-11-24).
+            for key in a.take_unclaimed_keys() {
+                if let Some(p) = &api {
+                    let r = p.state.api_key_revoke(&serde_json::json!({"id": key}));
+                    p.state.users.audit_store().write(
+                        "site",
+                        "",
+                        "",
+                        "key_request/unclaimed",
+                        &serde_json::json!({"key": key}),
+                        r.as_ref().err().map(String::as_str),
+                    );
+                    say(format!(
+                        "API key {key} revoked: its pairing was taken back as it was approved"
+                    ));
+                }
+            }
+            let link = link_sm.as_ref().and_then(|w| w.upgrade());
+            online_events(&a, &ev, &mut online, |fp| {
+                link.as_ref().and_then(|sm| sm.machine_now(fp)).map(|m| m.name)
+            });
+            if let Some(e) = e {
+                // A machine asking for its newest release: answered (§N.42).
+                if let AuthorityEvent::UpdateCheck {
+                    fingerprint,
+                    product,
+                    ..
+                } = &e
+                {
+                    if let Some(p) = &api {
+                        p.state.answer_update_check(fingerprint, product);
+                    }
+                    continue;
+                }
+                // A named API key's use: its `last_used`, not a log line.
+                if let AuthorityEvent::KeyUsed { key, machine } = &e {
+                    if let Some(p) = &api {
+                        p.state.key_used(key, machine);
+                    }
+                    continue;
+                }
+                if let Some(p) = &api {
+                    code_audit(p, &e);
+                }
+                // Every join gives the machine its record (§SM.4.5), so it may
+                // also open the link; a revoke here marks it (the CRL is shared).
+                machine_record(
+                    &a,
+                    &e,
+                    link_sm.as_ref().and_then(|w| w.upgrade()).as_ref(),
+                    api.as_deref(),
+                    &mut by_code,
+                );
+                // The site CA's lists changed (a join, a revoke, a leave from any
+                // side): sent to the store's copy of the folder at once.
+                if matches!(
+                    e,
+                    AuthorityEvent::Approved(_)
+                        | AuthorityEvent::Revoked(_)
+                        | AuthorityEvent::Left { .. }
+                ) {
+                    crate::files::changed(&dir);
+                }
+                typed_event(&ev, api.as_deref(), &e);
+                say(event_line(e));
+            }
+        }
     }
 }

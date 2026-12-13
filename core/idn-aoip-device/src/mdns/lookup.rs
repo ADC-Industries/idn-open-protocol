@@ -1,4 +1,7 @@
-//! Lookups: an instance resolved, many at once, a multicast group's holder (§2.6).
+//! Lookups: an instance resolved, many at once, a multicast group's holder (§2.6), and
+//! the browser's query with known answers. The queries, the socket asked from and the
+//! reading of an answer are the core's lookup engine's (`engine::Ask::DEVICE`,
+//! `engine::Pick::DEVICE`); the asking loops (three tries, their waits) are the device's.
 
 use super::*;
 
@@ -9,38 +12,14 @@ pub struct Resolved {
     pub txt: Vec<String>,
 }
 
-/// The records of a response that answer `instance` (its SRV, TXT and the target's A).
+/// The records of a response that answer `instance` (its SRV, TXT and the target's A):
+/// the lookup engine's reading, as `Pick::DEVICE` says (goodbyes passed over, the last
+/// record taken, the sender's address `from` when no address record came).
 pub fn resolved_from(m: &dns::Message, instance: &Name, from: Ipv4Addr) -> Option<Resolved> {
-    let mut srv = None;
-    let mut txt = None;
-    for r in &m.records {
-        if !dns::name_eq(&r.name, instance) || r.ttl == 0 {
-            continue;
-        }
-        match &r.data {
-            RData::Srv { port, target, .. } => srv = Some((*port, target.clone())),
-            RData::Txt(t) => {
-                txt = Some(
-                    t.iter()
-                        .map(|b| String::from_utf8_lossy(b).into_owned())
-                        .collect(),
-                )
-            }
-            _ => {}
-        }
-    }
-    let (port, target) = srv?;
-    let ip = m
-        .records
-        .iter()
-        .find_map(|r| match r.data {
-            RData::A(a) if dns::name_eq(&r.name, &target) => Some(a),
-            _ => None,
-        })
-        .unwrap_or(from);
+    let l = engine::locate(m, instance, from, &engine::Pick::DEVICE)?;
     Some(Resolved {
-        addr: SocketAddr::from((ip, port)),
-        txt: txt.unwrap_or_default(),
+        addr: SocketAddr::from((l.ip, l.port)),
+        txt: l.txt,
     })
 }
 
@@ -50,17 +29,11 @@ pub fn resolve(ip: Ipv4Addr, instance: &str, kind: &str, timeout: Duration) -> O
     let mut name = vec![instance.to_owned()];
     name.extend(type_name(kind));
     // The query out on the interface (bound to its address, multicast through it).
-    let s = {
-        use socket2::{Domain, Protocol, Socket, Type};
-        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
-        s.set_multicast_if_v4(&ip).ok()?;
-        s.bind(&SocketAddr::from((ip, 0)).into()).ok()?;
-        UdpSocket::from(s)
-    };
-    let q = dns::encode_query(
-        0,
+    let s = engine::asking_socket(ip, &engine::Ask::DEVICE).ok()?;
+    let q = engine::query_datagram(
         &[(name.clone(), dns::TYPE_SRV), (name.clone(), dns::TYPE_TXT)],
-        true,
+        &[],
+        engine::Ask::DEVICE.unicast,
     );
     let until = std::time::Instant::now() + timeout;
     let mut buf = vec![0u8; 9000];
@@ -85,7 +58,7 @@ pub fn resolve(ip: Ipv4Addr, instance: &str, kind: &str, timeout: Duration) -> O
 /// Looks up many instances at once (`(instance, kind)`), within `timeout`: their questions
 /// sent together (five instances a packet), asked again up to three times for those not
 /// yet answered, every answer heard taken. A receiver with 64 subscriptions looked them
-/// up one after another, 0.6 s each, so a new one waited most of a minute (lab 528(b)).
+/// up one after another, 0.6 s each, so a new one waited most of a minute (a lab check).
 pub fn resolve_many(
     ip: Ipv4Addr,
     wanted: &[(String, String)],
@@ -103,15 +76,8 @@ pub fn resolve_many(
             n
         })
         .collect();
-    let s = match (|| -> io::Result<UdpSocket> {
-        use socket2::{Domain, Protocol, Socket, Type};
-        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-        s.set_multicast_if_v4(&ip)?;
-        s.bind(&SocketAddr::from((ip, 0)).into())?;
-        Ok(UdpSocket::from(s))
-    })() {
-        Ok(s) => s,
-        Err(_) => return out,
+    let Ok(s) = engine::asking_socket(ip, &engine::Ask::DEVICE) else {
+        return out;
     };
     let until = std::time::Instant::now() + timeout;
     let mut buf = vec![0u8; 9000];
@@ -120,17 +86,18 @@ pub fn resolve_many(
         if open.is_empty() {
             break;
         }
-        for chunk in open.chunks(5) {
-            let qs: Vec<(Name, u16)> = chunk
-                .iter()
-                .flat_map(|&i| {
-                    [
-                        (names[i].clone(), dns::TYPE_SRV),
-                        (names[i].clone(), dns::TYPE_TXT),
-                    ]
-                })
-                .collect();
-            send(&s, &dns::encode_query(0, &qs, true), None);
+        // Five instances a datagram (`Ask::DEVICE`: ten questions).
+        let qs: Vec<(Name, u16)> = open
+            .iter()
+            .flat_map(|&i| {
+                [
+                    (names[i].clone(), dns::TYPE_SRV),
+                    (names[i].clone(), dns::TYPE_TXT),
+                ]
+            })
+            .collect();
+        for q in engine::query_datagrams(&qs, &engine::Ask::DEVICE) {
+            send(&s, &q, None);
         }
         let round_end = std::time::Instant::now() + timeout / 3;
         let end = if round == 2 {
@@ -198,31 +165,22 @@ pub fn origin() -> String {
         .clone()
 }
 
-/// The answer to a question for a group this device holds, with its marker.
-pub(crate) fn answer_reservation(q: &dns::Message, held: &[Ipv4Addr]) -> Option<(Vec<u8>, bool)> {
-    if q.is_response() || held.is_empty() {
-        return None;
-    }
-    let mut answers = Vec::new();
-    let mut unicast = false;
-    for (name, qtype, qclass) in &q.questions {
-        for g in held {
-            if dns::name_eq(name, &reservation_name(*g))
-                && (*qtype == dns::TYPE_A || *qtype == dns::TYPE_ANY)
-            {
-                answers.push(reservation(*g, 120));
-                unicast |= qclass & dns::CLASS_TOP_BIT != 0;
-            }
-        }
-    }
-    let marker = Record {
+/// The marker a device's group answers carry (an additional record): this process's
+/// [`origin`].
+pub(crate) fn origin_marker() -> Record {
+    Record {
         name: origin_name(),
         rtype: dns::TYPE_TXT,
         class: dns::CLASS_IN,
         ttl: 120,
         data: RData::Txt(vec![origin().into_bytes()]),
-    };
-    (!answers.is_empty()).then(|| (dns::encode_response(0, &answers, &[marker]), unicast))
+    }
+}
+
+/// A query of `questions` with `known` in its answer section (RFC 6762 §7.1), without the
+/// QU bit: the lookup engine's.
+pub fn query_with_known(questions: &[(Name, u16)], known: &[Record]) -> Vec<u8> {
+    engine::query_datagram(questions, known, false)
 }
 
 /// Whether another device holds `group` (§2.6): its `in-addr.local` name asked for three
@@ -231,16 +189,14 @@ pub(crate) fn answer_reservation(q: &dns::Message, held: &[Ipv4Addr]) -> Option<
 pub fn group_taken(ip: Ipv4Addr, group: Ipv4Addr) -> bool {
     let own = origin().into_bytes();
     let name = reservation_name(group);
-    let Ok(s) = (|| -> io::Result<UdpSocket> {
-        use socket2::{Domain, Protocol, Socket, Type};
-        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-        s.set_multicast_if_v4(&ip)?;
-        s.bind(&SocketAddr::from((ip, 0)).into())?;
-        Ok(UdpSocket::from(s))
-    })() else {
+    let Ok(s) = engine::asking_socket(ip, &engine::Ask::DEVICE) else {
         return false;
     };
-    let q = dns::encode_query(0, &[(name.clone(), dns::TYPE_A)], true);
+    let q = engine::query_datagram(
+        &[(name.clone(), dns::TYPE_A)],
+        &[],
+        engine::Ask::DEVICE.unicast,
+    );
     let mut buf = vec![0u8; 2048];
     for _ in 0..3 {
         send(&s, &q, None);
@@ -266,6 +222,15 @@ pub fn group_taken(ip: Ipv4Addr, group: Ipv4Addr) -> bool {
         }
     }
     false
+}
+
+/// A socket on the mDNS port (shared), the group joined on the interface `ip` (the
+/// responder engine's socket): for a browser without a responder in its program.
+pub fn listener(ip: Ipv4Addr) -> io::Result<UdpSocket> {
+    // Only the group joined here, on `ip`'s interface (bug run K3-1).
+    let s = engine::socket(ip, true)?;
+    s.join_multicast_v4(&GROUP, &ip)?;
+    Ok(s)
 }
 
 /// Sends `d` to the mDNS group (or `to`).

@@ -119,10 +119,16 @@ pub struct Encoded {
     /// The parameter sets (H.264/HEVC) or sequence header (AV1). Needed on keyframes;
     /// may be empty on other frames.
     pub extra: Vec<u8>,
+    /// The `pts` the picture this is of was given with, for an encoder that gives an
+    /// access unit out after later pictures went in (a hardware encoder's pipeline): it
+    /// goes out with that picture's time, not the newest one's. `None`: the picture just
+    /// given.
+    pub pts: Option<i64>,
 }
 
 /// A hardware video encoder, fed pictures in order. Low latency: no B-frames, one access
-/// unit out per picture in (it may return none while it starts).
+/// unit out per picture in (it may return none while it starts, and an access unit may
+/// come out later than its picture: [`Encoded::pts`] says which it is).
 pub trait VideoEncoder: Send {
     /// Encodes one picture: Y'CbCr planes, limited range, laid out as `layout` says
     /// (4:2:2 for SHQ2, 4:2:0 for SHQ0, 4:4:4 for SHQ4; alpha planes ignored).
@@ -221,6 +227,14 @@ pub trait VideoDecoder: Send {
     /// while it has a decoder.
     fn poll(&mut self) -> io::Result<Option<Decoded>> {
         Ok(None)
+    }
+
+    /// What decodes its pictures now, for a status ([`VideoIn::decoder`](crate::input::VideoIn::decoder)):
+    /// `cpu` (software), or the GPU's decoder (`vaapi`, `nvdec`, `d3d11va`, `d3d12va`,
+    /// `gpu`), with ` (downloaded)` when its pictures are copied to memory rather than kept
+    /// on the GPU. `""` (the default): not said.
+    fn decoding(&self) -> &'static str {
+        ""
     }
 
     /// The picture just returned by [`decode`](Self::decode) or [`poll`](Self::poll), on

@@ -33,25 +33,45 @@ fn message_ok(text: &str) -> Result<(), String> {
 impl Hub {
     // ---- messages
 
+    /// Whether `key` is someone a direct message may go to: a site user by name, or a
+    /// handset by its key (`handset:ID` of a handset kept, `driver:ID` of a driver
+    /// assigned to one). Any text was taken, and became a key in the store of its own
+    /// (up to a frame's 64 KiB), kept until the retention removed it.
+    fn person_known(&self, key: &str) -> bool {
+        if !crate::model::valid_name(key) {
+            return false;
+        }
+        if is_handset_key(key) {
+            let hs = self.hs.lock_ok();
+            return match key.split_once(':') {
+                Some(("handset", id)) => hs.contains_key(id),
+                Some(("driver", id)) => hs
+                    .values()
+                    .any(|h| h.driver.as_ref().is_some_and(|d| d.id == id)),
+                _ => false,
+            };
+        }
+        self.host.users().iter().any(|u| u.name == key)
+    }
+
     pub fn message(&self, id: Sid, to: &Target, text: &str) -> Result<(), String> {
         let text = text.trim();
         message_ok(text)?;
+        // (Asked before the hub's lock: the site's users are the host's.)
+        if let Target::User(name) = to
+            && !self.person_known(name)
+        {
+            return Err("no such person".into());
+        }
         let mut st = self.st.lock_ok();
         {
             let Some(me) = st.sessions.get_mut(&id) else {
                 return Err("gone".into());
             };
-            while me
-                .sent
-                .front()
-                .is_some_and(|t| t.elapsed() > Duration::from_secs(60))
-            {
-                me.sent.pop_front();
-            }
-            if me.sent.len() >= 30 && me.who.feed.is_none() {
+            let limit = me.who.feed.is_none().then_some(MESSAGES_PER_MINUTE);
+            if !me.sent.allow(limit) {
                 return Err("too many messages: wait a minute".into());
             }
-            me.sent.push_back(Instant::now());
         }
         let st = st;
         let Some(me) = st.sessions.get(&id) else {

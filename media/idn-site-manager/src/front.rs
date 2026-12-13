@@ -12,9 +12,9 @@
 //! with the Site Manager's topics (events.rs).
 
 use super::*;
-use idn_open_protocol::web::engine::{Engine, Refusal};
-use idn_open_protocol::web::events::Sequencer;
-use idn_open_protocol::web::{Who, audit};
+use idn_web::engine::{Engine, Refusal};
+use idn_web::events::Sequencer;
+use idn_web::{Who, audit};
 use serde_json::Value;
 use std::time::Instant;
 
@@ -36,7 +36,10 @@ impl State {
     /// A request: its session's user, then the shared front.
     pub(super) fn serve(self: &Arc<Self>, r: Request) -> Response {
         self.sessions_follow_password();
-        let user = self.sessions.user(r.cookie("idn_site")).unwrap_or_default();
+        let user = self
+            .sessions
+            .user(r.cookie(idn_web::guard::SITE.session()))
+            .unwrap_or_default();
         let may_change = self
             .users
             .role(&user)
@@ -45,7 +48,7 @@ impl State {
         // A push channel opened with a session goes on only while that session does
         // (logged out, or the site password changed: it went on running the admin's
         // commands; bug run 4).
-        let sid = r.cookie("idn_site").map(str::to_owned);
+        let sid = r.cookie(idn_web::guard::SITE.session()).map(str::to_owned);
         let resp = web::engine::handle_as(self, r, who);
         if user.is_empty() {
             return resp;
@@ -126,7 +129,7 @@ fn status_of(s: &str) -> &'static str {
 
 impl Engine for State {
     fn change_header(&self) -> &'static str {
-        "X-IDN-Node"
+        idn_web::guard::SITE.header
     }
 
     fn audit(&self) -> &audit::Audit {

@@ -27,11 +27,11 @@ usage: idn-node run [--user] [--state DIR] [--endpoint PATH] [--panel-port N] [-
        idn-node update carrier PRODUCT --key HEX --run \"COMMAND … {package} …\" [--installed-version V]
        idn-node update carrier [--clear]
        idn-node set [name=NAME] [server=HOST[:PORT]] [interface=IPV4] [passphrase=TEXT|-]
-                   [require=true|false [confirm=yes]] [admin-code=CODE] [lan-password=TEXT|-]
+                   [require=true|false [confirm=yes]] [lan-password=TEXT|-]
                    [auto-site=true|false] [video-threads=N|auto] [video-parallel-decode=on|off] [video-processor=auto|gpu|cpu] [video-format=auto|speedhq|h264|hevc|av1]
                    [video-encoding=auto|offer|cpu|force] [video-decoding=auto|gpu|software]
                    [video-ndi=speedhq|h264|hevc] [video-precision=exact|fast]
-                   [clock=on|off] [clock-domain=N] [clock-protocol=v2|v1|both] [clock-priority=N|auto]
+                   [clock=on|off] [clock-domain=N] [clock-protocol=auto|v2|v1|both] [clock-priority=N|auto]
                    [audio-rate=44100|48000|96000|site]
                    [audio-mic=on|off] [audio-mic-name=NAME] [audio-mic-device=DEV]
                    [audio-speaker=on|off] [audio-speaker-name=NAME]
@@ -208,18 +208,20 @@ fn main() {
         Some("status") => status(),
         Some("code") => pairing_code(),
         Some("retry") => simple("retry"),
-        Some("join") => match args.next().as_deref() {
-            Some("--token") => {
-                let (t, rest) = setup::Target::from_args(&mut args);
-                match rest.as_slice() {
-                    [token] => setup::join_token(&t, token),
-                    _ => args.fail("join --token IDNJ1-…"),
+        Some("join") => {
+            // (`--token` and the target's options in any order: `join --state DIR --token T`
+            // took the token for a join code; lab round 2026-12.)
+            let (t, rest) = setup::Target::from_args(&mut args);
+            match rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                ["--token", token] => setup::join_token(&t, token),
+                // "482 913" as two words, or one.
+                [first, ..] if !rest.iter().any(|w| w.starts_with("--")) => {
+                    let _ = first;
+                    join(&rest.concat())
                 }
+                _ => args.fail("join CODE | join --token IDNJ1-…"),
             }
-            // "482 913" as two words, or one.
-            Some(a) => join(&args.fold(a.to_owned(), |c, more| c + &more)),
-            None => args.fail("join CODE | join --token IDNJ1-…"),
-        },
+        }
         Some("secret") => {
             let (t, rest) = setup::Target::from_args(&mut args);
             match rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
@@ -406,9 +408,6 @@ fn sites() -> std::io::Result<()> {
         if b("found") == "true" {
             notes.push("found on the network");
         }
-        if b("role") == "admin" {
-            notes.push("administrator");
-        }
         match b("via").as_str() {
             "link" => notes.push("over the link"),
             "both" => notes.push("on the LAN and over the link"),
@@ -588,17 +587,22 @@ fn status() -> std::io::Result<()> {
     }
     if let Some(c) = s.child("clock") {
         let ca = |k: &str| c.attr(k).unwrap_or("").to_owned();
+        // The rate of this machine's map from its monotonic clock to site time, off 1.0.
+        let rate = idn_open_protocol::node::clock::ClockInfo::from_element(c)
+            .rate_ppm()
+            .map(|r| format!(", rate {r:+.1} ppm"))
+            .unwrap_or_default();
         let line = match ca("state").as_str() {
             "off" => "off".to_owned(),
             "error" => format!("not running: {}", ca("error")),
             "master" => format!(
-                "master (grandmaster {}), domain {}, ports {}",
+                "master (grandmaster {}){rate}, domain {}, ports {}",
                 ca("gm"),
                 ca("domain"),
                 ca("ports")
             ),
             "slave" => format!(
-                "{} to {}, offset {} ns, path delay {} ns, domain {}, ports {}",
+                "{} to {}, offset {} ns, path delay {} ns{rate}, domain {}, ports {}",
                 if ca("locked") == "true" {
                     "locked"
                 } else {
@@ -610,11 +614,18 @@ fn status() -> std::io::Result<()> {
                 ca("domain"),
                 ca("ports")
             ),
-            other => format!("{other}, domain {}, ports {}", ca("domain"), ca("ports")),
+            other => format!(
+                "{other}{rate}, domain {}, ports {}",
+                ca("domain"),
+                ca("ports")
+            ),
         };
-        let line = match ca("protocol").as_str() {
-            "" | "v2" => line,
-            p => format!("{line}, PTP {p}"),
+        let line = match (ca("protocol").as_str(), ca("speaks").as_str()) {
+            ("" | "v2", _) | ("auto", "" | "v2") => line,
+            ("auto", _) => format!(
+                "{line}, PTP v1 and v2 (automatic: a bridge to the v1 equipment heard here)"
+            ),
+            (p, _) => format!("{line}, PTP {p}"),
         };
         // The jitter (lab 508) and a bridge's two time domains (bug run H).
         let line = match ca("jitter_ns").as_str() {
@@ -1044,77 +1055,10 @@ fn set(args: idn_open_protocol::cli::Args) -> std::io::Result<()> {
         if k == "confirm" {
             continue;
         }
-        let k = match k {
-            "name" | "server" | "interface" | "require" | "passphrase" | "clock" => k,
-            "admin-code" => "admin_code",
-            "lan-password" => "lan_password",
-            "auto-site" => "auto_site",
-            "video-threads" => "video.threads",
-            "video-parallel-decode" => "video.parallel_decode",
-            "video-encoding" => "video.encoding",
-            "video-decoding" => "video.decoding",
-            "video-ndi" => "video.ndi",
-            "video-precision" => "video.precision",
-            "video-processor" => "video.processor",
-            "video-format" => "video.format",
-            "audio-mic" => "audio.mic",
-            "audio-mic-name" => "audio.mic_name",
-            "audio-mic-device" => "audio.mic_device",
-            "audio-apps" => "audio.apps",
-            "audio-speaker" => "audio.speaker",
-            "audio-speaker-name" => "audio.speaker_name",
-            "audio-x32" => "audio.x32",
-            "audio-x32-name" => "audio.x32_name",
-            "approve-programs" => "approve_programs",
-            "link-requests" => "link_requests",
-            "program-allow" => "program_allow",
-            "program-block" => "program_block",
-            "program-forget" => "program_forget",
-            "capture-screens" => "capture.screens",
-            "capture-webcams" => "capture.webcams",
-            "sitelink-mode" => "sitelink.mode",
-            "sitelink-limit" => "sitelink.limit",
-            "sitelink-groups" => "sitelink.groups",
-            "sitelink-sound" => "sitelink.sound",
-            "aes67-sends" => "aes67.sends",
-            "aes67-recvs" => "aes67.recvs",
-            "listen-channels" => "listen.channels",
-            "listen-port" => "listen.port",
-            "listen-title" => "listen.title",
-            "listen-kbps" => "listen.kbps",
-            "routers" => "routers.list",
-            "route" => "routers.route",
-            "sitemanager-on" => "sitemanager.on",
-            "sitemanager-port" => "sitemanager.port",
-            "sitemanager-http-port" => "sitemanager.http_port",
-            "sitemanager-quic-port" => "sitemanager.quic_port",
-            "sitemanager-password" => "sitemanager.password",
-            "netaudio-on" => "netaudio.on",
-            "netaudio-device" => "netaudio.device",
-            "netaudio-channels" => "netaudio.channels",
-            "netaudio-latency" => "netaudio.latency",
-            "netaudio-receivers-latency" => "netaudio.receivers_latency",
-            "netaudio-interface" => "netaudio.interface",
-            "netaudio-desk" => "netaudio.desk",
-            "netaudio-read-only" => "netaudio.read_only",
-            "netaudio-desk-name" => "netaudio.desk_name",
-            "netaudio-desk-block" => "netaudio.desk_block",
-            "netaudio-desk-outputs" => "netaudio.desk_outputs",
-            "apps-switcher" => "apps.switcher",
-            "apps-mixer" => "apps.mixer",
-            "apps-display" => "apps.display",
-            "apps-display-boot" => "apps.display_boot",
-            "panel-pin" => "panel_pin",
-            "service-on" => "service_on",
-            "service-off" => "service_off",
-            "clock-domain" => "clock_domain",
-            "clock-protocol" => "clock_protocol",
-            "audio-rate" => "audio_rate",
-            "clock-priority" => "clock_priority",
-            "sites-auto-switch" => "sites.auto_switch",
-            "sites-switch-after" => "sites.switch_after",
-            "sites-max" => "sites.max",
-            _ => return Err(std::io::Error::other(format!("unknown setting {k:?}"))),
+        // The attribute it sends, as the settings' table names it.
+        let k: &str = match idn_node::server::cli_setting(k) {
+            Some(attr) => attr,
+            None => return Err(std::io::Error::other(format!("unknown setting {k:?}"))),
         };
         let v = if (k == "passphrase" || k == "lan_password" || k == "sitemanager.password")
             && v == "-"

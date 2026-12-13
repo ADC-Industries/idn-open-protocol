@@ -205,7 +205,7 @@ impl Gpu {
                 mapped_at_creation: false,
             })
         };
-        let globals = uniform("globals", 64);
+        let globals = uniform("globals", super::GLOBALS);
         let layers = uniform("layers", (LAYERS * 112) as u64);
         let (pics, staging) = Gpu::pictures(&device, 4, unified);
         let (out, readback) = Gpu::outputs(&device, width, height, unified);
@@ -238,18 +238,22 @@ impl Gpu {
             shrink: None,
             share_program: false,
             gpu_only: false,
+            hdr_skips_8bit: false,
             ring_only: false,
             mapped: std::cell::Cell::new(None),
             out_chroma: OutChroma::S422,
+            hdr_420: false,
             held_420: false,
             last_sampling: Sampling::S422,
             out_sampling: Sampling::S422,
             share: None,
             passed: None,
+            passed_from: std::sync::Weak::new(),
             in_flight: VecDeque::new(),
             size: (width, height),
             name,
             timing: (0.0, 0.0, 0.0),
+            late_read: std::cell::Cell::new(0.0),
             errors,
             hdr: None,
             raw_lift: None,

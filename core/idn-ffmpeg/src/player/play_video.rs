@@ -2,6 +2,7 @@
 //! pictures judged on time or late, decoded ahead, handed over (on the GPU too).
 
 use super::*;
+use idn_open_protocol::api::AudioOptions;
 
 impl Play {
     pub(super) fn on_video_packet(&mut self, p: &ReadPacket) {
@@ -29,11 +30,9 @@ impl Play {
                 );
             }
         }
+        // The choice moved: the other decoder from this keyframe on.
         if p.keyframe
-            && matches!(
-                self.trial,
-                Trial::WantSoftware | Trial::WantHardware | Trial::WantHardwareFirst
-            )
+            && self.want.is_some()
             && let Some(pts) = p.pts
         {
             self.switch_decoder(Self::us(tb, pts) + self.loop_offset);
@@ -58,7 +57,7 @@ impl Play {
             }
             if !reached {
                 self.retiring = Some((old, key_t));
-            } else if old.uses_device() && self.trial == Trial::Software {
+            } else if old.uses_device() && self.pick.measuring_software() {
                 // The hardware one, while software is measured: kept for a switch back.
                 old.flush();
                 self.parked_hw = Some(old);
@@ -151,10 +150,13 @@ impl Play {
                 // lateness, so that the sound waiting in the queue is delayed by the same
                 // amount and stays with the picture (sound 0.2 s early at NDI
                 // receivers).
+                let mut late_ms = 0.0;
                 if self.clock_started && !self.paused {
-                    let now_media = self.media0 + self.wall0.elapsed().as_micros() as i64;
+                    let now_media = self.now_media();
                     if t < now_media {
-                        self.picture_late(Duration::from_micros((now_media - t) as u64));
+                        let late = Duration::from_micros((now_media - t) as u64);
+                        late_ms = late.as_secs_f64() * 1e3;
+                        self.picture_late(late);
                     }
                 }
                 let hardware = gpu;
@@ -167,25 +169,34 @@ impl Play {
                             .as_ref()
                             .map_or("video".into(), |s| codec_name(s.codec_id)),
                         match (hardware, &self.downloads, self.ff.hw_decode.as_deref()) {
-                            (true, Some(_), Some(hw)) => format!(
-                                "{}, {} downloading at once",
-                                hw.name,
-                                crate::download_depth()
-                            ),
+                            (true, Some(dl), Some(hw)) => {
+                                format!("{}, {} downloading at once", hw.name, dl.depth())
+                            }
                             (true, _, Some(hw)) => hw.name.into(),
                             _ => "software".into(),
                         }
                     ));
                 }
-                // With download helpers, their time is counted when they finish.
-                if !(hardware && self.downloads.is_some()) {
-                    st.decode_ms = st.decode_ms * 0.9 + t_dec.elapsed().as_secs_f64() * 100.0;
+                // With download helpers, their time is counted when they finish (the
+                // decoding's own, here, goes to their timing log).
+                match self.downloads.as_mut().filter(|_| hardware) {
+                    Some(dl) => dl.add_decode(t_dec.elapsed().as_secs_f64()),
+                    None => {
+                        st.decode_ms = st.decode_ms * 0.9 + t_dec.elapsed().as_secs_f64() * 100.0
+                    }
                 }
-                let decode_ms = st.decode_ms;
                 drop(st);
+                // The work on it: decoding (and converting) here, and its share of the
+                // download helpers' time (they work on several at once).
+                let work = t_dec.elapsed().as_secs_f64()
+                    + self
+                        .downloads
+                        .as_ref()
+                        .filter(|_| hardware)
+                        .map_or(0.0, |d| d.share());
                 self.decoded += 1;
                 self.played += 1;
-                self.judge(hardware, decode_ms);
+                self.judge(hardware, work, late_ms);
             }
             if let Some(e) = failed {
                 if hw_fresh && !retried && self.software_now(&e) {
@@ -215,7 +226,7 @@ impl Play {
         // Above the rate wanted: only the compressed picture, if anything passes it.
         if let Some(th) = &mut self.thin {
             th.arrived(t * 10);
-            if !th.keep() {
+            if !th.keep(t * 10) {
                 drop(frame);
                 if let Some(pf) = self.coded_only(t) {
                     self.queue_video(t, pf);
@@ -281,8 +292,13 @@ impl Play {
             // To a helper; the queue gets it when it is done.
             let coded = self.coded_for(t);
             let dl = self.downloads.as_mut().expect("checked");
-            if dl.jobs.send((dl.generation, frame, t, coded)).is_ok() {
-                dl.pending.insert(t);
+            match dl.submit(t, frame, coded) {
+                Ok(()) => dl.log_timing(),
+                // The helpers are gone (that picture with them): downloaded here from now on.
+                Err(e) => {
+                    idn_open_protocol::log::log(&format!("player: {e}; pictures downloaded here"));
+                    self.downloads = None;
+                }
             }
             return;
         }
@@ -326,14 +342,22 @@ impl Play {
                     let _ = self.out.send_planes(f);
                 }
             }
-            Item::Audio(a, None) => {
-                let _ = self.out.send_audio(a, Some(tc));
-            }
-            Item::Audio(a, Some(c)) => {
-                let _ = self.out.send_audio_coded(a, Some(tc), c);
+            Item::Audio(a, coded) => {
+                let _ = self.out.send_audio(
+                    a,
+                    AudioOptions {
+                        timecode: Some(tc),
+                        coded,
+                        // Paced by site time (its stopwatch, §C.3): said in its clock mark.
+                        paced_by_site: self.clock.source_name() == "site",
+                        ..Default::default()
+                    },
+                );
             }
         }
+        let paced_by = self.clock.source_name();
         let mut st = self.ctl.status.lock_ok();
+        st.paced_by = paced_by;
         // Within the file, from its start: a looped file's media time keeps growing
         // across passes.
         st.position = Duration::from_micros(super::play_control::file_position(
@@ -347,50 +371,58 @@ impl Play {
         }
     }
 
-    /// Reopens the video decoder the other way, at a keyframe: what the old one still
-    /// holds comes out first, then the new one starts clean from the keyframe (leading
-    /// pictures of an open GOP are skipped by the decoder, as at any stream start).
+    /// Reopens the video decoder the way the choice moved to ([`Play::want`]), at a
+    /// keyframe: what the old one still holds comes out first, then the new one starts
+    /// clean from the keyframe (leading pictures of an open GOP are skipped by the
+    /// decoder, as at any stream start).
     pub(super) fn switch_decoder(&mut self, key_t: i64) {
-        let to_software = self.trial == Trial::WantSoftware;
-        let measure = self.trial == Trial::WantHardwareFirst;
+        let Some(to) = self.want.take() else {
+            return;
+        };
         let Some(stream) = self.vstream.as_ref() else {
             return;
         };
-        let device = if to_software {
-            None
-        } else {
-            self.ff.hw_decode.as_deref()
-        };
-        // Back to hardware: the trial's own hardware decoder, its GPU context already set
+        let hw = self.ff.hw_decode.as_deref();
+        // Back to the GPU: the trial's own hardware decoder, its GPU context already set
         // up (flushed: it starts clean at this keyframe as a new one would).
-        let opened = match (to_software, self.parked_hw.take()) {
-            (false, Some(mut d)) => {
+        let opened = match (to, self.parked_hw.take()) {
+            (Way::Gpu, Some(mut d)) => {
                 d.flush();
                 Ok(d)
             }
-            _ => FileDecoder::open(stream, device),
+            (Way::Gpu, None) => match hw {
+                Some(hw) => FileDecoder::open(stream, Some(hw)),
+                None => Err(io::Error::other("no GPU decoder here")),
+            },
+            (Way::Software, parked) => {
+                self.parked_hw = parked;
+                FileDecoder::open(stream, None)
+            }
         };
         match opened {
             Ok(d) => {
+                idn_open_protocol::log::log(&format!(
+                    "player: {}",
+                    crate::line_moved(&self.vname, to, hw.map(|h| h.name))
+                ));
                 self.retiring = self.vdec.take().map(|old| (old, key_t));
                 self.vdec = Some(d);
                 let mut st = self.ctl.status.lock_ok();
-                self.trial = if to_software {
-                    Trial::Software
-                } else if measure {
-                    Trial::First
-                } else {
-                    Trial::Settled
-                };
                 st.decoder = None;
                 st.decode_ms = 0.0;
                 self.decoded = 0;
             }
             Err(e) => {
                 idn_open_protocol::log::log(&format!(
-                    "player: could not reopen the decoder: {e}; keeping the current one"
+                    "player: {} decoder: could not reopen it ({e}); keeping the current one",
+                    self.vname
                 ));
-                self.trial = Trial::Settled;
+                // Fixed on what works: the GPU's won't open again, as the network
+                // decoders take it; software that won't open leaves the GPU.
+                match to {
+                    Way::Gpu => self.pick.gpu_failed(),
+                    Way::Software => self.pick.keep(Way::Gpu),
+                }
             }
         }
     }
@@ -401,7 +433,7 @@ impl Play {
     pub(super) fn park_retiring(&mut self) {
         if let Some((mut old, _)) = self.retiring.take()
             && old.uses_device()
-            && self.trial == Trial::Software
+            && self.pick.measuring_software()
         {
             old.flush();
             self.parked_hw = Some(old);
@@ -409,7 +441,8 @@ impl Play {
     }
 
     /// The hardware decoder failed before its first picture: a software one instead, for
-    /// the rest of the file. `false` if none opens.
+    /// the rest of the file (as a network decoder whose GPU refuses a keyframe). `false`
+    /// if none opens.
     pub(super) fn software_now(&mut self, e: &io::Error) -> bool {
         let Some(stream) = self.vstream.as_ref() else {
             return false;
@@ -417,11 +450,14 @@ impl Play {
         match FileDecoder::open(stream, None) {
             Ok(d) => {
                 idn_open_protocol::log::log(&format!(
-                    "player: the hardware decoder can't take this video ({e}); software decoding"
+                    "player: {}",
+                    crate::line_refused(&self.vname, e)
                 ));
                 self.vdec = Some(d);
                 self.retiring = None;
-                self.trial = Trial::Settled;
+                self.parked_hw = None;
+                self.pick.gpu_failed();
+                self.want = None;
                 self.ctl.status.lock_ok().decoder = None;
                 true
             }
@@ -437,7 +473,6 @@ impl Play {
     /// the decoder until the next keyframe, the compressed pictures going as they are, so
     /// that reading keeps the sound's pace; the pictures freeze for the rest of the GOP.
     pub(super) fn picture_late(&mut self, late: Duration) {
-        self.behind += late;
         if self.astream.is_some() && self.played >= 45 {
             // A decoder just switched to (the trial's switch) starting up: its first
             // pictures come late once; neither the clock nor a rest for them.
@@ -490,7 +525,7 @@ impl Play {
     pub(super) fn queue_video(&mut self, t: i64, pf: PlanarFrame) {
         // (A compressed picture alone, as it was read, isn't the decoder's lateness.)
         if self.clock_started && !self.paused && !pf.planes.is_empty() {
-            let now_media = self.media0 + self.wall0.elapsed().as_micros() as i64;
+            let now_media = self.now_media();
             if t < now_media {
                 self.picture_late(Duration::from_micros((now_media - t) as u64));
             }
@@ -534,114 +569,52 @@ impl Play {
         to_planar(f, &mut self.scaler, &mut self.scaled, coded).map(|pf| rotated(pf, rotation))
     }
 
-    /// After enough pictures, measures the decoder over windows of 90: whether pictures
-    /// came late (the clock shifted for them), not a picture's time (a 4K30 picture took
-    /// 20 ms from the GPU with its download, the GPU clocked down, and two at a time kept
-    /// up), and the process's CPU a picture. Hardware first; then software
-    /// for a window, at a keyframe. Both keeping up: software only if it saves a tenth of
-    /// the CPU (a 4K30 H.264 file had gone to software decoding, which kept up at
-    /// 151% of a core against 121% on the GPU); else the one that keeps up, or the less
-    /// late. The choice is remembered per codec, size and rate. (The process's CPU: in a
-    /// program doing more, such as the switcher, its other work is about the same in the
-    /// two windows.)
-    pub(super) fn judge(&mut self, hardware: bool, decode_ms: f64) {
-        if self.decoded < 45 {
-            return;
-        }
-        let shifted = self.behind;
-        // Windows while nothing needed the pictures don't count, nor the one when that
-        // changed (decoding catching up as a receiver joined).
-        let idle = self.cfg.idle != IdleDecode::Always && self.pass.is_some() && !self.needs.0;
-        if self.decoded == 45 || idle || idle != self.window_idle {
-            self.window = (self.decoded, shifted);
-            self.window_cpu = idn_open_protocol::process_cpu_time();
-            self.window_idle = idle;
-            return;
-        }
-        if self.decoded < self.window.0 + 90 {
-            return;
-        }
-        let period = self.vstream.as_ref().map_or(1.0 / 30.0, |s| {
-            s.frame_rate.1.max(1) as f64 / s.frame_rate.0.max(1) as f64
-        });
-        let n = (self.decoded - self.window.0) as f64;
-        // The share of the window's time the pictures came late by, and its CPU.
-        let late = shifted.saturating_sub(self.window.1).as_secs_f64() / (n * period);
+    /// A picture out of the decoder, for the decoder choice ([`Pick`], the network
+    /// decoders' measured choice): `work` its time here and its share of the download
+    /// helpers' (seconds; a 4K30 picture took 20 ms from the GPU with its download, and two
+    /// at a time kept up), `late_ms` how late it came out. Its hold-back is the work or
+    /// the lateness, whichever is more; its CPU the process's since the picture before (in
+    /// a program doing more, such as the switcher, its other work is about the same for
+    /// either way); its format the stream's codec and size (the same whichever decoder).
+    /// The file's first 45 pictures (the decoder starting, the clock settling) and
+    /// pictures nothing needed (neither downloaded nor converted) aren't measured. A
+    /// decision is remembered per codec, size and rate.
+    pub(super) fn judge(&mut self, hardware: bool, work: f64, late_ms: f64) {
         let now = idn_open_protocol::process_cpu_time();
-        let cpu = now.saturating_sub(self.window_cpu).as_secs_f64() * 1e3 / n;
-        self.window = (self.decoded, shifted);
-        self.window_cpu = now;
-        const LATE: f64 = 0.05;
-        match self.trial {
-            // Late in two windows running: software at once.
-            Trial::First
-                if hardware && late > LATE && !std::mem::replace(&mut self.late_once, true) => {}
-            Trial::First if hardware => {
-                idn_open_protocol::log::log(&format!(
-                    "player: hardware decoding {} ({:.0}% late, {cpu:.1} ms of CPU a picture, {decode_ms:.1} ms a picture with its download); trying software decoding",
-                    if late > LATE {
-                        "falls behind"
-                    } else {
-                        "keeps up"
-                    },
-                    late * 100.0
-                ));
-                (self.hw_late, self.hw_cpu) = (late, cpu);
-                self.trial = Trial::WantSoftware;
-            }
-            Trial::First => self.late_once = false,
-            Trial::Remembered if late <= LATE => self.late_once = false,
-            Trial::Remembered if !std::mem::replace(&mut self.late_once, true) => {}
-            Trial::Remembered => {
-                self.late_once = false;
-                idn_open_protocol::log::log(&format!(
-                    "player: {} decoding, as measured before, falls behind ({:.0}% late, {cpu:.1} ms of CPU a picture); measuring again",
-                    if hardware { "hardware" } else { "software" },
-                    late * 100.0
-                ));
-                if hardware {
-                    (self.hw_late, self.hw_cpu) = (late, cpu);
-                    self.trial = Trial::WantSoftware;
-                } else if self.ff.hw_decode.is_some() {
-                    self.trial = Trial::WantHardwareFirst;
-                } else {
-                    self.trial = Trial::Settled;
-                }
-            }
-            Trial::Software => {
-                let (sw_ok, hw_ok) = (late <= LATE, self.hw_late <= LATE);
-                let software = match (sw_ok, hw_ok) {
-                    (true, true) => cpu <= self.hw_cpu * 0.9,
-                    (true, false) => true,
-                    (false, true) => false,
-                    (false, false) => late < self.hw_late,
-                };
-                idn_open_protocol::log::log(&format!(
-                    "player: {} decoding (software {:.0}% late, {cpu:.1} ms of CPU a picture; hardware {:.0}%, {:.1} ms)",
-                    if software {
-                        "staying with software"
-                    } else {
-                        "back to hardware"
-                    },
-                    late * 100.0,
-                    self.hw_late * 100.0,
-                    self.hw_cpu
-                ));
-                if self.cfg.remember_decoder
-                    && let Some(s) = self.vstream.as_ref()
-                {
-                    remember(&decoder_key(s), software);
-                }
-                self.trial = if software {
-                    // (Its GPU surfaces let go: software from here.)
-                    self.parked_hw = None;
-                    Trial::Settled
-                } else {
-                    Trial::WantHardware
-                };
-            }
-            _ => {}
+        let cpu = now.saturating_sub(self.cpu_mark);
+        self.cpu_mark = now;
+        let idle = self.cfg.idle != IdleDecode::Always && self.pass.is_some() && !self.needs.0;
+        if self.played < 45 || idle {
+            return;
         }
+        let Some(s) = self.vstream.as_ref() else {
+            return;
+        };
+        let period = s.frame_rate.1.max(1) as f64 / s.frame_rate.0.max(1) as f64;
+        let way = if hardware { Way::Gpu } else { Way::Software };
+        let r = self.pick.picture(
+            (fourcc_of(&self.vname), s.width as u32, s.height as u32),
+            way,
+            cpu,
+            work,
+            (work * 1e3).max(late_ms) as f32,
+            period,
+        );
+        if let Some(line) = r.log {
+            idn_open_protocol::log::log(&format!("player: {line}"));
+        }
+        if let Some(decided) = r.decided {
+            if self.cfg.remember_decoder {
+                remember(&decoder_key(s), decided == Way::Software);
+            }
+            if decided == Way::Software {
+                // (Its GPU surfaces let go: software from here.)
+                self.parked_hw = None;
+            }
+        }
+        // The decoder follows the choice, from the next keyframe.
+        let mode = self.pick.mode();
+        self.want = (mode != way).then_some(mode);
     }
 
     /// Media decoded ahead of now (µs).
@@ -650,12 +623,9 @@ impl Play {
     /// up to a second ahead of the pictures, and reading stopped on queued sound alone
     /// left each picture to be read after its time, the lateness holding the clock back
     /// again and again (a file with AAC played at a fraction of its speed).
-    pub(super) fn ahead(&self) -> i64 {
+    pub(super) fn ahead(&mut self) -> i64 {
         let last = |kind: u8| self.queue.keys().rev().find(|k| k.1 == kind).map(|k| k.0);
-        let pending = self
-            .downloads
-            .as_ref()
-            .and_then(|d| d.pending.last().copied());
+        let pending = self.downloads.as_ref().and_then(|d| d.last_key());
         let video = last(0).max(pending);
         let audio = last(1);
         let last = match (self.vstream.is_some(), self.astream.is_some()) {
@@ -672,8 +642,7 @@ impl Play {
                 None => return 0,
             },
         };
-        let now = self.media0 + self.wall0.elapsed().as_micros() as i64;
-        last - now
+        last - self.now_media()
     }
 
     /// Takes the pictures the download helpers finished; with `wait`, waits that long
@@ -682,53 +651,100 @@ impl Play {
         let Some(dl) = self.downloads.as_mut() else {
             return;
         };
-        let mut first = wait.and_then(|w| dl.done.recv_timeout(w).ok());
+        dl.collect(wait);
+        // In the order they went in: a later picture done first waits for the earlier.
         let mut done = Vec::new();
-        while let Some((generation, t, r, secs)) = first.take().or_else(|| dl.done.try_recv().ok())
-        {
-            if generation == dl.generation {
-                dl.pending.remove(&t);
-                done.push((t, r, secs));
-            }
+        while let Some(d) = dl.next(false) {
+            done.push(d);
         }
-        for (t, r, secs) in done {
+        for d in done {
             {
                 // Its download and conversion count as decoding time.
                 let mut st = self.ctl.status.lock_ok();
-                st.decode_ms = st.decode_ms * 0.9 + secs * 100.0;
+                st.decode_ms = st.decode_ms * 0.9 + d.timing.total() * 100.0;
             }
-            match r {
-                Ok(pf) => self.queue_video(t, pf),
+            match d.result {
+                Ok(pf) => self.queue_video(d.key, pf),
                 Err(e) => idn_open_protocol::log::log(&format!("player: {e}")),
             }
         }
     }
 
-    /// Enough pictures on their way to the download helpers.
+    /// Enough pictures on their way to the download helpers (each holds a GPU surface):
+    /// twice the helpers.
     pub(super) fn downloads_full(&self) -> bool {
         self.downloads
             .as_ref()
-            .is_some_and(|d| d.pending.len() >= 2 * crate::download_depth())
+            .is_some_and(|d| d.working() >= 2 * d.depth())
     }
 
     /// Whether a picture due at or before `t` is still downloading.
     pub(super) fn downloading_before(&self, t: i64) -> bool {
         self.downloads
             .as_ref()
-            .and_then(|d| d.pending.first())
-            .is_some_and(|&p| p <= t)
+            .and_then(|d| d.first_key())
+            .is_some_and(|p| p <= t)
     }
 
     /// The next queued item is due within a few milliseconds: reading ahead stops so
     /// that it goes out on time (decoding a picture here takes ~10 ms at 4K, and several
     /// in a row held the hand-over up).
-    pub(super) fn due_soon(&self) -> bool {
+    pub(super) fn due_soon(&mut self) -> bool {
         if !self.clock_started || self.paused {
             return false;
         }
-        self.queue.keys().next().is_some_and(|&(t, _)| {
-            let due = self.wall0 + Duration::from_micros((t - self.media0).max(0) as u64);
-            due <= Instant::now() + Duration::from_millis(4)
-        })
+        let Some(&(t, _)) = self.queue.keys().next() else {
+            return false;
+        };
+        let due = self.due_at(t);
+        due <= self.clock.elapsed() + Duration::from_millis(4)
     }
+}
+
+/// A player's GPU downloads ([`crate::Downloads`], the network decoders' pool): keyed
+/// by media time (µs), each with the file's compressed picture of that time, made planar
+/// ([`to_planar`]) and turned upright.
+pub(super) type PlayerDownloads = crate::Downloads<Option<CodedPicture>, PlanarFrame>;
+
+/// The player's download helpers ([`crate::download_depth`] of them) for a video turned
+/// by `rotation` whose pictures that state no range are `range`. `what` starts their
+/// timing log's line.
+pub(super) fn start_downloads(
+    rotation: u16,
+    range: ff::AVColorRange,
+    what: String,
+) -> io::Result<PlayerDownloads> {
+    crate::Downloads::start("player", what, crate::download_depth(), move || {
+        let sw = Frame::new()?;
+        let (mut scaler, mut scaled) = (None, None);
+        Ok(move |frame: Frame, _t: i64, coded: Option<CodedPicture>| {
+            let t0 = Instant::now();
+            let mut timing = crate::Timing::default();
+            // A picture that goes out 4:2:0 (above 1080p) is made straight from the
+            // mapped surface with streaming loads: FFmpeg's download copies plainly from
+            // memory the CPU doesn't cache, and took the GPU's 2160p60 10-bit decode to
+            // 48 ms a picture (the receive side's fix, perf queue 1).
+            let mapped = frame.mapped().filter(|m| {
+                let f = m.as_ref();
+                sends_420(&f) && f.direct_420()
+            });
+            let r = match mapped {
+                Some(m) => {
+                    let f = m.as_ref();
+                    f.default_range(range);
+                    timing.download = t0.elapsed().as_secs_f64();
+                    to_planar_from(f, &mut scaler, &mut scaled, coded, true)
+                }
+                None => frame.downloaded(&sw).and_then(|f| {
+                    f.default_range(range);
+                    timing.download = t0.elapsed().as_secs_f64();
+                    to_planar(f, &mut scaler, &mut scaled, coded)
+                }),
+            }
+            .map(|pf| rotated(pf, rotation));
+            drop(frame); // the surface goes back to the decoder
+            timing.convert = t0.elapsed().as_secs_f64() - timing.download;
+            (r, timing)
+        })
+    })
 }

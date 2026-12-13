@@ -415,6 +415,14 @@ fn a_program_sends_through_the_local_api_and_needs_the_token() {
     assert!(foreign.starts_with("HTTP/1.1 403"), "{foreign}");
     assert!(foreign.contains("Host must be a loopback name"), "{foreign}");
     assert!(call(&token, r#"{"type":"Bad Type","payload":1}"#).starts_with("HTTP/1.1 400"));
+    // The Node's own audit records: refused, never stored (the wait below sees only the
+    // ticket).
+    let forged = call(
+        &token,
+        r#"{"type":"audit.action","payload":{"command":"action.run","ok":true}}"#,
+    );
+    assert!(forged.starts_with("HTTP/1.1 403"), "{forged}");
+    assert!(forged.contains("audit."), "{forged}");
     let ok = call(&token, r#"{"type":"batch.ticket","payload":{"ticket":7}}"#);
     assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
     wait("stored", 20, || hub.kinds() == ["batch.ticket"]);

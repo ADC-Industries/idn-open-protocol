@@ -50,14 +50,15 @@ pub(super) fn process(
     let (fourcc, frame_dur) = (format.fourcc(), format.frame_dur() as i64);
     let timecode = frame.timecode.unwrap_or_else(|| {
         clock_tc(
-            shared.epoch,
-            handed_over,
+            shared.clock.at(handed_over),
             st.expected,
             frame_dur / 2,
             frame_dur / 8,
         )
     });
     st.expected = Some(timecode + frame_dur);
+    // The site clock's tag (§C.3), for the picture and the sound with it.
+    let clock = clock_tag();
     // Audio carried over from replaced frames starts before this frame: it goes out
     // on its own, its timecode moved back by the carried samples, so every sample
     // keeps its time (the first sample of a frame's own audio is at the frame's
@@ -65,29 +66,30 @@ pub(super) fn process(
     if carried > 0
         && let Some(a) = frame.audio.take()
     {
+        // Its timestamp too: with the site clock's tag receivers play it by that time,
+        // and at the frame's own it read as up to a second later than it was (lanes
+        // correcting without end).
+        let back = carried as i64 * 10_000_000 / a.sample_rate.max(1) as i64;
         sender.send(MediaFrame {
-            captions: Vec::new(),
             fourcc,
-            width: 0,
-            height: 0,
-            planes: Arc::default(),
             frame_rate: format.frame_rate,
-            timecode: timecode - carried as i64 * 10_000_000 / a.sample_rate as i64,
+            timecode: timecode - back,
             audio: a.channels,
             sample_rate: a.sample_rate,
-            timestamp: frame.timestamp.unwrap_or_else(now_100ns),
-            metadata: None,
-            interlaced: false,
-            hx_video: None,
-            hx_audio: None,
-            content_id: None,
-            precise: None,
-            #[cfg(feature = "gpu")]
-            gpu: None,
+            timestamp: frame.timestamp.unwrap_or_else(now_100ns) - back,
+            metadata: clock.clone(),
+            ..Default::default()
         });
     }
-    if let Some(d) = &frame.p216 {
-        let precise = p216_planes(d, frame.width, frame.height);
+    let (w, h) = (frame.width, frame.height);
+    // 16-bit Y'CbCr: 4:2:2 (P216) or 4:2:0 (P016, sent as SHQ0).
+    let precise16 = match &frame.pixels {
+        Pixels::P216(d) => Some((planes16(d, w, h, h), Fourcc::Shq2)),
+        Pixels::P016(d) => Some((planes16(d, w, h, h.div_ceil(2)), Fourcc::Shq0)),
+        Pixels::Rgba { .. } => None,
+    };
+    if let Some((precise, layout)) = precise16 {
+        *shared.layout.lock_ok() = Some(layout);
         let planes = Arc::new(precise.iter().map(crate::shq::Plane16::to_8bit).collect());
         st.last = None;
         st.content_id += 1;
@@ -96,8 +98,7 @@ pub(super) fn process(
             None => (Vec::new(), 48_000),
         };
         sender.send(MediaFrame {
-            captions: Vec::new(),
-            fourcc: Fourcc::Shq2,
+            fourcc: layout,
             width: frame.width,
             height: frame.height,
             planes,
@@ -106,68 +107,64 @@ pub(super) fn process(
             sample_rate,
             timecode,
             timestamp: frame.timestamp.unwrap_or_else(now_100ns),
-            metadata: None,
-            interlaced: false,
-            hx_video: None,
-            hx_audio: None,
+            metadata: clock,
             content_id: Some(st.content_id),
             precise: Some(Arc::new(precise)),
-            #[cfg(feature = "gpu")]
-            gpu: None,
+            ..Default::default()
         });
         return;
     }
+    // RGBA (or BGRA) from here.
+    let Pixels::Rgba {
+        data: rgba,
+        stride,
+        alpha,
+        bgr,
+    } = &frame.pixels
+    else {
+        unreachable!("16-bit pictures were sent above");
+    };
+    let (stride, alpha, bgr) = (*stride, *alpha, *bgr);
     // Identical to the previous frame? Then reuse its planes and encoded payload.
-    let same = st
-        .last
-        .as_ref()
-        .is_some_and(|(buf, w, h, s, a, f, bgr, _)| {
-            *w == frame.width
-                && *h == frame.height
-                && *s == frame.stride
-                && *a == frame.alpha
-                && *f == fourcc
-                && *bgr == frame.bgr
-                && (Arc::ptr_eq(buf, &frame.rgba) || **buf == *frame.rgba)
-        });
-    let planes = if same {
+    let same = st.last.as_ref().filter(|l| {
+        l.width == w
+            && l.height == h
+            && l.stride == stride
+            && l.alpha == alpha
+            && l.layout == fourcc
+            && l.bgr == bgr
+            && (Arc::ptr_eq(&l.rgba, rgba) || *l.rgba == **rgba)
+    });
+    let planes = if let Some(l) = same {
         shared.repeated.fetch_add(1, Ordering::Relaxed);
-        st.last.as_ref().unwrap().7.clone()
+        l.planes.clone()
     } else {
         st.content_id += 1;
         // (A screen's BGRx as it is: the converter's red and blue weights swapped.)
-        let convert = if frame.bgr {
+        let convert = if bgr {
             crate::color::bgra_to_planes
         } else {
             rgba_to_planes
         };
-        let p = Arc::new(convert(
-            &frame.rgba,
-            frame.width,
-            frame.height,
-            frame.stride,
-            fourcc,
-            frame.alpha,
-            &cfg.color,
-        ));
-        st.last = Some((
-            frame.rgba.clone(),
-            frame.width,
-            frame.height,
-            frame.stride,
-            frame.alpha,
-            fourcc,
-            frame.bgr,
-            p.clone(),
-        ));
+        let p = Arc::new(convert(rgba, w, h, stride, fourcc, alpha, &cfg.color));
+        st.last = Some(LastFrame {
+            rgba: rgba.clone(),
+            width: w,
+            height: h,
+            stride,
+            alpha,
+            layout: fourcc,
+            bgr,
+            planes: p.clone(),
+        });
         p
     };
+    *shared.layout.lock_ok() = Some(fourcc);
     let (audio, sample_rate) = match frame.audio {
         Some(a) => (a.channels, a.sample_rate),
         None => (Vec::new(), 48_000),
     };
     sender.send(MediaFrame {
-        captions: Vec::new(),
         fourcc,
         width: frame.width,
         height: frame.height,
@@ -177,14 +174,9 @@ pub(super) fn process(
         sample_rate,
         timecode,
         timestamp: frame.timestamp.unwrap_or_else(now_100ns),
-        metadata: None,
-        interlaced: false,
-        hx_video: None,
-        hx_audio: None,
+        metadata: clock,
         content_id: Some(st.content_id),
-        precise: None,
-        #[cfg(feature = "gpu")]
-        gpu: None,
+        ..Default::default()
     });
 }
 
@@ -230,10 +222,7 @@ pub(super) fn report_status(
             ),
             ("connected-receivers", st.receivers.to_string()),
             ("video-resolution", format!("{w}x{h}")),
-            (
-                "video-codec",
-                if format.alpha { "shq7" } else { "shq2" }.to_owned(),
-            ),
+            ("video-codec", codec_property(shared)),
             ("video-has-alpha", b(format.alpha)),
             (
                 "video-frame-rate",
@@ -262,6 +251,15 @@ pub(super) fn report_status(
     }
 }
 
+/// The `video-codec` monitor property (§E.5.1): the layout pictures last went out in
+/// (`shq2`, `shq7`, `shq0` for P016, a `send_planes` frame's own), before the first the
+/// output's own.
+pub(super) fn codec_property(shared: &Shared) -> String {
+    let own = shared.format.lock_ok().fourcc();
+    let layout = shared.layout.lock_ok().unwrap_or(own);
+    String::from_utf8_lossy(&layout.bytes()).to_lowercase()
+}
+
 /// Audio the wire can carry: 1–256 channels of equal length, 1 sample to 1 s (at most
 /// [`crate::media::MAX_AUDIO_SAMPLES`], which receivers accept), a rate receivers play
 /// ([`crate::media::AUDIO_RATES`]; bug run 2026-11-24: any rate but 0 was sent, and every
@@ -269,7 +267,7 @@ pub(super) fn report_status(
 /// receivers decode ([`crate::media::MAX_AUDIO_TOTAL`]): a bigger block would be dropped
 /// by every receiver as a bad length, and the sender would never know.
 pub(super) fn check_audio(a: &AudioBlock) -> Result<(), SendError> {
-    let n = a.channels.first().map_or(0, Vec::len);
+    let n = a.channels.first().map_or(0, |c| c.len());
     let bad = if a.channels.is_empty() || a.channels.len() > 256 {
         Some(format!("{} channels (1 to 256)", a.channels.len()))
     } else if a.channels.iter().any(|c| c.len() != n) {

@@ -8,7 +8,8 @@ pub mod udp;
 /// times, so a peer that vanished without closing (power loss, cable pull, sleep) is
 /// noticed within about `idle` + 3 s instead of never (an idle connection otherwise
 /// stays "open" forever).
-pub(crate) fn keepalive(s: &std::net::TcpStream, idle: std::time::Duration) {
+#[doc(hidden)]
+pub fn keepalive(s: &std::net::TcpStream, idle: std::time::Duration) {
     let ka = socket2::TcpKeepalive::new()
         .with_time(idle)
         .with_interval(std::time::Duration::from_secs(1));
@@ -17,9 +18,37 @@ pub(crate) fn keepalive(s: &std::net::TcpStream, idle: std::time::Duration) {
     let _ = socket2::SockRef::from(s).set_tcp_keepalive(&ka);
 }
 
+/// Gives a connection up once data sent on it has stayed unacknowledged for `t` (Linux
+/// `TCP_USER_TIMEOUT`, as channel/1 does): keepalive sends no probes while data is in
+/// flight, so a peer that vanished while this side kept writing small messages was noticed
+/// only when the send buffer filled, or after TCP's retransmissions (about 15 minutes).
+/// Elsewhere (Windows, macOS) nothing changes: keepalive and the write timeout only.
+#[doc(hidden)]
+pub fn user_timeout(s: &std::net::TcpStream, t: std::time::Duration) {
+    #[cfg(target_os = "linux")]
+    let _ = socket2::SockRef::from(s).set_tcp_user_timeout(Some(t));
+    #[cfg(not(target_os = "linux"))]
+    let _ = (s, t);
+}
+
+/// The full count of sequence number `seq`, which counts modulo `modulus` (a power of
+/// two): the one nearest `base`, the highest seen so far, at most half the range behind
+/// or ahead (UDP's 16-bit and multi-TCP's 24-bit numbers, §6.2, §6.3).
+pub(crate) fn unwrap_seq(base: u64, seq: u64, modulus: u64) -> u64 {
+    let cand = (base & !(modulus - 1)) | seq;
+    if cand + modulus / 2 < base {
+        cand + modulus
+    } else if cand > base + modulus / 2 && cand >= modulus {
+        cand - modulus
+    } else {
+        cand
+    }
+}
+
 /// How long a write to a peer may block before the peer counts as gone: a receiver or
 /// server that stops reading must not stall the thread (and the locks) writing to it.
-pub(crate) const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[doc(hidden)]
+pub const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Whether a read error is just the socket's read timeout expiring (try again), as
 /// opposed to a dead connection. On Unix the timeout is `WouldBlock` (EAGAIN) and

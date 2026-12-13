@@ -64,10 +64,10 @@ fn record_h264(ff: &Arc<Ffmpeg>, path: &Path) {
             *q = [v, 100, 255 - v, 255];
         }
         let mut f = VideoFrame::rgba(w, h, px.into(), AlphaMode::Opaque);
-        f.audio = Some(AudioBlock {
-            sample_rate: 48_000,
-            channels: vec![vec![0.1; 1600], vec![0.1; 1600]],
-        });
+        f.audio = Some(AudioBlock::new(
+            48_000,
+            vec![vec![0.1; 1600], vec![0.1; 1600]],
+        ));
         let _ = out.send(f);
         n += 1;
         std::thread::sleep(
@@ -75,7 +75,20 @@ fn record_h264(ff: &Arc<Ffmpeg>, path: &Path) {
                 .saturating_duration_since(Instant::now()),
         );
     }
-    while gw.status()[0].state != State::Live {
+    // Live, else the test fails (bug run 2026-12: a recording failed for good, or ended,
+    // kept this waiting for ever).
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        match &gw.status()[0].state {
+            State::Live => break,
+            State::Failed(e) => panic!("the fixture's recording failed: {e}"),
+            State::Done => panic!("the fixture's recording ended before it was live"),
+            State::Connecting | State::Retrying(_) => {}
+        }
+        assert!(
+            Instant::now() < end,
+            "the fixture's recording never went live"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
     gw.remove(id);

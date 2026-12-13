@@ -15,6 +15,70 @@ impl SiteManager {
             link.close("the Site Manager is stopping");
             return;
         }
+        // Counted for its address while this task runs (`_counted` dropped on every way
+        // out); one past the limit is closed (`IDN_LINK_PER_ADDRESS`).
+        let _counted = match self.0.per_address.take(&link.remote) {
+            Ok(c) => c,
+            Err(refused) => {
+                self.say_refused(&refused);
+                link.close("too many links from this address");
+                return;
+            }
+        };
+        self.link_counted(link).await;
+    }
+
+    /// A refusal for the per-address limit, logged at most once a minute per address.
+    fn say_refused(&self, refused: &per_address::Refused) {
+        if refused.log {
+            idn_open_protocol::log::log(&format!(
+                "site manager: links from {} refused: {} open from there already (IDN_LINK_PER_ADDRESS; said once a minute)",
+                refused.from, self.0.cfg.links_per_address
+            ));
+        }
+    }
+
+    /// Whether a WebSocket link from `remote` would be refused for its address's limit
+    /// now (logged as a refusal is): the HTTP side answers 429 instead of upgrading.
+    pub fn link_refused(&self, remote: &str) -> bool {
+        match self.0.per_address.full(remote) {
+            Some(refused) => {
+                self.say_refused(&refused);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A WebSocket the HTTP side upgraded, from `remote`: counted for its address from
+    /// here on, before the TLS inside it, and then served as a link. (Counted only once
+    /// the TLS was done, any number of upgraded sockets from one address each sat for
+    /// the handshake's whole timeout: lab round 2026-12.)
+    pub async fn link_ws(&self, ws: axum::extract::ws::WebSocket, remote: String) {
+        if self.stopping() {
+            return;
+        }
+        let _counted = match self.0.per_address.take(&remote) {
+            Ok(c) => c,
+            Err(refused) => {
+                self.say_refused(&refused);
+                return;
+            }
+        };
+        match idn_link::transport::accept_ws(ws, self.tls(), remote.clone()).await {
+            Ok(l) => self.link_counted(l).await,
+            Err(e) => idn_open_protocol::log::log(&format!(
+                "site manager: WebSocket link from {remote}: {e}"
+            )),
+        }
+    }
+
+    /// [`link`](Self::link), its address counted already.
+    async fn link_counted(&self, link: Link) {
+        if self.stopping() {
+            link.close("the Site Manager is stopping");
+            return;
+        }
         if link.alpn == idn_link::tls::ALPN_JOIN {
             if let Err(e) = self.join(&link).await {
                 idn_open_protocol::log::log(&format!(
@@ -63,15 +127,35 @@ impl SiteManager {
             link.close("no hello");
             return;
         }
-        if let Err(why) = self.admit_machine(&fp) {
-            let _ = wire::write_answer(&mut s, wire::ST_REFUSED, why.as_bytes()).await;
-            link.close("not admitted");
-            return;
-        }
-        let Some(mut m) = self.machine(&fp).or_else(|| self.record_at_link(&fp, &h)) else {
-            let _ = wire::write_answer(&mut s, wire::ST_REFUSED, b"unknown machine").await;
-            link.close("unknown");
-            return;
+        // Admitted, and its record read or made at this first link (a commit and its
+        // audit line), off the runtime's workers (code review 2026-12).
+        let (fp2, h2) = (fp.clone(), h.clone());
+        let admitted = sidecar::blocking(self, move |sm| {
+            Ok(match sm.admit_machine(&fp2) {
+                Err(why) => Err(Some(why)),
+                Ok(()) => sm
+                    .machine(&fp2)
+                    .or_else(|| sm.record_at_link(&fp2, &h2))
+                    .ok_or(None),
+            })
+        })
+        .await
+        .unwrap_or_else(|e| {
+            idn_open_protocol::log::log(&format!("site manager: a link's admission: {e}"));
+            Err(Some("the Site Manager is stopping; try again"))
+        });
+        let mut m = match admitted {
+            Ok(m) => m,
+            Err(Some(why)) => {
+                let _ = wire::write_answer(&mut s, wire::ST_REFUSED, why.as_bytes()).await;
+                link.close("not admitted");
+                return;
+            }
+            Err(None) => {
+                let _ = wire::write_answer(&mut s, wire::ST_REFUSED, b"unknown machine").await;
+                link.close("unknown");
+                return;
+            }
         };
         let cfg = self.config_for(&m);
         if wire::write_answer(
@@ -97,14 +181,20 @@ impl SiteManager {
         // everywhere, as on the LAN; a token's name stays the enrolment's label
         // (`enrolled_as`). Its topic stays as made.
         let own_name = super::enrol::hello_name(&h);
-        match self.update_machine(&fp, |r| {
-            r.version = version;
-            r.carrier = carrier;
-            r.last_seen_ms = seen;
-            if let Some(n) = &own_name {
-                r.name = n.clone();
-            }
-        }) {
+        // (A commit: off the runtime's workers, code review 2026-12.)
+        let fp2 = fp.clone();
+        let updated = sidecar::blocking(self, move |sm| {
+            sm.update_machine(&fp2, |r| {
+                r.version = version;
+                r.carrier = carrier;
+                r.last_seen_ms = seen;
+                if let Some(n) = &own_name {
+                    r.name = n.clone();
+                }
+            })
+        })
+        .await;
+        match updated {
             Ok(Some(fresh)) => m = fresh,
             Ok(None) => {
                 link.close("unknown");
@@ -119,8 +209,14 @@ impl SiteManager {
             return;
         }
         // A version this Site Manager doesn't work with is shown (API, journal, log), not
-        // refused: the machine's update comes over this same link.
-        self.version_linked(&m, &was_version);
+        // refused: the machine's update comes over this same link. (A sidecar's journal
+        // commit: off the runtime's workers, code review 2026-12.)
+        let (m2, was) = (m.clone(), was_version.clone());
+        let _ = sidecar::blocking(self, move |sm| {
+            sm.version_linked(&m2, &was);
+            Ok(())
+        })
+        .await;
         let clock_offset_ms = h
             .get("time_ms")
             .and_then(|t| t.as_i64())
@@ -168,6 +264,8 @@ impl SiteManager {
             }
             on.insert(fp.clone(), (link.clone(), online, me_id))
         };
+        // Counted until this task ends: a stop waits for its `Offline` to be journalled.
+        let _running = super::LinkRunning::new(&self.0.life.links_running);
         if let Some((old, _, _)) = replaced {
             old.close("replaced by a newer link");
         }
@@ -267,8 +365,8 @@ impl SiteManager {
                     // (The Node's own batches stay far below the cap.)
                     Ok(Err(BatchEnd::TooLarge)) => {
                         drop(items);
-                        let _ = wire::write_answer(&mut s, wire::ST_ERROR, b"batch too large")
-                            .await;
+                        let _ =
+                            wire::write_answer(&mut s, wire::ST_ERROR, b"batch too large").await;
                         return;
                     }
                     _ => return,
@@ -278,12 +376,14 @@ impl SiteManager {
                 let _ = wire::write_answer(&mut s, wire::ST_OK, &statuses).await;
             });
         };
-        let mut on = self.0.online.lock_ok();
-        let mine = on.get(&fp).is_some_and(|(_, _, id)| *id == me_id);
-        if mine {
-            on.remove(&fp);
-        }
-        drop(on);
+        let mine = {
+            let mut on = self.0.online.lock_ok();
+            let mine = on.get(&fp).is_some_and(|(_, _, id)| *id == me_id);
+            if mine {
+                on.remove(&fp);
+            }
+            mine
+        };
         if !mine {
             return; // a newer link took over; it is still online
         }
@@ -293,7 +393,11 @@ impl SiteManager {
             "site manager: {}'s link ended ({}, {}): {why}; offline",
             m.name, link.transport, link.remote
         ));
-        let _ = self.update_machine(&fp, |m| m.last_seen_ms = wire::now_ms());
+        let fp2 = fp.clone();
+        let _ = sidecar::blocking(self, move |sm| {
+            sm.update_machine(&fp2, |m| m.last_seen_ms = wire::now_ms())
+        })
+        .await;
         self.emit(Event::Offline(fp));
     }
 
@@ -302,7 +406,7 @@ impl SiteManager {
             wire::OP_PING => (wire::ST_OK, Vec::new()),
             // (Messages, values and files come in a batch: `handle_batch`.)
             // An update's pieces (idn-site-manager.md §SM.9): answered here, not by the application.
-            wire::OP_REQUEST if it.kind == "idn.update.piece" => {
+            wire::OP_REQUEST if it.kind == KIND_UPDATE_PIECE => {
                 let me = self.clone();
                 let fp = fp.to_owned();
                 tokio::task::spawn_blocking(move || me.update_piece(&fp, &it))
@@ -338,7 +442,11 @@ impl SiteManager {
     /// The machine's tags when inbox item `seq` arrived (kept with each item; `None` if
     /// they can't be read: its machine's tags now are used).
     pub fn inbox_tags(&self, seq: u64) -> Option<String> {
-        self.0.store.read(|r| r.get(INBOX_TAGS, &seq)).ok().flatten()
+        self.0
+            .store
+            .read(|r| r.get(INBOX_TAGS, &seq))
+            .ok()
+            .flatten()
     }
 
     /// Forgets an inbox item the application's side has taken; a message or file is kept
@@ -352,16 +460,27 @@ impl SiteManager {
         if seqs.is_empty() {
             return Ok(());
         }
-        self.0.store.write(|w| {
-            for seq in seqs {
-                let gone = w.remove(INBOX, seq)?;
-                w.remove(INBOX_TAGS, seq)?;
-                if let Some(rec) = gone {
-                    self.keep_recent(w, &rec)?;
-                }
+        self.0.store.write(|w| self.inbox_done_in(w, seqs))
+    }
+
+    /// [`inbox_done_all`](Self::inbox_done_all) in the write `w` (a refusal's dead letter
+    /// kept in the same one).
+    pub(super) fn inbox_done_in(&self, w: &idn_store::Write<'_>, seqs: &[u64]) -> io::Result<()> {
+        for seq in seqs {
+            let gone = w.remove(INBOX, seq)?;
+            w.remove(INBOX_TAGS, seq)?;
+            // Its retry count too, however it was taken (`POST /api/inbox/{seq}/done` left
+            // it for good, and every stream ack after made a commit more; bug run 2026-12).
+            // (Looked at first: a removal would make the table where there is none.)
+            if w.get(sidecar::STREAM_RETRIES, seq)?.is_some() {
+                w.remove(sidecar::STREAM_RETRIES, seq)?;
             }
-            Ok(())
-        })
+            if let Some(rec) = gone {
+                inbox_by_take(w, *seq, &rec)?;
+                self.keep_recent(w, &rec)?;
+            }
+        }
+        Ok(())
     }
 
     /// Stores items from `fp`, in order, each unless its id was seen: its inbox sequence,
@@ -386,23 +505,33 @@ impl SiteManager {
                 .unwrap_or_else(|_| Err(io::Error::other("the Site Manager is stopping")));
         }
         let batches = std::mem::take(&mut *self.0.store_waiting.lock_ok());
-        match self.store_batches(&batches) {
-            Ok(results) => {
+        let trimmed = match self.store_batches(&batches) {
+            Ok((results, trimmed)) => {
                 for ((_, _, tx), r) in batches.iter().zip(results) {
                     let _ = tx.send(Ok(r));
                 }
+                trimmed
             }
             Err(e) => {
                 for (_, _, tx) in &batches {
                     let _ = tx.send(Err(io::Error::new(e.kind(), e.to_string())));
                 }
+                Vec::new()
             }
+        };
+        // The next commit needn't wait for what is told of the inbox's limit.
+        drop(_c);
+        for (fp, dead) in &trimmed {
+            self.inbox_trimmed(fp, dead);
         }
         rx.recv()
             .unwrap_or_else(|_| Err(io::Error::other("the store's commit went away")))
     }
 
-    /// Machines' batches stored in one transaction.
+    /// Machines' batches stored in one transaction; a machine then over the inbox's
+    /// limit has its oldest items made dead letters in the same one
+    /// ([`inbox_trim_in`](Self::inbox_trim_in)): those dead letters' numbers by machine
+    /// come back beside the sequences, to be told once the commit is done.
     #[allow(clippy::type_complexity)]
     fn store_batches(
         &self,
@@ -411,9 +540,11 @@ impl SiteManager {
             Vec<Item>,
             std::sync::mpsc::SyncSender<io::Result<Vec<Option<u64>>>>,
         )],
-    ) -> io::Result<Vec<Vec<Option<u64>>>> {
-        let out = self.0.store.write(|w| {
+    ) -> io::Result<(Vec<Vec<Option<u64>>>, Vec<(String, Vec<u64>)>)> {
+        let (out, trimmed) = self.0.store.write(|w| {
             let mut out = Vec::with_capacity(batches.len());
+            // The dead letters made of machines' oldest items (the inbox full for them).
+            let mut trimmed: Vec<(String, Vec<u64>)> = Vec::new();
             // Never reused once the inbox has emptied: delivery keeps its place by it.
             let last = w.last(INBOX)?.map_or(0, |(k, _)| k);
             let mut seq = w.get(COUNTS, "inbox")?.unwrap_or(0).max(last);
@@ -438,17 +569,22 @@ impl SiteManager {
                     b.extend_from_slice(&store::encode(it));
                     w.insert(INBOX, &seq, b.as_slice())?;
                     w.insert(INBOX_TAGS, &seq, tags.as_str())?;
+                    inbox_by_put(w, seq, &b)?;
                     r.push(Some(seq));
+                }
+                let dead = self.inbox_trim_in(w, fp)?;
+                if !dead.is_empty() {
+                    trimmed.push((fp.clone(), dead));
                 }
                 out.push(r);
             }
             w.insert(COUNTS, "inbox", &seq)?;
-            Ok(out)
+            Ok((out, trimmed))
         })?;
         for s in out.iter().flatten().flatten() {
             let _ = self.0.events.send(Event::Stored(*s));
         }
-        Ok(out)
+        Ok((out, trimmed))
     }
 
     /// A batch of items to store (messages, values, files) from `fp`: a status for each,
@@ -491,11 +627,22 @@ impl SiteManager {
             Ok(seqs) => {
                 // The machine's carrier, when its values say it changed (`node/carrier`,
                 // idn-site-manager.md §SM.9): the record then offers it that application's
-                // releases.
-                for a in after.iter().filter(|a| a.values) {
-                    self.note_carrier(fp, a.payload.as_deref().unwrap_or_default());
-                }
-                let machine = self.machine(fp).map(|m| m.topic).unwrap_or_default();
+                // releases. (A commit when it changed, and the record read: off the
+                // runtime's workers, code review 2026-12.)
+                let values: Vec<Vec<u8>> = after
+                    .iter()
+                    .filter(|a| a.values)
+                    .map(|a| a.payload.clone().unwrap_or_default())
+                    .collect();
+                let fp2 = fp.to_owned();
+                let machine = sidecar::blocking(self, move |sm| {
+                    for v in &values {
+                        sm.note_carrier(&fp2, v);
+                    }
+                    Ok(sm.machine(&fp2).map(|m| m.topic).unwrap_or_default())
+                })
+                .await
+                .unwrap_or_default();
                 for (a, seq) in after.iter().zip(seqs) {
                     if seq.is_none() {
                         statuses[a.i] = wire::ST_DUPLICATE;
@@ -595,9 +742,10 @@ impl crate::machine_ops::LinkSide for LinkCommands {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> io::Result<(u8, Vec<u8>)> {
-        let sm = self.sm.upgrade().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotConnected, "the link isn't running")
-        })?;
+        let sm = self
+            .sm
+            .upgrade()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the link isn't running"))?;
         // (From a thread outside the runtime: the LAN API's, or a blocking task.)
         self.rt.block_on(sm.command(fp, kind, payload, timeout))
     }
@@ -648,31 +796,29 @@ impl SiteManager {
     /// Sets the forwarded QUIC `host:port` (`None`: none), kept on the volume; machines on
     /// the WebSocket are offered it at once.
     pub fn set_quic_public(&self, public: Option<&str>) -> io::Result<()> {
-        let public = public.map(str::trim).filter(|p| !p.is_empty());
-        if let Some(p) = public
-            && !idn_nat::punch::valid_public(p)
-        {
-            return Err(idn_common::err::invalid_input(
-                "the QUIC address is a host:port, as forwarded on the router",
-            ));
-        }
-        let mut s = load_settings(&self.0.cfg.data_dir);
-        s.quic_public = Some(public.unwrap_or("").to_owned());
-        self.save_settings(&s)?;
-        self.0.reach.lock_ok().public = public.map(str::to_owned);
-        self.0.offers.send_modify(|n| *n += 1);
+        let public = quic_public_checked(public)?;
+        self.update_settings(|s| s.quic_public = Some(public.clone().unwrap_or_default()))?;
+        self.quic_public_now(public);
         Ok(())
+    }
+
+    /// The forwarded QUIC address taken up (already kept): machines on the WebSocket are
+    /// offered it at once.
+    pub(super) fn quic_public_now(&self, public: Option<String>) {
+        self.0.reach.lock_ok().public = public;
+        self.0.offers.send_modify(|n| *n += 1);
     }
 
     /// Sets the STUN servers (none: no hole punching), kept on the volume; asked at once.
     pub fn set_stun_servers(&self, servers: &[String]) -> io::Result<()> {
-        let list = stun_list(&servers.join(","));
-        if list.iter().any(|s| s.len() > 255 || s.contains(['/', ' ', '@'])) {
-            return Err(idn_common::err::invalid_input("a STUN server is a host[:port]"));
-        }
-        let mut s = load_settings(&self.0.cfg.data_dir);
-        s.stun = Some(list.clone());
-        self.save_settings(&s)?;
+        let list = stun_checked(servers)?;
+        self.update_settings(|s| s.stun = Some(list.clone()))?;
+        self.stun_servers_now(list);
+        Ok(())
+    }
+
+    /// The STUN servers taken up (already kept): asked at once.
+    pub(super) fn stun_servers_now(&self, list: Vec<String>) {
         {
             let mut r = self.0.reach.lock_ok();
             r.stun = list;
@@ -684,16 +830,30 @@ impl SiteManager {
         }
         self.0.stun_now.notify_one();
         self.0.offers.send_modify(|n| *n += 1);
-        Ok(())
     }
 
-    pub(super) fn save_settings(&self, s: &SiteSettings) -> io::Result<()> {
-        idn_common::fsutil::write_atomic(
-            &self.0.cfg.data_dir.join("settings.json"),
-            &serde_json::to_vec_pretty(s).unwrap_or_default(),
-        )?;
-        self.files_changed();
-        Ok(())
+    /// One change to the link's settings, kept in the site's store: its copy taken,
+    /// changed by `change` and written whole in one transaction, one change at a time; the
+    /// copy the Site Manager reads ([`Self::saved_settings`]) replaced only once the store
+    /// has it. Returns them as written. Each setter read, changed and wrote by itself: two
+    /// changes at once (two administrators, or one and a background save) lost one of them
+    /// (code review 2026-12). A commit: never on the runtime's worker threads.
+    pub(super) fn update_settings(
+        &self,
+        change: impl FnOnce(&mut SavedSettings),
+    ) -> io::Result<SavedSettings> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock_ok();
+        let mut s = self.saved_settings();
+        change(&mut s);
+        crate::site_state::save(&self.0.store, SETTINGS_ROW, &s)?;
+        *self.0.link_settings.lock_ok() = s.clone();
+        Ok(s)
+    }
+
+    /// The link's settings as kept now (the Site Manager's copy of the store's row).
+    pub(super) fn saved_settings(&self) -> SavedSettings {
+        self.0.link_settings.lock_ok().clone()
     }
 
     /// What a machine on the WebSocket is offered now.
@@ -842,9 +1002,6 @@ impl SiteManager {
         }
     }
 
-    /// Sends a WebSocket link the offer, and again whenever it changes, while it lasts.
-    /// One that didn't get through (a stalled stream, a slow machine) is said and sent
-    /// again at the next change, or after `retry_s` if nothing changes first.
     /// The link's round trip, by a ping of the Site Manager's own every [`RTT_EVERY`]
     /// (answered by the machine at once), kept in its `online` while this link is the
     /// machine's (lab N32).
@@ -878,6 +1035,9 @@ impl SiteManager {
         }
     }
 
+    /// Sends a WebSocket link the offer, and again whenever it changes, while it lasts.
+    /// One that didn't get through (a stalled stream, a slow machine) is said and sent
+    /// again at the next change, or after `retry_s` if nothing changes first.
     pub(super) async fn offer_quic(self, link: Link) {
         let mut changes = self.0.offers.subscribe();
         let mut said: Option<String> = None;
@@ -974,43 +1134,41 @@ impl SiteManager {
                 let asked = body.get("addr").and_then(|a| a.as_str()).unwrap_or("");
                 let q = self.0.quic.lock_ok().clone();
                 let Some(q) = q else {
-                    return (wire::ST_REFUSED, b"QUIC is off on this Site Manager".to_vec());
+                    return (
+                        wire::ST_REFUSED,
+                        b"QUIC is off on this Site Manager".to_vec(),
+                    );
                 };
                 let Ok(local) = q.local_addr() else {
                     return (wire::ST_ERROR, b"the QUIC socket has no address".to_vec());
                 };
                 let Some(to) = idn_nat::punch::punch_target(asked, local) else {
-                    return (wire::ST_REFUSED, b"not an address to punch towards".to_vec());
+                    return (
+                        wire::ST_REFUSED,
+                        b"not an address to punch towards".to_vec(),
+                    );
                 };
                 // Only towards the address the machine's link comes from (its router's
                 // mapping, another port of it): any other would let a machine have this
                 // Site Manager send to hosts of its choosing, inside its network too.
+                // A refusal names both addresses and says the link stays as it is (the
+                // machine's status shows it).
                 let seen = self
                     .0
                     .online
                     .lock_ok()
                     .get(fp)
-                    // A QUIC link's is `IP:port`; a WebSocket's the client's IP alone (a
-                    // trusted proxy's forwarded address taken).
-                    .and_then(|(l, _, _)| {
-                        l.remote
-                            .parse::<SocketAddr>()
-                            .map(|a| a.ip())
-                            .or_else(|_| l.remote.parse::<std::net::IpAddr>())
-                            .ok()
-                    })
-                    .map(|ip| ip.to_canonical());
-                if seen != Some(to.ip().to_canonical()) {
+                    .and_then(|(l, _, _)| peer_ip(l));
+                if let Err(why) = from_link_source(seen, to.ip()) {
                     return (
                         wire::ST_REFUSED,
-                        b"not the address this machine's link comes from".to_vec(),
+                        format!("{why}; the link stays on the WebSocket").into_bytes(),
                     );
                 }
                 {
                     let now = std::time::Instant::now();
                     let mut p = self.0.punched.lock_ok();
-                    if p
-                        .get(fp)
+                    if p.get(fp)
                         .is_some_and(|t| now.duration_since(*t) < idn_link::punch::PUNCH_MIN_GAP)
                     {
                         return (wire::ST_REFUSED, b"asked too soon".to_vec());
@@ -1051,7 +1209,7 @@ impl SiteManager {
             // The machine leaves the site (idn-link.md §L.4.4): as its `idn_leave` on the
             // trust connection, its certificates revoked and the machine free to join
             // again; the authority's `Left` marks its record and closes this link.
-            LEAVE => match self.0.authority.leave(fp) {
+            idn_link::machine::client::LEAVE => match self.0.authority.leave(fp) {
                 Ok(()) => (wire::ST_OK, Vec::new()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     self.machine_left(fp);
@@ -1079,7 +1237,9 @@ impl SiteManager {
         else {
             return refuse("to: a source's IP:port");
         };
-        let Some(addr) = body["addr"].as_str().and_then(|a| a.parse::<SocketAddr>().ok())
+        let Some(addr) = body["addr"]
+            .as_str()
+            .and_then(|a| a.parse::<SocketAddr>().ok())
         else {
             return refuse("addr: this machine's public address");
         };
@@ -1090,16 +1250,9 @@ impl SiteManager {
             .online
             .lock_ok()
             .get(fp)
-            .and_then(|(l, _, _)| {
-                l.remote
-                    .parse::<SocketAddr>()
-                    .map(|a| a.ip())
-                    .or_else(|_| l.remote.parse::<std::net::IpAddr>())
-                    .ok()
-            })
-            .map(|ip| ip.to_canonical());
-        if seen != Some(addr.ip().to_canonical()) {
-            return refuse("not the address this machine's link comes from");
+            .and_then(|(l, _, _)| peer_ip(l));
+        if let Err(why) = from_link_source(seen, addr.ip()) {
+            return refuse(format!("{why}; no direct link").as_str());
         }
         {
             let now = std::time::Instant::now();
@@ -1149,18 +1302,14 @@ impl SiteManager {
                 .online
                 .lock_ok()
                 .iter()
-                .find(|(f, (l, _, _))| {
-                    f.as_str() != fp
-                        && l.remote
-                            .parse::<SocketAddr>()
-                            .map(|a| a.ip())
-                            .or_else(|_| l.remote.parse::<std::net::IpAddr>())
-                            .is_ok_and(|a| a.to_canonical() == ip)
-                })
+                .find(|(f, (l, _, _))| f.as_str() != fp && peer_ip(l) == Some(ip))
                 .map(|(f, _)| f.clone())
         });
         let Some(other) = other else {
-            return (wire::ST_ERROR, b"no machine of the site has that address".to_vec());
+            return (
+                wire::ST_ERROR,
+                b"no machine of the site has that address".to_vec(),
+            );
         };
         let offer = serde_json::json!({
             "from": fp,
@@ -1183,8 +1332,92 @@ impl SiteManager {
     }
 }
 
-/// A machine leaving the site over its link (the Node's `idn_node::link::client::LEAVE`).
-pub(crate) const LEAVE: &str = "idn.link.leave";
+/// The address link `l` comes from (canonical: an IPv4 address mapped into IPv6 as
+/// IPv4), the one rule for it (code review 2026-12): a QUIC link's remote is `IP:port`,
+/// a WebSocket's the client's IP alone (a trusted proxy's forwarded address taken).
+fn peer_ip(l: &Link) -> Option<std::net::IpAddr> {
+    l.remote
+        .parse::<SocketAddr>()
+        .map(|a| a.ip())
+        .or_else(|_| l.remote.parse::<std::net::IpAddr>())
+        .ok()
+        .map(|ip| ip.to_canonical())
+}
+
+/// Whether a machine may have the Site Manager (or another machine) send towards `asked`,
+/// the public address it says STUN saw: only when it is `seen`, the address its link comes
+/// from ([`peer_ip`]), so nobody has packets sent to hosts of their choosing. Compared
+/// canonically (an IPv4 address mapped into IPv6 is that IPv4 address). Refused: why, both
+/// addresses named, for the machine's status. The usual cause is harmless: a machine on
+/// the Site Manager's own network (or the same host) whose STUN server sees the site's
+/// way out to the internet, where its link comes by a local address.
+fn from_link_source(
+    seen: Option<std::net::IpAddr>,
+    asked: std::net::IpAddr,
+) -> Result<(), String> {
+    let asked = asked.to_canonical();
+    let Some(seen) = seen.map(|s| s.to_canonical()) else {
+        return Err(format!(
+            "{asked} (this machine as STUN saw it) can't be checked: the address its link \
+             comes from isn't known"
+        ));
+    };
+    if seen == asked {
+        return Ok(());
+    }
+    // A private address (or loopback, link-local, an overlay's 100.64.0.0/10; IPv6 unique
+    // local fc00::/7 and link-local fe80::/10): the link doesn't cross the internet.
+    let local = match seen {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments()[0];
+            v6.is_loopback() || (s & 0xfe00) == 0xfc00 || (s & 0xffc0) == 0xfe80
+        }
+    };
+    let hint = if local {
+        " (the link comes over a local network or a VPN: hole punching is for links across \
+         the internet)"
+    } else {
+        ""
+    };
+    Err(format!(
+        "{asked} (this machine as STUN saw it) isn't the address its link comes from \
+         ({seen}), and only that one is punched to{hint}"
+    ))
+}
+
+/// A forwarded QUIC `host:port` as given (trimmed; empty: none), checked.
+pub(super) fn quic_public_checked(public: Option<&str>) -> io::Result<Option<String>> {
+    let public = public.map(str::trim).filter(|p| !p.is_empty());
+    if let Some(p) = public
+        && !idn_nat::punch::valid_public(p)
+    {
+        return Err(idn_common::err::invalid_input(
+            "the QUIC address is a host:port, as forwarded on the router",
+        ));
+    }
+    Ok(public.map(str::to_owned))
+}
+
+/// STUN servers as given, checked: each a `host[:port]`.
+pub(super) fn stun_checked(servers: &[String]) -> io::Result<Vec<String>> {
+    let list = stun_list(&servers.join(","));
+    if list
+        .iter()
+        .any(|s| s.len() > 255 || s.contains(['/', ' ', '@']))
+    {
+        return Err(idn_common::err::invalid_input(
+            "a STUN server is a host[:port]",
+        ));
+    }
+    Ok(list)
+}
 
 /// The most items one batch stream holds.
 const MAX_BATCH_ITEMS: usize = 1000;
@@ -1236,12 +1469,16 @@ impl SiteManager {
     /// Turns port mapping on the router on or off, kept on the volume; the port is mapped
     /// (or the mapping deleted) at once.
     pub fn set_portmap(&self, on: bool) -> io::Result<()> {
-        let mut s = load_settings(&self.0.cfg.data_dir);
-        s.portmap = Some(on);
-        self.save_settings(&s)?;
+        self.update_settings(|s| s.portmap = Some(on))?;
+        self.portmap_now(on);
+        Ok(())
+    }
+
+    /// Port mapping turned on or off (already kept): mapped, or the mapping deleted, at
+    /// once.
+    pub(super) fn portmap_now(&self, on: bool) {
         self.0.reach.lock_ok().portmap = on;
         self.0.portmap_now.notify_one();
-        Ok(())
     }
 
     /// Keeps the QUIC port mapped on the router while port mapping is on: at the start, at
@@ -1414,7 +1651,10 @@ impl SiteManager {
             let said = match gone {
                 Ok(Ok(())) => format!("{} deleted on the router", m.external),
                 Ok(Err(e)) => format!("{} not deleted on the router: {e}", m.external),
-                Err(_) => format!("{} not deleted: the router didn't answer in time", m.external),
+                Err(_) => format!(
+                    "{} not deleted: the router didn't answer in time",
+                    m.external
+                ),
             };
             idn_open_protocol::log::log(&format!("site manager: port mapping: {said}"));
         }
@@ -1436,5 +1676,48 @@ impl SiteManager {
         if had {
             self.0.offers.send_modify(|n| *n += 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A punch (or a direct link) goes only to the address the machine's link comes from,
+    /// compared canonically; refused, both addresses are named, and a link over a local
+    /// network says so (lab: a machine on the Site Manager's LAN, STUN seeing the site's
+    /// way out).
+    #[test]
+    fn punching_goes_only_where_the_link_comes_from() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        // The same address, either way mapped into IPv6.
+        assert_eq!(from_link_source(Some(ip("198.51.100.7")), ip("198.51.100.7")), Ok(()));
+        assert_eq!(
+            from_link_source(Some(ip("::ffff:198.51.100.7")), ip("198.51.100.7")),
+            Ok(())
+        );
+        assert_eq!(
+            from_link_source(Some(ip("198.51.100.7")), ip("::ffff:198.51.100.7")),
+            Ok(())
+        );
+        assert_eq!(from_link_source(Some(ip("2001:db8::7")), ip("2001:db8::7")), Ok(()));
+        // Another address: refused, both named.
+        let e = from_link_source(Some(ip("198.51.100.7")), ip("203.0.113.9")).unwrap_err();
+        assert!(e.contains("203.0.113.9") && e.contains("(198.51.100.7)"), "{e}");
+        assert!(!e.contains("local network"), "{e}");
+        // The link over the LAN, STUN seeing the way out: said as such.
+        let e = from_link_source(Some(ip("::ffff:192.168.1.20")), ip("::ffff:203.0.113.9"))
+            .unwrap_err();
+        assert!(e.contains("203.0.113.9 ") && e.contains("(192.168.1.20)"), "{e}");
+        assert!(e.contains("local network"), "{e}");
+        for lan in ["10.1.2.3", "172.18.0.4", "127.0.0.1", "100.70.1.2", "fd00::4", "::1"] {
+            let e = from_link_source(Some(ip(lan)), ip("203.0.113.9")).unwrap_err();
+            assert!(e.contains("local network"), "{lan}: {e}");
+        }
+        // Another family is another address (the machine's other punch may match).
+        assert!(from_link_source(Some(ip("2001:db8::7")), ip("198.51.100.7")).is_err());
+        // No address for the link: refused.
+        let e = from_link_source(None, ip("198.51.100.7")).unwrap_err();
+        assert!(e.contains("isn't known"), "{e}");
     }
 }

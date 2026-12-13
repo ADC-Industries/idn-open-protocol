@@ -53,22 +53,26 @@ impl Switcher {
             // recordings froze while the old card's thread was joined and the new one
             // opened.
             let device = card.map(|d| Some(d).filter(|d| !d.is_empty() && d != "default"));
-            let card = &self.shared.monitor_card;
+            let card = &self.shared.monitor.monitor_card;
             if let Some(d) = &device
                 && card.lock_ok().as_ref().is_some_and(|c| c.device == *d)
             {
                 return Ok(());
             }
-            let old = card.lock_ok().take();
+            // The new card opens before the old one is swapped out: one that won't open
+            // leaves the old one playing and the state naming it (bug run 2026-12).
+            let new = match device {
+                Some(d) => {
+                    // The frame clock gives it a frame's sound at a time: a frame and 20 ms
+                    // against the clock's jitter.
+                    let (num, den) = self.shared.cfg.fps;
+                    let frame_ms = 1000 * den.max(1) / num.max(1);
+                    Some(crate::card::CardOut::start(d, frame_ms + 20)?)
+                }
+                None => None,
+            };
+            let old = std::mem::replace(&mut *card.lock_ok(), new);
             drop(old);
-            if let Some(d) = device {
-                // The frame clock gives it a frame's sound at a time: a frame and 20 ms
-                // against the clock's jitter.
-                let (num, den) = self.shared.cfg.fps;
-                let frame_ms = 1000 * den.max(1) / num.max(1);
-                let new = crate::card::CardOut::start(d, frame_ms + 20)?;
-                *card.lock_ok() = Some(new);
-            }
             Ok(())
         }
         #[cfg(not(feature = "card"))]
@@ -81,7 +85,7 @@ impl Switcher {
     /// The monitor's sound card's state, while there is one.
     pub(super) fn monitor_card_status(&self) -> Value {
         #[cfg(feature = "card")]
-        if let Some(c) = self.shared.monitor_card.lock_ok().as_ref() {
+        if let Some(c) = self.shared.monitor.monitor_card.lock_ok().as_ref() {
             return c.status();
         }
         Value::Null
@@ -89,10 +93,11 @@ impl Switcher {
 
     /// The monitor's sound for a browser (§S.24): from frame `from` on (0, or one no
     /// longer kept: the newest 100 ms), waiting up to `wait` for some. Returns the first
-    /// frame's number and 16-bit stereo, interleaved, at 48 kHz. Asking keeps the sound
+    /// frame's number and 16-bit stereo, interleaved, at the switcher's rate
+    /// ([`rate`](Self::rate)). Asking keeps the sound
     /// coming for 3 s.
     pub fn monitor_listen(&self, from: u64, wait: Duration) -> (u64, Vec<i16>) {
-        let mut out = self.shared.monitor_out.lock_ok();
+        let mut out = self.shared.monitor.monitor_out.lock_ok();
         if out.listened.is_none_or(|t| t.elapsed() >= LISTEN_KEEP) {
             // Starting again: what was kept before is old.
             out.ring.clear();
@@ -106,6 +111,7 @@ impl Switcher {
             }
             out = self
                 .shared
+                .monitor
                 .monitor_ready
                 .wait_timeout(out, left)
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -116,7 +122,8 @@ impl Switcher {
         let first = if from >= start && from < out.end {
             from
         } else {
-            out.end.saturating_sub(kept.min(rate() as u64 / 10))
+            out.end
+                .saturating_sub(kept.min(self.shared.rate() as u64 / 10))
         };
         let skip = ((first - start) * 2) as usize;
         (first, out.ring.iter().skip(skip).copied().collect())
@@ -137,30 +144,34 @@ impl Switcher {
     /// The sound card's state, while it is the sound.
     pub(super) fn card_status(&self) -> Value {
         #[cfg(feature = "card")]
-        if let Some(c) = self.shared.card.lock_ok().as_ref() {
+        if let Some(c) = self.shared.sound.card.lock_ok().as_ref() {
             return c.status();
         }
         Value::Null
     }
 
-    /// The stream's sound: where from, a gain (dB) and a delay (ms, 0–500).
     /// The program sound's gain (dB) and delay (ms) now.
     pub fn audio_trim(&self) -> (f32, u32) {
         let s = self.shared.state.lock_ok();
         (s.gain_db, s.delay_ms)
     }
 
+    /// The stream's sound: where from, a gain (dB) and a delay. `delay_ms` (0 to 2000,
+    /// §S.28) holds back the sound that comes without pictures (a desk's mix, a card), to
+    /// meet the pictures; it is the same whichever input shows. An input's own sound is
+    /// not held by it: that has the input's own delays
+    /// ([`input_delays`](Self::input_delays)).
     pub fn audio(&self, source: AudioSource, gain_db: f32, delay_ms: u32) -> Result<(), String> {
         if let AudioSource::Input(id) = source {
             self.slot(id)?;
         }
-        if source == AudioSource::Routed && self.shared.router.lock_ok().is_none() {
+        if source == AudioSource::Routed && self.shared.routing.router.lock_ok().is_none() {
             return Err("no routable receiver: the switcher needs the machine's IDN Node".into());
         }
-        let delay = delay_ms.min(500);
+        let delay = delay_ms.min(SOUND_DELAY_MOST as u32);
         {
             #[cfg(feature = "card")]
-            let mut card = self.shared.card.lock_ok();
+            let mut card = self.shared.sound.card.lock_ok();
             match &source {
                 #[cfg(feature = "card")]
                 AudioSource::Card { device, first } => {
@@ -171,14 +182,34 @@ impl Switcher {
                             c.lane.set_latency(latency)
                         }
                         _ => {
-                            *card = None;
-                            let lane = self.shared.mixer.lane(&LaneConfig {
-                                latency_ms: latency,
-                                max_correction_ppm: 1000.0,
-                                keep_start_level: true,
-                                ..Default::default()
-                            });
-                            *card = Some(crate::card::CardIn::start(device.clone(), *first, lane)?);
+                            let lane = |latency_ms| {
+                                self.shared.sound.mixer.lane(&LaneConfig {
+                                    latency_ms,
+                                    max_correction_ppm: 1000.0,
+                                    keep_start_level: true,
+                                    ..Default::default()
+                                })
+                            };
+                            // The new card opens before the old one stops: one that won't
+                            // open (unplugged, busy) leaves the working one playing and
+                            // the state naming it. Another pair of the same card stops it
+                            // first (a device may open only once) and is opened again if
+                            // the new pair fails (bug run 2026-12).
+                            let same = card.as_ref().is_some_and(|c| c.device == *device);
+                            let before = card
+                                .take_if(|_| same)
+                                .map(|c| (c.device.clone(), c.first, c.lane.latency_ms()));
+                            let started =
+                                crate::card::CardIn::start(device.clone(), *first, lane(latency));
+                            match started {
+                                Ok(new) => *card = Some(new),
+                                Err(e) => {
+                                    if let Some((d, f, ms)) = before {
+                                        *card = crate::card::CardIn::start(d, f, lane(ms)).ok();
+                                    }
+                                    return Err(e);
+                                }
+                            }
                         }
                     }
                 }
@@ -223,10 +254,10 @@ impl Switcher {
     /// meter, with no one listening).
     pub fn meters(&self) -> Value {
         let inputs = self.shared.inputs.lock_ok().clone();
-        let mut out = self.shared.monitor_out.lock_ok();
+        let mut out = self.shared.monitor.monitor_out.lock_ok();
         out.metered = Some(Instant::now());
         json!({
-            "inputs": inputs.iter().map(|(id, slot)| (id.to_string(), json!(slot.meter.lock_ok().db())))
+            "inputs": inputs.iter().map(|(id, slot)| (id.to_string(), json!(slot.sound.meter.lock_ok().db())))
                 .collect::<serde_json::Map<_, _>>(),
             "stream": out.stream.db(),
             "monitor": out.monitor.db(),
@@ -237,10 +268,10 @@ impl Switcher {
     /// `None` until the first one is drawn.
     pub fn multiview_jpeg(&self) -> Option<Arc<Vec<u8>>> {
         let sh = &self.shared;
-        *sh.multiview_wanted.lock_ok() = Instant::now() + Duration::from_secs(5);
-        let (n, f) = sh.multiview.lock_ok().clone();
+        *sh.mv.multiview_wanted.lock_ok() = Instant::now() + Duration::from_secs(5);
+        let (n, f) = sh.mv.multiview.lock_ok().clone();
         let f = f?;
-        let mut cache = sh.multiview_jpeg.lock_ok();
+        let mut cache = sh.mv.multiview_jpeg.lock_ok();
         if let Some((m, j)) = cache.as_ref()
             && *m == n
         {

@@ -7,7 +7,9 @@
 //! Prints, per block size: blocks received, latency median / p99 / max (sender's clock to
 //! arrival), the longest gap between arrivals, and the process's CPU time per second.
 
-use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, Publisher, PublisherConfig};
+use idn_open_protocol::api::{
+    AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig,
+};
 use idn_open_protocol::input::{Input, InputConfig, InputEvent, Transport};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,9 +28,7 @@ fn cpu_secs() -> f64 {
 }
 
 fn now_100ns() -> i64 {
-    idn_common::epoch::now()
-        .as_nanos() as i64
-        / 100
+    idn_common::epoch::now().as_nanos() as i64 / 100
 }
 
 fn main() {
@@ -93,13 +93,7 @@ fn main() {
                     let chans = (0..channels)
                         .map(|c| vec![(c as f32 + 1.0) / 100.0; n])
                         .collect();
-                    let _ = out.send_audio(
-                        AudioBlock {
-                            sample_rate: 48_000,
-                            channels: chans,
-                        },
-                        None,
-                    );
+                    let _ = out.send_audio(AudioBlock::new(48_000, chans), AudioOptions::default());
                     next += period;
                     if let Some(d) = next.checked_duration_since(Instant::now()) {
                         std::thread::sleep(d);

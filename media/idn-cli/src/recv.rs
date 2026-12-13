@@ -13,7 +13,8 @@ use idn_common::wav::WavWriter;
 use idn_open_protocol::control;
 use idn_open_protocol::hx;
 use idn_open_protocol::input::{
-    ConnectionState, Input, InputConfig, InputEvent, Transport, weave_fields,
+    ConnectionState, Input, InputConfig, InputEvent, Transport, VideoHeader, VideoIn,
+    weave_fields,
 };
 use idn_open_protocol::shq::{Fourcc, Picture, Plane};
 use std::fs::File;
@@ -33,8 +34,8 @@ struct Args {
     legacy: bool,
     /// Frames written to the Y4M files; later frames are decoded and counted only.
     max_frames: usize,
-    /// Files are written at all (`--out` or `--max-frames` given): pictures, the first
-    /// and last frame, the sound.
+    /// Files are written at all (`--out`, `--max-frames` or `--rgba` given): pictures,
+    /// the first and last frame, the sound.
     write_files: bool,
     /// Write the first N frames as RGBA (PAM files), converted by the input.
     rgba: usize,
@@ -61,6 +62,8 @@ struct Args {
     /// Ask IDN senders for bit-exact float audio (audio-f32/1).
     lossless_audio: bool,
     precise: bool,
+    /// Tell IDN senders this receiver wants 4:2:2 pictures only (InputConfig::accept_420 off, §E.16.4).
+    no_420: bool,
     /// One picture decoding at a time (InputConfig::parallel_decode off).
     serial_decode: bool,
     /// Skip pictures that are late instead of decoding every one.
@@ -74,51 +77,89 @@ struct Args {
 /// Sizes to cycle `set_max_size` through (`None` = full), and the period.
 type SizeCycle = (Vec<Option<(u32, u32)>>, Duration);
 
-fn parse_args() -> Args {
-    let mut it = idn_open_protocol::cli::Args::new(
-        "usage: idn recv <ip[:port] | \"HOST (source)\"> [--out DIR] [--seconds N] [--max-frames N]\n\
+/// The command line as it is read.
+type Cli = idn_open_protocol::cli::Args;
+
+/// `idn recv --help`.
+const USAGE: &str = "usage: idn recv <ip[:port] | \"HOST (source)\"> [--out DIR] [--seconds N] [--max-frames N]\n\
          \x20               [--name NAME] [--iface IPV4] [--low] [--legacy]\n\
          \x20               [--transport link,quic,tcp,udp,multicast | inline] [--frame-streams] [--regions] [--max-size WxH] [--quic-port P]\n\
          \x20               [--server HOST[:PORT] [--advertise]] [--no-reconnect] [--baseline-audio]\n\
-         \x20               [--passphrase TEXT | env IDN_PASSPHRASE] [--require-encryption] [--sticky-file PATH] [--no-node] [--precise]\n\
+         \x20               [--passphrase TEXT | env IDN_PASSPHRASE] [--require-encryption] [--sticky-file PATH] [--no-node] [--precise] [--no-420]\n\
          \x20               [--tally program|preview|both|off] [--rgba N] [--sdr-white NITS]\n\
          \x20               [--threads N (decoding threads, default: the IDN Node's setting, else cores up to 6)] [--serial-decode] [--skip-late]\n\
          \x20               (pictures are written to DIR, default idn-recv-out, only with --out or --max-frames)\n\
          \x20               [--sync GROUP [--sync-delay auto|frames:N|ms:N] [--sync-lead MS]] [--max-size-cycle WxH,full,...:SECS] [--low-cycle SECS]\n\
-         \x20               [--site (apply the site's options for this input, with --trust-dir or the IDN Node; they win over flags here)]",
-    );
-    let mut a = Args {
-        addr: String::new(),
-        out: PathBuf::from("idn-recv-out"),
-        seconds: 10,
-        name: "clean-room".into(),
-        low: false,
-        frame_streams: false,
-        max_size: None,
-        regions: false,
-        legacy: false,
-        max_frames: usize::MAX,
-        write_files: false,
-        rgba: 0,
-        sdr_white: 203.0,
-        sync: None,
-        site: false,
-        size_cycle: None,
-        low_cycle: None,
-        iface: None,
-        transports: vec!["link".into(), "quic".into()],
-        quic_port: 0,
-        server: None,
-        advertise: false,
-        no_reconnect: false,
-        lossless_audio: true,
-        precise: false,
-        serial_decode: false,
-        skip_late: false,
-        tally: (false, false),
-        secure: Default::default(),
-        secure_cfg: None,
-    };
+         \x20               [--site (apply the site's options for this input, with --trust-dir or the IDN Node; they win over flags here)]";
+
+impl Args {
+    /// Every option at its default.
+    fn defaults() -> Args {
+        Args {
+            addr: String::new(),
+            out: PathBuf::from("idn-recv-out"),
+            seconds: 10,
+            name: "clean-room".into(),
+            low: false,
+            frame_streams: false,
+            max_size: None,
+            regions: false,
+            legacy: false,
+            max_frames: usize::MAX,
+            write_files: false,
+            rgba: 0,
+            sdr_white: 203.0,
+            sync: None,
+            site: false,
+            size_cycle: None,
+            low_cycle: None,
+            iface: None,
+            transports: vec!["link".into(), "quic".into()],
+            quic_port: 0,
+            server: None,
+            advertise: false,
+            no_reconnect: false,
+            lossless_audio: true,
+            precise: false,
+            no_420: false,
+            serial_decode: false,
+            skip_late: false,
+            tally: (false, false),
+            secure: Default::default(),
+            secure_cfg: None,
+        }
+    }
+
+    /// The options read, checked together; what follows from them (the files written,
+    /// the secure configuration). `files_asked`: `--out` or `--max-frames` given.
+    fn finish(&mut self, it: &Cli, files_asked: bool) {
+        // Pictures are written only when asked for: a 4K run wrote 7.5 GB to ./idn-recv-out
+        // and the disk held the receiver back.
+        if !files_asked {
+            self.max_frames = 0;
+        }
+        self.write_files = files_asked || self.rgba > 0;
+        let host = idn_open_protocol::discovery::responder::HostInfo::local(self.iface)
+            .map(|h| h.host.to_uppercase())
+            .unwrap_or_else(|_| "HOST".into());
+        self.secure_cfg = self.secure.config_with(
+            it,
+            self.server.as_deref(),
+            &format!("{host} ({})", self.name),
+            idn_open_protocol::trust::DeviceRole::Input,
+        );
+        if self.advertise && self.server.is_none() {
+            it.fail("--advertise needs --server");
+        }
+        if self.addr.is_empty() && !self.advertise {
+            it.fail("missing source");
+        }
+    }
+}
+
+fn parse_args() -> Args {
+    let mut it = Cli::new(USAGE);
+    let mut a = Args::defaults();
     let (mut out_given, mut max_given) = (false, false);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -135,85 +176,11 @@ fn parse_args() -> Args {
             "--rgba" => a.rgba = it.value("--rgba"),
             "--sdr-white" => a.sdr_white = it.value("--sdr-white"),
             "--site" => a.site = true,
-            "--sync" => {
-                let g: String = it.value("--sync");
-                a.sync = Some(idn_open_protocol::sync::SyncConfig::new(
-                    &g,
-                    idn_open_protocol::sync::SyncDelay::Auto,
-                ));
-            }
-            "--sync-delay" => {
-                use idn_open_protocol::sync::SyncDelay;
-                let v: String = it.value("--sync-delay");
-                let d = match v.split_once(':') {
-                    None if v == "auto" => SyncDelay::Auto,
-                    Some(("frames", n)) => SyncDelay::Frames(n.parse().unwrap_or(0)),
-                    Some(("ms", n)) => SyncDelay::Millis(n.parse().unwrap_or(0)),
-                    _ => it.fail("--sync-delay: use auto, frames:N or ms:N"),
-                };
-                match a.sync.as_mut() {
-                    Some(s) => s.delay = d,
-                    None => it.fail("--sync-delay needs --sync GROUP before it"),
-                }
-            }
-            // Frames handed over this much before their presentation instant (§E.14.5),
-            // as a renderer driving its own refresh asks; the summary says how early
-            // they came.
-            "--sync-lead" => {
-                let ms: u64 = it.value("--sync-lead");
-                match a.sync.take() {
-                    Some(s) => a.sync = Some(s.with_lead(Duration::from_millis(ms))),
-                    None => it.fail("--sync-lead needs --sync GROUP before it"),
-                }
-            }
-            // The small stream and the full one in turn, every SECS (the other way from
-            // where --low starts it): a multicast receiver then leaves one group and
-            // joins the other mid-session (lab 497(g) had no way to ask for that).
-            "--low-cycle" => {
-                let secs: u64 = it.value("--low-cycle");
-                if secs == 0 {
-                    it.fail("--low-cycle: seconds, 1 or more");
-                }
-                a.low_cycle = Some(Duration::from_secs(secs));
-            }
-            "--max-size-cycle" => {
-                let v: String = it.value("--max-size-cycle");
-                let bad = || {
-                    it.fail("--max-size-cycle: use e.g. 640x360,full:5 (sizes, then the seconds)")
-                };
-                let Some((list, secs)) = v.rsplit_once(':') else {
-                    bad()
-                };
-                let sizes = list
-                    .split(',')
-                    .map(|x| match x {
-                        "full" => Some(None),
-                        _ => idn_common::text::parse_size(x).map(|(w, h)| Some((w as _, h as _))),
-                    })
-                    .collect::<Option<Vec<_>>>();
-                match (sizes, secs.parse::<u64>()) {
-                    (Some(s), Ok(p)) if !s.is_empty() && p > 0 => {
-                        a.size_cycle = Some((s, Duration::from_secs(p)))
-                    }
-                    _ => bad(),
-                }
-            }
+            "--sync" | "--sync-delay" | "--sync-lead" => sync_option(&mut a.sync, &arg, &mut it),
+            "--low-cycle" => a.low_cycle = Some(low_cycle_option(&mut it)),
+            "--max-size-cycle" => a.size_cycle = Some(size_cycle_option(&mut it)),
             "--iface" => a.iface = Some(it.value("--iface")),
-            "--transport" => {
-                let v: String = it.value("--transport");
-                a.transports = if v == "inline" {
-                    Vec::new()
-                } else {
-                    v.split(',').map(str::to_owned).collect()
-                };
-                if let Some(t) = a
-                    .transports
-                    .iter()
-                    .find(|t| !["link", "quic", "tcp", "udp", "multicast"].contains(&t.as_str()))
-                {
-                    it.fail(&format!("unknown transport: {t}"));
-                }
-            }
+            "--transport" => a.transports = transport_option(&mut it),
             "--quic-port" => a.quic_port = it.value("--quic-port"),
             "--server" => a.server = Some(it.value("--server")),
             "--advertise" => a.advertise = true,
@@ -222,28 +189,15 @@ fn parse_args() -> Args {
             "--lossless-audio" => a.lossless_audio = true,
             "--baseline-audio" => a.lossless_audio = false,
             "--precise" => a.precise = true,
+            "--no-420" => a.no_420 = true,
             "--serial-decode" => a.serial_decode = true,
             "--skip-late" => a.skip_late = true,
             "--threads" => idn_open_protocol::set_worker_threads(it.value("--threads")),
-            "--tally" => {
-                a.tally = match it.value::<String>("--tally").as_str() {
-                    "program" => (true, false),
-                    "preview" => (false, true),
-                    "both" => (true, true),
-                    "off" => (false, false),
-                    t => it.fail(&format!("--tally {t}: use program, preview, both or off")),
-                }
-            }
+            "--tally" => a.tally = tally_option(&mut it),
             "--low" => a.low = true,
             "--frame-streams" => a.frame_streams = true,
             "--regions" => a.regions = true,
-            "--max-size" => {
-                let v: String = it.value("--max-size");
-                a.max_size = idn_common::text::parse_size(&v).map(|(w, h)| (w as _, h as _));
-                if a.max_size.is_none() {
-                    it.fail(&format!("--max-size {v}: use WIDTHxHEIGHT, e.g. 480x270"));
-                }
-            }
+            "--max-size" => a.max_size = Some(max_size_option(&mut it)),
             "--legacy" => a.legacy = true,
             f if a.secure.take(f, &mut it) => {}
             "-h" | "--help" => it.help(),
@@ -251,28 +205,111 @@ fn parse_args() -> Args {
             s => it.fail(&format!("unexpected argument: {s}")),
         }
     }
-    // Pictures are written only when asked for: a 4K run wrote 7.5 GB to ./idn-recv-out
-    // and the disk held the receiver back.
-    if !(out_given || max_given) {
-        a.max_frames = 0;
-    }
-    a.write_files = out_given || max_given || a.rgba > 0;
-    let host = idn_open_protocol::discovery::responder::HostInfo::local(a.iface)
-        .map(|h| h.host.to_uppercase())
-        .unwrap_or_else(|_| "HOST".into());
-    a.secure_cfg = a.secure.config_with(
-        &it,
-        a.server.as_deref(),
-        &format!("{host} ({})", a.name),
-        idn_open_protocol::trust::DeviceRole::Input,
-    );
-    if a.advertise && a.server.is_none() {
-        it.fail("--advertise needs --server");
-    }
-    if a.addr.is_empty() && !a.advertise {
-        it.fail("missing source");
-    }
+    a.finish(&it, out_given || max_given);
     a
+}
+
+/// `--sync GROUP`, `--sync-delay auto|frames:N|ms:N` and `--sync-lead MS` (`flag`), the
+/// last two after `--sync`. `--sync-lead`: frames handed over this much before their
+/// presentation instant (§E.14.5), as a renderer driving its own refresh asks; the
+/// summary says how early they came.
+fn sync_option(sync: &mut Option<idn_open_protocol::sync::SyncConfig>, flag: &str, it: &mut Cli) {
+    use idn_open_protocol::sync::{SyncConfig, SyncDelay};
+    match flag {
+        "--sync" => {
+            let g: String = it.value("--sync");
+            *sync = Some(SyncConfig::new(&g, SyncDelay::Auto));
+        }
+        "--sync-delay" => {
+            let v: String = it.value("--sync-delay");
+            let d = match v.split_once(':') {
+                None if v == "auto" => SyncDelay::Auto,
+                Some(("frames", n)) => SyncDelay::Frames(n.parse().unwrap_or(0)),
+                Some(("ms", n)) => SyncDelay::Millis(n.parse().unwrap_or(0)),
+                _ => it.fail("--sync-delay: use auto, frames:N or ms:N"),
+            };
+            match sync.as_mut() {
+                Some(s) => s.delay = d,
+                None => it.fail("--sync-delay needs --sync GROUP before it"),
+            }
+        }
+        _ => {
+            let ms: u64 = it.value("--sync-lead");
+            match sync.take() {
+                Some(s) => *sync = Some(s.with_lead(Duration::from_millis(ms))),
+                None => it.fail("--sync-lead needs --sync GROUP before it"),
+            }
+        }
+    }
+}
+
+/// `--low-cycle SECS`: the small stream and the full one in turn, every SECS (the other
+/// way from where --low starts it): a multicast receiver then leaves one group and joins
+/// the other mid-session (a lab check had no way to ask for that).
+fn low_cycle_option(it: &mut Cli) -> Duration {
+    let secs: u64 = it.value("--low-cycle");
+    if secs == 0 {
+        it.fail("--low-cycle: seconds, 1 or more");
+    }
+    Duration::from_secs(secs)
+}
+
+/// `--max-size-cycle WxH,full,...:SECS`.
+fn size_cycle_option(it: &mut Cli) -> SizeCycle {
+    const BAD: &str = "--max-size-cycle: use e.g. 640x360,full:5 (sizes, then the seconds)";
+    let v: String = it.value("--max-size-cycle");
+    let Some((list, secs)) = v.rsplit_once(':') else {
+        it.fail(BAD)
+    };
+    let sizes = list
+        .split(',')
+        .map(|x| match x {
+            "full" => Some(None),
+            _ => idn_common::text::parse_size(x).map(|(w, h)| Some((w as _, h as _))),
+        })
+        .collect::<Option<Vec<Option<(u32, u32)>>>>();
+    match (sizes, secs.parse::<u64>()) {
+        (Some(s), Ok(p)) if !s.is_empty() && p > 0 => (s, Duration::from_secs(p)),
+        _ => it.fail(BAD),
+    }
+}
+
+/// `--transport link,quic,tcp,udp,multicast | inline` (inline: none, media on the control
+/// connection).
+fn transport_option(it: &mut Cli) -> Vec<String> {
+    let v: String = it.value("--transport");
+    let transports: Vec<String> = if v == "inline" {
+        Vec::new()
+    } else {
+        v.split(',').map(str::to_owned).collect()
+    };
+    if let Some(t) = transports
+        .iter()
+        .find(|t| !["link", "quic", "tcp", "udp", "multicast"].contains(&t.as_str()))
+    {
+        it.fail(&format!("unknown transport: {t}"));
+    }
+    transports
+}
+
+/// `--tally program|preview|both|off`: (on program, on preview).
+fn tally_option(it: &mut Cli) -> (bool, bool) {
+    match it.value::<String>("--tally").as_str() {
+        "program" => (true, false),
+        "preview" => (false, true),
+        "both" => (true, true),
+        "off" => (false, false),
+        t => it.fail(&format!("--tally {t}: use program, preview, both or off")),
+    }
+}
+
+/// `--max-size WxH`.
+fn max_size_option(it: &mut Cli) -> (u32, u32) {
+    let v: String = it.value("--max-size");
+    match idn_common::text::parse_size(&v) {
+        Some((w, h)) => (w as _, h as _),
+        None => it.fail(&format!("--max-size {v}: use WIDTHxHEIGHT, e.g. 480x270")),
+    }
 }
 
 /// Writes a Y4M stream, starting a new file whenever the picture format changes.
@@ -350,6 +387,35 @@ struct WavOut {
     w: WavWriter<File>,
     channels: u32,
     rate: u32,
+    /// The timecode the next block should carry (100 ns units): where the last one ended.
+    next_tc: Option<i64>,
+}
+
+/// Silence written for lost sound in one go, at most (frames): a few channels' worth of
+/// memory, not 5 s of 64.
+const SILENCE_CHUNK: u64 = 4800;
+
+/// The longest gap in a sender's timecodes filled with silence (100 ns units): longer is
+/// its timeline restarting, not sound lost.
+const SILENCE_MAX: i64 = 50_000_000;
+
+/// The frames of silence a block of `frames` at `rate`, stamped `timecode`, comes after,
+/// its blocks before having ended at `expected` (100 ns units). A gap of half a block or
+/// more (up to 5 s) is sound lost on the way, on the network or before the writer: filled,
+/// so the file keeps its timing (lab: two receivers' files of one stream slipped up to
+/// 96 ms apart). A smaller one is the sender's jitter; a step back, or a longer gap, its
+/// timeline restarting: nothing filled.
+fn silence_before(expected: Option<i64>, timecode: i64, frames: u32, rate: u32) -> u64 {
+    let Some(expected) = expected else {
+        return 0;
+    };
+    let rate = i64::from(rate.max(1));
+    let gap = timecode.saturating_sub(expected);
+    let half_block = (i64::from(frames) * 10_000_000 / rate / 2).max(1);
+    if gap < half_block || gap > SILENCE_MAX {
+        return 0;
+    }
+    ((gap * rate + 5_000_000) / 10_000_000) as u64
 }
 
 impl WavOut {
@@ -364,12 +430,28 @@ impl WavOut {
             w: WavWriter::new(File::create(path)?, Pcm::F32, ch, rate)?,
             channels,
             rate,
+            next_tc: None,
         })
     }
 
-    fn write(&mut self, planar: &[Vec<f32>]) -> std::io::Result<()> {
+    /// A block stamped `timecode` written, after silence for any sound lost before it
+    /// ([`silence_before`]); the frames of silence written.
+    fn write(&mut self, timecode: i64, planar: &[Vec<f32>]) -> std::io::Result<u64> {
+        let frames = planar.first().map_or(0, Vec::len) as u32;
+        let silence = silence_before(self.next_tc, timecode, frames, self.rate);
+        let mut left = silence;
+        while left > 0 {
+            let n = left.min(SILENCE_CHUNK);
+            self.w
+                .write_planar(&vec![vec![0.0f32; n as usize]; planar.len()])?;
+            left -= n;
+        }
+        self.next_tc = Some(
+            timecode.saturating_add(i64::from(frames) * 10_000_000 / i64::from(self.rate.max(1))),
+        );
         self.w.write_planar(planar)?;
-        self.w.update_header()
+        self.w.update_header()?;
+        Ok(silence)
     }
 }
 
@@ -411,49 +493,87 @@ pub fn main() -> std::io::Result<()> {
     if args.write_files {
         std::fs::create_dir_all(&args.out)?;
     }
-
-    // Discovery Server receiver advertising (§8.3.3): optionally wait to be told the source.
-    let full_name_adv = format!(
-        "{} ({})",
-        idn_open_protocol::discovery::hostname(),
-        args.name
-    );
-    let advertiser = if args.advertise {
-        let sv = idn_open_protocol::discovery::ds::server_addr(args.server.as_deref().unwrap())?;
-        let a = idn_open_protocol::discovery::ds::Advertiser::start(sv, &full_name_adv, "video")?;
-        a.set("sdk-version", control::SDK_VERSION);
-        a.set("connection-state", "disconnected");
-        println!(
-            "advertised as \"{full_name_adv}\" (receiver id {}) on {sv}",
-            a.receiver_id
-        );
-        if args.addr.is_empty() {
-            println!("waiting for a connect command...");
-            match a
-                .connect
-                .lock_ok()
-                .recv_timeout(Duration::from_secs(args.seconds))
-            {
-                Ok(src) => {
-                    println!("connect command: \"{src}\"");
-                    args.addr = src;
-                }
-                Err(_) => {
-                    eprintln!("idn-recv: no connect command within {} s", args.seconds);
-                    std::process::exit(1);
-                }
-            }
-        }
-        Some(a)
-    } else {
-        None
-    };
+    let advertiser = advertise(&mut args)?;
     let report = |k: &str, v: String| {
         if let Some(a) = &advertiser {
             a.set(k, v);
         }
     };
+    let mut cfg = input_config(&args);
+    let site = apply_site(&args, &mut cfg);
+    let input = Input::open(cfg)?;
+    if args.tally != (false, false) {
+        input.set_tally(args.tally.0, args.tally.1);
+    }
+    let mut run = Run::new(&args);
+    let mut timers = Timers::new(&args, site);
+    let deadline = idn_open_protocol::cli::deadline(args.seconds).max(run.start);
+    let mut quiet_since = Instant::now();
+    while Instant::now() < deadline {
+        timers.run(&args, &input);
+        let Some(ev) = input.recv(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(500)),
+        ) else {
+            if quiet_since.elapsed() > Duration::from_secs(5) && Instant::now() < deadline {
+                println!("(no data for 5 s)");
+                quiet_since = Instant::now();
+            }
+            continue;
+        };
+        quiet_since = Instant::now();
+        if !run.event(&args, &report, ev)? {
+            break;
+        }
+    }
+    run.summary(&args, input)
+}
 
+/// Discovery Server receiver advertising (§8.3.3), with `--advertise`: the advertisement;
+/// with no source given, the source its connect command names (none within `--seconds`:
+/// the run ends).
+fn advertise(
+    args: &mut Args,
+) -> std::io::Result<Option<idn_open_protocol::discovery::ds::Advertiser>> {
+    if !args.advertise {
+        return Ok(None);
+    }
+    let full_name_adv = format!(
+        "{} ({})",
+        idn_open_protocol::discovery::hostname(),
+        args.name
+    );
+    let sv = idn_open_protocol::discovery::ds::server_addr(args.server.as_deref().unwrap())?;
+    let a = idn_open_protocol::discovery::ds::Advertiser::start(sv, &full_name_adv, "video")?;
+    a.set("sdk-version", control::SDK_VERSION);
+    a.set("connection-state", "disconnected");
+    println!(
+        "advertised as \"{full_name_adv}\" (receiver id {}) on {sv}",
+        a.receiver_id
+    );
+    if args.addr.is_empty() {
+        println!("waiting for a connect command...");
+        match a
+            .connect
+            .lock_ok()
+            .recv_timeout(Duration::from_secs(args.seconds))
+        {
+            Ok(src) => {
+                println!("connect command: \"{src}\"");
+                args.addr = src;
+            }
+            Err(_) => {
+                eprintln!("idn-recv: no connect command within {} s", args.seconds);
+                std::process::exit(1);
+            }
+        }
+    }
+    Ok(Some(a))
+}
+
+/// The input as the options ask for it.
+fn input_config(args: &Args) -> InputConfig {
     let transports = args
         .transports
         .iter()
@@ -465,7 +585,7 @@ pub fn main() -> std::io::Result<()> {
             _ => Transport::Multicast,
         })
         .collect();
-    let mut cfg = InputConfig {
+    InputConfig {
         source: args.addr.clone(),
         receiver_name: args.name.clone(),
         transports,
@@ -484,6 +604,9 @@ pub fn main() -> std::io::Result<()> {
         interface: args.iface,
         reconnect: !args.no_reconnect,
         queue: 64,
+        // Writing files: no sound dropped when the writer falls behind (only pictures,
+        // past 64 waiting); a live run stays current.
+        keep_media: args.write_files,
         // A diagnostic tool: decode and count every frame, unless asked.
         skip_late: args.skip_late,
         // Unset: the machine's setting in the IDN Node, else on.
@@ -491,6 +614,8 @@ pub fn main() -> std::io::Result<()> {
         lossless_audio: args.lossless_audio,
         secure: args.secure_cfg.clone(),
         precise: args.precise,
+        // --no-420: ask IDN senders for 4:2:2 pictures (§E.16.4).
+        accept_420: !args.no_420,
         // --rgba: the library's conversion, with the matrix the source announced.
         rgba: (args.rgba > 0).then_some(idn_open_protocol::color::AlphaMode::Straight),
         // --sdr-white: PQ/HLG sources are tone-mapped so these nits are white (§3.10.4).
@@ -502,99 +627,70 @@ pub fn main() -> std::io::Result<()> {
         // --advertise has its own (remote-controllable) advertisement; don't add a second.
         monitoring: !args.advertise,
         ..InputConfig::new(&args.addr)
-    };
-    // --site: the site's options for this input (§E.20), over the flags (a lab tool).
-    let mut site_enrollment = None;
-    if args.site {
-        let Some(e) = args.secure_cfg.as_ref().and_then(|c| c.site.clone()) else {
-            eprintln!(
-                "idn-recv: --site needs --trust-dir or the IDN Node (site options reach enrolled devices)"
-            );
-            std::process::exit(2);
-        };
-        let o = idn_open_protocol::cli::site_options(&e);
-        let view = o.for_input(&e.fingerprint(), &args.name);
-        println!(
-            "site options version {} for input {:?}: {}",
-            o.version,
-            args.name,
-            idn_open_protocol::cli::site_summary(&view)
+    }
+}
+
+/// An enrolment and the version of the site's options document shown.
+type SiteSeen = (
+    std::sync::Arc<idn_open_protocol::trust::Enrollment>,
+    u64,
+);
+
+/// `--site`: the site's options for this input (§E.20) applied to `cfg`, over the flags
+/// (a lab tool). The enrolment and the document's version, to show a newer one during the
+/// run.
+fn apply_site(args: &Args, cfg: &mut InputConfig) -> Option<SiteSeen> {
+    if !args.site {
+        return None;
+    }
+    let Some(e) = args.secure_cfg.as_ref().and_then(|c| c.site.clone()) else {
+        eprintln!(
+            "idn-recv: --site needs --trust-dir or the IDN Node (site options reach enrolled devices)"
         );
-        cfg.apply_site(&view);
-        site_enrollment = Some((e, o.version));
-    }
-    let input = Input::open(cfg)?;
-
-    if args.tally != (false, false) {
-        input.set_tally(args.tally.0, args.tally.1);
-    }
-
-    let video_out = Y4mOut::new(args.out.clone(), "video");
-    let alpha_out = Y4mOut::new(args.out.clone(), "alpha");
-    let wav: Option<WavOut> = None;
-    let wav_files = 0usize;
-    let hx_video: Option<BufWriter<File>> = None;
-    let hx_started = false;
-    let hx_audio: Option<BufWriter<File>> = None;
-    let pending_field: Option<Picture> = None;
-    let first_ppm = false;
-    let rgba_written = 0usize;
-    let last_pic: Option<Picture> = None;
-    let (frames, audio_n, written) = (0usize, 0usize, 0usize);
-    let formats: std::collections::BTreeMap<String, usize> = Default::default();
-    let mut connected_once = false;
-    // --precise: what the high-precision path delivered (§3.9.5, §E.7).
-    let colour: Option<idn_open_protocol::ext::ColorInfo> = None;
-    let (hp_frames, frac_seen) = (0usize, [0usize; 8]);
-    let start = Instant::now();
-    // Arrival span of video, for a rate that ignores connect and fallback waits.
-    let video_span: Option<(Instant, Instant)> = None;
-    // Longest time between two video messages (a stall shows here).
-    let longest_gap = Duration::ZERO;
-    let deadline = idn_open_protocol::cli::deadline(args.seconds).max(start);
-    let mut quiet_since = Instant::now();
-    // Latency of each video message: arrival against the sender's timestamp (its clock;
-    // meaningful when both clocks agree, e.g. the same host or NTP/PTP).
-    let latency_us: Vec<i64> = Vec::new();
-    let latency_steps = 0usize;
-    let mut last_sync: Option<idn_open_protocol::sync::SyncStats> = None;
-    let mut next_sync_print = Instant::now();
-    let mut cycle = args
-        .size_cycle
-        .as_ref()
-        .map(|(s, p)| (s.clone(), *p, Instant::now() + *p, 1usize));
-
-    let mut low_cycle = args.low_cycle.map(|p| (p, Instant::now() + p, !args.low));
-
-    let mut run = Run {
-        video_out,
-        alpha_out,
-        wav,
-        wav_files,
-        hx_video,
-        hx_started,
-        hx_audio,
-        pending_field,
-        first_ppm,
-        rgba_written,
-        last_pic,
-        frames,
-        audio_n,
-        written,
-        formats,
-        colour,
-        hp_frames,
-        frac_seen,
-        start,
-        video_span,
-        longest_gap,
-        latency_us,
-        latency_steps,
-        early_us: Vec::new(),
-        present_site_us: Vec::new(),
+        std::process::exit(2);
     };
-    while Instant::now() < deadline {
-        if let Some((sizes, period, at, idx)) = cycle.as_mut()
+    let o = idn_open_protocol::cli::site_options(&e);
+    let view = o.for_input(&e.fingerprint(), &args.name);
+    println!(
+        "site options version {} for input {:?}: {}",
+        o.version,
+        args.name,
+        idn_open_protocol::cli::site_summary(&view)
+    );
+    cfg.apply_site(&view);
+    Some((e, o.version))
+}
+
+/// What a run does on its own clock between events: the `--max-size-cycle` and
+/// `--low-cycle` steps, a newer site document shown, the sync figures printed.
+struct Timers {
+    /// `--max-size-cycle`: the sizes, the period, the next step and its number.
+    cycle: Option<(Vec<Option<(u32, u32)>>, Duration, Instant, usize)>,
+    /// `--low-cycle`: the period, the next step and whether it asks for the small stream.
+    low_cycle: Option<(Duration, Instant, bool)>,
+    /// `--site`: the enrolment and the document's version shown.
+    site: Option<SiteSeen>,
+    next_sync_print: Instant,
+    last_sync: Option<idn_open_protocol::sync::SyncStats>,
+}
+
+impl Timers {
+    fn new(args: &Args, site: Option<SiteSeen>) -> Timers {
+        Timers {
+            cycle: args
+                .size_cycle
+                .as_ref()
+                .map(|(s, p)| (s.clone(), *p, Instant::now() + *p, 1usize)),
+            low_cycle: args.low_cycle.map(|p| (p, Instant::now() + p, !args.low)),
+            site,
+            next_sync_print: Instant::now(),
+            last_sync: None,
+        }
+    }
+
+    /// Whatever is due now.
+    fn run(&mut self, args: &Args, input: &Input) {
+        if let Some((sizes, period, at, idx)) = self.cycle.as_mut()
             && Instant::now() >= *at
         {
             let size = sizes[*idx % sizes.len()];
@@ -606,7 +702,7 @@ pub fn main() -> std::io::Result<()> {
             *at += *period;
             *idx += 1;
         }
-        if let Some((period, at, low)) = low_cycle.as_mut()
+        if let Some((period, at, low)) = self.low_cycle.as_mut()
             && Instant::now() >= *at
         {
             input.set_low_bandwidth(*low);
@@ -615,8 +711,8 @@ pub fn main() -> std::io::Result<()> {
             *low = !*low;
         }
         // A newer site document during the run: shown; it applies at the next start.
-        if let Some((e, shown)) = site_enrollment.as_mut()
-            && Instant::now() >= next_sync_print
+        if let Some((e, shown)) = self.site.as_mut()
+            && Instant::now() >= self.next_sync_print
         {
             let o = e.options();
             if o.version > *shown {
@@ -630,12 +726,13 @@ pub fn main() -> std::io::Result<()> {
                 );
             }
         }
-        if Instant::now() >= next_sync_print {
-            next_sync_print = Instant::now() + Duration::from_secs(5);
+        if Instant::now() >= self.next_sync_print {
+            self.next_sync_print = Instant::now() + Duration::from_secs(5);
         }
-        if args.sync.is_some() && Instant::now() >= next_sync_print - Duration::from_secs(5) {
+        if args.sync.is_some() && Instant::now() >= self.next_sync_print - Duration::from_secs(5)
+        {
             let st = input.stats().sync;
-            if let Some(s) = st.as_ref().filter(|_| st != last_sync) {
+            if let Some(s) = st.as_ref().filter(|_| st != self.last_sync) {
                 println!(
                     "sync: {} group {} delay {:.1} ms offset {} us (spread {}) need {} late {}",
                     s.mode,
@@ -646,65 +743,10 @@ pub fn main() -> std::io::Result<()> {
                     s.need_ms.map_or("-".into(), |n| format!("{n:.1} ms")),
                     s.late
                 );
-                last_sync = st;
+                self.last_sync = st;
             }
-        }
-        let Some(ev) = input.recv(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(500)),
-        ) else {
-            if quiet_since.elapsed() > Duration::from_secs(5) && Instant::now() < deadline {
-                println!("(no data for 5 s)");
-                quiet_since = Instant::now();
-            }
-            continue;
-        };
-        quiet_since = Instant::now();
-        match ev {
-            InputEvent::State(ConnectionState::Connecting) => {}
-            InputEvent::State(ConnectionState::Connected(a)) => {
-                println!(
-                    "{} to {a}",
-                    if connected_once {
-                        "reconnected"
-                    } else {
-                        "connected"
-                    }
-                );
-                connected_once = true;
-                run.pending_field = None;
-                report("source-name", args.addr.clone());
-                report("source-url", a.to_string());
-                report("connection-state", "connected".into());
-            }
-            InputEvent::State(ConnectionState::Lost(r)) => {
-                if !connected_once {
-                    // Not reachable at all: report and stop, as before.
-                    eprintln!("idn-recv: {r}");
-                    std::process::exit(1);
-                }
-                println!("{r}");
-                report("connection-state", "disconnected".into());
-                if args.no_reconnect {
-                    break;
-                }
-                println!("   waiting for the source to come back");
-            }
-            InputEvent::State(ConnectionState::Routed { name, addr }) => {
-                println!("   routed to \"{name}\" at {addr}");
-                report("source-url", addr.to_string());
-            }
-            InputEvent::Log(m) => println!("   {m}"),
-            InputEvent::Error(m) => println!("<- {m}"),
-            InputEvent::Metadata { kind, xml } => println!("<- kind {kind}: {xml}"),
-            InputEvent::Compressed(c) => run.compressed(&args, c)?,
-            InputEvent::CompressedAudio(a) => run.compressed_audio(&args, a)?,
-            InputEvent::Video(v) => run.video(&args, &report, v)?,
-            InputEvent::Audio(a) => run.audio(&args, &report, a)?,
         }
     }
-    run.summary(&args, input)
 }
 
 /// What a run keeps between its events: the files written, the counts and timings the
@@ -714,6 +756,9 @@ struct Run {
     alpha_out: Y4mOut,
     wav: Option<WavOut>,
     wav_files: usize,
+    /// Gaps in the sound written filled with silence, and their length in seconds.
+    sound_gaps: usize,
+    silence_s: f64,
     hx_video: Option<BufWriter<File>>,
     hx_started: bool,
     hx_audio: Option<BufWriter<File>>,
@@ -725,12 +770,22 @@ struct Run {
     audio_n: usize,
     written: usize,
     formats: std::collections::BTreeMap<String, usize>,
+    /// Connected at least once (a source lost after that is waited for).
+    connected_once: bool,
+    /// The pictures' colour description, as last printed.
     colour: Option<idn_open_protocol::ext::ColorInfo>,
+    /// --precise: what the high-precision path delivered (§3.9.5, §E.7): its frames, and
+    /// the luma eighths of the first.
     hp_frames: usize,
     frac_seen: [usize; 8],
     start: Instant,
+    /// Arrival span of video, for a rate that ignores connect and fallback waits.
     video_span: Option<(Instant, Instant)>,
+    /// Longest time between two video messages (a stall shows here).
     longest_gap: Duration,
+    /// Latency of each video message: arrival against the sender's timestamp (its clock;
+    /// meaningful when both clocks agree, e.g. the same host or NTP/PTP), and the samples
+    /// left out (beyond 5 s: a clock step).
     latency_us: Vec<i64>,
     latency_steps: usize,
     /// How long before its presentation instant each synced picture came (µs; negative:
@@ -740,17 +795,108 @@ struct Run {
 }
 
 impl Run {
+    /// A run starting now: nothing received yet.
+    fn new(args: &Args) -> Run {
+        Run {
+            video_out: Y4mOut::new(args.out.clone(), "video"),
+            alpha_out: Y4mOut::new(args.out.clone(), "alpha"),
+            wav: None,
+            wav_files: 0,
+            sound_gaps: 0,
+            silence_s: 0.0,
+            hx_video: None,
+            hx_started: false,
+            hx_audio: None,
+            pending_field: None,
+            first_ppm: false,
+            rgba_written: 0,
+            last_pic: None,
+            frames: 0,
+            audio_n: 0,
+            written: 0,
+            formats: Default::default(),
+            connected_once: false,
+            colour: None,
+            hp_frames: 0,
+            frac_seen: [0; 8],
+            start: Instant::now(),
+            video_span: None,
+            longest_gap: Duration::ZERO,
+            latency_us: Vec::new(),
+            latency_steps: 0,
+            early_us: Vec::new(),
+            present_site_us: Vec::new(),
+        }
+    }
+
+    /// One event from the input. False: the run ends (the source lost, with
+    /// `--no-reconnect`).
+    fn event(
+        &mut self,
+        args: &Args,
+        report: &dyn Fn(&str, String),
+        ev: InputEvent,
+    ) -> std::io::Result<bool> {
+        match ev {
+            InputEvent::State(ConnectionState::Connecting) => {}
+            InputEvent::State(ConnectionState::Connected(a)) => {
+                println!(
+                    "{} to {a}",
+                    if self.connected_once {
+                        "reconnected"
+                    } else {
+                        "connected"
+                    }
+                );
+                self.connected_once = true;
+                self.pending_field = None;
+                report("source-name", args.addr.clone());
+                report("source-url", a.to_string());
+                report("connection-state", "connected".into());
+            }
+            InputEvent::State(ConnectionState::Lost(r)) => {
+                if !self.connected_once {
+                    // Not reachable at all: report and stop, as before.
+                    eprintln!("idn-recv: {r}");
+                    std::process::exit(1);
+                }
+                println!("{r}");
+                report("connection-state", "disconnected".into());
+                if args.no_reconnect {
+                    return Ok(false);
+                }
+                println!("   waiting for the source to come back");
+            }
+            InputEvent::State(ConnectionState::Routed { name, addr }) => {
+                println!("   routed to \"{name}\" at {addr}");
+                report("source-url", addr.to_string());
+            }
+            InputEvent::Log(m) => println!("   {m}"),
+            InputEvent::Error(m) => println!("<- {m}"),
+            InputEvent::Metadata { kind, xml } => println!("<- kind {kind}: {xml}"),
+            InputEvent::Compressed(c) => self.compressed(args, c)?,
+            InputEvent::CompressedAudio(a) => self.compressed_audio(args, a)?,
+            InputEvent::Video(v) => self.video(args, report, v)?,
+            InputEvent::Audio(a) => self.audio(args, report, a)?,
+        }
+        Ok(true)
+    }
+
+    /// A video message came `now`: the span of arrivals and the longest gap between two.
+    fn video_arrived(&mut self, now: Instant) {
+        if let Some((_, prev)) = self.video_span {
+            self.longest_gap = self.longest_gap.max(now - prev);
+        }
+        self.video_span = Some((self.video_span.map_or(now, |(f, _)| f), now));
+    }
+
     /// Compressed video (§E.18): counted, written as it came (an elementary stream).
     fn compressed(
         &mut self,
         args: &Args,
         c: idn_open_protocol::input::CompressedVideo,
     ) -> std::io::Result<()> {
-        let now = Instant::now();
-        if let Some((_, prev)) = self.video_span {
-            self.longest_gap = self.longest_gap.max(now - prev);
-        }
-        self.video_span = Some((self.video_span.map_or(now, |(f, _)| f), now));
+        self.video_arrived(Instant::now());
         let vh = &c.header;
         let desc = format!(
             "{} {}x{} HX stream {} {}/{}",
@@ -769,7 +915,7 @@ impl Run {
             );
         }
         *self.formats.entry(desc).or_default() += 1;
-        // Counted from the first keyframe; self.written only when files are asked for
+        // Counted from the first keyframe; written only when files are asked for
         // (without --out an HX source ended the run with NotFound).
         if !self.hx_started && c.keyframe {
             self.hx_started = true;
@@ -786,7 +932,7 @@ impl Run {
         }
         if self.hx_started {
             self.frames += 1;
-            // --max-self.frames applies here too (R1-135).
+            // --max-frames applies here too (R1-135).
             if let Some(w) = self
                 .hx_video
                 .as_mut()
@@ -836,13 +982,25 @@ impl Run {
         &mut self,
         args: &Args,
         report: &dyn Fn(&str, String),
-        v: idn_open_protocol::input::VideoIn,
+        v: VideoIn,
     ) -> std::io::Result<()> {
         let now = Instant::now();
-        if let Some((_, prev)) = self.video_span {
-            self.longest_gap = self.longest_gap.max(now - prev);
-        }
-        self.video_span = Some((self.video_span.map_or(now, |(f, _)| f), now));
+        self.video_arrived(now);
+        self.video_timing(&v, now);
+        self.video_rgba(args, &v)?;
+        self.video_colour(&v);
+        let (vh, pic) = (&v.header, v.picture);
+        Self::report_video(report, vh, &pic);
+        self.video_format(vh, &pic);
+        let Some(frame) = self.whole_frame(vh, pic) else {
+            return Ok(());
+        };
+        self.write_frame(args, vh, frame)
+    }
+
+    /// A picture's timing, arrived `now`: its latency against the sender's clock, and how
+    /// early a synced one came before its presentation instant.
+    fn video_timing(&mut self, v: &VideoIn, now: Instant) {
         let wall = idn_common::epoch::now().as_nanos() as i64 / 100;
         // Samples across a clock step (either side) would swamp the figures.
         let lat = wall.saturating_sub(v.header.timestamp) / 10;
@@ -861,6 +1019,10 @@ impl Run {
         } else {
             self.latency_steps += 1;
         }
+    }
+
+    /// `--rgba N`: the first N pictures' RGBA (the input's conversion) written as PAM.
+    fn video_rgba(&mut self, args: &Args, v: &VideoIn) -> std::io::Result<()> {
         if self.rgba_written < args.rgba
             && let Some(rgba) = v.rgba.as_deref()
         {
@@ -871,6 +1033,12 @@ impl Run {
                 println!("   writing {} (matrix {})", path.display(), v.color.matrix);
             }
         }
+        Ok(())
+    }
+
+    /// The colour description printed when it changes; the high-precision pictures
+    /// counted, and the luma eighths of the first (`--precise`).
+    fn video_colour(&mut self, v: &VideoIn) {
         if self.colour.as_ref() != Some(&v.color) {
             let c = &v.color;
             println!(
@@ -887,41 +1055,10 @@ impl Run {
                 self.frac_seen[((s >> 5) & 7) as usize] += 1;
             }
         }
-        let (vh, pic) = (&v.header, v.picture);
-        report("video-present", "true".into());
-        report(
-            "video-codec",
-            String::from_utf8_lossy(&vh.fourcc).to_lowercase(),
-        );
-        report(
-            "video-resolution",
-            format!(
-                "{}x{}",
-                vh.width,
-                if vh.field_id == 0 {
-                    vh.height
-                } else {
-                    vh.height * 2
-                }
-            ),
-        );
-        report(
-            "video-frame-rate",
-            format!("{}/{}", vh.frame_rate_n, vh.frame_rate_d),
-        );
-        report(
-            "video-frame-type",
-            if vh.field_id == 0 {
-                "progressive"
-            } else {
-                "interlaced"
-            }
-            .into(),
-        );
-        report(
-            "video-has-alpha",
-            matches!(pic.fourcc, Fourcc::Shq7 | Fourcc::Shq9).to_string(),
-        );
+    }
+
+    /// The picture's format counted (and printed the first time it is seen).
+    fn video_format(&mut self, vh: &VideoHeader, pic: &Picture) {
         let desc = format!(
             "{} {}x{} {:?} Q{}{} field {} stream {} {}/{}",
             String::from_utf8_lossy(&vh.fourcc),
@@ -939,21 +1076,34 @@ impl Run {
             println!("<- video: {desc}; metadata {:?}", vh.metadata);
         }
         *self.formats.entry(desc).or_default() += 1;
-        // Combine fields into self.frames (§3.10.1).
-        let frame = match vh.field_id {
+    }
+
+    /// A whole frame (§3.10.1): a progressive picture as it is, the second field woven
+    /// with the first. None while the first field waits, and for fields that don't match
+    /// (the frame skipped).
+    fn whole_frame(&mut self, vh: &VideoHeader, pic: Picture) -> Option<Picture> {
+        match vh.field_id {
             1 => {
                 self.pending_field = Some(pic);
-                return Ok(());
+                None
             }
-            2 => match self.pending_field.take() {
-                Some(f1) => match weave_fields(&f1, &pic) {
-                    Some(f) => f,
-                    None => return Ok(()), // fields that don't match: skip the frame
-                },
-                None => return Ok(()),
-            },
-            _ => pic,
-        };
+            2 => {
+                let f1 = self.pending_field.take()?;
+                weave_fields(&f1, &pic)
+            }
+            _ => Some(pic),
+        }
+    }
+
+    /// A whole frame counted and, up to `--max-frames`, written as Y4M (16-bit with
+    /// `--precise`; its alpha in a file of its own); the first also as PPM. Kept as the
+    /// last (written at the end), the one before given back to the decoder.
+    fn write_frame(
+        &mut self,
+        args: &Args,
+        vh: &VideoHeader,
+        frame: Picture,
+    ) -> std::io::Result<()> {
         let cs = match frame.fourcc {
             Fourcc::Shq0 => "C420mpeg2",
             Fourcc::Shq2 | Fourcc::Shq7 => "C422",
@@ -1010,6 +1160,44 @@ impl Run {
         Ok(())
     }
 
+    /// The picture's format as the advertisement reports it (`--advertise`).
+    fn report_video(report: &dyn Fn(&str, String), vh: &VideoHeader, pic: &Picture) {
+        report("video-present", "true".into());
+        report(
+            "video-codec",
+            String::from_utf8_lossy(&vh.fourcc).to_lowercase(),
+        );
+        report(
+            "video-resolution",
+            format!(
+                "{}x{}",
+                vh.width,
+                if vh.field_id == 0 {
+                    vh.height
+                } else {
+                    vh.height * 2
+                }
+            ),
+        );
+        report(
+            "video-frame-rate",
+            format!("{}/{}", vh.frame_rate_n, vh.frame_rate_d),
+        );
+        report(
+            "video-frame-type",
+            if vh.field_id == 0 {
+                "progressive"
+            } else {
+                "interlaced"
+            }
+            .into(),
+        );
+        report(
+            "video-has-alpha",
+            matches!(pic.fourcc, Fourcc::Shq7 | Fourcc::Shq9).to_string(),
+        );
+    }
+
     /// Sound: counted, written as WAV.
     fn audio(
         &mut self,
@@ -1060,7 +1248,11 @@ impl Run {
                 )?)
             }
         };
-        w.write(&a.channels)?;
+        let silence = w.write(ah.timecode, &a.channels)?;
+        if silence > 0 {
+            self.sound_gaps += 1;
+            self.silence_s += silence as f64 / f64::from(ah.sample_rate.max(1));
+        }
         Ok(())
     }
 
@@ -1085,6 +1277,8 @@ impl Run {
             latency_steps,
             mut early_us,
             present_site_us,
+            sound_gaps,
+            silence_s,
             ..
         } = self;
         if let Some(p) = last_pic.as_ref().filter(|_| args.write_files) {
@@ -1224,13 +1418,37 @@ impl Run {
             println!("  round-trip time: {r:.2} ms");
         }
         if let Some(s) = &st.sender_report {
+            // (On the multicast stream: the stream's quality too, which is what comes.)
+            let group = s
+                .group_q
+                .map_or(String::new(), |g| format!(" (multicast stream Q{g})"));
+            // (The source's SpeedHQ encodes since its start, for all receivers, when it says.)
+            let encodes = s
+                .shq_encodes
+                .map_or(String::new(), |n| format!(", encodes {n}"));
+            // On the multicast stream nothing is encoded for this receiver: its `enc_ms` is
+            // 0 by design (§E.5), not a 0 ms encode.
+            let encode = match s.group_q {
+                Some(_) => "encode – (multicast)".to_owned(),
+                None => format!("encode {:.1} ms", s.enc_ms),
+            };
             println!(
-                "  sender reports: {} sent, {} skipped, encode {:.1} ms, Q{}, {:.2} Mbit/s",
-                s.v_tx, s.v_skipped, s.enc_ms, s.q, s.mbps
+                "  sender reports: {} sent, {} skipped, {encode}, Q{}{group}, {:.2} Mbit/s{encodes}",
+                s.v_tx, s.v_skipped, s.q, s.mbps
             );
         }
         if st.dropped > 0 {
-            println!("  media events dropped (consumer behind): {}", st.dropped);
+            // (Writing files, only pictures are dropped: sound waits, however far behind.)
+            println!(
+                "  media events dropped (consumer behind): {} ({} pictures)",
+                st.dropped, st.video_dropped
+            );
+        }
+        if sound_gaps > 0 {
+            println!(
+                "  sound lost on the way, filled with silence in the file: {sound_gaps} gaps, {:.0} ms",
+                silence_s * 1e3
+            );
         }
         for (k, n) in &st.via {
             println!("  {n:6} x {k}");
@@ -1240,5 +1458,34 @@ impl Run {
         }
         println!("  output in {}", args.out.display());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::silence_before;
+
+    /// Lost sound is filled with silence of its length, so the file keeps its timing; the
+    /// sender's jitter, a step back or a restarted timeline are not.
+    #[test]
+    fn lost_sound_is_filled_with_its_length_of_silence() {
+        // 48 kHz, blocks of 240 frames: 5 ms, 50_000 in 100 ns units.
+        let block = 50_000;
+        assert_eq!(silence_before(None, 0, 240, 48_000), 0, "the first block");
+        assert_eq!(silence_before(Some(block), block, 240, 48_000), 0, "in time");
+        assert_eq!(silence_before(Some(block), block + 9_000, 240, 48_000), 0, "jitter");
+        assert_eq!(silence_before(Some(block), block - 9_000, 240, 48_000), 0, "early");
+        // One block lost, then three.
+        assert_eq!(silence_before(Some(block), 2 * block, 240, 48_000), 240);
+        assert_eq!(silence_before(Some(block), 4 * block, 240, 48_000), 720);
+        // Half a block or more counts (rounded to frames): 3 ms at 44.1 kHz (a block of
+        // 240 is 5.4 ms there), and not 2.5 ms.
+        assert_eq!(silence_before(Some(0), 30_000, 240, 44_100), 132);
+        assert_eq!(silence_before(Some(0), 25_000, 240, 44_100), 0);
+        // A timeline that restarts or jumps far: nothing.
+        assert_eq!(silence_before(Some(block), -5, 240, 48_000), 0);
+        assert_eq!(silence_before(Some(0), 60_000_000, 240, 48_000), 0);
+        assert_eq!(silence_before(Some(0), i64::MAX, 240, 48_000), 0);
+        assert_eq!(silence_before(Some(i64::MAX), 0, 240, 48_000), 0);
     }
 }

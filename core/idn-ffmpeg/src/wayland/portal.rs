@@ -15,6 +15,15 @@ pub struct Grant {
     pub position: Option<(i32, i32)>,
     /// Kept so the next start isn't asked again.
     pub restore_token: Option<String>,
+    /// [`ask`]'s portal session, open while this (or the stream it starts) is kept.
+    pub(super) session: Option<SessionKeep>,
+}
+
+/// Keeps an [`ask`] portal session open; when it goes (the capture ended), the session is
+/// closed, so the desktop's share indicator goes off and retries don't pile sessions up
+/// (bug run 2026-12).
+pub(super) struct SessionKeep {
+    _close: tokio::sync::mpsc::Sender<()>,
 }
 
 fn tokens_path() -> Option<std::path::PathBuf> {
@@ -96,78 +105,118 @@ pub fn is_wayland() -> bool {
 /// Asks the desktop for a screen (a dialog the first time; none with a valid `restore`
 /// token), with the pointer drawn in when `pointer`.
 pub fn ask(restore: Option<&str>, pointer: bool) -> io::Result<Grant> {
-    use ashpd::desktop::PersistMode;
-    use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
-    let e = |x: ashpd::Error| io::Error::other(format!("screen share: {x}"));
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    idn_open_protocol::log::log("screen share: asking the desktop for a screen");
-    rt.block_on(async {
-        // Up to the dialog: the portal's own answers, within half a minute (one that doesn't
-        // answer is said, and the capture tried again, rather than waited on for ever).
-        let set_up = async {
-            let proxy = Screencast::new().await.map_err(e)?;
-            let session = proxy.create_session(Default::default()).await.map_err(e)?;
-            let modes = proxy.available_cursor_modes().await.map_err(e)?;
-            let cursor = if pointer && modes.contains(CursorMode::Embedded) {
-                CursorMode::Embedded
-            } else {
-                CursorMode::Hidden
+    let (tx_grant, rx_grant) = std::sync::mpsc::channel::<io::Result<Grant>>();
+    let restore = restore.map(str::to_owned);
+    // The portal session lives on a thread of its own (as `ask_with_control`'s): open while
+    // the grant's keep is held, closed when it goes. It was leaked, one more open session
+    // per share or retry for as long as the program ran (bug run 2026-12).
+    std::thread::Builder::new()
+        .name("idn-screen-portal".into())
+        .spawn(move || {
+            use ashpd::desktop::PersistMode;
+            use ashpd::desktop::screencast::{
+                CursorMode, Screencast, SelectSourcesOptions, SourceType,
             };
-            proxy
-                .select_sources(
-                    &session,
-                    SelectSourcesOptions::default()
-                        .set_cursor_mode(cursor)
-                        .set_sources(ashpd::enumflags2::BitFlags::from(SourceType::Monitor))
-                        .set_multiple(false)
-                        .set_persist_mode(PersistMode::ExplicitlyRevoked)
-                        .set_restore_token(restore),
-                )
-                .await
-                .map_err(e)?;
-            Ok::<_, io::Error>((proxy, session))
-        };
-        let (proxy, session) = tokio::time::timeout(std::time::Duration::from_secs(30), set_up)
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "screen share: the desktop's screen-share portal didn't answer within 30 s",
-                )
-            })??;
-        if restore.is_none() {
-            idn_open_protocol::log::log(
-                "screen share: waiting for a screen to be chosen in the desktop's dialog",
-            );
-        }
-        let started = proxy
-            .start(&session, None, Default::default())
-            .await
-            .map_err(e)?
-            .response()
-            .map_err(e)?;
-        let stream = started
-            .streams()
-            .first()
-            .ok_or_else(|| io::Error::other("screen share: no screen was chosen"))?;
-        let (node, size, position) = (stream.pipe_wire_node_id(), stream.size(), stream.position());
-        let token = started.restore_token().map(str::to_owned);
-        let fd = proxy
-            .open_pipe_wire_remote(&session, Default::default())
-            .await
-            .map_err(e)?;
-        // The session must outlive this call: it ends when its object is dropped.
-        std::mem::forget(session);
-        Ok(Grant {
-            node,
-            fd,
-            size,
-            position,
-            restore_token: token,
-        })
-    })
+            let e = |x: ashpd::Error| io::Error::other(format!("screen share: {x}"));
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = tx_grant.send(Err(err));
+                    return;
+                }
+            };
+            idn_open_protocol::log::log("screen share: asking the desktop for a screen");
+            rt.block_on(async move {
+                let asked = async {
+                    // Up to the dialog: the portal's own answers, within half a minute (one
+                    // that doesn't answer is said, and the capture tried again, rather than
+                    // waited on for ever).
+                    let set_up = async {
+                        let proxy = Screencast::new().await.map_err(e)?;
+                        let session = proxy.create_session(Default::default()).await.map_err(e)?;
+                        let modes = proxy.available_cursor_modes().await.map_err(e)?;
+                        let cursor = if pointer && modes.contains(CursorMode::Embedded) {
+                            CursorMode::Embedded
+                        } else {
+                            CursorMode::Hidden
+                        };
+                        proxy
+                            .select_sources(
+                                &session,
+                                SelectSourcesOptions::default()
+                                    .set_cursor_mode(cursor)
+                                    .set_sources(ashpd::enumflags2::BitFlags::from(
+                                        SourceType::Monitor,
+                                    ))
+                                    .set_multiple(false)
+                                    .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                                    .set_restore_token(restore.as_deref()),
+                            )
+                            .await
+                            .map_err(e)?;
+                        Ok::<_, io::Error>((proxy, session))
+                    };
+                    let (proxy, session) =
+                        tokio::time::timeout(std::time::Duration::from_secs(30), set_up)
+                            .await
+                            .map_err(|_| {
+                                io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "screen share: the desktop's screen-share portal didn't answer within 30 s",
+                                )
+                            })??;
+                    if restore.is_none() {
+                        idn_open_protocol::log::log(
+                            "screen share: waiting for a screen to be chosen in the desktop's dialog",
+                        );
+                    }
+                    let started = proxy
+                        .start(&session, None, Default::default())
+                        .await
+                        .map_err(e)?
+                        .response()
+                        .map_err(e)?;
+                    let stream = started
+                        .streams()
+                        .first()
+                        .ok_or_else(|| io::Error::other("screen share: no screen was chosen"))?;
+                    let (node, size, position) =
+                        (stream.pipe_wire_node_id(), stream.size(), stream.position());
+                    let token = started.restore_token().map(str::to_owned);
+                    let fd = proxy
+                        .open_pipe_wire_remote(&session, Default::default())
+                        .await
+                        .map_err(e)?;
+                    Ok::<_, io::Error>((proxy, session, node, size, position, token, fd))
+                };
+                let (proxy, session, node, size, position, token, fd) = match asked.await {
+                    Ok(x) => x,
+                    Err(err) => {
+                        let _ = tx_grant.send(Err(err));
+                        return;
+                    }
+                };
+                let (close, mut closed) = tokio::sync::mpsc::channel::<()>(1);
+                let _ = tx_grant.send(Ok(Grant {
+                    node,
+                    fd,
+                    size,
+                    position,
+                    restore_token: token,
+                    session: Some(SessionKeep { _close: close }),
+                }));
+                // Until the keep goes (the stream stopped, or the grant was dropped unused).
+                let _ = closed.recv().await;
+                let _ = session.close().await;
+                drop(proxy);
+            });
+        })?;
+    rx_grant
+        .recv()
+        .map_err(|_| io::Error::other("screen share: the portal's thread ended"))?
 }
 
 /// The viewer's keyboard and mouse onto a Wayland screen (roadmap R.25): the desktop's
@@ -315,6 +364,8 @@ pub fn ask_with_control(restore: Option<&str>, pointer: bool) -> io::Result<(Gra
                     size,
                         position: None,
                     restore_token: token,
+                    // This session is the PortalInput's: closed below when it goes.
+                    session: None,
                 }));
                 // The stream's size: the pointer's place in it, in its own pixels.
                 let (w, h) = size.map_or((1920.0, 1080.0), |(w, h)| (w as f64, h as f64));

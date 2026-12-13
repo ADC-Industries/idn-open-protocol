@@ -690,7 +690,7 @@ impl Run {
                 }
                 // Reaching it again after it played: gone meanwhile.
                 ConnectionState::Connecting
-                    if self.screen.status().state == idn_display_proto::proto::State::Playing =>
+                    if self.screen.state() == idn_display_proto::proto::State::Playing =>
                 {
                     self.audio.stop();
                     self.screen.lost("reconnecting");
@@ -728,7 +728,7 @@ impl Run {
             self.open_feed();
         }
         // No picture for a while: the feed is gone, whatever the connection says yet.
-        if self.screen.status().state == idn_display_proto::proto::State::Playing
+        if self.screen.state() == idn_display_proto::proto::State::Playing
             && self
                 .last_picture
                 .is_some_and(|t| now.duration_since(t) >= PICTURE_GAP)
@@ -760,17 +760,19 @@ impl Run {
                 self.open_feed();
             }
             self.try_direct(now);
-        }
-        if let Some(r) = &self.rx {
-            let st = r.feed.stats();
-            self.screen.attempts(st.retries as u64);
-            if !self.screen.wants_feed() {
-                // The cap reached: no more attempts until the feed is set again.
-                self.rx = None;
-                self.next = None;
-                self.trial = None;
-                self.video.reset();
-                self.audio.stop();
+            // The attempts so far, once a second too (the input's stats aren't free: the
+            // loop turns every 2 ms with a feed).
+            if let Some(r) = &self.rx {
+                let st = r.feed.stats();
+                self.screen.attempts(st.retries as u64);
+                if !self.screen.wants_feed() {
+                    // The cap reached: no more attempts until the feed is set again.
+                    self.rx = None;
+                    self.next = None;
+                    self.trial = None;
+                    self.video.reset();
+                    self.audio.stop();
+                }
             }
         }
     }
@@ -782,6 +784,16 @@ impl Run {
     }
 
     fn status(&mut self, now: Instant) {
+        // Built once a second, or at once when the state or what is shown changes: not
+        // every turn of the loop (500 a second with a feed), each with the input's stats.
+        let due = self.last_status.as_ref().is_none_or(|(at, last)| {
+            now.duration_since(*at) >= STATUS_EVERY
+                || last.state != self.screen.state()
+                || last.showing != self.screen.showing()
+        });
+        if !due {
+            return;
+        }
         while self
             .window
             .front()
@@ -818,15 +830,8 @@ impl Run {
             let _ = &r.source;
         }
         status.stats = self.stats.clone();
-        let changed = self.last_status.as_ref().is_none_or(|(at, last)| {
-            now.duration_since(*at) >= STATUS_EVERY
-                || last.state != status.state
-                || last.showing != status.showing
-        });
-        if changed {
-            self.last_status = Some((now, status.clone()));
-            self.push(Out::Screen(FromChild::Status { status }));
-        }
+        self.last_status = Some((now, status.clone()));
+        self.push(Out::Screen(FromChild::Status { status }));
     }
 
     fn push(&self, o: Out) {

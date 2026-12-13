@@ -435,7 +435,7 @@ fn a_cursor_moves_only_once_stored_and_never_cuts_a_load() {
             {"material": "cement"}, {"material": "sand"}]}])
     );
     assert_eq!(
-        load_cursor(&d.join("cursor-loads.json"), q).unwrap(),
+        load_cursor(&d.join(cursor_file("loads")), q).unwrap(),
         [json!("2026-11-04 01:00:00"), json!(1)]
     );
     // The outbox refuses: nothing moves.
@@ -443,7 +443,7 @@ fn a_cursor_moves_only_once_stored_and_never_cuts_a_load() {
     e.run_once(q, &mut HashMap::new());
     assert_eq!(e.states()["loads"].state, "error");
     assert_eq!(
-        load_cursor(&d.join("cursor-loads.json"), q).unwrap()[1],
+        load_cursor(&d.join(cursor_file("loads")), q).unwrap()[1],
         json!(1)
     );
     // It takes again: loads 2 and 3 (one per message), then 4, then 5.
@@ -658,4 +658,179 @@ fn the_cursor_goes_to_the_furthest_row_when_groups_interleave() {
     assert_eq!(last_cursor(&items, q), Some(vec![json!(2)]));
     assert_eq!(furthest_cursor(&items, q), Some(vec![json!(3)]));
     assert_eq!(furthest_cursor(&[], q), None);
+}
+
+#[test]
+fn a_full_page_holds_back_the_group_holding_its_last_row() {
+    // Lines 1..=6 of tickets 1, 2, 3, 2, 2, 4, read 4 rows a page. The first page ends in
+    // ticket 2, which first appears before ticket 3: ticket 2 waits from its first line
+    // on, so ticket 1 goes alone. The next page (2, 3, 2, 2) starts and ends in ticket 2:
+    // sent as it is. Every line goes once (holding back the last group to first appear,
+    // ticket 3, lost line 3 for good; bug run 2026-12).
+    let c = cfg(&format!(
+        "{CONN}
+        [[sql.query]]
+        name = \"lines\"
+        connection = \"batch\"
+        kind = \"cursor\"
+        type = \"scada.lines\"
+        sql = \"SELECT TOP 4 ticket, line FROM t WHERE line > ? ORDER BY line\"
+        cursor = [\"line\"]
+        start = [0]
+        params = [\"line\"]
+        group_by = [\"ticket\"]
+        lines = [\"line\"]
+        page_rows = 4
+        "
+    ));
+    let q = &c.query[0];
+    let tickets = [1, 2, 3, 2, 2, 4];
+    let run = fake(move |j| {
+        let after = j.params[0].as_i64().unwrap_or(0);
+        let rows: Vec<Vec<Json>> = (after + 1..=6)
+            .map(|l| vec![json!(tickets[l as usize - 1]), json!(l)])
+            .take(4)
+            .collect();
+        Ok(table(&["ticket", "line"], rows))
+    });
+    let out = Arc::new(List::default());
+    let d = tmp("cut-group");
+    let e = engine(c.clone(), run, out.clone(), &d);
+    while e.run_once(q, &mut HashMap::new()) {}
+    let items: Vec<Json> = out
+        .sent
+        .lock_ok()
+        .iter()
+        .flat_map(|(_, m)| m["items"].as_array().unwrap().clone())
+        .collect();
+    let mut sent: Vec<(i64, i64)> = items
+        .iter()
+        .flat_map(|i| {
+            let t = i["ticket"].as_i64().unwrap();
+            i["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(move |l| (t, l["line"].as_i64().unwrap()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    sent.sort();
+    assert_eq!(sent, [(1, 1), (2, 2), (2, 4), (2, 5), (3, 3), (4, 6)]);
+    assert_eq!(items[0], json!({"ticket": 1, "lines": [{"line": 1}]}));
+    assert_eq!(
+        items[1],
+        json!({"ticket": 2, "lines": [{"line": 2}, {"line": 4}, {"line": 5}]})
+    );
+    assert_eq!(
+        load_cursor(&d.join(cursor_file("lines")), q).unwrap(),
+        [json!(6)]
+    );
+}
+
+#[test]
+fn an_early_chunk_never_saves_a_cursor_past_a_later_chunks_rows() {
+    // Ticket 1 has lines 1 and 3, ticket 2 line 2; one item a message. The first chunk
+    // (ticket 1) is stored, the outbox refuses the second (ticket 2): the cursor must not
+    // be at line 3 then, or line 2 was never sent (bug run 2026-12).
+    let c = cfg(&format!(
+        "{CONN}
+        [[sql.query]]
+        name = \"lines\"
+        connection = \"batch\"
+        kind = \"cursor\"
+        type = \"scada.lines\"
+        sql = \"SELECT ticket, line FROM t WHERE line > ? ORDER BY line\"
+        cursor = [\"line\"]
+        start = [0]
+        params = [\"line\"]
+        group_by = [\"ticket\"]
+        lines = [\"line\"]
+        max_items = 1
+        "
+    ));
+    let q = &c.query[0];
+    let tickets = [1, 2, 1];
+    let run = fake(move |j| {
+        let after = j.params[0].as_i64().unwrap_or(0);
+        let rows: Vec<Vec<Json>> = (after + 1..=3)
+            .map(|l| vec![json!(tickets[l as usize - 1]), json!(l)])
+            .collect();
+        Ok(table(&["ticket", "line"], rows))
+    });
+    let out = Arc::new(List::default());
+    let d = tmp("interleaved-chunks");
+    let e = engine(c.clone(), run, out.clone(), &d);
+    *out.fail_after.lock_ok() = Some(1);
+    e.run_once(q, &mut HashMap::new());
+    assert_eq!(out.sent.lock_ok().len(), 1, "ticket 1 stored, ticket 2 refused");
+    assert_eq!(
+        load_cursor(&d.join(cursor_file("lines")), q).unwrap(),
+        [json!(0)],
+        "not moved past line 2"
+    );
+    // The next run sends ticket 2's line 2 (and ticket 1 again), then the cursor is at 3.
+    *out.fail_after.lock_ok() = None;
+    e.run_once(q, &mut HashMap::new());
+    let lines: Vec<i64> = out
+        .sent
+        .lock_ok()
+        .iter()
+        .flat_map(|(_, m)| m["items"].as_array().unwrap().clone())
+        .flat_map(|i| i["lines"].as_array().unwrap().clone())
+        .map(|l| l["line"].as_i64().unwrap())
+        .collect();
+    assert!(lines.contains(&2), "{lines:?}");
+    assert_eq!(
+        load_cursor(&d.join(cursor_file("lines")), q).unwrap(),
+        [json!(3)]
+    );
+    // An early chunk whose rows are all before the later ones' still saves.
+    let item = |t: i64, ls: &[i64]| {
+        let lines: Vec<Json> = ls.iter().map(|l| json!({ "line": l })).collect();
+        json!({ "ticket": t, "lines": lines })
+    };
+    assert_eq!(
+        chunk_cursors(&[vec![item(1, &[1, 3])], vec![item(2, &[2])]], q),
+        [None, Some(vec![json!(3)])]
+    );
+    assert_eq!(
+        chunk_cursors(&[vec![item(1, &[1])], vec![item(2, &[2, 3])]], q),
+        [Some(vec![json!(1)]), Some(vec![json!(3)])]
+    );
+}
+
+#[test]
+fn queries_whose_names_differ_only_in_other_characters_keep_their_own_cursors() {
+    assert_ne!(cursor_file("loads.a"), cursor_file("loads_a"));
+    assert_ne!(cursor_file("A b"), cursor_file("A_b"));
+    assert_eq!(cursor_file("loads.a"), cursor_file("loads.a"));
+    assert!(cursor_file("loads.a").starts_with("cursor-loads_a-"));
+    // Two such queries: the second starts from its own start, not where the first got to.
+    let one = |name: &str| {
+        format!(
+            r#"
+        [[sql.query]]
+        name = "{name}"
+        connection = "batch"
+        kind = "cursor"
+        type = "scada.loads"
+        sql = "SELECT TOP 4 modified, load, material FROM l WHERE modified > ? OR (modified = ? AND load > ?) ORDER BY modified, load"
+        cursor = ["modified", "load"]
+        start = ["2026-11-01 00:00:00", 0]
+        params = ["modified", "modified", "load"]
+        group_by = ["load"]
+        lines = ["material"]
+        page_rows = 4
+        "#
+        )
+    };
+    let c = cfg(&format!("{CONN}{}{}", one("loads.a"), one("loads_a")));
+    let run = fake(loads);
+    let d = tmp("names");
+    let e = engine(c.clone(), run.clone(), Arc::new(List::default()), &d);
+    while e.run_once(&c.query[0], &mut HashMap::new()) {}
+    run.jobs.lock_ok().clear();
+    e.run_once(&c.query[1], &mut HashMap::new());
+    assert_eq!(run.jobs.lock_ok()[0].1.params[2], json!(0));
 }

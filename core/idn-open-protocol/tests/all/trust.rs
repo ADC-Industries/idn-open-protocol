@@ -4,9 +4,8 @@
 use crate::common::{device, free_port, site, wait_connected, wait_event, wait_state};
 use idn_common::testing::{TempDir, wait_for, wait_until};
 use idn_open_protocol::discovery::DiscoveryServer;
-use idn_open_protocol::trust::{
-    Authority, AuthorityConfig, AuthorityEvent, Enrollment, OptionScope, TrustState,
-};
+use idn_open_protocol::trust::{Enrollment, OptionScope, TrustState};
+use idn_authority::{Authority, AuthorityConfig, AuthorityEvent};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +28,7 @@ fn a_join_by_code_waits_for_this_device_to_confirm_the_code() {
         ) else {
             panic!("no join request");
         };
-        authority.approve(req.id).unwrap();
+        authority.approve(req.id, None).unwrap();
         let TrustState::ConfirmCode { code } =
             wait_state(&d, 5, |s| matches!(s, TrustState::ConfirmCode { .. }))
         else {
@@ -120,7 +119,7 @@ fn join_approve_deny_revoke_and_persist() {
     };
     assert_eq!(code, req.code, "codes match on both sides");
     assert_eq!(req.fingerprint, b.fingerprint());
-    authority.approve(req.id).unwrap();
+    authority.approve(req.id, None).unwrap();
     assert!(matches!(
         wait_state(&b, 5, |s| matches!(
             s,
@@ -185,7 +184,7 @@ fn join_approve_deny_revoke_and_persist() {
     ) else {
         panic!("cleared device did not ask again");
     };
-    authority.approve(again.id).unwrap();
+    authority.approve(again.id, None).unwrap();
     assert!(matches!(
         wait_state(&b, 5, |s| matches!(
             s,
@@ -230,7 +229,7 @@ fn restoring_an_older_backup_keeps_devices_enrolled_and_revocations_working() {
         .unwrap();
         let end = Instant::now() + Duration::from_secs(5);
         loop {
-            match DiscoveryServer::start(port, Some(a.clone())) {
+            match a.discovery_server(port) {
                 Ok(ds) => return (a, ds),
                 Err(e) if Instant::now() > end => panic!("{e}"),
                 Err(_) => std::thread::sleep(Duration::from_millis(100)),
@@ -298,7 +297,7 @@ fn restoring_an_older_backup_keeps_devices_enrolled_and_revocations_working() {
 #[test]
 fn a_server_without_authority_is_detected() {
     let t = TempDir::new("trust-noauth");
-    let ds = DiscoveryServer::start(0, None).unwrap();
+    let ds = DiscoveryServer::start(0).unwrap();
     let e = device(
         &format!("127.0.0.1:{}", ds.port()),
         &t,
@@ -370,6 +369,9 @@ mod sessions {
     /// with secure QUIC media (§E.8.4, §E.10.7): encrypted with device certificates, and
     /// cut off by a revocation.
     fn enrolled_devices_encrypt_and_revocation_cuts_them_off(tag: &str, link: bool) {
+        use idn_common::sync::LockOk as _;
+        // Secure QUIC: not while another test simulates UDP blocked.
+        let _g = (!link).then(|| crate::secure::SQUIC.lock_ok());
         let site = site(&format!("trust-{tag}"), Some("hall"));
         let (e_out, e_in) = (
             site.member(&format!("{tag}out (App)")),
@@ -466,7 +468,7 @@ mod sessions {
         }) else {
             panic!()
         };
-        site.authority.approve(r.id).unwrap();
+        site.authority.approve(r.id, None).unwrap();
         // It reconnects by itself and receives, now with site trust.
         let end = Instant::now() + Duration::from_secs(8);
         while Instant::now() < end && !input.stats().site_trust {
@@ -612,8 +614,11 @@ mod sessions {
     /// its control is refused; a machine in a site doesn't offer its links.
     #[test]
     fn linked_computers_encrypt_and_take_control_without_a_site() {
+        use idn_common::sync::LockOk as _;
         use idn_open_protocol::remote::Control;
         use idn_open_protocol::trust::pair::Linked;
+        // Secure QUIC below: not while another test simulates UDP blocked.
+        let _g = crate::secure::SQUIC.lock_ok();
         // No authority anywhere: nothing listens at this server.
         let nowhere = format!("127.0.0.1:{}", free_port());
         let t = TempDir::new("trust-linked");
@@ -951,9 +956,13 @@ fn an_api_keys_use_reaches_the_site() {
             "switcher",
             "*",
             idn_open_protocol::trust::token::Scope::Control,
+            idn_open_protocol::trust::token::MAX_KEY_LIFE,
         )
         .unwrap();
-    let check = idn_open_protocol::web::TokenCheck::from_enrollment("switcher", dev.clone());
+    let d = dev.clone();
+    let check = idn_web::TokenCheck::builder("switcher")
+        .membership(move || Some(d.clone()))
+        .build();
     // The site's keys reach the device a moment after it joins.
     let end = Instant::now() + Duration::from_secs(10);
     let claims = loop {

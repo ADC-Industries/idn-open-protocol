@@ -48,10 +48,13 @@ impl Service {
             // (A show set meanwhile may be shorter: a panic here poisoned the show for
             // the whole API.)
             let Some(cue) = r.show.cues.get(k).cloned() else {
-                return Ok(Some(vec![format!("cue {} is gone (the show changed)", k + 1)]));
+                return Ok(Some(vec![format!(
+                    "cue {} is gone (the show changed)",
+                    k + 1
+                )]));
             };
             r.fire(k);
-            let _ = Self::write_state_file(SHOW_FILE, &r.show.to_json());
+            // (Written after the cue's actions, below: the cut waited for the disk.)
             // (Its old errors go, and where the cues are is noted, with the show held: a
             // move of the cues takes the show's lock first.)
             let mut errors = self.show_errors.lock_ok();
@@ -74,6 +77,12 @@ impl Service {
                 }
                 other => external.push(other),
             }
+        }
+        // Where the cues are, kept (with the show held, as every write of it is: an older
+        // show never written over a newer one).
+        {
+            let r = self.show.lock_ok();
+            let _ = Self::write_state_file(SHOW_FILE, &r.show.to_json());
         }
         {
             // (Under cue `k` while the cues haven't moved since it fired.)
@@ -165,21 +174,18 @@ impl Service {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// A cue's switcher command: `input` or `camera` given by label become the `id`.
+    /// A cue's switcher command: `input` or `camera` given by label become the `id`, and
+    /// that input's number in their own place too (`monitor_solo` and `iso_add` take it as
+    /// `input`: they failed with "input: a number"; bug run 2026-12).
     pub(super) fn run_switcher_action(&self, command: &str, mut body: Value) -> Result<(), String> {
         for key in ["input", "camera"] {
             if let Some(label) = body[key].as_str().map(str::to_owned) {
-                let id = self.sw.state()["inputs"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|i| i["label"] == label.as_str())
-                    .and_then(|i| i["id"].as_u64())
+                let id = self
+                    .sw
+                    .input_by_label(&label)
                     .ok_or(format!("no input {label:?}"))?;
                 body["id"] = json!(id);
-                if let Some(o) = body.as_object_mut() {
-                    o.remove(key);
-                }
+                body[key] = json!(id);
             }
         }
         // (Checked when the show is read too; again here, for a show from before.)
@@ -192,25 +198,27 @@ impl Service {
     /// global layers on it), found again by that label. For a starter's cues, which put
     /// its titles on program; the API refuses an input that isn't a scene.
     pub(super) fn scene_for(&self, id: u32) -> Result<u32, String> {
-        let st = self.sw.state();
-        let inputs = st["inputs"].as_array().cloned().unwrap_or_default();
+        let inputs = self.sw.input_names();
         let input = inputs
             .iter()
-            .find(|i| i["id"] == id)
+            .find(|i| i.id == id)
             .ok_or(format!("no input {id}"))?;
-        if input["source"]["scene"].is_object() {
+        if input.scene {
             return Ok(id);
         }
-        let label = format!("{} (scene)", input["label"].as_str().unwrap_or(""));
+        let label = format!("{} (scene)", input.label);
+        // One made before: of that label, the input over it (not a global layer's copy).
         let found = inputs.iter().find(|i| {
-            i["label"] == label.as_str()
-                && i["source"]["scene"]["items"].as_array().is_some_and(|l| {
-                    l.iter()
-                        .any(|it| it["source"] == id && it["global"].is_null())
+            i.scene
+                && i.label == label
+                && self.sw.scene(i.id).is_some_and(|items| {
+                    items.iter().any(|it| {
+                        it.source == crate::scene::ItemSource::Input(id) && it.global.is_none()
+                    })
                 })
         });
-        if let Some(scene) = found.and_then(|i| i["id"].as_u64()) {
-            return Ok(scene as u32);
+        if let Some(scene) = found {
+            return Ok(scene.id);
         }
         let scene = self
             .sw
@@ -221,7 +229,7 @@ impl Service {
             0,
             crate::scene::Item {
                 source: crate::scene::ItemSource::Input(id),
-                name: input["label"].as_str().unwrap_or("").to_owned(),
+                name: input.label.clone(),
                 ..Default::default()
             },
         );
@@ -230,7 +238,7 @@ impl Service {
         self.save_scenes();
         idn_open_protocol::log::log(&format!(
             "switcher: {} put on a bus by a starter's cue: given the scene {label:?}",
-            input["label"]
+            Value::from(input.label.as_str())
         ));
         Ok(scene)
     }
@@ -245,25 +253,20 @@ impl Service {
         ) {
             return false;
         }
-        let st = self.sw.state();
-        let inputs = st["inputs"].as_array().cloned().unwrap_or_default();
-        let by = |pick: &dyn Fn(&Value) -> bool| inputs.iter().find(|i| pick(i)).cloned();
+        let inputs = self.sw.input_names();
         let found = if let Some(n) = body["id"].as_u64() {
-            by(&|i| i["id"] == n)
+            inputs.into_iter().find(|i| u64::from(i.id) == n)
         } else {
             ["id", "input", "camera"]
                 .iter()
                 .find_map(|k| body[*k].as_str())
-                .and_then(|l| by(&|i| i["label"] == l))
+                .and_then(|l| inputs.into_iter().find(|i| i.label == l))
         };
         let Some(input) = found else { return false };
-        if input["source"]["scene"].is_object() {
+        if input.scene {
             return false;
         }
-        let Some(id) = input["id"].as_u64() else {
-            return false;
-        };
-        match self.scene_for(id as u32) {
+        match self.scene_for(input.id) {
             Ok(scene) => {
                 if let Some(o) = body.as_object_mut() {
                     for k in ["id", "input", "camera"] {
@@ -276,7 +279,7 @@ impl Service {
             Err(e) => {
                 idn_open_protocol::log::log(&format!(
                     "switcher: a scene for {}: {e}",
-                    input["label"]
+                    Value::from(input.label.as_str())
                 ));
                 false
             }

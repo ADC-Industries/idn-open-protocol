@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// How long removing a mix waits for the frame clock and the mix's sender to let go of
+/// its output, so that the closing doesn't run on the frame clock.
+const MIX_CLOSE_WAIT: Duration = Duration::from_secs(1);
+
 impl Switcher {
     /// Adds an independent mix (§S.15): its own format (`width` even, 64–7680 × 64–4320 —
     /// 1080 × 1920 for a vertical one), buses and transition, sent as the source `name`
@@ -37,21 +41,39 @@ impl Switcher {
             return Err(bad("a mix needs a name of its own"));
         }
         let sh = &self.shared;
+        // Nor another output's (Preview, Multiview, Monitor, another mix): two sources of
+        // one name, and a screen could get either (bug run 2026-12).
+        let own = &sh.cfg.name;
+        let taken = |s: &State| {
+            ["Preview", "Multiview", "Monitor"]
+                .iter()
+                .any(|o| name == format!("{own} ({o})"))
+                || s.mixes.values().any(|m| m.name == name)
+        };
+        if taken(&sh.state.lock_ok()) {
+            return Err(bad("a mix needs a name of its own"));
+        }
         if sh.state.lock_ok().mixes.len() >= MIXES {
             return Err(bad(&format!("at most {MIXES} mixes")));
         }
-        let out = Output::new(&sh.publisher, fed_output_config(name, &sh.cfg.out_codec))?;
+        let out = Output::new(
+            &sh.outs.publisher,
+            fed_output_config(name, &sh.cfg.out_codec),
+        )?;
         out.set_frame_rate(sh.cfg.fps);
         let mut s = sh.state.lock_ok();
         // Checked again: another mix may have been added while the output started.
         if s.mixes.len() >= MIXES {
             return Err(bad(&format!("at most {MIXES} mixes")));
         }
-        let id = sh.next_mix.fetch_add(1, Ordering::Relaxed) as u32;
+        if taken(&s) {
+            return Err(bad("a mix needs a name of its own"));
+        }
+        let id = sh.outs.next_mix.fetch_add(1, Ordering::Relaxed) as u32;
         let slot = (0..MIXES)
             .find(|k| !s.mixes.values().any(|m| m.slot == *k))
             .unwrap_or(0);
-        sh.mix_outs.lock_ok().insert(id, Arc::new(out));
+        sh.outs.mix_outs.lock_ok().insert(id, Arc::new(out));
         let (program, preview) = (s.program, s.preview);
         s.mixes.insert(
             id,
@@ -81,7 +103,17 @@ impl Switcher {
                 .map(|_| ())
                 .ok_or(format!("no mix {id}"))
         })?;
-        self.shared.mix_outs.lock_ok().remove(&id);
+        let old = self.shared.outs.mix_outs.lock_ok().remove(&id);
+        if let Some(o) = &old {
+            // The frame clock holds copies (its sender, the frame's sound) until its next
+            // frame: waited for, so that the last copy, and the closing (its connections
+            // ended, withdrawn), is this one, not the frame clock's (bug run 2026-12).
+            let t = Instant::now();
+            while Arc::strong_count(o) > 1 && t.elapsed() < MIX_CLOSE_WAIT {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        drop(old);
         Ok(())
     }
 
@@ -169,6 +201,7 @@ impl Switcher {
         f: impl Fn(&idn_open_protocol::api::TappedFrame) + Send + Sync + 'static,
     ) -> Result<idn_open_protocol::api::Tap, String> {
         self.shared
+            .outs
             .mix_outs
             .lock_ok()
             .get(&id)

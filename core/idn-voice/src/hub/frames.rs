@@ -240,17 +240,6 @@ impl Drop for FrameQueue {
     }
 }
 
-/// A resume's `have`: `TALKER:SEQ,…` (at most 256 talkers); anything else left out.
-pub fn parse_have(s: &str) -> HashMap<Sid, u32> {
-    s.split(',')
-        .take(256)
-        .filter_map(|p| {
-            let (t, q) = p.trim().split_once(':')?;
-            Some((t.parse().ok()?, q.parse().ok()?))
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,7 +294,7 @@ mod tests {
             q.take().unwrap();
         }
         assert_eq!(q.pending(), 0);
-        let have = parse_have("7:2, 9:1, junk");
+        let have: HashMap<Sid, u32> = idn_voice_audio::have::parse("7:2, 9:1, junk");
         let r = FrameQueue::take_from(&q, Some(&have));
         assert_eq!(r.pending(), 2);
         assert_eq!(r.take().unwrap()[9..13], 3u32.to_le_bytes());

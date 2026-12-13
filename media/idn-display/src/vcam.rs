@@ -75,7 +75,7 @@ pub fn run(_cfg: receive::Config, _cam: Camera) -> Result<(), String> {
 /// Shows the source as the webcam until the process is stopped.
 #[cfg(target_os = "linux")]
 pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
-    use idn_open_protocol::input::{Input, InputConfig, InputEvent};
+    use idn_open_protocol::input::{InputConfig, InputEvent};
     use std::time::{Duration, Instant};
     let (w, h) = ((cam.width.max(2) & !1) as usize, cam.height.max(2) as usize);
     let mut dev = v4l2::Loopback::open(cam.device.as_deref(), w as u32, h as u32)?;
@@ -84,7 +84,9 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
             "idn-display: virtual camera {} ({}) at {w}x{h}",
             dev.path, dev.card
         );
-        let input = Input::open(InputConfig {
+        // Tried again while it can't open (the camera exited before), until the process
+        // is stopped.
+        let make = || InputConfig {
             receiver_name: cfg.receiver_name.clone(),
             secure: cfg.secure.clone(),
             discovery_server: cfg.discovery_server.clone(),
@@ -93,10 +95,13 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
             // The source's requests are shown on the machine's screens (below).
             identify: true,
             ..InputConfig::new(&cfg.source)
-        })
-        .map_err(|e| format!("{}: {e}", cfg.source))?;
+        };
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let input = receive::open_kept(&cfg.source, make, &never, |_| {})
+            .ok_or_else(|| format!("{}: not opened", cfg.source))?;
         let black = pack_yuyv(&[], w, h);
         let mut frame = black.clone();
+        let mut newest = None;
         let mut last_picture = Instant::now()
             .checked_sub(Duration::from_secs(60))
             .unwrap_or_else(Instant::now);
@@ -108,8 +113,10 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
             if let Some(i) = input.take_identify() {
                 receive::identify(&cfg.source, i);
             }
+            // The newest kept; packed only when it is written (a 60 fps source for a
+            // 30 fps camera packed every picture before).
             if let Some(InputEvent::Video(v)) = input.recv(wait) {
-                frame = pack_yuyv(&v.picture.planes, w, h);
+                newest = Some(v.picture.planes);
                 last_picture = Instant::now();
             }
             if Instant::now() < next {
@@ -118,6 +125,9 @@ pub fn run(cfg: receive::Config, cam: Camera) -> Result<(), String> {
             next += period;
             if next < Instant::now() {
                 next = Instant::now() + period;
+            }
+            if let Some(p) = newest.take() {
+                frame = pack_yuyv(&p, w, h);
             }
             // Gone for a second: black, not the last picture frozen.
             let shown = if last_picture.elapsed() > Duration::from_secs(1) {

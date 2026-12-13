@@ -9,7 +9,7 @@ use idn_link::token::{self, Token};
 use idn_link::transport::{self, Link};
 use idn_link::wire::{self, Item};
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::trust::{Authority, AuthorityConfig};
+use idn_authority::{Authority, AuthorityConfig};
 use idn_store::{Backend, Store, Table};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -32,6 +32,11 @@ fn unb64(s: &str) -> Option<Vec<u8>> {
 pub(crate) const TOKENS: Table<str, [u8]> = Table::new("tokens");
 /// Machines by fingerprint.
 pub(crate) const MACHINES: Table<str, [u8]> = Table::new("machines");
+/// The tags of a machine of the site that has no record here (on the LAN only,
+/// idn-site-manager.md §SM.4.5), by fingerprint → the same JSON as a record's `tags`.
+/// Moved into its record, in the write that makes it, when it first connects over the
+/// link: a machine keeps its tags whichever way it reaches the site.
+pub(crate) const LAN_TAGS: Table<str, [u8]> = Table::new("lan_tags");
 /// Item ids seen (machine fingerprint + id), with when: repeats are answered as such.
 pub(crate) const SEEN: Table<[u8], i64> = Table::new("seen");
 /// What machines sent, by arrival: machine fingerprint (64 bytes), arrival time (8),
@@ -56,6 +61,69 @@ pub(crate) const RECENT_IDS: Table<[u8], u64> = Table::new("recent_ids");
 /// The machine's tags when an inbox item arrived (`plant=PD,role=batch`), by its sequence:
 /// stamped on its MQTT messages (idn-site-manager.md §SM.6.2), so a re-tag doesn't change items already queued.
 pub(crate) const INBOX_TAGS: Table<u64, str> = Table::new("inbox_tags");
+/// The inbox by machine, for its limit per machine (code review 2026-12): fingerprint
+/// (64 bytes), then the item's inbox sequence (u64 BE) → the inbox record's size in
+/// bytes. Each machine's items and bytes are counted in [`COUNTS`] (`inbox_items/<fp>`,
+/// `inbox_bytes/<fp>`), kept with it in the same writes.
+pub(crate) const INBOX_BY: Table<[u8], u64> = Table::new("inbox_by_machine");
+
+/// Machine `fp`'s row key in [`INBOX_BY`].
+fn inbox_by_key(fp: &str, seq: u64) -> Vec<u8> {
+    let mut k = fp.as_bytes().to_vec();
+    k.extend_from_slice(&seq.to_be_bytes());
+    k
+}
+
+/// An inbox record's machine (its first 64 bytes).
+fn rec_fp(rec: &[u8]) -> Option<&str> {
+    std::str::from_utf8(rec.get(..64)?).ok()
+}
+
+/// Machine `fp`'s items and bytes in the inbox now, as counted.
+fn inbox_held(r: &idn_store::Read<'_>, fp: &str) -> io::Result<(u64, u64)> {
+    Ok((
+        r.get(COUNTS, format!("inbox_items/{fp}").as_str())?
+            .unwrap_or(0),
+        r.get(COUNTS, format!("inbox_bytes/{fp}").as_str())?
+            .unwrap_or(0),
+    ))
+}
+
+/// Machine `fp`'s counts set (both gone at none).
+fn inbox_held_set(w: &idn_store::Write<'_>, fp: &str, items: u64, bytes: u64) -> io::Result<()> {
+    let (ki, kb) = (format!("inbox_items/{fp}"), format!("inbox_bytes/{fp}"));
+    if items == 0 {
+        w.remove(COUNTS, ki.as_str())?;
+        w.remove(COUNTS, kb.as_str())?;
+        return Ok(());
+    }
+    w.insert(COUNTS, ki.as_str(), &items)?;
+    w.insert(COUNTS, kb.as_str(), &bytes)
+}
+
+/// Inbox record `rec` put at `seq` (in the write `w`): indexed by its machine and counted.
+fn inbox_by_put(w: &idn_store::Write<'_>, seq: u64, rec: &[u8]) -> io::Result<()> {
+    let Some(fp) = rec_fp(rec) else {
+        return Ok(());
+    };
+    let size = rec.len() as u64;
+    w.insert(INBOX_BY, inbox_by_key(fp, seq).as_slice(), &size)?;
+    let (items, bytes) = inbox_held(w, fp)?;
+    inbox_held_set(w, fp, items + 1, bytes + size)
+}
+
+/// Inbox record `rec` at `seq` gone (in the write `w`): out of its machine's index and
+/// counts (once: a record not indexed isn't counted off).
+fn inbox_by_take(w: &idn_store::Write<'_>, seq: u64, rec: &[u8]) -> io::Result<()> {
+    let Some(fp) = rec_fp(rec) else {
+        return Ok(());
+    };
+    let Some(size) = w.remove(INBOX_BY, inbox_by_key(fp, seq).as_slice())? else {
+        return Ok(());
+    };
+    let (items, bytes) = inbox_held(w, fp)?;
+    inbox_held_set(w, fp, items.saturating_sub(1), bytes.saturating_sub(size))
+}
 
 /// A machine's tags as one property: `key=value` pairs, comma separated, in key order.
 pub fn tags_text(tags: &BTreeMap<String, String>) -> String {
@@ -67,8 +135,9 @@ pub fn tags_text(tags: &BTreeMap<String, String>) -> String {
 
 /// The append-only audit (idn-site-manager.md §SM.10.6): a sequence → one JSON record.
 pub(crate) const AUDIT: Table<u64, [u8]> = Table::new("audit");
-/// Counters: `inbox`, `outbound` (the last sequence numbers given).
-pub(crate) const COUNTS: Table<str, u64> = Table::new("counts");
+/// Counters: `inbox`, `outbound` (the last sequence numbers given), the journal's
+/// (one table, declared once: code review 2026-12).
+pub(crate) use crate::journal::COUNTS;
 
 /// How long item ids are remembered for repeats (idn-link.md §L.6.3).
 const SEEN_FOR_MS: i64 = 24 * 3600 * 1000;
@@ -76,6 +145,22 @@ const SEEN_FOR_MS: i64 = 24 * 3600 * 1000;
 /// How long a message sent down that nothing on the machine took is kept before it goes
 /// again ([`Config::downlink_retry`]).
 const DOWNLINK_RETRY: Duration = Duration::from_secs(30);
+
+/// How many times an item sent down that wasn't taken is tried before it becomes a dead
+/// letter ([`Config::downlink_tries`]).
+pub const DOWNLINK_TRIES: u32 = 10;
+
+// The wire kinds of the Site Manager's own items (idn-link.md), each written once on this
+// side. (The Node writes its own copies; shared constants belong in `idn-link`: code review
+// 2026-12.)
+/// A message on (or from) a machine's own MQTT broker (§SM.6.4).
+pub(crate) const KIND_MQTT: &str = idn_link::mqtt::KIND;
+/// A release offered to a machine (§SM.9.3).
+pub(crate) const KIND_UPDATE_OFFER: &str = idn_link::update::OFFER;
+/// A machine fetching a piece of the release offered to it (§SM.9.3).
+pub(crate) const KIND_UPDATE_PIECE: &str = idn_link::update::PIECE;
+/// A machine asked to go back to its earlier release (§SM.9.3).
+pub(crate) const KIND_UPDATE_ROLLBACK: &str = idn_link::update::ROLLBACK;
 
 /// The most addresses machines are given; a machine ignores a longer list.
 pub const MAX_PUBLIC_URLS: usize = 16;
@@ -118,6 +203,11 @@ pub struct Config {
     /// endpoint off, starting or failed: `ST_UNKNOWN`) is kept before it goes again; it
     /// goes again at the machine's next link too (`IDN_DOWNLINK_RETRY_S`, default 30 s).
     pub downlink_retry: Duration,
+    /// How many times an item sent down is tried while the machine doesn't take it (no
+    /// answer, nothing there takes it yet) before it becomes a dead letter, so it can't
+    /// hold up the items behind it for ever; one the machine refuses becomes one at once
+    /// (`IDN_DOWNLINK_TRIES`, default [`DOWNLINK_TRIES`]).
+    pub downlink_tries: u32,
     /// Ask the router to forward the QUIC port (PCP, NAT-PMP, UPnP IGD) and offer what it
     /// maps as a forwarded address (idn-link.md §L.4.4); off unless set. The site's saved setting,
     /// once set, takes its place.
@@ -170,7 +260,67 @@ pub struct Config {
     pub file_rate: Option<u64>,
     /// Fetches at once per machine's link each way (`IDN_FILE_FETCHES`, 4).
     pub file_fetches: usize,
+    /// The file store's index (side note N161): how long the folder must have been still
+    /// before its modified time alone is trusted (`IDN_FILE_INDEX_STILL_MS`, 2000 ms).
+    pub file_index_still: Duration,
+    /// The index made again from a full walk at most this far apart
+    /// (`IDN_FILE_INDEX_REWALK_S`, 60 s).
+    pub file_index_rewalk: Duration,
+    /// The most names the index holds; a folder with more is walked at every ask
+    /// (`IDN_FILE_INDEX_NAMES`, 100000).
+    pub file_index_names: usize,
+    /// The most file ids changed between two asks kept to look at again; past it the
+    /// folder is walked whole (`IDN_FILE_INDEX_CHANGED`, 4096).
+    pub file_index_changed: usize,
+    /// The folder watched by the operating system (`IDN_FILE_INDEX_WATCH`): `None` (auto,
+    /// the default) where it can be, `Some(true)` on (said when it can't), `Some(false)`
+    /// off (the folder's time and the full walk only).
+    pub file_index_watch: Option<bool>,
+    /// How long an enrolment token is kept after it ran out, used or not, before it is
+    /// dropped (`IDN_TOKENS_KEPT_DAYS`, default [`TOKENS_KEPT_DAYS`]).
+    pub tokens_kept: Duration,
+    /// The most items one machine has in the inbox, waiting for the application's side
+    /// (`IDN_INBOX_MAX_ITEMS`, default [`INBOX_MAX_ITEMS`]). Past it (or past
+    /// [`inbox_max_bytes`](Self::inbox_max_bytes)) the machine's oldest items leave the
+    /// inbox as dead letters (`inbox_full`, the item not kept), so a stopped application
+    /// or a hold of 0 can't fill the disk (code review 2026-12).
+    pub inbox_max_items: u64,
+    /// The most bytes one machine has in the inbox (`IDN_INBOX_MAX_MB`, default
+    /// [`INBOX_MAX_MB`] MiB); as [`inbox_max_items`](Self::inbox_max_items).
+    pub inbox_max_bytes: u64,
+    /// The most dead letters kept for one machine (`IDN_DEAD_MAX_PER_MACHINE`, default
+    /// [`DEAD_MAX_PER_MACHINE`]): past it its oldest are dropped, so the dead letters a
+    /// full inbox makes can't fill the disk instead (bug run 2026-12).
+    pub dead_max_per_machine: u64,
+    /// How long a dead letter is kept after it was last refused (`IDN_DEAD_MAX_DAYS`,
+    /// default [`DEAD_MAX_DAYS`] days); older ones are dropped.
+    pub dead_max_age: Duration,
+    /// Machine links open at once from one remote address (`IDN_LINK_PER_ADDRESS`,
+    /// default [`LINKS_PER_ADDRESS`]; 0: no limit), an IPv6 address counted with its
+    /// block ([`link_ipv6_block`](Self::link_ipv6_block)). Loopback isn't limited; one
+    /// more is closed and logged (once a minute per address or block).
+    pub links_per_address: usize,
+    /// The prefix length IPv6 addresses are counted by for
+    /// [`links_per_address`](Self::links_per_address) (`IDN_LINK_IPV6_BLOCK`, default 64,
+    /// 32 to 128; 128: each address alone). IPv4 addresses are counted alone.
+    pub link_ipv6_block: u8,
 }
+
+/// Days an enrolment token is kept after it ran out by default.
+pub const TOKENS_KEPT_DAYS: u64 = 30;
+
+/// Items one machine may have in the inbox by default ([`Config::inbox_max_items`]).
+pub const INBOX_MAX_ITEMS: u64 = 100_000;
+
+/// MiB one machine may have in the inbox by default ([`Config::inbox_max_bytes`]).
+pub const INBOX_MAX_MB: u64 = 512;
+
+/// Dead letters kept for one machine by default ([`Config::dead_max_per_machine`]).
+pub const DEAD_MAX_PER_MACHINE: u64 = 1_000;
+
+/// Days a dead letter is kept after it was last refused by default
+/// ([`Config::dead_max_age`]).
+pub const DEAD_MAX_DAYS: u64 = 30;
 
 impl Default for Config {
     /// No folder, no listeners; Cloudflare's STUN server; the default timings.
@@ -190,6 +340,7 @@ impl Default for Config {
             http: None,
             discovery: None,
             downlink_retry: DOWNLINK_RETRY,
+            downlink_tries: DOWNLINK_TRIES,
             portmap: false,
             portmap_gateway: None,
             sidecar: None,
@@ -206,6 +357,18 @@ impl Default for Config {
             files_max_gb: 100,
             file_rate: None,
             file_fetches: idn_link::files::FETCHES_DEFAULT,
+            file_index_still: files::STILL_FOR,
+            file_index_rewalk: files::REWALK,
+            file_index_names: files::MAX_NAMES,
+            file_index_changed: files::MAX_TOUCHED,
+            file_index_watch: None,
+            tokens_kept: Duration::from_secs(TOKENS_KEPT_DAYS * 24 * 3600),
+            inbox_max_items: INBOX_MAX_ITEMS,
+            inbox_max_bytes: INBOX_MAX_MB << 20,
+            dead_max_per_machine: DEAD_MAX_PER_MACHINE,
+            dead_max_age: Duration::from_secs(DEAD_MAX_DAYS * 24 * 3600),
+            links_per_address: LINKS_PER_ADDRESS,
+            link_ipv6_block: per_address::IPV6_BLOCK,
         }
     }
 }
@@ -214,6 +377,13 @@ impl Config {
     /// The link's settings from the environment: `IDN_QUIC_PUBLIC` (the forwarded
     /// `host:port`), `IDN_STUN` (STUN servers, comma separated; `off`: none),
     /// `IDN_DOWNLINK_RETRY_S` (seconds before a message nothing took goes down again),
+    /// `IDN_DOWNLINK_TRIES` (tries of an item sent down before it is a dead letter),
+    /// `IDN_TOKENS_KEPT_DAYS` (days a token is kept after it ran out),
+    /// `IDN_INBOX_MAX_ITEMS` and `IDN_INBOX_MAX_MB` (one machine's most in the inbox),
+    /// `IDN_DEAD_MAX_PER_MACHINE` and `IDN_DEAD_MAX_DAYS` (the dead letters kept),
+    /// `IDN_LINK_PER_ADDRESS` (machine links at once from one address) and
+    /// `IDN_LINK_IPV6_BLOCK` (the prefix length an IPv6 address is counted by for it),
+    /// `IDN_TOKENS_PER_USER` (one user's most login tokens in the record, 10 to 10000),
     /// `IDN_PORTMAP` (`on`: ask the router to forward the QUIC port),
     /// `IDN_PORTMAP_GATEWAY` (the router's IPv4 address, when the default route's isn't it
     /// or can't be found) and `IDN_SNAPSHOT_DIR` (the folders snapshots may be written
@@ -221,7 +391,10 @@ impl Config {
     /// site's services, [`parse_services`]), `IDN_LINK_STREAMS` (streams per link) and
     /// `IDN_STREAM_IDLE_S` (seconds before an idle stream ends); large files'
     /// (idn-link.md §L.9.2): `IDN_FILE_MAX_GB`, `IDN_FILES_MAX_GB`, `IDN_FILE_RATE` (bytes
-    /// per second; `off`: none) and `IDN_FILE_FETCHES`; the DDNS updater's `IDN_DDNS…`
+    /// per second; `off`: none) and `IDN_FILE_FETCHES`; the file store's index:
+    /// `IDN_FILE_INDEX_STILL_MS` (100 to 60000), `IDN_FILE_INDEX_REWALK_S` (5 to 86400),
+    /// `IDN_FILE_INDEX_NAMES` (100 to 5000000), `IDN_FILE_INDEX_CHANGED` (16 to 1000000) and
+    /// `IDN_FILE_INDEX_WATCH` (`auto`, `on`, `off`); the DDNS updater's `IDN_DDNS…`
     /// ([`crate::link::ddns::Settings::from_env`]) and the tunnel's `IDN_TUNNEL…`
     /// ([`crate::link::tunnel::Settings::from_env`]).
     pub fn link_from_env(mut self) -> io::Result<Config> {
@@ -239,6 +412,81 @@ impl Config {
                 _ => {
                     return Err(idn_common::err::invalid_input(format!(
                         "IDN_DOWNLINK_RETRY_S: {v}: a number of seconds, at least 1"
+                    )));
+                }
+            };
+        }
+        if let Some(v) = idn_common::switches::value("IDN_TOKENS_KEPT_DAYS") {
+            self.tokens_kept = match v.trim().parse::<u64>() {
+                Ok(n) if n <= 3650 => Duration::from_secs(n * 24 * 3600),
+                _ => {
+                    return Err(idn_common::err::invalid_input(format!(
+                        "IDN_TOKENS_KEPT_DAYS: {v}: a number of days, 0 to 3650"
+                    )));
+                }
+            };
+        }
+        if let Some(v) = idn_common::switches::value("IDN_INBOX_MAX_ITEMS") {
+            self.inbox_max_items = match v.trim().parse::<u64>() {
+                Ok(n) if n >= 1 => n,
+                _ => {
+                    return Err(idn_common::err::invalid_input(format!(
+                        "IDN_INBOX_MAX_ITEMS: {v}: a number of items, at least 1"
+                    )));
+                }
+            };
+        }
+        if let Some(v) = idn_common::switches::value("IDN_INBOX_MAX_MB") {
+            self.inbox_max_bytes = match v.trim().parse::<u64>() {
+                Ok(n) if (1..=(1 << 30)).contains(&n) => n << 20,
+                _ => {
+                    return Err(idn_common::err::invalid_input(format!(
+                        "IDN_INBOX_MAX_MB: {v}: a number of MiB, at least 1"
+                    )));
+                }
+            };
+        }
+        if let Some(v) = idn_common::switches::value("IDN_DEAD_MAX_PER_MACHINE") {
+            self.dead_max_per_machine = match v.trim().parse::<u64>() {
+                Ok(n) if n >= 1 => n,
+                _ => {
+                    return Err(idn_common::err::invalid_input(format!(
+                        "IDN_DEAD_MAX_PER_MACHINE: {v}: a number of dead letters, at least 1"
+                    )));
+                }
+            };
+        }
+        if let Some(v) = idn_common::switches::value("IDN_DEAD_MAX_DAYS") {
+            self.dead_max_age = match v.trim().parse::<u64>() {
+                Ok(n) if (1..=3650).contains(&n) => Duration::from_secs(n * 24 * 3600),
+                _ => {
+                    return Err(idn_common::err::invalid_input(format!(
+                        "IDN_DEAD_MAX_DAYS: {v}: a number of days, 1 to 3650"
+                    )));
+                }
+            };
+        }
+        if let Some(v) = idn_common::switches::value("IDN_LINK_PER_ADDRESS") {
+            self.links_per_address = match v.trim().parse::<usize>() {
+                Ok(n) => n,
+                _ => {
+                    return Err(idn_common::err::invalid_input(format!(
+                        "IDN_LINK_PER_ADDRESS: {v}: a number of links (0: no limit)"
+                    )));
+                }
+            };
+        }
+        if let Some(v) = idn_common::switches::value("IDN_LINK_IPV6_BLOCK") {
+            self.link_ipv6_block = per_address::parse_ipv6_block(&v)?;
+        }
+        // (Read where a token is recorded; refused here when out of range.)
+        crate::tokens::per_user_from_env()?;
+        if let Some(v) = idn_common::switches::value("IDN_DOWNLINK_TRIES") {
+            self.downlink_tries = match v.trim().parse::<u32>() {
+                Ok(n) if n >= 1 => n,
+                _ => {
+                    return Err(idn_common::err::invalid_input(format!(
+                        "IDN_DOWNLINK_TRIES: {v}: a number of tries, at least 1"
                     )));
                 }
             };
@@ -317,6 +565,7 @@ pub use remote_access::{
     DdnsAccess, Reached, RemoteAccess, Services, SiteMediaReach, TunnelAccess,
 };
 pub use site_media::SiteMedia;
+pub use downlink::WaitingDown;
 pub(crate) use users_audit::TableAudit;
 pub use files::FileRefused;
 pub use streams::{
@@ -446,8 +695,19 @@ struct Shared {
     /// The site's one settings store on [`Shared::store`] (§SM.5.4): the authority's
     /// options, the module files, the templates.
     settings: crate::site_settings::SiteSettings,
+    /// The link's own settings as kept in the site's store ([`SavedSettings`]): read here,
+    /// changed only by [`SiteManager::update_settings`], which keeps this copy in step with
+    /// the store (code review 2026-12).
+    link_settings: Mutex<SavedSettings>,
+    /// The release last offered to each machine over the link, as kept in the store's
+    /// `update_offers` (§SM.9.3): a piece's check reads this copy; changed together with
+    /// the store, under this lock.
+    update_offers: Mutex<BTreeMap<String, updates::Offer>>,
     /// The site's users and roles (§SM.3.1), shared with the rest of the Site Manager.
     users: Arc<crate::users::Users>,
+    /// The audit's lines on their way into the store, committed by a thread of their own
+    /// (code review 2026-12).
+    audit_writer: users_audit::AuditWriter,
     /// Told when a named API key is used on the API (the Site Manager's list keeps its
     /// `last_used`); at most once a minute a key.
     #[allow(clippy::type_complexity)]
@@ -475,6 +735,12 @@ struct Shared {
     enrolling: Mutex<std::collections::HashSet<String>>,
     /// Connected machines: their link, its details and a number telling links apart.
     online: Mutex<HashMap<String, (Link, Online, u64)>>,
+    /// What each machine is owed of its settings, by fingerprint (§SM.5.3, a lab check):
+    /// kept until a way takes them, tried again meanwhile.
+    settings_owed: Mutex<HashMap<String, machine_modules::Owed>>,
+    /// Held while a machine's settings are delivered, by fingerprint: one delivery a
+    /// machine at a time, so an older one never arrives after a newer.
+    settings_one: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// [`SiteManager::link_sides`] as last built, and when: the machine list asks for it
     /// several times a second while a panel waits for changes.
     sides: Mutex<Option<(std::time::Instant, crate::machines::LinkSides)>>,
@@ -484,6 +750,9 @@ struct Shared {
     journal: crate::journal::Journal,
     /// The site's one update manager (`crate::updates`); this link is its link way.
     updates: Arc<crate::updates::Updates>,
+    /// Told when a held command is let go (answered, expired, cancelled): each one waiting
+    /// for its machine looks at whether it is still held.
+    commands_let_go: tokio::sync::Notify,
     /// Machines' requests waiting for the application's answer, by item id (hex): one
     /// machine's at a time per id.
     answers: Mutex<HashMap<String, Waiting>>,
@@ -505,10 +774,20 @@ struct Shared {
     store_committing: Mutex<()>,
     /// Wakes a machine's down-link delivery, by fingerprint.
     downlink: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// Tries so far of each item sent down that wasn't taken, by its key in [`OUTBOUND`]
+    /// (gone when it is taken, dropped or a dead letter).
+    down_tries: Mutex<HashMap<Vec<u8>, u32>>,
+    /// When the dead letters were last pruned past their limits (at most once a minute).
+    dead_pruned: Mutex<Option<std::time::Instant>>,
     /// Running remote-support screen sessions (idn-site-manager.md §SM.10.3), by session id.
     screens: Mutex<HashMap<String, Arc<ScreenSession>>>,
     /// Days a message no application has taken is held (idn-site-manager.md §SM.6.3); 0: until one takes it.
     hold_days: std::sync::atomic::AtomicU32,
+    /// Its life, whatever its mode: stopping, the journal's channel.
+    life: Life,
+    /// Machine links open now per remote address, and their limit
+    /// ([`Config::links_per_address`]).
+    per_address: per_address::PerAddress,
     /// The sidecar's state (idn-site-manager-sidecar.md); idle when it isn't one.
     sidecar: sidecar::State,
     /// IDN Voice (§SM.12), when this Site Manager runs it (a sidecar's): held while it
@@ -553,12 +832,64 @@ struct Shared {
     streams: streams::State,
 }
 
+/// What every Site Manager keeps for its life, whatever its mode (they were the sidecar's
+/// state: code review 2026-12).
+struct Life {
+    /// Stopping: no new links, no new stream.
+    stopping: std::sync::atomic::AtomicBool,
+    /// Events for the journal ([`SiteManager::emit`]), on a channel of their own: the
+    /// broadcast they share with every stored item overflowed with one large batch (a
+    /// `Stored` per item), and joins, revocations and links were lost from the journal.
+    journal_tx: tokio::sync::mpsc::UnboundedSender<Event>,
+    /// Its other end, taken by the journal's task at the start.
+    journal_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Event>>>,
+    /// Events sent to the journal's task and not yet written: a stop waits for none to be
+    /// left before it ends the task (bug run 2026-12: they were lost).
+    journal_queued: std::sync::atomic::AtomicUsize,
+    /// Machine links online whose end (the machine's `Offline`) hasn't run yet: a stop
+    /// waits for them too.
+    links_running: std::sync::atomic::AtomicUsize,
+}
+
+impl Life {
+    fn new() -> Life {
+        let (journal_tx, journal_rx) = tokio::sync::mpsc::unbounded_channel();
+        Life {
+            stopping: std::sync::atomic::AtomicBool::new(false),
+            journal_tx,
+            journal_rx: Mutex::new(Some(journal_rx)),
+            journal_queued: std::sync::atomic::AtomicUsize::new(0),
+            links_running: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+/// A machine link counted in [`Life::links_running`] from when it is online until its
+/// task ends (its `Offline` said).
+struct LinkRunning<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> LinkRunning<'a> {
+    fn new(n: &'a std::sync::atomic::AtomicUsize) -> LinkRunning<'a> {
+        n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        LinkRunning(n)
+    }
+}
+
+impl Drop for LinkRunning<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The hold when nothing is set: 7 days.
 pub const HOLD_DAYS: u32 = 7;
 
-/// The site's own settings on the volume (`settings.json`), set through the API.
+/// The link's own settings, set through the API: a row of the site's store
+/// ([`crate::site_state::SITE_STATE`], [`SETTINGS_ROW`]; the file `settings.json` on the
+/// volume until 2026-12-09, code review). (Not the site's settings store,
+/// [`crate::site_settings::SiteSettings`]: named apart.)
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct SiteSettings {
+struct SavedSettings {
     #[serde(default = "default_hold")]
     hold_days: u32,
     /// The forwarded QUIC `host:port` (idn-link.md §L.4.4); `Some("")`: none, whatever the start
@@ -583,29 +914,46 @@ fn default_hold() -> u32 {
     HOLD_DAYS
 }
 
-/// The saved settings; the defaults when there are none. A damaged file is set aside
-/// (`settings.json.bad-SECS-PID-N`) and logged, not read as none and then saved over.
-fn load_settings(dir: &std::path::Path) -> SiteSettings {
-    let defaults = || SiteSettings {
-        hold_days: HOLD_DAYS,
-        quic_public: None,
-        stun: None,
-        portmap: None,
-        site_media: None,
-        remote: None,
-    };
-    match idn_common::fsutil::load_json(&dir.join("settings.json")) {
-        Ok(s) => s.unwrap_or_else(defaults),
-        Err(e) => {
-            idn_open_protocol::log::log(&format!("site manager: {e}"));
-            defaults()
+impl Default for SavedSettings {
+    /// Nothing saved: the hold's default, everything else as the start settings say.
+    fn default() -> SavedSettings {
+        SavedSettings {
+            hold_days: HOLD_DAYS,
+            quic_public: None,
+            stun: None,
+            portmap: None,
+            site_media: None,
+            remote: None,
         }
     }
 }
 
+/// The link's settings' row in the site's store: the name their file had.
+const SETTINGS_ROW: &str = "settings.json";
+
+/// The saved settings, from the site's store `store`; the defaults when there are none.
+/// The file a Site Manager from before kept in the volume `dir` is moved in first. Its
+/// old rule kept: a damaged file (or row) is set aside (`settings.json.bad-…`) and
+/// logged, not read as none and then saved over. Read once, at the start: from then on
+/// the Site Manager's copy ([`SiteManager::saved_settings`]).
+fn load_settings(store: &Store, dir: &std::path::Path) -> io::Result<SavedSettings> {
+    crate::site_state::move_file(
+        store,
+        dir,
+        SETTINGS_ROW,
+        crate::site_state::Damaged::SetAside,
+        |b| {
+            serde_json::from_slice::<SavedSettings>(b)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        },
+    )?;
+    Ok(crate::site_state::load(store, dir, SETTINGS_ROW)?.unwrap_or_default())
+}
+
 /// Who may do what (idn-site-manager.md §SM.10.1): the API key is an administrator; Voice's sign-ins have
 /// their users' roles. Shared with the media Site Manager.
-pub use idn_open_protocol::web::Role;
+pub use idn_web::Role;
 
 mod broker_side;
 pub(crate) mod compat;
@@ -615,8 +963,11 @@ mod dead_letters;
 mod downlink;
 mod enrol;
 mod files;
+mod files_watch;
 mod machine_links;
 mod machine_modules;
+mod per_address;
+pub use per_address::LINKS_PER_ADDRESS;
 mod screens;
 mod streams;
 pub mod sidecar;
@@ -626,7 +977,8 @@ mod updates;
 mod users_audit;
 
 /// What a browser needs to watch a session (idn-site-manager.md §SM.10.3): a receiver for the frames, the
-/// latest keyframe to start on, whether control is allowed, and the machine.
+/// latest keyframe relayed (whether one came: a browser isn't sent it, it starts at the
+/// next one on the live stream), whether control is allowed, and the machine.
 pub type ScreenWatch = (
     broadcast::Receiver<Arc<Vec<u8>>>,
     Option<Arc<Vec<u8>>>,
@@ -634,8 +986,8 @@ pub type ScreenWatch = (
     String,
 );
 
-/// A running screen session: the pictures fan out to the browsers watching it, and the
-/// latest keyframe is kept so a browser that joins can start decoding at once.
+/// A running screen session: the pictures fan out to the browsers watching it (a browser
+/// that joins starts at the next keyframe), and the latest keyframe is kept.
 struct ScreenSession {
     fp: String,
     /// The way the machine is reached for it (§SM.10.7): `link`, or `lan` (its trust
@@ -682,6 +1034,20 @@ impl WeakSiteManager {
     }
 }
 
+/// A [`SiteManager::start`] under way: dropped while it holds the Site Manager (a step
+/// failed, the QUIC port taken), the tasks begun are ended, so nothing keeps a Site
+/// Manager that never started running (bug run 2026-12: its store, broker, DDNS and
+/// tunnel ran on, and a retry found the store held open).
+struct StartGuard(Option<SiteManager>);
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        if let Some(sm) = self.0.take() {
+            sm.end_tasks();
+        }
+    }
+}
+
 impl SiteManager {
     /// Opens the volume (creating the site CA on first start) and starts listening on
     /// QUIC; the WebSocket side is [`SiteManager::router`], served by the caller's HTTP
@@ -705,10 +1071,16 @@ impl SiteManager {
                 (store, backend, true)
             }
         };
-        sidecar::move_redb_into(&store, &cfg.data_dir)?;
+        // A `site.redb` moved into Postgres by whoever opened the store: the Site Manager
+        // this is part of did it (and said why not, when not) before its site authority
+        // (`crate::host`); done here again, its "not moved" line came twice (lab round 2026-12).
+        if opened_here {
+            sidecar::move_redb_into(&store, &cfg.data_dir)?;
+        }
         store.write(|w| {
             w.create_table(TOKENS)?;
             w.create_table(MACHINES)?;
+            w.create_table(LAN_TAGS)?;
             w.create_table(SEEN)?;
             w.create_table(INBOX)?;
             w.create_table(COUNTS)?;
@@ -718,7 +1090,8 @@ impl SiteManager {
             w.create_table(DEAD)?;
             w.create_table(RECENT)?;
             w.create_table(RECENT_IDS)?;
-            w.create_table(INBOX_TAGS)
+            w.create_table(INBOX_TAGS)?;
+            w.create_table(INBOX_BY)
         })?;
         // The application put a backup of the database back and marked it restored: what
         // a restore of a snapshot renews is renewed here too (a new stream id, unused
@@ -743,15 +1116,46 @@ impl SiteManager {
                 a.keep_options_in(Arc::new(settings.clone()))?;
                 a.clone()
             }
-            None => Authority::open_with_options(
-                AuthorityConfig {
-                    state_dir: cfg.data_dir.join("authority"),
-                    passphrase: None,
-                },
-                Arc::new(settings.clone()),
-            )?,
+            None => {
+                let dir = cfg.data_dir.join("authority");
+                std::fs::create_dir_all(&dir)?;
+                // Its lists in the store too (code review 2026-12).
+                let lists = crate::site_lists::SiteLists::open(&store, &dir)?;
+                Authority::open_with_stores(
+                    AuthorityConfig {
+                        state_dir: dir,
+                        passphrase: None,
+                    },
+                    Arc::new(settings.clone()),
+                    lists,
+                )?
+            }
         };
-        // A site CA made at this start, sent at once.
+        // The site password changed while it was stopped (the `admin-password` command, a
+        // file put in place): the administrator's tokens withdrawn now, as after any change
+        // (§SM.3.5). (The Site Manager this is part of did so already.)
+        if cfg.authority.is_none() {
+            let say = |line: String| idn_open_protocol::log::log(&format!("site manager: {line}"));
+            // (With the state in Postgres, a reset's note put in the folder first.)
+            crate::host::take_password_note(&store, &cfg.data_dir, &say);
+            crate::host::follow_password(&authority, &cfg.data_dir, &store, &say);
+            // A restore (`restore`, `restore-snapshot`) that didn't keep the backup's login
+            // tokens: every person's withdrawn now, before anything is served (§SM.8), as
+            // `host::start` does (bug run 2026-12b B1: a sidecar or tenant never did).
+            crate::tokens::switch_off_logins_at_start(&authority, &cfg.data_dir, &say);
+            // Login tokens chosen at the command line (`revoke-token`; in the folder while
+            // it was stopped, or notes in a Postgres store): revoked now, before anything
+            // is served (§SM.3.5).
+            crate::tokens::revoke_pending_at_start(&authority, &cfg.data_dir, &store, &say);
+        }
+        // The link's own state in the store (code review 2026-12): its settings, the
+        // releases offered over it, the DDNS updater's last address; the files a Site
+        // Manager from before kept for them moved in once.
+        let saved = load_settings(&store, &cfg.data_dir)?;
+        let offers = updates::load_offers(&store, &cfg.data_dir)?;
+        crate::link::ddns::move_state_in(&store, &cfg.data_dir)?;
+        // A site CA made at this start, sent at once (and the files just moved in gone
+        // from the store's copy of the folder).
         if let Err(e) = store.files_sync(&cfg.data_dir) {
             idn_open_protocol::log::log(&format!("site manager: store: files: {e}"));
         }
@@ -783,13 +1187,8 @@ impl SiteManager {
         journal.set_broker(broker.clone());
         let updates = match &cfg.updates {
             Some(u) => u.clone(),
-            None => crate::updates::Updates::new(
-                &cfg.data_dir,
-                authority.clone(),
-                Some(store.clone()),
-            ),
+            None => crate::updates::Updates::new(&cfg.data_dir, authority.clone(), store.clone()),
         };
-        let saved = load_settings(&cfg.data_dir);
         let reach = Reach {
             quic: cfg.quic.is_some(),
             public: match &saved.quic_public {
@@ -804,6 +1203,7 @@ impl SiteManager {
             .users
             .clone()
             .unwrap_or_else(|| Arc::new(crate::users::Users::new(&cfg.data_dir)));
+        let audit_writer = users_audit::AuditWriter::new(users.audit_file());
         let sm = SiteManager(Arc::new(Shared {
             cfg: cfg.clone(),
             authority,
@@ -811,7 +1211,10 @@ impl SiteManager {
             store,
             backend,
             settings,
+            link_settings: Mutex::new(saved.clone()),
+            update_offers: Mutex::new(offers),
             users,
+            audit_writer,
             key_used: Mutex::new(None),
             user_changed: Mutex::new(None),
             ddns: Arc::new(Mutex::new(None)),
@@ -822,16 +1225,21 @@ impl SiteManager {
             keys_noted: Default::default(),
             enrolling: Mutex::new(std::collections::HashSet::new()),
             online: Mutex::new(HashMap::new()),
+            settings_owed: Mutex::new(HashMap::new()),
+            settings_one: Mutex::new(HashMap::new()),
             sides: Mutex::new(None),
             events,
             broker,
             journal,
             updates,
+            commands_let_go: tokio::sync::Notify::new(),
             answers: Mutex::new(HashMap::new()),
             rescan: tokio::sync::Notify::new(),
             store_waiting: Mutex::new(Vec::new()),
             store_committing: Mutex::new(()),
             downlink: Mutex::new(HashMap::new()),
+            down_tries: Mutex::new(HashMap::new()),
+            dead_pruned: Mutex::new(None),
             screens: Mutex::new(HashMap::new()),
             hold_days: std::sync::atomic::AtomicU32::new(saved.hold_days),
             voice: Mutex::new(None),
@@ -853,8 +1261,16 @@ impl SiteManager {
             portmap_busy: tokio::sync::Mutex::new(()),
             files: files::State::new(&cfg),
             streams: Default::default(),
+            life: Life::new(),
+            per_address: per_address::PerAddress::new(
+                cfg.links_per_address,
+                cfg.link_ipv6_block,
+            ),
             sidecar: sidecar::State::new(),
         }));
+        // From here on a failed step ends what the start began (its tasks hold it, and
+        // with it the store, the broker, DDNS and the tunnel); let go once started.
+        let mut started = StartGuard(Some(sm.clone()));
         // The site's one audit is the store's from now on (§SM.3.3).
         sm.audit_into_store();
         // The link's way for updates, and the update manager's audit the link's (its
@@ -887,6 +1303,8 @@ impl SiteManager {
         // Commands held when it stopped: on their way again (the machine's claim keeps
         // one from running twice).
         sm.resume_commands();
+        // Settings a machine didn't take, sent again while it is reached either way.
+        sm.keep_task(tokio::spawn(sm.clone().retry_settings()));
         sm.keep_task(tokio::spawn(sm.clone().announce()));
         // Its names kept on its public address, and its tunnel with the address through it
         // given to machines (§SM.17): as set through the API, else the start settings.
@@ -896,9 +1314,7 @@ impl SiteManager {
         if let Some(addr) = cfg.quic {
             let door = Arc::new(idn_nat::door::Door::bind(addr, transport::door_limits())?);
             let (creds, ca) = (sm.0.authority.server_creds(), sm.0.authority.ca_der());
-            let q = Arc::new(transport::QuicServer::on_door(door.clone(), move || {
-                idn_link::tls::door_tls(&creds, &ca)
-            }));
+            let q = Arc::new(transport::QuicServer::on_door(door.clone(), creds, ca));
             idn_open_protocol::log::log(&format!(
                 "site manager: the door (QUIC) on UDP {}",
                 q.local_addr()?
@@ -919,14 +1335,46 @@ impl SiteManager {
         }
         // Remote sites' and off-site machines' media and trust over their links.
         sm.start_site_media()?;
-        // Old item ids forgotten every hour.
+        // Old item ids and tokens long run out forgotten every hour (off the runtime's
+        // workers: each is a commit).
         let me = sm.clone();
         sm.keep_task(tokio::spawn(async move {
             loop {
-                let _ = me.prune_seen();
+                let m2 = me.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = m2.prune_seen();
+                    let _ = m2.prune_tokens();
+                    // (And dead letters past their age, should none be made meanwhile.)
+                    if m2.dead_prune_due() {
+                        m2.dead_prune_logged();
+                    }
+                })
+                .await;
                 tokio::time::sleep(Duration::from_secs(3600)).await;
             }
         }));
+        // A link-only Site Manager (a sidecar, a tenant) has no panel to follow what the
+        // command line leaves while it runs (`admin-password`; `revoke-token` with the state
+        // in Postgres): looked at every 5 s, as at its start, off the runtime's workers (a
+        // file read and a look for another; in Postgres one query of the notes). Bug run
+        // 2026-12b B2. (The Site Manager this is part of looks itself.)
+        if cfg.authority.is_none() {
+            let me = sm.clone();
+            sm.keep_task(tokio::spawn(async move {
+                let mut follow = crate::host::CommandLineFollow::default();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let m2 = me.clone();
+                    follow = tokio::task::spawn_blocking(move || {
+                        follow.look(&m2.0.authority, &m2.0.cfg.data_dir, &m2.0.store);
+                        follow
+                    })
+                    .await
+                    .unwrap_or_default();
+                }
+            }));
+        }
+        started.0 = None;
         Ok(sm)
     }
 
@@ -961,6 +1409,30 @@ impl SiteManager {
         Ok(())
     }
 
+    /// Whether [`shutdown`](Self::shutdown) has begun.
+    pub fn stopping(&self) -> bool {
+        self.0
+            .life
+            .stopping
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// An event for the application's side, and into the journal (and so onto
+    /// `idn/site/events`) through a channel of its own (never lost to a flood of stored
+    /// items). `Stored` goes to the broadcast only: the inbox itself is the stream's
+    /// cursor.
+    pub(crate) fn emit(&self, e: Event) {
+        if !matches!(e, Event::Stored(_)) {
+            // (Counted before it is sent: the journal's task counts it off once written.)
+            let queued = &self.0.life.journal_queued;
+            queued.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.0.life.journal_tx.send(e.clone()).is_err() {
+                queued.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _ = self.0.events.send(e);
+    }
+
     /// The volume.
     pub fn data_dir(&self) -> &std::path::Path {
         &self.0.cfg.data_dir
@@ -968,7 +1440,7 @@ impl SiteManager {
 
     /// Sends what changed in the state folder's files to the store (on Postgres; nothing
     /// on redb), right after the Site Manager's own writes there: an enrolment, a revoke,
-    /// the settings, the site password, `updates.json`, a kept release. A failure is logged;
+    /// the site password, a kept release. A failure is logged;
     /// the sync every 30 seconds tries again. Never inside a write transaction.
     pub(crate) fn files_changed(&self) {
         if let Err(e) = self.0.store.files_sync(&self.0.cfg.data_dir) {
@@ -982,20 +1454,14 @@ impl SiteManager {
         self.0.hold_days.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Sets the hold (at most 10 years), kept on the volume.
+    /// Sets the hold (at most 10 years), kept in the site's store.
     pub fn set_hold_days(&self, days: u32) -> io::Result<()> {
         if days > 3650 {
             return Err(idn_common::err::invalid_input(
                 "the hold is 0 (until taken) to 3650 days",
             ));
         }
-        let mut s = load_settings(&self.0.cfg.data_dir);
-        s.hold_days = days;
-        idn_common::fsutil::write_atomic(
-            &self.0.cfg.data_dir.join("settings.json"),
-            &serde_json::to_vec_pretty(&s).unwrap_or_default(),
-        )?;
-        self.files_changed();
+        self.update_settings(|s| s.hold_days = days)?;
         self.0
             .hold_days
             .store(days, std::sync::atomic::Ordering::Relaxed);
@@ -1050,6 +1516,11 @@ impl SiteManager {
         &self.0.authority
     }
 
+    /// The site's one store (its tables: the record of login tokens issued among them).
+    pub(crate) fn site_store(&self) -> &Store {
+        &self.0.store
+    }
+
     /// Events as they happen.
     pub fn events(&self) -> broadcast::Receiver<Event> {
         self.0.events.subscribe()
@@ -1059,28 +1530,6 @@ impl SiteManager {
     pub fn broker(&self) -> &Broker {
         &self.0.broker
     }
-
-    // ---- tokens (idn-site-manager.md §SM.4.4)
-
-    // ---- machines
-
-    // ---- the inbox
-
-    // ---- commands to machines
-
-    // ---- links
-
-    // ---- module settings (idn-node.md §N.44)
-
-    // ---- down the link
-
-    // ---- MQTT (idn-site-manager.md §SM.6)
-
-    // ---- users and roles (idn-site-manager.md §SM.10.1)
-
-    // ---- the audit (idn-site-manager.md §SM.10.6)
-
-    // ---- remote-support screen sessions (idn-site-manager.md §SM.10.3)
 
     /// The HTTP routes: `/healthz`, the WebSocket link at `/idn/link`, and the API under
     /// `/api` (bearer `api_key`).
@@ -1164,4 +1613,109 @@ fn user_prop<'a>(m: &'a Msg, k: &str) -> Option<&'a str> {
 
 fn storable(op: u8) -> bool {
     matches!(op, wire::OP_MESSAGE | wire::OP_VALUES | wire::OP_FILE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The link's settings live in the site's store (code review 2026-12): the
+    /// `settings.json` a Site Manager from before kept is moved in once and removed, a
+    /// change lands in the store, the next start reads it back; a damaged file is set
+    /// aside and the defaults taken, as before.
+    #[test]
+    fn the_link_settings_move_into_the_store() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-link-settings");
+        std::fs::write(
+            dir.join(SETTINGS_ROW),
+            br#"{"hold_days": 3, "stun": ["stun.example.org:3478"]}"#,
+        )
+        .unwrap();
+        let open = || Store::open_redb(&dir.join("site.redb")).unwrap();
+        {
+            let store = open();
+            let s = load_settings(&store, &dir).unwrap();
+            assert_eq!(s.hold_days, 3);
+            assert_eq!(s.stun.as_deref(), Some(&["stun.example.org:3478".to_owned()][..]));
+            assert!(!dir.join(SETTINGS_ROW).exists(), "moved, the file gone");
+            // A change as `update_settings` keeps it.
+            let mut s = s;
+            s.hold_days = 5;
+            s.portmap = Some(true);
+            crate::site_state::save(&store, SETTINGS_ROW, &s).unwrap();
+        }
+        let store = open();
+        let s = load_settings(&store, &dir).unwrap();
+        assert_eq!((s.hold_days, s.portmap), (5, Some(true)), "read back after a restart");
+        assert!(!dir.join(SETTINGS_ROW).exists(), "never a file again");
+        drop(store);
+        // A damaged file where the store has none: set aside, the defaults.
+        let other = idn_common::testing::TempDir::new("idn-sm-link-settings-bad");
+        std::fs::write(other.join(SETTINGS_ROW), b"{not json").unwrap();
+        let store = Store::open_redb(&other.join("site.redb")).unwrap();
+        let s = load_settings(&store, &other).unwrap();
+        assert_eq!(s.hold_days, HOLD_DAYS);
+        assert!(!other.join(SETTINGS_ROW).exists(), "set aside");
+    }
+
+    /// The releases offered over the link live in the site's store, one row a machine:
+    /// the `update-offers.json` a Site Manager from before kept is moved in once and
+    /// removed, and the next start reads them back (code review 2026-12).
+    #[test]
+    fn the_update_offers_move_into_the_store() {
+        let dir = idn_common::testing::TempDir::new("idn-sm-update-offers");
+        let until = wire::now_ms() + 3_600_000;
+        std::fs::write(
+            dir.join("update-offers.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "aa": {"product": "example-player", "version": "2.0.0", "until_ms": until},
+                "bb": {"product": "example-player", "version": "1.9.0", "until_ms": until},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let open = || Store::open_redb(&dir.join("site.redb")).unwrap();
+        {
+            let store = open();
+            let offers = updates::load_offers(&store, &dir).unwrap();
+            assert_eq!(offers.len(), 2);
+            assert!(!dir.join("update-offers.json").exists(), "moved, the file gone");
+            // A change as `set_offer` makes it: one machine's offer taken out.
+            store
+                .write(|w| w.remove(crate::site_state::UPDATE_OFFERS, "bb").map(drop))
+                .unwrap();
+        }
+        let store = open();
+        let offers = updates::load_offers(&store, &dir).unwrap();
+        assert_eq!(offers.keys().collect::<Vec<_>>(), ["aa"], "read back after a restart");
+    }
+
+    /// A start that fails after its tasks began (its QUIC port taken) ends them: nothing
+    /// holds the Site Manager that never started, and its store is let go (bug run
+    /// 2026-12: the tasks held it, and its store, for ever).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_start_lets_go_of_what_it_began() {
+        let d = idn_common::testing::TempDir::new("idn-sm-start-fails");
+        let taken = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let failed = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            quic: Some(taken.local_addr().unwrap()),
+            mqtt: None,
+            stun: Vec::new(),
+            ..Default::default()
+        })
+        .await;
+        assert!(failed.is_err(), "its QUIC port is taken");
+        // (The tasks end as the runtime gets to them: soon, not at once.)
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match Store::open_redb(&d.join("site.redb")) {
+                Ok(_) => break,
+                Err(e) => {
+                    assert!(std::time::Instant::now() < until, "the store still held: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
 }

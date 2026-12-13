@@ -1,5 +1,6 @@
 //! A destination: its packet queue, and the thread that connects, writes and reconnects.
 
+use super::part::{Part, Sink, SplitAt, Took};
 use super::*;
 
 impl Dest {
@@ -54,6 +55,15 @@ impl Dest {
     /// Queues a packet; `true` if the destination was too slow and lost packets (it then
     /// needs a keyframe).
     pub(super) fn offer(&self, p: Arc<Pkt>) -> bool {
+        // Ended: nothing reads its queue. Not connected: its queue is cleared when it
+        // connects, so an overflow there isn't slowness and asks the shared encoder for no
+        // keyframe (bug run 2026-12: a platform down for an hour forced one on the healthy
+        // streams beside it every 3 s).
+        let live = match self.status.lock_ok().state {
+            State::Live => true,
+            State::Done | State::Failed(_) => return false,
+            State::Connecting | State::Retrying(_) => false,
+        };
         let mut q = self.queue.lock_ok();
         // A stream more than a few seconds behind skips ahead: viewers stay near live (a
         // recording waits for its disk).
@@ -65,13 +75,15 @@ impl Dest {
             // Too slow: start again from the next keyframe.
             let n = q.len() as u64;
             q.clear();
-            self.status.lock_ok().dropped += n;
-            self.need_key.store(true, Ordering::Relaxed);
-            self.slow.store(true, Ordering::Relaxed);
+            if live {
+                self.status.lock_ok().dropped += n;
+                self.need_key.store(true, Ordering::Relaxed);
+                self.slow.store(true, Ordering::Relaxed);
+            }
         }
         q.push_back(p);
         self.ready.notify_one();
-        overflowed
+        overflowed && live
     }
 
     /// The URL to write: a recording whose encoder changed goes on in a new file
@@ -202,8 +214,13 @@ impl Dest {
         // Failed connections in a row: the wait before the next try (G4: back on air soon).
         let mut failures = 0usize;
         let mut first = true;
+        // A recording split into parts: the keyframe that starts the next part and that
+        // part (holding the sound written last), for the encoder version they are of.
+        let mut split: Option<(u64, Arc<Pkt>, Part)> = None;
         loop {
-            if self.stopping(g) {
+            // (A recording split while it was being stopped writes what is queued into its
+            // next part first.)
+            if self.stopping(g) && split.is_none() {
                 self.finish();
                 return;
             }
@@ -211,11 +228,15 @@ impl Dest {
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             };
-            if !first {
-                self.status.lock_ok().reconnects += 1;
+            // A split goes on with the packets queued: nothing lost, not a reconnection.
+            let carry = split.take().filter(|(v, _, _)| *v == streams.version);
+            if carry.is_none() {
+                if !first {
+                    self.status.lock_ok().reconnects += 1;
+                }
+                self.set(State::Connecting);
             }
             first = false;
-            self.set(State::Connecting);
             // A recording takes every sound track; a stream (RTMP/SRT) the first only.
             let atb = (1, streams.audio_rate as i32);
             let n_extra = if self.target.is_file() {
@@ -269,41 +290,36 @@ impl Dest {
                     continue;
                 }
             };
-            // Start on a keyframe, with times from zero (what piled up while it was away is
-            // not the connection's slowness).
-            self.queue.lock_ok().clear();
-            self.need_key.store(false, Ordering::Relaxed);
-            self.slow.store(false, Ordering::Relaxed);
-            g.keyframe.store(true, Ordering::Relaxed);
-            // Where the file's time starts: (video, 90 kHz; sound, samples).
-            let mut base: Option<(i64, i64)> = None;
-            // Bytes written when this part started, for the size-based auto-split.
-            let mut part_start_bytes = 0u64;
-            // The sound packets before the first keyframe (about 2 s), and keyframes passed
-            // over for want of the sound packet they fall in.
-            let mut held_audio: VecDeque<Arc<Pkt>> = VecDeque::new();
-            let mut passed = 0;
-            // Per muxer stream: video, the first sound track, the later ones.
-            let mut last = vec![i64::MIN; 2 + n_extra];
-            let mut wrote = false;
-            // A pause: the file's time to carry on from (video, 90 kHz; sound, samples), and
-            // each stream's last packet length, to put the next one right after.
-            let mut resume: Option<(i64, i64)> = None;
-            let mut dur = vec![1_024i64; 2 + n_extra];
-            dur[0] = 3_000;
-            let r: io::Result<()> = 'run: loop {
-                let p = {
-                    let mut q = self.queue.lock_ok();
-                    if q.is_empty() {
-                        // A poisoned lock waits on (consistency round 2026-12-02).
-                        q = idn_common::sync::CondvarOk::wait_timeout_ok(
-                            &self.ready,
-                            q,
-                            Duration::from_millis(200),
-                        )
-                        .0;
+            let (mut part, mut next) = match carry {
+                // The next part of a split recording starts on the keyframe that ended the
+                // last one, the packets queued since kept.
+                Some((_, key, part)) => (part, Some(key)),
+                None => {
+                    // Start on a keyframe, with times from zero (what piled up while it
+                    // was away is not the connection's slowness).
+                    self.queue.lock_ok().clear();
+                    self.need_key.store(false, Ordering::Relaxed);
+                    self.slow.store(false, Ordering::Relaxed);
+                    g.keyframe.store(true, Ordering::Relaxed);
+                    (Part::new(n_extra, streams.audio_rate), None)
+                }
+            };
+            let r: io::Result<()> = loop {
+                let p = match next.take() {
+                    Some(p) => Some(p),
+                    None => {
+                        let mut q = self.queue.lock_ok();
+                        if q.is_empty() {
+                            // A poisoned lock waits on (consistency round 2026-12-02).
+                            q = idn_common::sync::CondvarOk::wait_timeout_ok(
+                                &self.ready,
+                                q,
+                                Duration::from_millis(200),
+                            )
+                            .0;
+                        }
+                        q.pop_front()
                     }
-                    q.pop_front()
                 };
                 // Stopped and all queued written: the trailer next.
                 if self.stopping(g) && p.is_none() {
@@ -315,27 +331,16 @@ impl Dest {
                     .is_some_and(|s| s.version != streams.version)
                 {
                     // New encoder settings: a new header, and for a recording a new file.
-                    if wrote && self.target.is_file() {
+                    if part.wrote() && self.target.is_file() {
                         self.part.fetch_add(1, Ordering::Relaxed);
                     }
                     break Ok(());
                 }
                 let Some(p) = p else { continue };
                 self.adapt(g, p.made.elapsed());
-                // A sound track this destination doesn't carry (a stream: the first only).
-                if !p.video && p.track > n_extra {
-                    continue;
-                }
-                // Paused: drop what comes; the first time, note where the file's time
-                // stops, so that after it the next keyframe starts as at the beginning,
-                // its time carrying on (one file, no gap).
+                // Paused: drop what comes; the part notes where its time stops.
                 if self.paused.load(Ordering::Relaxed) {
-                    if base.is_some() && wrote {
-                        resume = Some((last[0] + dur[0], last[1] + dur[1]));
-                        base = None;
-                        held_audio.clear();
-                        passed = 0;
-                    }
+                    part.pause();
                     continue;
                 }
                 // After a drop, wait for the next keyframe (both streams: lip sync).
@@ -346,141 +351,34 @@ impl Dest {
                         continue;
                     }
                 }
-                let rate = streams.audio_rate as i64;
-                if base.is_none() {
-                    if !p.video {
-                        held_audio.push_back(p);
-                        if held_audio.len() > 100 * (1 + n_extra) {
-                            held_audio.pop_front();
-                        }
-                        continue;
+                let at = SplitAt {
+                    s: self.split_s.load(Ordering::Relaxed),
+                    mb: self.split_mb.load(Ordering::Relaxed),
+                };
+                let mut out = Out {
+                    mux: &mut mux,
+                    dest: self,
+                };
+                match part.take(p, self.target.is_file(), at, g.expects_sound(), &mut out) {
+                    Ok(Took::Done) => {}
+                    Ok(Took::Started) => {
+                        self.set(State::Live);
+                        failures = 0;
                     }
-                    if !p.key {
-                        continue;
-                    }
-                    // The file starts with the sound packet the keyframe falls in, at 0
-                    // exactly: a fragmented MP4 can't say that sound starts later than
-                    // the pictures (the muxer moved its first packet to 0, so players
-                    // that play sound end to end heard it 0-21 ms early, different every
-                    // recording); the first picture can start a little
-                    // late, being shown by its time.
-                    // Its sound packet is among those held: sound runs ahead of the pictures
-                    // (the GPU's encoder takes longer), so not the newest (that one came
-                    // after the keyframe: the file started on the pictures, its first sound
-                    // moved to 0, 0-21 ms early). None held for it: the next
-                    // keyframe, asked for (three times at most, sound held or not yet
-                    // come; a source without sound starts on the pictures).
-                    let key_in_samples = p.pts * rate / 90_000;
-                    let at = held_audio.iter().rposition(|a| {
-                        a.track == 0
-                            && a.pts <= key_in_samples
-                            && key_in_samples - a.pts < rate / 10
-                    });
-                    match at {
-                        Some(i) => {
-                            let a = held_audio.drain(..=i).next_back().expect("one at least");
-                            let (rv, ra) = resume.take().unwrap_or((0, 0));
-                            base = Some((a.pts * 90_000 / rate - rv, a.pts - ra));
-                            if let Err(e) = mux.write(
-                                1,
-                                &a.data,
-                                ra,
-                                AAC_FRAME,
-                                (1, rate as i32),
-                                true,
-                                Duration::from_secs(10),
-                            ) {
-                                break Err(e);
-                            }
-                            last[1] = ra;
-                            self.status.lock_ok().bytes += a.data.len() as u64;
-                            // The sound after it that came before the keyframe.
-                            for q in held_audio.drain(..) {
-                                let pts = q.pts - a.pts + ra;
-                                let si = 1 + q.track;
-                                if pts <= last[si] {
-                                    continue;
-                                }
-                                last[si] = pts;
-                                if let Err(e) = mux.write(
-                                    si,
-                                    &q.data,
-                                    pts,
-                                    AAC_FRAME,
-                                    (1, rate as i32),
-                                    true,
-                                    Duration::from_secs(10),
-                                ) {
-                                    break 'run Err(e);
-                                }
-                                self.status.lock_ok().bytes += q.data.len() as u64;
-                            }
-                        }
-                        // No sound yet either (it came after the keyframe): started on the
-                        // pictures, the first sound packet a few ms in was moved to 0 by the
-                        // fragmented MP4, a hole of 3-17 ms after it.
-                        None if passed < 3 && (!held_audio.is_empty() || g.expects_sound()) => {
-                            passed += 1;
-                            g.keyframe.store(true, Ordering::Relaxed);
-                            continue;
-                        }
-                        None => {
-                            let (rv, ra) = resume.take().unwrap_or((0, 0));
-                            base = Some((p.pts - rv, key_in_samples - ra));
-                        }
-                    }
-                    self.set(State::Live);
-                    failures = 0;
-                    // A part's start (not a resume after a pause): its size counts from here.
-                    if !wrote {
-                        part_start_bytes = self.status.lock_ok().bytes;
-                    }
-                }
-                // Auto-split a recording into parts at a keyframe once past the limit. The
-                // new part reopens on the next keyframe (its own `base`, bytes from here).
-                if let Some((bv, _)) = base
-                    && p.video
-                    && p.key
-                    && self.target.is_file()
-                {
-                    let elapsed_s = ((p.pts - bv) / 90_000).max(0) as u64;
-                    let split_s = self.split_s.load(Ordering::Relaxed);
-                    let split_mb = self.split_mb.load(Ordering::Relaxed);
-                    let grown = self.status.lock_ok().bytes.saturating_sub(part_start_bytes);
-                    if (split_s > 0 && elapsed_s >= split_s)
-                        || (split_mb > 0 && grown >= split_mb.saturating_mul(1_000_000))
-                    {
+                    Ok(Took::AskKey) => g.keyframe.store(true, Ordering::Relaxed),
+                    Ok(Took::Split(key)) => {
+                        // Past the split limit: this part ends here (its trailer next),
+                        // the next one starts on this keyframe.
                         self.part.fetch_add(1, Ordering::Relaxed);
+                        split = Some((streams.version, key, part.next()));
                         break Ok(());
                     }
+                    Err(e) => break Err(e),
                 }
-                let (bv, ba) = base.unwrap();
-                let (i, pts, tb) = if p.video {
-                    (0, p.pts - bv, VIDEO_TB)
-                } else {
-                    (1 + p.track, p.pts - ba, (1, streams.audio_rate as i32))
-                };
-                if pts < 0 || pts <= last[i] {
-                    continue; // from before this destination's start
-                }
-                if last[i] != i64::MIN {
-                    dur[i] = (pts - last[i]).clamp(1, if i == 0 { 90_000 } else { 48_000 });
-                }
-                last[i] = pts;
-                // Sound: an AAC frame; a picture: as long as the one before it.
-                let length = if i == 0 { dur[0] } else { AAC_FRAME };
-                if let Err(e) =
-                    mux.write(i, &p.data, pts, length, tb, p.key, Duration::from_secs(10))
-                {
-                    break Err(e);
-                }
-                wrote = true;
-                self.status.lock_ok().bytes += p.data.len() as u64;
-                self.metered();
             };
             drop(mux); // the trailer: a recording is complete
             match r {
-                Ok(()) if self.stopping(g) => {
+                Ok(()) if self.stopping(g) && split.is_none() => {
                     self.finish();
                     return;
                 }
@@ -508,9 +406,33 @@ impl Dest {
     }
 }
 
+/// A part's packets into the muxer, counted in the destination's status.
+struct Out<'a> {
+    mux: &'a mut Muxer,
+    dest: &'a Dest,
+}
+
+impl Sink for Out<'_> {
+    fn put(
+        &mut self,
+        stream: usize,
+        data: &[u8],
+        pts: i64,
+        length: i64,
+        tb: (i32, i32),
+        key: bool,
+    ) -> io::Result<()> {
+        self.mux
+            .write(stream, data, pts, length, tb, key, Duration::from_secs(10))?;
+        self.dest.status.lock_ok().bytes += data.len() as u64;
+        self.dest.metered();
+        Ok(())
+    }
+}
+
 /// The send rate to show when the meter's last reading is `age` old: nothing written for
 /// 3 s is 0 (what was written before it stopped, spread over an ever longer time, never
-/// reached 0, and "nothing to send" was never said: lab 478(b)); else, with a reading
+/// reached 0, and "nothing to send" was never said: a lab check); else, with a reading
 /// over 3 s old, `since_reading` bytes over that time; else the reading as it is.
 fn stale_rate(reading_kbps: u32, since_reading: u64, age: Duration, idle: Duration) -> u32 {
     if idle >= Duration::from_secs(3) {
@@ -519,6 +441,40 @@ fn stale_rate(reading_kbps: u32, since_reading: u64, age: Duration, idle: Durati
         (since_reading as f64 * 8.0 / 1000.0 / age.as_secs_f64()) as u32
     } else {
         reading_kbps
+    }
+}
+
+#[cfg(test)]
+mod offer_tests {
+    use super::*;
+
+    /// Only a connected destination's overflow asks the group for a keyframe and counts as
+    /// dropped; an ended one queues nothing (bug run 2026-12).
+    #[test]
+    fn only_a_live_destinations_overflow_asks_for_a_keyframe() {
+        let pkt = || {
+            Arc::new(Pkt {
+                made: Instant::now(),
+                video: true,
+                track: 0,
+                data: Vec::new(),
+                pts: 0,
+                key: false,
+            })
+        };
+        let file = Destination::File("/nowhere/x.mp4".into(), Container::Mp4);
+        let d = Dest::new(file, None, None, 6_000_000);
+        // Connecting: what piles up is cleared quietly (cleared again when it connects).
+        assert!((0..MAX_QUEUED * 2).all(|_| !d.offer(pkt())));
+        assert_eq!(d.status().dropped, 0);
+        d.set(State::Live);
+        let asked = (0..MAX_QUEUED * 2).filter(|_| d.offer(pkt())).count();
+        assert!(asked >= 1);
+        assert!(d.status().dropped > 0);
+        d.set(State::Failed("the disk is full".into()));
+        d.queue.lock_ok().clear();
+        assert!((0..MAX_QUEUED * 2).all(|_| !d.offer(pkt())));
+        assert!(d.queue.lock_ok().is_empty());
     }
 }
 

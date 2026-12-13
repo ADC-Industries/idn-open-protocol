@@ -17,13 +17,15 @@
 //! against the signed manifest, and hands it to the carrier: now, or at its next start.
 //! Neither carrier: every offer is refused, with why.
 
-use idn_common::sync::RwLockOk as _;
+use idn_common::sync::{LockOk as _, RwLockOk as _};
 use idn_open_protocol::release::{self, Manifest};
 use idn_open_protocol::update as up;
 use idn_open_protocol::xml::Element;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 pub use up::{Progress, dir, from_files, stage};
@@ -36,8 +38,7 @@ const PIECE: usize = 4 << 20;
 pub const CARRIER_FILE: &str = "update-carrier.json";
 
 /// The reason every offer is refused on a machine with no carrier.
-pub const NO_CARRIER: &str =
-    "no carrier registered: the application that installed IDN updates it";
+pub const NO_CARRIER: &str = "no carrier registered: the application that installed IDN updates it";
 
 fn bad(m: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("update: {m}"))
@@ -94,7 +95,9 @@ impl Carrier {
         }
         up::split_template(&self.run)?;
         if self.version.chars().count() > 64 || self.version.chars().any(char::is_control) {
-            return Err(idn_common::err::invalid_input("version: at most 64 printable characters"));
+            return Err(idn_common::err::invalid_input(
+                "version: at most 64 printable characters",
+            ));
         }
         Ok(())
     }
@@ -120,22 +123,50 @@ impl Carrier {
 /// this process last read for `state` is said in the log (`update: carrier …`): the
 /// registration is written by the installer, not through the Node.
 pub fn carrier(state: &Path) -> Option<Carrier> {
+    let mut complaint = None;
     let v: Option<Value> = match idn_common::fsutil::load_json(&state.join(CARRIER_FILE)) {
         Ok(v) => v,
         Err(e) => {
-            idn_open_protocol::log::log(&format!("update: the carrier: {e}"));
+            complaint = Some(format!("update: the carrier: {e}"));
             None
         }
     };
     let c = v.as_ref().and_then(Carrier::from_json);
     if v.is_some() && c.is_none() {
-        idn_open_protocol::log::log(&format!(
+        complaint = Some(format!(
             "update: {} doesn't check out: no carrier",
             state.join(CARRIER_FILE).display()
         ));
     }
+    if first_time(state, complaint.as_deref())
+        && let Some(w) = &complaint
+    {
+        idn_open_protocol::log::log(w);
+    }
     note_carrier(state, c.as_ref());
     c
+}
+
+/// The last complaint about each state folder's carrier file, so one that stays wrong is
+/// said once, not at every report and offer (bug run 2026-12: the log filled with it).
+static SAID: std::sync::Mutex<std::collections::BTreeMap<PathBuf, String>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether `complaint` about `state`'s carrier file is new (none: the file is right or
+/// absent again, and the next complaint is said).
+fn first_time(state: &Path, complaint: Option<&str>) -> bool {
+    let mut said = SAID.lock_ok();
+    match complaint {
+        Some(w) if said.get(state).is_some_and(|s| s == w) => false,
+        Some(w) => {
+            said.insert(state.to_owned(), w.to_owned());
+            true
+        }
+        None => {
+            said.remove(state);
+            false
+        }
+    }
 }
 
 /// The carrier last read for each state folder, so a change is logged once.
@@ -143,7 +174,6 @@ static SEEN: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Option<Carrier
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 fn note_carrier(state: &Path, c: Option<&Carrier>) {
-    use idn_common::sync::LockOk as _;
     let mut seen = SEEN.lock_ok();
     let was = seen.insert(state.to_owned(), c.cloned());
     match was {
@@ -213,6 +243,12 @@ struct Host {
     version: String,
 }
 
+/// The hosting program as [`set_host`] last said.
+///
+/// A process static, not the core's: it is set before the Node's core exists (an update
+/// staged for this start is handed over before the core starts, [`at_start`]), and read
+/// by the paths that have the state folder only (an offer over the link, the carrier's
+/// report). One program hosts one Node (one Node per machine).
 static HOST: std::sync::RwLock<Option<Host>> = std::sync::RwLock::new(None);
 
 /// Says the Node is hosted by a program whose releases are of `product` (signed with
@@ -252,6 +288,9 @@ fn host_mark(h: &Host) -> String {
 pub type HostInstaller =
     dyn Fn(&release::Manifest, &Path) -> io::Result<()> + Send + Sync + 'static;
 
+/// What [`on_host_release`] set. A process static: the hosting program sets it through
+/// the public [`on_host_release`], once for its process, whenever it likes (before its
+/// Node starts too), and it is reached from the same paths as [`HOST`].
 static HOST_INSTALLER: std::sync::OnceLock<Box<HostInstaller>> = std::sync::OnceLock::new();
 
 /// Sets what installs the host program's releases (once; later calls are ignored).
@@ -408,48 +447,202 @@ pub fn proof_of(e: &Element) -> Value {
     json!({"manifest": e.attr("manifest").unwrap_or(""), "signature": e.attr("signature").unwrap_or("")})
 }
 
-/// Fetches the package from the Site Manager at `host` (its panel's `port`) in pieces,
-/// `on_progress` told as it goes; checks it ([`up::fetch_package`]: tries, pauses, the
-/// `.part` file).
-pub fn fetch(
-    state: &Path,
+/// The pieces of an offer's package from the Site Manager at `host` (a server as set:
+/// its port left out) over the trust connection's way, HTTPS to its panel's port (the
+/// offer's `port`) with the offer's one-time `token`. A port that isn't one is refused.
+pub fn pieces_from_site_manager(
     host: &str,
     e: &Element,
     m: &Manifest,
-    p: &release::Package,
-    on_progress: &dyn Fn(u8),
-) -> io::Result<PathBuf> {
-    let (port, token) = (
-        e.attr("port").unwrap_or("29202"),
-        e.attr("token").unwrap_or(""),
-    );
-    let opts = up::FetchOptions {
-        piece: PIECE,
-        ..Default::default()
+) -> io::Result<impl FnMut(u64, usize) -> io::Result<Vec<u8>> + Send + 'static> {
+    // The name without its port, an IPv6 address bracketed for the URL (consistency
+    // round 2026-12-02: a bare IPv6 address lost its last group).
+    let host = match idn_common::net::split_host(host).0 {
+        h if h.contains(':') => format!("[{h}]"),
+        h => h.to_owned(),
     };
-    let piece = |offset: u64, len: usize| {
-        let url = format!(
-            "https://{host}:{port}/release/{}/{}/{}?offset={offset}&len={len}&token={token}",
-            m.product,
-            m.version,
-            release::platform()
-        );
-        match idn_open_protocol::web::httpc::request(
-            "GET",
-            &url,
-            &[],
-            None,
-            true,
-            Duration::from_secs(60),
-        )? {
+    let port = match e.attr("port") {
+        None => idn_common::ports::SITE_MANAGER,
+        Some(p) => p
+            .parse::<u16>()
+            .map_err(|_| bad(format!("the offer's port {p:?} isn't a port")))?,
+    };
+    let base = format!(
+        "https://{host}:{port}/release/{}/{}/{}",
+        m.product,
+        m.version,
+        release::platform()
+    );
+    let token = e.attr("token").unwrap_or("").to_owned();
+    Ok(move |offset: u64, len: usize| -> io::Result<Vec<u8>> {
+        let url = piece_url(&base, offset, len, &token);
+        match idn_web::httpc::request("GET", &url, &[], None, true, Duration::from_secs(60))? {
             (200, b) => Ok(b),
             (s, b) => Err(bad(format!(
                 "{s} from the Site Manager: {}",
                 String::from_utf8_lossy(&b)
             ))),
         }
-    };
-    up::fetch_package(state, &m.product, &m.version, p, &opts, piece, on_progress)
+    })
+}
+
+/// The URL of one piece at `base`: the offer's token percent-encoded in the query (pasted
+/// as it came, one with `&` or `#` in it would have ended the query; bug run 2026-12).
+fn piece_url(base: &str, offset: u64, len: usize, token: &str) -> String {
+    let token: String = token
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    format!("{base}?offset={offset}&len={len}&token={token}")
+}
+
+/// How the trust connection's way fetches a package: [`PIECE`]s, the rest as
+/// [`up::FetchOptions`] has it.
+pub fn site_manager_fetch() -> up::FetchOptions {
+    up::FetchOptions {
+        piece: PIECE,
+        ..Default::default()
+    }
+}
+
+// ---- Running an offer.
+
+/// A release offered and checked ([`check_new`]), for [`run_offer`].
+pub struct Offer {
+    /// Its signed manifest.
+    pub manifest: Manifest,
+    /// Its package for this system.
+    pub package: release::Package,
+    /// The signed release as it came (`{"manifest", "signature"}`, base64).
+    pub proof: Value,
+    /// Handed to the carrier now; else kept for its next start.
+    pub now: bool,
+}
+
+/// The way an offer came (the trust connection, the link), as [`run_offer`] uses it.
+pub struct OfferWay {
+    /// One piece of the package (`offset`, `len`) from the Site Manager.
+    pub piece: Box<dyn FnMut(u64, usize) -> io::Result<Vec<u8>> + Send>,
+    /// How the pieces are asked for (their size, the tries).
+    pub fetch: up::FetchOptions,
+    /// Told where the update is as it goes (the Node's own status has it anyway:
+    /// [`fetching`]).
+    pub tell: Box<dyn Fn(&Progress) + Send>,
+    /// A line for the log.
+    pub log: Box<dyn Fn(&str) + Send>,
+}
+
+/// An update being fetched, by the Node's state folder, until it is handed over (the files
+/// say from then: [`from_files`]); or why the last one failed before that.
+static FETCHING: Mutex<BTreeMap<PathBuf, Progress>> = Mutex::new(BTreeMap::new());
+
+/// The update being fetched for the Node at `state`, or why the last one failed before it
+/// was handed over, whichever way it was offered.
+pub fn fetching(state: &Path) -> Option<Progress> {
+    FETCHING.lock_ok().get(state).cloned()
+}
+
+/// Forgets what [`fetching`] says for `state` (a rollback asked for).
+pub fn forget_fetching(state: &Path) {
+    FETCHING.lock_ok().remove(state);
+}
+
+fn progress(state: &str, version: &str, error: &str, pc: u8) -> Progress {
+    Progress {
+        state: state.into(),
+        version: version.into(),
+        error: error.into(),
+        progress: pc,
+    }
+}
+
+/// Runs a checked offer for the Node at `state` (`service`: it runs as the system's
+/// service), whichever way it came: one at a time ([`up::take_busy`], refused while
+/// another is fetched or handed over, held until this one is handed over or kept), on a
+/// thread of its own: the package fetched with `way`'s pieces and checked
+/// ([`up::fetch_package`]), then handed to the carrier now ([`install`]) or kept for its
+/// next start ([`stage`]). Where it is goes to `way.tell` and [`fetching`] as it goes.
+/// (The trust connection's and the link's offers each had a copy of this, which
+/// drifted; code review 2026-12.)
+pub fn run_offer(state: &Path, service: bool, offer: Offer, way: OfferWay) -> io::Result<()> {
+    let busy = up::take_busy(state)?;
+    let state = state.to_owned();
+    let Offer {
+        manifest: m,
+        package: p,
+        proof,
+        now,
+    } = offer;
+    let OfferWay {
+        piece,
+        fetch,
+        tell,
+        log,
+    } = way;
+    std::thread::Builder::new()
+        .name("idn-node-update".into())
+        .spawn(move || {
+            let _busy = busy;
+            let say = |pr: Progress| {
+                {
+                    let mut f = FETCHING.lock_ok();
+                    if pr.state == "downloading" || pr.state == "failed" {
+                        f.insert(state.clone(), pr.clone());
+                    } else {
+                        f.remove(&state);
+                    }
+                }
+                tell(&pr);
+            };
+            say(progress("downloading", &m.version, "", 0));
+            log(&format!(
+                "update {} of {}: fetching it from the Site Manager",
+                m.version, m.product
+            ));
+            let got = up::fetch_package(&state, &m.product, &m.version, &p, &fetch, piece, |pc| {
+                say(progress("downloading", &m.version, "", pc))
+            });
+            // Handed to the carrier, or kept for the next start: from here the files say
+            // how it goes (a refusal left "installing" for good, every next offer refused
+            // as one in progress; bug run B).
+            let r = got.and_then(|pkg| {
+                if now {
+                    install(&state, &m, &pkg, &proof, service, false)
+                } else {
+                    stage(&state, &m.version, &pkg, &proof)
+                }
+            });
+            match r {
+                Ok(()) => {
+                    log(&format!(
+                        "update {}: {}",
+                        m.version,
+                        if now {
+                            "handed to the carrier"
+                        } else {
+                            "installed at the next start"
+                        }
+                    ));
+                    // As the files say once handed over (a hosting program's install is
+                    // done at once).
+                    let done = if now { "installing" } else { "staged" };
+                    say(from_files(&state)
+                        .filter(|x| x.version == m.version)
+                        .unwrap_or_else(|| progress(done, &m.version, "", 100)));
+                }
+                Err(e) => {
+                    log(&format!("update {}: {e}", m.version));
+                    say(progress("failed", &m.version, &e.to_string(), 0));
+                }
+            }
+        })?;
+    Ok(())
 }
 
 // ---- Installing.
@@ -560,9 +753,7 @@ pub fn at_start(state: &Path, service: bool) {
     });
     if let Err(e) = r {
         let _ = up::install_failed(state, &s.version, &e.to_string());
-        idn_common::log::log_or_stderr(&format!(
-            "idn-node: the update staged for this start: {e}"
-        ));
+        idn_common::log::log_or_stderr(&format!("idn-node: the update staged for this start: {e}"));
     }
 }
 
@@ -598,10 +789,35 @@ mod tests {
             &out,
         )
         .unwrap();
-        let r = release::Release::open(&out, &[release::key_file_info(key_file).unwrap().1])
-            .unwrap();
+        let r =
+            release::Release::open(&out, &[release::key_file_info(key_file).unwrap().1]).unwrap();
         json!({"manifest": idn_common::text::base64(&r.manifest_bytes),
                "signature": idn_common::text::base64(&r.signature)})
+    }
+
+    /// A carrier file that stays wrong is complained of once, again once it was right.
+    #[test]
+    fn a_wrong_carrier_file_is_said_once() {
+        let state = tmp("said-once");
+        let bad = "update: x doesn't check out: no carrier";
+        assert!(first_time(&state, Some(bad)));
+        assert!(!first_time(&state, Some(bad)));
+        assert!(first_time(&state, Some("update: the carrier: another")));
+        assert!(!first_time(&state, None));
+        assert!(first_time(&state, Some(bad)));
+    }
+
+    /// The offer's token goes in the piece's query encoded; a plain one as it is.
+    #[test]
+    fn the_token_is_encoded_in_the_piece_url() {
+        assert_eq!(
+            piece_url("https://sm:29200/release/p/1.0/linux", 0, 8, "0aF9-_.~"),
+            "https://sm:29200/release/p/1.0/linux?offset=0&len=8&token=0aF9-_.~"
+        );
+        assert_eq!(
+            piece_url("https://sm/r", 16, 8, "a&offset=9#x y"),
+            "https://sm/r?offset=16&len=8&token=a%26offset%3D9%23x%20y"
+        );
     }
 
     #[test]
@@ -620,15 +836,34 @@ mod tests {
         let e = with_managed(Element::new("update"), Some(&m));
         assert_eq!(e.attr("managed_by"), Some("example-player"));
         assert_eq!(e.attr("managed_by_source"), Some("carrier"));
-        assert!(with_managed(Element::new("update"), None).attr("managed_by").is_none());
+        assert!(
+            with_managed(Element::new("update"), None)
+                .attr("managed_by")
+                .is_none()
+        );
         // Refused as registered: a bad product, key, command or version; the one kept
         // stays.
         for bad in [
-            Carrier { product: "Example Player".into(), ..c.clone() },
-            Carrier { key: "abcd".into(), ..c.clone() },
-            Carrier { run: "/opt/app/install".into(), ..c.clone() },
-            Carrier { run: "\"/opt/app {package}".into(), ..c.clone() },
-            Carrier { version: "1\n2".into(), ..c.clone() },
+            Carrier {
+                product: "Example Player".into(),
+                ..c.clone()
+            },
+            Carrier {
+                key: "abcd".into(),
+                ..c.clone()
+            },
+            Carrier {
+                run: "/opt/app/install".into(),
+                ..c.clone()
+            },
+            Carrier {
+                run: "\"/opt/app {package}".into(),
+                ..c.clone()
+            },
+            Carrier {
+                version: "1\n2".into(),
+                ..c.clone()
+            },
         ] {
             let e = set_carrier(&state, Some(&bad)).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
@@ -661,7 +896,10 @@ mod tests {
         // Its product and its key: taken, this system's package found.
         set_carrier(&state, Some(&carrier_of("example-player", &public))).unwrap();
         let (m, p) = check_proof(&state, &proof, None).unwrap();
-        assert_eq!((m.product.as_str(), m.version.as_str()), ("example-player", "2.0.0"));
+        assert_eq!(
+            (m.product.as_str(), m.version.as_str()),
+            ("example-player", "2.0.0")
+        );
         assert_eq!(p.platform, release::platform());
     }
 

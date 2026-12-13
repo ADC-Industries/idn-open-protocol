@@ -20,8 +20,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// `squic::simulate_udp_blocked` is process-wide: tests that use secure QUIC hold this.
-static SQUIC: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// `squic::simulate_udp_blocked` is process-wide: tests that use secure QUIC hold this,
+/// in this file and the others (`trust`, `size_at_start`; under a runner of threads they
+/// fell back to inline media while it was set; bug run 2026-12).
+pub(crate) static SQUIC: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Src {
     out: Arc<Output>,
@@ -185,6 +187,7 @@ fn optional_encryption_serves_plain_receivers() {
 
 #[test]
 fn require_on_the_sender_refuses_plain_receivers() {
+    let _g = SQUIC.lock_ok();
     let port = free_port();
     let mut sc = SecureConfig::new("site").unwrap();
     sc.require = true;
@@ -215,6 +218,7 @@ fn require_on_the_receiver_refuses_plain_sources() {
 
 #[test]
 fn sticky_secure_refuses_a_later_downgrade() {
+    let _g = SQUIC.lock_ok();
     let port = free_port();
     let addr = format!("127.0.0.1:{port}");
     let sc = SecureConfig::new("site").unwrap();
@@ -239,6 +243,7 @@ fn sticky_secure_refuses_a_later_downgrade() {
 /// but leaves secure/1 alone: the in-TLS transcript check must catch it.
 #[test]
 fn tampered_offer_fails_the_transcript_check() {
+    let _g = SQUIC.lock_ok();
     let port = free_port();
     let _src = source(port, Some(SecureConfig::new("site").unwrap()));
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -359,10 +364,9 @@ fn sticky_refusal_is_held_and_not_counted() {
     assert!(videos(&rx, 2) > 5);
     drop(rx);
     std::thread::sleep(Duration::from_millis(300));
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .unwrap()
-        .trim()
-        .to_uppercase();
+    // The library's own name for this machine, on every system (/proc read on Linux only;
+    // bug run 2026-12).
+    let host = idn_open_protocol::discovery::hostname();
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     for x in [
         r#"<ndi_version text="3" video="7" audio="5" sdk="6.3.0" platform="LINUX"/>"#.to_string(),

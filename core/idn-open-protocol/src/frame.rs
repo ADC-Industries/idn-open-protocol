@@ -200,10 +200,21 @@ impl Frame {
         let Some(body) = buf.get(HEADER_LEN..HEADER_LEN + body_len) else {
             return Ok(None);
         };
-        Ok(Some((
-            Frame::from_wire(h, body.to_vec()),
-            HEADER_LEN + body_len,
-        )))
+        // The payload is copied once, straight out of `buf` (not copied whole and then
+        // shifted down past the extension header; bug run 2026-12).
+        let (ext, payload) = body.split_at(h.hdr_len as usize);
+        let (mut ext, mut payload) = (ext.to_vec(), payload.to_vec());
+        if h.scrambled() {
+            descramble_body(h.kind(), h.version, &mut ext, &mut payload);
+        }
+        let f = Frame {
+            kind: h.kind(),
+            scrambled: h.scrambled(),
+            version: h.version,
+            ext,
+            payload,
+        };
+        Ok(Some((f, HEADER_LEN + body_len)))
     }
 
     /// The timecode of a kind-1/3 extension header, if it is 8 bytes long.
@@ -227,6 +238,10 @@ impl Frame {
 #[derive(Debug, Default)]
 pub struct FrameReader {
     buf: Vec<u8>,
+    /// Bytes of `buf` already handed out as frames. They are dropped on the next push
+    /// (or when all is read), not after every frame, so the unread rest moves at most
+    /// once per push.
+    start: usize,
     limits: Limits,
 }
 
@@ -234,20 +249,29 @@ impl FrameReader {
     pub fn new(limits: Limits) -> Self {
         FrameReader {
             buf: Vec::new(),
+            start: 0,
             limits,
         }
     }
 
     /// Appends received bytes.
     pub fn push(&mut self, data: &[u8]) {
+        if self.start > 0 {
+            self.buf.drain(..self.start);
+            self.start = 0;
+        }
         self.buf.extend_from_slice(data);
     }
 
     /// Returns the next complete frame, if any. An error is fatal for the connection.
     pub fn next_frame(&mut self) -> Result<Option<Frame>, FrameError> {
-        match Frame::decode(&self.buf, &self.limits)? {
+        match Frame::decode(&self.buf[self.start..], &self.limits)? {
             Some((f, used)) => {
-                self.buf.drain(..used);
+                self.start += used;
+                if self.start == self.buf.len() {
+                    self.buf.clear();
+                    self.start = 0;
+                }
                 Ok(Some(f))
             }
             None => Ok(None),
@@ -340,6 +364,36 @@ mod tests {
         }
         assert_eq!(got.len(), 3);
         assert_eq!(got[1], "<lab_reply/>");
+    }
+
+    #[test]
+    fn stream_reader_many_frames_per_push_and_split_rest() {
+        // Several whole frames plus part of the next in one push, then the rest.
+        let mut wire = Vec::new();
+        for i in 0..4 {
+            wire.extend(Frame::text(kind::METADATA, i, &format!("<m n=\"{i}\"/>")).encode());
+        }
+        let cut = wire.len() - 5;
+        let mut r = FrameReader::default();
+        r.push(&wire[..cut]);
+        let mut got = Vec::new();
+        while let Some(f) = r.next_frame().unwrap() {
+            got.push(f.timecode().unwrap());
+        }
+        assert_eq!(got, [0, 1, 2]);
+        r.push(&wire[cut..]);
+        let f = r.next_frame().unwrap().unwrap();
+        assert_eq!(f.text_payload().unwrap(), r#"<m n="3"/>"#);
+        assert_eq!(r.next_frame().unwrap(), None);
+    }
+
+    #[test]
+    fn decode_copies_payload_exactly() {
+        // The payload is its own exact copy, not the whole body shifted down.
+        let f = Frame::text(kind::METADATA, 7, &"x".repeat(1000));
+        let (d, _) = Frame::decode(&f.encode(), &Limits::default()).unwrap().unwrap();
+        assert_eq!(d, f);
+        assert_eq!(d.payload.capacity(), d.payload.len());
     }
 
     #[test]

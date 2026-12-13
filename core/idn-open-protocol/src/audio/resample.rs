@@ -224,8 +224,8 @@ impl Rate {
 
     /// Queues planar frames (`frames[c]` is channel `c`; shorter channels are padded with
     /// silence, extra ones ignored).
-    pub fn push(&mut self, frames: &[Vec<f32>]) {
-        let n = frames.iter().map(Vec::len).max().unwrap_or(0);
+    pub fn push<C: AsRef<[f32]>>(&mut self, frames: &[C]) {
+        let n = frames.iter().map(|f| f.as_ref().len()).max().unwrap_or(0);
         self.frames += n;
         for c in 0..self.channels {
             if !self.used[c] {
@@ -233,7 +233,7 @@ impl Rate {
             }
             let p = &mut self.pending[c];
             let at = p.len();
-            match frames.get(c) {
+            match frames.get(c).map(AsRef::as_ref) {
                 Some(f) => {
                     p.extend_from_slice(f);
                     p.resize(p.len() + n - f.len(), 0.0);
@@ -254,6 +254,12 @@ impl Rate {
                 *fade -= 1;
             }
         }
+    }
+
+    /// The input frames taken at a time: up to one less waits for the next block
+    /// ([`pending`](Self::pending)).
+    pub fn chunk(&self) -> usize {
+        self.chunk
     }
 
     /// Frames queued but not yet resampled (less than a chunk).
@@ -432,7 +438,7 @@ pub fn deinterleave(data: &[f32], channels: usize, out: &mut [Vec<f32>]) {
 
 /// Source channels onto `n` device channels: channel for channel; a mono source goes to
 /// the first two; the rest are silent.
-pub fn map_channels(src: &[Vec<f32>], frames: usize, n: usize) -> Vec<Vec<f32>> {
+pub fn map_channels<C: AsRef<[f32]>>(src: &[C], frames: usize, n: usize) -> Vec<Vec<f32>> {
     let mut out = Vec::new();
     map_channels_into(src, frames, n, &mut out);
     out
@@ -440,13 +446,18 @@ pub fn map_channels(src: &[Vec<f32>], frames: usize, n: usize) -> Vec<Vec<f32>> 
 
 /// As [`map_channels`], into `out`'s buffers (kept between blocks: none allocated once
 /// they have grown to a block).
-pub fn map_channels_into(src: &[Vec<f32>], frames: usize, n: usize, out: &mut Vec<Vec<f32>>) {
+pub fn map_channels_into<C: AsRef<[f32]>>(
+    src: &[C],
+    frames: usize,
+    n: usize,
+    out: &mut Vec<Vec<f32>>,
+) {
     out.resize_with(n, Vec::new);
     out.truncate(n);
     for (c, o) in out.iter_mut().enumerate() {
         o.clear();
         let from = if src.len() == 1 && c < 2 { 0 } else { c };
-        if let Some(s) = src.get(from) {
+        if let Some(s) = src.get(from).map(AsRef::as_ref) {
             o.extend_from_slice(&s[..frames.min(s.len())]);
         }
         o.resize(frames, 0.0);

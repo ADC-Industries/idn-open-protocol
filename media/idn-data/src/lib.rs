@@ -135,6 +135,10 @@ struct Inner {
     publisher: Publisher,
     dir: Option<PathBuf>,
     feeds: Mutex<Vec<Running>>,
+    /// Held over a save of [`FEEDS_FILE`] or [`ROWS_FILE`], from the list read to the file
+    /// written: two at once could write the older list last (bug run 2026-12). Taken
+    /// before `feeds`.
+    saving: Mutex<()>,
     version: Arc<idn_common::sync::Version>,
     stop: AtomicBool,
     reads: AtomicU64,
@@ -164,6 +168,7 @@ impl Feeds {
             publisher,
             dir,
             feeds: Mutex::new(Vec::new()),
+            saving: Mutex::new(()),
             version,
             stop: AtomicBool::new(false),
             reads: AtomicU64::new(0),
@@ -360,10 +365,16 @@ fn kept_rows(v: &Value) -> Option<DataMessage> {
     Some(m)
 }
 
-/// Writes every feed's last good rows to [`ROWS_FILE`].
-fn save_rows(inner: &Inner, list: &[Running]) {
+/// Writes every feed's last good rows to [`ROWS_FILE`]. Called without the feeds lock:
+/// the rows are taken under it, the file written after it (the feeds' state and changes
+/// didn't wait for the disk; bug run 2026-12).
+fn save_rows(inner: &Inner) {
     let Some(d) = &inner.dir else { return };
-    let all: serde_json::Map<String, Value> = list
+    // Taken before the feeds: the rows read and written in turn, the newest last.
+    let _saving = inner.saving.lock_ok();
+    let all: serde_json::Map<String, Value> = inner
+        .feeds
+        .lock_ok()
         .iter()
         .filter_map(|r| {
             let m = r.last.as_ref().filter(|m| !m.rows.is_empty())?;
@@ -383,6 +394,7 @@ fn save_rows(inner: &Inner, list: &[Running]) {
 /// The state moved on; with `save`, the feeds are written to their file.
 fn changed(inner: &Inner, save: bool) {
     if save && let Some(d) = &inner.dir {
+        let _saving = inner.saving.lock_ok();
         let list: Vec<Value> = inner
             .feeds
             .lock_ok()
@@ -456,10 +468,10 @@ fn tick(inner: &Arc<Inner>) {
                     r.source.send_data(&m);
                 }
                 r.last = Some(m);
-                if !same && good {
-                    save_rows(&inner, &list);
-                }
                 drop(list);
+                if !same && good {
+                    save_rows(&inner);
+                }
                 changed(&inner, false);
             });
         }

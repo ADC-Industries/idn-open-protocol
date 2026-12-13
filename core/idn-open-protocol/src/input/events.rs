@@ -28,6 +28,11 @@ pub struct VideoIn {
     /// (to coefficients only, with [`InputConfig::coefficients`]); zero for pictures
     /// decoded otherwise. For choosing between decoders by what they cost.
     pub decode_cpu: Duration,
+    /// What decoded this picture, from compressed video (H.264/HEVC/AV1): its decoder's
+    /// [`decoding`](crate::codec::VideoDecoder::decoding) (`cpu`, `vaapi`,
+    /// `vaapi (downloaded)`, …). `""` for SpeedHQ (decoded here, on the CPU, or on the
+    /// GPU when [`gpu`](Self::gpu) holds it) and for a decoder that doesn't say.
+    pub decoder: &'static str,
     /// The picture on the GPU (`gpu/1`, §E.27; [`InputConfig::gpu`]): then
     /// [`picture`](Self::picture)'s planes have their sizes and no samples.
     #[cfg(feature = "gpu")]
@@ -97,9 +102,74 @@ pub struct AudioIn {
     /// The same moment on the clock frames are stamped with (as
     /// [`VideoIn::present_site_us`]). `None` for unsynced inputs.
     pub present_site_us: Option<i64>,
+    /// The pool the channels' buffers came from and go back to when the block is dropped
+    /// (the input's: no buffer is made per block). `None`: buffers of
+    /// the block's own.
+    pub(crate) home: Option<crate::samples::SamplePool>,
+}
+
+impl Drop for AudioIn {
+    /// The channels' buffers back to the input's pool, for its next block.
+    fn drop(&mut self) {
+        if let Some(pool) = &self.home {
+            for c in self.channels.drain(..) {
+                pool.give_back(c);
+            }
+        }
+    }
 }
 
 impl AudioIn {
+    /// A block with buffers of its own, not synced.
+    pub fn new(
+        header: AudioHeader,
+        channels: Vec<Vec<f32>>,
+        via: &'static str,
+        received: Instant,
+    ) -> AudioIn {
+        AudioIn {
+            header,
+            channels,
+            via,
+            received,
+            present_at: None,
+            present_site_us: None,
+            home: None,
+        }
+    }
+
+    /// As [`AudioIn::new`], the channels' buffers `pool`'s: given back to it when the
+    /// block is dropped.
+    pub(crate) fn pooled(
+        header: AudioHeader,
+        channels: Vec<Vec<f32>>,
+        via: &'static str,
+        received: Instant,
+        pool: &crate::samples::SamplePool,
+    ) -> AudioIn {
+        let mut a = AudioIn::new(header, channels, via, received);
+        a.home = Some(pool.clone());
+        a
+    }
+
+    /// The channels taken out of the block to keep (the block is left with none). A
+    /// block's channels can't be moved out of it by name: its buffers go back to the
+    /// input when it is dropped, and the ones taken here simply don't.
+    pub fn take_channels(&mut self) -> Vec<Vec<f32>> {
+        std::mem::take(&mut self.channels)
+    }
+
+    /// The channels taken out of the block as shared buffers, to send on without a copy
+    /// ([`AudioBlock::shared`](crate::api::AudioBlock::shared)): each still goes back to
+    /// the input when its last holder lets go.
+    pub fn share_channels(&mut self) -> Vec<crate::samples::Samples> {
+        let channels = std::mem::take(&mut self.channels);
+        match &self.home {
+            Some(pool) => channels.into_iter().map(|c| pool.share(c)).collect(),
+            None => crate::samples::Samples::share(channels),
+        }
+    }
+
     /// The source channels this block holds, in order, when the source sent only some
     /// (`channels/1`, §E.21.3); `None`: every channel of the source, in order.
     pub fn source_channels(&self) -> Option<Vec<u16>> {
@@ -259,4 +329,90 @@ pub struct InputStats {
     /// Messages counted by kind and transport, e.g. `"video via quic"`, for
     /// diagnostics.
     pub via: BTreeMap<String, usize>,
+}
+
+#[cfg(test)]
+mod sound_pool_tests {
+    use super::*;
+    use crate::samples::SamplePool;
+
+    fn header(channels: u32, samples: u32) -> AudioHeader {
+        AudioHeader {
+            fourcc: crate::media::FOURCC_IDF3,
+            samples,
+            channels,
+            sample_rate: 48_000,
+            timecode: 0,
+            timestamp: 0,
+            metadata: None,
+        }
+    }
+
+    /// A received block's buffers are the input's pool's: decoded into them, changed in
+    /// place by the program as before, back in the pool when the block is dropped, and
+    /// the next block decoded into the same ones (none made per block).
+    #[test]
+    fn a_received_blocks_buffers_go_back_and_are_used_again() {
+        let pool = SamplePool::new(8);
+        let sound = vec![vec![0.25f32; 96], vec![0.0; 96], vec![-0.5; 96]];
+        let h = header(3, 96);
+        let payload = crate::media::idf3_encode(&sound);
+        let channels = crate::media::idf3_decode_in(&h, &payload, Some(&pool)).unwrap();
+        assert_eq!(channels, sound);
+        assert_eq!(channels, crate::media::idf3_decode(&h, &payload).unwrap());
+        let at: Vec<*const f32> = channels.iter().map(|c| c.as_ptr()).collect();
+        let mut block = AudioIn::pooled(h.clone(), channels, "test", Instant::now(), &pool);
+        block.channels[0][0] = 9.0; // the program's to change
+        assert_eq!(pool.spare(), 0);
+        drop(block);
+        assert_eq!(pool.spare(), 3);
+        // The next block: the same buffers, and what was left in them written over (the
+        // silent channel zero again).
+        let next = crate::media::idf3_decode_in(&h, &payload, Some(&pool)).unwrap();
+        assert_eq!(next, sound);
+        assert!(next.iter().all(|c| at.contains(&c.as_ptr())));
+        assert_eq!(pool.spare(), 0);
+        // As 16-bit sound too.
+        let h16 = AudioHeader {
+            fourcc: AudioHeader::FOWT,
+            ..h
+        };
+        let p16 = crate::media::fowt_encode(&sound);
+        drop(AudioIn::pooled(
+            h16.clone(),
+            next,
+            "test",
+            Instant::now(),
+            &pool,
+        ));
+        let got = crate::media::fowt_decode_in(&h16, &p16, Some(&pool)).unwrap();
+        assert_eq!(got, crate::media::fowt_decode(&h16, &p16).unwrap());
+        assert!(got.iter().all(|c| at.contains(&c.as_ptr())));
+    }
+
+    /// Channels taken out of a block to keep are the taker's (they don't go back); sent
+    /// on shared, they go back when the last holder lets go.
+    #[test]
+    fn channels_taken_out_are_kept_and_shared_ones_come_back() {
+        let pool = SamplePool::new(8);
+        let make = || {
+            let ch = vec![pool.take(48), pool.take(48)];
+            AudioIn::pooled(header(2, 48), ch, "test", Instant::now(), &pool)
+        };
+        let mut a = make();
+        let kept = a.take_channels();
+        drop(a);
+        assert_eq!((kept.len(), pool.spare()), (2, 0));
+        let mut b = make();
+        let shared = b.share_channels();
+        drop(b);
+        let other = shared.clone();
+        drop(shared);
+        assert_eq!(pool.spare(), 0, "still held");
+        drop(other);
+        assert_eq!(pool.spare(), 2);
+        // A block with buffers of its own has no pool to give them to.
+        let mut own = AudioIn::new(header(1, 4), vec![vec![0.0; 4]], "test", Instant::now());
+        assert_eq!(own.share_channels().len(), 1);
+    }
 }

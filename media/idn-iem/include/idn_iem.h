@@ -74,7 +74,9 @@ IdnIemReceiver *idn_iem_connect(const char *config_json, const uint8_t *ca_der,
                                 size_t ca_len, int32_t *err_code, char *err,
                                 size_t err_len);
 
-/* Ends the session (BYE) and frees the handle, waiting for the library's threads. Not to
+/* Ends the session (BYE) and frees the handle, waiting for the library's threads (not the
+   push channel's, which may be in a connect to a desk gone away: it ends by itself, and
+   no event callback comes after this returns). Not to
    be called while any other call on the same handle is under way on another thread
    (idn_iem_render included: stop the audio output first), nor from inside an event
    callback (if it is all the same, the callback's thread is let go rather than waited

@@ -63,14 +63,23 @@ pub struct InputConfig {
     /// oldest are dropped ([`InputStats::dropped`]); state events are never dropped.
     /// Default: 8.
     pub queue: usize,
+    /// For writing what comes to a file: sound and compressed media are never dropped
+    /// when the application falls behind (the queue grows instead), and
+    /// [`queue`](Self::queue) bounds only the decoded pictures waiting (past it the oldest
+    /// picture is dropped, so a writer that stays behind can't fill the memory). A file
+    /// keeps every block of sound, and with them its timing. Off (the default): live
+    /// consumers stay current, the oldest media of any kind dropped.
+    pub keep_media: bool,
     /// Skip decoding a picture when a newer one has already arrived, so that on an
     /// overloaded machine the input shows current pictures at a lower rate instead of
     /// falling behind ([`InputStats::late`]). Turn it off to decode every frame, e.g. for
     /// recording. Default: on.
     pub skip_late: bool,
     /// The most pictures a second this input hands over, (numerator, denominator): of a
-    /// source at twice that or more, every second picture (or third, …) is left out
-    /// before decoding (SpeedHQ, taken in-process) or after it (compressed video, by
+    /// source at twice that or more, every second picture (or third, …) is left out, which
+    /// ones by the pictures' own times (every receiver of the source at that rate keeps
+    /// the same ones, [`crate::thin`]), before decoding (SpeedHQ, taken in-process) or
+    /// after it (compressed video, by
     /// decoders that do so: `idn-ffmpeg`'s `Ffmpeg::with_picture_rate`), counted in
     /// [`InputStats::thinned`]. For a program at one rate (a switcher's 2160p30 program
     /// and a 4K60 camera). `None` (the default): every picture.
@@ -109,9 +118,12 @@ pub struct InputConfig {
     pub monitoring: bool,
     /// When the source is an output of this same process (`127.0.0.1:PORT`): take its
     /// pictures and sound as they are, with no encode, connection or decode (a switcher
-    /// playing a file). Nothing reaches the output (tally, metadata, size and bandwidth
-    /// requests go nowhere) and RGBA isn't made. Default: off (receive over the network,
-    /// as from any other source).
+    /// playing a file). What this input would ask the output for is applied here
+    /// ([`receive_video`](Self::receive_video), [`max_size`](Self::max_size),
+    /// [`picture_every`](Self::picture_every), [`picture_rate`](Self::picture_rate),
+    /// [`audio_channels`](Self::audio_channels), and [`accept_420`](Self::accept_420),
+    /// which the output counts); tally and metadata go nowhere, and RGBA isn't made.
+    /// Default: off (receive over the network, as from any other source).
     pub local: bool,
     /// The largest picture this input decodes; larger ones are rejected unread
     /// ([`InputStats::video_errors`]). A picture's size is the sender's claim, and a few
@@ -193,6 +205,14 @@ pub struct InputConfig {
     /// that a source never asks an input that would do nothing; off, [`Input::identify`]
     /// says [`Unsupported`](crate::ext::IdentifyError::Unsupported). Default: off.
     pub identify: bool,
+    /// Say to IDN sources that this input takes 4:2:0 pictures (`x_idn_420="1"`,
+    /// §E.16.4): a source whose pictures are 4:2:0 (a video switcher composing in 4:2:0)
+    /// may then send them so (SpeedHQ SHQ0, or 4:2:0 in this machine's shared memory)
+    /// instead of making 4:2:2 for this input. Pictures are handed over in the layout
+    /// they came in ([`Picture::fourcc`](crate::shq::Picture::fourcc)), as from any NDI
+    /// source that sends 4:2:0. Off: only for an application that can't take a 4:2:0
+    /// layout. Default: on.
+    pub accept_420: bool,
 }
 
 impl InputConfig {
@@ -296,6 +316,7 @@ impl InputConfig {
             rgba: None,
             color: ColorConfig::default(),
             queue: 8,
+            keep_media: false,
             skip_late: true,
             picture_rate: None,
             parallel_decode: None,
@@ -325,6 +346,7 @@ impl InputConfig {
             codec: None,
             regions: false,
             identify: false,
+            accept_420: true,
         }
     }
 }

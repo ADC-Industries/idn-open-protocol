@@ -4,7 +4,7 @@ description = "IDN Open Protocol: an open implementation of an NDI-Compatible ne
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
 readme = "../../README.md"
-version = "0.4.10"
+version.workspace = true
 edition = "2024"
 # Never published to crates.io.
 publish = false
@@ -14,6 +14,8 @@ publish = false
 idn-common = { path = "../idn-common" }
 # The TLS provider, signature checks and accept-any verifier, shared with the phone libraries.
 idn-pin = { path = "../idn-pin" }
+# Release files (`release`): below this library, re-exported as it was.
+idn-release-file = { path = "../idn-release-file" }
 argon2 = "0.6"
 # Windowed-sinc resampling for audio drift correction (audio::Mixer); the FFT resamplers
 # aren't used.
@@ -31,9 +33,6 @@ ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-axum = { version = "0.8", default-features = false, features = ["json"], optional = true }
-# The APIs' push channel (`GET /api/v1/events`, a WebSocket on the connection's own thread).
-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 sha2 = "0.11"
 # Joining a site with a typed code (§E.10.10): the password-authenticated exchange
 # (RustCrypto, MIT OR Apache-2.0, pure Rust).
@@ -51,8 +50,6 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 yamux = "0.13"
 tokio-util = { version = "0.7", features = ["compat"] }
 x509-parser = { version = "0.16", features = ["verify"] }
-# The web's certificate authorities, for the HTTP client (`web::httpc`).
-webpki-roots = { version = "1", optional = true }
 # Pictures on the GPU between programs on one machine (`gpu`, §E.27): the application's
 # wgpu device (MIT OR Apache-2.0), and Vulkan's external memory through ash (MIT OR
 # Apache-2.0), the version wgpu-hal uses.
@@ -64,21 +61,20 @@ ash = { version = "0.38", optional = true }
 # Apache-2.0; the version wgpu uses).
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"] }
-# The session agent (node::session): the session in front, a Node not run as the service;
+# `node`: the session in front, a Node not run as the service;
 # `shutdown::install`: console control events, and a hidden window for log-off and shutdown.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_RemoteDesktop", "Win32_System_Registry", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_Security_Authorization"] }
 
+# Tests and examples that need a web server or a token check (the crate above this one).
+[dev-dependencies]
+idn-authority = { path = "../idn-authority" }
+idn-node-support = { path = "../idn-node-support" }
+idn-web = { path = "../idn-web" }
+
 [features]
-# A small HTTP(S) client (`web::httpc`): data feeds read from web addresses (the
-# switcher's, IDN Data's), the Node's updates fetched from the Site Manager.
-http-client = ["dep:webpki-roots"]
 # GPU pictures between programs on one machine (`gpu/1`, §E.27): an output or input given
 # the application's wgpu device. The switcher, idn-display and the OBS plugin use it.
 gpu = ["dep:wgpu", "dep:ash", "dep:windows", "dep:bytemuck"]
-# The axum servers' shared answers (`web::axum`): the one JSON error format and the layer
-# that puts the framework's own refusals in it (Voice, the Node's local API, the Site
-# Manager's link API).
-axum = ["dep:axum"]
 
 
 [[example]]

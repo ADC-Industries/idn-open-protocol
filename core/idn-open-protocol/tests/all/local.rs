@@ -27,10 +27,7 @@ fn feed(out: Arc<Output>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> 
                 planes: Arc::new(vec![plane(w, 77), plane(w / 2, 100), plane(w / 2, 150)]),
                 timestamp: None,
                 timecode: None,
-                audio: Some(AudioBlock {
-                    sample_rate: 48000,
-                    channels: vec![vec![0.25; 1600]; 2],
-                }),
+                audio: Some(AudioBlock::new(48000, vec![vec![0.25; 1600]; 2])),
                 coded: None,
             });
             std::thread::sleep(Duration::from_millis(33));
@@ -120,4 +117,102 @@ fn without_local_the_network_is_used() {
     assert!(via.is_some_and(|v| v != "local"), "{via:?}");
     stop.store(true, Ordering::Relaxed);
     feeder.join().unwrap();
+}
+
+/// An input taking an output in-process gets what it would ask that output for over the
+/// network: no pictures with `receive_video` off (and no say in 4:2:2), the channels it
+/// asked for, one picture in `picture_every`; one that takes pictures with `accept_420`
+/// off counts as a receiver that needs 4:2:2 (§E.16.4).
+#[test]
+fn a_local_input_takes_what_it_asked_for() {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("Local asks")).unwrap();
+    let addr = format!("127.0.0.1:{}", out.port());
+    let open = |cfg: InputConfig| {
+        let input = Input::open(InputConfig { local: true, ..cfg }).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !matches!(
+            input.recv(Duration::from_millis(50)),
+            Some(InputEvent::State(ConnectionState::Connected(_)))
+        ) {
+            assert!(Instant::now() < end, "not connected");
+        }
+        input
+    };
+    let deaf = open(InputConfig {
+        receive_video: false,
+        accept_420: false,
+        audio_channels: Some(vec![2, 0]),
+        ..InputConfig::new(&addr)
+    });
+    let every = open(InputConfig {
+        picture_every: Some(3),
+        accept_420: false,
+        ..InputConfig::new(&addr)
+    });
+    assert_eq!(
+        out.receivers_needing_422(),
+        1,
+        "the one that takes pictures"
+    );
+    let (w, h) = (64usize, 36usize);
+    let plane = |pw: usize, v: u8| Plane {
+        width: pw,
+        height: h,
+        data: vec![v; pw * h],
+    };
+    let planes = Arc::new(vec![plane(w, 120), plane(w / 2, 90), plane(w / 2, 160)]);
+    let (mut deaf_pictures, mut deaf_sound, mut pictures) = (0, 0, 0);
+    let mut take = || {
+        while let Some(e) = deaf.try_recv() {
+            match e {
+                InputEvent::Video(_) => deaf_pictures += 1,
+                InputEvent::Audio(a) => {
+                    assert_eq!(a.channels.len(), 2);
+                    assert_eq!((a.channels[0][0], a.channels[1][0]), (0.3, 0.1));
+                    assert_eq!(a.source_channels(), Some(vec![2, 0]));
+                    deaf_sound += 1;
+                }
+                _ => {}
+            }
+        }
+        while let Some(e) = every.try_recv() {
+            pictures += usize::from(matches!(e, InputEvent::Video(_)));
+        }
+    };
+    for _ in 0..30 {
+        let _ = out.send_planes(PlanarFrame {
+            layout: Fourcc::Shq2,
+            width: w,
+            height: h,
+            planes: planes.clone(),
+            timestamp: None,
+            timecode: None,
+            audio: Some(AudioBlock::new(
+                48000,
+                vec![vec![0.1; 480], vec![0.2; 480], vec![0.3; 480]],
+            )),
+            coded: None,
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        take();
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    take();
+    assert_eq!(deaf_pictures, 0, "no pictures for an input of sound only");
+    assert!(deaf_sound >= 20, "{deaf_sound} blocks of sound");
+    assert!(
+        (5..=11).contains(&pictures),
+        "{pictures} pictures of 30, one in 3 asked for"
+    );
+    drop(every);
+    let end = Instant::now() + Duration::from_secs(3);
+    while out.receivers_needing_422() != 0 {
+        assert!(Instant::now() < end, "the input that closed still counted");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

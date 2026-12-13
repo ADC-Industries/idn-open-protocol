@@ -139,8 +139,9 @@ impl Output {
             replaced: AtomicU64::new(0),
             repeated: AtomicU64::new(0),
             size: Mutex::new((0, 0)),
+            layout: Mutex::new(None),
             audio_timecode: Mutex::new(None),
-            epoch: Instant::now(),
+            clock: OutputClock::new(),
             format: Mutex::new(LiveFormat {
                 alpha: cfg.alpha,
                 frame_rate: cfg.frame_rate,

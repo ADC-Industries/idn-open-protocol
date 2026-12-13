@@ -194,10 +194,11 @@ impl NodeFiles {
             .path(&info.id)
             .ok_or_else(|| idn_common::err::invalid_input("not a file id"))?;
         if info.size <= lf::INLINE_MAX {
-            let bytes = std::fs::read(&path)?;
-            let id = node.send_file(&info.name, bytes)?;
+            // The copy goes either way: inside the item once queued, of no use if not (it
+            // was kept against the budget until the next start; bug run 2026-12).
+            let r = std::fs::read(&path).and_then(|bytes| node.send_file(&info.name, bytes));
             let _ = self.out.remove(&info.id);
-            return Ok(id);
+            return r;
         }
         let offer = Offer {
             id: info.id.clone(),
@@ -285,7 +286,7 @@ impl NodeFiles {
                 ));
             }
             // On the disk before it is offered.
-            lf::sync_file(&tmp)?;
+            idn_common::fsutil::sync_file(&tmp)?;
             let info = FileInfo {
                 id: id.clone(),
                 name: lf::clean_name(name),

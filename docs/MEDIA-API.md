@@ -145,7 +145,7 @@ log (through the Node; the same event about the same thing once a minute at most
 - `GET /api/v1/events/recent?n=` (switcher, desk, Site Manager): the newest events first
   (the desk's: not for a bus's or an IEM mix's token).
 - The Site Manager's `GET reports` `alerts[]` have `event` and `detail` for typed ones.
-- Library: `idn_open_protocol::web::problems` (`Events`, `LogForward`, `event`,
+- Library: `idn_web::problems` (`Events`, `LogForward`, `event`,
   `problem`, `denied`, `loss_cause`), `Node::event`.
 
 | Engine | Event | Fields |
@@ -299,11 +299,43 @@ certificate their IDN Node holds. A machine not in a site keeps its LAN password
   the channel ends after 10 s without one). The channel ends when its token expires or is
   withdrawn.
 - **Refused (401):** a forged token, another site's, another engine's or machine's, one
-  expired (60 s of clock difference allowed), one issued before its user's "not before".
+  expired (60 s of clock difference allowed), one issued before its user's "not before",
+  one revoked by its id.
   No credentials at all: 401 `not logged in` too (was 403 until 2026-12-02).
 - **Withdrawn:** removing a user, or changing their role or password (the site password:
   `admin`), sets their "not before" now; every machine gets it as the site option
   `tokens.not_before.<id>` and refuses their earlier tokens at once.
+- **Revoked one by one:** a single token, by its id (`jti`), from the Site Manager's
+  command line only: `idn-site-manager tokens [--user NAME]` lists the live ones (id,
+  user, issued, expires, engine, machine, scope; from a record of what was issued kept in
+  the site's store, never the tokens themselves), and `idn-site-manager revoke-token ID
+  [ID…]` revokes those (an id not in the record, or expired, is refused and nothing is
+  written). `admin-password` offers the same for the administrator's tokens (the
+  "advanced" answer, or `--revoke-tokens ID,ID…`). The command line marks them; the Site
+  Manager sets the site option `tokens.revoked.<jti>` (its value the token's expiry)
+  before anything is served at its next start, or while it runs within 5 seconds; every
+  machine gets it and refuses that token, the user's other tokens going on. A mark past
+  its token's expiry stops nothing and is dropped. With the built-in database
+  (`site.redb`), `tokens` and `revoke-token` need the Site Manager stopped (it holds the
+  database open), and the marks are a file in its folder, read at its next start. With
+  the state in Postgres (`IDN_STORE`, `IDN_STORE_SCHEMA`), they connect to its database as
+  it does, running or not, and the marks are notes there: taken by the running Site
+  Manager within 5 seconds (with its panel or not, a sidecar or a tenant too), else at
+  its next start. Run as root, the command line gives what it writes in the folder to
+  the folder's owner (the service's).
+- **The site password reset from the command line:** `idn-site-manager admin-password
+  [--keep-tokens | --remove-tokens | --revoke-tokens ID,ID…]` (the password from
+  `IDN_SITE_PASSWORD`, else the first line typed; a flag not understood is refused with
+  the usage). The administrator's tokens are kept unless `--remove-tokens` (or the
+  answer `remove` at a terminal) withdraws them all: a running Site Manager does so within
+  5 seconds, else its next start. The choice holds for that one reset only. With the
+  state in Postgres the password and the choice also go into its database as a note, so
+  a Site Manager whose folder isn't the command line's takes them too, the same way.
+- **The record of what was issued:** at most 10,000 tokens, and at most
+  `IDN_TOKENS_PER_USER` (default 200, 10 to 10,000) of one user's. Past either, that
+  user's own that end soonest leave the record; only a user with none other there pushes
+  out the soonest ending of anyone's. A token left out still ends at its time and with
+  its user's "not before", but can't be revoked by its id (said in the log).
 - **Format:** `idn1.<base64url(claims)>.<base64url(Ed25519 signature)>`; library:
   `idn_open_protocol::trust::token` (`Claims`, `Scope`, `sign`, `verify`, `peek`),
   `web::TokenCheck`, `web::Who`, `web::PasswordGate::with_tokens`/`tokens_only`.
@@ -397,8 +429,18 @@ What a UI no longer works out for itself:
   check, default, min, max, step, about}]}], max}`, the parser's own ranges and defaults.
 - `slide {action, n?}`: the slideshow or list on program (in its scene), else preview,
   else the first.
-- `audio_offset {id, ms}` is kept by the input's label and comes back at start and when an
-  input of that label is added (or brought back by undo).
+- `input_delay {id, picture_ms?, sound_ms?}` (lip sync; one not given stays): an input's
+  pictures shown `picture_ms` later (0 to 2000) with its own sound, and its own sound
+  `sound_ms` later than its picture (−500 to 2000; below zero its picture waits
+  instead). The state's `inputs[].delay {picture_ms, sound_ms, held, held_mb,
+  held_mb_most, hold_ms, reached_ms, cut_short}` (the pictures held now and their
+  memory as allocated; the most an input may hold, `IDN_SWITCHER_HELD_MB`, each input's
+  own; the hold asked for and the one reached; while the most held cuts the hold short,
+  `pictures` or `memory`, and a `delay_short` problem). Kept by the input's label;
+  comes back at start and when an input of that label is added (or brought back by
+  undo). The sound that
+  comes without pictures (a desk's mix, a card) has `audio {delay_ms}` (0 to 2000),
+  the same whichever input shows; it holds no input's own sound.
 - Setups (`setup_save`/`setup_load {name}`) also keep the inputs' sound offsets, the
   program's transition (a luma wipe's pattern by label), the 8 stingers, the global
   layers, the multiview and the inputs kept active, inputs by label; `setup_load` applies
@@ -454,6 +496,24 @@ State, for drawing the desk without knowing its layout:
   `snapshot_delete`; a user button's action `snapshot:NAME`.
 - Derived: `buttons_lit`, `any_solo`, `dsp_load_pct`, `latency_ms`, `pending_restart`
   with `restart_for` (`rate`, `block`).
+- Whether each source is locked to the desk's clock, in words to show beside it: `lock`
+  `{state, detail, why_stopped}` in each of `lanes` (a routed transmitter's, `tx`, or an
+  in-process feed's, `feed`) and in `cards.input` and `cards.output`. `state`: `locked`
+  (the samples pass through untouched; `detail` says how many ms were adjusted) or
+  `correcting N ppm` (the drift measured, resampled); `why_stopped`: why passing through
+  last stopped (`the source paused`, `a jump in time`, `the clocks drifted`, `the site
+  clock came or went`), null if it never has. The figures behind it: `through`,
+  `through_fixed_ms`, `calm_drift_ppm`, `through_ended`, `correction_ppm`.
+- What each of those lanes costs, beside `lock`: `cost` (`LaneStats::cost`; null in
+  `cards.input` while it has no lane). Smoothed over the last few seconds:
+  `push_us_per_s` (µs spent taking blocks in per second of sound pushed),
+  `pull_us_per_s` (µs spent handing sound to the desk per second of sound played) and
+  `pct` (the two as a share of one processor, %). Since the lane was made: `push_ns`,
+  `push_blocks`; by state `correcting_ns`, `correcting_blocks`, `correcting_us_per_s`
+  (resampled) and `through_ns`, `through_blocks`, `through_us_per_s` (passing through
+  untouched); `pull_ns`, `pull_calls` (calls that played something), `pull_mean_us_per_s`.
+  Time, not CPU time (a thread put aside while it works counts too); the clock is read
+  at a block's start and end, and once per playing lane in the callback.
 - `GET /api/v1/controls` (`idn_mixer::engine::controls()`): each control's min, max, step,
   default, unit, scale (`lin`, `log`, `db`), choices and grammars (EQ shapes with
   `has_gain`, effects, GEQ bands, output taps and sources, button actions, rates, blocks).
@@ -851,6 +911,19 @@ What a UI needs worked out, served (the page's logic once):
   - How each route's sound arrives (idn-routing.md §A.16): `via` (`machine`: this
     machine's shared-memory ring; `network`), `cast` (`multicast`/`unicast`),
     `transport`; null before sound comes.
+  - Whether a playing route's lane is locked to its source: `lock` `{state, detail,
+    why_stopped}`, as the desk's (§4), when the receiving program says (every IDN
+    receiver does: the desk, the switcher, `idn-audio receive` and its virtual
+    microphone, OBS's IDN Routed Audio, the ASIO driver, the network audio bridge and
+    the DAW Return plugin); null otherwise (no lane playing it yet; the switcher's
+    while nothing takes its routed sound). The Node's `status` carries it in
+    `audio.receivers[].routes` too. It moves all the time, so it alone never moves the
+    status's version: it is fresh with the next change, at the latest every 10 s (the
+    Site Manager's copy with the machine's 30 s report).
+  - What a playing route's lane costs: `cost`, the desk's lanes' figures (§4:
+    `push_us_per_s`, `pull_us_per_s`, `pct`, the totals), beside `lock` and said and
+    refreshed the same way (routes from one transmitter share its lane, so they say
+    the same); null otherwise.
   - Receivers: `rx_kind` (`program`, `sound_card`, `asio_driver`, `network_device`,
     `desk`, `switcher`, `other` when the program didn't say).
   - Transmitters: `origin` `{kind, device, channels}` (the card and its inputs behind
@@ -1270,7 +1343,7 @@ if let Some(endpoint) = host::running_node() {
   when its settings turn them on; ship them with the product for those. Routers run in
   the Node itself. Not there when embedded: the HTTP API (unless turned on),
   the display service (unless its program is shipped), the session agent (a desktop
-  session's: `idn-session`, or `node::session::Agent` in the product's own tray app).
+  session's: `idn-session`, or `idn_node_support::session::Agent` in the product's own tray app).
 - **One a process:** its log, crash reports and programs folder are process-wide.
 - **Licences:** IDN's crates are MIT OR Apache-2.0 (the OBS plugin, not in the Node,
   GPL-2.0-or-later); NOTICE lists the copies (statime, quinn-proto, rubato). FFmpeg
@@ -1371,7 +1444,14 @@ an `idn-display` full screen on that screen; screens with no feed keep the deskt
     (`gpu`|`cpu`), `source_size` and `screen_size` (`[w, h]`), `frame_rate`,
     `transport` (`squic`, `quic`, `tcp`, `udp`, `multicast`, `machine`, …),
     `encrypted`, `site_trust`, `reconnects`, `decode_errors` (pictures that failed to
-    decode since the feed was set), `sync` (`{group, mode, delay_ms, late}` on a wall).
+    decode since the feed was set), `sync` (`{group, mode, delay_ms, late}` on a wall),
+    `sound` (`{by_time, latency_ms, late_ms, lock, cost}` while it plays sound: whether
+    by the site's time, whether its lane is locked to the source, and what the lane
+    costs, as the desk's lanes say it (§4)), `pictures`
+    (`{by_time, refresh_ms, early, on_time, late, skipped, mean_ms, worst_ms}` on a
+    wall: whether each picture is shown at the refresh nearest its moment (a screen
+    driven directly; `IDN_DISPLAY_BY_TIME=0` turns it off), the refresh period measured,
+    and how far each picture's refresh was from its moment, against half a refresh).
 - **Commands** (`POST /api/v1/<command>`, the push channel, `GET /api/v1/schema`):
   - `feed {screen, source}`: `screen` a number or an `id`; `source` `HOST (name)`, a
     routing source (the screen follows wherever it is switched; the state's

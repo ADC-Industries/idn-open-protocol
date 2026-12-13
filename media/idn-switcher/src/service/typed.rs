@@ -372,10 +372,20 @@ pub enum Command {
         /// Announced or not.
         on: bool,
     },
+    /// What the frame clock follows.
+    Clock {
+        /// `auto` (the site's time while the machine's site clock is usable) or `own`
+        /// (this machine's own clock). Not given: as it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follow: Option<String>,
+        /// The frame synchroniser on or off. Not given: as it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_sync: Option<bool>,
+    },
     /// Sets the compositor's chroma (§S.2a); each part optional.
     CompositorChroma {
         /// `auto` (4:2:0 while every live video input is 4:2:0), `422` (always) or `420`
-        /// (always, but for a chroma or colour key in use and an HDR program).
+        /// (always, but for a chroma or colour key in use).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         setting: Option<String>,
         /// Whether a graphic, title or still on air forces 4:2:2 (default off).
@@ -397,12 +407,18 @@ pub enum Command {
         /// Its new label.
         label: String,
     },
-    /// Delays an input's sound for lip sync.
-    AudioOffset {
+    /// An input's delays, for lip sync; one not given stays as it is.
+    InputDelay {
         /// The input.
         id: InputRef,
-        /// The delay in milliseconds, 0–500.
-        ms: u64,
+        /// Its pictures shown this much later, milliseconds (0 to 2000); its own sound
+        /// goes with them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        picture_ms: Option<i64>,
+        /// Its own sound this much later than its picture, milliseconds (−500 to 2000;
+        /// below zero its picture waits instead).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sound_ms: Option<i64>,
     },
     /// Puts a scene on preview (only scenes go on the buses).
     Preview {
@@ -467,9 +483,10 @@ pub enum Command {
         /// The trim in dB, with `source` (unchanged if missing).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gain_db: Option<f64>,
-        /// The lip-sync delay in milliseconds, with `source` (unchanged if missing).
+        /// The delay in milliseconds (0 to 2000) of sound that comes without pictures (a
+        /// desk's mix, a card), with `source` (unchanged if missing).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        delay_ms: Option<u64>,
+        delay_ms: Option<i64>,
         /// Whether the sound is taken from the desk's feed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         take_feed: Option<bool>,

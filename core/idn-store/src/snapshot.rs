@@ -5,16 +5,18 @@
 //!   a commit every [`ROWS_PER_COMMIT`] rows so the copy never holds a whole table in
 //!   memory. A table the caller didn't list fails the copy rather than being left out.
 //! - [`write_new_dir`]: a snapshot's folder written beside its target under a name of its
-//!   own and renamed when complete, so a half-written snapshot is never taken for one.
-//! - [`copy_dir`]: a folder's files copied, links not followed, names the caller skips
-//!   left out.
+//!   own, synced to the disk and renamed when complete, so a half-written snapshot is
+//!   never taken for one.
+//! - [`copy_dir`]: a folder's files copied and synced, links not followed (each logged),
+//!   names the caller skips left out; a name it can't copy fails it.
 //! - For a restore: [`ensure_closed`] (no program has the redb file open), [`is_empty_dir`]
 //!   and [`empty_dir`].
 //!
 //! What a snapshot holds about itself, which tables it lists and what a restore renews
 //! belong to the program (the Site Manager's sidecar API, §SC.4).
 
-use crate::{Codec, KeyCodec, Read, Store, Table};
+use crate::{Codec, KeyCodec, Read, Store, Table, Write};
+use idn_common::fsutil::{sync_dir, sync_file};
 use std::io;
 use std::path::Path;
 
@@ -29,6 +31,11 @@ pub trait AnyTable {
     fn name(&self) -> &'static str;
     /// Copies it as `from` sees it into `to`; how many rows ([`crate::copy_table`]).
     fn copy(&self, from: &Read<'_>, to: &Store, per_commit: usize) -> io::Result<u64>;
+    /// Copies it as `from` sees it into the write transaction `to`; how many rows
+    /// ([`crate::copy_table_in`]).
+    fn copy_in(&self, from: &Read<'_>, to: &Write<'_>) -> io::Result<u64>;
+    /// Makes it, empty, in the write transaction `to`.
+    fn make_in(&self, to: &Write<'_>) -> io::Result<()>;
     /// How many rows it has as `r` sees it (0 for a table not made yet).
     fn rows(&self, r: &Read<'_>) -> io::Result<u64>;
 }
@@ -42,28 +49,16 @@ impl<K: KeyCodec + ?Sized, V: Codec + ?Sized> AnyTable for Table<K, V> {
         crate::copy_table(from, to, *self, per_commit)
     }
 
+    fn copy_in(&self, from: &Read<'_>, to: &Write<'_>) -> io::Result<u64> {
+        crate::copy_table_in(from, to, *self)
+    }
+
+    fn make_in(&self, to: &Write<'_>) -> io::Result<()> {
+        to.create_table(*self)
+    }
+
     fn rows(&self, r: &Read<'_>) -> io::Result<u64> {
         r.len(*self)
-    }
-}
-
-/// A table a program no longer has, left in files from before (a redb file lists every
-/// table it ever made): known to [`copy_tables`] and [`move_from_redb`], so neither
-/// refuses the file, and never copied (its rows aren't the program's any more).
-#[derive(Debug, Clone, Copy)]
-pub struct Retired(pub &'static str);
-
-impl AnyTable for Retired {
-    fn name(&self) -> &'static str {
-        self.0
-    }
-
-    fn copy(&self, _: &Read<'_>, _: &Store, _: usize) -> io::Result<u64> {
-        Ok(0)
-    }
-
-    fn rows(&self, _: &Read<'_>) -> io::Result<u64> {
-        Ok(0)
     }
 }
 
@@ -86,11 +81,20 @@ pub fn move_from_redb(
         return Ok(None);
     }
     match to.meta_get(MOVED)?.as_deref() {
-        Some("done") => return Ok(None),
+        Some("done") => {
+            // Said, not silent (lab 2026-12-12): a file there again after its move (put
+            // back from a backup, or its rename failed) is left alone, every start.
+            idn_common::log::log(&not_moved_line(
+                file,
+                "the database already holds what was moved from it before",
+            ));
+            return Ok(None);
+        }
         Some(_) => {
             return Err(idn_common::err::other(format!(
-                "moving {} into Postgres was cut off partway: drop the schema (or delete the \
-                 `{MOVED}` row from its `meta` table) and start again to copy it again",
+                "moving {} into Postgres was cut off partway: drop the schema and start again \
+                 to copy it again (not the `{MOVED}` row alone: the rows already copied \
+                 would then be taken for a store in use, and nothing copied)",
                 file.display()
             )));
         }
@@ -105,6 +109,12 @@ pub fn move_from_redb(
         Ok(false)
     })?;
     if used {
+        // Said, not silent: a file left beside a database with rows of its own is either
+        // an old one or a move that came too late.
+        idn_common::log::log(&not_moved_line(
+            file,
+            "the database already holds rows of its own (a site or a service already there)",
+        ));
         return Ok(None);
     }
     let from = Store::open_redb(file)?;
@@ -138,6 +148,15 @@ pub fn move_from_redb(
 /// The `meta` key marking a move from redb ([`move_from_redb`]).
 const MOVED: &str = "moved_from_redb";
 
+/// The log line for a redb file found at start and not moved into Postgres, `why` being
+/// the reason: what was found, that it was not moved, and that it is left as it is.
+fn not_moved_line(file: &Path, why: &str) -> String {
+    format!(
+        "store: found {}, not moved into Postgres: {why}; the file is left as it is",
+        file.display()
+    )
+}
+
 /// Copies every table `from` has into `to`, in the order `tables` lists them, a commit
 /// every `per_commit` rows (an empty table is made all the same); how many rows. A table
 /// `from` has that `tables` doesn't list fails the copy (added to the program without
@@ -158,6 +177,35 @@ pub fn copy_tables(
     Ok(rows)
 }
 
+/// [`copy_tables`] in one write transaction of `to`: one commit in all. The tables named
+/// in `empty` are made, empty, not copied (a backup leaves the audit out). For a copy
+/// that is read back whole at once (a backup's copy of an open store): a commit per table
+/// synced the new file to the disk some thirty times, about 41 s for a two-machine site
+/// on the lab's disk (lab 2026-12-12). Not for a store of any size: the whole copy is one
+/// transaction.
+pub fn copy_tables_in_one(
+    from: &Read<'_>,
+    to: &Store,
+    tables: &[&dyn AnyTable],
+    empty: &[&str],
+) -> io::Result<u64> {
+    let names = known_tables(from, tables)?;
+    to.write(|w| {
+        let mut rows = 0u64;
+        for t in tables {
+            if !names.iter().any(|n| n == t.name()) {
+                continue;
+            }
+            if empty.contains(&t.name()) {
+                t.make_in(w)?;
+            } else {
+                rows += t.copy_in(from, w)?;
+            }
+        }
+        Ok(rows)
+    })
+}
+
 /// The tables `from` has, checked before anything is copied: one `tables` doesn't list
 /// is an error.
 fn known_tables(from: &Read<'_>, tables: &[&dyn AnyTable]) -> io::Result<Vec<String>> {
@@ -175,7 +223,8 @@ fn known_tables(from: &Read<'_>, tables: &[&dyn AnyTable]) -> io::Result<Vec<Str
 
 /// Writes a new folder `dir/name`: `fill` writes it as `.NAME.partial-RANDOM` beside it
 /// (a name of its own, so two asked for the same name at once each write their own), then
-/// it is renamed. `AlreadyExists` when `dir/name` is taken, before or meanwhile (never
+/// it is synced to the disk (every file and folder in it) and renamed, and `dir` synced
+/// too. `AlreadyExists` when `dir/name` is taken, before or meanwhile (never
 /// replaced); anything else that fails is an error of its own kind (`Other`, "writing
 /// WHAT: …"), whatever the system said, so a folder that can't be written isn't taken for
 /// a name the caller may not use. The partial folder is removed on failure.
@@ -201,8 +250,23 @@ pub fn write_new_dir<T>(
         ".{name}.partial-{}",
         idn_open_protocol::random::token_hex(8)
     ));
+    // For this user alone, whatever `dir` allows: a store's copy holds what the store
+    // holds (a site's unused enrolment tokens), and the files in it are made with the
+    // system's default mode (bug run 2026-12: any local account could read them).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&partial)
+            .map_err(writing)?;
+    }
+    #[cfg(not(unix))]
     std::fs::create_dir(&partial).map_err(writing)?;
     let r = fill(&partial).map_err(writing).and_then(|out| {
+        // On the disk before it is renamed: a power cut after "done" left a snapshot of
+        // empty files.
+        sync_tree(&partial).map_err(writing)?;
         // The other of two at once may have finished first: never replaced (a rename
         // onto its folder, not empty, would fail anyway).
         if target.symlink_metadata().is_ok() {
@@ -215,6 +279,7 @@ pub fn write_new_dir<T>(
                 writing(e)
             }
         })?;
+        sync_dir(dir).map_err(writing)?;
         Ok(out)
     });
     if r.is_err() {
@@ -223,9 +288,11 @@ pub fn write_new_dir<T>(
     r
 }
 
-/// Copies every file under `from` into `to` (which exists), folders made as found, links
-/// not followed; `skip(name, depth)` leaves a name out (`depth` 0 for `from`'s own
-/// entries, 1 inside its folders, …). Returns the files and bytes copied.
+/// Copies every file under `from` into `to` (which exists), folders made as found, each
+/// file and folder synced to the disk; links not followed (each logged as left out);
+/// `skip(name, depth)` leaves a name out (`depth` 0 for `from`'s own entries, 1 inside
+/// its folders, …). A name that isn't UTF-8 fails the copy (it can't be shown to `skip`,
+/// and a copy never leaves a file out unseen). Returns the files and bytes copied.
 pub fn copy_dir(
     from: &Path,
     to: &Path,
@@ -248,7 +315,13 @@ fn copy_dir_at(
         let e = e?;
         let name = e.file_name();
         let Some(n) = name.to_str() else {
-            continue;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} has a name that isn't UTF-8: rename or remove it, then copy again",
+                    e.path().display()
+                ),
+            ));
         };
         if skip(n, depth) {
             continue;
@@ -260,10 +333,30 @@ fn copy_dir_at(
             copy_dir_at(&e.path(), &dest, skip, depth + 1, files, bytes)?;
         } else if t.is_file() {
             *bytes += std::fs::copy(e.path(), &dest)?;
+            sync_file(&dest)?;
             *files += 1;
+        } else {
+            idn_common::log::log(&format!(
+                "store: {} left out of the copy (a link, or not a file)",
+                e.path().display()
+            ));
         }
     }
-    Ok(())
+    sync_dir(to)
+}
+
+/// Every file and folder under `dir` (and `dir`) synced to the disk; links left alone.
+fn sync_tree(dir: &Path) -> io::Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        let t = e.file_type()?;
+        if t.is_dir() {
+            sync_tree(&e.path())?;
+        } else if t.is_file() {
+            sync_file(&e.path())?;
+        }
+    }
+    sync_dir(dir)
 }
 
 /// Fails when a program has the redb file at `path` open (a running program holds its
@@ -331,6 +424,72 @@ mod tests {
         .unwrap();
     }
 
+    /// The copy in one commit copies as [`copy_tables`] does (empty tables made too, rows
+    /// counted); a table named to be left empty is made, none of its rows copied.
+    #[test]
+    fn a_copy_in_one_commit_is_the_same_copy() {
+        let d = TempDir::new("store-snap-one");
+        let a = Store::open_redb(&d.join("a.redb")).unwrap();
+        a.write(|w| {
+            for i in 0..1500u64 {
+                w.insert(NUMS, &i, &i.to_be_bytes()[..])?;
+            }
+            w.insert(NAMES, "x", &7)?;
+            w.create_table(EMPTY)
+        })
+        .unwrap();
+        let b = Store::open_redb(&d.join("b.redb")).unwrap();
+        let rows = a
+            .read(|r| copy_tables_in_one(r, &b, &[&NUMS, &NAMES, &EMPTY], &["names"]))
+            .unwrap();
+        assert_eq!(rows, 1500);
+        b.read(|r| {
+            assert_eq!(r.len(NUMS)?, 1500);
+            assert_eq!(r.get(NUMS, &1499)?, Some(1499u64.to_be_bytes().to_vec()));
+            assert_eq!(r.len(NAMES)?, 0, "left empty");
+            let made = r.tables()?;
+            assert!(made.iter().any(|n| n == "names"), "{made:?}");
+            assert!(made.iter().any(|n| n == "empty"), "{made:?}");
+            Ok(())
+        })
+        .unwrap();
+        // A table not listed fails it, nothing written.
+        let c = Store::open_redb(&d.join("c.redb")).unwrap();
+        let e = a
+            .read(|r| copy_tables_in_one(r, &c, &[&NUMS], &[]))
+            .unwrap_err();
+        assert!(e.to_string().contains("doesn't know the table"), "{e}");
+        assert_eq!(c.read(|r| r.len(NUMS)).unwrap(), 0);
+    }
+
+    /// A redb file not moved says what was found, why it was not moved, and that it is
+    /// left as it is (lab 2026-12-12: the skip was silent).
+    #[test]
+    fn a_file_not_moved_is_said_plainly() {
+        let line = not_moved_line(
+            Path::new("/data/site.redb"),
+            "the database already holds rows",
+        );
+        assert!(line.contains("found /data/site.redb"), "{line}");
+        assert!(line.contains("not moved into Postgres"), "{line}");
+        assert!(line.contains("the database already holds rows"), "{line}");
+        assert!(line.ends_with("the file is left as it is"), "{line}");
+        // An info line, not a warning: nothing is wrong.
+        assert_eq!(idn_open_protocol::log::level_of(&line), "info");
+    }
+
+    /// A new folder is for this user alone, whatever its parent allows.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_folder_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = TempDir::new("store-snap-private");
+        std::fs::create_dir_all(&*d).unwrap();
+        write_new_dir(&d, "snap", "a snapshot", |p| std::fs::write(p.join("f"), b"x")).unwrap();
+        let mode = std::fs::metadata(d.join("snap")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
     #[test]
     fn a_table_not_listed_fails_the_copy() {
         let d = TempDir::new("store-snap-unlisted");
@@ -346,26 +505,6 @@ mod tests {
         // Found before anything is copied: nothing written.
         let made = b.read(|r| r.tables()).unwrap();
         assert!(!made.iter().any(|n| n == "nums"), "{made:?}");
-    }
-
-    /// A table the program retired, still in an old file: known, so the copy goes on,
-    /// and not copied.
-    #[test]
-    fn a_retired_table_is_left_out() {
-        let d = TempDir::new("store-snap-retired");
-        let a = Store::open_redb(&d.join("a.redb")).unwrap();
-        a.write(|w| {
-            w.insert(NUMS, &1, &[1u8][..])?;
-            w.insert(NAMES, "x", &1)
-        })
-        .unwrap();
-        let b = Store::open_redb(&d.join("b.redb")).unwrap();
-        let rows = a
-            .read(|r| copy_tables(r, &b, &[&NUMS, &Retired("names")], 10))
-            .unwrap();
-        assert_eq!(rows, 1);
-        let made = b.read(|r| r.tables()).unwrap();
-        assert!(!made.iter().any(|n| n == "names"), "{made:?}");
     }
 
     #[test]
@@ -423,5 +562,23 @@ mod tests {
         assert!(!is_empty_dir(&to).unwrap());
         empty_dir(&to).unwrap();
         assert!(is_empty_dir(&to).unwrap());
+    }
+
+    /// A name that isn't UTF-8 fails the copy, rather than being left out unseen.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_cant_be_copied_fails_the_copy() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let d = TempDir::new("store-snap-name");
+        let from = d.join("from");
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join("a"), b"12").unwrap();
+        let odd = std::ffi::OsStr::from_bytes(b"odd\xff");
+        std::fs::write(from.join(odd), b"x").unwrap();
+        let to = d.join("to");
+        std::fs::create_dir(&to).unwrap();
+        let e = copy_dir(&from, &to, &|_: &str, _: usize| false).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("isn't UTF-8"), "{e}");
     }
 }

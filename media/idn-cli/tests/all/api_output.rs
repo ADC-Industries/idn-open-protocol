@@ -254,7 +254,7 @@ fn format_changes_reach_connected_receivers() {
 
 #[test]
 fn audio_on_its_own_reaches_receivers_with_continuous_timecodes() {
-    use idn_open_protocol::api::{AudioBlock, SendError};
+    use idn_open_protocol::api::{AudioBlock, AudioOptions, SendError};
     use idn_open_protocol::input::{Input, InputConfig, InputEvent};
     let publisher = Publisher::new(PublisherConfig {
         mdns: Some(false),
@@ -263,17 +263,16 @@ fn audio_on_its_own_reaches_receivers_with_continuous_timecodes() {
     .unwrap();
     let out = Arc::new(Output::new(&publisher, OutputConfig::new("Audio only")).unwrap());
     let input = Input::open(InputConfig::new(&format!("127.0.0.1:{}", out.port()))).unwrap();
-    let block = |k: usize| AudioBlock {
-        sample_rate: 48_000,
-        channels: vec![vec![0.25; 480], vec![-0.25 + k as f32 * 1e-3; 480]],
+    let block = |k: usize| {
+        AudioBlock::new(
+            48_000,
+            vec![vec![0.25; 480], vec![-0.25 + k as f32 * 1e-3; 480]],
+        )
     };
     assert!(matches!(
         out.send_audio(
-            AudioBlock {
-                sample_rate: 48_000,
-                channels: vec![vec![0.0; 4], vec![0.0; 5]]
-            },
-            None
+            AudioBlock::new(48_000, vec![vec![0.0; 4], vec![0.0; 5]]),
+            AudioOptions::default()
         ),
         Err(SendError::BadAudio(_))
     ));
@@ -282,7 +281,7 @@ fn audio_on_its_own_reaches_receivers_with_continuous_timecodes() {
         std::thread::spawn(move || {
             // 10 ms blocks, as an audio callback would deliver them, and no video at all.
             for k in 0..400 {
-                out.send_audio(block(k), None).unwrap();
+                out.send_audio(block(k), AudioOptions::default()).unwrap();
                 std::thread::sleep(Duration::from_millis(10));
             }
         })
@@ -358,7 +357,7 @@ fn metadata_goes_both_ways() {
 
 #[test]
 fn video_and_audio_timecodes_share_a_clock_across_pauses() {
-    use idn_open_protocol::api::AudioBlock;
+    use idn_open_protocol::api::{AudioBlock, AudioOptions};
     use idn_open_protocol::input::{Input, InputConfig, InputEvent};
     let publisher = Publisher::new(PublisherConfig {
         mdns: Some(false),
@@ -376,11 +375,8 @@ fn video_and_audio_timecodes_share_a_clock_across_pauses() {
         std::thread::spawn(move || {
             let start = Instant::now();
             for k in 0..800u64 {
-                let b = AudioBlock {
-                    sample_rate: 48_000,
-                    channels: vec![vec![0.1; 480]],
-                };
-                out.send_audio(b, None).unwrap();
+                let b = AudioBlock::new(48_000, vec![vec![0.1; 480]]);
+                out.send_audio(b, AudioOptions::default()).unwrap();
                 let due = start + Duration::from_millis(10 * (k + 1));
                 if let Some(d) = due.checked_duration_since(Instant::now()) {
                     std::thread::sleep(d);
@@ -495,10 +491,7 @@ fn attached_audio_starts_at_its_frames_timecode_and_own_timecodes_pass_through()
                     solid(64, 36, [n as u8, 0, 0, 255]),
                     AlphaMode::Opaque,
                 );
-                f.audio = Some(AudioBlock {
-                    sample_rate: 48_000,
-                    channels: vec![vec![n as f32 / 100.0; 1600]],
-                });
+                f.audio = Some(AudioBlock::new(48_000, vec![vec![n as f32 / 100.0; 1600]]));
                 // The second half on the caller's own timeline.
                 if n >= 45 {
                     f.timecode = Some(1_000_000_000 + n * 333_333);

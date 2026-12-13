@@ -13,7 +13,7 @@ use common::{dir, free_tcp, wait};
 use idn_node::link::client::{LinkClient, LinkConfig};
 use idn_site_manager::link::server::{Config, SidecarOptions, SiteManager};
 use idn_site_manager::link::tenants::{TenantOptions, Tenants};
-use idn_open_protocol::web::TrustedProxies;
+use idn_web::TrustedProxies;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -61,7 +61,9 @@ async fn proxy(l: tokio::net::TcpListener, to: u16) {
             }
             let text = String::from_utf8_lossy(&head).into_owned();
             let (first, rest) = text.split_once("\r\n")?;
-            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", to)).await.ok()?;
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", to))
+                .await
+                .ok()?;
             let head = format!("{first}\r\nX-Forwarded-For: {FORWARDED}\r\n{rest}");
             s.write_all(head.as_bytes()).await.ok()?;
             tokio::io::copy_bidirectional(&mut c, &mut s).await.ok()?;
@@ -209,9 +211,21 @@ fn tenants_are_routed_by_host_and_kept_apart() {
         api_key: k.into(),
         trust: TrustedProxies::default(),
     };
-    assert!(tenants.add("LocalHost", sm_b.clone(), opts("other")).is_err());
-    assert!(tenants.add("c.example", sm_a.clone(), opts("other")).is_err());
-    assert!(tenants.add("c.example:8080", sm_a.clone(), opts("other")).is_err());
+    assert!(
+        tenants
+            .add("LocalHost", sm_b.clone(), opts("other"))
+            .is_err()
+    );
+    assert!(
+        tenants
+            .add("c.example", sm_a.clone(), opts("other"))
+            .is_err()
+    );
+    assert!(
+        tenants
+            .add("c.example:8080", sm_a.clone(), opts("other"))
+            .is_err()
+    );
     assert_eq!(tenants.hosts(), vec![A.to_owned(), B.to_owned()]);
     let router = tenants.router();
     let l = rt
@@ -292,7 +306,12 @@ fn tenants_are_routed_by_host_and_kept_apart() {
     let wrong = node(&d, "a-at-b");
     std::thread::sleep(Duration::from_secs(5));
     assert!(!wrong.status().connected, "a machine of A's linked to B");
-    assert!(sm_b.machines().unwrap().iter().all(|m| m.fingerprint != fp_a));
+    assert!(
+        sm_b.machines()
+            .unwrap()
+            .iter()
+            .all(|m| m.fingerprint != fp_a)
+    );
     let right = node(&d, "a-at-a");
     wait("the copy at A", 20, || right.status().connected);
     assert!(!wrong.status().connected);
@@ -301,12 +320,17 @@ fn tenants_are_routed_by_host_and_kept_apart() {
 
     // B removed while serving: its host answers nothing, its machine's link closed and
     // not taken again.
-    let gone = rt.block_on(tenants.remove("LOCALHOST")).expect("B was there");
+    let gone = rt
+        .block_on(tenants.remove("LOCALHOST"))
+        .expect("B was there");
     assert_eq!(gone.data_dir(), sm_b.data_dir());
     assert_eq!(call(http, B, Some(KEY_B), "/api/machines").0, 404);
     wait("b offline", 10, || !nb.status().connected);
     std::thread::sleep(Duration::from_secs(3));
-    assert!(!nb.status().connected, "a removed tenant's machine linked again");
+    assert!(
+        !nb.status().connected,
+        "a removed tenant's machine linked again"
+    );
     // Another tenant at that host, added while serving: its own key, nothing of B's.
     let sm_c = start_sm(&rt, &d.join("c"), url(B));
     // (Not with A's key, nor with none.)

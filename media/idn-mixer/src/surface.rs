@@ -406,7 +406,7 @@ impl Surface {
                         // Written in the audit as the surface's (§M.25).
                         let audited = |action: &str, mut detail: Value, r: Result<(), String>| {
                             console.audit().record(
-                                &idn_open_protocol::web::Who::surface(),
+                                &idn_web::Who::surface(),
                                 action,
                                 &detail.take(),
                                 r.as_ref().err().map(String::as_str),

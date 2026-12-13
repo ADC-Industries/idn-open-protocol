@@ -109,6 +109,7 @@ impl Worker {
                 Some(s) => {
                     let (at, wall) = s.when(
                         vh.timestamp,
+                        vh.metadata.as_deref(),
                         Some((vh.frame_rate_n, vh.frame_rate_d)),
                         received,
                     );
@@ -160,7 +161,7 @@ impl Worker {
             && let Some(t) = &mut self.thin
         {
             t.arrived(vh.timecode);
-            if !t.keep() {
+            if !t.keep(vh.timecode) {
                 self.stat(|s| s.thinned += 1);
                 return;
             }
@@ -174,39 +175,14 @@ impl Worker {
         self.last_via = via;
         // A decoder bug on hostile or odd input costs this one frame, not the input: a
         // panic here used to end the worker thread for good.
-        let (precise, limits, half) = (
-            self.precise_now(),
-            self.cfg.max_picture,
-            self.half_size(&vh),
-        );
-        let coefs = self.as_coefficients(&vh);
+        let (mode, limits) = (self.shq_mode(&vh), self.cfg.max_picture);
         let (decoded, cpu) = crate::pool::metered(|| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if coefs {
-                    // (Legacy payloads: decoded as usual.)
-                    match shq::decode_coefficients(&vh.shq_params(), &f.payload, &limits) {
-                        Err(shq::DecodeError::Unsupported) => {
-                            shq::decode(&vh.shq_params(), &f.payload, &limits)
-                        }
-                        r => r.map(Picture::from_coefficients),
-                    }
-                } else if precise {
-                    shq::decode_precise(&vh.shq_params(), &f.payload, &limits)
-                } else if half {
-                    shq::decode_half(&vh.shq_params(), &f.payload, &limits)
-                } else {
-                    shq::decode(&vh.shq_params(), &f.payload, &limits)
-                }
+                decode_shq(&vh.shq_params(), &f.payload, &limits, mode)
             }))
         });
         let Ok(decoded) = decoded else {
-            self.stat(|s| s.video_errors += 1);
-            return self.emit(InputEvent::Error(format!(
-                "video {} {}x{}: decoder failed (internal error), frame skipped",
-                String::from_utf8_lossy(&vh.fourcc),
-                vh.width,
-                vh.height
-            )));
+            return self.decode_failed(&vh, None, f.payload.len(), f.payload.first().copied());
         };
         match decoded {
             Ok(picture) => {
@@ -221,18 +197,46 @@ impl Worker {
             }
             Err(e) => {
                 self.reference = None;
-                self.stat(|s| s.video_errors += 1);
-                self.emit(InputEvent::Error(format!(
-                    "video {} {}x{} field {}: decode error {e} ({} bytes, B0 {:?})",
-                    String::from_utf8_lossy(&vh.fourcc),
-                    vh.width,
-                    vh.height,
-                    vh.field_id,
-                    f.payload.len(),
-                    f.payload.first()
-                )));
+                self.decode_failed(&vh, Some(e), f.payload.len(), f.payload.first().copied());
             }
         }
+    }
+
+    /// How this SpeedHQ picture is decoded: as coefficients, with fraction bits, at half
+    /// size, or as it is, the first that applies.
+    pub(super) fn shq_mode(&self, vh: &VideoHeader) -> ShqMode {
+        if self.as_coefficients(vh) {
+            ShqMode::Coefficients
+        } else if self.precise_now() {
+            ShqMode::Precise
+        } else if self.half_size(vh) {
+            ShqMode::Half
+        } else {
+            ShqMode::Plain
+        }
+    }
+
+    /// Counts a picture that didn't decode and says why: the decoder failed (`None`: a
+    /// panic, a bug) or the payload is bad (`bytes` long, its first byte `b0`).
+    pub(super) fn decode_failed(
+        &self,
+        vh: &VideoHeader,
+        e: Option<shq::DecodeError>,
+        bytes: usize,
+        b0: Option<u8>,
+    ) {
+        self.stat(|s| s.video_errors += 1);
+        let fourcc = String::from_utf8_lossy(&vh.fourcc);
+        self.emit(InputEvent::Error(match e {
+            None => format!(
+                "video {fourcc} {}x{}: decoder failed (internal error), frame skipped",
+                vh.width, vh.height
+            ),
+            Some(e) => format!(
+                "video {fourcc} {}x{} field {}: decode error {e} ({bytes} bytes, B0 {b0:?})",
+                vh.width, vh.height, vh.field_id
+            ),
+        }));
     }
 
     /// A region update (`regions/1`, §E.15.4): the changed rectangles are decoded and
@@ -397,12 +401,16 @@ impl Worker {
     ) {
         let meta = match &r {
             Ok(Ok(Some(p))) => match p.pts {
-                Some(pts) => {
-                    while self.codec_meta.front().is_some_and(|m| m.0 != pts) {
-                        self.codec_meta.pop_front();
-                    }
-                    self.codec_meta.pop_front()
-                }
+                // Only that access unit's header: a decoder that reorders pictures
+                // (B-frames) hands them over in another order than they were decoded, and
+                // the headers before it in the queue may still have pictures to come (they
+                // were all dropped, and with them one picture in three; bug run 2026-12).
+                // Headers whose pictures never come go with the queue's limit.
+                Some(pts) => self
+                    .codec_meta
+                    .iter()
+                    .position(|m| m.0 == pts)
+                    .and_then(|i| self.codec_meta.remove(i)),
                 None => self
                     .codec_meta
                     .pop_back()
@@ -411,7 +419,7 @@ impl Worker {
             _ => self.codec_meta.back().cloned(),
         };
         let Some((_, vh, via, received)) = meta else {
-            return; // a picture whose access unit is unknown (cannot happen)
+            return; // a picture whose access unit is unknown (its header aged out)
         };
         let (w, h) = (vh.width as usize, vh.height as usize);
         // On the GPU (§E.27): the planes have their sizes, no samples.
@@ -491,6 +499,9 @@ impl Worker {
             self.dec_n += 1;
         }
         self.last_via = via;
+        // What decoded it, as its decoder says (lab: a switcher's input said `cpu` while
+        // VA-API decoded it and the picture was downloaded).
+        self.next_decoder = self.decoder.as_ref().map_or("", |(_, d)| d.decoding());
         // On the GPU: handed over as it is, with no RGBA made from it.
         #[cfg(feature = "gpu")]
         if let Some(g) = on_gpu {
@@ -614,6 +625,8 @@ impl Worker {
         via: &'static str,
         received: Instant,
     ) {
+        // (Taken first: a picture not handed over leaves nothing for the next one.)
+        let decoder = std::mem::take(&mut self.next_decoder);
         // Without x_idn_color, the wrapper's high-precision bit is the only hint
         // (§3.3.1 bit 50): NDI sets it for 16-bit input.
         if self.color.is_none() && picture.high_precision {
@@ -649,6 +662,7 @@ impl Worker {
             via,
             received,
             decode_cpu: std::mem::take(&mut self.decode_cpu),
+            decoder,
             #[cfg(feature = "gpu")]
             gpu: self.next_gpu.take(),
             // (Set by sync when it schedules the picture.)
@@ -736,9 +750,7 @@ impl Worker {
         let (color, conv) = self.picture_color(&vh, vh.height as usize, None);
         let seq = self.ahead.seq;
         self.ahead.seq += 1;
-        let (precise, limits, alpha) = (self.precise_now(), self.cfg.max_picture, self.cfg.rgba);
-        let half = self.half_size(&vh);
-        let coefs = self.as_coefficients(&vh);
+        let (mode, limits, alpha) = (self.shq_mode(&vh), self.cfg.max_picture, self.cfg.rgba);
         let params = vh.shq_params();
         let mut buf = alpha.map(|_| self.spare_rgba());
         let (results, wake) = (self.ahead.results.0.clone(), self.tx.tx.clone());
@@ -747,23 +759,8 @@ impl Worker {
         self.ahead.run(Box::new(move || {
             let t = Instant::now();
             let (picture, cpu) = crate::pool::metered(|| {
-                std::panic::catch_unwind(|| {
-                    if coefs {
-                        match shq::decode_coefficients(&params, &payload, &limits) {
-                            Err(shq::DecodeError::Unsupported) => {
-                                shq::decode(&params, &payload, &limits)
-                            }
-                            r => r.map(Picture::from_coefficients),
-                        }
-                    } else if precise {
-                        shq::decode_precise(&params, &payload, &limits)
-                    } else if half {
-                        shq::decode_half(&params, &payload, &limits)
-                    } else {
-                        shq::decode(&params, &payload, &limits)
-                    }
-                })
-                .map_err(|_| ())
+                std::panic::catch_unwind(|| decode_shq(&params, &payload, &limits, mode))
+                    .map_err(|_| ())
             });
             let secs = t.elapsed().as_secs_f64(); // decoding alone, as for other pictures
             let rgba = match (&picture, alpha, buf.take()) {
@@ -797,6 +794,7 @@ impl Worker {
                 received,
                 bytes,
                 b0,
+                epoch: self.media_epoch.load(Ordering::Relaxed),
             },
         ));
     }
@@ -845,29 +843,16 @@ impl Worker {
     }
 
     pub(super) fn finish_ahead(&mut self, p: AheadPicture, d: AheadDone) {
+        // One of an ended session (still decoding as the route moved) isn't handed over:
+        // it set the never-back-in-time mark from the last sender's clock, and the next
+        // sender's pictures were dropped for up to 2 s (bug run 2026-12).
+        if p.epoch != self.media_epoch.load(Ordering::Relaxed) {
+            return;
+        }
         let vh = p.vh;
         match d.picture {
-            Err(()) => {
-                self.stat(|s| s.video_errors += 1);
-                self.emit(InputEvent::Error(format!(
-                    "video {} {}x{}: decoder failed (internal error), frame skipped",
-                    String::from_utf8_lossy(&vh.fourcc),
-                    vh.width,
-                    vh.height
-                )));
-            }
-            Ok(Err(e)) => {
-                self.stat(|s| s.video_errors += 1);
-                self.emit(InputEvent::Error(format!(
-                    "video {} {}x{} field {}: decode error {e} ({} bytes, B0 {:?})",
-                    String::from_utf8_lossy(&vh.fourcc),
-                    vh.width,
-                    vh.height,
-                    vh.field_id,
-                    p.bytes,
-                    p.b0
-                )));
-            }
+            Err(()) => self.decode_failed(&vh, None, p.bytes, p.b0),
+            Ok(Err(e)) => self.decode_failed(&vh, Some(e), p.bytes, p.b0),
             Ok(Ok(picture)) => {
                 self.dec_time += d.secs;
                 self.dec_n += 1;
@@ -887,5 +872,36 @@ impl Worker {
                 }
             }
         }
+    }
+}
+
+/// How a SpeedHQ picture is decoded (`Worker::shq_mode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShqMode {
+    /// As dequantised coefficients (`InputConfig::coefficients`).
+    Coefficients,
+    /// With fraction bits (§3.9.5).
+    Precise,
+    /// At half size (`InputConfig::max_size`).
+    Half,
+    Plain,
+}
+
+/// Decodes one SpeedHQ payload as `mode` says; a legacy payload asked for as
+/// coefficients is decoded as usual.
+pub(super) fn decode_shq(
+    params: &shq::VideoParams,
+    payload: &[u8],
+    limits: &shq::Limits,
+    mode: ShqMode,
+) -> Result<Picture, shq::DecodeError> {
+    match mode {
+        ShqMode::Coefficients => match shq::decode_coefficients(params, payload, limits) {
+            Err(shq::DecodeError::Unsupported) => shq::decode(params, payload, limits),
+            r => r.map(Picture::from_coefficients),
+        },
+        ShqMode::Precise => shq::decode_precise(params, payload, limits),
+        ShqMode::Half => shq::decode_half(params, payload, limits),
+        ShqMode::Plain => shq::decode(params, payload, limits),
     }
 }

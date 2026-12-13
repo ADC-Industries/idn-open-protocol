@@ -1,26 +1,44 @@
-//! The host wrapper that hands the hub's MQTT publishing to a thread of its own.
+//! The host wrapper that hands the hub's MQTT publishing and its audit records to a
+//! thread of its own.
 
 use super::*;
 
-/// The host, its MQTT publishing handed to a thread of its own: the hub publishes under
-/// its lock (presence as sessions come and go, talks' events), every talker's sound goes
-/// through that lock, and a retained message waits for the site broker's disk (bug review
-/// 3: a guest joining stalled every channel's sound for a disk sync).
+/// The host, its MQTT publishing and audit records handed to a thread of its own: the hub
+/// publishes under its lock (presence as sessions come and go, talks' events), every
+/// talker's sound goes through that lock, and a retained message waits for the site
+/// broker's disk (bug review 3: a guest joining stalled every channel's sound for a disk
+/// sync). An audit record waits for the site's database (Postgres: a round trip), and was
+/// written from Voice's own runtime, which carries everyone's sound.
 pub(super) struct QueuedHost {
     inner: Arc<dyn Host>,
     queue: Arc<Publishing>,
 }
 
-/// Retained topics' newest, the others in order, and whether the host is gone.
-type Waiting = (
-    BTreeMap<String, Value>,
-    std::collections::VecDeque<(String, Value)>,
-    bool,
-);
+/// What waits for the host.
+#[derive(Default)]
+struct Waiting {
+    /// Retained topics' newest.
+    kept: BTreeMap<String, Value>,
+    /// The other publications, in order.
+    others: std::collections::VecDeque<(String, Value)>,
+    /// Audit records, in order: who, the action, its detail.
+    audits: std::collections::VecDeque<(String, String, Value)>,
+    /// The host is gone.
+    stop: bool,
+}
+
+impl Waiting {
+    fn is_empty(&self) -> bool {
+        self.kept.is_empty() && self.others.is_empty() && self.audits.is_empty()
+    }
+}
+
+/// Audit records waiting at most; past it the oldest go, logged (a database gone for long).
+const AUDITS_MAX: usize = 10_000;
 
 /// What waits to be published: a retained topic's newest only (never dropped: a "left"
-/// lost to a full queue kept someone present on the broker; bug run 4), and up to 256
-/// others (events, messages; the oldest go first).
+/// lost to a full queue kept someone present on the broker; bug run 4), up to 256 others
+/// (events, messages; the oldest go first); and audit records, [`AUDITS_MAX`] at most.
 #[derive(Default)]
 struct Publishing {
     q: Mutex<Waiting>,
@@ -36,16 +54,23 @@ impl QueuedHost {
             .name("idn-voice-publish".into())
             .spawn(move || {
                 loop {
-                    let (kept, others) = {
+                    let (kept, others, audits) = {
                         let mut g = q.q.lock_ok();
-                        while g.0.is_empty() && g.1.is_empty() && !g.2 {
+                        while g.is_empty() && !g.stop {
                             g = q.ready.wait(g).unwrap_or_else(|e| e.into_inner());
                         }
-                        if g.2 && g.0.is_empty() && g.1.is_empty() {
+                        if g.stop && g.is_empty() {
                             return;
                         }
-                        (std::mem::take(&mut g.0), std::mem::take(&mut g.1))
+                        (
+                            std::mem::take(&mut g.kept),
+                            std::mem::take(&mut g.others),
+                            std::mem::take(&mut g.audits),
+                        )
                     };
+                    for (who, action, detail) in audits {
+                        host.audit(&who, &action, detail);
+                    }
                     for (topic, body) in kept {
                         host.publish(&topic, &body, true);
                     }
@@ -60,7 +85,7 @@ impl QueuedHost {
 
 impl Drop for QueuedHost {
     fn drop(&mut self) {
-        self.queue.q.lock_ok().2 = true;
+        self.queue.q.lock_ok().stop = true;
         self.queue.ready.notify_all();
     }
 }
@@ -81,7 +106,17 @@ impl Host for QueuedHost {
         self.inner.users()
     }
     fn audit(&self, who: &str, action: &str, detail: Value) {
-        self.inner.audit(who, action, detail)
+        let mut g = self.queue.q.lock_ok();
+        if g.audits.len() >= AUDITS_MAX
+            && let Some((w, a, _)) = g.audits.pop_front()
+        {
+            idn_open_protocol::log::log(&format!(
+                "voice: an audit record ({w}: {a}) dropped: {AUDITS_MAX} waiting"
+            ));
+        }
+        g.audits.push_back((who.to_owned(), action.to_owned(), detail));
+        drop(g);
+        self.queue.ready.notify_one();
     }
     fn trusted_proxy(&self, peer: std::net::IpAddr) -> bool {
         self.inner.trusted_proxy(peer)
@@ -101,12 +136,12 @@ impl Host for QueuedHost {
     fn publish(&self, topic: &str, body: &Value, retain: bool) {
         let mut g = self.queue.q.lock_ok();
         if retain {
-            g.0.insert(topic.to_owned(), body.clone());
+            g.kept.insert(topic.to_owned(), body.clone());
         } else {
-            if g.1.len() >= 256 {
-                g.1.pop_front();
+            if g.others.len() >= 256 {
+                g.others.pop_front();
             }
-            g.1.push_back((topic.to_owned(), body.clone()));
+            g.others.push_back((topic.to_owned(), body.clone()));
         }
         drop(g);
         self.queue.ready.notify_one();

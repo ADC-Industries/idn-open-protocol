@@ -37,6 +37,8 @@ pub mod ds;
 #[doc(hidden)]
 pub mod ds_server;
 #[doc(hidden)]
+pub mod engine;
+#[doc(hidden)]
 pub mod ifaces;
 mod monitor;
 pub use monitor::{Device, DeviceEvent, DeviceKind, Monitor};
@@ -47,7 +49,7 @@ pub use monitor::{Device, DeviceEvent, DeviceKind, Monitor};
 /// when dropped.
 ///
 /// ```no_run
-/// let server = idn_open_protocol::discovery::DiscoveryServer::start(5959, None)?;
+/// let server = idn_open_protocol::discovery::DiscoveryServer::start(5959)?;
 /// println!("discovery server on port {}", server.port());
 /// # Ok::<(), std::io::Error>(())
 /// ```
@@ -59,14 +61,15 @@ pub struct DiscoveryServer {
 
 impl DiscoveryServer {
     /// Starts serving on TCP `port` (5959 is the standard one; 0 picks a free port).
-    pub fn start(port: u16, authority: Option<crate::trust::Authority>) -> io::Result<Self> {
+    /// It has no site authority: trust connections are closed (devices fall back,
+    /// §E.10.3). With one: `idn_authority::Authority::discovery_server`.
+    pub fn start(port: u16) -> io::Result<Self> {
         let l = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))?;
         let port = l.local_addr()?.port();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let s = stop.clone();
         let thread = std::thread::spawn(move || {
-            let trust = authority.map_or(ds_server::Trust::None, ds_server::Trust::Authority);
-            let _ = ds_server::serve_with(l, trust, &s);
+            let _ = ds_server::serve_with(l, ds_server::Trust::None, &s);
         });
         Ok(DiscoveryServer {
             port,
@@ -112,7 +115,6 @@ mod tests;
 
 pub use browser::{Browser, BrowserConfig, SourceEvent, browse, find, service_types, shared};
 pub(crate) use browser::{Change, ChangeEvent, queue_change};
-pub(crate) use mdns::udp_socket;
 pub use mdns::{BrowseOptions, Cache, browse_until, hostname};
 
 use crate::control::{parse_element, unescape};
@@ -288,14 +290,21 @@ pub fn parse_listing(xml: &str, addr: Option<IpAddr>) -> Vec<Source> {
     out
 }
 
-/// Connects to a host's listing port and reads its source list (§5.2).
+/// Connects to a host's listing port and reads its source list (§5.2), all of it within
+/// `timeout` after connecting (a host sending a byte now and then held the caller for as
+/// long as it liked; bug run 2026-12).
 #[doc(hidden)]
 pub fn query_listing(addr: SocketAddr, timeout: Duration) -> io::Result<Vec<Source>> {
     let mut s = TcpStream::connect_timeout(&addr, timeout)?;
-    s.set_read_timeout(Some(timeout))?;
+    let deadline = std::time::Instant::now() + timeout;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        s.set_read_timeout(Some(left))?;
         let n = s.read(&mut chunk)?;
         if n == 0 {
             break;

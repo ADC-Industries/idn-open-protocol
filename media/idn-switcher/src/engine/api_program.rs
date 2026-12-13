@@ -4,6 +4,10 @@
 use super::*;
 use idn_common::sync::CondvarOk as _;
 
+/// How long turning the multiview's output off waits for the frame clock to let go of
+/// its copy (a picture being sent), so that the closing doesn't run on the frame clock.
+const MULTIVIEW_CLOSE_WAIT: Duration = Duration::from_secs(1);
+
 impl Switcher {
     /// Swaps program and preview at once (finishing a transition under way).
     pub fn cut(&self) -> Result<(), String> {
@@ -33,7 +37,7 @@ impl Switcher {
         })?;
         // A file clip plays from its start.
         if let Some(input) = clip {
-            let hook = self.shared.on_stinger.lock_ok().clone();
+            let hook = self.shared.media.on_stinger.lock_ok().clone();
             if let Some(f) = hook {
                 f(input);
             }
@@ -146,7 +150,7 @@ impl Switcher {
 
     /// A scene's layers (`None` if the input isn't a scene).
     pub fn scene(&self, id: u32) -> Option<Vec<crate::scene::Item>> {
-        self.shared.scenes.lock_ok().get(&id).cloned()
+        self.shared.layers.scenes.lock_ok().get(&id).cloned()
     }
 
     /// Replaces a scene's layers (§S.12), as a whole: bottom to top, at most
@@ -167,7 +171,7 @@ impl Switcher {
             ));
         }
         {
-            let globals = self.shared.globals.lock_ok();
+            let globals = self.shared.layers.globals.lock_ok();
             for it in items.iter_mut() {
                 if let Some(g) = it.global {
                     let def = globals.get(&g).ok_or(format!("no global layer {g}"))?;
@@ -185,17 +189,24 @@ impl Switcher {
                 }
             }
         }
-        let mut scenes = self.shared.scenes.lock_ok();
+        let mut scenes = self.shared.layers.scenes.lock_ok();
         crate::scene::assign_ids(scenes.get(&id).map_or(&[][..], |v| v), &mut items);
-        let mut trial = scenes.clone();
+        let mut trial = (**scenes).clone();
         trial.insert(id, items.clone());
         crate::scene::check_nesting(&trial)?;
-        // A layer gone (or its visibility set here) stops fading.
+        // A layer gone (or its visibility set here) stops fading: one kept fading the
+        // other way showed on, then popped (bug run 2026-12).
         self.shared
+            .layers
             .layer_fades
             .lock_ok()
-            .retain(|(s, l), _| *s != id || items.iter().any(|it| it.id == *l));
-        scenes.insert(id, items);
+            .retain(|(s, l), f| {
+                *s != id
+                    || items
+                        .iter()
+                        .any(|it| it.id == *l && f32::from(u8::from(it.visible)) == f.to)
+            });
+        *scenes = Arc::new(trial);
         drop(scenes);
         self.edit(|_| Ok(()))
     }
@@ -211,8 +222,8 @@ impl Switcher {
         muted: Option<bool>,
     ) -> Result<(), String> {
         {
-            let mut scenes = self.shared.scenes.lock_ok();
-            let items = scenes
+            let mut scenes = self.shared.layers.scenes.lock_ok();
+            let items = Arc::make_mut(&mut *scenes)
                 .get_mut(&id)
                 .ok_or(format!("input {id} is not a scene"))?;
             let k = layer.find(items).ok_or(match layer {
@@ -245,11 +256,12 @@ impl Switcher {
     /// fade): the visible captions turned on with the closed captions (one CC button).
     /// How many copies changed.
     pub fn global_layer_visible(&self, global: u32, on: bool) -> Result<usize, String> {
-        if !self.shared.globals.lock_ok().contains_key(&global) {
+        if !self.shared.layers.globals.lock_ok().contains_key(&global) {
             return Err(format!("no global layer {global}"));
         }
         let copies: Vec<(u32, u32)> = self
             .shared
+            .layers
             .scenes
             .lock_ok()
             .iter()
@@ -282,7 +294,13 @@ impl Switcher {
 
     /// The global layers' definitions (§S.5), in their order.
     pub fn global_layers(&self) -> Vec<crate::scene::Item> {
-        self.shared.globals.lock_ok().values().cloned().collect()
+        self.shared
+            .layers
+            .globals
+            .lock_ok()
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Defines a global layer (§S.5) — a logo, captions — or changes one: `def.id` 0 (or
@@ -313,22 +331,32 @@ impl Switcher {
                 crate::scene::MAX_LAYER_ID
             ));
         }
-        let mut globals = sh.globals.lock_ok();
+        let mut globals = sh.layers.globals.lock_ok();
         let new = def.id == 0 || !globals.contains_key(&def.id);
         if new && globals.len() >= MAX_GLOBAL_LAYERS {
             return Err(format!("at most {MAX_GLOBAL_LAYERS} global layers"));
         }
         if def.id == 0 {
-            def.id = sh.next_global.fetch_add(1, Ordering::Relaxed) as u32;
+            let next = sh.layers.next_global.fetch_add(1, Ordering::Relaxed);
+            // Past the highest id (one was given as it): the lowest free one, else this
+            // one could never be named again (bug run 2026-12).
+            def.id = if next <= u64::from(crate::scene::MAX_LAYER_ID) {
+                next as u32
+            } else {
+                (1..=crate::scene::MAX_LAYER_ID)
+                    .find(|i| !globals.contains_key(i))
+                    .unwrap_or(1)
+            };
         } else {
-            sh.next_global
+            sh.layers
+                .next_global
                 .fetch_max(u64::from(def.id) + 1, Ordering::Relaxed);
         }
         let id = def.id;
         globals.insert(id, def.clone());
         drop(globals);
-        let mut scenes = sh.scenes.lock_ok();
-        for items in scenes.values_mut() {
+        let mut scenes = sh.layers.scenes.lock_ok();
+        for items in Arc::make_mut(&mut *scenes).values_mut() {
             let mut has = false;
             for it in items.iter_mut().filter(|i| i.global == Some(id)) {
                 crate::scene::apply_global(it, &def);
@@ -354,12 +382,13 @@ impl Switcher {
     /// Removes a global layer (§S.5): its definition, and its copy from every scene.
     pub fn remove_global_layer(&self, id: u32) -> Result<(), String> {
         let sh = &self.shared;
-        sh.globals
+        sh.layers
+            .globals
             .lock_ok()
             .remove(&id)
             .ok_or(format!("no global layer {id}"))?;
-        let mut scenes = sh.scenes.lock_ok();
-        for items in scenes.values_mut() {
+        let mut scenes = sh.layers.scenes.lock_ok();
+        for items in Arc::make_mut(&mut *scenes).values_mut() {
             items.retain(|i| i.global != Some(id));
         }
         drop(scenes);
@@ -407,7 +436,7 @@ impl Switcher {
                 }
             }
         }
-        *self.shared.multiview_layout.lock_ok() = tiles;
+        *self.shared.mv.multiview_layout.lock_ok() = tiles;
         self.edit(|_| Ok(()))
     }
 
@@ -415,20 +444,37 @@ impl Switcher {
     /// run time; the API's multiview picture works either way.
     pub fn multiview_output(&self, on: bool) -> Result<(), String> {
         let sh = &self.shared;
-        let mut out = sh.multiview_out.lock_ok();
-        if on && out.is_none() {
+        let mut old = None;
+        if on && sh.mv.multiview_out.lock_ok().is_none() {
+            // Made (its network set-up) outside the lock, which the frame clock takes
+            // every frame; one made by a call at the same time is kept (bug run 2026-12).
             let o = Output::new(
-                &sh.publisher,
+                &sh.outs.publisher,
                 OutputConfig::new(&format!("{} (Multiview)", sh.cfg.name)),
             )
             .map_err(|e| format!("the multiview's output: {e}"))?;
             o.set_frame_rate(multiview_rate(sh.cfg.fps));
-            *out = Some(Arc::new(o));
+            let mut out = sh.mv.multiview_out.lock_ok();
+            if out.is_none() {
+                *out = Some(Arc::new(o));
+            } else {
+                old = Some(Arc::new(o));
+            }
         } else if !on {
-            // (Dropped here: withdrawn from the network.)
-            *out = None;
+            // Taken out under the lock and dropped (withdrawn from the network, its
+            // receivers told) after it: the frame clock takes the lock every frame, and
+            // the departures and the worker's join stalled it (bug run 2026-12).
+            old = sh.mv.multiview_out.lock_ok().take();
         }
-        drop(out);
+        if let Some(o) = &old {
+            // The frame clock holds a copy while it sends a picture: waited for, so that
+            // the last copy (and the closing) is this one, not the frame clock's.
+            let t = Instant::now();
+            while Arc::strong_count(o) > 1 && t.elapsed() < MULTIVIEW_CLOSE_WAIT {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        drop(old);
         self.edit(|_| Ok(()))
     }
 
@@ -436,7 +482,7 @@ impl Switcher {
     /// ([`SwitcherConfig::publish_program`]); it keeps running either way (recordings,
     /// streams, receivers already connected).
     pub fn publish_program(&self, on: bool) -> Result<(), String> {
-        self.shared.program_out.set_listed(on);
+        self.shared.outs.program_out.set_listed(on);
         self.edit(|_| Ok(()))
     }
 
@@ -451,6 +497,7 @@ impl Switcher {
     /// the last 5 s (§S.27), found on the network (mDNS or the Discovery Server).
     pub fn desks(&self) -> Vec<(String, bool)> {
         self.shared
+            .routing
             .desks
             .lock_ok()
             .iter()
@@ -458,8 +505,9 @@ impl Switcher {
             .collect()
     }
 
+    /// The program output (to attach streams and recordings, `idn-ffmpeg`'s gateway).
     pub fn program_output(&self) -> &Output {
-        &self.shared.program_out
+        &self.shared.outs.program_out
     }
 
     /// Every output, for screens and other local viewers (Wave 3, idn-display): what it
@@ -469,22 +517,22 @@ impl Switcher {
         let sh = &self.shared;
         let mut v = vec![(
             "program",
-            sh.program_out.name().to_owned(),
-            sh.program_out.port(),
+            sh.outs.program_out.name().to_owned(),
+            sh.outs.program_out.port(),
         )];
-        if let Some(o) = &sh.preview_out {
+        if let Some(o) = &sh.outs.preview_out {
             v.push(("preview", o.name().to_owned(), o.port()));
         }
-        if let Some(o) = sh.multiview_out.lock_ok().as_ref() {
+        if let Some(o) = sh.mv.multiview_out.lock_ok().as_ref() {
             v.push(("multiview", o.name().to_owned(), o.port()));
         }
-        for o in sh.mix_outs.lock_ok().values() {
+        for o in sh.outs.mix_outs.lock_ok().values() {
             v.push(("mix", o.name().to_owned(), o.port()));
         }
         v.push((
             "monitor",
-            sh.monitor_net.name().to_owned(),
-            sh.monitor_net.port(),
+            sh.monitor.monitor_net.name().to_owned(),
+            sh.monitor.monitor_net.port(),
         ));
         v
     }
@@ -492,7 +540,7 @@ impl Switcher {
     /// Waits until the version ([`version`](Self::version)) moves past `after` (or
     /// `timeout`): any change, the timers' seconds moving on included; the version then.
     pub fn wait_change(&self, after: u64, timeout: Duration) -> u64 {
-        let ticks = &self.shared.timer_ticks;
+        let ticks = &self.shared.titling.timer_ticks;
         let s = self.shared.state.lock_ok();
         // (A poisoned lock taken as it is, as everywhere: a panic elsewhere doesn't
         // take every long poll down with it; consistency round 2026-12-02.)
@@ -525,8 +573,8 @@ impl Switcher {
     }
 
     /// The compositor's chroma setting (§S.2a): `auto` (4:2:0 while every live video input
-    /// is 4:2:0), 4:2:2 always or 4:2:0 always (a chroma or colour key in use and an HDR
-    /// program still take 4:2:2); `graphics_422` makes a graphic, title or still on air
+    /// is 4:2:0), 4:2:2 always or 4:2:0 always (a chroma or colour key in use still takes
+    /// 4:2:2); `graphics_422` makes a graphic, title or still on air
     /// take 4:2:2 too; `hold_s` (0–60) is how long 4:2:0 must be wanted before it is
     /// taken. Changes only what is given.
     pub fn set_compositor_chroma(
@@ -555,6 +603,32 @@ impl Switcher {
         })
     }
 
+    /// What the frame clock follows: `own` keeps it on this machine's
+    /// own clock; else (`auto`) it follows the site's time while the machine's site clock
+    /// is usable. Taken up by the next frame, without a frame lost.
+    pub fn set_frame_clock(&self, own: bool) -> Result<(), String> {
+        self.shared.clock.own_clock.store(own, Ordering::Relaxed);
+        self.edit(|_| Ok(()))
+    }
+
+    /// The frame clock's setting ([`set_frame_clock`](Self::set_frame_clock)): `own`?
+    pub fn frame_clock_own(&self) -> bool {
+        self.shared.clock.own_clock.load(Ordering::Relaxed)
+    }
+
+    /// The frame synchroniser on or off (§S.2, frame synchroniser): on, an input on the
+    /// site clock at the program's rate whose pictures come at the frame clock's moments
+    /// has them held half a frame. Taken up by each such input's next picture.
+    pub fn set_frame_sync(&self, on: bool) -> Result<(), String> {
+        self.shared.clock.frame_sync.store(on, Ordering::Relaxed);
+        self.edit(|_| Ok(()))
+    }
+
+    /// The frame synchroniser's setting ([`set_frame_sync`](Self::set_frame_sync)).
+    pub fn frame_sync(&self) -> bool {
+        self.shared.clock.frame_sync.load(Ordering::Relaxed)
+    }
+
     /// The compositor's chroma setting as set (§S.2a), for saving.
     pub fn compositor_chroma(&self) -> crate::chroma::ChromaPrefs {
         self.shared.state.lock_ok().chroma
@@ -580,15 +654,15 @@ pub(super) fn layer_visible(
     on: bool,
     fade: Option<f32>,
 ) -> Result<(), String> {
-    let mut scenes = sh.scenes.lock_ok();
-    let items = scenes
+    let mut scenes = sh.layers.scenes.lock_ok();
+    let items = Arc::make_mut(&mut *scenes)
         .get_mut(&scene)
         .ok_or(format!("input {scene} is not a scene"))?;
     let it = items
         .iter_mut()
         .find(|i| i.id == layer && layer != 0)
         .ok_or(format!("the scene has no layer {layer}"))?;
-    let mut fades = sh.layer_fades.lock_ok();
+    let mut fades = sh.layers.layer_fades.lock_ok();
     let now = Instant::now();
     let level = match fades.get(&(scene, layer)).map(|f| f.level(now)) {
         Some((l, true)) => l,
@@ -621,7 +695,7 @@ pub(super) fn layer_visible(
 
 /// Recalls snapshot `snapshot` on desk `desk` over the switcher's connection to it.
 pub(super) fn send_desk_snapshot(sh: &Shared, desk: &str, snapshot: &str) -> Result<(), String> {
-    let desks = sh.desks.lock_ok();
+    let desks = sh.routing.desks.lock_ok();
     // Names as people type them: any case, as receivers take sources.
     let (input, at) = desks
         .get(desk)

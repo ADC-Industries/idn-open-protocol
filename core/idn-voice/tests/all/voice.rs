@@ -620,6 +620,31 @@ async fn a_password_change_ends_logins_and_sessions() {
     assert_eq!(bye["why"], "your password was changed");
 }
 
+/// A login over HTTPS (here a proxy saying so) sets its cookie `Secure`, so the browser
+/// never sends it over plain HTTP to the same host; over plain HTTP it is set as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_over_https_sets_a_secure_cookie() {
+    let (addr, _v) = server().await;
+    for (https, extra) in [(false, ""), (true, "X-Forwarded-Proto: https\r\n")] {
+        let b = json!({"user": "ann", "password": "pw-ann"}).to_string();
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /voice/api/login HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-IDN-Voice: 1\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let set = text
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .unwrap_or_else(|| panic!("no cookie: {text}"));
+        assert_eq!(set.contains("; Secure"), https, "{set}");
+        assert!(set.contains("; HttpOnly"), "{set}");
+    }
+}
+
 /// Guests are held to the site's limits per address and in all; refused, the socket
 /// gets a `bye` saying why.
 #[tokio::test(flavor = "multi_thread")]
@@ -684,6 +709,68 @@ async fn calls_are_limited() {
     );
 }
 
+/// Sound on a session's stream is held to a rate, as its datagrams are: a flood is
+/// dropped and counted before the hub's lock, and listeners get no more than the rate.
+#[tokio::test(flavor = "multi_thread")]
+async fn stream_sound_is_limited() {
+    let (addr, v) = server().await;
+    let ann = login(addr, "ann").await;
+    let bob = login(addr, "bob").await;
+    let dan = login(addr, "dan").await;
+    let crew = make_channel(
+        addr,
+        &ann,
+        json!({"name": "Crew", "kind": "walkie", "access": "open"}),
+    )
+    .await;
+    let mut b = Client::connect(addr, &bob, "").await;
+    let mut d = Client::connect(addr, &dan, "").await;
+    for c in [&mut b, &mut d] {
+        c.send(json!({"t": "join", "channel": crew})).await;
+        c.wait("joined").await;
+    }
+    b.send(json!({"t": "talk", "on": true, "channel": crew}))
+        .await;
+    while b.wait("talking").await["on"] != true {}
+    let sent = 3 * idn_voice::hub::MAX_STREAM_SOUND_PER_S as usize;
+    let start = std::time::Instant::now();
+    for i in 0..sent {
+        b.talk_frame(&[0xF8, i as u8]).await;
+    }
+    let seconds = start.elapsed().as_secs() as usize + 1;
+    // Everything sent is read (a ping's answer comes after the last frame).
+    b.send(json!({"t": "ping"})).await;
+    b.wait("pong").await;
+    let dropped = v.hub.status()["stream_sound_dropped"].as_u64().unwrap() as usize;
+    let taken = sent - dropped;
+    assert!(dropped > 0, "nothing dropped of {sent}");
+    assert!(
+        taken <= seconds * idn_voice::hub::MAX_STREAM_SOUND_PER_S as usize,
+        "{taken} taken in {seconds} s"
+    );
+    d.frames(taken).await;
+}
+
+/// A direct message goes only to someone the site knows: a site user, a handset's key.
+/// Any other name (once kept under a key of its own, however long) is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_go_only_to_people_the_site_knows() {
+    let (addr, _v) = server().await;
+    let bob = login(addr, "bob").await;
+    let mut b = Client::connect(addr, &bob, "").await;
+    for to in [
+        "zed".to_owned(),
+        "x".repeat(5000),
+        "handset:none".to_owned(),
+    ] {
+        b.send(json!({"t": "message", "user": to, "text": "hello"}))
+            .await;
+        let e = b.wait("error").await;
+        assert_eq!(e["what"], "message", "{e}");
+        assert_eq!(e["error"], "no such person", "{e}");
+    }
+}
+
 /// A dispatcher's all-call holds a half-duplex channel's floor; when an administrator
 /// takes their talk right there away, the floor goes with it (it was kept; wide run
 /// 2026-12-03).
@@ -726,6 +813,151 @@ async fn an_all_call_lets_a_floor_go_with_the_talk_right() {
     d.send(json!({"t": "talk", "on": true, "channel": id}))
         .await;
     while d.wait("talking").await["on"] != true {}
+}
+
+/// Whether a `talkers` message lists `who`.
+fn names(t: &Value, who: &str) -> bool {
+    t["talkers"]
+        .as_array()
+        .is_some_and(|l| l.iter().any(|x| x["name"] == who))
+}
+
+/// An all-caller who leaves a channel while talking is no longer its talker: its members
+/// are told at once (they kept showing the all-caller talking; bug run 2026-12).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_all_caller_leaving_a_channel_is_no_longer_its_talker() {
+    let (addr, _v) = server().await;
+    let ann = login(addr, "ann").await;
+    let bob = login(addr, "bob").await;
+    let mut ids = Vec::new();
+    for name in ["Crew", "Gate"] {
+        let body = json!({"name": name, "kind": "walkie", "access": "open"});
+        ids.push(make_channel(addr, &ann, body).await);
+    }
+    let (crew, gate) = (ids[0], ids[1]);
+    let mut a = Client::connect(addr, &ann, "").await;
+    let mut b = Client::connect(addr, &bob, "").await;
+    for ch in [crew, gate] {
+        a.send(json!({"t": "join", "channel": ch})).await;
+        a.wait("joined").await;
+    }
+    b.send(json!({"t": "join", "channel": gate})).await;
+    b.wait("joined").await;
+    a.send(json!({"t": "talk", "on": true, "all": true})).await;
+    while a.wait("talking").await["on"] != true {}
+    loop {
+        let t = b.wait("talkers").await;
+        if t["channel"].as_u64() == Some(gate) && names(&t, "ann") {
+            break;
+        }
+    }
+    a.send(json!({"t": "leave", "channel": gate})).await;
+    a.wait("left").await;
+    loop {
+        let t = b.wait("talkers").await;
+        if t["channel"].as_u64() == Some(gate) && !names(&t, "ann") {
+            break;
+        }
+    }
+}
+
+/// An all-caller who leaves a recorded channel while talking: that channel's recording
+/// ends there, the others go on (it kept getting the talk's frames; bug run 2026-12).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_all_callers_recording_of_a_channel_left_ends_there() {
+    let (addr, v) = server().await;
+    let ann = login(addr, "ann").await;
+    let mut ids = Vec::new();
+    for name in ["Crew", "Gate"] {
+        let body = json!({"name": name, "kind": "walkie", "access": "open", "record": true});
+        ids.push(make_channel(addr, &ann, body).await);
+    }
+    let (crew, gate) = (ids[0], ids[1]);
+    let mut a = Client::connect(addr, &ann, "").await;
+    for ch in [crew, gate] {
+        a.send(json!({"t": "join", "channel": ch})).await;
+        a.wait("joined").await;
+    }
+    a.send(json!({"t": "talk", "on": true, "all": true})).await;
+    while a.wait("talking").await["on"] != true {}
+    for i in 0..2u8 {
+        a.talk_frame(&[0xF8, i]).await;
+    }
+    a.send(json!({"t": "leave", "channel": gate})).await;
+    a.wait("left").await;
+    for i in 2..5u8 {
+        a.talk_frame(&[0xF8, i]).await;
+    }
+    a.send(json!({"t": "talk", "on": false})).await;
+    while a.wait("talking").await["on"] != false {}
+    // (Indexed once their files are written.)
+    let frames_in = |ch: u64| -> Option<u32> {
+        let list = v.hub.store.transmissions_since(0, 100, |_| true).unwrap();
+        list.iter()
+            .find(|t| t.from == "ann" && t.channel == Some(ch as u32))
+            .map(|t| t.frames)
+    };
+    let end = tokio::time::Instant::now() + Duration::from_secs(5);
+    while (frames_in(crew).is_none() || frames_in(gate).is_none())
+        && tokio::time::Instant::now() < end
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(frames_in(gate), Some(2), "Gate's recording");
+    assert_eq!(frames_in(crew), Some(5), "Crew's recording");
+}
+
+/// An all-call doesn't reach a channel the dispatcher joins during it (it has neither
+/// that channel's floor nor its recording nor its talker list); the next all-call does
+/// (bug run 2026-12).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_all_call_does_not_reach_a_channel_joined_during_it() {
+    let (addr, _v) = server().await;
+    let ann = login(addr, "ann").await;
+    let dan = login(addr, "dan").await;
+    let mut ids = Vec::new();
+    for name in ["Crew", "Gate"] {
+        let body = json!({"name": name, "kind": "walkie", "access": "open"});
+        ids.push(make_channel(addr, &ann, body).await);
+    }
+    let (crew, gate) = (ids[0], ids[1]);
+    let mut a = Client::connect(addr, &ann, "").await;
+    let mut d = Client::connect(addr, &dan, "").await;
+    a.send(json!({"t": "join", "channel": crew})).await;
+    a.wait("joined").await;
+    d.send(json!({"t": "join", "channel": gate})).await;
+    d.wait("joined").await;
+    a.send(json!({"t": "talk", "on": true, "all": true})).await;
+    while a.wait("talking").await["on"] != true {}
+    a.send(json!({"t": "join", "channel": gate})).await;
+    a.wait("joined").await;
+    loop {
+        let t = a.wait("talkers").await;
+        if t["channel"].as_u64() == Some(gate) {
+            assert!(!names(&t, "ann"), "{t}");
+            break;
+        }
+    }
+    for i in 0..5u8 {
+        a.talk_frame(&[0xF8, i]).await;
+    }
+    // (Everything sent was handled: a ping's answer comes after the last frame.)
+    a.send(json!({"t": "ping"})).await;
+    a.wait("pong").await;
+    let end = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < end {
+        if let Some(m) = d.next(1).await {
+            d.held.push(m);
+        }
+    }
+    assert!(d.frames.is_empty(), "{} frames reached Gate", d.frames.len());
+    // The next all-call reaches it.
+    a.send(json!({"t": "talk", "on": false})).await;
+    while a.wait("talking").await["on"] != false {}
+    a.send(json!({"t": "talk", "on": true, "all": true})).await;
+    while a.wait("talking").await["on"] != true {}
+    a.talk_frame(&[0xF8, 9]).await;
+    d.frames(1).await;
 }
 
 /// Channel names with `/`, `+` or `#` (MQTT topic levels) are refused.
@@ -912,7 +1144,8 @@ async fn talkback_reaches_its_program_and_keeps_recordings_from_members() {
     a.wait("replay_end").await;
 }
 
-/// A host that knows one site token for Voice, until it is withdrawn.
+/// A host that knows one site token for Voice, and one key of the site's program, until
+/// they are withdrawn.
 #[derive(Default)]
 struct TokenHost {
     withdrawn: std::sync::atomic::AtomicBool,
@@ -920,7 +1153,18 @@ struct TokenHost {
 
 impl Host for TokenHost {
     fn session_user(&self, h: &axum::http::HeaderMap) -> Option<User> {
+        if self.is_program(h) {
+            return Some(User {
+                name: "api".into(),
+                roles: vec!["admin".into()],
+                admin: true,
+            });
+        }
         TestHost.session_user(h)
+    }
+    fn is_program(&self, h: &axum::http::HeaderMap) -> bool {
+        idn_web::bearer(h) == Some("program-key")
+            && !self.withdrawn.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn login(
         &self,
@@ -981,6 +1225,30 @@ async fn a_site_token_signs_in_until_withdrawn() {
     assert_eq!(bye["why"], "your sign-in token expired or was withdrawn");
 }
 
+/// The site program's key signs a WebSocket in; withdrawn (or changed), the session ends
+/// at the next check. (Code review 2026-12: it kept its administrator's rights until it
+/// disconnected.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_s_key_is_followed_until_withdrawn() {
+    let host = Arc::new(TokenHost::default());
+    let (addr, _v) = server_with(host.clone()).await;
+    let mut req = format!("ws://{addr}/voice/ws")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("Authorization", "Bearer program-key".parse().unwrap());
+    let mut p = Client::open(req).await;
+    assert_eq!(p.hello["me"]["name"], "api");
+    host.withdrawn
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    // (Sessions are followed every 5 s.)
+    let bye = within(&mut p, "bye", 12).await;
+    assert_eq!(
+        bye["why"],
+        "the site's key for programs changed or was withdrawn"
+    );
+}
+
 /// The latency mode: told in `hello` (frame size, the jitter start) and, changed, to
 /// the sessions on at once.
 #[tokio::test(flavor = "multi_thread")]
@@ -1024,4 +1292,29 @@ async fn the_latency_mode_is_told_to_clients() {
     )
     .await;
     assert_eq!(st, 400);
+}
+
+/// A channel's own jitter maximum below the site's start (or its own start above the
+/// site's maximum): clients are told a maximum no lower than the start (bug run 2026-12).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_s_jitter_maximum_is_never_below_its_start() {
+    let (addr, _v) = server().await;
+    let ann = login(addr, "ann").await;
+    for (name, own) in [
+        ("Low max", json!({"jitter_max_ms": 50})),
+        ("High start", json!({"jitter_start_ms": 5000})),
+    ] {
+        let mut body = json!({"name": name, "kind": "walkie", "access": "open"});
+        for (k, v) in own.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        make_channel(addr, &ann, body).await;
+    }
+    let a = Client::connect(addr, &ann, "").await;
+    let list = a.hello["channels"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    for c in list {
+        let (start, max) = (&c["jitter_start_ms"], &c["jitter_max_ms"]);
+        assert!(start.as_u64().unwrap() <= max.as_u64().unwrap(), "{c}");
+    }
 }

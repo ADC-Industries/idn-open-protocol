@@ -99,6 +99,8 @@ pub(super) fn watch_switcher_outputs(sh: &Arc<Shared>) {
         Ok(b) => b,
         Err(e) => {
             idn_open_protocol::log::log(&format!("mixer: switchers' outputs: {e}"));
+            // (Nothing to wait for: `update_routed` places routed channels.)
+            *sh.listed.lock_ok() = Some(Default::default());
             return;
         }
     };
@@ -124,20 +126,37 @@ pub(super) fn watch_switcher_outputs(sh: &Arc<Shared>) {
         let Some(rx) = sh.receiver.lock_ok().clone() else {
             continue;
         };
+        // (Its turn, from the routes read to the write: a panel's change made meanwhile
+        // was written over; see `switchers_turn`.)
+        let _turn = sh.switchers_turn.lock_ok();
         let routes = rx.routes();
         let now = unix_now();
         let mut saved = sh.switchers.lock_ok().clone();
         let before = saved.clone();
-        // Inputs a channel uses (its input, or its backup).
-        let used: Vec<usize> = {
+        // Inputs a channel uses (its input, or its backup); and those of channels on the
+        // desk now (placed, by a route once or by hand: not for a switcher's output).
+        let (used, on_desk): (Vec<usize>, Vec<u16>) = {
             let d = sh.desk.lock_ok();
-            d.settings()
-                .channels
-                .iter()
-                .enumerate()
-                .flat_map(|(i, c)| [c.source.unwrap_or(i + 1), c.input_b])
-                .filter(|&k| k > 0)
-                .collect()
+            let inputs_of = |i: usize, c: &crate::desk::Channel| {
+                [c.source.unwrap_or(i + 1), c.input_b]
+                    .into_iter()
+                    .filter(|&k| k > 0)
+            };
+            let chans = &d.settings().channels;
+            (
+                chans
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, c)| inputs_of(i, c))
+                    .collect(),
+                chans
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.shown == Some(true))
+                    .flat_map(|(i, c)| inputs_of(i, c))
+                    .map(|k| (k - 1) as u16)
+                    .collect(),
+            )
         };
         for name in &here {
             let k = saved.outputs.entry(name.clone()).or_insert(Known {
@@ -157,14 +176,41 @@ pub(super) fn watch_switcher_outputs(sh: &Arc<Shared>) {
                     .values()
                     .filter_map(|k| k.inputs)
                     .flatten()
+                    .chain(on_desk.iter().copied())
                     .collect();
-                match free_pair(&routes, rx.channels(), &taken) {
+                // It goes on no channel (§M.17): the channels on its two inputs, not
+                // yet placed, are parked before its routes are made; the user brings
+                // one on when wanted. (A channel's input is its own number unless
+                // patched, and a channel is placed the first time its input is routed:
+                // every switcher output went on two channels at 0 dB to main by
+                // itself, and with the switcher taking the desk's mix the sound went
+                // round, to +45 dBFS; lab round 2026-12.)
+                // (One routed to the desk already, its two sides, by routes kept from
+                // before: those are its inputs. It took a second pair; lab round
+                // 2026-12.)
+                let side = |n: u16| routes.iter().find(|r| r.tx == *name && r.tx_ch == n);
+                if let (Some(l), Some(r)) = (side(0), side(1)) {
+                    let k = saved.outputs.get_mut(name).expect("just added");
+                    k.inputs = Some([l.ch, r.ch]);
+                    continue;
+                }
+                let pair = free_pair(&routes, rx.channels(), &taken);
+                let parked = pair.map(|p| park_for(sh, p)).unwrap_or_default();
+                match pair {
                     Some(pair) => match send_routes(sh, &routes_for(rx.name(), name, pair, true)) {
                         Ok(()) => {
                             let k = saved.outputs.get_mut(name).expect("just added");
                             k.inputs = Some(pair);
                         }
-                        Err(e) => idn_open_protocol::log::log(&format!("mixer: {name}: {e}")),
+                        Err(e) => {
+                            unpark(sh, &parked);
+                            // Still new: tried again next round (bug run 2026-12: it was
+                            // left as if the user had taken it off, for good).
+                            if let Some(k) = saved.outputs.get_mut(name) {
+                                k.seen = 0;
+                            }
+                            idn_open_protocol::log::log(&format!("mixer: {name}: {e}"));
+                        }
                     },
                     None => idn_open_protocol::log::log(&format!(
                         "mixer: {name}: no two desk inputs free"
@@ -337,16 +383,63 @@ pub(super) fn talkers_of(xml: &str) -> Option<Vec<String>> {
 
 /// A transmitter's metadata: its talkers, when it names them, kept (and kept from being
 /// forgotten: each element counts, changed or not).
-pub(super) fn note_talkers(
-    talkers: &Mutex<super::Talkers>,
-    tx: &str,
-    xml: &str,
-) {
+pub(super) fn note_talkers(talkers: &Mutex<super::Talkers>, tx: &str, xml: &str) {
     if let Some(names) = talkers_of(xml) {
         talkers
             .lock_ok()
             .insert(tx.to_owned(), (names, Instant::now()));
     }
+}
+
+/// The channels on desk inputs `pair` (from 0; their input or their backup) that are
+/// not yet placed: parked, as by the user. Gives which (from 0).
+fn park_for(sh: &Shared, pair: [u16; 2]) -> Vec<usize> {
+    let mut parked = Vec::new();
+    let _ = change_settings(sh, false, |s| {
+        parked = to_park(
+            &s.channels
+                .iter()
+                .map(|c| (c.source, c.input_b, c.shown))
+                .collect::<Vec<_>>(),
+            pair,
+        );
+        for &i in &parked {
+            s.channels[i].shown = Some(false);
+        }
+        Ok(())
+    });
+    parked
+}
+
+/// [`park_for`]'s channels: of `(input patch, backup input, shown)` each, those not yet
+/// placed whose input or backup is one of `pair` (desk inputs from 0).
+fn to_park(channels: &[(Option<usize>, usize, Option<bool>)], pair: [u16; 2]) -> Vec<usize> {
+    channels
+        .iter()
+        .enumerate()
+        .filter(|(i, (source, b, shown))| {
+            shown.is_none()
+                && [source.unwrap_or(i + 1), *b]
+                    .iter()
+                    .any(|&k| k > 0 && pair.contains(&((k - 1) as u16)))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// [`park_for`] undone (the routes weren't made): those channels wait again, unplaced.
+fn unpark(sh: &Shared, parked: &[usize]) {
+    if parked.is_empty() {
+        return;
+    }
+    let _ = change_settings(sh, false, |s| {
+        for &i in parked {
+            if let Some(c) = s.channels.get_mut(i).filter(|c| c.shown == Some(false)) {
+                c.shown = None;
+            }
+        }
+        Ok(())
+    });
 }
 
 /// Tells the desk which of its inputs something is routed to (the routing matrix's
@@ -368,7 +461,7 @@ pub(super) fn update_routed(sh: &Shared) {
     let given: Option<Vec<idn_open_protocol::node::routing::Route>> = None;
     let have_routing = rx.is_some() || given.is_some() || card.is_some() || net.is_some();
     let routes = given
-        .or_else(|| rx.map(|rx| rx.routes()))
+        .or_else(|| rx.as_ref().map(|rx| rx.routes()))
         .unwrap_or_default();
     let mut names = vec![String::new(); inputs];
     // Each input's source, typed (§M.28.3): filled beside its name.
@@ -382,6 +475,12 @@ pub(super) fn update_routed(sh: &Shared) {
     let subs = net.map(|_| ring_subscriptions(sh)).unwrap_or_default();
     let mut live = vec![false; inputs];
     let switchers = sh.switchers.lock_ok().outputs.clone();
+    // The inputs a switcher's output is routed to (one known, or on the network now).
+    let mut from_switcher = vec![false; inputs];
+    let switchers_here = sh.switchers_here.lock_ok().clone();
+    // Over the Node, until the network's sources have been listed once: which routes
+    // are from a switcher isn't known yet, and none is placed.
+    let unlisted = rx.is_some() && sh.listed.lock_ok().is_none();
     // Who is talking on each transmitter that says (`<idn_talkers>`, §M.28.3).
     let talkers: BTreeMap<String, Vec<String>> = {
         let mut t = sh.talkers.lock_ok();
@@ -399,6 +498,8 @@ pub(super) fn update_routed(sh: &Shared) {
                 continue;
             }
             routed[k] = true;
+            from_switcher[k] =
+                unlisted || switchers.contains_key(&r.tx) || switchers_here.contains(&r.tx);
             // Sound arrives: its transmitter was heard within the last 200 ms.
             live[k] = heard
                 .get(&r.tx)
@@ -507,8 +608,54 @@ pub(super) fn update_routed(sh: &Shared) {
     // on the desk for good: a route taken away later never parks it, only the user does.
     // (Placed once at the desk's start, every channel without a route then parked for
     // good, so routing one later never brought it on.)
+    //
+    // A switcher's output goes on no channel by itself (§M.17), a route kept from
+    // before as one the desk makes: the channels on its inputs, not yet placed, are
+    // parked instead, as by the user, who brings one on when wanted. (A desk started
+    // anew with the Node's routes kept: its channels went on at 0 dB to main, and with
+    // the switcher taking the desk's mix the sound went round, to +45 dBFS; lab round
+    // 2026-12.) Until the network's sources are listed, they wait.
+    let park: Vec<usize> = if unlisted {
+        Vec::new()
+    } else {
+        let pairs: Vec<(Option<usize>, usize, Option<bool>)> = d
+            .settings()
+            .channels
+            .iter()
+            .map(|c| (c.source, c.input_b, c.shown))
+            .collect();
+        from_switcher
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| **f)
+            .flat_map(|(k, _)| to_park(&pairs, [k as u16, k as u16]))
+            .collect()
+    };
     let active_now: Vec<bool> = (0..n).map(|i| d.active(i)).collect();
-    let place = to_place(d.settings().auto_park, &shown_before, &active_now);
+    let mut shown_now = shown_before.clone();
+    for (i, c) in d.settings().channels.iter().enumerate() {
+        // (Held back from placing: parked below, or waiting for the list.)
+        let inputs_of = [c.source.unwrap_or(i + 1), c.input_b];
+        let held = inputs_of
+            .iter()
+            .any(|&k| k > 0 && from_switcher.get(k - 1).copied().unwrap_or(false));
+        if held && shown_now[i].is_none() {
+            shown_now[i] = Some(false);
+        }
+    }
+    if !park.is_empty() {
+        drop(d);
+        let _ = change_settings(sh, false, |s| {
+            for &i in &park {
+                if let Some(c) = s.channels.get_mut(i).filter(|c| c.shown.is_none()) {
+                    c.shown = Some(false);
+                }
+            }
+            Ok(())
+        });
+        d = sh.desk.lock_ok();
+    }
+    let place = to_place(d.settings().auto_park, &shown_now, &active_now);
     if let Some(now) = place {
         // As every change: the desk let go while the settings are made.
         drop(d);
@@ -549,8 +696,6 @@ fn to_place(auto_park: bool, shown: &[Option<bool>], active: &[bool]) -> Option<
 /// about once a second while they change.
 pub(super) fn watch_plugins(sh: &Arc<Shared>) {
     let mut tick = 0u64;
-    let started = Instant::now();
-    let mut card_restart_said = false;
     let mut last_restart: Option<Instant> = None;
     // The wait before the next start of the plugin host, growing while it keeps stopping
     // (a plugin that crashes as it loads); back to the first once it runs for a minute.
@@ -573,7 +718,9 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>) {
         tick += 1;
         // A chain stuck for 10 s: set aside, the host started again without it (E2-3).
         if let Some(chain) = sh.plugins.stuck_too_long() {
-            sh.desk.lock_ok().set_plugins(None, BTreeMap::new());
+            // (The host let go of with the desk let go: its last drop stops its process.)
+            let old = sh.desk.lock_ok().set_plugins(None, BTreeMap::new());
+            drop(old);
             idn_open_protocol::log::log(&format!(
                 "mixer: {} stopped answering for 10 s: set aside, the plugin host started again",
                 crate::plugins::strip_name(chain)
@@ -583,19 +730,18 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>) {
             continue;
         }
         if sh.plugins.stopped() {
-            sh.desk.lock_ok().set_plugins(None, BTreeMap::new());
+            let old = sh.desk.lock_ok().set_plugins(None, BTreeMap::new());
+            drop(old);
             // Not more than once in 5 s, then 10, 20 … up to a minute (a plugin that
-            // crashes as it loads).
-            if last_restart.is_some_and(|t| t.elapsed() < restart_wait) {
-                continue;
+            // crashes as it loads). The rest of the round runs meanwhile: routing, saving,
+            // the failure watch (bug run 2026-12: all waited out the wait).
+            if !last_restart.is_some_and(|t| t.elapsed() < restart_wait) {
+                idn_open_protocol::log::log("mixer: the plugin host stopped; starting it again");
+                last_restart = Some(Instant::now());
+                restart_wait = restarts.next();
+                sync_plugins(sh, false);
             }
-            idn_open_protocol::log::log("mixer: the plugin host stopped; starting it again");
-            last_restart = Some(Instant::now());
-            restart_wait = restarts.next();
-            sync_plugins(sh, false);
-            continue;
-        }
-        if restarts.current().is_some()
+        } else if restarts.current().is_some()
             && last_restart.is_some_and(|t| t.elapsed() >= Duration::from_secs(60))
         {
             restarts.reset();
@@ -606,42 +752,7 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>) {
             store_states(sh, false);
             save_desk(sh, &mut saved);
             rate_moved(sh, &mut saved, &mut rate_said);
-            // The output card ended for good (its driver invalidated the stream, or it took
-            // no sound for 10 s): the desk started again (its clock and outputs are the
-            // card's), when the Node runs it, after its first minute, and not again within
-            // 10 minutes of the last such start (kept across starts: a card that ends at
-            // every start was a restart a minute; bug run 2026-11-25). Run by hand: said.
-            let card_ended = sh
-                .cards_status
-                .lock_ok()
-                .as_ref()
-                .is_some_and(|c| c.lock_ok()["output"]["ended"] == true);
-            if card_ended && started.elapsed() >= Duration::from_secs(60) && !card_restart_said {
-                let mark = sh.cfg.state_dir.as_ref().map(|d| d.join("card-restart"));
-                let recent = mark
-                    .as_ref()
-                    .and_then(|m| std::fs::metadata(m).ok()?.modified().ok())
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|e| e < Duration::from_secs(600));
-                if !idn_common::switches::on("IDN_SUPERVISED") {
-                    idn_open_protocol::log::log(
-                        "mixer: the output sound card's stream ended: start the desk again to open it anew",
-                    );
-                    card_restart_said = true;
-                } else if recent {
-                    idn_open_protocol::log::log(
-                        "mixer: the output sound card's stream ended again within 10 minutes: not starting again (restart the desk to open it anew)",
-                    );
-                    card_restart_said = true;
-                } else if !sh.restart_wanted.swap(true, Ordering::SeqCst) {
-                    if let Some(m) = &mark {
-                        let _ = std::fs::write(m, b"");
-                    }
-                    idn_open_protocol::log::log(
-                        "mixer: the output sound card's stream ended: starting again to open it anew",
-                    );
-                }
-            }
+            // (A lost output card is opened again in place, as the input is: card.rs.)
             // `restart` (§M.28): saved, then started again at once by the supervisor (a
             // recording started since: once it ends).
             if sh.restart_wanted.load(Ordering::SeqCst) {
@@ -799,6 +910,10 @@ pub(super) fn save_switchers(sh: &Shared) {
     let Some(dir) = &sh.cfg.state_dir else {
         return;
     };
+    // One writer at a time, the list read inside it, as `save_desk` (bug run 2026-12: a
+    // list read before another's save could be written after it).
+    static SAVING: Mutex<()> = Mutex::new(());
+    let _one = SAVING.lock_ok();
     let body = serde_json::to_vec_pretty(&*sh.switchers.lock_ok()).unwrap_or_default();
     // (Whole or not at all: a cut-off file lost every switcher.)
     let _ = std::fs::create_dir_all(dir)
@@ -825,14 +940,16 @@ pub(super) fn sync_plugins(sh: &Shared, recall: bool) {
     let _turn = sh.syncing.lock_ok();
     let s = sh.desk.lock_ok().settings_arc();
     let (io, chains) = sh.plugins.apply(&s, recall);
-    sh.desk.lock_ok().set_plugins(io, chains);
+    // (The host before dropped with the desk let go: its last drop stops its process.)
+    let old = sh.desk.lock_ok().set_plugins(io, chains);
+    drop(old);
 }
 
 /// Changes the desk's settings: `f` on a copy, normalised, then swapped in. Only the swap
 /// holds the desk, which the clock thread takes every block; the clone, the change, the
-/// normalising and freeing the old settings (plugin states in them: hundreds of kB) are
-/// done with it let go. Changes take turns on `editing`, so none is
-/// lost to another made at the same time.
+/// normalising and freeing the old settings are done with it let go. (The plugins' saved
+/// states, hundreds of kB, are shared between the copies, not copied: code review.)
+/// Changes take turns on `editing`, so none is lost to another made at the same time.
 pub(super) fn change_settings(
     sh: &Shared,
     slow: bool,
@@ -847,19 +964,51 @@ pub(super) fn change_settings(
     f(&mut s)?;
     let s = s.normalised(n, outputs);
     let iem_meter_hz = s.iem_meter_hz;
-    // The suppressors it turns on made first, the desk let go (K6-4).
-    let need = sh.desk.lock_ok().denoisers_needed(&s);
-    let rate = crate::desk::rate_hz();
-    let made = need
-        .into_iter()
-        .map(|i| (i, idn_dsp::denoise::RateDenoiser::new(rate)))
-        .collect();
+    // The suppressors it turns on made first, the desk let go (K6-4); the effect units of
+    // a new kind, the output patch and the IEM lanes too. What they replace is
+    // freed below, the desk let go.
+    let (nr, fx) = {
+        let d = sh.desk.lock_ok();
+        (d.denoisers_needed(&s), d.fx_needed(&s))
+    };
+    let made = crate::desk::Prepared::make(&s, outputs, nr, fx);
     let old = sh.desk.lock_ok().set_normalised_with(s, slow, made);
     // Mirrored in this edit's turn: two edits racing can't leave it the older one's.
     sh.iem_meter_hz.store(iem_meter_hz, Ordering::Relaxed);
     drop(old);
     drop(now);
     Ok(())
+}
+
+/// How late the clock's blocks start, the worst over the last 10 s (µs), in atomics: the
+/// clock thread writes it and the status reads it with no lock between them (code review).
+#[derive(Default)]
+pub(super) struct WorstLate {
+    /// The worst over the 10 s just ended, and over the 10 s running.
+    ended: AtomicU64,
+    running: AtomicU64,
+}
+
+impl WorstLate {
+    /// A block that started `late_us` late; `new_window`: the 10 s running ended before
+    /// it (the worst so far becomes the one just ended).
+    pub(super) fn note(&self, late_us: u64, new_window: bool) {
+        if new_window {
+            // (The ended one first: a reader in between sees the old worst twice, never
+            // none.)
+            self.ended
+                .store(self.running.load(Ordering::Relaxed), Ordering::Relaxed);
+            self.running.store(0, Ordering::Relaxed);
+        }
+        self.running.fetch_max(late_us, Ordering::Relaxed);
+    }
+
+    /// The worst over the last 10 to 20 s, µs.
+    pub(super) fn worst(&self) -> u64 {
+        self.ended
+            .load(Ordering::Relaxed)
+            .max(self.running.load(Ordering::Relaxed))
+    }
 }
 
 /// The 2 ms clock: take a block from the inputs, run the desk, send the buses.
@@ -887,6 +1036,17 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
     let mut clock_device: Option<String> = None;
     let (base, base_mono) = (Instant::now(), idn_open_protocol::ptp::mono_ns());
     let mut k: u64 = 0;
+    // What it follows and the network-audio device's state, waiting to be handed to the
+    // status: put there with `try_lock` each block until taken, so this thread never
+    // waits on a lock a status reader holds (code review).
+    let (mut source_due, mut net_due) = (false, false);
+    // When the 10 s of the worst late start began (`WorstLate`).
+    let mut late_since = Instant::now();
+    // The desk inputs kept live during a soundcheck, as last read: read again with
+    // `try_lock` each block (held by a control thread, the copy before serves one block
+    // more; code review). Room for every input from the start: nothing allocated after.
+    let mut live: Vec<bool> = sh.live.lock_ok().clone();
+    live.reserve(sh.desk.lock_ok().io().0.max(n).saturating_sub(live.len()));
     // (Read once: a lookup in the environment every block or frame otherwise.)
     let crash_test = idn_common::switches::on("IDN_CLOCK_CRASH_TEST");
     // A network-audio device as the desk's sound card (R.33): its rings, block by block.
@@ -898,18 +1058,28 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
     let mut net_scratch = vec![0f32; bs];
     let mut planar = vec![vec![0f32; bs]; n];
     let mut out = vec![vec![0f32; bs]; outputs];
+    // The IEM flow's buffer, kept when its thread was too far behind to take a block: the
+    // next block's (it was freed here; bug run 2026-12).
+    let mut iem_kept: Option<Vec<Vec<f32>>> = None;
     // The outputs leave the clock thread: a block handed to the output thread, which feeds
-    // the sound card and sends to the network (allocating there), and hands back a block's
-    // buffers for the next. Nothing is allocated here per block (
-    // 67 allocations a block, and the card's resampler, on this thread).
+    // the sound card and sends to the network, and hands back buffers for a block. The
+    // block's buffers go on, shared, with the network sends (the desk's own output and
+    // every endpoint: none copies a channel), and come back to `pool` when the last
+    // receiver has sent them: the buffers handed back are those (shared sound buffers;
+    // a block was allocated anew and copied for each endpoint).
+    // Nothing is allocated here per block (67 allocations a block, and the card's
+    // resampler, on this thread).
     // Blocks in hand: 10 ms or more of them at the desk's rate (4 of 128 and 15 of 32 at 48 kHz;
     // bug run N4-4: 480 was 5 ms at 96 kHz), whatever the block.
     let depth = ((crate::desk::rate_hz() as usize / 100) / bs).max(4);
-    let (to_out, from_clock) = std::sync::mpsc::sync_channel::<Vec<Vec<f32>>>(2 * depth);
+    // (Each block with its stamp: the site time it was due, 100 ns.)
+    let (to_out, from_clock) = std::sync::mpsc::sync_channel::<(Vec<Vec<f32>>, i64)>(2 * depth);
     let (to_clock, spare) = std::sync::mpsc::sync_channel::<Vec<Vec<f32>>>(2 * depth);
     for _ in 0..depth {
         let _ = to_clock.try_send(vec![vec![0f32; bs]; outputs]);
     }
+    // (Room for the blocks in hand and those receivers still hold.)
+    let pool = idn_open_protocol::api::SamplePool::new(4 * depth * outputs.max(1));
     // Joined when the clock stops, so the desk's output (in `Shared`) goes before the
     // publisher when the console drops.
     let out_thread = {
@@ -917,18 +1087,27 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
         std::thread::Builder::new()
             .name("idn-mixer-out".into())
             .spawn(move || {
-                while let Ok(block) = from_clock.recv() {
+                while let Ok((block, stamp)) = from_clock.recv() {
                     if let Some(card) = sh.card_out.lock_ok().as_ref() {
                         card.push_all(rate_hz(), &block);
                     }
-                    let _ = to_clock.try_send(vec![vec![0f32; bs]; block.len()]);
-                    sh.endpoints.send(&block, rate_hz());
+                    let _ =
+                        to_clock.try_send((0..block.len()).map(|_| pool.take_silent(bs)).collect());
+                    let block: Vec<_> = block.into_iter().map(|c| pool.share(c)).collect();
+                    // Cut by the site clock: the clock marks say so (§C.3).
+                    let paced_by_site = sh.paced_by_site.load(Ordering::Relaxed);
+                    sh.endpoints.send(&block, rate_hz(), paced_by_site, stamp);
                     let _ = sh.out.send_audio(
-                        AudioBlock {
-                            sample_rate: rate_hz(),
-                            channels: block,
+                        AudioBlock::shared(rate_hz(), block),
+                        AudioOptions {
+                            paced_by_site,
+                            // The moment the block was due, not the moment this thread
+                            // got to send it: receivers playing by time measure against
+                            // it (lab round 2026-12: stamped at the send, the clock
+                            // thread's and this thread's late starts read as drift).
+                            timestamp: Some(stamp),
+                            ..AudioOptions::default()
                         },
-                        None,
                     );
                 }
             })
@@ -941,6 +1120,10 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
         // In 64 bits: `period * k as u32` wrapped after 2³² blocks (99 days), and the
         // clock then skipped ahead for ever, the desk silent.
         let due_mono = pacer.due(k);
+        // On site time: the inputs' lanes and the outputs' marks know (§C.3, §C.4).
+        let on_site = pacer.source() == idn_open_protocol::audio::pace::Source::Site;
+        sh.paced_by_site.store(on_site, Ordering::Relaxed);
+        input.set_site_paced(on_site);
         // Its time stepped (site time set forward or back): blocks skipped for it weren't
         // the desk falling behind.
         let stepped = pacer.stepped();
@@ -976,10 +1159,19 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
                 );
             }
             pacer.set_prefer(prefer);
-            *sh.clock_source.lock_ok() = (pacer.source_name(), pacer.ppm());
-            if let Some(n) = &net {
-                *sh.net_audio.lock_ok() = Some(n.snapshot());
-            }
+            source_due = true;
+            net_due = net.is_some();
+        }
+        if source_due && let Some(mut c) = sh.clock_source.try_lock_ok() {
+            *c = (pacer.source_name(), pacer.ppm());
+            source_due = false;
+        }
+        if net_due
+            && let Some(n) = &net
+            && let Some(mut g) = sh.net_audio.try_lock_ok()
+        {
+            *g = Some(n.snapshot());
+            net_due = false;
         }
         let now = Instant::now();
         if let Some(d) = due.checked_duration_since(now) {
@@ -1024,14 +1216,17 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
         }
         {
             let late = t0.saturating_duration_since(due).as_micros() as u64;
-            let mut l = sh.start_late.lock_ok();
-            if l.2.elapsed() >= Duration::from_secs(10) {
-                *l = (l.1, 0, t0);
+            let new_window = t0.saturating_duration_since(late_since) >= Duration::from_secs(10);
+            if new_window {
+                late_since = t0;
             }
-            l.1 = l.1.max(late);
+            sh.start_late.note(late, new_window);
         }
         // Summed straight into the channels' buffers (not interleaved to be split).
-        input.fill_planar(&mut planar);
+        // (Taken at the block's due moment, as the lanes by time count it; and sent
+        // stamped with it, below.)
+        input.fill_planar_at(&mut planar, due_mono);
+        let stamp = idn_open_protocol::api::timestamp_at(due_mono);
         // The network's block from the device's rings, onto its channels (and where this
         // block's outputs go, below).
         let net_tick = net.as_mut().and_then(|na| {
@@ -1046,16 +1241,20 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
         // Virtual soundcheck: the recording in place of its inputs (silent while paused),
         // but for the ones kept live.
         if let Some(sc) = sh.soundcheck.lock_ok().as_ref() {
-            let live = sh.live.lock_ok();
+            if let Some(l) = sh.live.try_lock_ok() {
+                live.clone_from(&l);
+            }
             let kept = |i: usize| live.get(i).copied().unwrap_or(false);
             match sc.next() {
                 Some(block) => {
-                    for (i, v) in block {
-                        if let Some(p) = planar.get_mut(i).filter(|_| !kept(i)) {
+                    for (i, v) in &block {
+                        if let Some(p) = planar.get_mut(*i).filter(|_| !kept(*i)) {
                             let k = p.len().min(v.len());
                             p[..k].copy_from_slice(&v[..k]);
                         }
                     }
+                    // (Freed by the soundcheck's reader, not here; code review.)
+                    sc.done(block);
                 }
                 None => {
                     for &i in &sc.inputs {
@@ -1066,21 +1265,33 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
                 }
             }
         }
+        // The plugin host's results for the last block waited for with the desk let go
+        // (code review): a control thread can take the desk meanwhile, and the block waits
+        // for the host alone, not for a control thread that waited for the host.
+        let ask = sh.desk.lock_ok().plugin_ask();
+        let fetched = ask.map(crate::desk::PluginAsk::wait);
         let mut d = sh.desk.lock_ok();
-        d.process(&planar, &mut out);
+        let fetched = fetched.map(|(f, host)| {
+            d.give_back(host);
+            f
+        });
+        d.process_fetched(&planar, &mut out, fetched);
         // The IEM flow (§M.26): the marked channels before their faders, to its thread
-        // (with a buffer it handed back: nothing allocated here once running).
+        // (with a buffer it handed back, made ready there for the flow's channels: nothing
+        // allocated here once running).
         if d.iem_len() > 0 {
-            let mut buf = sh.iem.spare.lock_ok().try_recv().unwrap_or_default();
+            let mut buf = match iem_kept.take() {
+                Some(b) => b,
+                None => sh.iem.spare.lock_ok().try_recv().unwrap_or_default(),
+            };
             let ids = d.iem_tap(&mut buf);
             drop(d);
-            if sh
-                .iem
-                .to_flow
-                .try_send(iem_link::Block { ids, audio: buf })
-                .is_err()
-            {
+            if let Err(e) = sh.iem.to_flow.try_send(iem_link::Block { ids, audio: buf }) {
                 sh.iem.dropped.fetch_add(1, Ordering::Relaxed);
+                // Its buffer kept for the next block, not freed here (bug run 2026-12).
+                use std::sync::mpsc::TrySendError;
+                let (TrySendError::Full(b) | TrySendError::Disconnected(b)) = e;
+                iem_kept = Some(b.audio);
             }
         } else {
             drop(d);
@@ -1098,7 +1309,7 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
             .try_recv()
             .unwrap_or_else(|_| vec![vec![0f32; bs]; out.len()]);
         let block = std::mem::replace(&mut out, next);
-        if to_out.try_send(block).is_err() {
+        if to_out.try_send((block, stamp)).is_err() {
             sh.out_dropped.fetch_add(1, Ordering::Relaxed);
         }
         let took = t0.elapsed();
@@ -1115,6 +1326,31 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
     drop(to_out);
     if let Some(t) = out_thread {
         let _ = t.join();
+    }
+}
+
+#[cfg(test)]
+mod late_tests {
+    use super::WorstLate;
+
+    /// The worst late start over the 10 s running and the 10 s before; the one before
+    /// that forgotten.
+    #[test]
+    fn the_worst_late_start_over_two_windows() {
+        let w = WorstLate::default();
+        assert_eq!(w.worst(), 0);
+        w.note(300, false);
+        w.note(100, false);
+        assert_eq!(w.worst(), 300);
+        // A new 10 s: the 300 still counts, as the window just ended.
+        w.note(50, true);
+        assert_eq!(w.worst(), 300);
+        w.note(80, false);
+        // Another: the 300 is gone, the 80 is the ended window's.
+        w.note(10, true);
+        assert_eq!(w.worst(), 80);
+        w.note(900, false);
+        assert_eq!(w.worst(), 900);
     }
 }
 
@@ -1142,6 +1378,27 @@ mod parking_tests {
         );
         // Automatic parking: routing decides every time; nothing placed.
         assert_eq!(to_place(true, &[None, None], &[true, true]), None);
+    }
+
+    /// A switcher's output brought in by itself goes on no channel (§M.17; lab round
+    /// 2026-12: it went on two, to main): the channels on its two inputs that are not
+    /// yet placed are parked; one on the desk already, or parked by the user, is left.
+    #[test]
+    fn channels_on_a_switchers_inputs_are_parked() {
+        use super::to_park;
+        // Eight channels on their own inputs, none placed: inputs 7–8 (from 0: 6, 7).
+        let fresh = vec![(None, 0, None); 8];
+        assert_eq!(to_park(&fresh, [6, 7]), [6, 7]);
+        // Channel 1 patched to input 8, channel 2's backup on input 7; channel 8 on the
+        // desk already; channel 7 patched away to input 3.
+        let mut some = fresh.clone();
+        some[0].0 = Some(8);
+        some[1].1 = 7;
+        some[7].2 = Some(true);
+        some[6].0 = Some(3);
+        assert_eq!(to_park(&some, [6, 7]), [0, 1]);
+        // No input (0): none.
+        assert_eq!(to_park(&[(Some(0), 0, None)], [0, 1]), Vec::<usize>::new());
     }
 }
 
@@ -1212,6 +1469,47 @@ mod source_tests {
             ring_subs_of(&v),
             vec![Some(("Stage Box Left".into(), "Mic 5".into())), None]
         );
+    }
+
+    /// A route kept from before, from a switcher's output to the desk: its channels are
+    /// parked, not placed (lab round 2026-12: a desk started anew with the Node's
+    /// routes kept put them on, and the sound went round); another source's go on, and
+    /// one the user brought on stays.
+    #[test]
+    fn channels_on_a_switchers_kept_routes_are_parked() {
+        let c = Console::start(ConsoleConfig {
+            name: "Kept routes test".into(),
+            channels: 4,
+            mdns: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        let sh = &c.shared;
+        let route = |ch: u16, tx: &str| idn_open_protocol::node::routing::Route {
+            ch,
+            tx: tx.into(),
+            tx_ch: 0,
+        };
+        sh.switchers_here.lock_ok().insert("HOST (SW)".into());
+        *sh.test_routes.lock_ok() = Some(vec![
+            route(0, "HOST (Stage box)"),
+            route(1, "HOST (SW)"),
+            route(2, "HOST (SW)"),
+        ]);
+        let _ = change_settings(sh, false, |s| {
+            s.channels[2].shown = Some(true);
+            Ok(())
+        });
+        update_routed(sh);
+        let shown = || -> Vec<Option<bool>> {
+            let d = sh.desk.lock_ok();
+            d.settings().channels.iter().map(|c| c.shown).collect()
+        };
+        assert_eq!(shown(), [Some(true), Some(false), Some(true), None]);
+        // The switcher gone from the network, the route still there: it stays parked.
+        sh.switchers_here.lock_ok().clear();
+        update_routed(sh);
+        assert_eq!(shown()[1], Some(false));
     }
 
     /// A Voice channel's talkers on the desk (§M.28.3), end to end from the router's

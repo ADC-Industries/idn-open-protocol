@@ -310,3 +310,353 @@ async fn expiry_forgets_only_sessions_still_gone() {
     assert!(!st.sessions.contains_key("gone"));
     assert!(st.sessions.contains_key("back"));
 }
+
+// ---- clients on an in-memory connection
+
+use rumqttc::mqttbytes::{self as m4, v4};
+use rumqttc::v5::mqttbytes::v5::{Connect, ConnectProperties, LastWill};
+use tokio::io::DuplexStream;
+
+/// A connection served by `b` as its loopback endpoint does: the client's end.
+fn open_conn(b: &Broker) -> DuplexStream {
+    let (io, server) = tokio::io::duplex(1 << 20);
+    let b = b.clone();
+    tokio::spawn(async move { b.serve_open(server, "test".into()).await });
+    io
+}
+
+async fn send(io: &mut DuplexStream, p: &Packet) {
+    let mut b = BytesMut::new();
+    p.write(&mut b, None).unwrap();
+    io.write_all(&b).await.unwrap();
+}
+
+/// The next MQTT 5 packet from the broker; `None`: it closed the connection.
+async fn next_packet(io: &mut DuplexStream, buf: &mut BytesMut) -> Option<Packet> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match Packet::read(buf, None) {
+                Ok(p) => return Some(p),
+                Err(mb::Error::InsufficientBytes(_)) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+            if io.read_buf(buf).await.unwrap_or(0) == 0 {
+                return None;
+            }
+        }
+    })
+    .await
+    .expect("nothing from the broker in 5 s")
+}
+
+/// As [`next_packet`], for a 3.1.1 client.
+async fn next_v311(io: &mut DuplexStream, buf: &mut BytesMut) -> Option<v4::Packet> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match v4::Packet::read(buf, 1 << 20) {
+                Ok(p) => return Some(p),
+                Err(m4::Error::InsufficientBytes(_)) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+            if io.read_buf(buf).await.unwrap_or(0) == 0 {
+                return None;
+            }
+        }
+    })
+    .await
+    .expect("nothing from the broker in 5 s")
+}
+
+/// An MQTT 5 client `id` connected (its session kept if there is one), CONNACK read.
+async fn connect5(
+    b: &Broker,
+    id: &str,
+    props: ConnectProperties,
+    will: Option<LastWill>,
+) -> (DuplexStream, BytesMut) {
+    let mut io = open_conn(b);
+    let c = Connect {
+        keep_alive: 30,
+        client_id: id.into(),
+        clean_start: false,
+        properties: Some(props),
+    };
+    send(&mut io, &Packet::Connect(c, will, None)).await;
+    let mut buf = BytesMut::new();
+    let ack = next_packet(&mut io, &mut buf).await;
+    assert!(
+        matches!(ack, Some(Packet::ConnAck(ref a)) if a.code == ConnectReturnCode::Success),
+        "{ack:?}"
+    );
+    (io, buf)
+}
+
+/// A connection's "too far behind" count takes in a message's topic and a share for the
+/// message itself, not its payload alone: empty messages with long topics added nothing.
+#[test]
+fn messages_with_no_payload_count_toward_too_far_behind() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let l = Live {
+        tx,
+        conn: 1,
+        queued: Arc::new(std::sync::atomic::AtomicUsize::new(MAX_BEHIND - 4096)),
+    };
+    let topic = "t/".repeat(512);
+    for _ in 0..10 {
+        l.deliver(Msg::new(&topic, Bytes::new(), 0, false));
+    }
+    let mut behind = false;
+    while let Ok(o) = rx.try_recv() {
+        behind |= matches!(o, Out::Behind);
+    }
+    assert!(behind, "never told it was too far behind");
+}
+
+/// A returning session whose first stored messages have all expired still gets the
+/// ones behind them (a batch that all expired put nothing in flight, and no PUBACK came
+/// to ask for more).
+#[tokio::test]
+async fn a_stored_queue_goes_on_past_a_batch_that_all_expired() {
+    let d = idn_common::testing::TempDir::new("mqtt-expired-batch");
+    let (b, _hooks) = Broker::open_as(&d.join("mqtt.redb"), Role::Site).unwrap();
+    kept_session(&b, "app", "a/#");
+    b.save_session("app", false).unwrap();
+    for i in 0..3u8 {
+        let mut m = Msg::new("a/b", vec![i], 1, false);
+        m.props.expires_ms = Some(now_ms() - 1000);
+        assert_eq!(b.publish(&m).unwrap().0, 1);
+    }
+    let live = Msg::new("a/b", Bytes::from_static(b"live"), 1, false);
+    assert_eq!(b.publish(&live).unwrap().0, 1);
+    // A window of one: each read of the queue is one message.
+    let mut props = ConnectProperties::new();
+    props.session_expiry_interval = Some(3600);
+    props.receive_maximum = Some(1);
+    let (mut io, mut buf) = connect5(&b, "app", props, None).await;
+    let p = next_packet(&mut io, &mut buf).await;
+    assert!(
+        matches!(p, Some(Packet::Publish(ref p)) if &p.payload[..] == b"live"),
+        "{p:?}"
+    );
+    // The expired ones are gone; the one sent waits for its PUBACK.
+    let q = b.queued("app", 0, 10).unwrap();
+    assert_eq!(q.len(), 1);
+    assert_eq!(&q[0].1.payload[..], b"live");
+}
+
+/// A message larger than the client's Maximum Packet Size is dropped unsent, as if sent
+/// (MQTT-3.1.2-25): stored, it leaves the queue; live, it is skipped.
+#[tokio::test]
+async fn a_message_larger_than_the_client_takes_is_dropped_unsent() {
+    let d = idn_common::testing::TempDir::new("mqtt-max-packet");
+    let (b, _hooks) = Broker::open_as(&d.join("mqtt.redb"), Role::Site).unwrap();
+    kept_session(&b, "app", "a/#");
+    b.save_session("app", false).unwrap();
+    let big = |qos| Msg::new("a/b", vec![0u8; 4096], qos, false);
+    let small = |qos| Msg::new("a/b", Bytes::from_static(b"small"), qos, false);
+    assert_eq!(b.publish(&big(1)).unwrap().0, 1);
+    assert_eq!(b.publish(&small(1)).unwrap().0, 1);
+    let mut props = ConnectProperties::new();
+    props.session_expiry_interval = Some(3600);
+    props.max_packet_size = Some(1024);
+    let (mut io, mut buf) = connect5(&b, "app", props, None).await;
+    let p = next_packet(&mut io, &mut buf).await;
+    assert!(
+        matches!(p, Some(Packet::Publish(ref p)) if &p.payload[..] == b"small"),
+        "{p:?}"
+    );
+    let q = b.queued("app", 0, 10).unwrap();
+    assert_eq!(q.len(), 1, "the large one left the queue");
+    assert_eq!(&q[0].1.payload[..], b"small");
+    // Live (QoS 0, not stored): the large one is skipped, the next one comes.
+    assert_eq!(b.publish(&big(0)).unwrap(), (0, 1));
+    assert_eq!(b.publish(&small(0)).unwrap(), (0, 1));
+    let p = next_packet(&mut io, &mut buf).await;
+    assert!(
+        matches!(p, Some(Packet::Publish(ref p)) if &p.payload[..] == b"small" && p.pkid == 0),
+        "{p:?}"
+    );
+}
+
+/// On a Node's local broker a device's will goes up the link (handed over as `Local`),
+/// as anything it publishes does, not to the local subscribers alone.
+#[tokio::test]
+async fn a_local_brokers_will_goes_up_the_link() {
+    let d = idn_common::testing::TempDir::new("mqtt-local-will");
+    let (b, mut hooks) = Broker::open_as(&d.join("mqtt.redb"), Role::Local).unwrap();
+    let will = LastWill::new("plc/online", "false", QoS::AtLeastOnce, true, None);
+    let (io, _buf) = connect5(&b, "plc", ConnectProperties::new(), Some(will)).await;
+    // Gone without a DISCONNECT (its power lost).
+    drop(io);
+    let h = tokio::time::timeout(Duration::from_secs(5), hooks.recv())
+        .await
+        .expect("the will wasn't handed over")
+        .unwrap();
+    assert!(
+        matches!(h, Hook::Local { ref msg, .. }
+            if msg.topic == "plc/online" && &msg.payload[..] == b"false" && msg.retain),
+        "{h:?}"
+    );
+}
+
+/// A session holds at most MAX_SUBS filters: more in one SUBSCRIBE are refused (Quota
+/// exceeded), one it holds may be subscribed again (bug run 2026-12).
+#[tokio::test]
+async fn a_session_holds_a_limited_number_of_filters() {
+    use rumqttc::v5::mqttbytes::v5::{Filter, Subscribe};
+    let d = idn_common::testing::TempDir::new("mqtt-max-subs");
+    let (b, _hooks) = Broker::open_as(&d.join("mqtt.redb"), Role::Site).unwrap();
+    let (mut io, mut buf) = connect5(&b, "many", ConnectProperties::new(), None).await;
+    let mut filters: Vec<Filter> = (0..=MAX_SUBS)
+        .map(|i| Filter::new(format!("x/{i}"), QoS::AtLeastOnce))
+        .collect();
+    filters.push(Filter::new("x/0", QoS::AtLeastOnce));
+    let s = Subscribe {
+        pkid: 1,
+        filters,
+        properties: None,
+    };
+    send(&mut io, &Packet::Subscribe(s)).await;
+    let Some(Packet::SubAck(a)) = next_packet(&mut io, &mut buf).await else {
+        panic!("no SUBACK");
+    };
+    assert_eq!(a.return_codes.len(), MAX_SUBS + 2);
+    assert!(matches!(a.return_codes[0], SubscribeReasonCode::Success(_)));
+    assert_eq!(a.return_codes[MAX_SUBS], SubscribeReasonCode::QuotaExceeded);
+    assert!(matches!(a.return_codes[MAX_SUBS + 1], SubscribeReasonCode::Success(_)));
+    assert_eq!(b.0.state.lock_ok().sessions["many"].subs.len(), MAX_SUBS);
+}
+
+/// A connection taken over, its kick not read yet, changes nothing in the session (the
+/// new connection's) with a SUBSCRIBE: it is ended as the kick would (bug run 2026-12).
+#[tokio::test]
+async fn a_connection_taken_over_leaves_the_session_alone() {
+    use rumqttc::v5::mqttbytes::v5::{Filter, Subscribe};
+    let d = idn_common::testing::TempDir::new("mqtt-taken-over");
+    let (b, _hooks) = Broker::open_as(&d.join("mqtt.redb"), Role::Site).unwrap();
+    let (mut io, mut buf) = connect5(&b, "app", ConnectProperties::new(), None).await;
+    // Another connection takes the session (its kick to this one not sent here).
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let new = Live {
+        tx,
+        conn: u64::MAX,
+        queued: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    // (The old entry kept: dropped, its closed channel would end the connection first.)
+    let _old = b.0.state.lock_ok().live.insert("app".into(), new);
+    let s = Subscribe {
+        pkid: 1,
+        filters: vec![Filter::new("x/1", QoS::AtLeastOnce)],
+        properties: None,
+    };
+    send(&mut io, &Packet::Subscribe(s)).await;
+    // Read as bytes to the end: DISCONNECT, a length of 1, session taken over (0x8E), and
+    // nothing after it.
+    let end = tokio::time::timeout(Duration::from_secs(5), async {
+        while io.read_buf(&mut buf).await.unwrap_or(0) != 0 {}
+    });
+    end.await.expect("the broker ended the connection");
+    assert_eq!(&buf[..], [0xE0, 0x01, 0x8E]);
+    assert!(b.0.state.lock_ok().sessions["app"].subs.is_empty());
+}
+
+/// A SUBSCRIBE's retained messages are read no further than its limit, not the whole
+/// retained store first (bug run 2026-12).
+#[tokio::test]
+async fn retained_messages_are_read_no_further_than_the_limit() {
+    let d = idn_common::testing::TempDir::new("mqtt-retained-limit");
+    let (b, _hooks) = Broker::open_as(&d.join("mqtt.redb"), Role::Site).unwrap();
+    for i in 0..3u8 {
+        b.publish(&Msg::new(&format!("a/{i}"), vec![i; 1000], 0, true)).unwrap();
+    }
+    assert_eq!(b.retained("#", usize::MAX).len(), 3);
+    // The first one takes it past the limit: the read stops there.
+    assert_eq!(b.retained("#", 1).len(), 1);
+}
+
+/// A 3.1.1 client's QoS 1 publish that is not kept (nobody takes a local broker's
+/// messages) isn't acknowledged: 3.1.1 has no failure PUBACK, so the connection is closed
+/// and the client sends it again. One to a reserved topic is acknowledged and dropped: it
+/// would be refused every time.
+#[tokio::test]
+async fn a_v311_publish_not_kept_closes_the_connection_unacked() {
+    for (role, topic) in [(Role::Site, "idn/site/x"), (Role::Local, "plc/x")] {
+        let d = idn_common::testing::TempDir::new("mqtt-v311-not-taken");
+        let (b, hooks) = Broker::open_as(&d.join("mqtt.redb"), role).unwrap();
+        drop(hooks);
+        let mut io = open_conn(&b);
+        let mut out = BytesMut::new();
+        let c = v4::Connect {
+            protocol: m4::Protocol::V4,
+            keep_alive: 30,
+            client_id: "dev".into(),
+            clean_session: true,
+            last_will: None,
+            login: None,
+        };
+        v4::Packet::Connect(c).write(&mut out, 1 << 20).unwrap();
+        io.write_all(&out).await.unwrap();
+        let mut buf = BytesMut::new();
+        let ack = next_v311(&mut io, &mut buf).await;
+        assert!(matches!(ack, Some(v4::Packet::ConnAck(_))), "{ack:?}");
+        let mut p = v4::Publish::new(topic, m4::QoS::AtLeastOnce, "1");
+        p.pkid = 7;
+        out.clear();
+        v4::Packet::Publish(p).write(&mut out, 1 << 20).unwrap();
+        io.write_all(&out).await.unwrap();
+        let got = next_v311(&mut io, &mut buf).await;
+        match role {
+            Role::Site => assert!(
+                matches!(&got, Some(v4::Packet::PubAck(a)) if a.pkid == 7),
+                "{got:?}"
+            ),
+            _ => assert!(got.is_none(), "{role:?}: {got:?}"),
+        }
+    }
+}
+
+/// Clients gone from the QoS 1 resend memory are let go, but over 1024 of them the whole
+/// map is swept at most every `RECENT_SWEEP`, not on every message (bug run 2026-12).
+#[test]
+fn clients_gone_are_swept_now_and_then() {
+    let Some(old) = std::time::Instant::now().checked_sub(Duration::from_secs(700)) else {
+        return; // (a host up for less than that: no time that far back)
+    };
+    let fill = |st: &mut State| {
+        for i in 0..1100 {
+            st.recent
+                .entry(format!("gone-{i}"))
+                .or_default()
+                .push_back((1, 0, old));
+        }
+    };
+    let m = Msg::new("app/x", Bytes::from_static(b"1"), 1, false);
+    let mut st = State::default();
+    fill(&mut st);
+    assert!(!st.seen_before("here", 1, &m, false));
+    assert_eq!(st.recent.len(), 1);
+    // Again at once: not swept again.
+    fill(&mut st);
+    assert!(!st.seen_before("here", 2, &m, false));
+    assert_eq!(st.recent.len(), 1101);
+    // Taken, and sent again: still known.
+    st.taken("here", 2, &m);
+    assert!(st.seen_before("here", 2, &m, true));
+}
+
+/// A broker let go of closes its store, so the file opens again: the expiry task held it
+/// (and mqtt.redb stayed open after a stop or a failed start; bug run 2026-12).
+#[test]
+fn a_broker_let_go_of_closes_its_store() {
+    let d = idn_common::testing::TempDir::new("mqtt-let-go");
+    let path = d.join("mqtt.redb");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _in = rt.enter();
+    let (b, hooks) = Broker::open_as(&path, Role::Local).unwrap();
+    drop((b, hooks));
+    let (b, _hooks) = Broker::open_as(&path, Role::Local).expect("the store was closed");
+    drop(b);
+}

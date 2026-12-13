@@ -1379,10 +1379,11 @@ fn planes_to_rgba_hdr(
                     if hlg {
                         // Scene-linear → display: the OOTF on the BT.2020 luminance
                         // (0.2627, 0.6780, 0.0593 in 0.8), gain in 8.8; E ≤ 1.0 here.
-                        let gain = tm.gain((67 * r + 174 * g + 15 * b) >> 8);
-                        r = ((r * gain) >> 8).min(8 << 16);
-                        g = ((g * gain) >> 8).min(8 << 16);
-                        b = ((b * gain) >> 8).min(8 << 16);
+                        // (In i64: below an SDR white of 8 nits the gain passes 32767 and
+                        // the product overflowed i32; bug run 2026-12.)
+                        let gain = tm.gain((67 * r + 174 * g + 15 * b) >> 8) as i64;
+                        let ootf = |v: i32| ((v as i64 * gain) >> 8).min(8 << 16) as i32;
+                        (r, g, b) = (ootf(r), ootf(g), ootf(b));
                     }
                     if wide {
                         let m = &BT2020_TO_709;

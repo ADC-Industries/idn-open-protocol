@@ -75,7 +75,8 @@ fn block_changed(old: &[Plane], new: &[Plane], w: usize, h: usize, bx: usize, by
 
 /// Compares `new` with `old` (the same layout) in 16×16 blocks of a `w` × `h` picture:
 /// runs of changed blocks in each block row, joined with identical runs below (§E.15.3).
-/// `None` when the layouts differ.
+/// `None` when the layouts differ. Planes may have a row more than `h`: a picture of odd
+/// height is coded `h` rows high, rounded down to even (§2.4), its last row left out.
 pub fn changed(old: &[Plane], new: &[Plane], w: usize, h: usize) -> Option<Diff> {
     let same = old.len() == new.len()
         && old.iter().zip(new).all(|(a, b)| {
@@ -83,7 +84,7 @@ pub fn changed(old: &[Plane], new: &[Plane], w: usize, h: usize) -> Option<Diff>
                 && a.data.len() == a.width * a.height
                 && b.data.len() == b.width * b.height
                 && a.width <= w
-                && a.height <= h
+                && a.height <= h + 1
         });
     if !same || w == 0 || h == 0 {
         return None;
@@ -253,37 +254,68 @@ fn paste_plane<T: Copy>(dst: &mut [T], dw: usize, src: &[T], sw: usize, at: (usi
     }
 }
 
-/// Copies a decoded rectangle (`src`, from [`crop`]-shaped planes) into a `w` × `h`
-/// picture. `false` (and nothing copied) when the shapes don't match.
-pub fn paste(dst: &mut [Plane], w: usize, h: usize, r: Rect, src: &[Plane]) -> bool {
+/// A plane of 8-bit ([`Plane`]) or 16-bit ([`Plane16`]) samples, for [`paste`] and
+/// [`paste16`].
+trait Samples {
+    type Sample: Copy;
+    fn size(&self) -> (usize, usize);
+    fn samples(&self) -> &[Self::Sample];
+    fn samples_mut(&mut self) -> &mut [Self::Sample];
+}
+
+impl Samples for Plane {
+    type Sample = u8;
+    fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+    fn samples(&self) -> &[u8] {
+        &self.data
+    }
+    fn samples_mut(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
+}
+
+impl Samples for Plane16 {
+    type Sample = u16;
+    fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+    fn samples(&self) -> &[u16] {
+        &self.data
+    }
+    fn samples_mut(&mut self) -> &mut [u16] {
+        &mut self.data
+    }
+}
+
+/// [`paste`] for planes of either sample size.
+fn paste_planes<P: Samples>(dst: &mut [P], w: usize, h: usize, r: Rect, src: &[P]) -> bool {
     let fits = dst.len() == src.len()
         && dst.iter().zip(src).all(|(d, s)| {
-            let (_, _, cw, ch) = span(d.width, d.height, w, h, r);
-            (s.width, s.height) == (cw, ch) && s.data.len() == cw * ch
+            let (dw, dh) = d.size();
+            let (_, _, cw, ch) = span(dw, dh, w, h, r);
+            s.size() == (cw, ch) && s.samples().len() == cw * ch
         });
     if fits {
         for (d, s) in dst.iter_mut().zip(src) {
-            let (x0, y0, ..) = span(d.width, d.height, w, h, r);
-            paste_plane(&mut d.data, d.width, &s.data, s.width, (x0, y0));
+            let (dw, dh) = d.size();
+            let (x0, y0, ..) = span(dw, dh, w, h, r);
+            paste_plane(d.samples_mut(), dw, s.samples(), s.size().0, (x0, y0));
         }
     }
     fits
 }
 
+/// Copies a decoded rectangle (`src`, from [`crop`]-shaped planes) into a `w` × `h`
+/// picture. `false` (and nothing copied) when the shapes don't match.
+pub fn paste(dst: &mut [Plane], w: usize, h: usize, r: Rect, src: &[Plane]) -> bool {
+    paste_planes(dst, w, h, r, src)
+}
+
 /// [`paste`] for high-precision planes.
 pub fn paste16(dst: &mut [Plane16], w: usize, h: usize, r: Rect, src: &[Plane16]) -> bool {
-    let fits = dst.len() == src.len()
-        && dst.iter().zip(src).all(|(d, s)| {
-            let (_, _, cw, ch) = span(d.width, d.height, w, h, r);
-            (s.width, s.height) == (cw, ch) && s.data.len() == cw * ch
-        });
-    if fits {
-        for (d, s) in dst.iter_mut().zip(src) {
-            let (x0, y0, ..) = span(d.width, d.height, w, h, r);
-            paste_plane(&mut d.data, d.width, &s.data, s.width, (x0, y0));
-        }
-    }
-    fits
+    paste_planes(dst, w, h, r, src)
 }
 
 #[cfg(test)]
@@ -338,6 +370,32 @@ mod tests {
         assert!(!d.mostly_changed());
         assert_eq!(changed(&old, &old, 100, 70).unwrap().rects, []);
         assert!(changed(&old, &picture(98, 70, 16), 100, 70).is_none());
+    }
+
+    /// A picture of odd height (a captured window) is coded an even number of rows high
+    /// (§2.4): its planes, a row taller, are still compared (every frame went whole).
+    #[test]
+    fn a_picture_of_odd_height_still_goes_as_regions() {
+        let old = picture(100, 181, 16);
+        let mut new = old.clone();
+        set(&mut new, 0, 20, 30, 200);
+        let d = changed(&old, &new, 100, 180).expect("compared");
+        assert_eq!(
+            d.rects,
+            [Rect {
+                x: 16,
+                y: 16,
+                w: 16,
+                h: 16
+            }]
+        );
+        // A change in the row left out isn't one.
+        let mut last = old.clone();
+        set(&mut last, 0, 20, 180, 200);
+        assert_eq!(changed(&old, &last, 100, 180).unwrap().rects, []);
+        // The rectangles crop inside the coded picture.
+        let part = crop(&new, 100, 180, d.rects[0]);
+        assert_eq!((part[0].height, part[1].height), (16, 16));
     }
 
     #[test]

@@ -1,12 +1,14 @@
 //! Channels: their administration (made, changed, removed), joining and leaving, and member lists.
 
 use super::*;
+use idn_voice_audio::reason;
 
 impl Hub {
     // ---- administration
 
     /// A channel made or changed: members who may no longer be in it are taken out.
     pub fn put_channel(&self, c: Channel) -> std::io::Result<Channel> {
+        let _admin = self.admin.lock_ok();
         let c = self.store.put_channel(c)?;
         let mut st = self.st.lock_ok();
         let before = st.channels.insert(c.id, c.clone());
@@ -53,6 +55,7 @@ impl Hub {
     }
 
     pub fn remove_channel(&self, id: u32) -> std::io::Result<bool> {
+        let _admin = self.admin.lock_ok();
         let had = self.store.remove_channel(id)?;
         let mut st = self.st.lock_ok();
         let ids: Vec<Sid> = st
@@ -75,10 +78,12 @@ impl Hub {
 
     pub fn put_settings(&self, s: Settings) -> std::io::Result<()> {
         s.check().map_err(idn_common::err::other)?;
+        // (The store, the budget and the running settings under one lock, so two saves
+        // at once leave all three agreeing.)
+        let _admin = self.admin.lock_ok();
         self.store.put_settings(&s)?;
         self.budget.set_limit(s.frame_budget_mb as u64 * 1_000_000);
         let link = s.link;
-        // (Under the lock with the settings, so two saves at once leave both agreeing.)
         let mut st = self.st.lock_ok();
         // (`low_jitter_start_ms` too: a channel's own jitter start is capped by it.)
         let sound = |s: &Settings| (s.latency, s.link(), s.low_jitter_start_ms);
@@ -130,8 +135,9 @@ impl Hub {
                 v["latency"] = json!(latency.as_str());
                 v["frame_ms"] = json!(latency.frame_ms());
                 // (In the low-latency modes, no more than `low_jitter_start_ms`.)
-                v["jitter_start_ms"] = json!(st.settings.jitter_start(c.jitter_start_ms, latency));
-                v["jitter_max_ms"] = json!(c.jitter_max_ms.unwrap_or(st.settings.jitter_max_ms));
+                let start = st.settings.jitter_start(c.jitter_start_ms, latency);
+                v["jitter_start_ms"] = json!(start);
+                v["jitter_max_ms"] = json!(st.settings.jitter_max(c.jitter_max_ms, start));
                 v["needs_password"] = json!(
                     matches!(c.access, Access::Password { .. })
                         && !who.admin
@@ -170,7 +176,7 @@ impl Hub {
             None => return Err("no such channel".into()),
         };
         let pw_given_ok = match (&hash, password) {
-            (Some(h), Some(p)) => idn_open_protocol::web::verify_password(h, p),
+            (Some(h), Some(p)) => idn_web::verify_password(h, p),
             _ => false,
         };
         let mut st = self.st.lock_ok();
@@ -235,12 +241,14 @@ impl Hub {
     }
 
     /// Every few seconds, the signed-in sessions as the site has their users now: one
-    /// removed, or whose password changed since it started, is closed; one whose roles
+    /// removed, or whose password changed since it started, is ended at once; one whose roles
     /// changed has the new ones (and leaves channels it may no longer be in). A session
-    /// signed in with a site token has its token asked about again instead: one that no
-    /// longer holds (expired, withdrawn, its user gone) closes it. A socket kept its admin
-    /// and roles from its start for good, whatever the site did (bug round E, E5-5), and
-    /// outlasted a password change (wide run 2026-12-03).
+    /// signed in with a site token, or the site program's key, has that asked about again
+    /// instead: one that no longer holds (expired, withdrawn, changed, its user gone)
+    /// closes it. A socket kept its admin and roles from its start for good, whatever the
+    /// site did (bug round E, E5-5), and outlasted a password change (wide run
+    /// 2026-12-03); one with the program's key, its rights after the key changed (code review
+    /// 2026-12).
     pub(super) fn follow_users(&self) {
         {
             let mut t = self.users_checked.lock_ok();
@@ -250,7 +258,7 @@ impl Hub {
             *t = Instant::now();
         }
         // (Handsets aren't site accounts: their identity follows their record, §V.13. The
-        // site's program isn't one either: its credential is checked at sign-in.)
+        // site's program isn't one either: its key is followed, as a site token is.)
         let followed = |s: &Session| {
             s.who.user
                 && s.who.feed.is_none()
@@ -266,18 +274,21 @@ impl Hub {
                 .filter(|s| followed(s))
                 .map(|s| s.who.name.clone())
                 .collect();
-            let tokens: Vec<(Sid, SiteToken)> = st
+            let tokens: Vec<(Sid, Held)> = st
                 .sessions
                 .iter()
-                .filter_map(|(id, s)| Some((*id, s.who.site_token.clone()?)))
+                .filter_map(|(id, s)| Some((*id, held(s)?)))
                 .collect();
             (names, tokens)
         };
         // (Asked of the host with the hub let go: it may read its files.)
-        let tokens: Vec<(Sid, SiteToken, Option<crate::User>)> = tokens
+        let tokens: Vec<(Sid, Held, Option<crate::User>)> = tokens
             .into_iter()
             .map(|(id, t)| {
-                let u = self.host.site_token(&t.0);
+                let u = match &t {
+                    Held::Token(t) => self.host.site_token(&t.0),
+                    Held::Program(k) => self.program_user(&k.0),
+                };
                 (id, t, u)
             })
             .collect();
@@ -285,19 +296,15 @@ impl Hub {
             let mut st = self.st.lock_ok();
             for (id, t, u) in tokens {
                 // (A session gone, or another since, is left alone.)
-                if !st
-                    .sessions
-                    .get(&id)
-                    .is_some_and(|s| s.who.site_token.as_ref() == Some(&t))
-                {
+                if st.sessions.get(&id).and_then(held).as_ref() != Some(&t) {
                     continue;
                 }
+                let why = match t {
+                    Held::Token(_) => "your sign-in token expired or was withdrawn",
+                    Held::Program(_) => "the site's key for programs changed or was withdrawn",
+                };
                 match u {
-                    None => {
-                        let _ = st.sessions[&id].tx.send(Out::Close(
-                            "your sign-in token expired or was withdrawn".into(),
-                        ));
-                    }
+                    None => self.end_session_locked(&mut st, id, why),
                     Some(u) => self.user_now_locked(&mut st, id, &u),
                 }
             }
@@ -321,21 +328,18 @@ impl Hub {
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
-            let name = st.sessions[&id].who.name.clone();
+            let Some(s) = st.sessions.get(&id) else {
+                continue;
+            };
+            let name = s.who.name.clone();
             // (A session started since the stamps were read is checked next time.)
             let password_changed = stamps
                 .get(&name)
-                .is_some_and(|now| *now != st.sessions[&id].who.password_stamp);
+                .is_some_and(|now| *now != s.who.password_stamp);
             match users.iter().find(|u| u.name == name) {
-                None => {
-                    let _ = st.sessions[&id]
-                        .tx
-                        .send(Out::Close("your account was removed".into()));
-                }
+                None => self.end_session_locked(&mut st, id, "your account was removed"),
                 Some(_) if password_changed => {
-                    let _ = st.sessions[&id]
-                        .tx
-                        .send(Out::Close("your password was changed".into()));
+                    self.end_session_locked(&mut st, id, "your password was changed")
                 }
                 Some(u) => self.user_now_locked(&mut st, id, u),
             }
@@ -344,6 +348,18 @@ impl Hub {
 
     /// Session `id`'s user as the site has them now (`u`): roles or administrator
     /// changed, it has the new ones and leaves the channels it may no longer be in.
+    /// Who the site program's key `key` signs in now: `None` once it is no program's
+    /// (changed or withdrawn).
+    fn program_user(&self, key: &str) -> Option<crate::User> {
+        let v = axum::http::HeaderValue::from_str(&format!("Bearer {key}")).ok()?;
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(axum::http::header::AUTHORIZATION, v);
+        if !self.host.is_program(&h) {
+            return None;
+        }
+        self.host.session_user(&h)
+    }
+
     fn user_now_locked(&self, st: &mut State, id: Sid, u: &crate::User) {
         let Some(s) = st.sessions.get_mut(&id) else {
             return;
@@ -391,6 +407,10 @@ impl Hub {
             st.floor.remove(&channel);
         }
         if target == Some(Target::All) {
+            // (Not reached again if the talk right comes back during it.)
+            if let Some(t) = st.sessions.get_mut(&id).and_then(|s| s.talk.as_mut()) {
+                t.reach.remove(&channel);
+            }
             let talkers = Self::talkers(st, channel);
             let m = json!({"t": "talkers", "channel": channel, "talkers": talkers});
             for s in st
@@ -405,7 +425,7 @@ impl Hub {
 
     pub fn leave(&self, id: Sid, channel: u32) {
         let mut st = self.st.lock_ok();
-        self.leave_locked(&mut st, id, channel, "left");
+        self.leave_locked(&mut st, id, channel, reason::talk::LEFT);
     }
 
     pub(super) fn leave_locked(&self, st: &mut State, id: Sid, channel: u32, why: &str) {
@@ -424,12 +444,46 @@ impl Hub {
         let Some(s) = st.sessions.get_mut(&id) else {
             return;
         };
-        if s.channels.remove(&channel).is_none() {
+        let Some(could_talk) = s.channels.remove(&channel) else {
             return;
+        };
+        // (An all-call doesn't reach it again if joined again during it.)
+        if let Some(t) = s.talk.as_mut() {
+            t.reach.remove(&channel);
+            // Its recording there ends now (it kept the talk's frames after the caller
+            // left; bug run 2026-12), the others going on.
+            let k = t.recordings.iter().position(|r| r.channel == Some(channel));
+            if let Some(k) = k
+                && let Some(file) = t.rec.as_mut().and_then(|r| r.finish_one(t.recordings[k].id))
+            {
+                let mut tr = t.recordings.remove(k);
+                if t.rec.as_ref().is_some_and(|r| r.ids().is_empty()) {
+                    t.rec = None;
+                }
+                tr.end_ms = now_ms();
+                self.store.put_transmission_when_recorded(move || {
+                    let frames = file.wait();
+                    (frames > 0).then_some(Transmission { frames, ..tr })
+                });
+            }
         }
         let s = &st.sessions[&id];
         send(s, json!({"t": "left", "channel": channel, "why": why}));
+        let all_call = could_talk && s.talk.as_ref().is_some_and(|t| t.target == Target::All);
         Self::members_changed(st, channel);
+        // An all-call that reached this channel goes on elsewhere: its members are told
+        // their talkers now, as its end won't reach them (bug run 2026-12).
+        if all_call {
+            let talkers = Self::talkers(st, channel);
+            let m = json!({"t": "talkers", "channel": channel, "talkers": talkers});
+            for s in st
+                .sessions
+                .values()
+                .filter(|s| s.channels.contains_key(&channel))
+            {
+                send(s, m.clone());
+            }
+        }
     }
 
     fn members_changed(st: &mut State, channel: u32) {
@@ -458,5 +512,67 @@ impl Hub {
                 send(s, m.clone());
             }
         }
+    }
+}
+
+/// A credential a session holds that is asked about again ([`Hub::follow_users`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Held {
+    Token(SiteToken),
+    Program(SiteToken),
+}
+
+/// What `s` signed in with that is followed: a site token, or the site program's key.
+fn held(s: &Session) -> Option<Held> {
+    s.who
+        .site_token
+        .clone()
+        .map(Held::Token)
+        .or_else(|| s.who.program_key.clone().map(Held::Program))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::hub::Hub;
+    use crate::store::Store;
+    use crate::{Host, LoginRefused, User};
+    use idn_common::sync::LockOk as _;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct NoHost;
+
+    impl Host for NoHost {
+        fn session_user(&self, _: &axum::http::HeaderMap) -> Option<User> {
+            None
+        }
+        fn login(&self, _: &str, _: &str, _: std::net::IpAddr) -> Result<User, LoginRefused> {
+            Err(LoginRefused::Wrong)
+        }
+        fn users(&self) -> Vec<User> {
+            Vec::new()
+        }
+        fn audit(&self, _: &str, _: &str, _: serde_json::Value) {}
+    }
+
+    /// A settings save writes the store only once a change under way is done, so two at
+    /// once leave the store and the running hub with the same one (bug run 2026-12).
+    #[test]
+    fn a_settings_save_waits_for_one_under_way_before_writing_the_store() {
+        let d = idn_common::testing::TempDir::new("voice-admin");
+        let store = Store::open(d.path()).unwrap();
+        let hub = Hub::new(store, d.path().to_path_buf(), Arc::new(NoHost)).unwrap();
+        let was = hub.settings().plain_handsets;
+        let mut s = hub.settings();
+        s.plain_handsets = !was;
+        let under_way = hub.admin.lock_ok();
+        let h2 = hub.clone();
+        let t = std::thread::spawn(move || h2.put_settings(s));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(hub.store.settings().plain_handsets, was, "the store waits");
+        drop(under_way);
+        t.join().unwrap().unwrap();
+        assert_eq!(hub.store.settings().plain_handsets, !was);
+        assert_eq!(hub.settings().plain_handsets, !was);
     }
 }

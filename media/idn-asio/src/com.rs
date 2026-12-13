@@ -13,8 +13,8 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW,
+    HKEY, HKEY_CLASSES_ROOT, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW,
 };
 use windows_sys::core::{GUID, HRESULT};
 
@@ -118,11 +118,10 @@ pub extern "system" fn DllRegisterServer() -> HRESULT {
             // directly (no proxy exists for this interface; bug run 2026-11-25).
             &[("", &path), ("ThreadingModel", "Both")],
         )
-        && set_key(
-            HKEY_LOCAL_MACHINE,
-            &format!("SOFTWARE\\ASIO\\{NAME}"),
-            &[("CLSID", CLSID), ("Description", NAME)],
-        );
+        // The ASIO entry as `idn asio register` writes it: a key "IDN" another driver
+        // holds is refused, never written over (it was, and an unregister then removed
+        // it; bug run 2026-12, §A.6).
+        && idn_asio_abi::register(NAME, &crate::object::CLSID, Some(NAME)).is_ok();
     if ok { S_OK } else { E_FAIL }
 }
 

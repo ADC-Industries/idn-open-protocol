@@ -45,7 +45,7 @@ impl Desk {
             }
         };
         for i in 0..n {
-            if !doing[i] || i % 2 == 1 && s.channels[i - 1].link && doing[i - 1] {
+            if !doing[i] || s.lead_of(i) != i && doing[i - 1] {
                 continue;
             }
             if s.channels[i].link && i % 2 == 0 && i + 1 < n && doing[i + 1] {
@@ -225,7 +225,7 @@ impl Desk {
                     (shared.0, shared.1, shared.2, st1.deess.reduction());
                 continue;
             }
-            let c = &s.channels[lead(s, i)];
+            let c = &s.channels[s.lead_of(i)];
             let st = &mut self.strips[i];
             let x = &mut self.at[i];
             let (tap_pre, tap_post) = (&mut self.tap_pre_eq[i], &mut self.tap_post_eq[i]);

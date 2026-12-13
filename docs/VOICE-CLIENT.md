@@ -2,7 +2,7 @@
 
 For developers of Voice clients: a handset app (such as an Android app for the Inrico
 B01), a console, a program. Everything here is what the server (`core/idn-voice`:
-`http.rs`, `http/handsets.rs`, `ws.rs`, `link.rs`, `session.rs`, `hub.rs`, `rtc.rs`)
+`http.rs`, `http/handsets.rs`, `ws.rs`, `link.rs`, `session.rs`, `hub.rs` and `hub/`)
 does; the design is spec/extensions/idn-voice.md (§V.8 the protocol, §V.13 handsets and
 drivers, §V.14 Voice over IDN's link).
 
@@ -13,7 +13,7 @@ moves between Wi-Fi and cellular.
 **Native apps: use the client library.** `core/idn-voice-client` is this protocol as a
 library (Rust, with a C ABI for JNI and Swift: `include/idn_voice_client.h`): QUIC first,
 the WebSocket as the fallback and the move back to QUIC, resume with `have`, Opus coding
-(20 ms, 24 kbit/s, FEC), a jitter buffer per talker, concealment and mixing, every
+(24 kbit/s, FEC; 20 or 10 ms frames, the talk's `frame_ms`), a jitter buffer per talker, concealment and mixing, every
 timing from `hello`, and talk through dead zones: while the link is down the microphone's
 packets are held (`hold_mic_s`, 30 s) and kept after sending until a `pong` confirms
 them; after the resume the talk is started again and they go first, in order, at 4× real
@@ -21,7 +21,11 @@ time (listeners hear the held speech in full, late, as a burst their jitter buff
 catch up on; at worst about a second twice after a silent drop). The same when the server
 ends a talk with "no sound" through a dead zone the QUIC connection survives; the app
 keeps recording through `talk` off "link lost"/"no sound" while the button is held. The
-app's other commands are kept until confirmed and sent again after a drop too. What
+app's other commands are kept until confirmed and sent again after a drop too, within
+limits the app can set: one that waited longer than `hold_cmd_s` (30 s; a message
+`hold_message_s`, 600 s; an SOS `hold_sos_s`, 3600 s) is dropped, not sent late, and
+past `hold_cmds` (100) waiting the oldest goes, an SOS only when no other is left. Joins
+and leaves are never dropped. The app gets an `error` event for each one dropped. What
 `hello` says of the link is believed only over a pinned connection. The app gives it the
 enrolment answer and the credential, pushes
 microphone PCM and pulls speaker PCM (48 kHz mono), and gets events as JSON. It is the
@@ -290,6 +294,10 @@ when a handset sent it: `from` is then its driver's name, `from_id` its key).
 "from", "from_id", "start_ms", "end_ms", "frames", "handset"}`.
 
 ### 4.3 Client → server
+
+The client library refuses a `talk` start whose target the server could not read (not
+exactly one of: `channel` a number, `user` a text, `all` true, `call` a number) instead of
+sending it.
 
 | Message | Fields | Answer |
 |---|---|---|
@@ -625,7 +633,11 @@ or 8 from your address) refuses more for a moment: retry, or use the WebSocket.
    uplink looks like a dead link, and the burst is sent again and again.
    A session ended with `bye` "resumed on another connection" or "this handset
    connected again" just after it connected was taken by one of the client's own
-   overlapping tries: resume at once. "resumed on another connection" later, over and
+   overlapping tries: resume at once, but only for as many in a row as your own tries
+   can explain (one fewer than you start at a time); more is another copy of the app
+   connecting at the same moments, so wait your growing back-off before each next try.
+   A link that drops with no `bye` was not taken: don't count it as one.
+   "resumed on another connection" later, over and
    over: another copy of the app holds the session; stop (the library: after three in
    a row).
 5. The site turns `link` off: QUIC sessions end with `bye` "QUIC is off on this site";

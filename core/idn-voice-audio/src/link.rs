@@ -64,8 +64,10 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
             format!("a link frame of {len} bytes (1 to {max})"),
         ));
     }
-    let mut body = vec![0u8; len];
+    // (The kind read on its own: the body then needs no shift.)
+    let mut kind = [0u8; 1];
+    r.read_exact(&mut kind).await?;
+    let mut body = vec![0u8; len - 1];
     r.read_exact(&mut body).await?;
-    let kind = body.remove(0);
-    Ok(Some((kind, body)))
+    Ok(Some((kind[0], body)))
 }

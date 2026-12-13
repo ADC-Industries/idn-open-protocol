@@ -3,7 +3,7 @@
 //! checks they share with the pool (stage 1c, [`super::netaudio_pool`]).
 
 use super::*;
-use idn_open_protocol::trust::NodeReport;
+use idn_authority::NodeReport;
 use idn_open_protocol::xml::Element;
 
 /// Read only on any machine is read only for the site (K.5; bug run J4-4).
@@ -307,7 +307,7 @@ fn settings_json(reply: &Element) -> serde_json::Map<String, serde_json::Value> 
 
 /// `{"machines": [{"name", "fingerprint", "by", "error", "devices": [...]}]}`: each
 /// machine whose report carries `network_devices`, its devices with their channels.
-pub(super) fn devices_json(reports: &[idn_open_protocol::trust::NodeReport]) -> serde_json::Value {
+pub(super) fn devices_json(reports: &[idn_authority::NodeReport]) -> serde_json::Value {
     use serde_json::json;
     let attrs =
         |e: &idn_open_protocol::xml::Element| -> serde_json::Map<String, serde_json::Value> {

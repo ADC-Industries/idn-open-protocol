@@ -92,7 +92,7 @@ pub fn kept_api_key(dir: &Path) -> io::Result<String> {
         _ => {
             std::fs::create_dir_all(dir)?;
             let k = idn_open_protocol::random::token_hex(32);
-            idn_open_protocol::trust::pki::write_private(&path, k.as_bytes())?;
+            idn_common::fsutil::write_private(&path, k.as_bytes())?;
             idn_open_protocol::log::log(&format!(
                 "site manager: API key made and kept in {}",
                 path.display()
@@ -122,5 +122,7 @@ pub fn private_volume(data: &Path) -> io::Result<()> {
             std::fs::create_dir_all(data)?;
         }
     }
+    // Temporary files a write left behind (stopped mid-write): cleared.
+    idn_common::fsutil::remove_stale_temps_once(data);
     Ok(())
 }

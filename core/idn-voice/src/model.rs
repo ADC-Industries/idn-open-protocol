@@ -1,6 +1,7 @@
 //! What an administrator sets up and users choose: channels (§V.4), their ways in (§V.3),
 //! a user's own settings (§V.5) and the voice settings of the site.
 
+use idn_voice_audio::hello as H;
 use serde::{Deserialize, Serialize};
 
 /// The kind of a channel (§V.4).
@@ -31,7 +32,7 @@ pub enum Access {
     Guest,
     /// Any signed-in site user.
     Open,
-    /// Anyone with the password (its hash, `idn_open_protocol::web` form).
+    /// Anyone with the password (its hash, `idn_web` form).
     Password { hash: String },
     /// Only these users and roles; `talk` false: listen only.
     Auth { allow: Vec<Allowed> },
@@ -287,11 +288,11 @@ pub struct Settings {
     #[serde(default = "d_low_jitter_start")]
     pub low_jitter_start_ms: u32,
     /// A session that sends nothing for this long ends, seconds. 20–600, default 30.
-    #[serde(default = "thirty")]
+    #[serde(default = "d_idle_timeout")]
     pub idle_timeout_s: u32,
     /// Clients are told to ping this often, seconds; at most half the idle timeout.
     /// 2–300, default 10.
-    #[serde(default = "ten")]
+    #[serde(default = "d_ping")]
     pub ping_s: u32,
     /// Voice over IDN's link (§V.14: QUIC, for handsets moving between networks) offered
     /// where the Site Manager runs its listener. Default on.
@@ -342,22 +343,28 @@ fn d_silence() -> u32 {
     3
 }
 fn d_jitter_start() -> u32 {
-    200
+    H::JITTER_START_MS.default
 }
 fn d_jitter_max() -> u32 {
-    2000
+    H::JITTER_MAX_MS.default
 }
 fn d_low_jitter_start() -> u32 {
     20
 }
 fn d_link_connect() -> u32 {
-    3000
+    H::LINK_CONNECT_MS.default
 }
 fn d_link_retry() -> u32 {
-    60
+    H::LINK_RETRY_S.default
 }
 fn d_link_keepalive() -> u32 {
-    5000
+    H::LINK_KEEPALIVE_MS.default
+}
+fn d_idle_timeout() -> u32 {
+    H::IDLE_TIMEOUT_S.default
+}
+fn d_ping() -> u32 {
+    H::PING_S.default
 }
 fn d_guests_all() -> u32 {
     200
@@ -392,23 +399,29 @@ impl Settings {
         within("sos_realert_s", self.sos_realert_s, 0, 3600)?;
         within("talk_silence_s", self.talk_silence_s, 1, 60)?;
         within("talk_first_s", self.talk_first_s, 1, 120)?;
-        within("jitter_start_ms", self.jitter_start_ms, 20, 5000)?;
+        let range = |h: H::Setting, v: u32| within(h.name, v, h.min, h.max);
+        range(H::JITTER_START_MS, self.jitter_start_ms)?;
         within(
-            "jitter_max_ms",
+            H::JITTER_MAX_MS.name,
             self.jitter_max_ms,
-            self.jitter_start_ms,
-            20_000,
+            self.jitter_start_ms.max(H::JITTER_MAX_MS.min),
+            H::JITTER_MAX_MS.max,
         )?;
         within("low_jitter_start_ms", self.low_jitter_start_ms, 10, 5000)?;
-        within("idle_timeout_s", self.idle_timeout_s, 20, 600)?;
-        within("ping_s", self.ping_s, 2, (self.idle_timeout_s / 2).min(300))?;
-        within("link_connect_ms", self.link_connect_ms, 500, 30_000)?;
-        within("link_retry_s", self.link_retry_s, 5, 3600)?;
+        range(H::IDLE_TIMEOUT_S, self.idle_timeout_s)?;
         within(
-            "link_keepalive_ms",
+            H::PING_S.name,
+            self.ping_s,
+            H::PING_S.min,
+            (self.idle_timeout_s / 2).min(H::PING_S.max),
+        )?;
+        range(H::LINK_CONNECT_MS, self.link_connect_ms)?;
+        range(H::LINK_RETRY_S, self.link_retry_s)?;
+        within(
+            H::LINK_KEEPALIVE_MS.name,
             self.link_keepalive_ms,
-            1000,
-            (self.idle_timeout_s * 1000 - 1).min(60_000),
+            H::LINK_KEEPALIVE_MS.min,
+            (self.idle_timeout_s * 1000 - 1).min(H::LINK_KEEPALIVE_MS.max),
         )?;
         within("guests_per_address", self.guests_per_address, 1, 1000)?;
         within("guests_all", self.guests_all, 1, 10_000)?;
@@ -431,17 +444,25 @@ impl Settings {
         }
     }
 
+    /// The jitter buffer's maximum clients are told for sound whose own maximum is `own`
+    /// (a channel's; unset: the site's) and whose start is `start`: never below the
+    /// start (a channel's own value against the site's other one wasn't checked; bug
+    /// run 2026-12).
+    pub fn jitter_max(&self, own: Option<u32>, start: u32) -> u32 {
+        own.unwrap_or(self.jitter_max_ms).max(start)
+    }
+
     /// What clients are told in `hello` to keep their link and play sound with.
     pub fn link(&self) -> serde_json::Value {
         serde_json::json!({
-            "ping_s": self.ping_s,
-            "idle_timeout_s": self.idle_timeout_s,
+            (H::PING_S.name): self.ping_s,
+            (H::IDLE_TIMEOUT_S.name): self.idle_timeout_s,
             "resume_s": self.resume_s,
-            "jitter_start_ms": self.jitter_start(None, self.latency),
-            "jitter_max_ms": self.jitter_max_ms,
-            "link_connect_ms": self.link_connect_ms,
-            "link_retry_s": self.link_retry_s,
-            "link_keepalive_ms": self.link_keepalive_ms,
+            (H::JITTER_START_MS.name): self.jitter_start(None, self.latency),
+            (H::JITTER_MAX_MS.name): self.jitter_max_ms,
+            (H::LINK_CONNECT_MS.name): self.link_connect_ms,
+            (H::LINK_RETRY_S.name): self.link_retry_s,
+            (H::LINK_KEEPALIVE_MS.name): self.link_keepalive_ms,
         })
     }
 }

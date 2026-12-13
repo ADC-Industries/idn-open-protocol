@@ -38,6 +38,8 @@ pub(super) fn record(mut args: idn_open_protocol::cli::Args) {
         codec: Some(CodecInput::new(ff.clone(), CodecUse::Allow)),
         secure: node.as_ref().map(|n| n.secure_config()),
         receiver_name: "Recorder".into(),
+        // A file: no sound dropped when the writing falls behind (only pictures).
+        keep_media: true,
         ..InputConfig::new(&source)
     })
     .unwrap_or_else(|e| args.fail(&format!("input: {e}")));
@@ -111,9 +113,9 @@ pub(super) fn record(mut args: idn_open_protocol::cli::Args) {
                 ));
                 pictures += 1;
             }
-            Some(InputEvent::Audio(a)) => {
+            Some(InputEvent::Audio(mut a)) => {
                 gw.send(&TappedFrame::sound(
-                    a.channels,
+                    a.share_channels(),
                     a.header.sample_rate,
                     rate,
                     a.header.timecode,

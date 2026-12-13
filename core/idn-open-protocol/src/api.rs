@@ -45,12 +45,14 @@ mod config;
 mod frames;
 mod output_send;
 mod output_start;
-pub use clock::timestamp_now;
+pub use clock::{timestamp_ago, timestamp_at, timestamp_now};
 use clock::*;
 pub use config::{OutputConfig, PublisherConfig};
+pub use output_audio::AudioOptions;
+pub use crate::samples::{SamplePool, Samples};
 use frames::*;
 pub use frames::{
-    AudioBlock, Listener, OutputStats, PlanarFrame, ReceiverMessage, SendError, TappedFrame,
+    AudioBlock, Listener, OutputStats, Pixels, PlanarFrame, ReceiverMessage, SendError, TappedFrame,
     VideoFrame,
 };
 
@@ -98,10 +100,14 @@ struct Shared {
     repeated: AtomicU64,
     /// Size of the latest frame, for monitoring.
     size: Mutex<(usize, usize)>,
+    /// The layout the latest picture went out in (SHQ2, SHQ7, SHQ0 for P016, a
+    /// `send_planes` frame's own), for monitoring; `None` before the first.
+    layout: Mutex<Option<Fourcc>>,
     /// The timecode following the last audio sent with [`Output::send_audio`].
     audio_timecode: Mutex<Option<AudioClock>>,
-    /// Timecode zero: video and audio timecodes both count from here (see [`clock_tc`]).
-    epoch: Instant,
+    /// The output's clock: video and audio timecodes both read it (see [`OutputClock`],
+    /// [`clock_tc`]).
+    clock: OutputClock,
     /// Alpha and frame rate, changeable while running.
     format: Mutex<LiveFormat>,
     /// Closed captions for the next picture ([`Output::caption_next`]).
@@ -166,19 +172,18 @@ pub struct Output {
 /// (§5.1.2). Longer names would be published cut short, under a name that doesn't match.
 pub const MAX_FULL_NAME: usize = 63;
 
-/// The previous RGBA frame (buffer, width, height, stride, alpha, layout, BGRA) and its
-/// planes.
-type LastFrame = (
-    Arc<[u8]>,
-    usize,
-    usize,
-    usize,
-    AlphaMode,
-    Fourcc,
-    // BGRA rather than RGBA.
-    bool,
-    Arc<Vec<Plane>>,
-);
+/// The previous RGBA frame and its planes: the next one, if the same, reuses them.
+struct LastFrame {
+    rgba: Arc<[u8]>,
+    width: usize,
+    height: usize,
+    stride: usize,
+    alpha: AlphaMode,
+    layout: Fourcc,
+    /// BGRA rather than RGBA.
+    bgr: bool,
+    planes: Arc<Vec<Plane>>,
+}
 
 /// The timeline of audio sent on its own: `base` plus `samples` at `rate`.
 #[derive(Debug, Clone, Copy)]
@@ -260,18 +265,18 @@ impl Drop for Router {
 ///
 /// ```no_run
 /// # use idn_open_protocol::api::{Publisher, PublisherConfig, RouterSet};
-/// # use idn_open_protocol::node::bridges::RoutersSetting;
 /// let publisher = Publisher::new(PublisherConfig::default())?;
 /// let mut routers = RouterSet::new(&publisher);
-/// let mut want = RoutersSetting::default();
-/// want.set("list", "Lobby=BOOTH (Program); Stage=").unwrap();
+/// // (router, the source its receivers get; empty: nowhere yet)
+/// let mut want = vec![
+///     ("Lobby".to_owned(), "BOOTH (Program)".to_owned()),
+///     ("Stage".to_owned(), String::new()),
+/// ];
 /// routers.apply(&want);
-/// want.set("route", "Stage=BOOTH (Slides)").unwrap();
+/// want[1].1 = "BOOTH (Slides)".to_owned();
 /// routers.apply(&want);
 /// # Ok::<(), std::io::Error>(())
 /// ```
-///
-/// [`RoutersSetting`]: crate::node::bridges::RoutersSetting
 pub struct RouterSet {
     publisher: Publisher,
     /// By lower-case name: the router, the source it was last switched to, and its name

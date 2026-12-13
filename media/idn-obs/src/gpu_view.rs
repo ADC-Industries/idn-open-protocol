@@ -8,7 +8,8 @@
 //! Linux, Vulkan images in linear layout exported as DMA-BUF and imported into OBS's
 //! OpenGL (`gs_texture_create_from_dmabuf`); Windows, Direct3D 12 textures in a shared
 //! heap opened by OBS's Direct3D 11 (`gs_texture_open_nt_shared`), so this device is on
-//! Direct3D 12 there. SDR, 8 bits: HDR and 16-bit sources stay with "IDN Source".
+//! Direct3D 12 there. 8 bits: an HDR picture (PQ, HLG) is tone-mapped to SDR in the
+//! effect, as "IDN Source" does on the CPU; 16-bit sources stay with "IDN Source".
 //!
 //! Where OBS can't share them (OBS drawing in software, Mesa's llvmpipe: a DMA-BUF it can't
 //! map crashed OBS; or the sharing refused), the planes go into OBS's own textures from
@@ -61,6 +62,18 @@ struct State {
     matrix: [f32; 16],
     range_min: [f32; 3],
     range_max: [f32; 3],
+    /// The shown picture's tone map (HDR), else drawn as it is.
+    tone: Option<ToneMap>,
+}
+
+/// An HDR picture tone-mapped to SDR in the effect, as the library's tone map does it on
+/// the CPU (`idn_open_protocol::color`): PQ or HLG (`hlg`) to linear light with `white`
+/// nits as 1.0, BT.2020 primaries to BT.709 when `wide`, clipped, sRGB-encoded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ToneMap {
+    pub hlg: bool,
+    pub white: f32,
+    pub wide: bool,
 }
 
 /// A source's GPU view: this plugin's device and the textures OBS draws.
@@ -152,6 +165,8 @@ uniform float4 color_vec1;
 uniform float4 color_vec2;
 uniform float3 color_range_min = {0.0, 0.0, 0.0};
 uniform float3 color_range_max = {1.0, 1.0, 1.0};
+uniform float hdr_white;
+uniform float hdr_wide;
 
 sampler_state def_sampler {
     Filter   = Linear;
@@ -182,12 +197,96 @@ float4 PSPlanes(VertInOut vert_in) : TARGET
     return float4(dot(color_vec0, y4), dot(color_vec1, y4), dot(color_vec2, y4), 1.0);
 }
 
+// HDR (PQ, HLG) tone-mapped to SDR as the library does on the CPU: R'G'B' (BT.2020's
+// matrix) to linear light with hdr_white nits as 1.0, BT.2020 primaries to BT.709 when
+// hdr_wide, clipped, sRGB-encoded.
+float3 planes_rgb(float2 uv)
+{
+    float3 yuv = float3(tex_y.Sample(def_sampler, uv).r,
+                        tex_u.Sample(def_sampler, uv).r,
+                        tex_v.Sample(def_sampler, uv).r);
+    yuv = clamp(yuv, color_range_min, color_range_max);
+    float4 y4 = float4(yuv, 1.0);
+    return float3(dot(color_vec0, y4), dot(color_vec1, y4), dot(color_vec2, y4));
+}
+
+// ST 2084: signal to nits.
+float pq_nits(float e)
+{
+    float p = pow(clamp(e, 0.0, 1.0), 1.0 / 78.84375);
+    return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125)
+        * 10000.0;
+}
+
+// HLG's inverse OETF: signal to scene light, 0-1.
+float hlg_scene(float e)
+{
+    float v = clamp(e, 0.0, 1.0);
+    if (v <= 0.5)
+        return v * v / 3.0;
+    return (exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+}
+
+float srgb_encode(float l)
+{
+    if (l <= 0.0031308)
+        return 12.92 * l;
+    return 1.055 * pow(l, 1.0 / 2.4) - 0.055;
+}
+
+// Linear light (1.0: SDR white) to sRGB-encoded BT.709.
+float4 sdr_out(float3 lin)
+{
+    float3 l = min(lin, float3(8.0, 8.0, 8.0));
+    if (hdr_wide > 0.5) {
+        l = float3(dot(float3(1.6605, -0.5876, -0.0728), l),
+                   dot(float3(-0.1246, 1.1329, -0.0083), l),
+                   dot(float3(-0.0182, -0.1006, 1.1187), l));
+    }
+    float3 c = clamp(l, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    return float4(srgb_encode(c.r), srgb_encode(c.g), srgb_encode(c.b), 1.0);
+}
+
+float4 PSPq(VertInOut vert_in) : TARGET
+{
+    float3 e = planes_rgb(vert_in.uv);
+    float3 nits = float3(pq_nits(e.r), pq_nits(e.g), pq_nits(e.b));
+    return sdr_out(nits / hdr_white);
+}
+
+float4 PSHlg(VertInOut vert_in) : TARGET
+{
+    float3 e = planes_rgb(vert_in.uv);
+    float3 s = float3(hlg_scene(e.r), hlg_scene(e.g), hlg_scene(e.b));
+    // The OOTF for a 1000 nit display (BT.2100: gamma 1.2) on BT.2020's luminance.
+    float ys = max(dot(s, float3(0.2627, 0.6780, 0.0593)), 0.0);
+    return sdr_out(s * (1000.0 * pow(ys, 0.2) / hdr_white));
+}
+
 technique Draw
 {
     pass
     {
         vertex_shader = VSDefault(vert_in);
         pixel_shader  = PSPlanes(vert_in);
+    }
+}
+
+technique DrawPQ
+{
+    pass
+    {
+        vertex_shader = VSDefault(vert_in);
+        pixel_shader  = PSPq(vert_in);
+    }
+}
+
+technique DrawHLG
+{
+    pass
+    {
+        vertex_shader = VSDefault(vert_in);
+        pixel_shader  = PSHlg(vert_in);
     }
 }
 "#;
@@ -212,6 +311,7 @@ impl GpuView {
                 matrix: [0.0; 16],
                 range_min: [0.0; 3],
                 range_max: [1.0; 3],
+                tone: None,
             }),
         })
     }
@@ -226,7 +326,8 @@ impl GpuView {
 
     /// Takes picture `p` (or its copy on the GPU, `gpu`) into the set not shown (made, or remade for a new size, as needed), waits
     /// for the GPU, then shows it. Its colour as OBS turns it into RGB: `matrix`,
-    /// `range_min` and `range_max` from `video_format_get_parameters`.
+    /// `range_min` and `range_max` from `video_format_get_parameters`; an HDR picture's
+    /// `tone` map after that.
     pub fn put(
         &self,
         p: &Picture,
@@ -234,6 +335,7 @@ impl GpuView {
         matrix: [f32; 16],
         range_min: [f32; 3],
         range_max: [f32; 3],
+        tone: Option<ToneMap>,
     ) -> Result<(), String> {
         if p.planes.len() < 3 {
             return Err("not Y'CbCr planes".into());
@@ -319,6 +421,7 @@ impl GpuView {
             let mut s = self.state.lock_ok();
             s.shown = Some(k);
             (s.matrix, s.range_min, s.range_max) = (matrix, range_min, range_max);
+            s.tone = tone;
             return Ok(());
         }
         {
@@ -372,6 +475,7 @@ impl GpuView {
         let mut s = self.state.lock_ok();
         s.shown = Some(k);
         (s.matrix, s.range_min, s.range_max) = (matrix, range_min, range_max);
+        s.tone = tone;
         Ok(())
     }
 
@@ -434,6 +538,15 @@ impl GpuView {
             };
             ffi::gs_effect_set_vec3(param(c"color_range_min"), &v3(s.range_min));
             ffi::gs_effect_set_vec3(param(c"color_range_max"), &v3(s.range_max));
+            // HDR: tone-mapped in the effect (bug run 2026-12: drawn as SDR).
+            let technique = match s.tone {
+                Some(t) => {
+                    ffi::gs_effect_set_float(param(c"hdr_white"), t.white.max(1.0));
+                    ffi::gs_effect_set_float(param(c"hdr_wide"), if t.wide { 1.0 } else { 0.0 });
+                    if t.hlg { c"DrawHLG" } else { c"DrawPQ" }
+                }
+                None => c"Draw",
+            };
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 crate::log(
@@ -441,7 +554,7 @@ impl GpuView {
                     &format!("IDN Source (GPU): drawing {}x{}", set.size.0, set.size.1),
                 );
             }
-            while ffi::gs_effect_loop(fx, c"Draw".as_ptr()) {
+            while ffi::gs_effect_loop(fx, technique.as_ptr()) {
                 ffi::gs_draw_sprite(tex[0], 0, set.size.0, set.size.1);
             }
         }
@@ -827,8 +940,10 @@ fn destroy(set: Set) {
 
 impl Drop for GpuView {
     fn drop(&mut self) {
-        // (Owned here: no lock taken around OBS's graphics.)
-        let s = self.state.get_mut().unwrap();
+        // (Owned here: no lock taken around OBS's graphics. A poisoned lock is taken as
+        // is, like `lock_ok`: a panic here would cross OBS's extern "C" destroy; bug run
+        // 2026-12.)
+        let s = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         for set in s.sets.iter_mut().filter_map(Option::take) {
             destroy(set);
         }

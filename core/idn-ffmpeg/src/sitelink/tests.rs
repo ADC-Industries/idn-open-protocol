@@ -58,7 +58,9 @@ fn messages_round_trip() {
     assert_eq!(a.sample_rate, 48000);
     for (got, want) in a
         .channels
-        .concat()
+        .iter()
+        .flat_map(|c| c.to_vec())
+        .collect::<Vec<f32>>()
         .iter()
         .zip([0.5, -1.0, 0.0, 0.25, 1.0, -0.125])
     {
@@ -68,6 +70,92 @@ fn messages_round_trip() {
         split_name("CAMPUS-B (Camera 1 (wide))"),
         Some(("CAMPUS-B", "Camera 1 (wide)"))
     );
+}
+
+fn no_site() -> SecureConfig {
+    SecureConfig {
+        key: None,
+        site: None,
+        require: false,
+        sticky: Default::default(),
+        input_scope: None,
+    }
+}
+
+fn found(name: &str, port: u16, groups: &[&str]) -> idn_open_protocol::discovery::Source {
+    idn_open_protocol::discovery::Source {
+        name: name.into(),
+        addr: Some("192.168.1.20".parse().unwrap()),
+        port,
+        host: String::new(),
+        groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+        routing: false,
+        listing_port: None,
+        idn_ext: Vec::new(),
+    }
+}
+
+/// A remote end on its own campus server looks on mDNS too, where its machine's programs
+/// announce (a lab check: a sender there was never offered); with a server of the machine's
+/// own, or none, one place only.
+#[test]
+fn a_remote_end_on_its_campus_server_looks_on_mdns_too() {
+    let mut s = LinkSettings::new(no_site());
+    assert_eq!(s.browser_configs().len(), 1);
+    s.mdns_too = true;
+    assert_eq!(s.browser_configs().len(), 1, "no server: mDNS once");
+    s.discovery_server = Some("127.0.0.1:5959".into());
+    let c = s.browser_configs();
+    assert_eq!(c.len(), 2);
+    assert_eq!(c[0].discovery_server.as_deref(), Some("127.0.0.1:5959"));
+    assert_eq!(c[1].discovery_server, None);
+    s.mdns_too = false;
+    assert_eq!(s.browser_configs().len(), 1);
+}
+
+/// The catalogue takes a source found in both places once (where it was found first),
+/// leaves out the far side's (whatever the case of its name), routing sources and other
+/// groups.
+#[test]
+fn the_catalogue_takes_each_source_once() {
+    let mut routing = found("RR (router)", 5003, &["public"]);
+    routing.routing = true;
+    let offered: HashSet<String> = ["NODEF (camf)".to_owned()].into();
+    let ds = Some("127.0.0.1:5959".to_owned());
+    let c = super::offers::catalogue_of(
+        [
+            (ds.clone(), found("RR (camr)", 5001, &["public"])),
+            (None, found("rr (camr)", 5001, &["public"])),
+            (ds.clone(), found("NodeF (camf)", 5002, &["public"])),
+            (ds.clone(), routing),
+            (None, found("RR (private)", 5004, &["crew"])),
+        ],
+        &offered,
+        &["public".to_owned()],
+    );
+    assert_eq!(c.len(), 1, "{c:?}");
+    let l = &c["RR (camr)"];
+    assert_eq!(l.groups, vec!["public".to_owned()]);
+    assert_eq!(l.at.as_deref(), Some("192.168.1.20:5001"));
+    assert_eq!(l.server, ds);
+}
+
+/// A source found on mDNS alone is received from mDNS, one on the Discovery Server from
+/// it: a remote end on its campus server looked for its machine's own sender (on mDNS)
+/// on the campus server, and the far end got no pictures (a lab check).
+#[test]
+fn a_source_is_received_from_where_the_catalogue_found_it() {
+    let ds = Some("127.0.0.1:5959".to_owned());
+    let c = super::offers::catalogue_of(
+        [
+            (ds.clone(), found("RR (slides)", 5002, &["public"])),
+            (None, found("RR (camr)", 5001, &["public"])),
+        ],
+        &HashSet::new(),
+        &["public".to_owned()],
+    );
+    assert_eq!(c["RR (camr)"].server, None, "found on mDNS: looked for on mDNS");
+    assert_eq!(c["RR (slides)"].server, ds);
 }
 
 /// A remote end reaches the gateway through a hand-off (idn-node.md §N.14.2), both sides see the link,
@@ -112,4 +200,39 @@ fn a_remote_end_reaches_the_gateway_through_a_hand_off() {
         assert!(Instant::now() < until, "the gateway saw the link end");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// A source that never opens the link's encoder (sound alone, NDI|HX as it came)
+/// reserves what it sends, a quarter more, not the first 8 Mbit/s for good: five
+/// sound-only sources leave room for a camera on a 40 Mbit/s link.
+#[test]
+fn a_source_without_the_encoder_reserves_what_it_sends() {
+    let two_s = Duration::from_secs(2);
+    // PCM, stereo 48 kHz: about 2.3 Mbit/s.
+    let pcm = rate::carried_reserve(2_304_000 * 2 / 8, two_s);
+    assert_eq!(pcm, 2_880_000);
+    assert!(5 * pcm + FIRST_RESERVE.min(MIN_VIDEO * 2) <= 40_000_000);
+    // An NDI|HX source at 20 Mbit/s counts as 25, not 8.
+    assert_eq!(rate::carried_reserve(20_000_000 * 2 / 8, two_s), 25_000_000);
+    // Nothing sent: the floor.
+    assert_eq!(rate::carried_reserve(0, two_s), MIN_CARRIED);
+}
+
+/// A camera's reservation counts its sound beside its pictures: the pictures get what is
+/// left after it (the sound was left out once the encoder opened; bug run 2026-12).
+#[test]
+fn a_video_source_reserves_its_sound_too() {
+    let two_s = Duration::from_secs(2);
+    let pcm = rate::beside_reserve(2_304_000 * 2 / 8, two_s);
+    assert_eq!(pcm, 2_880_000);
+    // Nothing beside the pictures: no floor added.
+    assert_eq!(rate::beside_reserve(0, two_s), 0);
+    // 40 Mbit/s, 30 taken by others: 10 left, the sound's share not the pictures'.
+    let video = rate::video_share(20_000_000, 40_000_000, 30_000_000, pcm);
+    assert_eq!(video, 10_000_000 - pcm);
+    // At least the floor, however full.
+    assert_eq!(
+        rate::video_share(20_000_000, 40_000_000, 39_000_000, pcm),
+        MIN_VIDEO
+    );
 }

@@ -3,7 +3,7 @@ name = "idn-mqtt"
 description = "IDN's MQTT crate: how a name is written as a topic level, and the MQTT 5 broker the Site Manager and a Node's local endpoint run (idn-site-manager.md §SM.6)"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.10"
+version.workspace = true
 edition = "2024"
 publish = false
 
@@ -12,12 +12,13 @@ default = ["broker"]
 # The broker, with the network crates it needs. Without it only `topic` is built (std
 # alone): what a crate publishing into a broker, not running one, takes.
 broker = [
-    "dep:idn-open-protocol", "dep:bytes", "dep:rumqttc", "dep:serde", "dep:serde_json",
+    "dep:idn-open-protocol", "dep:idn-web", "dep:bytes", "dep:rumqttc", "dep:serde", "dep:serde_json",
     "dep:tokio", "dep:idn-common", "dep:idn-store",
 ]
 
 [dependencies]
 idn-open-protocol = { path = "../idn-open-protocol", optional = true }
+idn-web = { path = "../idn-web", optional = true }
 bytes = { version = "1", optional = true }
 rumqttc = { version = "0.25", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"], optional = true }

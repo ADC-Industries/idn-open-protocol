@@ -144,13 +144,10 @@ pub fn parse_audio(m: &[u8]) -> Option<AudioBlock> {
                 &body[c * plane..(c + 1) * plane],
                 &mut v,
             );
-            v
+            v.into()
         })
         .collect();
-    Some(AudioBlock {
-        sample_rate: rate,
-        channels,
-    })
+    Some(AudioBlock::new(rate, channels))
 }
 
 /// `C`, sample rate, channels, samples a channel, the AudioSpecificConfig's length, the
@@ -420,6 +417,10 @@ impl Wants {
 struct Inner {
     conn: SiteConn,
     ctl: Mutex<Option<SiteSend>>,
+    /// Held from deciding a change of subscription to sending it, so the changes go in
+    /// the order decided (bug run 2026-12: a Subscribe decided first could follow an
+    /// Unsubscribe, and the far side sent a source nobody wanted until the link ended).
+    order: Mutex<()>,
     wants: Mutex<Wants>,
     queue: Mutex<Queue>,
     ready: Condvar,
@@ -443,6 +444,7 @@ impl Viewer {
         let inner = Arc::new(Inner {
             conn,
             ctl: Mutex::new(Some(send)),
+            order: Mutex::new(()),
             wants: Default::default(),
             queue: Default::default(),
             ready: Condvar::new(),
@@ -493,9 +495,12 @@ impl Viewer {
                         me.end(&why);
                         break;
                     }
-                    let due = me.wants.lock_ok().due();
-                    for c in due {
-                        me.send(&c);
+                    {
+                        let _order = me.order.lock_ok();
+                        let due = me.wants.lock_ok().due();
+                        for c in due {
+                            me.send(&c);
+                        }
                     }
                     std::thread::sleep(TICK);
                 }
@@ -506,6 +511,7 @@ impl Viewer {
     /// The far source to receive (its full name), or none: the one before let go. Asked
     /// for once the far catalogue has it, with a keyframe.
     pub fn want(&self, source: Option<&str>) {
+        let _order = self.inner.order.lock_ok();
         let mut w = self.inner.wants.lock_ok();
         let new = source.map(str::to_owned);
         if w.wanted == new {
@@ -608,6 +614,7 @@ impl Inner {
     fn control(&self, c: Control) {
         match c {
             Control::Catalogue { sources } => {
+                let _order = self.order.lock_ok();
                 let mut msgs = Vec::new();
                 {
                     let mut w = self.wants.lock_ok();
@@ -663,6 +670,9 @@ impl Inner {
         let source = h.source;
         // Dropping pictures until a keyframe (the reader fell behind).
         let mut skipping = false;
+        // A keyframe that found no room either: another is asked for once there is room,
+        // not left to the encoder's next periodic one (bug run 2026-12).
+        let mut ask_on_room = false;
         while let Ok(Some(m)) = r.recv() {
             if !self.wanted_is(&source) {
                 continue;
@@ -671,15 +681,24 @@ impl Inner {
                 Some(MSG_VIDEO) => {
                     let Some(v) = parse_video(&m) else { continue };
                     if skipping && !v.keyframe {
+                        if ask_on_room && self.queue.lock_ok().video < QUEUE_VIDEO {
+                            ask_on_room = false;
+                            self.send(&Control::Keyframe {
+                                source: source.clone(),
+                            });
+                        }
                         continue;
                     }
                     if self.push(ViewerEvent::Video(owned(&source, &v))) {
                         skipping = false;
+                        ask_on_room = false;
                     } else if !skipping {
                         skipping = true;
                         self.send(&Control::Keyframe {
                             source: source.clone(),
                         });
+                    } else {
+                        ask_on_room = true;
                     }
                 }
                 Some(MSG_AUDIO) => {

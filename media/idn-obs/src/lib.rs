@@ -20,6 +20,7 @@ pub mod ffi {
 }
 
 mod gpu_view;
+mod net_settings;
 mod output;
 mod panel;
 mod routed;
@@ -265,15 +266,14 @@ pub(crate) struct NetConfig {
     pub server: Option<String>,
 }
 
+/// What `net` (a source's or output's settings) connects with, as `name` in `role`.
 pub(crate) fn net_config(
-    use_node: bool,
-    passphrase: Option<&str>,
-    server: Option<&str>,
-    trust_dir: Option<&str>,
+    net: &net_settings::NetSettings,
     name: &str,
     role: idn_open_protocol::trust::DeviceRole,
 ) -> NetConfig {
-    if use_node && let Some(h) = node() {
+    let server = net.server.as_deref();
+    if net.use_node && let Some(h) = node() {
         let node_server = h
             .status()
             .ok()
@@ -286,7 +286,13 @@ pub(crate) fn net_config(
         };
     }
     NetConfig {
-        secure: secure_config(passphrase, server, trust_dir, name, role),
+        secure: secure_config(
+            net.passphrase.as_deref(),
+            server,
+            net.trust_dir.as_deref(),
+            name,
+            role,
+        ),
         link: None,
         server: server.map(str::to_owned),
     }
@@ -308,7 +314,6 @@ pub(crate) fn secure_config(
                 name: name.to_owned(),
                 role,
                 passphrase: passphrase.map(str::to_owned),
-                admin_code: None,
             },
         ) {
             Ok(e) => return Some(SecureConfig::with_site(e)),
@@ -354,7 +359,7 @@ impl ClockMap {
     fn measure() -> i64 {
         // SAFETY: no arguments.
         let mono = unsafe { ffi::os_gettime_ns() } as i64 / 100;
-        now_100ns() - mono
+        idn_open_protocol::api::timestamp_now() - mono
     }
 
     pub(crate) fn map(&mut self, obs_ns: u64) -> i64 {
@@ -364,10 +369,6 @@ impl ClockMap {
         }
         (obs_ns / 100) as i64 + self.offset
     }
-}
-
-pub(crate) fn now_100ns() -> i64 {
-    idn_common::epoch::now().as_nanos() as i64 / 100
 }
 
 /// The video threads setting, on sources and outputs alike: the library has one pool
@@ -394,6 +395,15 @@ pub(crate) fn apply_threads(n: usize) {
         idn_open_protocol::set_worker_threads(n);
         log(ffi::LOG_INFO, &format!("video threads: {n}"));
     }
+}
+
+/// The longest wait between tries to open a source's input (`IDN_INPUT_OPEN_RETRY_S`,
+/// seconds, at least 1; default 30).
+pub(crate) fn input_retry_max() -> std::time::Duration {
+    let s = idn_common::switches::value("IDN_INPUT_OPEN_RETRY_S")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(30);
+    std::time::Duration::from_secs(s.max(1))
 }
 
 /// FFmpeg, probed once: decodes NDI|HX and `codec/1` pictures for the sources and

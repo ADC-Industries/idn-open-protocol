@@ -20,6 +20,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 pub(crate) struct Told {
     audit: Mutex<Vec<(String, String, Value)>>,
     published: Mutex<Vec<(String, Value)>>,
+    /// Whether a loopback peer is a trusted proxy (the Site Manager's tunnel).
+    trust_proxy: std::sync::atomic::AtomicBool,
 }
 
 struct RecHost(Arc<Told>);
@@ -57,7 +59,7 @@ impl Host for RecHost {
         })
     }
     fn is_program(&self, h: &axum::http::HeaderMap) -> bool {
-        idn_open_protocol::web::bearer(h) == Some(API_KEY)
+        idn_web::bearer(h) == Some(API_KEY)
     }
     fn login(
         &self,
@@ -78,6 +80,13 @@ impl Host for RecHost {
             .audit
             .lock_ok()
             .push((who.into(), action.into(), detail));
+    }
+    fn trusted_proxy(&self, peer: std::net::IpAddr) -> bool {
+        peer.is_loopback()
+            && self
+                .0
+                .trust_proxy
+                .load(std::sync::atomic::Ordering::Relaxed)
     }
     fn publish(&self, topic: &str, body: &Value, _: bool) {
         self.0
@@ -198,12 +207,22 @@ async fn published(told: &Told, topic: &str, event: &str) -> Value {
     panic!("nothing published on {topic} for {event}");
 }
 
-fn audited(told: &Told, action: &str) -> Option<(String, Value)> {
-    told.audit
-        .lock_ok()
-        .iter()
-        .find(|(_, a, _)| a == action)
-        .map(|(w, _, d)| (w.clone(), d.clone()))
+/// What Voice audited for `action` (the first record), waited for a while: the hub's
+/// host writes records on a thread of its own.
+async fn audited(told: &Told, action: &str) -> Option<(String, Value)> {
+    for _ in 0..60 {
+        let found = told
+            .audit
+            .lock_ok()
+            .iter()
+            .find(|(_, a, _)| a == action)
+            .map(|(w, _, d)| (w.clone(), d.clone()));
+        if found.is_some() {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -266,7 +285,7 @@ async fn enrolment_codes_work_once_within_their_time_and_wrong_ones_are_throttle
     assert_eq!(e["handset"]["name"], "Truck 12");
     assert_eq!(e["urls"][0], format!("http://{addr}/voice"));
     assert!(e["cert_sha256"].is_null());
-    assert!(audited(&told, "voice.handset.enrol").is_some());
+    assert!(audited(&told, "voice.handset.enrol").await.is_some());
     // The credential is kept as a hash only.
     let stored = v.hub.handset_find("Truck 12").unwrap();
     assert!(!stored.secret_sha256.contains(cred) && stored.secret_sha256.len() == 64);
@@ -328,6 +347,33 @@ async fn enrolment_codes_work_once_within_their_time_and_wrong_ones_are_throttle
     let t12 = list.iter().find(|h| h["name"] == "Truck 12").unwrap();
     assert_eq!(t12["enrolled"], true);
     assert_eq!(t12["connected"], 0);
+}
+
+/// Behind the Site Manager's tunnel an enrolment is audited with the client's address,
+/// the one its tries are counted by, not the tunnel's.
+#[tokio::test(flavor = "multi_thread")]
+async fn enrolment_is_audited_with_the_clients_address() {
+    let (addr, v, told) = server().await;
+    told.trust_proxy
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    v.hub.handset_add("Truck 3").unwrap();
+    let (_, code) = v
+        .hub
+        .handset_code("Truck 3", Duration::from_secs(60))
+        .unwrap();
+    let (st, e) = call(
+        addr,
+        "POST",
+        "/voice/api/enrol",
+        &[("X-Forwarded-For", "203.0.113.7")],
+        &json!({"code": code}),
+    )
+    .await;
+    assert_eq!(st, 200, "{e}");
+    let (_, d) = audited(&told, "voice.handset.enrol")
+        .await
+        .expect("no enrolment audited");
+    assert_eq!(d["address"], "203.0.113.7");
 }
 
 /// A handset's secrets never cross plain HTTP from a connection that isn't the Site
@@ -497,7 +543,7 @@ async fn a_handset_signs_in_with_its_credential_is_never_admin_and_revoking_ends
             .await
             .is_err()
     );
-    assert!(audited(&told, "voice.handset.revoke").is_some());
+    assert!(audited(&told, "voice.handset.revoke").await.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -556,7 +602,7 @@ async fn the_sites_program_puts_a_driver_on_a_live_handset_and_takes_them_off() 
     }
     joined.sort();
     assert_eq!(joined, vec![dispatch, secret, yard]);
-    let (_, d) = audited(&told, "voice.driver.assign").unwrap();
+    let (_, d) = audited(&told, "voice.driver.assign").await.unwrap();
     assert_eq!(d["past_gates"], json!(["Dispatch", "Secret"]));
     // The gate stays for everyone else.
     let mut b = Client::connect(addr, &bob, "").await;
@@ -610,7 +656,63 @@ async fn the_sites_program_puts_a_driver_on_a_live_handset_and_takes_them_off() 
     let hello = h.wait("hello").await;
     assert_eq!(hello["me"]["name"], "Handset Truck 12");
     assert!(hello["me"]["driver"].is_null());
-    assert!(audited(&told, "voice.driver.clear").is_some());
+    assert!(audited(&told, "voice.driver.clear").await.is_some());
+}
+
+/// A driver assigned again without a channel keeps only what their roles allow there: in
+/// an Auth channel that lets them listen only, their talk ends and none starts; assigned
+/// it again, they talk there again (bug run 2026-12).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_taken_from_an_assignment_keeps_only_what_the_roles_allow() {
+    let (addr, v, _told) = server().await;
+    let ann = login(addr, "ann").await;
+    let stage = make_channel(
+        addr,
+        &ann,
+        json!({"name": "Stage", "kind": "walkie", "access": "auth", "allow": [{"role": "crew", "talk": false}]}),
+    )
+    .await;
+    let (_, cred) = provision(addr, &ann, "Truck 20").await;
+    let mut h = handset(addr, &cred, "").await;
+    let dan = |channels: Value| {
+        serde_json::from_value(
+            json!({"id": "D20", "name": "Dan", "roles": ["crew"], "channels": channels}),
+        )
+        .ok()
+    };
+    v.hub
+        .assign_driver("Truck 20", dan(json!(["Stage"])), "test")
+        .unwrap();
+    h.wait("hello").await;
+    let j = h.wait("joined").await;
+    assert_eq!(j["channel"].as_u64(), Some(stage));
+    assert_eq!(j["may_talk"], true);
+    h.send(json!({"t": "talk", "on": true, "channel": stage}))
+        .await;
+    while h.wait("talking").await["on"] != true {}
+
+    // Stage no longer assigned: still in it (crew may listen), the talk ended.
+    v.hub
+        .assign_driver("Truck 20", dan(json!([])), "test")
+        .unwrap();
+    let t = h.wait("talking").await;
+    assert_eq!(t["on"], false, "{t}");
+    assert_eq!(t["why"], "driver changed");
+    h.send(json!({"t": "talk", "on": true, "channel": stage}))
+        .await;
+    assert_eq!(
+        h.wait("error").await["error"],
+        "you can't talk in this channel"
+    );
+    assert!(h.held.iter().all(|m| m["t"] != "left"));
+
+    // Assigned it again: talk there again.
+    v.hub
+        .assign_driver("Truck 20", dan(json!(["Stage"])), "test")
+        .unwrap();
+    h.send(json!({"t": "talk", "on": true, "channel": stage}))
+        .await;
+    while h.wait("talking").await["on"] != true {}
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -654,8 +756,8 @@ async fn sos_reaches_dispatch_once_until_acknowledged() {
     let ev = published(&told, "events", "sos").await;
     assert_eq!(ev["handset"]["name"], "Truck 3");
     assert_eq!(published(&told, "events", "sos_ack").await["by"], "ann");
-    assert!(audited(&told, "voice.sos").is_some());
-    assert_eq!(audited(&told, "voice.sos.ack").unwrap().0, "ann");
+    assert!(audited(&told, "voice.sos").await.is_some());
+    assert_eq!(audited(&told, "voice.sos.ack").await.unwrap().0, "ann");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -718,7 +820,7 @@ async fn a_dropped_handset_resumes_with_its_token_and_hears_what_came_meanwhile(
 
     // Two of the client's tries resumed with the same token (overlapping reconnects):
     // the token the first's `hello` gave, which the client kept, still works after the
-    // second won (lab 597(e): a fresh session, the held talk under a new talker).
+    // second won (a lab check: a fresh session, the held talk under a new talker).
     let mut h4 = handset(addr, &cred, &format!("?resume={fresh}")).await;
     assert_eq!(h4.hello["resumed"], true);
     assert_eq!(h3.wait("bye").await["why"], "resumed on another connection");

@@ -197,9 +197,13 @@ impl Service {
             Source::Slideshow(slideshow_from_json(&v["slideshow"], &self.media)?)
         } else if v["ptz"].is_object() {
             Source::Ptz {
-                camera: v["ptz"]["camera"]
-                    .as_u64()
-                    .ok_or("ptz camera: an input id")? as u32,
+                // (Out of range is an error, not another input: bug run 2026-12.)
+                camera: u32::try_from(
+                    v["ptz"]["camera"]
+                        .as_u64()
+                        .ok_or("ptz camera: an input id")?,
+                )
+                .map_err(|_| "ptz camera: no such input")?,
                 preset: v["ptz"]["preset"]
                     .as_u64()
                     .ok_or("ptz preset: 1 to 16")?
@@ -207,9 +211,12 @@ impl Service {
             }
         } else if v["virtual"].is_object() {
             Source::Virtual {
-                input: v["virtual"]["input"]
-                    .as_u64()
-                    .ok_or("virtual input: an input id")? as u32,
+                input: u32::try_from(
+                    v["virtual"]["input"]
+                        .as_u64()
+                        .ok_or("virtual input: an input id")?,
+                )
+                .map_err(|_| "virtual input: no such input")?,
                 view: view_from_json(&v["virtual"]["view"]),
             }
         } else {
@@ -256,11 +263,7 @@ impl Service {
         }
         // A countdown title needs its timer: five minutes, unless there is one.
         if v["title"].to_string().contains("{timer:countdown}")
-            && !sw.state()["timers"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|t| t["name"] == "countdown")
+            && !sw.timer_names().iter().any(|n| n == "countdown")
             && sw
                 .timer(
                     "countdown",
@@ -376,11 +379,25 @@ impl Service {
         done(r)
     }
 
-    /// An input's sound delayed: {"id", "ms": 0 to 500}.
-    pub(super) fn cmd_audio_offset(&self, c: &Call<'_>) -> Result<Value, String> {
-        done(c.sw.input_audio_offset(
-            c.id("id")?,
-            c.v["ms"].as_u64().ok_or("ms: 0 to 500")?.min(500) as u32,
+    /// An input's delays: {"id", "picture_ms": 0 to 2000, "sound_ms": −500 to 2000}; one
+    /// not given stays as it is.
+    pub(super) fn cmd_input_delay(&self, c: &Call<'_>) -> Result<Value, String> {
+        let id = c.id("id")?;
+        let (picture, sound) = c.sw.input_delays_now(id)?;
+        let ms = |k: &str, now: i64, least: i64, most: i64| match &c.v[k] {
+            Value::Null => Ok(now),
+            v => v
+                .as_i64()
+                .map(|x| x.clamp(least, most))
+                .ok_or(format!("{k}: {least} to {most}")),
+        };
+        if c.v["picture_ms"].is_null() && c.v["sound_ms"].is_null() {
+            return Err("picture_ms (0 to 2000) or sound_ms (-500 to 2000)".into());
+        }
+        done(c.sw.input_delays(
+            id,
+            ms("picture_ms", i64::from(picture), 0, 2000)? as u32,
+            ms("sound_ms", i64::from(sound), -500, 2000)? as i32,
         ))
     }
 }

@@ -6,7 +6,6 @@ use super::*;
 use idn_common::backoff::Backoff;
 use idn_common::sync::LockOk as _;
 use std::collections::BTreeMap;
-use std::net::SocketAddrV4;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -355,49 +354,31 @@ pub fn find(
 pub fn service_types(timeout: Duration, opts: &BrowseOptions) -> io::Result<Vec<String>> {
     let q = MdnsQuerier::open(opts)?;
     let enum_name = name("_services._dns-sd._udp.local");
-    let pkt = dns::encode_query(0, &[(enum_name.clone(), TYPE_PTR)], false);
-    let dest = SocketAddr::V4(SocketAddrV4::new(MDNS_GROUP, MDNS_PORT));
+    let pkt = super::engine::query_datagram(
+        &[(enum_name.clone(), TYPE_PTR)],
+        &[],
+        super::engine::Ask::SOURCES.unicast,
+    );
     let mut types = std::collections::BTreeSet::new();
     let start = Instant::now();
     let mut next = start;
-    let mut buf = [0u8; 9000];
     while start.elapsed() < timeout {
         if Instant::now() >= next {
             // From the ephemeral sockets (unicast replies) AND from port 5353 on every
             // interface (multicast replies): a firewall that only admits UDP 5353 would
             // otherwise drop every answer.
-            for (_, s) in &q.oneshot {
-                let _ = s.send_to(&pkt, dest);
-            }
-            if let Some(s) = &q.shared {
-                for i in &q.ifaces {
-                    if socket2::SockRef::from(s).set_multicast_if_v4(i).is_ok() {
-                        let _ = s.send_to(&pkt, dest);
-                    }
-                }
-            }
+            q.send_out(&pkt, |_| {});
             next = Instant::now() + Duration::from_millis(700);
         }
-        let mut got = false;
-        for s in q.shared.iter().chain(q.oneshot.iter().map(|(_, s)| s)) {
-            // At most 256 per socket per call: a flood (a switching loop replicating
-            // multicast) must not starve queries, expiry and the stop check (R1-97).
-            for _ in 0..256 {
-                let Ok((n, _)) = s.recv_from(&mut buf) else {
-                    break;
-                };
-                got = true;
-                if let Some(m) = dns::parse(&buf[..n]).filter(|m| m.is_response()) {
-                    for r in &m.records {
-                        if let RData::Ptr(t) = &r.data
-                            && name_eq(&r.name, &enum_name)
-                        {
-                            types.insert(t.join(".").to_lowercase());
-                        }
-                    }
+        let got = q.each_response(|m| {
+            for r in &m.records {
+                if let RData::Ptr(t) = &r.data
+                    && name_eq(&r.name, &enum_name)
+                {
+                    types.insert(t.join(".").to_lowercase());
                 }
             }
-        }
+        });
         if !got {
             std::thread::sleep(Duration::from_millis(20));
         }

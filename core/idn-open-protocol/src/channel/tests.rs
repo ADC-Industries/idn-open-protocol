@@ -52,7 +52,10 @@ fn the_cap_holds_and_trouble_slows_the_right_transfers() {
         }
     });
     let took = t.elapsed().as_secs_f64();
-    assert!((1.6..2.6).contains(&took), "{took}");
+    // (Above only by a stall: the bucket makes up for late wake-ups, up to a second's
+    // worth each, so a loaded host stretches it by its last one alone; bug run 2026-12:
+    // 2.6 s was a wall-clock bound such a host could miss.)
+    assert!((1.6..6.0).contains(&took), "{took}");
 
     // Trouble with one device: per device it concerns only that one; for "all
     // transfers" it counts for everyone.
@@ -60,29 +63,30 @@ fn the_cap_holds_and_trouble_slows_the_right_transfers() {
     assert!(trouble_with(Some("aa11")) && trouble_with(None));
     assert!(!trouble_with(Some("bb22")));
 
-    // A transfer slowed by trouble runs at half the speed it had.
-    let mut p = Pace::default();
-    let t = Instant::now();
-    rt.block_on(async {
-        while t.elapsed() < Duration::from_millis(500) {
-            p.next(64 << 10, false).await;
-            tokio::time::sleep(Duration::from_millis(10)).await; // ~6.5 MB/s
-        }
-    });
-    let before = p.sent as f64 / t.elapsed().as_secs_f64();
+    // A transfer slowed by trouble runs at half the speed it had: here 4 MB in its last
+    // second, so 2 MB/s. (The speed it had is set, not timed with sleeps a loaded host
+    // stretches; bug run 2026-12.)
+    let mut p = Pace {
+        started: Instant::now() - Duration::from_secs(1),
+        sent: 4_000_000,
+        slowed: None,
+    };
     let t = Instant::now();
     let mut sent = 0u64;
     rt.block_on(async {
-        while t.elapsed() < Duration::from_secs(2) {
+        while t.elapsed() < Duration::from_secs(1) {
             p.next(64 << 10, true).await;
             sent += 64 << 10;
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     });
+    let rate = p.slowed.as_ref().map_or(0.0, |(r, _)| *r);
+    assert!((1.9e6..=2.0e6).contains(&rate), "slowed to {rate:.0} B/s");
+    // Its bucket holds it there: never above (it starts empty), below only by a take still
+    // waiting at the end (the bucket counts the time a late wake-up took).
     let during = sent as f64 / t.elapsed().as_secs_f64();
     assert!(
-        (0.35..0.65).contains(&(during / before)),
-        "{before:.0} B/s before, {during:.0} B/s slowed"
+        (rate * 0.5..=rate * 1.01).contains(&during),
+        "{during:.0} B/s slowed to {rate:.0} B/s"
     );
 }
 
@@ -121,4 +125,22 @@ fn a_request_goes_again_only_to_endpoints_it_never_reached() {
     a.note(29210, false);
     a.note(29211, true);
     assert_eq!(a.resend(), vec![29210]);
+}
+
+#[test]
+fn a_connection_moving_a_file_is_not_idle() {
+    // Used longer ago than the idle close: a transfer over 5 minutes (bug run 2026-12).
+    let Some(long_ago) = Instant::now().checked_sub(IDLE_CLOSE + Duration::from_secs(1)) else {
+        return; // (A machine up for less than that: nothing to show.)
+    };
+    let transfers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let last_used = Arc::new(Mutex::new(long_ago));
+    assert!(is_idle(*last_used.lock_ok(), 0));
+    let busy = Transfer::new(transfers.clone(), last_used.clone());
+    assert_eq!(transfers.load(Ordering::Relaxed), 1);
+    assert!(!is_idle(*last_used.lock_ok(), transfers.load(Ordering::Relaxed)));
+    // Done: no longer counted, and used just now.
+    drop(busy);
+    assert_eq!(transfers.load(Ordering::Relaxed), 0);
+    assert!(!is_idle(*last_used.lock_ok(), 0));
 }

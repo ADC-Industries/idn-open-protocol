@@ -48,10 +48,12 @@ impl Service {
             // A sound card: {"card": DEVICE or null (the default), "first": 1…}.
             x if x.get("card").is_some() => AudioSource::Card {
                 device: x["card"].as_str().filter(|d| !d.is_empty() && *d != "default").map(str::to_owned),
-                first: (x["first"].as_u64().unwrap_or(1).max(1) - 1) as u16,
+                // (Out of range is an error, not another channel or input: bug run 2026-12.)
+                first: u16::try_from(x["first"].as_u64().unwrap_or(1).max(1) - 1)
+                    .map_err(|_| "first: a channel, from 1")?,
             },
             x => match x["input"].as_u64() {
-                Some(i) => AudioSource::Input(i as u32),
+                Some(i) => AudioSource::Input(u32::try_from(i).map_err(|_| "input: no such input")?),
                 None => return Err("source: \"none\", \"program\", \"routed\", {\"input\": id} or {\"card\": device}".into()),
             },
         };
@@ -63,8 +65,8 @@ impl Service {
                 source,
                 c.f("gain_db", f64::from(gain_now)),
                 v["delay_ms"]
-                    .as_u64()
-                    .map_or(delay_now, |d| d.min(u32::MAX as u64) as u32),
+                    .as_i64()
+                    .map_or(delay_now, |d| d.clamp(0, 2000) as u32),
             )
             .and_then(|()| match v["denoise"].as_bool() {
                 Some(on) => sw.audio_denoise(on),
@@ -84,8 +86,8 @@ impl Service {
         let solo = match &v["solo"] {
             Value::Array(a) => Some(
                 a.iter()
-                    .filter_map(|i| i.as_u64())
-                    .map(|i| i as u32)
+                    // (One out of range names no input: not another one, cut down.)
+                    .filter_map(|i| u32::try_from(i.as_u64()?).ok())
                     .collect(),
             ),
             _ => None,

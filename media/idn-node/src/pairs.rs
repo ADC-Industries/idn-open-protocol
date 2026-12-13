@@ -280,12 +280,18 @@ impl Pairs {
         let mut o = self.once.lock_ok();
         let mut list = self.list.lock_ok();
         for fp in &gone {
-            o.remove(fp);
-            if let Some(l) = list.iter().find(|l| l.fp == *fp) {
+            // Linked again as remembered since the look above (`add` between the two
+            // locks): its one-time entry is gone, or its list entry no longer one-time;
+            // that link stays (it was dropped from memory until the next start; bug run
+            // 2026-12).
+            if o.remove(fp).is_none() {
+                continue;
+            }
+            if let Some(l) = list.iter().find(|l| l.fp == *fp && l.once) {
                 let t = format!("the link for this time with {} ended", l.name);
                 self.said(true, t);
             }
-            list.retain(|l| l.fp != *fp);
+            list.retain(|l| !(l.fp == *fp && l.once));
         }
         drop((o, list));
         changed();
@@ -755,6 +761,33 @@ impl Pairs {
     }
 }
 
+impl Pairs {
+    /// A request waiting, as a caller who may not have its code is told of it: who asks
+    /// and how long is left, never the code (for the Node's own session agent, which
+    /// says so on the desktop; the code is compared in the panel).
+    /// A request put as waiting, for a test of what callers are told of it.
+    #[cfg(test)]
+    pub(crate) fn asked_for_test(&self, by: &str, code: &str) {
+        *self.incoming.lock_ok() = Some(Incoming {
+            by: by.into(),
+            code: code.into(),
+            until: Instant::now() + Duration::from_secs(30),
+            answer: None,
+        });
+    }
+
+    pub fn asking(&self) -> Option<Element> {
+        let i = self.incoming.lock_ok();
+        let r = i.as_ref().filter(|r| r.answer.is_none())?;
+        let left = r.until.saturating_duration_since(Instant::now()).as_secs();
+        Some(
+            Element::new("incoming")
+                .with_attr("by", &r.by)
+                .with_attr("left_s", &left.to_string()),
+        )
+    }
+}
+
 /// The computers that take links on the network now, found within two seconds.
 pub fn find() -> Vec<Found> {
     idn_open_protocol::discovery::service::find(pair::SERVICE, Duration::from_secs(2))
@@ -773,8 +806,10 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
 
-    fn wait_for(what: impl Fn() -> bool) -> bool {
-        idn_common::testing::wait_until(Duration::from_secs(10), what)
+    /// Waits up to 10 s for `f`; fails the test naming `what`.
+    #[track_caller]
+    fn wait(what: &str, f: impl FnMut() -> bool) {
+        idn_common::testing::wait_for(what, Duration::from_secs(10), f)
     }
 
     #[test]
@@ -800,10 +835,9 @@ mod tests {
         // Asked: both show the same code; A accepts and remembers B.
         let (to, code) = b.ask(addr, "Bravo", &kb.spki(), b_changed.clone()).unwrap();
         assert_eq!(to, "Alpha");
-        assert!(wait_for(|| a
-            .element(true, true)
-            .child("incoming")
-            .is_some()));
+        wait("the request at A", || {
+            a.element(true, true).child("incoming").is_some()
+        });
         let inc = a.element(true, true).child("incoming").cloned().unwrap();
         assert_eq!(inc.attr("code"), Some(code.as_str()));
         assert!(inc.attr("by").unwrap().starts_with("Bravo"));
@@ -817,17 +851,24 @@ mod tests {
         )
         .unwrap();
         // B keeps it only once its own person says the codes matched.
-        assert!(wait_for(|| b
-            .element(true, true)
-            .child("outgoing")
-            .is_some_and(|o| o.attr("state") == Some("accepted"))));
+        wait("B told it was accepted", || {
+            b.element(true, true)
+                .child("outgoing")
+                .is_some_and(|o| o.attr("state") == Some("accepted"))
+        });
         assert!(b.list().is_empty());
         b.confirm(true, None).unwrap();
-        assert!(wait_for(|| b.list().len() == 1 && a.list().len() == 1));
+        wait("the pair kept on both", || {
+            b.list().len() == 1 && a.list().len() == 1
+        });
         assert_eq!(a.list()[0].fp, kb.fingerprint());
         assert!(!a.list()[0].once && !b.list()[0].once);
         assert_eq!(Pairs::load(dir.join("a.xml")).list(), a.list());
-        assert!(told.load(Ordering::Relaxed) >= 2);
+        // (Told after the pair is kept: asked at once, the second telling was still on its
+        // way, once in a release full run.)
+        wait("A's programs told of the request and of the pair", || {
+            told.load(Ordering::Relaxed) >= 2
+        });
         // Both have a line for the Node's log (none reached it: lab 516-B), taken once.
         assert_eq!(a.news(), ["link: linked with Bravo"]);
         assert_eq!(b.news(), ["link: linked with Alpha"]);
@@ -836,39 +877,38 @@ mod tests {
         assert!(a.remove(pair::short(&kb.fingerprint())) && b.remove(&ka.fingerprint()));
         std::thread::sleep(REQUEST_GAP);
         b.ask(addr, "Bravo", &kb.spki(), b_changed.clone()).unwrap();
-        assert!(wait_for(|| a
-            .element(true, true)
-            .child("incoming")
-            .is_some()));
+        wait("the request at A", || {
+            a.element(true, true).child("incoming").is_some()
+        });
         a.answer(false, false, None).unwrap();
-        assert!(wait_for(|| {
+        wait("B told it was rejected", || {
             b.element(true, true)
                 .child("outgoing")
                 .is_some_and(|o| o.attr("state") == Some("rejected"))
-        }));
+        });
         assert!(a.list().is_empty() && b.list().is_empty());
         // Accepted here, then cancelled there (lab 484-A): nothing kept on either side.
         std::thread::sleep(REQUEST_GAP);
         let (_, code) = b.ask(addr, "Bravo", &kb.spki(), b_changed.clone()).unwrap();
-        assert!(wait_for(|| a
-            .element(true, true)
-            .child("incoming")
-            .is_some()));
+        wait("the request at A", || {
+            a.element(true, true).child("incoming").is_some()
+        });
         a.answer(true, false, Some(&code)).unwrap();
-        assert!(wait_for(|| b
-            .element(true, true)
-            .child("outgoing")
-            .is_some_and(|o| o.attr("state") == Some("accepted"))));
+        wait("B told it was accepted", || {
+            b.element(true, true)
+                .child("outgoing")
+                .is_some_and(|o| o.attr("state") == Some("accepted"))
+        });
         assert!(
             a.list().is_empty(),
             "not kept before the other side confirms"
         );
         b.confirm(false, None).unwrap();
-        assert!(wait_for(|| {
+        wait("B's request cancelled", || {
             b.element(true, true)
                 .child("outgoing")
                 .is_some_and(|o| o.attr("state") == Some("cancelled"))
-        }));
+        });
         std::thread::sleep(Duration::from_millis(300));
         assert!(a.list().is_empty() && b.list().is_empty());
         // Asked again at once: too soon.

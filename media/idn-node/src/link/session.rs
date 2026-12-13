@@ -3,20 +3,20 @@
 //! A service lives in session 0 and can neither show anything to the person nor capture or
 //! drive their screen, so it starts the helper there:
 //!
-//! - [`Role::Agent`] (`idn-session`): the session agent, one per logged-on session, as
-//!   that session's user (never SYSTEM): the session's services, lists and notices.
-//!   Started again when it ends; ended when its user logs off.
-//! - [`Role::Desktop`] (`idn-session --desktop`): the desktop worker for remote support,
-//!   one, in the active console session on whichever desktop has the input: the user's
-//!   token on their desktop, winlogon's (SYSTEM) at the login screen and on the secure
-//!   desktop. Started again on the new desktop whenever the input desktop switches (the
+//! - The session agent (`idn-session`, [`HelperSupervisor::start_agents`]): one per
+//!   logged-on session, as that session's user (never SYSTEM): the session's services,
+//!   lists and notices. Started again when it ends; ended when its user logs off.
+//! - The desktop worker (`idn-session --desktop`, [`HelperSupervisor::start_desktop`])
+//!   for remote support: one, in the active console session on whichever desktop has the
+//!   input: the user's token on their desktop, winlogon's (SYSTEM) at the login screen and
+//!   on the secure desktop. Started again on the new desktop whenever the input desktop switches (the
 //!   worker sees the switch and ends with [`EXIT_TO_DEFAULT`] or [`EXIT_TO_WINLOGON`]).
 //!   Each launch gets a new one-time secret in its environment
 //!   ([`crate::link::worker::SECRET_ENV`]), noted with its process id in the
 //!   [`crate::link::worker::Launches`] the local API checks the worker against.
 //!
-//! [`HelperSupervisor::start`] keeps one role running until it is stopped. The building
-//! blocks ([`active_console_session`], [`input_desktop_name`], [`launch_in_session`],
+//! A [`HelperSupervisor`] keeps one role running until it is stopped. The building blocks
+//! ([`active_console_session`], [`input_desktop_name`], [`launch_in_session_with`],
 //! [`attach_to_input_desktop`]) are public.
 //!
 //! Off Windows the supervisor is a no-op: the agent is started in the user's session by
@@ -27,15 +27,6 @@
 #[cfg(windows)]
 pub use imp::*;
 
-/// Which of the helper's roles a supervisor keeps running.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    /// The session agent: one per logged-on session, as its user.
-    Agent,
-    /// The desktop worker: one, on the console session's input desktop.
-    Desktop,
-}
-
 #[cfg(not(windows))]
 mod stub {
     /// A no-op on non-Windows: nothing to do, so starting one does nothing.
@@ -43,7 +34,7 @@ mod stub {
 
     impl HelperSupervisor {
         /// Does nothing off Windows.
-        pub fn start(_cmdline: String, _role: super::Role) -> HelperSupervisor {
+        pub fn start_agents(_cmdline: String) -> HelperSupervisor {
             HelperSupervisor
         }
         /// Does nothing off Windows.
@@ -66,7 +57,7 @@ mod imp {
     use std::io;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_TIMEOUT};
     use windows_sys::Win32::Security::{
         DuplicateTokenEx, SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
@@ -295,15 +286,10 @@ mod imp {
     }
 
     /// Starts `cmdline` in `session` on `desktop` (a name like `Default` or `Winlogon`,
-    /// under `winsta0`), as the session's user or SYSTEM. The service must hold
-    /// `SE_INCREASE_QUOTA` and `SE_ASSIGNPRIMARYTOKEN` (a LocalSystem service does).
-    pub fn launch_in_session(session: u32, cmdline: &str, desktop: &str) -> io::Result<Child> {
-        launch_with(session_token(session)?, cmdline, desktop, &[])
-    }
-
-    /// As [`launch_in_session`], with `env` added to (or replacing in) the environment the
-    /// process gets (a secret for it alone: nothing on its command line, which every user
-    /// may read).
+    /// under `winsta0`), as the session's user or SYSTEM, with `env` added to (or replacing
+    /// in) the environment the process gets (a secret for it alone: nothing on its command
+    /// line, which every user may read). The service must hold `SE_INCREASE_QUOTA` and
+    /// `SE_ASSIGNPRIMARYTOKEN` (a LocalSystem service does).
     pub fn launch_in_session_with(
         session: u32,
         cmdline: &str,
@@ -432,8 +418,8 @@ mod imp {
         }
     }
 
-    /// Keeps one of the helper's roles running ([`super::Role`]). Start it once; it runs
-    /// a background thread that starts the helper again when it ends, or (the desktop
+    /// Keeps one of the helper's roles running (the session agents or the desktop worker).
+    /// Start it once; it runs a background thread that starts the helper again when it ends, or (the desktop
     /// worker) when the console session or the input desktop changes, until
     /// [`HelperSupervisor::stop`].
     pub struct HelperSupervisor {
@@ -442,19 +428,14 @@ mod imp {
     }
 
     impl HelperSupervisor {
-        /// Starts supervising `cmdline` in `role`.
-        pub fn start(cmdline: String, role: super::Role) -> HelperSupervisor {
+        /// Starts supervising the session agents `cmdline`: one per session someone is
+        /// logged on in.
+        pub fn start_agents(cmdline: String) -> HelperSupervisor {
             let stop = Arc::new(AtomicBool::new(false));
             let s = stop.clone();
             let join = std::thread::Builder::new()
-                .name(match role {
-                    super::Role::Agent => "idn-session-agents".into(),
-                    super::Role::Desktop => "idn-session-desktop".into(),
-                })
-                .spawn(move || match role {
-                    super::Role::Agent => supervise_agents(&s, &cmdline),
-                    super::Role::Desktop => supervise(&s, &cmdline, None),
-                })
+                .name("idn-session-agents".into())
+                .spawn(move || supervise_agents(&s, &cmdline))
                 .ok();
             HelperSupervisor { stop, join }
         }
@@ -471,7 +452,7 @@ mod imp {
             let join = std::thread::Builder::new()
                 .name("idn-session-desktop".into())
                 .spawn(move || {
-                    supervise(&s, &cmdline, Some(launches.as_ref()));
+                    supervise_desktop(&s, &cmdline, &launches);
                     launches.clear();
                 })
                 .ok();
@@ -522,6 +503,63 @@ mod imp {
     /// shortest wait.
     const RAN_LONG: Duration = Duration::from_secs(30);
 
+    /// When a helper that ended by itself (or wouldn't start) may start again: after a
+    /// wait that grows while it keeps ending soon, 1 s up to a minute, the shortest again
+    /// once one ran [`RAN_LONG`].
+    struct Restarts {
+        started: Instant,
+        waits: idn_common::backoff::Backoff,
+        not_before: Option<Instant>,
+    }
+
+    impl Restarts {
+        fn new() -> Restarts {
+            Restarts {
+                started: Instant::now(),
+                waits: idn_common::backoff::Backoff::new(
+                    Duration::from_secs(1),
+                    Duration::from_secs(60),
+                ),
+                not_before: None,
+            }
+        }
+
+        /// One started now.
+        fn started(&mut self) {
+            self.started = Instant::now();
+            self.not_before = None;
+        }
+
+        /// The one started last ended by itself: how long it ran, and the wait before the
+        /// next (from now).
+        fn ended(&mut self) -> (Duration, Duration) {
+            let ran = self.left();
+            (ran, self.failed())
+        }
+
+        /// The one started last was ended (it moved, or ended by itself): how long it ran.
+        /// No wait from this alone.
+        fn left(&mut self) -> Duration {
+            let ran = self.started.elapsed();
+            if ran >= RAN_LONG {
+                self.waits.reset();
+            }
+            ran
+        }
+
+        /// A start failed: the wait before the next (from now).
+        fn failed(&mut self) -> Duration {
+            let wait = self.waits.next();
+            self.not_before = Some(Instant::now() + wait);
+            wait
+        }
+
+        /// The wait isn't over.
+        fn waiting(&self) -> bool {
+            self.not_before.is_some_and(|t| Instant::now() < t)
+        }
+    }
+
     /// The sessions someone is logged on in (session 0, the services', left out).
     fn user_sessions() -> Vec<u32> {
         let mut info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
@@ -551,12 +589,9 @@ mod imp {
     /// user logs off. One agent a session is the agent's own rule too (its named mutex).
     fn supervise_agents(stop: &AtomicBool, cmdline: &str) {
         use std::collections::HashMap;
-        use std::time::Instant;
         struct Slot {
             child: Option<Child>,
-            started: Instant,
-            waits: idn_common::backoff::Backoff,
-            not_before: Option<Instant>,
+            restarts: Restarts,
         }
         let mut agents: HashMap<u32, Slot> = HashMap::new();
         while !stop.load(Ordering::Relaxed) {
@@ -567,68 +602,55 @@ mod imp {
             for session in sessions {
                 let slot = agents.entry(session).or_insert_with(|| Slot {
                     child: None,
-                    started: Instant::now(),
-                    waits: idn_common::backoff::Backoff::new(
-                        Duration::from_secs(1),
-                        Duration::from_secs(60),
-                    ),
-                    not_before: None,
+                    restarts: Restarts::new(),
                 });
                 if slot.child.as_ref().is_some_and(Child::running) {
                     continue;
                 }
                 if let Some(c) = slot.child.take() {
-                    let ran = slot.started.elapsed();
-                    if ran >= RAN_LONG {
-                        slot.waits.reset();
-                    }
-                    let wait = slot.waits.next();
+                    let (ran, wait) = slot.restarts.ended();
                     idn_open_protocol::log::log(&format!(
                         "session agent (session {session}): ended (exit code {}) after {} s; started again in {} s",
                         c.exit_code().map_or("unknown".to_owned(), |c| c.to_string()),
                         ran.as_secs(),
                         wait.as_secs()
                     ));
-                    slot.not_before = Some(Instant::now() + wait);
                 }
-                if slot.not_before.is_some_and(|t| Instant::now() < t) {
+                if slot.restarts.waiting() {
                     continue;
                 }
-                slot.not_before = None;
                 match launch_as_user(session, cmdline) {
                     Ok(c) => {
                         slot.child = Some(c);
-                        slot.started = Instant::now();
+                        slot.restarts.started();
                     }
                     Err(e) => {
-                        let wait = slot.waits.next();
+                        let wait = slot.restarts.failed();
                         idn_open_protocol::log::log(&format!(
                             "session agent: couldn't start in session {session}: {e}; trying again in {} s",
                             wait.as_secs()
                         ));
-                        slot.not_before = Some(Instant::now() + wait);
                     }
                 }
             }
         }
     }
 
-    fn supervise(
+    /// The desktop worker: one, in the active console session on the desktop that has the
+    /// input, each launch with a new one-time secret noted in `launches`.
+    fn supervise_desktop(
         stop: &AtomicBool,
         cmdline: &str,
-        launches: Option<&crate::link::worker::Launches>,
+        launches: &crate::link::worker::Launches,
     ) {
-        use std::time::Instant;
         // (session, desktop, launched with a user's token, the helper)
         let mut current: Option<(u32, String, bool, Child)> = None;
-        let mut started = Instant::now();
         let mut desktop = String::from("Default");
         // A helper that ends by itself (or won't start) is started again after a wait
-        // that grows while it keeps ending soon: 1 s up to a minute. The wait holds for
-        // the same session, desktop and user; any change starts one at once.
-        let mut waits =
-            idn_common::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(60));
-        let mut not_before: Option<(Instant, (u32, String, bool))> = None;
+        // (`Restarts`). The wait holds for the same session, desktop and user (`wait_at`);
+        // any change starts one at once.
+        let mut restarts = Restarts::new();
+        let mut wait_at: Option<(u32, String, bool)> = None;
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_secs(1));
             let Some(session) = active_console_session() else {
@@ -656,58 +678,52 @@ mod imp {
             };
             if restart {
                 let here = (session, desktop.clone(), user);
-                let ran = started.elapsed();
-                if current.is_some() && ran >= RAN_LONG {
-                    waits.reset();
-                }
-                // Ended by itself, where it was started.
-                if let Some((s, d, u, c)) = &current
-                    && (*s, d.as_str(), *u) == (session, desktop.as_str(), user)
-                {
-                    let wait = waits.next();
-                    idn_open_protocol::log::log(&format!(
-                        "desktop worker: ended (exit code {}) after {} s; started again in {} s",
-                        c.exit_code()
-                            .map_or("unknown".to_owned(), |c| c.to_string()),
-                        ran.as_secs(),
-                        wait.as_secs()
-                    ));
-                    not_before = Some((Instant::now() + wait, here.clone()));
+                match &current {
+                    // Ended by itself, where it was started.
+                    Some((s, d, u, c))
+                        if (*s, d.as_str(), *u) == (session, desktop.as_str(), user) =>
+                    {
+                        let (ran, wait) = restarts.ended();
+                        idn_open_protocol::log::log(&format!(
+                            "desktop worker: ended (exit code {}) after {} s; started again in {} s",
+                            c.exit_code()
+                                .map_or("unknown".to_owned(), |c| c.to_string()),
+                            ran.as_secs(),
+                            wait.as_secs()
+                        ));
+                        wait_at = Some(here.clone());
+                    }
+                    Some(_) => {
+                        restarts.left();
+                    }
+                    None => {}
                 }
                 current = None;
-                if not_before
-                    .as_ref()
-                    .is_some_and(|(t, k)| *k == here && Instant::now() < *t)
-                {
+                if wait_at.as_ref() == Some(&here) && restarts.waiting() {
                     continue;
                 }
-                not_before = None;
+                wait_at = None;
                 let secret = crate::link::worker::Launches::new_secret();
-                let launched = match launches {
-                    Some(_) => launch_in_session_with(
-                        session,
-                        cmdline,
-                        &desktop,
-                        &[(crate::link::worker::SECRET_ENV, secret.as_str())],
-                    ),
-                    None => launch_in_session(session, cmdline, &desktop),
-                };
+                let launched = launch_in_session_with(
+                    session,
+                    cmdline,
+                    &desktop,
+                    &[(crate::link::worker::SECRET_ENV, secret.as_str())],
+                );
                 match launched {
                     Ok(child) => {
-                        if let Some(l) = launches {
-                            l.set(secret, child.pid());
-                        }
+                        launches.set(secret, child.pid());
                         current = Some((session, desktop.clone(), user, child));
-                        started = Instant::now();
+                        restarts.started();
                     }
                     Err(e) => {
                         // A failing launch waits too, so that it doesn't spin.
-                        let wait = waits.next();
+                        let wait = restarts.failed();
                         idn_open_protocol::log::log(&format!(
                             "desktop worker: couldn't start on {desktop} (session {session}): {e}; trying again in {} s",
                             wait.as_secs()
                         ));
-                        not_before = Some((Instant::now() + wait, here));
+                        wait_at = Some(here);
                     }
                 }
             }

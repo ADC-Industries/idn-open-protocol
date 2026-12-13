@@ -69,7 +69,8 @@ pub(super) fn capture(mut args: idn_open_protocol::cli::Args) {
     // receiver's once the person here allows it (or the site's unattended setting is on).
     let mut consent = Consent::new(!no_node);
     let mut portal_pointer = false;
-    let mut control = control.then(|| take_control(&mut cap, &src, &mut consent, &mut portal_pointer));
+    let mut control =
+        control.then(|| take_control(&mut cap, &src, &mut consent, &mut portal_pointer));
     // (The pointer's area from the screen share's own report: followed below.)
     let follows_share = control.is_some() && cap.shared_area().is_some() && !portal_pointer;
     let start = Instant::now();
@@ -693,7 +694,20 @@ fn desktop_sound(
     };
     match idn_audio::Capture::start(&cfg, move |block, tc| {
         if let Some(o) = to.get() {
-            let _ = o.send_audio(block, Some(tc));
+            // Stamped when its first sample was taken, as the screen's pictures are when
+            // captured: the block's length ago (it comes when its last one is in).
+            let n = block.channels.first().map_or(0, |c| c.len()) as u64;
+            let len = std::time::Duration::from_nanos(
+                n * 1_000_000_000 / u64::from(block.sample_rate.max(1)),
+            );
+            let _ = o.send_audio(
+                std::mem::take(block),
+                idn_open_protocol::api::AudioOptions {
+                    timecode: Some(tc),
+                    timestamp: Some(idn_open_protocol::api::timestamp_ago(len)),
+                    ..Default::default()
+                },
+            );
         }
     }) {
         Ok(c) => {

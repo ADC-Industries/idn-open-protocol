@@ -32,6 +32,7 @@ mod absent {
                 gpu_software: false,
                 game: false,
                 sync: None,
+                lead: None,
             },
             latest,
             link.clone(),

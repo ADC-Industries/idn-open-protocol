@@ -22,6 +22,13 @@ const MAX_CONNECTIONS: usize = 16;
 /// Connections from one address at once: a single host holding connections open can't
 /// lock out the real sender.
 const MAX_PER_ADDRESS: usize = 4;
+/// Handshakes from one address at once beyond its open connections. A handshake's source
+/// address isn't proven until it finishes (Initials can be forged): only a connection
+/// that opened closes its address's oldest for room (bug run 2026-12: forged Initials
+/// closed the real sender's connection, then kept it out until they went idle).
+const MAX_HANDSHAKES_PER_ADDRESS: usize = 4;
+/// A handshake not finished by then is given up, and its place freed.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Events waiting for the input; when it falls behind, flow control slows the senders.
 const EVENT_QUEUE: usize = 256;
 /// How long [`Server::poll`] waits for an event. Events are returned as soon as they
@@ -170,8 +177,9 @@ impl Server {
         let per_address: Arc<std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>> =
             Default::default();
         // Each address's connections, oldest first: when an address is at its limit, its
-        // oldest goes (a sender restarted a few times left connections that counted for
-        // 30 s, until idle, and its next one fell back from QUIC; bug round F, F5-9).
+        // oldest goes as a new one opens (a sender restarted a few times left connections
+        // that counted for 30 s, until idle, and its next one fell back from QUIC; bug
+        // round F, F5-9).
         let open: Live = Default::default();
         super::runtime().spawn(async move {
             while let Some(incoming) = ep.accept().await {
@@ -179,17 +187,8 @@ impl Server {
                 {
                     let mut by_ip = per_address.lock_ok();
                     let mine = by_ip.entry(ip).or_default();
-                    if *mine >= MAX_PER_ADDRESS
-                        && let Some((_, oldest)) = open
-                            .lock_ok()
-                            .get_mut(&ip)
-                            .filter(|v| !v.is_empty())
-                            .map(|v| v.remove(0))
-                    {
-                        oldest.close(0u32.into(), b"replaced by a newer connection");
-                        *mine -= 1;
-                    }
-                    if active.load(Ordering::Relaxed) >= MAX_CONNECTIONS || *mine >= MAX_PER_ADDRESS
+                    if active.load(Ordering::Relaxed) >= MAX_CONNECTIONS
+                        || *mine >= MAX_PER_ADDRESS + MAX_HANDSHAKES_PER_ADDRESS
                     {
                         if *mine == 0 {
                             by_ip.remove(&ip);
@@ -208,7 +207,21 @@ impl Server {
                         std::sync::atomic::AtomicU64::new(0);
                     let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
                     let opened = serve(incoming, ids, limits, tx, |c| {
-                        open.lock_ok().entry(ip).or_default().push((serial, c));
+                        // Its address at the limit: the oldest goes for it (counted down
+                        // now; its own task finds it no longer listed).
+                        let oldest = {
+                            let mut o = open.lock_ok();
+                            let v = o.entry(ip).or_default();
+                            let oldest = (v.len() >= MAX_PER_ADDRESS).then(|| v.remove(0));
+                            v.push((serial, c));
+                            oldest
+                        };
+                        if let Some((_, oldest)) = oldest {
+                            oldest.close(0u32.into(), b"replaced by a newer connection");
+                            if let Some(n) = per_address.lock_ok().get_mut(&ip) {
+                                *n = n.saturating_sub(1);
+                            }
+                        }
                     })
                     .await;
                     // Counted down once: here, unless it was evicted for a newer one (taken
@@ -311,7 +324,7 @@ async fn serve(
     tx: tokio::sync::mpsc::Sender<Event>,
     opened: impl FnOnce(quinn::Connection),
 ) -> bool {
-    let Ok(conn) = incoming.await else {
+    let Ok(Ok(conn)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await else {
         return false;
     };
     opened(conn.clone());
@@ -453,6 +466,44 @@ mod tests {
         assert!(replaced, "the oldest connection closed for the newest");
     }
 
+    /// Handshakes that never finish (their source address may be forged) neither close
+    /// the address's open connection nor keep its sender out (bug run 2026-12).
+    #[test]
+    fn unfinished_handshakes_close_nothing() {
+        use super::super::client::Client;
+        let mut server =
+            Server::bind("127.0.0.1:0".parse().unwrap(), 1, 2, Limits::default()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let t = Duration::from_secs(3);
+        let _live = Client::connect(addr, t).expect("the sender");
+        // A relay passing the server only what clients send: their handshakes stall.
+        let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut b = vec![0u8; 65536];
+            while let Ok((n, from)) = relay.recv_from(&mut b) {
+                if from != addr {
+                    let _ = relay.send_to(&b[..n], addr);
+                }
+            }
+        });
+        for _ in 0..MAX_PER_ADDRESS {
+            std::thread::spawn(move || {
+                let _ = Client::connect(relay_addr, t);
+            });
+        }
+        let end = Instant::now() + Duration::from_secs(1);
+        let mut events = Vec::new();
+        while Instant::now() < end {
+            events.extend(server.poll());
+        }
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Closed(..))),
+            "{events:?}"
+        );
+        let _next = Client::connect(addr, t).expect("the sender's next connection is taken");
+    }
+
     #[test]
     fn poll_reports_an_ended_endpoint_and_does_not_spin() {
         let mut server =
@@ -526,5 +577,30 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Event::Message(MediaKind::Video, _)))
         );
+    }
+
+    /// A message handed over in its own buffer comes as one copied does: whole, in order.
+    #[test]
+    fn owned_and_copied_messages_arrive_alike() {
+        use super::super::client::Client;
+        let mut server =
+            Server::bind("127.0.0.1:0".parse().unwrap(), 1, 2, Limits::default()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut c = Client::connect(addr, Duration::from_secs(3)).unwrap();
+        let s = c.open_media_stream(0, 1);
+        let kind = crate::frame::kind::METADATA;
+        c.send_message(s, &Frame::text(kind, 1, "<a/>").encode());
+        c.send_message_owned(s, Frame::text(kind, 2, &"b".repeat(100_000)).encode());
+        c.send_message_owned(s, Frame::text(kind, 3, "<c/>").encode());
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(5);
+        while got.len() < 3 && Instant::now() < end {
+            for e in server.poll() {
+                if let Event::Message(MediaKind::Video, f) = e {
+                    got.push((f.timecode(), f.payload.len()));
+                }
+            }
+        }
+        assert_eq!(got, [(Some(1), 5), (Some(2), 100_001), (Some(3), 5)]);
     }
 }

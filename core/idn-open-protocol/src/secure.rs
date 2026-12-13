@@ -97,7 +97,8 @@ fn hkdf32(psk: &[u8; 32], info: &str) -> [u8; 32] {
 /// key the peer's handshake signature is checked against. (Searching the DER for the
 /// SPKI byte pattern instead let a certificate carry the site key in another field, such
 /// as the issuer name, while signing with its own key.)
-pub(crate) fn ed25519_public_key(cert_der: &[u8]) -> Option<[u8; 32]> {
+#[doc(hidden)]
+pub fn ed25519_public_key(cert_der: &[u8]) -> Option<[u8; 32]> {
     let (rest, c) = x509_parser::parse_x509_certificate(cert_der).ok()?;
     if !rest.is_empty() {
         return None;
@@ -195,7 +196,8 @@ impl SiteKey {
 
     /// HMAC-SHA256 with `Kjoin` over `role || device SPKI || CA SPKI` (§E.10.4); zeros for a
     /// key held by the IDN Node, which never joins from a program.
-    pub(crate) fn join_mac(&self, role: &str, device_spki: &[u8], ca_spki: &[u8]) -> [u8; 32] {
+    #[doc(hidden)]
+    pub fn join_mac(&self, role: &str, device_spki: &[u8], ca_spki: &[u8]) -> [u8; 32] {
         let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.join_key.unwrap_or([0; 32]));
         let mut ctx = ring::hmac::Context::with_key(&k);
         for part in [role.as_bytes(), device_spki, ca_spki] {
@@ -208,7 +210,8 @@ impl SiteKey {
     /// `"device2" || device SPKI || CA SPKI || name || 0 || kind || 0 || at` (`at` the
     /// device's Unix time in seconds, as decimal). The name, kind and time are covered: the
     /// first form, sent in plain text, could be replayed under another name.
-    pub(crate) fn join_mac2(
+    #[doc(hidden)]
+    pub fn join_mac2(
         &self,
         device_spki: &[u8],
         ca_spki: &[u8],

@@ -347,6 +347,9 @@ impl FileDecoder {
                     ff::av_hwframe_transfer_data(self.sw.0, self.frame.0, 0),
                     "download",
                 )?;
+                // The pixels only: its time, range and colour description too
+                // (bug run 2026-12).
+                let _ = ff::av_frame_copy_props(self.sw.0, self.frame.0);
                 (*self.sw.0).pts = (*self.frame.0).pts;
                 return Ok(Some((FrameRef(self.sw.0), ts)));
             }

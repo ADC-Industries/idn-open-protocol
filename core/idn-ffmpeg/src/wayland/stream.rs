@@ -123,8 +123,9 @@ pub(super) struct State {
     /// Since when the desktop is to fix its DMA-BUF layout (a Format still choosing):
     /// shared memory after [`FIXATE_WAIT`] without one.
     awaiting: Arc<Mutex<Option<Instant>>>,
-    /// To our own thread: PipeWire's is small and must not wait.
-    tx: std::sync::mpsc::SyncSender<Incoming>,
+    /// To our own thread, with the moment each picture was captured ([`captured`]):
+    /// PipeWire's is small and must not wait.
+    tx: std::sync::mpsc::SyncSender<(Incoming, i64)>,
     /// Picture buffers our thread is done with, copied into again once nobody holds
     /// them (not a new one each picture).
     back: std::sync::mpsc::Receiver<Arc<[u8]>>,
@@ -229,11 +230,11 @@ pub(super) unsafe extern "C" fn on_param(data: *mut c_void, id: u32, param: *con
             Dmabuf::Use(m) => {
                 *s.awaiting.lock_ok() = None;
                 s.modifier = Some(m);
-                // Its buffers as DMA-BUF.
-                let b = pod::buffers_dmabuf();
-                let mut ps = [b.as_ptr()];
-                // SAFETY: our stream, on its loop's thread (a callback); the pod outlives the call.
-                unsafe { (s.lib.stream_update_params)(s.stream, ps.as_mut_ptr(), 1) };
+                // Its buffers as DMA-BUF, with their header (the capture time).
+                let (b, m) = (pod::buffers_dmabuf(), pod::meta_header());
+                let mut ps = [b.as_ptr(), m.as_ptr()];
+                // SAFETY: our stream, on its loop's thread (a callback); the pods outlive the call.
+                unsafe { (s.lib.stream_update_params)(s.stream, ps.as_mut_ptr(), 2) };
                 return;
             }
             Dmabuf::Memory(first) => {
@@ -251,11 +252,11 @@ pub(super) unsafe extern "C" fn on_param(data: *mut c_void, id: u32, param: *con
         }
     }
     *s.awaiting.lock_ok() = None;
-    // Mappable buffers, please.
-    let b = pod::buffers();
-    let mut ps = [b.as_ptr()];
-    // SAFETY: our stream, on its loop's thread (a callback); the pod outlives the call.
-    unsafe { (s.lib.stream_update_params)(s.stream, ps.as_mut_ptr(), 1) };
+    // Mappable buffers, please, with their header (the capture time).
+    let (b, m) = (pod::buffers(), pod::meta_header());
+    let mut ps = [b.as_ptr(), m.as_ptr()];
+    // SAFETY: our stream, on its loop's thread (a callback); the pods outlive the call.
+    unsafe { (s.lib.stream_update_params)(s.stream, ps.as_mut_ptr(), 2) };
 }
 
 /// SPA_CHUNK_FLAG_CORRUPTED: the picture in the buffer is damaged.
@@ -282,6 +283,10 @@ pub(super) unsafe extern "C" fn on_process(data: *mut c_void) {
     if newest.is_null() {
         return;
     }
+    // When the desktop captured it, as its header says (else now: when it came).
+    // SAFETY: a buffer dequeued from this stream, its spa_buffer PipeWire's while it is ours.
+    let pts = unsafe { header_pts(&*(*newest).buffer) };
+    let taken = captured(pts, idn_open_protocol::ptp::mono_ns());
     // A DMA-BUF picture: to our thread, which gives the buffer back once the GPU has read
     // it (not here: the desktop would draw the next picture into it meanwhile).
     if let (Some((fmt, w, h)), Some(modifier)) = (s.format, s.modifier) {
@@ -300,16 +305,19 @@ pub(super) unsafe extern "C" fn on_process(data: *mut c_void) {
                     .map(|f| <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(f));
                 if let Some(fd) = fd
                     && s.tx
-                        .try_send(Incoming::Dma(DmaRaw {
-                            buf: newest as usize,
-                            fd,
-                            offset: chunk.offset,
-                            stride: chunk.stride.max(0) as u32,
-                            modifier,
-                            fmt,
-                            w,
-                            h,
-                        }))
+                        .try_send((
+                            Incoming::Dma(DmaRaw {
+                                buf: newest as usize,
+                                fd,
+                                offset: chunk.offset,
+                                stride: chunk.stride.max(0) as u32,
+                                modifier,
+                                fmt,
+                                w,
+                                h,
+                            }),
+                            taken,
+                        ))
                         .is_ok()
                 {
                     // (Our thread gives it back only after this returns: that takes the
@@ -384,7 +392,7 @@ pub(super) unsafe extern "C" fn on_process(data: *mut c_void) {
                     };
                     // To our thread (dropped when it is still busy with one).
                     if let Some(v) = copy
-                        && s.tx.try_send(Incoming::Raw((fmt, w, h, stride, v))).is_ok()
+                        && s.tx.try_send((Incoming::Raw((fmt, w, h, stride, v)), taken)).is_ok()
                     {
                         s.pictures.fetch_add(1, Ordering::Relaxed);
                     }
@@ -423,6 +431,9 @@ pub struct ScreenStream {
     pub pictures: Arc<AtomicU64>,
     ended: Arc<Mutex<Option<String>>>,
     pub started: Instant,
+    /// The grant's portal session: closed when this goes, after the stream (fields drop
+    /// after `Drop::drop`).
+    _session: Option<super::portal::SessionKeep>,
 }
 
 // SAFETY: PipeWire's objects are used from other threads only with the thread loop
@@ -435,12 +446,14 @@ impl ScreenStream {
     /// still a source). In memory (the desktop's byte order where the output takes it),
     /// the same buffer when repeated; or, given a `gpu` device
     /// that imports the desktop's DMA-BUF pictures, planar on that GPU (nothing through
-    /// this memory), shared memory again if a picture can't be read there.
+    /// this memory), shared memory again if a picture can't be read there. With each new
+    /// picture its timestamp: the moment the desktop captured it (its buffer's header,
+    /// else when it came); `None` with a repeat.
     pub fn start(
         grant: Grant,
         period: std::time::Duration,
         gpu: Option<ShareDevice>,
-        mut sink: impl FnMut(usize, usize, Shot) + Send + 'static,
+        mut sink: impl FnMut(usize, usize, Shot, Option<i64>) + Send + 'static,
     ) -> io::Result<ScreenStream> {
         let lib = lib()?;
         let pictures = Arc::new(AtomicU64::new(0));
@@ -460,7 +473,7 @@ impl ScreenStream {
             Vec::new()
         };
         // Pictures converted and handed on here; it ends when the stream is gone.
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Incoming>(2);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Incoming, i64)>(2);
         let (back_tx, back) = std::sync::mpsc::sync_channel::<Arc<[u8]>>(4);
         let (rq, nd, aw) = (requeue.clone(), no_dmabuf.clone(), awaiting.clone());
         std::thread::Builder::new()
@@ -471,16 +484,21 @@ impl ScreenStream {
                 #[cfg(feature = "gpu")]
                 let mut said = false;
                 let mut last: Option<(usize, usize, Shot)> = None;
+                // When `last` was captured (monotonic ns), until it is handed on once.
+                let mut fresh: Option<i64> = None;
                 let mut spare: Option<Arc<[u8]>> = None;
-                let mut next = Instant::now();
+                // Ticks on a clock at the site clock's rate while this machine's is
+                // usable, else at its own: the pictures go out at the site's rate.
+                let mut clock = idn_open_protocol::audio::pace::SiteRate::new();
+                let mut next = clock.elapsed();
                 loop {
                     // Until the next tick: the newest picture that came (an older DMA-BUF
                     // one given back unread).
-                    let mut newest: Option<Incoming> = None;
+                    let mut newest: Option<(Incoming, i64)> = None;
                     loop {
-                        match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                        match rx.recv_timeout(clock.until(next)) {
                             Ok(pic) => {
-                                if let Some(Incoming::Dma(old)) = newest.replace(pic) {
+                                if let Some((Incoming::Dma(old), _)) = newest.replace(pic) {
                                     give_back(&rq, old.buf);
                                 }
                             }
@@ -489,7 +507,7 @@ impl ScreenStream {
                         }
                     }
                     match newest {
-                        Some(Incoming::Raw((fmt, w, h, stride, data))) => {
+                        Some((Incoming::Raw((fmt, w, h, stride, data)), taken)) => {
                             // The desktop's own order is handed on in the buffer it came
                             // in; other formats are reordered as RGBA, into the buffer
                             // from two pictures back (the output kept the last one until
@@ -508,6 +526,7 @@ impl ScreenStream {
                             };
                             // The picture replaced: copied into again by PipeWire's
                             // thread (once the output lets it go), or reordered into.
+                            fresh = Some(taken);
                             if let Some((_, _, Shot::Memory { data: old, .. })) =
                                 last.replace((w, h, shot))
                             {
@@ -518,7 +537,7 @@ impl ScreenStream {
                                 }
                             }
                         }
-                        Some(Incoming::Dma(d)) => {
+                        Some((Incoming::Dma(d), taken)) => {
                             #[cfg(feature = "gpu")]
                             {
                                 let got = on_gpu.as_mut().map(|g| {
@@ -544,6 +563,7 @@ impl ScreenStream {
                                             ));
                                         }
                                         last = Some((d.w as usize, d.h as usize, Shot::Gpu(pic)));
+                                        fresh = Some(taken);
                                     }
                                     Some(Err(e)) => {
                                         idn_open_protocol::log::log(&format!(
@@ -560,7 +580,7 @@ impl ScreenStream {
                             }
                             #[cfg(not(feature = "gpu"))]
                             {
-                                let _ = &nd;
+                                let _ = (&nd, taken);
                                 give_back(&rq, d.buf);
                             }
                         }
@@ -578,10 +598,12 @@ impl ScreenStream {
                         nd.store(true, Ordering::Relaxed);
                         memory_only(&rq);
                     }
+                    // A new picture stamped when it was captured, a repeat when sent.
                     if let Some((w, h, shot)) = &last {
-                        sink(*w, *h, shot.clone());
+                        let taken = fresh.take().map(idn_open_protocol::api::timestamp_at);
+                        sink(*w, *h, shot.clone(), taken);
                     }
-                    next = (next + period).max(Instant::now());
+                    next = (next + period).max(clock.elapsed());
                 }
             })?;
         // SAFETY: PipeWire's calls in their documented order, under the thread loop's lock once
@@ -697,6 +719,7 @@ impl ScreenStream {
                 pictures,
                 ended,
                 started: Instant::now(),
+                _session: grant.session,
             })
         }
     }

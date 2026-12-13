@@ -11,7 +11,11 @@ impl SiteManager {
     /// it belongs here; `None` when it may not be taken back (revoked or denied).
     /// `hello`: the machine's hello (`name`, `version`, and `tags` when it sends them).
     pub(crate) fn recover_machine(&self, fp: &str, hello: &serde_json::Value) -> Option<Machine> {
-        if !fingerprint_ok(fp) || self.listed_revoked(fp) || self.0.authority.is_denied(fp) {
+        // (The revoked list unread: not taken back now; it tries again.)
+        if !fingerprint_ok(fp)
+            || self.listed_revoked(fp).unwrap_or(true)
+            || self.0.authority.is_denied(fp)
+        {
             return None;
         }
         // One new record at a time: its topic picked against the records there now.
@@ -101,11 +105,7 @@ enum Recovered {
 /// The tags a recovering machine says it was given (only valid ones), else none: the
 /// application sets them again (`PUT /api/machines/{fp}/tags`).
 fn recovered_tags(hello: &serde_json::Value) -> BTreeMap<String, String> {
-    let ok = |x: &str| {
-        !x.is_empty()
-            && x.len() <= 64
-            && x.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-    };
+    let ok = super::super::enrol::tag_ok;
     hello
         .get("tags")
         .and_then(|t| t.as_object())

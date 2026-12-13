@@ -69,7 +69,10 @@ pub fn main() {
         Some(PathBuf::from(r.attr("dir").filter(|d| !d.is_empty())?))
     });
     let tokens = node.as_ref().map(|n| {
-        idn_open_protocol::web::TokenCheck::from_enrollment("display", n.enrollment().clone())
+        let e = n.enrollment().clone();
+        idn_web::TokenCheck::builder("display")
+            .membership(move || Some(e.clone()))
+            .build()
     });
     let dir = dir.unwrap_or_else(default_state_dir);
     let svc = Service::new(

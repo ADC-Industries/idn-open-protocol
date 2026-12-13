@@ -34,9 +34,6 @@ pub fn meter_hz_allowed(hz: u32) -> u32 {
         .max()
         .unwrap_or(0)
 }
-/// The phones' meters' ballistics: a peak falls, and the RMS averages, with this time
-/// constant (s).
-pub const METER_TIME_S: f32 = 0.3;
 
 /// One channel in a mix.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

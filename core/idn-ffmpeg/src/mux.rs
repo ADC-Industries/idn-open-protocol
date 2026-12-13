@@ -125,6 +125,12 @@ impl AacEncoder {
         }
     }
 
+    /// Whether the sample clock has been lined up yet ([`sync_to`](Self::sync_to),
+    /// [`align`](Self::align)): before that [`drift`](Self::drift) says nothing.
+    pub fn synced(&self) -> bool {
+        self.synced
+    }
+
     /// How far the sample clock is ahead of `pts` (samples, where the next pushed sample
     /// belongs by its timestamp).
     pub fn drift(&self, pts: i64) -> i64 {
@@ -450,9 +456,47 @@ impl Muxer {
         }
         Ok(())
     }
+
+    /// Writes the trailer and closes the file, waiting at most `timeout` (an MP4's index is
+    /// written here, and `+faststart` rewrites the whole file), and says whether the file
+    /// was finished. Dropping a muxer does the same in 3 s but can't say: a file that must
+    /// be whole is finished with this (bug run 2026-12).
+    pub fn finish(mut self, timeout: Duration) -> io::Result<()> {
+        if !self.header {
+            return Err(io::Error::other("finishing a file whose header wasn't written"));
+        }
+        // (Drop doesn't write the trailer again, and its close of a closed file does nothing.)
+        self.header = false;
+        self.extend(timeout);
+        // SAFETY: our context from `open`, its header written: the trailer once, then its
+        // I/O closed if it opened one (`avio_closep` nulls `pb`); Drop frees the context.
+        let (trailer, close) = unsafe {
+            let trailer = ff::av_write_trailer(self.oc);
+            let close = if !(*self.oc).oformat.is_null()
+                && (*(*self.oc).oformat).flags & ff::AVFMT_NOFILE as c_int == 0
+            {
+                ff::avio_closep(&mut (*self.oc).pb)
+            } else {
+                0
+            };
+            (trailer, close)
+        };
+        let late = self.deadline.epoch.elapsed().as_millis() as u64
+            > self.deadline.at_ms.load(Ordering::Relaxed);
+        if late && (trailer < 0 || close < 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("finishing the file: not done in {} s", timeout.as_secs()),
+            ));
+        }
+        check(trailer, "writing the trailer")?;
+        check(close, "closing the file")?;
+        Ok(())
+    }
 }
 
-/// A URL with any stream key or passphrase hidden, for logs and status.
+/// A URL with any stream key, passphrase or login hidden, for logs and status: the one
+/// redaction for outputs (the gateway's targets) and inputs (an ingest's address).
 pub fn redact(url: &str) -> String {
     let base = url.split('?').next().unwrap_or(url);
     let hide_path = base.starts_with("rtmp");
@@ -502,6 +546,15 @@ mod tests {
         assert_eq!(
             redact("rtmp://user:pass@host/app/key"),
             "rtmp://•••@host/app/•••"
+        );
+        // Ingest addresses (an input that can't be opened shows its address).
+        assert_eq!(
+            redact("rtsp://admin:pw@cam.local:554/stream1"),
+            "rtsp://•••@cam.local:554/stream1"
+        );
+        assert_eq!(
+            redact("srt://host:9000?mode=caller&passphrase=longsecret"),
+            "srt://host:9000?•••"
         );
     }
 }

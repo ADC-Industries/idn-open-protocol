@@ -5,43 +5,105 @@ use super::*;
 
 /// What the reader shares with its session, and its own state.
 pub(super) struct Reader {
-    pub(super) w: Arc<Mutex<TcpStream>>,
-    pub(super) wants: Arc<Mutex<Option<Wants>>>,
-    pub(super) low: Arc<AtomicBool>,
-    pub(super) closed: Arc<AtomicBool>,
-    pub(super) cfg: SenderConfig,
-    pub(super) metadata: Arc<Mutex<Vec<(String, String, Trust)>>>,
-    pub(super) keyframe_requests: Arc<std::sync::atomic::AtomicUsize>,
+    w: Arc<Mutex<TcpStream>>,
+    wants: Arc<Mutex<Option<Wants>>>,
+    low: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+    cfg: SenderConfig,
+    metadata: HeardMetadata,
+    keyframe_requests: Arc<std::sync::atomic::AtomicUsize>,
     /// A size the receiver asks for (`adapt/1`, §E.16.2).
-    pub(super) reader_size: Arc<Mutex<Option<SizeRequest>>>,
+    size: Arc<Mutex<Option<SizeRequest>>>,
     /// Set when the receiver asks for a whole picture (`regions/1`, §E.15.4).
-    pub(super) reader_refresh: Option<Arc<AtomicBool>>,
-    pub(super) client: Arc<ClientShared>,
-    pub(super) sc: Option<crate::secure::SecureConfig>,
+    refresh: Option<Arc<AtomicBool>>,
+    client: Arc<ClientShared>,
+    sc: Option<crate::secure::SecureConfig>,
     /// The session's credentials, when encrypted.
-    pub(super) reader_creds: Option<crate::secure::Creds>,
-    pub(super) reader_sync: Arc<SyncMember>,
+    creds: Option<crate::secure::Creds>,
+    sync: Arc<SyncMember>,
     /// The receiving device, for slowing file transfers with it (§E.12.5).
-    pub(super) reader_trouble_fp: Option<String>,
+    trouble_fp: Option<String>,
     /// Re-sending lost encrypted multicast messages over the link (§E.17.6).
-    pub(super) mc_repair: Option<(
+    mc_repair: Option<(
         Arc<crate::mcast::Group>,
         std::cell::OnceCell<crate::link::LinkRepairs>,
         crate::link::LinkConn,
     )>,
     /// Frames read during negotiation: handled first.
-    pub(super) pre: std::vec::IntoIter<crate::frame::Frame>,
+    pre: std::vec::IntoIter<crate::frame::Frame>,
     /// A peer that says nothing is dropped after FIRST_MESSAGE.
-    pub(super) waiting_first: bool,
+    waiting_first: bool,
     /// The address this receiver reached, for `%IP%` in ndi_capabilities (§1.5).
-    pub(super) local_ip: String,
-    pub(super) r: io::BufReader<TcpStream>,
+    local_ip: String,
+    r: io::BufReader<TcpStream>,
     /// Mode open: the receiver's key, checked against the one seen before (§E.11.4).
-    pub(super) link_open: Option<(Arc<crate::link::KeyMemory>, String)>,
-    pub(super) peer: SocketAddr,
+    link_open: Option<(Arc<crate::link::KeyMemory>, String)>,
+    peer: SocketAddr,
 }
 
 impl Reader {
+    /// The reader for the receiver's control and metadata messages, on `sock` after the
+    /// frames `pre` read during the start; what it hears goes to `heard`, `metadata` and
+    /// `refresh` (`regions/1`).
+    pub(super) fn new(
+        sock: TcpStream,
+        pre: Vec<crate::frame::Frame>,
+        cx: &Ctx,
+        heard: &Heard,
+        metadata: &HeardMetadata,
+        refresh: Option<Arc<AtomicBool>>,
+        link_open: Option<(Arc<crate::link::KeyMemory>, String)>,
+    ) -> Self {
+        // Re-sending lost encrypted multicast messages over this link (§E.17.6).
+        let mc_repair = cx
+            .multicast_announcement
+            .as_ref()
+            .and_then(|a| a.group.clone())
+            .zip(cx.link_conn.clone())
+            .map(|(g, lc)| {
+                (
+                    g,
+                    std::cell::OnceCell::<crate::link::LinkRepairs>::new(),
+                    lc,
+                )
+            });
+        let pre = pre.into_iter();
+        // A peer that connects and says nothing is dropped after FIRST_MESSAGE.
+        let waiting_first = pre.len() == 0 && sock.set_read_timeout(Some(FIRST_MESSAGE)).is_ok();
+        // The address this receiver reached, for `%IP%` in ndi_capabilities (§1.5).
+        let local_ip = cx
+            .link_conn
+            .as_ref()
+            .and_then(|l| l.local_ip())
+            .or_else(|| sock.local_addr().ok().map(|a| a.ip()))
+            .map(|ip| ip.to_string())
+            .unwrap_or_default();
+        let cfg = cx.cfg.clone();
+        Reader {
+            w: cx.w.clone(),
+            wants: heard.wants.clone(),
+            low: heard.low.clone(),
+            closed: heard.closed.clone(),
+            sc: cfg.secure.clone(),
+            cfg,
+            metadata: metadata.clone(),
+            keyframe_requests: heard.keyframe_requests.clone(),
+            size: heard.size_req.clone(),
+            refresh,
+            client: cx.client.clone(),
+            creds: cx.session_creds.clone(),
+            sync: cx.sync_member.clone(),
+            trouble_fp: cx.trouble_fp.clone(),
+            mc_repair,
+            pre,
+            waiting_first,
+            local_ip,
+            r: io::BufReader::new(sock),
+            link_open,
+            peer: cx.peer,
+        }
+    }
+
     pub(super) fn spawn(self) {
         std::thread::spawn(move || self.run());
     }
@@ -55,13 +117,13 @@ impl Reader {
             cfg,
             metadata,
             keyframe_requests,
-            reader_size,
-            reader_refresh,
+            size: reader_size,
+            refresh: reader_refresh,
             client,
             sc,
-            reader_creds,
-            reader_sync,
-            reader_trouble_fp,
+            creds: reader_creds,
+            sync: reader_sync,
+            trouble_fp: reader_trouble_fp,
             mc_repair,
             pre,
             waiting_first,
@@ -190,9 +252,7 @@ impl Reader {
                 }
                 // Messages a receiver lost on encrypted multicast (§E.17.6): from one
                 // that took it (`x_idn_mc="1"`, §E.17.2).
-                "x_idn_mc_resend"
-                    if wants.lock_ok().as_ref().is_some_and(|w| w.mc_encrypted) =>
-                {
+                "x_idn_mc_resend" if wants.lock_ok().as_ref().is_some_and(|w| w.mc_encrypted) => {
                     let num = |k: &str| e.attr(k).and_then(|v| v.parse::<u64>().ok());
                     if let (Some((g, repairs, lc)), Some(st), Some(from), Some(n)) =
                         (&mc_repair, num("stream"), num("from"), num("count"))
@@ -313,11 +373,21 @@ impl Reader {
                     }
                 }
                 "ndi_enabled_streams" => {
+                    // (Before `active`: never counted as a receiver that needs 4:2:2 for
+                    // want of it, §E.16.4, nor as one that takes no pictures until its
+                    // first frame.)
+                    client
+                        .takes_420
+                        .store(e.attr("x_idn_420") == Some("1"), Ordering::Relaxed);
+                    // (As the session will read it, `parse_wants`: not the attribute by
+                    // itself, which a receiver may leave out.)
+                    let asked = parse_wants(&e, low.load(Ordering::Relaxed));
+                    client.asked_video.store(asked.video, Ordering::Relaxed);
                     client.active.store(true, Ordering::Relaxed);
                     client
                         .no_text
                         .store(e.attr("text") == Some("false"), Ordering::Relaxed);
-                    *wants.lock_ok() = Some(parse_wants(&e, low.load(Ordering::Relaxed)));
+                    *wants.lock_ok() = Some(asked);
                 }
                 // The receiver refused this output (§E.10.7) and says why.
                 "x_idn_refused" => {

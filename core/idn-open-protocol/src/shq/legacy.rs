@@ -52,18 +52,24 @@ pub(super) fn decode_legacy(
         decode_legacy_field(data, &mut canvas, quality, w, fh)?;
         fields.push(canvas.finish());
     }
+    // Woven to the picture's plane sizes: a 4:2:0 field of odd height has a chroma row
+    // over half of it, so two had a row more than the picture (bug run 2026-12).
+    let sizes = fourcc.plane_sizes(w, h);
     let weave = |a: &[Plane], b: &[Plane]| -> Vec<Plane> {
         a.iter()
             .zip(b)
-            .map(|(a, b)| {
+            .zip(&sizes)
+            .map(|((a, b), &(_, ph))| {
                 let mut data = Vec::with_capacity(a.data.len() * 2);
                 for y in 0..a.height {
                     data.extend_from_slice(&a.data[y * a.width..(y + 1) * a.width]);
                     data.extend_from_slice(&b.data[y * b.width..(y + 1) * b.width]);
                 }
+                let height = (a.height * 2).min(ph);
+                data.truncate(height * a.width);
                 Plane {
                     width: a.width,
-                    height: a.height * 2,
+                    height,
                     data,
                 }
             })

@@ -49,18 +49,19 @@
 #
 # A run cut short (killed, a failed step) is taken up where it stopped: run the same
 # command again. Each step that finished is noted in ROOT/build-kit/package-state/TAG,
-# with the source it was built from (the commit, the uncommitted changes, the options);
+# with the source it was built from (the commit, the uncommitted changes, the untracked
+# files' contents, the options);
 # the same TAG from the same source skips those steps and keeps the first run's build
 # date (it is in the programs: a new one would build them all again). Another source, or
 # IDN_PACKAGE_FRESH=1, starts over.
 set -euo pipefail
-# One heavy build on this host at a time (shared lock with the other projects, as
-# scripts/dev/test-all.sh).
-exec 9>/tmp/heavy-build.lock
-if ! flock -n 9; then
-  echo "package: waiting for another heavy build (/tmp/heavy-build.lock)" >&2
-  flock 9
-fi
+# One heavy build on this host at a time (shared lock with the other projects:
+# scripts/lock.sh).
+# shellcheck source=lock.sh
+source "$(dirname "$0")/lock.sh"
+heavy_lock package
+# Its capped builds stop when this script is gone (scripts/dev/capped.sh).
+export IDN_CAP_OWNER="${IDN_CAP_OWNER:+$IDN_CAP_OWNER }$$"
 LAB= SIDECAR=
 # IDN_PACKAGE_SIDECAR: on unless empty or 0/off/false/no (any case).
 case "$(printf '%s' "${IDN_PACKAGE_SIDECAR:-}" | tr '[:upper:]' '[:lower:]')" in
@@ -84,7 +85,12 @@ ROOT="$(cd "$IMPL/.." && pwd)"
 # The programs and crates (one list for this script, the Linux builder and prune-target).
 # shellcheck source=programs.sh
 source "$IMPL/scripts/programs.sh"
-VER="$(sed -n 's/^version = "\(.*\)"/\1/p' "$IMPL/core/idn-open-protocol/Cargo.toml" | head -1)"
+# The workspace version; a release build (not --lab) also checks its copies in the docs.
+if [ -z "$LAB" ]; then
+  VER="$("$IMPL/scripts/workspace-version.sh" --check)"
+else
+  VER="$("$IMPL/scripts/workspace-version.sh")"
+fi
 VT="$VER-$TAG"
 K="${IDN_KIT:-$ROOT/build-kit/windows}"
 CAP="${IDN_CAP:-$IMPL/scripts/dev/capped.sh}"
@@ -115,7 +121,15 @@ cd "$IMPL"
 # ---- Where an earlier run of this TAG got to
 # (A Windows lab build's own: the same TAG may have a Linux one beside it.)
 STATE="$ROOT/build-kit/package-state/$TAG"; [ "$LAB" = windows ] && STATE="$STATE-windows"
-SOURCE="$(git rev-parse HEAD) $( { git diff HEAD; git status --porcelain --untracked-files=all; } | sha256sum | cut -c1-16) lab=${LAB:-0} sidecar=${SIDECAR:-0} android=${ANDROID:-0}"
+# The untracked files by their contents too, not only their names: a new module edited
+# between two runs is another source (code review 2026-12). (Not a file: a folder that
+# is a repository of its own, or a file that can't be read: listed by name only.)
+untracked_sums() {
+  git ls-files -o --exclude-standard -z | while IFS= read -r -d '' f; do
+    { [ -f "$f" ] && sha256sum -- "$f" 2>/dev/null; } || printf '%s\n' "$f"
+  done
+}
+SOURCE="$(git rev-parse HEAD) $( { git diff HEAD; git status --porcelain --untracked-files=all; untracked_sums; } | sha256sum | cut -c1-16) lab=${LAB:-0} sidecar=${SIDECAR:-0} android=${ANDROID:-0}"
 if [ -z "${IDN_PACKAGE_FRESH:-}" ] && [ -f "$STATE/source" ] && [ "$(cat "$STATE/source")" = "$SOURCE" ]; then
   IDN_BUILD_DATE="$(cat "$STATE/date")"
   echo "package: taking up $TAG where it stopped (done: $(ls "$STATE/done" 2>/dev/null | tr '\n' ' '))"
@@ -413,9 +427,12 @@ if [ -n "$SIDECAR" ]; then
 fi
 # The Android display library (AAR) and its test app (the lab's, in the handoff).
 if [ -n "${ANDROID:-}" ] && todo android; then
+  # A failed build stops the run (it was hidden, and an older AAR left in the stage could
+  # be shipped: code review 2026-12); build-android.sh removes its earlier AAR first.
   ANDROID_OUT="$STAGE/android" IDN_BUILD="$TAG" IDN_HEAVY_LOCK_HELD=1 scripts/build-android.sh \
-    | grep -E "^build-android: /|error" || true
-  AV="$(sed -n 's/^version = "\(.*\)"/\1/p' media/idn-android/Cargo.toml | head -1)"
+    | grep -E "^build-android: /|error" \
+    || { echo "package: the Android build failed" >&2; exit 1; }
+  AV="$VER"
   [ -f "$STAGE/android/idn-android-$AV.aar" ] || { echo "package: no AAR built" >&2; exit 1; }
   cp "$STAGE/android/idn-android-$AV.aar" "$OUT/idn-android-$VT.aar"
   if [ -d "$H" ]; then

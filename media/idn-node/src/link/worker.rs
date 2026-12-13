@@ -37,7 +37,7 @@ use crate::link::screen::{self, ScreenParams};
 use idn_common::sync::LockOk as _;
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
@@ -58,6 +58,9 @@ pub struct CaptureParams {
     pub bitrate: u64,
     pub pointer: bool,
 }
+
+/// How long the Node waits for the helper's answer to a capture's start (its size).
+pub const START_WAIT: Duration = Duration::from_secs(8);
 
 /// The environment variable the service hands the desktop worker its one-time secret in
 /// (Windows): the worker gives it as its bearer token.
@@ -134,20 +137,34 @@ impl WorkerConn {
     }
 
     /// Asks the helper to capture `session` (and to show its notice, `n`) and returns the
-    /// picture size once it answers.
+    /// picture size once it answers (within [`START_WAIT`]).
     pub async fn start_capture(
         &self,
         session: &str,
         p: CaptureParams,
         n: &SessionNotice,
     ) -> io::Result<(u32, u32)> {
+        self.start_capture_within(session, p, n, START_WAIT).await
+    }
+
+    /// [`start_capture`](Self::start_capture), waiting `wait` for the size.
+    async fn start_capture_within(
+        &self,
+        session: &str,
+        p: CaptureParams,
+        n: &SessionNotice,
+        wait: Duration,
+    ) -> io::Result<(u32, u32)> {
         let (tx, rx) = oneshot::channel();
         self.sizes.lock_ok().insert(session.to_owned(), tx);
         self.send_start(session, p, n);
-        match tokio::time::timeout(Duration::from_secs(8), rx).await {
+        match tokio::time::timeout(wait, rx).await {
             Ok(Ok(size)) => Ok(size),
             _ => {
-                self.sizes.lock_ok().remove(session);
+                // The helper may have started it all the same (a slow open): stopped, so
+                // its capture and notice don't run on with no session, and a start sent
+                // again isn't ignored as one it holds (bug run 2026-12).
+                self.stop_capture(session);
                 Err(io::Error::other(
                     "the helper didn't start the capture in time",
                 ))
@@ -222,9 +239,50 @@ impl WorkerConn {
         }
     }
 
+    /// Ends the question for `session`, if one is waiting, as not allowed (the session was
+    /// stopped meanwhile), and takes it off the screen.
+    pub fn cancel_ask(&self, session: &str) {
+        let waiting = self.asks.lock_ok().remove(session);
+        if let Some(tx) = waiting {
+            let _ = tx.send((false, "stopped before it started".into()));
+            self.send(serde_json::json!({ "op": "ask_end", "session": session }));
+        }
+    }
+
     /// Asks the helper to show a chat message on the station.
     pub fn chat(&self, from: &str, text: &str) {
         self.send(serde_json::json!({ "op": "chat", "from": from, "text": text }));
+    }
+}
+
+#[cfg(test)]
+impl WorkerConn {
+    /// A connection with no socket: what the Node sends it comes out of the receiver.
+    pub(crate) fn for_tests() -> (
+        Arc<WorkerConn>,
+        mpsc::UnboundedReceiver<axum::extract::ws::Message>,
+    ) {
+        let (out, rx) = mpsc::unbounded_channel();
+        let conn = Arc::new(WorkerConn {
+            out,
+            sizes: Mutex::new(HashMap::new()),
+            clips: Mutex::new(HashMap::new()),
+            asks: Mutex::new(HashMap::new()),
+        });
+        (conn, rx)
+    }
+
+    /// The JSON commands sent so far.
+    pub(crate) fn sent(
+        rx: &mut mpsc::UnboundedReceiver<axum::extract::ws::Message>,
+    ) -> Vec<serde_json::Value> {
+        let mut v = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let axum::extract::ws::Message::Text(t) = m {
+                v.push(serde_json::from_str(&t).unwrap());
+            }
+        }
+        v
     }
 }
 
@@ -351,14 +409,39 @@ fn route_frame(remote: &crate::link::remote::Remote, b: &[u8]) {
 /// captures, input and chat on the interactive desktop until `stop` is set. Reconnects if
 /// the link drops. `base` is like `http://127.0.0.1:29208`; `token` the local API token.
 pub async fn run_worker(base: &str, token: &str, stop: Arc<AtomicBool>) {
+    run_worker_with(base, || Ok(token.to_owned()), stop).await
+}
+
+/// [`run_worker`] with the token read again before each connect: the session agent's
+/// worker, started before the Node wrote its token, or kept past a new API token and a
+/// restart, picks up the current one (bug run 2026-12).
+pub async fn run_worker_with(
+    base: &str,
+    token: impl Fn() -> io::Result<String>,
+    stop: Arc<AtomicBool>,
+) {
     let url = base
         .replacen("http://", "ws://", 1)
         .replacen("https://", "wss://", 1)
         + "/remote/worker";
+    // A missing token said once, not every round.
+    let mut told = false;
     while !stop.load(Ordering::Relaxed) {
-        match connect(&url, token).await {
-            Ok(ws) => session_loop(ws, &stop).await,
-            Err(e) => idn_open_protocol::log::log(&format!("helper: connecting to the Node: {e}")),
+        match token() {
+            Ok(token) => {
+                told = false;
+                match connect(&url, &token).await {
+                    Ok(ws) => session_loop(ws, &stop).await,
+                    Err(e) => idn_open_protocol::log::log(&format!(
+                        "helper: connecting to the Node: {e}"
+                    )),
+                }
+            }
+            Err(e) if !told => {
+                told = true;
+                idn_open_protocol::log::log(&format!("helper: the worker's token: {e}"));
+            }
+            Err(_) => {}
         }
         if stop.load(Ordering::Relaxed) {
             break;
@@ -385,6 +468,15 @@ async fn connect(url: &str, token: &str) -> io::Result<Ws> {
     Ok(ws)
 }
 
+/// Bytes of pictures the helper's captures may have waiting to go to the Node: past
+/// this a capture waits for room, as the Node's own capture waits on its channel (bug run
+/// 2026-12: a slow socket grew the queue without end). One picture always goes.
+const PICTURES_QUEUED: usize = 16 << 20;
+/// How often a capture waiting for room looks again.
+const ROOM_POLL: Duration = Duration::from_millis(5);
+/// How often a connection's loop looks whether the worker is to stop.
+const STOP_LOOK: Duration = Duration::from_millis(500);
+
 /// One connection: serves commands until it drops.
 async fn session_loop(ws: Ws, stop: &AtomicBool) {
     use futures::{SinkExt, StreamExt};
@@ -392,6 +484,7 @@ async fn session_loop(ws: Ws, stop: &AtomicBool) {
     let (mut sink, mut stream) = ws.split();
     // Pictures and answers from the captures go out through this channel.
     let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let queued = Arc::new(AtomicUsize::new(0));
     let mut desk = Desk {
         captures: HashMap::new(),
         injector: Arc::new(Mutex::new(input::injector())),
@@ -399,23 +492,48 @@ async fn session_loop(ws: Ws, stop: &AtomicBool) {
         chat: None,
         asks: HashMap::new(),
         notices: HashMap::new(),
+        queued: queued.clone(),
     };
+    // Sent by a task of its own, in order: the commands (a stop, input) are handled while
+    // a picture waits on a slow socket, not after it (bug run 2026-12). It ends when the
+    // socket fails.
+    let mut sending = tokio::spawn(async move {
+        while let Some(m) = out_rx.recv().await {
+            let n = match &m {
+                Message::Binary(b) => b.len(),
+                _ => 0,
+            };
+            let sent = sink.send(m).await;
+            queued.fetch_sub(n, Ordering::Relaxed);
+            if sent.is_err() {
+                break;
+            }
+        }
+    });
+    let mut sending_ended = false;
     loop {
         tokio::select! {
-            m = out_rx.recv() => match m {
-                Some(m) => { if sink.send(m).await.is_err() { break; } }
-                None => break,
-            },
+            _ = &mut sending => {
+                sending_ended = true;
+                break;
+            }
             msg = stream.next() => match msg {
                 Some(Ok(Message::Text(t))) => handle_command(&t, &mut desk, &out),
                 Some(Ok(Message::Close(_))) | None => break,
                 Some(Ok(_)) => {}
                 Some(Err(_)) => break,
             },
+            // (The stop looked at now and then: the pictures sent no longer wake this.)
+            _ = tokio::time::sleep(STOP_LOOK) => {}
         }
         if stop.load(Ordering::Relaxed) {
             break;
         }
+    }
+    // (Its half of the socket let go before the next connection is made.)
+    if !sending_ended {
+        sending.abort();
+        let _ = sending.await;
     }
     for (_, c) in desk.captures.drain() {
         c.stop();
@@ -446,6 +564,8 @@ struct Desk {
     asks: HashMap<String, idn_input::ask::Question>,
     /// The sessions' notices on the screen now (§N.48.3), by session.
     notices: HashMap<String, crate::link::notice::Banner>,
+    /// Bytes of pictures in the out channel, not yet sent ([`PICTURES_QUEUED`]).
+    queued: Arc<AtomicUsize>,
 }
 
 /// A running capture on the helper: a thread encoding, feeding the out channel.
@@ -458,8 +578,21 @@ impl Capture {
     fn stop(mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            // (It may be in the middle of a picture: waited for with the runtime told,
+            // so its other tasks, the sending among them, go on meanwhile; bug run 2026-12.)
+            blocking(|| {
+                let _ = t.join();
+            });
         }
+    }
+}
+
+/// `f` on this thread, a multi-threaded runtime told first that it may block.
+fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
     }
 }
 
@@ -475,6 +608,7 @@ fn handle_command(
         chat,
         asks,
         notices,
+        queued,
     } = desk;
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
         return;
@@ -535,7 +669,8 @@ fn handle_command(
                     crate::link::notice::Banner::show(user, control),
                 );
             }
-            captures.insert(session.clone(), start_capture(session, params, out.clone()));
+            let c = start_capture(session.clone(), params, out.clone(), queued.clone());
+            captures.insert(session, c);
         }
         "stop" => {
             if let Some(c) = captures.remove(&session) {
@@ -597,11 +732,12 @@ fn tungstenite_text(v: serde_json::Value) -> tokio_tungstenite::tungstenite::Mes
 }
 
 /// Opens a capture on a thread; sends its size, then each picture as a binary message
-/// (`sidlen | session | keyframe | pts_ms | H.264`).
+/// (`sidlen | session | keyframe | pts_ms | H.264`), counted in `queued` until sent.
 fn start_capture(
     session: String,
     params: ScreenParams,
     out: mpsc::UnboundedSender<tokio_tungstenite::tungstenite::Message>,
+    queued: Arc<AtomicUsize>,
 ) -> Capture {
     use tokio_tungstenite::tungstenite::Message;
     let stop = Arc::new(AtomicBool::new(false));
@@ -624,6 +760,19 @@ fn start_capture(
                         buf.push(pic.keyframe as u8);
                         buf.extend_from_slice(&pic.pts_ms.to_le_bytes());
                         buf.extend_from_slice(&pic.data);
+                        // The socket behind: wait for room ([`PICTURES_QUEUED`]).
+                        let n = buf.len();
+                        loop {
+                            let q = queued.load(Ordering::Relaxed);
+                            if q == 0 || q + n <= PICTURES_QUEUED {
+                                break;
+                            }
+                            if cap_stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            std::thread::sleep(ROOM_POLL);
+                        }
+                        queued.fetch_add(n, Ordering::Relaxed);
                         if out.send(Message::Binary(buf.into())).is_err() {
                             break;
                         }
@@ -637,4 +786,101 @@ fn start_capture(
         })
         .ok();
     Capture { stop, thread }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_capture_start_that_times_out_is_stopped_on_the_helper() {
+        let (conn, mut rx) = WorkerConn::for_tests();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let p = CaptureParams {
+            monitor: None,
+            fps: 15,
+            bitrate: 1_000_000,
+            pointer: true,
+        };
+        // No helper answers: the wait runs out whatever its length.
+        let e = rt
+            .block_on(conn.start_capture_within(
+                "s1",
+                p,
+                &SessionNotice::default(),
+                Duration::from_millis(10),
+            ))
+            .unwrap_err();
+        assert!(e.to_string().contains("in time"), "{e}");
+        let sent = WorkerConn::sent(&mut rx);
+        assert_eq!(
+            sent.iter()
+                .map(|v| v["op"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["start", "stop"]
+        );
+        assert_eq!(sent[1]["session"], "s1");
+        assert!(conn.sizes.lock_ok().is_empty());
+    }
+
+    #[test]
+    fn the_worker_reads_its_token_again_each_round() {
+        // No token yet (the Node not started): the worker keeps asking for it instead of
+        // giving up (about 2 s: one wait between rounds).
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let s = stop.clone();
+        rt.block_on(run_worker_with(
+            "http://127.0.0.1:9",
+            || {
+                if reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                    s.store(true, Ordering::Relaxed);
+                }
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            },
+            stop,
+        ));
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+    }
+
+    /// The helper's capture waits while its pictures not yet sent fill the room, and goes
+    /// on once they are sent (bug run 2026-12: queued without end behind a slow socket).
+    /// About half a second of real time.
+    #[test]
+    fn a_capture_waits_while_its_pictures_fill_the_room() {
+        use tokio_tungstenite::tungstenite::Message;
+        let (out, mut rx) = mpsc::unbounded_channel::<Message>();
+        let queued = Arc::new(AtomicUsize::new(PICTURES_QUEUED));
+        let p = ScreenParams {
+            monitor: None,
+            fps: 30,
+            ..Default::default()
+        };
+        let c = start_capture("s1".into(), p, out, queued.clone());
+        std::thread::sleep(Duration::from_millis(300));
+        let mut pictures = 0;
+        while let Ok(m) = rx.try_recv() {
+            pictures += matches!(m, Message::Binary(_)) as usize;
+        }
+        assert_eq!(pictures, 0, "sent with no room");
+        // Sent: room again.
+        queued.store(0, Ordering::Relaxed);
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while pictures == 0 {
+            assert!(std::time::Instant::now() < end, "never went on");
+            std::thread::sleep(Duration::from_millis(20));
+            while let Ok(m) = rx.try_recv() {
+                pictures += matches!(m, Message::Binary(_)) as usize;
+            }
+        }
+        assert!(queued.load(Ordering::Relaxed) > 0);
+        c.stop();
+    }
 }

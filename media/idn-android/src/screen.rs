@@ -242,6 +242,17 @@ impl Screen {
         self.update(now);
     }
 
+    /// The state alone (the player asks every turn; [`status`](Self::status) builds the
+    /// whole report).
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    /// What is shown, alone.
+    pub fn showing(&self) -> Showing {
+        self.showing
+    }
+
     pub fn status(&self) -> Status {
         Status {
             state: self.state,
@@ -274,31 +285,28 @@ impl Screen {
             let seen = self.track.seen(true, self.picture.is_some(), now);
             decide(&self.settings.fallback, &seen)
         };
+        // (Run at every turn with a feed: a string made only when the reason or what
+        // shows changes; bug run 2026-12.)
         let reason = match state {
             State::Idle | State::Playing => "",
             State::Fallback if self.track.gave_up => GAVE_UP,
             State::Connecting | State::Lost | State::Fallback => self.why.as_str(),
-        }
-        .to_owned();
-        self.go(state, &reason);
-        if self.decided != Some((state, showing)) {
-            self.decided = Some((state, showing));
-            let why = if state == State::Idle {
-                "no feed"
-            } else {
-                reason.as_str()
-            };
-            self.show(showing, why);
-        }
-    }
-
-    fn go(&mut self, state: State, reason: &str) {
+        };
         if self.state != state {
             self.since = Instant::now();
         }
         self.state = state;
         if self.reason != reason {
             reason.clone_into(&mut self.reason);
+        }
+        if self.decided != Some((state, showing)) {
+            self.decided = Some((state, showing));
+            let why = if state == State::Idle {
+                "no feed".to_owned()
+            } else {
+                self.reason.clone()
+            };
+            self.show(showing, &why);
         }
     }
 

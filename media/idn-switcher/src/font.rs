@@ -9,9 +9,10 @@ pub use idn_common::font5x7::width;
 /// `scale` × `scale`, clipped to `max_w` pixels wide.
 pub fn draw(f: &mut Frame, text: &str, x: usize, top: usize, scale: usize, y: u8, max_w: usize) {
     let (w, h) = (f.width, f.height);
+    let luma = f.y_mut();
     idn_common::font5x7::draw(text, x, top, scale, max_w, |px, py| {
         if px < w && py < h {
-            f.y[py * w + px] = y;
+            luma[py * w + px] = y;
         }
     });
 }

@@ -1,9 +1,10 @@
 use super::*;
 
-/// A P010 picture (10-bit values in the high bits, Cb Cr interleaved) comes out as
-/// each sample's high byte, Cb and Cr apart; odd sizes too.
+/// A P010 picture (10-bit values in the high bits, Cb Cr interleaved) comes out as each
+/// sample rounded to 8 bits, Cb and Cr apart; odd sizes too. The file player's frames
+/// (`FrameRef::planes_420`) give the same: one converter.
 #[test]
-fn p010_comes_out_as_high_bytes() {
+fn p010_comes_out_rounded() {
     for (w, h) in [(8usize, 4usize), (37, 9)] {
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
         let (ys, cs) = (2 * w + 6, 4 * cw + 2);
@@ -19,18 +20,48 @@ fn p010_comes_out_as_high_bytes() {
             uncached: false,
         };
         let d = from_ffmpeg(pic).unwrap();
+        // (value + half a step, saturated, then the high byte)
+        let round = |s: &[u8], at: usize| {
+            (u16::from_le_bytes([s[at], s[at + 1]]).saturating_add(0x80) >> 8) as u8
+        };
         for r in 0..h {
             for x in 0..w {
-                assert_eq!(d.planes[0].data[r * w + x], y[r * ys + 2 * x + 1]);
+                assert_eq!(d.planes[0].data[r * w + x], round(&y, r * ys + 2 * x));
             }
         }
         for r in 0..ch {
             for x in 0..cw {
-                assert_eq!(d.planes[1].data[r * cw + x], c[r * cs + 4 * x + 1]);
-                assert_eq!(d.planes[2].data[r * cw + x], c[r * cs + 4 * x + 3]);
+                assert_eq!(d.planes[1].data[r * cw + x], round(&c, r * cs + 4 * x));
+                assert_eq!(d.planes[2].data[r * cw + x], round(&c, r * cs + 4 * x + 2));
             }
         }
+        assert_eq!(d.matrix, Some("bt_2020"));
+        assert_eq!(d.full_range, Some(false));
     }
+    // 10 bits in the low bits, rounded the same way; a plane too short is an error.
+    let (w, h) = (6usize, 4usize);
+    let v = |n: usize, s: u16| -> Vec<u8> {
+        (0..n)
+            .flat_map(|i| (s + i as u16).to_le_bytes())
+            .collect()
+    };
+    let (y, cb, cr) = (v(w * h, 64), v(3 * 2, 500), v(3 * 2, 1021));
+    let pic = |cr: &[u8]| -> io::Result<Decoded> {
+        from_ffmpeg(ffi::Picture {
+            format: ff::AVPixelFormat::AV_PIX_FMT_YUV420P10LE,
+            width: w,
+            height: h,
+            planes: [(&y[..], 2 * w), (&cb[..], 6), (cr, 6)],
+            color_range: 0,
+            colorspace: 0,
+            uncached: false,
+        })
+    };
+    let d = pic(&cr).unwrap();
+    assert_eq!(d.planes[0].data[0], 16);
+    // 1026: above 10 bits, saturated at 255.
+    assert_eq!(d.planes[2].data[5], 255);
+    assert!(pic(&cr[..4]).is_err());
 }
 
 /// The chroma split and the streaming copy give what plain loops give, for any
@@ -113,9 +144,10 @@ fn nv12_fast_paths_match_the_general_average() {
     }
 }
 
-/// I420 written at once is what NV12 then I420 gave (the two passes it replaces).
+/// I420 written at once is the NV12 picture's planes, deinterleaved (one chroma rule for
+/// both, a 4:4:4 picture too).
 #[test]
-fn i420_at_once_matches_nv12_then_i420() {
+fn i420_at_once_matches_nv12() {
     let mut seed = 7u32;
     let mut rnd = || {
         seed ^= seed << 13;
@@ -123,45 +155,102 @@ fn i420_at_once_matches_nv12_then_i420() {
         seed ^= seed << 5;
         seed as u8
     };
-    for (w, h, ch) in [
-        (64usize, 36usize, 36usize),
-        (63, 35, 35),
-        (64, 36, 18),
-        (63, 35, 18),
+    for (w, h, cw, ch) in [
+        (64usize, 36usize, 32usize, 36usize),
+        (63, 35, 32, 35),
+        (64, 36, 32, 18),
+        (63, 35, 32, 18),
+        (63, 35, 63, 35),
     ] {
-        let cw = w.div_ceil(2);
         let mut plane = |pw: usize, ph: usize| Plane {
             width: pw,
             height: ph,
             data: (0..pw * ph).map(|_| rnd()).collect(),
         };
         let planes = vec![plane(w, h), plane(cw, ch), plane(cw, ch)];
-        let (nv12, old, new) = (
-            ffi::Frame::nv12(w, h).unwrap(),
-            ffi::Frame::i420(w, h).unwrap(),
-            ffi::Frame::i420(w, h).unwrap(),
-        );
+        let (nv12, i420) = (ffi::Frame::nv12(w, h).unwrap(), ffi::Frame::i420(w, h).unwrap());
         to_nv12(&planes, &nv12);
-        nv12_to_i420(&nv12, &old, (w, h));
-        to_i420(&planes, &new);
-        for (k, (pw, ph)) in [
-            (0, (w, h)),
-            (1, (cw, h.div_ceil(2))),
-            (2, (cw, h.div_ceil(2))),
-        ] {
-            let ((a, sa), (b, sb)) = (old.plane(k), new.plane(k));
-            for r in 0..ph {
-                // SAFETY: row r of plane k of both frames, pw bytes.
-                let (ra, rb) = unsafe {
-                    (
-                        std::slice::from_raw_parts(a.add(r * sa), pw),
-                        std::slice::from_raw_parts(b.add(r * sb), pw),
-                    )
-                };
-                assert_eq!(ra, rb, "{w}x{h} chroma rows {ch}: plane {k} row {r}");
+        to_i420(&planes, &i420);
+        let (ow, oh) = (w.div_ceil(2), h.div_ceil(2));
+        // SAFETY: rows inside both frames' planes (w × h luma, ow × oh chroma; NV12's
+        // chroma 2 ow wide).
+        unsafe {
+            let ((ny, nys), (nuv, nuvs)) = (nv12.plane(0), nv12.plane(1));
+            let (iy, iys) = i420.plane(0);
+            for r in 0..h {
+                let a = std::slice::from_raw_parts(ny.add(r * nys), w);
+                let b = std::slice::from_raw_parts(iy.add(r * iys), w);
+                assert_eq!(a, b, "{w}x{h}: luma row {r}");
+            }
+            for k in 0..2 {
+                let (ip, ips) = i420.plane(1 + k);
+                for r in 0..oh {
+                    let uv = std::slice::from_raw_parts(nuv.add(r * nuvs), 2 * ow);
+                    let want: Vec<u8> = uv.iter().skip(k).step_by(2).copied().collect();
+                    let got = std::slice::from_raw_parts(ip.add(r * ips), ow);
+                    assert_eq!(got, &want[..], "{w}x{h} chroma {cw}x{ch}: plane {} row {r}", 1 + k);
+                }
             }
         }
     }
+}
+
+/// An 8-bit picture that doesn't fit the encoder (a chroma plane empty, short, or of
+/// another size than its partner) and a 16-bit one of another width are errors, never a
+/// panic on the encode thread nor a sheared picture.
+#[test]
+fn pictures_that_dont_fit_are_refused() {
+    let p = |w: usize, h: usize, n: usize| Plane {
+        width: w,
+        height: h,
+        data: vec![128; n],
+    };
+    let size = (64, 36);
+    assert!(check_planes(&[p(64, 36, 64 * 36), p(32, 36, 32 * 36), p(32, 36, 32 * 36)], size).is_ok());
+    assert!(check_planes(&[p(64, 36, 64 * 36), p(32, 18, 32 * 18), p(32, 18, 32 * 18)], size).is_ok());
+    for bad in [
+        [p(64, 36, 64 * 36), p(32, 0, 0), p(32, 0, 0)],
+        [p(64, 36, 64 * 36), p(0, 36, 0), p(0, 36, 0)],
+        [p(64, 36, 64 * 36), p(32, 36, 10), p(32, 36, 32 * 36)],
+        [p(64, 36, 64 * 36), p(32, 36, 32 * 36), p(32, 18, 32 * 18)],
+        [p(64, 36, 100), p(32, 36, 32 * 36), p(32, 36, 32 * 36)],
+        [p(32, 36, 32 * 36), p(16, 36, 16 * 36), p(16, 36, 16 * 36)],
+    ] {
+        assert!(check_planes(&bad, size).is_err());
+    }
+    use idn_open_protocol::shq::Plane16;
+    let q = |w: usize, h: usize| Plane16 {
+        width: w,
+        height: h,
+        data: vec![1 << 15; w * h],
+    };
+    // 4:2:2 and 4:2:0, odd sizes too; a taller chroma plane taken at the picture's rows.
+    assert_eq!(check_planes16(&[q(64, 36), q(32, 36), q(32, 36)], size).unwrap(), 36);
+    assert_eq!(check_planes16(&[q(64, 36), q(32, 18), q(32, 18)], size).unwrap(), 18);
+    assert_eq!(check_planes16(&[q(63, 35), q(32, 18), q(32, 18)], (63, 35)).unwrap(), 18);
+    assert_eq!(check_planes16(&[q(64, 36), q(32, 40), q(32, 40)], size).unwrap(), 36);
+    // Wider (enough data, but read at the encoder's width: sheared), narrower chroma,
+    // 4:2:0 rows of another count, too few planes.
+    assert!(check_planes16(&[q(80, 36), q(40, 36), q(40, 36)], size).is_err());
+    assert!(check_planes16(&[q(64, 36), q(16, 36), q(16, 36)], size).is_err());
+    assert!(check_planes16(&[q(64, 36), q(32, 20), q(32, 20)], size).is_err());
+    assert!(check_planes16(&[q(64, 36), q(32, 36)], size).is_err());
+}
+
+/// The pts each access unit goes out with is its own picture's, though the encoder gives
+/// it out later (a pipelined GPU encoder): late packets kept their times as the newest.
+#[test]
+fn late_access_units_keep_their_own_pictures_times() {
+    let mut pipe: std::collections::VecDeque<(i64, i64)> =
+        [(0, 1000), (1, 4000), (2, 7000), (3, 10_000)].into();
+    assert_eq!(pts_of(&mut pipe, 0), Some(1000));
+    // Picture 1 gave nothing (dropped): skipped on the way to 2.
+    assert_eq!(pts_of(&mut pipe, 2), Some(7000));
+    // An index not (or no longer) known: none, the later pictures kept.
+    assert_eq!(pts_of(&mut pipe, 1), None);
+    assert_eq!(pts_of(&mut pipe, i64::MIN), None);
+    assert_eq!(pts_of(&mut pipe, 3), Some(10_000));
+    assert!(pipe.is_empty());
 }
 
 #[test]

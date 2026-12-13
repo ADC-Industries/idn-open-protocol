@@ -82,6 +82,98 @@ fn changes_parse_and_refuse_bad_ones() {
     assert_eq!(parse_labels(Some("a, b")), ["a", "b"]);
 }
 
+/// A route's lane lock goes to the Node as attributes and comes back the same, and its
+/// JSON says it in words; a route without one, or with a bad one, has none.
+#[test]
+fn a_routes_lock_goes_as_attributes_and_reads_in_words() {
+    use crate::audio::LaneLock;
+    let route = || {
+        Element::new("route")
+            .with_attr("ch", "0")
+            .with_attr("tx", "A (B)")
+    };
+    let locked = LaneLock {
+        through: true,
+        fixed_ms: 2.0,
+        ppm: 0.0,
+        ended: "jump",
+        stopped: false,
+    };
+    assert_eq!(lock_from(&with_lock(route(), &locked)), Some(locked));
+    let correcting = LaneLock {
+        through: false,
+        fixed_ms: 0.0,
+        ppm: -23.5,
+        ended: "",
+        stopped: false,
+    };
+    let e = with_lock(route(), &correcting);
+    assert_eq!(lock_from(&e), Some(correcting));
+    assert_eq!(e.attr("lock_ended"), None);
+    // A source that stopped: neither, said as "no sound".
+    let stopped = LaneLock {
+        stopped: true,
+        ..correcting
+    };
+    let s = with_lock(route(), &stopped);
+    assert_eq!(lock_from(&s), Some(stopped));
+    assert_eq!(route_json(&s)["lock"]["state"], "no sound");
+    let j = route_json(&with_lock(route(), &locked));
+    assert_eq!(j["lock"]["state"], "locked");
+    assert_eq!(
+        j["lock"]["detail"],
+        "passing through untouched; 2 ms adjusted"
+    );
+    assert_eq!(j["lock"]["why_stopped"], "a jump in time");
+    assert_eq!(route_json(&e)["lock"]["state"], "correcting -24 ppm");
+    assert!(route_json(&route())["lock"].is_null());
+    assert_eq!(lock_from(&route().with_attr("lock", "yes")), None);
+    let nan = route().with_attr("lock", "0").with_attr("lock_ppm", "NaN");
+    assert_eq!(lock_from(&nan), None);
+}
+
+/// A route's lane cost goes to the Node as one attribute and comes back the same, and
+/// its JSON is the desk's lanes' (`LaneCost::json`); a route without one, or with a bad
+/// one, has none.
+#[test]
+fn a_routes_cost_goes_as_an_attribute_and_reads_as_the_desks() {
+    use crate::audio::LaneCost;
+    let route = || {
+        Element::new("route")
+            .with_attr("ch", "0")
+            .with_attr("tx", "A (B)")
+    };
+    let cost = LaneCost {
+        correcting_ns: 4_000_000,
+        correcting_blocks: 400,
+        correcting_sound_ns: 2_000_000_000,
+        through_ns: 1_000_000,
+        through_blocks: 100,
+        through_sound_ns: 500_000_000,
+        pull_ns: 3_000_000,
+        pull_calls: 500,
+        pull_sound_ns: 2_500_000_000,
+        push_us_per_s: 1500.0,
+        pull_us_per_s: 1200.5,
+    };
+    let e = with_cost(route(), &cost);
+    assert_eq!(cost_from(&e), Some(cost));
+    let j = route_json(&e);
+    assert_eq!(j["cost"], cost.json());
+    assert_eq!(j["cost"]["push_ns"], 5_000_000);
+    assert_eq!(j["cost"]["pct"], 0.27);
+    assert!(route_json(&route())["cost"].is_null());
+    for bad in [
+        "1,2,3",
+        "1,2,3,4,5,6,7,8,9,10,NaN",
+        "1,2,3,4,5,6,7,8,-9,10,11",
+        "1,2,3,4,5,6,7,8,9,10,-1",
+        "1,2,3,4,5,6,7,8,9,1e300,1",
+    ] {
+        assert_eq!(cost_from(&route().with_attr("cost", bad)), None, "{bad}");
+    }
+}
+
 #[test]
 fn metadata_is_passed_within_its_limits() {
     use std::time::{Duration, Instant};

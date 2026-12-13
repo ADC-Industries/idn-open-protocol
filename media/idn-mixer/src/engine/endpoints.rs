@@ -5,7 +5,7 @@
 //! output (all its outputs) stays as it was.
 
 use super::*;
-use idn_open_protocol::api::{AudioBlock, Listener, Output, OutputConfig, Publisher};
+use idn_open_protocol::api::{AudioBlock, AudioOptions, Listener, Output, OutputConfig, Publisher};
 use idn_open_protocol::node::routing::AudioOrigin;
 
 /// At most this many endpoints.
@@ -82,6 +82,19 @@ impl Endpoints {
                         e.name, e.id
                     ));
                 }
+            } else if e
+                .name
+                .trim()
+                .eq_ignore_ascii_case(super::iem_link::IEM_FLOW_NAME)
+            {
+                // The IEM flow's name, from a desk file (the commands refuse it): two
+                // outputs under one name (bug run 2026-12).
+                if self.refused.lock_ok().insert(e.id.clone()) {
+                    idn_open_protocol::log::log(&format!(
+                        "mixer: the output endpoint {:?} isn't published: it has the IEM flow's name",
+                        e.name
+                    ));
+                }
             } else if !wanted.iter().any(|w| w.id == e.id) {
                 wanted.push(e);
             }
@@ -149,8 +162,17 @@ impl Endpoints {
         self.live.lock_ok().extend(made);
     }
 
-    /// One block of the desk's outputs to each endpoint (its outputs' channels).
-    pub(super) fn send(&self, block: &[Vec<f32>], rate: u32) {
+    /// One block of the desk's outputs to each endpoint (its outputs' channels, shared
+    /// with the block: not copied); `paced_by_site`: the desk's clock follows site time
+    /// ([`AudioOptions::paced_by_site`]); `stamp`: the site time the block was due
+    /// (100 ns), its timestamp.
+    pub(super) fn send(
+        &self,
+        block: &[idn_open_protocol::api::Samples],
+        rate: u32,
+        paced_by_site: bool,
+        stamp: i64,
+    ) {
         let live = self.live.lock_ok();
         for l in live.iter() {
             let channels = l
@@ -159,11 +181,12 @@ impl Endpoints {
                 .map(|&o| block.get(o).cloned().unwrap_or_default())
                 .collect();
             let _ = l.out.send_audio(
-                AudioBlock {
-                    sample_rate: rate,
-                    channels,
+                AudioBlock::shared(rate, channels),
+                AudioOptions {
+                    paced_by_site,
+                    timestamp: Some(stamp),
+                    ..AudioOptions::default()
                 },
-                None,
             );
         }
     }
@@ -268,7 +291,11 @@ impl Console {
             if s.endpoints.len() >= MAX_ENDPOINTS {
                 return Err(format!("at most {MAX_ENDPOINTS} endpoints"));
             }
-            if s.endpoints.iter().any(|e| e.name == name) {
+            // (Without case, as names on the network compare: "PA" and "pa" were one.)
+            if s.endpoints
+                .iter()
+                .any(|e| e.name.eq_ignore_ascii_case(&name))
+            {
                 return Err(format!("an endpoint is already named {name:?}"));
             }
             let mut n = s.endpoints.len() + 1;
@@ -297,7 +324,9 @@ impl Console {
         };
         self.edit_endpoints(|s| {
             if let Some(n) = &name
-                && s.endpoints.iter().any(|e| e.id != id && e.name == *n)
+                && s.endpoints
+                    .iter()
+                    .any(|e| e.id != id && e.name.eq_ignore_ascii_case(n))
             {
                 return Err(format!("an endpoint is already named {n:?}"));
             }
@@ -352,6 +381,14 @@ fn endpoint_name(v: &Value) -> Result<String, String> {
     let n = v.as_str().map(str::trim).unwrap_or("");
     if n.is_empty() || n.chars().count() > 40 || n.chars().any(char::is_control) {
         return Err("name: 1 to 40 characters".into());
+    }
+    // Published as `<desk> <name>`, as the IEM flow is as `<desk> IEM` (names on the
+    // network compare without case): two outputs under one name, a receiver could take
+    // the PA's mix for the IEM's (bug run 2026-12).
+    if n.eq_ignore_ascii_case(super::iem_link::IEM_FLOW_NAME) {
+        return Err(format!(
+            "name: {n:?} is the desk's IEM flow's; another name"
+        ));
     }
     Ok(n.to_owned())
 }

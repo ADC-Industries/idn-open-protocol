@@ -1,6 +1,12 @@
-//! A device's services (§2.2–§2.5) and their records, packed into datagrams.
+//! A device's services (§2.2–§2.5), as the shared responder engine publishes them.
 
 use super::*;
+
+/// The most a reply or announcement datagram carries (the engine's).
+pub use idn_open_protocol::discovery::engine::PACKET_MOST;
+
+// The class of a unique record: the cache-flush bit set (§2.1).
+pub(crate) use idn_open_protocol::discovery::engine::UNIQUE;
 
 /// The device's ports (§1.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,119 +182,43 @@ pub fn type_name(kind: &str) -> Name {
     vec![kind.to_owned(), "_udp".into(), "local".into()]
 }
 
+/// A service as the responder engine publishes it: one TTL for its three records.
+pub(crate) fn entry(s: &Service) -> Entry {
+    Entry {
+        service: type_name(&s.kind),
+        instance: s.instance.clone(),
+        port: s.port,
+        txt: s.txt.iter().map(|t| t.as_bytes().to_vec()).collect(),
+        ttl: Ttls::all(s.ttl),
+    }
+}
+
+/// The services as the responder engine publishes them.
+pub(crate) fn entries(services: &[Service]) -> Vec<Entry> {
+    services.iter().map(entry).collect()
+}
+
+/// A service's instance name, as its records carry it (for the tests).
+#[cfg(test)]
 pub(crate) fn instance_name(s: &Service) -> Name {
-    let mut n = vec![s.instance.clone()];
-    n.extend(type_name(&s.kind));
-    n
+    entry(s).name()
 }
 
-pub(crate) fn host_name(host: &str) -> Name {
-    vec![host.to_owned(), "local".into()]
-}
-
-/// The class of a unique record: the cache-flush bit set (§2.1).
-pub(crate) const UNIQUE: u16 = dns::CLASS_IN | dns::CLASS_TOP_BIT;
-
-pub(crate) fn ptr(s: &Service, ttl: u32) -> Record {
-    Record {
-        name: type_name(&s.kind),
-        rtype: dns::TYPE_PTR,
-        class: dns::CLASS_IN,
-        ttl,
-        data: RData::Ptr(instance_name(s)),
+/// The device's host: a name of its own, its address record unique (cache-flush bit) and
+/// said goodbye to.
+pub(crate) fn host(label: &str) -> Host {
+    Host {
+        label: label.to_owned(),
+        shared: false,
     }
 }
 
-pub(crate) fn srv(s: &Service, host: &str, ttl: u32) -> Record {
-    Record {
-        name: instance_name(s),
-        rtype: dns::TYPE_SRV,
-        class: UNIQUE,
-        ttl,
-        data: RData::Srv {
-            priority: 0,
-            weight: 0,
-            port: s.port,
-            target: host_name(host),
-        },
-    }
-}
-
-pub(crate) fn txt(s: &Service, ttl: u32) -> Record {
-    Record {
-        name: instance_name(s),
-        rtype: dns::TYPE_TXT,
-        class: UNIQUE,
-        ttl,
-        data: RData::Txt(s.txt.iter().map(|t| t.as_bytes().to_vec()).collect()),
-    }
-}
-
-pub(crate) fn a(host: &str, ip: Ipv4Addr, ttl: u32) -> Record {
-    Record {
-        name: host_name(host),
-        rtype: dns::TYPE_A,
-        class: UNIQUE,
-        ttl,
-        data: RData::A(ip),
-    }
-}
-
-/// Every record of `services` (`ttl` 0: their goodbyes), the host's address last.
-pub fn all_records(services: &[Service], host: &str, ip: Ipv4Addr, goodbye: bool) -> Vec<Record> {
-    service_records(services, host, ip, goodbye, true)
-}
-
-/// As [`all_records`]; `with_host` false leaves the host's address record out (services
-/// withdrawn while the device stays: its address isn't said goodbye to, lab 530(a)).
-pub(crate) fn service_records(
-    services: &[Service],
-    host: &str,
-    ip: Ipv4Addr,
-    goodbye: bool,
-    with_host: bool,
-) -> Vec<Record> {
-    let t = |s: &Service| if goodbye { 0 } else { s.ttl };
-    let mut v = Vec::new();
-    for s in services {
-        v.push(ptr(s, t(s)));
-        v.push(srv(s, host, t(s)));
-        v.push(txt(s, t(s)));
-    }
-    if with_host && !services.is_empty() {
-        v.push(a(host, ip, if goodbye { 0 } else { 120 }));
-    }
-    v
-}
-
-/// The most a reply or announcement datagram carries (RFC 6762 §17: an mDNS packet fits
-/// the link's MTU unless it can't be split; bug run I3-1: one datagram of every record was
-/// 21 KB at 64 channels and over 64 KB, never sent, at 128).
-pub const PACKET_MOST: usize = 1400;
-/// Questions of one query looked at (bug run I3-3: a 9 KB query repeating one question
-/// 1300 times made megabyte replies).
-pub(crate) const QUESTIONS_MOST: usize = 64;
-
-/// Records in datagrams of at most [`PACKET_MOST`] bytes: each group (an answer and its
-/// additional records) kept in one datagram, `extra` (the host's address) added to each.
-pub fn pack(groups: &[(Vec<Record>, Vec<Record>)], extra: &[Record]) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    let (mut ans, mut add): (Vec<Record>, Vec<Record>) = (Vec::new(), extra.to_vec());
-    for (g_ans, g_add) in groups {
-        let (mut a2, mut d2) = (ans.clone(), add.clone());
-        a2.extend(g_ans.iter().cloned());
-        d2.extend(g_add.iter().cloned());
-        if !ans.is_empty() && dns::encode_response(0, &a2, &d2).len() > PACKET_MOST {
-            out.push(dns::encode_response(0, &ans, &add));
-            ans = g_ans.clone();
-            add = extra.to_vec();
-            add.extend(g_add.iter().cloned());
-        } else {
-            (ans, add) = (a2, d2);
-        }
-    }
-    if !ans.is_empty() {
-        out.push(dns::encode_response(0, &ans, &add));
-    }
-    out
+/// What the device answers with for `services`, its host `label` at `ip`.
+pub(crate) fn record_set(services: &[Service], label: &str, ip: Ipv4Addr) -> RecordSet {
+    engine::record_set(
+        &entries(services),
+        &host(label),
+        ip,
+        engine::Rules::DEVICE.lone_host,
+    )
 }

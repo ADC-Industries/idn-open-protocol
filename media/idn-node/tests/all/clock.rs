@@ -4,7 +4,7 @@
 //! own clock instead (R.30). A file of its own: the clock a program heard is per process.
 
 use crate::common;
-use common::free_port;
+use common::{free_port, poll};
 
 use idn_common::testing::TempDir;
 use idn_open_protocol::node::{Node, clock};
@@ -32,18 +32,21 @@ impl Drop for Kill {
     }
 }
 
-fn wait_for(secs: u64, what: &str, pred: impl Fn() -> bool) {
-    assert!(
-        idn_common::testing::wait_until(Duration::from_secs(secs), pred),
-        "timed out waiting for {what}: {:?}",
-        clock::status()
-    );
+/// Waits up to `secs` for `pred`; fails naming `what`, with the clock's last status.
+#[track_caller]
+fn wait_clock(secs: u64, what: &str, pred: impl Fn() -> bool) {
+    poll(Duration::from_secs(secs), || {
+        if pred() {
+            Ok(())
+        } else {
+            Err(format!("{what}: {:?}", clock::status()))
+        }
+    });
 }
 
-/// A test port: a thousand up in a release build, so a parallel full run's debug and
-/// release clocks don't hear each other (bug run K8-8).
-/// A test's port: debug and release apart, and each test process's by its own offset
-/// (as the library's PTP tests: two runs at once heard each other's clocks).
+/// A test's port: a thousand up in a release build, so a parallel full run's debug and
+/// release clocks don't hear each other (bug run K8-8), and each test process's by its
+/// own offset (as the library's PTP tests: two runs at once heard each other's clocks).
 fn port(p: u16) -> u16 {
     let base = if cfg!(debug_assertions) { p } else { p + 1000 };
     base + (std::process::id() % 40) as u16 * 2
@@ -79,7 +82,7 @@ fn a_lone_node_is_master_and_its_programs_get_site_time() {
         "the clock arrives with the connection"
     );
     // Master once the announce timeout has passed with nobody else.
-    wait_for(20, "master", || clock::site_now().is_some());
+    wait_clock(20, "master", || clock::site_now().is_some());
     let c = clock::status().unwrap();
     assert_eq!(c.state, "master");
     assert_eq!(
@@ -109,7 +112,7 @@ fn a_lone_node_is_master_and_its_programs_get_site_time() {
         .request(Element::new("set").with_attr("clock", "off"))
         .unwrap();
     assert_eq!(r.name, "ok", "{}", r.to_xml());
-    wait_for(5, "the machine's clock", || {
+    wait_clock(5, "the machine's clock", || {
         clock::status().is_some_and(|c| c.state == "machine")
     });
     let gm = clock::grandmaster().expect("a usable clock");
@@ -120,4 +123,85 @@ fn a_lone_node_is_master_and_its_programs_get_site_time() {
         diff.abs() < 5_000_000,
         "machine time {diff} ns from the system's TAI"
     );
+}
+
+/// The clock's protocol automatic (idn-clock.md §C.8): the Node on the Site Manager's
+/// machine speaks v2 until it hears a v1 leader (Dante-compatible equipment without
+/// AES67), then runs as a bridge by itself; with the equipment gone for the time set, it
+/// goes back to v2.
+#[test]
+fn an_automatic_clock_bridges_to_v1_equipment_by_itself() {
+    use idn_open_protocol::ptp::{Clock, ClockConfig, Protocol};
+    let (endpoint, state) = (sock("a"), TempDir::new("auto-state"));
+    // The Site Manager "here" (nothing answers there: only where it is matters), and no
+    // looking for a site.
+    std::fs::write(
+        state.join("node.toml"),
+        "name = \"AUTO-CLOCK\"\nauto_site = false\nserver = \"127.0.0.1:9\"\n",
+    )
+    .unwrap();
+    let ports = (port(26439), port(26440));
+    let child = Command::new(env!("CARGO_BIN_EXE_idn-node"))
+        .env("IDN_CLOCK_PORTS", format!("{},{}", ports.0, ports.1))
+        .env("IDN_CLOCK_AUTO_BACK_S", "4")
+        .args(["run", "--user", "--state"])
+        .arg(state.path())
+        .args([
+            "--endpoint",
+            &endpoint,
+            "--panel-port",
+            &free_port().to_string(),
+        ])
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let _kill = Kill(child, endpoint.clone());
+    idn_common::testing::wait_for("the Node", Duration::from_secs(10), || {
+        Node::connect_to(&endpoint, "auto clock test").is_ok()
+    });
+    let node = Node::connect_to(&endpoint, "auto clock test").unwrap();
+    let clock_attrs = || {
+        let st = node.status().unwrap();
+        let ce = st.children_named("clock").next().expect("clock");
+        let a = |k: &str| ce.attr(k).unwrap_or("").to_owned();
+        (a("protocol"), a("speaks"), a("state"))
+    };
+    #[track_caller]
+    fn until(secs: u64, what: &str, get: &dyn Fn() -> (String, String, String), want: &str) {
+        poll(Duration::from_secs(secs), || {
+            let got = get();
+            if got.0 == "auto" && got.1 == want {
+                Ok(())
+            } else {
+                Err(format!("{what}: {got:?}"))
+            }
+        });
+    }
+    // Alone: v2, and it leads.
+    until(5, "v2 at the start", &clock_attrs, "v2");
+    poll(Duration::from_secs(20), || match clock_attrs().2.as_str() {
+        "master" => Ok(()),
+        s => Err(format!("leading: {s}")),
+    });
+    // The equipment: a v1 clock that leads (as real equipment does).
+    let equipment = Clock::start(ClockConfig {
+        protocol: Protocol::V1,
+        event_port: ports.0,
+        general_port: ports.1,
+        leads: true,
+        ..ClockConfig::standard([0x1c, 0x4e, 0, 0, 0, 9, 0, 0], 100)
+    })
+    .unwrap();
+    until(
+        30,
+        "a bridge once the v1 leader is heard",
+        &clock_attrs,
+        "both",
+    );
+    // It stays one while the equipment is there (longer than the time set).
+    std::thread::sleep(Duration::from_secs(7));
+    assert_eq!(clock_attrs().1, "both");
+    // The equipment gone: back to v2 after the time set.
+    drop(equipment);
+    until(30, "v2 again", &clock_attrs, "v2");
 }

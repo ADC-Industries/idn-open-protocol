@@ -395,14 +395,7 @@ impl Default for Level {
 impl Level {
     /// From linear values (a peak, a mean square), one decimal.
     pub(crate) fn of(peak: f32, mean_square: f32) -> Level {
-        let db = |v: f32| {
-            let d = if v > 1e-7 && v.is_finite() {
-                20.0 * v.log10()
-            } else {
-                crate::levels::LEVEL_MIN
-            };
-            (d.max(crate::levels::LEVEL_MIN) * 10.0).round() / 10.0
-        };
+        let db = |v: f32| crate::levels::level_db(v) as f32;
         Level {
             peak_db: db(peak),
             rms_db: db(mean_square.max(0.0).sqrt()),

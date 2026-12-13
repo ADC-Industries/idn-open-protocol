@@ -439,7 +439,84 @@ pub struct Insert {
     /// Kept loaded (its reverb tail and settings kept), the sound passing round it.
     pub bypass: bool,
     /// Its saved state, base64: kept up to date about once a second while it changes.
-    pub state: String,
+    pub state: PluginState,
+}
+
+/// A plugin's saved state (base64), shared: a copy of the settings copies a pointer, not
+/// the text, which can be hundreds of kB (every fader move copied every plugin's state;
+/// code review). Saved and sent as a plain string, exactly as before.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct PluginState(std::sync::Arc<str>);
+
+impl PluginState {
+    /// The state as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Empties it (no state: the plugin starts as it comes).
+    pub fn clear(&mut self) {
+        *self = PluginState::default();
+    }
+}
+
+impl Default for PluginState {
+    fn default() -> Self {
+        PluginState(std::sync::Arc::from(""))
+    }
+}
+
+impl std::ops::Deref for PluginState {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for PluginState {
+    fn from(s: String) -> Self {
+        PluginState(std::sync::Arc::from(s))
+    }
+}
+
+impl From<&str> for PluginState {
+    fn from(s: &str) -> Self {
+        PluginState(std::sync::Arc::from(s))
+    }
+}
+
+impl PartialEq<str> for PluginState {
+    fn eq(&self, other: &str) -> bool {
+        &*self.0 == other
+    }
+}
+
+impl PartialEq<&str> for PluginState {
+    fn eq(&self, other: &&str) -> bool {
+        &*self.0 == *other
+    }
+}
+
+/// As the text itself (a `String` showed so before).
+impl std::fmt::Debug for PluginState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+/// A plain string, as the `String` it was.
+impl Serialize for PluginState {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.0)
+    }
+}
+
+/// From a plain string, as the `String` it was.
+impl<'de> Deserialize<'de> for PluginState {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d).map(PluginState::from)
+    }
 }
 
 /// What a linked pair's second channel keeps for itself (its name and its inputs); a

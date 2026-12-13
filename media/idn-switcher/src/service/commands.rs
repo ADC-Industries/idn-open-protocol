@@ -12,8 +12,7 @@ mod sound;
 mod titles;
 
 impl Service {
-    /// One command (§S.8); its extra answer fields.
-    /// Runs the command `cmd` with its JSON body (`POST /api/v1/<cmd>`'s): what it answers
+    /// Runs the command `cmd` (§S.8) with its JSON body (`POST /api/v1/<cmd>`'s): what it answers
     /// beside `ok`, or why not.
     pub fn command(&self, cmd: &str, v: &Value) -> Result<Value, String> {
         // A starter (G6, §S.32): its titles, timers and show added to what is here.
@@ -23,9 +22,10 @@ impl Service {
         if cmd == "undo" || cmd == "redo" {
             return self.undo_redo(cmd == "undo");
         }
+        let entry = entry(cmd);
         // An edit of the setup: its way back, taken before it happens (§S.28).
-        let record =
-            UNDOABLE.contains(&cmd) && !self.replaying.load(std::sync::atomic::Ordering::Relaxed);
+        let record = entry.is_some_and(|e| e.undoable)
+            && !self.replaying.load(std::sync::atomic::Ordering::Relaxed);
         let inverse = if record { self.inverse(cmd, v) } else { None };
         let r = self.command_inner(cmd, v);
         if record && let Ok(out) = &r {
@@ -72,19 +72,14 @@ impl Service {
             self.show_changed();
         }
         // The inputs kept with the setup (§S.28).
-        if r.is_ok()
-            && matches!(
-                cmd,
-                "add_input" | "remove_input" | "rename_input" | "title" | "slideshow_set"
-            )
-        {
+        if r.is_ok() && entry.is_some_and(|e| e.saves_sources) {
             self.save_sources();
         }
         r
     }
 
     pub(super) fn command_inner(&self, cmd: &str, v: &Value) -> Result<Value, String> {
-        let Some(entry) = COMMANDS.iter().find(|e| e.name == cmd) else {
+        let Some(entry) = entry(cmd) else {
             return Err(format!("no command {cmd:?}"));
         };
         (entry.run)(
@@ -127,13 +122,8 @@ impl Call<'_> {
         let Some(label) = label else {
             return Err(format!("{k}: a number"));
         };
-        self.sw.state()["inputs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|i| i["label"] == label)
-            .and_then(|i| i["id"].as_u64())
-            .map(|i| i as u32)
+        self.sw
+            .input_by_label(label)
             .ok_or_else(|| format!("no input {label:?}"))
     }
 
@@ -151,15 +141,47 @@ pub(super) fn done(r: Result<(), String>) -> Result<Value, String> {
 /// A command's handler: its extra answer fields, or why not.
 type Handler = fn(&Service, &Call<'_>) -> Result<Value, String>;
 
-/// One command (§S.8): its name and its handler.
+/// One command (§S.8): its name, its handler, and what the service does around it (said
+/// here, by the command, not in lists of names elsewhere).
 struct Entry {
     name: &'static str,
     run: Handler,
+    /// Undo covers it (§S.28): its way back is taken before it runs.
+    undoable: bool,
+    /// It changes the inputs kept with the setup (§S.28): they are saved after it.
+    saves_sources: bool,
 }
 
-/// Every command `command_inner` runs (any other: "no command"). Who may run which, and
-/// which a cue may, is decided before this ([`ADMIN_COMMANDS`](crate::show::ADMIN_COMMANDS),
-/// [`cue_may_run`](crate::show::cue_may_run)).
+impl Entry {
+    const fn new(name: &'static str, run: Handler) -> Entry {
+        Entry {
+            name,
+            run,
+            undoable: false,
+            saves_sources: false,
+        }
+    }
+
+    const fn undoable(self) -> Entry {
+        Entry {
+            undoable: true,
+            ..self
+        }
+    }
+
+    const fn saves_sources(self) -> Entry {
+        Entry {
+            saves_sources: true,
+            ..self
+        }
+    }
+}
+
+/// The command named `cmd` in [`COMMANDS`].
+fn entry(cmd: &str) -> Option<&'static Entry> {
+    COMMANDS.iter().find(|e| e.name == cmd)
+}
+
 /// The names of every command the table runs (the typed API's test holds them against
 /// `Command::NAMES` and the schema).
 #[cfg(test)]
@@ -167,98 +189,108 @@ pub(super) fn command_names() -> impl Iterator<Item = &'static str> {
     COMMANDS.iter().map(|e| e.name)
 }
 
+/// The names of the commands undo covers (`Entry::undoable`).
+#[cfg(test)]
+pub(super) fn undoable_names() -> impl Iterator<Item = &'static str> {
+    COMMANDS.iter().filter(|e| e.undoable).map(|e| e.name)
+}
+
+/// Every command `command_inner` runs (any other: "no command"). Who may run which, and
+/// which a cue may, is decided before this ([`ADMIN_COMMANDS`](crate::show::ADMIN_COMMANDS),
+/// [`cue_may_run`](crate::show::cue_may_run)).
 #[rustfmt::skip]
 const COMMANDS: &[Entry] = &[
     // Inputs (inputs.rs): added (a stream, list, file, picture, title from a template or
     // any other source), removed, renamed; files and lists played; slideshows moved on;
     // filters, cameras and virtual shots.
-    Entry { name: "add_input", run: Service::cmd_add_input },
+    Entry::new("add_input", Service::cmd_add_input).undoable().saves_sources(),
     #[cfg(feature = "ffmpeg")]
-    Entry { name: "list", run: Service::cmd_list },
+    Entry::new("list", Service::cmd_list),
     #[cfg(feature = "ffmpeg")]
-    Entry { name: "list_items", run: Service::cmd_list_items },
+    Entry::new("list_items", Service::cmd_list_items),
     #[cfg(feature = "ffmpeg")]
-    Entry { name: "media", run: Service::cmd_media },
-    Entry { name: "filters", run: Service::cmd_filters },
-    Entry { name: "camera", run: Service::cmd_camera },
-    Entry { name: "ptz", run: Service::cmd_ptz },
-    Entry { name: "virtual_view", run: Service::cmd_virtual_view },
-    Entry { name: "slideshow", run: Service::cmd_slideshow },
-    Entry { name: "slide", run: Service::cmd_slide },
-    Entry { name: "keep_active", run: Service::cmd_keep_active },
-    Entry { name: "remove_input", run: Service::cmd_remove_input },
-    Entry { name: "rename_input", run: Service::cmd_rename_input },
-    Entry { name: "audio_offset", run: Service::cmd_audio_offset },
+    Entry::new("media", Service::cmd_media),
+    Entry::new("filters", Service::cmd_filters).undoable(),
+    Entry::new("camera", Service::cmd_camera),
+    Entry::new("ptz", Service::cmd_ptz),
+    Entry::new("virtual_view", Service::cmd_virtual_view),
+    Entry::new("slideshow", Service::cmd_slideshow),
+    Entry::new("slide", Service::cmd_slide),
+    Entry::new("keep_active", Service::cmd_keep_active),
+    Entry::new("remove_input", Service::cmd_remove_input).undoable().saves_sources(),
+    Entry::new("rename_input", Service::cmd_rename_input).undoable().saves_sources(),
+    Entry::new("input_delay", Service::cmd_input_delay),
     // Titles, their templates, and timers (titles.rs).
-    Entry { name: "title", run: Service::cmd_title },
-    Entry { name: "title_fields", run: Service::cmd_title_fields },
-    Entry { name: "title_row", run: Service::cmd_title_row },
-    Entry { name: "title_field_add", run: Service::cmd_title_field_add },
-    Entry { name: "title_template", run: Service::cmd_title_template },
-    Entry { name: "timer", run: Service::cmd_timer },
+    Entry::new("title", Service::cmd_title).undoable().saves_sources(),
+    Entry::new("title_fields", Service::cmd_title_fields),
+    Entry::new("title_row", Service::cmd_title_row),
+    Entry::new("title_field_add", Service::cmd_title_field_add),
+    Entry::new("title_template", Service::cmd_title_template),
+    Entry::new("timer", Service::cmd_timer),
     // Scenes, global layers and the multiview (scenes.rs).
-    Entry { name: "scene_item_sound", run: Service::cmd_scene_item_sound },
-    Entry { name: "scene_items", run: Service::cmd_scene_items },
-    Entry { name: "scene_layer_visible", run: Service::cmd_scene_layer_visible },
-    Entry { name: "global_layer", run: Service::cmd_global_layer },
-    Entry { name: "global_layer_remove", run: Service::cmd_global_layer_remove },
-    Entry { name: "scene_snapshot", run: Service::cmd_scene_snapshot },
-    Entry { name: "multiview_layout", run: Service::cmd_multiview_layout },
-    Entry { name: "multiview", run: Service::cmd_multiview },
-    Entry { name: "publish_program", run: Service::cmd_publish_program },
-    Entry { name: "compositor_chroma", run: Service::cmd_compositor_chroma },
+    Entry::new("scene_item_sound", Service::cmd_scene_item_sound),
+    Entry::new("scene_items", Service::cmd_scene_items).undoable(),
+    Entry::new("scene_layer_visible", Service::cmd_scene_layer_visible),
+    Entry::new("global_layer", Service::cmd_global_layer).undoable(),
+    Entry::new("global_layer_remove", Service::cmd_global_layer_remove),
+    Entry::new("scene_snapshot", Service::cmd_scene_snapshot),
+    Entry::new("multiview_layout", Service::cmd_multiview_layout),
+    Entry::new("multiview", Service::cmd_multiview),
+    Entry::new("publish_program", Service::cmd_publish_program),
+    Entry::new("compositor_chroma", Service::cmd_compositor_chroma),
+    Entry::new("clock", Service::cmd_clock),
     // The program and the independent mixes: takes, transitions, captions (program.rs).
-    Entry { name: "preview", run: Service::cmd_preview },
-    Entry { name: "program", run: Service::cmd_program },
-    Entry { name: "cut", run: Service::cmd_cut },
-    Entry { name: "auto", run: Service::cmd_auto },
-    Entry { name: "tbar", run: Service::cmd_tbar },
-    Entry { name: "transition", run: Service::cmd_transition },
-    Entry { name: "stinger", run: Service::cmd_stinger },
-    Entry { name: "ftb", run: Service::cmd_ftb },
-    Entry { name: "caption", run: Service::cmd_caption },
-    Entry { name: "captions", run: Service::cmd_captions },
-    Entry { name: "add_mix", run: Service::cmd_add_mix },
-    Entry { name: "remove_mix", run: Service::cmd_remove_mix },
-    Entry { name: "mix_program", run: Service::cmd_mix_program },
-    Entry { name: "mix_preview", run: Service::cmd_mix_preview },
-    Entry { name: "mix_cut", run: Service::cmd_mix_cut },
-    Entry { name: "mix_auto", run: Service::cmd_mix_auto },
-    Entry { name: "mix_transition", run: Service::cmd_mix_transition },
+    Entry::new("preview", Service::cmd_preview),
+    Entry::new("program", Service::cmd_program),
+    Entry::new("cut", Service::cmd_cut),
+    Entry::new("auto", Service::cmd_auto),
+    Entry::new("tbar", Service::cmd_tbar),
+    Entry::new("transition", Service::cmd_transition),
+    Entry::new("stinger", Service::cmd_stinger),
+    Entry::new("ftb", Service::cmd_ftb),
+    Entry::new("caption", Service::cmd_caption),
+    Entry::new("captions", Service::cmd_captions),
+    Entry::new("add_mix", Service::cmd_add_mix),
+    Entry::new("remove_mix", Service::cmd_remove_mix),
+    Entry::new("mix_program", Service::cmd_mix_program),
+    Entry::new("mix_preview", Service::cmd_mix_preview),
+    Entry::new("mix_cut", Service::cmd_mix_cut),
+    Entry::new("mix_auto", Service::cmd_mix_auto),
+    Entry::new("mix_transition", Service::cmd_mix_transition),
     // The program's sound and the monitor (sound.rs).
-    Entry { name: "audio", run: Service::cmd_audio },
-    Entry { name: "monitor", run: Service::cmd_monitor },
-    Entry { name: "monitor_solo", run: Service::cmd_monitor_solo },
+    Entry::new("audio", Service::cmd_audio),
+    Entry::new("monitor", Service::cmd_monitor),
+    Entry::new("monitor_solo", Service::cmd_monitor_solo),
     // What leaves the switcher: screens, the format, streams, destinations, recordings
     // (output.rs).
-    Entry { name: "screen", run: Service::cmd_screen },
-    Entry { name: "stream_add", run: Service::cmd_stream_add },
-    Entry { name: "format", run: Service::cmd_format },
-    Entry { name: "destination_save", run: Service::cmd_destination_save },
-    Entry { name: "destination_remove", run: Service::cmd_destination_remove },
-    Entry { name: "go_live", run: Service::cmd_go_live },
-    Entry { name: "iso_add", run: Service::cmd_iso_add },
-    Entry { name: "stream_pause", run: Service::cmd_stream_pause },
-    Entry { name: "stream_remove", run: Service::cmd_stream_remove },
+    Entry::new("screen", Service::cmd_screen),
+    Entry::new("stream_add", Service::cmd_stream_add),
+    Entry::new("format", Service::cmd_format),
+    Entry::new("destination_save", Service::cmd_destination_save),
+    Entry::new("destination_remove", Service::cmd_destination_remove),
+    Entry::new("go_live", Service::cmd_go_live),
+    Entry::new("iso_add", Service::cmd_iso_add),
+    Entry::new("stream_pause", Service::cmd_stream_pause),
+    Entry::new("stream_remove", Service::cmd_stream_remove),
     // Setups, the show and its cues, Planning Center (cues.rs).
-    Entry { name: "setup_save", run: Service::cmd_setup_save },
-    Entry { name: "setup_load", run: Service::cmd_setup_load },
-    Entry { name: "setup_delete", run: Service::cmd_setup_delete },
-    Entry { name: "cue_go", run: Service::cmd_cue_go },
-    Entry { name: "cue_back", run: Service::cmd_cue_back },
-    Entry { name: "cue_standby", run: Service::cmd_cue_standby_or_fire },
-    Entry { name: "cue_fire", run: Service::cmd_cue_standby_or_fire },
-    Entry { name: "show_set", run: Service::cmd_show_set },
-    Entry { name: "cue_add", run: Service::cmd_cue_add },
-    Entry { name: "cue_update", run: Service::cmd_cue_edit },
-    Entry { name: "cue_delete", run: Service::cmd_cue_edit },
-    Entry { name: "cue_move", run: Service::cmd_cue_edit },
-    Entry { name: "show_new", run: Service::cmd_show_new_or_load },
-    Entry { name: "show_load", run: Service::cmd_show_new_or_load },
-    Entry { name: "show_save", run: Service::cmd_show_save_or_delete },
-    Entry { name: "show_delete", run: Service::cmd_show_save_or_delete },
-    Entry { name: "pco_login", run: Service::cmd_pco_login },
-    Entry { name: "pco_logout", run: Service::cmd_pco_logout },
-    Entry { name: "pco_plans", run: Service::cmd_pco_plans },
-    Entry { name: "pco_import", run: Service::cmd_pco_import },
+    Entry::new("setup_save", Service::cmd_setup_save),
+    Entry::new("setup_load", Service::cmd_setup_load),
+    Entry::new("setup_delete", Service::cmd_setup_delete),
+    Entry::new("cue_go", Service::cmd_cue_go),
+    Entry::new("cue_back", Service::cmd_cue_back),
+    Entry::new("cue_standby", Service::cmd_cue_standby_or_fire),
+    Entry::new("cue_fire", Service::cmd_cue_standby_or_fire),
+    Entry::new("show_set", Service::cmd_show_set).undoable(),
+    Entry::new("cue_add", Service::cmd_cue_add).undoable(),
+    Entry::new("cue_update", Service::cmd_cue_edit).undoable(),
+    Entry::new("cue_delete", Service::cmd_cue_edit).undoable(),
+    Entry::new("cue_move", Service::cmd_cue_edit).undoable(),
+    Entry::new("show_new", Service::cmd_show_new_or_load),
+    Entry::new("show_load", Service::cmd_show_new_or_load),
+    Entry::new("show_save", Service::cmd_show_save_or_delete),
+    Entry::new("show_delete", Service::cmd_show_save_or_delete),
+    Entry::new("pco_login", Service::cmd_pco_login),
+    Entry::new("pco_logout", Service::cmd_pco_logout),
+    Entry::new("pco_plans", Service::cmd_pco_plans),
+    Entry::new("pco_import", Service::cmd_pco_import),
 ];

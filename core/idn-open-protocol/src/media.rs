@@ -208,6 +208,25 @@ fn check_audio_size(c: usize, n: usize, max_channels: usize) -> Result<(), Media
 
 /// Decodes a `fowt` payload to planar float32 audio, one `Vec` per channel (§2.5).
 pub fn fowt_decode(h: &AudioHeader, payload: &[u8]) -> Result<Vec<Vec<f32>>, MediaError> {
+    fowt_decode_in(h, payload, None)
+}
+
+/// A buffer of `n` samples for a decoded channel: `pool`'s when there is one. `silent`:
+/// every sample zero; else what is in it is the caller's to overwrite.
+fn channel_buf(pool: Option<&crate::samples::SamplePool>, n: usize, silent: bool) -> Vec<f32> {
+    match pool {
+        Some(p) if silent => p.take_silent(n),
+        Some(p) => p.take(n),
+        None => vec![0f32; n],
+    }
+}
+
+/// [`fowt_decode`] into `pool`'s buffers (an input's: none made per block).
+pub fn fowt_decode_in(
+    h: &AudioHeader,
+    payload: &[u8],
+    pool: Option<&crate::samples::SamplePool>,
+) -> Result<Vec<Vec<f32>>, MediaError> {
     if h.fourcc != AudioHeader::FOWT {
         return Err(MediaError::UnsupportedAudio);
     }
@@ -227,7 +246,14 @@ pub fn fowt_decode(h: &AudioHeader, payload: &[u8]) -> Result<Vec<Vec<f32>>, Med
     if payload.len() as u64 != expect {
         return Err(MediaError::BadAudioLength);
     }
-    let mut out = vec![vec![0f32; n]; c];
+    // (Silent where no samples are written: a channel not active, or with a scale not to
+    // be played.)
+    let mut out: Vec<Vec<f32>> = (0..c)
+        .map(|ch| {
+            let written = scales[ch] != 0.0 && scales[ch].is_finite() && scales[ch] > 0.0;
+            channel_buf(pool, n, !written)
+        })
+        .collect();
     let samples = &payload[scales_len..];
     for (a, &ch) in active.iter().enumerate() {
         // A NaN, infinite or negative scale is active (its samples are in the interleave)
@@ -454,6 +480,15 @@ pub fn idf3_encode<C: AsRef<[f32]>>(channels: &[C]) -> Vec<u8> {
 /// Decodes an `IDF3` payload to planar float audio (§E.6). The length must match the
 /// bitmap exactly.
 pub fn idf3_decode(h: &AudioHeader, payload: &[u8]) -> Result<Vec<Vec<f32>>, MediaError> {
+    idf3_decode_in(h, payload, None)
+}
+
+/// [`idf3_decode`] into `pool`'s buffers (an input's: none made per block).
+pub fn idf3_decode_in(
+    h: &AudioHeader,
+    payload: &[u8],
+    pool: Option<&crate::samples::SamplePool>,
+) -> Result<Vec<Vec<f32>>, MediaError> {
     let (c, n) = (h.channels as usize, h.samples as usize);
     check_audio_size(c, n, 256)?;
     let words = c.div_ceil(32);
@@ -472,12 +507,12 @@ pub fn idf3_decode(h: &AudioHeader, payload: &[u8]) -> Result<Vec<Vec<f32>>, Med
     Ok((0..c)
         .map(|ch| {
             if !on(ch) {
-                return vec![0.0; n];
+                return channel_buf(pool, n, true);
             }
             let bytes = &payload[pos..pos + 4 * n];
             #[cfg(target_endian = "little")]
             let v = {
-                let mut v = vec![0f32; n];
+                let mut v = channel_buf(pool, n, false);
                 // SAFETY: `v` holds `n` f32s, `4 n` bytes, and `bytes` is `4 n` bytes long;
                 // little-endian floats are their bytes as they lie.
                 unsafe {

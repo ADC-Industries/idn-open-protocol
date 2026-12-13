@@ -7,13 +7,11 @@ use common::free_port;
 use idn_common::testing::{TempDir, wait_until};
 use idn_open_protocol::api::{Output, OutputConfig, Publisher, PublisherConfig, VideoFrame};
 use idn_open_protocol::color::AlphaMode;
-use idn_open_protocol::discovery::DiscoveryServer;
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::secure::SecureConfig;
-use idn_open_protocol::trust::{
-    Authority, AuthorityConfig, DeviceRole, Enrollment, EnrollmentConfig, TrustState,
-};
+use idn_open_protocol::trust::{DeviceRole, Enrollment, EnrollmentConfig, TrustState};
+use idn_authority::{Authority, AuthorityConfig};
 use idn_open_protocol::xml::Element;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -152,7 +150,7 @@ fn two_programs_share_one_enrolment_and_revocation_reaches_both() {
         passphrase: Some("hall".into()),
     })
     .unwrap();
-    let ds = DiscoveryServer::start(0, Some(authority.clone())).unwrap();
+    let ds = authority.discovery_server(0).unwrap();
     let server = format!("127.0.0.1:{}", ds.port());
 
     let node = NodeProcess::start("site");
@@ -196,7 +194,6 @@ fn two_programs_share_one_enrolment_and_revocation_reaches_both() {
         name: "PEER (App)".into(),
         role: DeviceRole::App,
         passphrase: Some("hall".into()),
-        admin_code: None,
     })
     .unwrap();
     assert!(matches!(

@@ -15,6 +15,61 @@ pub(super) fn starters_list(json: &str) -> Value {
     )
 }
 
+/// The keys `stream_add` takes (§S.30), as the typed `Command::StreamAdd` has them (a test
+/// holds the two together).
+pub(super) const STREAM_ADD_FIELDS: &[&str] = &[
+    "url",
+    "file",
+    "tracks",
+    "via",
+    "backup",
+    "backup_via",
+    "record",
+    "name",
+    "mix",
+    "size",
+    "codec",
+    "video_mbps",
+    "split_s",
+    "split_mb",
+    "adaptive",
+    "floor_mbps",
+];
+
+/// Keys people give `stream_add` that it takes under another name, and what to say.
+pub(super) const STREAM_ADD_HINTS: &[(&str, &str)] = &[
+    ("width", "give the picture size as \"size\": \"1280x720\""),
+    ("height", "give the picture size as \"size\": \"1280x720\""),
+    ("resolution", "give the picture size as \"size\": \"1280x720\""),
+    ("format", "give the picture size as \"size\": \"1280x720\""),
+    ("bitrate", "give the video rate as \"video_mbps\" (Mbit/s)"),
+    ("video_kbps", "give the video rate as \"video_mbps\" (Mbit/s)"),
+    ("path", "give a recording's file as \"file\""),
+    ("input", "a single input is recorded with iso_add"),
+];
+
+/// A body with a key the command doesn't take is refused, naming the key (and the right
+/// one where a common other name was given): a key silently skipped made something other
+/// than what was asked (lab: `width`/`height` on `stream_add` gave the program's size). A
+/// body that isn't an object is left to the command's own checks.
+pub(super) fn known_fields(
+    cmd: &str,
+    v: &Value,
+    known: &[&str],
+    hints: &[(&str, &str)],
+) -> Result<(), String> {
+    let Some(map) = v.as_object() else {
+        return Ok(());
+    };
+    match map.keys().find(|k| !known.contains(&k.as_str())) {
+        None => Ok(()),
+        Some(k) => Err(match hints.iter().find(|h| h.0 == k) {
+            Some((_, say)) => format!("unknown field `{k}`: {say}"),
+            None => format!("unknown field `{k}`: {cmd} takes {}", known.join(", ")),
+        }),
+    }
+}
+
 /// A stream's URL as its destination: RTMP(S) or SRT.
 #[cfg(feature = "ffmpeg")]
 pub(super) fn stream_destination(u: &str) -> Option<idn_ffmpeg::gateway::Destination> {
@@ -110,8 +165,22 @@ pub(super) fn parse_colour(s: &str) -> Option<Ycc> {
     crate::scene::parse_colour(s)
 }
 
-/// An address with its password (`user:password@`) as `user:***@`; also `passphrase=`
-/// (SRT) and `password=` in its query.
+/// The query keys whose values [`hide_password`] hides, in any case.
+const SECRET_KEYS: [&str; 10] = [
+    "passphrase",
+    "password",
+    "pass",
+    "pwd",
+    "token",
+    "access_token",
+    "key",
+    "secret",
+    "streamid",
+    "auth",
+];
+
+/// An address with its password (`user:password@`) as `user:***@`; also each secret in its
+/// query ([`SECRET_KEYS`]: SRT's `passphrase=`, `password=`, `token=`…).
 pub(super) fn hide_password(url: &str) -> String {
     let mut out = match url.split_once("://") {
         Some((scheme, rest)) => {
@@ -129,11 +198,20 @@ pub(super) fn hide_password(url: &str) -> String {
         }
         None => url.to_owned(),
     };
-    for key in ["passphrase=", "password="] {
-        if let Some(i) = out.find(key) {
-            let end = out[i..].find('&').map_or(out.len(), |j| i + j);
-            out.replace_range(i + key.len()..end, "***");
-        }
+    // Every one, in any case, however often (bug run 2026-12: only the first lowercase
+    // `passphrase=` and `password=` were hidden, and every client sees the state).
+    if let Some(q) = out.find('?') {
+        let query = out[q + 1..]
+            .split('&')
+            .map(|p| match p.split_once('=') {
+                Some((k, _)) if SECRET_KEYS.iter().any(|s| k.eq_ignore_ascii_case(s)) => {
+                    format!("{k}=***")
+                }
+                _ => p.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        out.replace_range(q + 1.., &query);
     }
     out
 }

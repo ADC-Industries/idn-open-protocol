@@ -40,6 +40,7 @@ mod tests {
             data: data.to_vec(),
             keyframe,
             extra: sps.clone(),
+            pts: None,
         };
         let mut both = sps.clone();
         both.extend_from_slice(&idr);

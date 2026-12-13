@@ -323,7 +323,7 @@ fn the_api_publishes_to_a_machines_own_broker() {
     let body = serde_json::json!({"topic": "setpoint/silo3", "payload": "80"})
         .to_string()
         .into_bytes();
-    let (st, out) = idn_open_protocol::web::httpc::request(
+    let (st, out) = idn_web::httpc::request(
         "POST",
         &format!("http://127.0.0.1:{http}/api/machines/{fp}/to"),
         &[
@@ -528,7 +528,7 @@ fn actions_polls_and_webhooks() {
     });
     std::thread::sleep(Duration::from_millis(200));
     let post_to = |hook: &str, token: &str| {
-        let (st, _) = idn_open_protocol::web::httpc::request(
+        let (st, _) = idn_web::httpc::request(
             "POST",
             &format!("http://127.0.0.1:{port}/webhooks/{hook}?token={token}"),
             &[("Content-Type".into(), "application/json".into())],
@@ -611,6 +611,9 @@ impl idn_site_manager::updates::UpdateWay for FakeLan {
             })
             .collect()
     }
+    fn connected(&self, fp: &str) -> bool {
+        self.machines.lock_ok().iter().any(|(f, _)| f == fp)
+    }
     fn send(
         &self,
         fp: &str,
@@ -618,12 +621,12 @@ impl idn_site_manager::updates::UpdateWay for FakeLan {
         _: &str,
         _: &str,
         _: &str,
-    ) -> Result<(), String> {
+    ) -> idn_site_manager::updates::Tried<()> {
         if let Some(why) = &self.refuse {
-            return Err(why.clone());
+            return idn_site_manager::updates::Tried::Refused(why.clone());
         }
         self.sent.lock_ok().push(fp.to_owned());
-        Ok(())
+        idn_site_manager::updates::Tried::Taken(())
     }
     fn rollback(&self, _: &str, _: &str) -> std::io::Result<()> {
         Ok(())

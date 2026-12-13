@@ -171,14 +171,40 @@ pub(crate) fn open_video_encoder(
             }
             Ok((e, b, true))
         }
-        Err(e) => Err(io::Error::other(match failed {
-            Some((g, ge)) => format!(
-                "{name} on the GPU ({}): {ge}; on the CPU ({}): {e}",
-                g.label(),
-                b.label()
-            ),
-            None => format!("{name} on the CPU ({}): {e}", b.label()),
-        })),
+        Err(e) => {
+            // A machine set to the CPU takes the CPU's first, not only: one that won't
+            // open moves to the GPU's (bug run 2026-12).
+            if side == Side::Any
+                && cpu_first
+                && let Some(g) = gpu
+            {
+                return match open_ff_encoder(&ff.device_for(g), g, cfg, need.global_header) {
+                    Ok(ge) => {
+                        idn_open_protocol::log::log(&format!(
+                            "encoder: {name} on the GPU ({}) {}x{}: the CPU's ({}) failed: {e}",
+                            g.label(),
+                            cfg.width,
+                            cfg.height,
+                            b.label()
+                        ));
+                        Ok((ge, g, false))
+                    }
+                    Err(ge) => Err(io::Error::other(format!(
+                        "{name} on the CPU ({}): {e}; on the GPU ({}): {ge}",
+                        b.label(),
+                        g.label()
+                    ))),
+                };
+            }
+            Err(io::Error::other(match failed {
+                Some((g, ge)) => format!(
+                    "{name} on the GPU ({}): {ge}; on the CPU ({}): {e}",
+                    g.label(),
+                    b.label()
+                ),
+                None => format!("{name} on the CPU ({}): {e}", b.label()),
+            }))
+        }
     }
 }
 
@@ -252,19 +278,8 @@ pub(crate) fn open_encoder_for_files_on_gpu(
             "{} encoder: Direct3D 12 on the application's GPU",
             cfg.codec.name()
         ));
-        let e = FfEncoder {
-            enc,
-            nv12: ffi::Frame::nv12(cfg.width, cfg.height).ok()?,
-            p010: None,
-            i420: None,
-            codec: cfg.codec,
-            size: (cfg.width, cfg.height),
-            timing: (0.0, 0.0, 0),
-            timing_since: std::time::Instant::now(),
-            _device: Some(Arc::new(ffi::BufferRef(hw.dev.new_ref()))),
-            captions: Vec::new(),
-            gpu_writer: None,
-        };
+        let device = Some(Arc::new(ffi::BufferRef(hw.dev.new_ref())));
+        let e = FfEncoder::new(enc, cfg, device, false, false).ok()?;
         Some(MuxEncoder {
             encoder: Box::new(e),
             params: Some(params),
@@ -328,25 +343,13 @@ pub(super) fn open_ff_encoder_bits(
         #[cfg(all(windows, feature = "gpu"))]
         d3d12: None,
     })?;
-    Ok(FfEncoder {
+    FfEncoder::new(
         enc,
-        nv12: ffi::Frame::nv12(cfg.width, cfg.height)?,
-        p010: ten_bit
-            .map(|_| ffi::Frame::p010(cfg.width, cfg.height))
-            .transpose()?,
-        i420: backend
-            .planar()
-            .then(|| ffi::Frame::i420(cfg.width, cfg.height))
-            .transpose()?,
-        codec: cfg.codec,
-        size: (cfg.width, cfg.height),
-        timing: (0.0, 0.0, 0),
-        timing_since: std::time::Instant::now(),
-        _device: device.clone(),
-        captions: Vec::new(),
-        #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
-        gpu_writer: None,
-    })
+        cfg,
+        device.clone(),
+        ten_bit.is_some(),
+        backend.planar(),
+    )
 }
 
 impl EncoderFactory for Ffmpeg {
@@ -411,14 +414,54 @@ pub(super) struct FfEncoder {
     /// Seconds converting, seconds uploading and encoding, pictures: logged every 10 s.
     pub(super) timing: (f64, f64, u32),
     pub(super) timing_since: std::time::Instant,
+    /// Pictures have been drawn into it on the GPU (said once).
+    pub(super) drawn_on_gpu: bool,
+    /// The pictures in the encoder's pipeline: (its index in the encoder, the pts it was
+    /// given), so that an access unit given out later goes with its own picture's time.
+    pub(super) in_pipeline: std::collections::VecDeque<(i64, i64)>,
     /// Keeps the VA-API device open as long as the encoder.
     pub(super) _device: Option<Arc<ffi::BufferRef>>,
     /// Closed captions for the next picture (A/53 `cc_data`).
     pub(super) captions: Vec<u8>,
 }
 
+/// The longest an encoder's pipeline is taken to be: pictures in it longer than that are
+/// forgotten (an encoder that dropped them gives nothing for them).
+const PIPELINE_MAX: usize = 64;
+
 impl FfEncoder {
-    /// The access units FFmpeg gave, each keyframe's parameter sets beside it.
+    /// An encoder opened for `cfg`, with its pictures: NV12, P010 for 10 bits (R.24),
+    /// I420 for one that takes planar 4:2:0 (`planar`). `device` is kept open as long as
+    /// the encoder.
+    pub(super) fn new(
+        enc: ffi::Encoder,
+        cfg: &EncoderConfig,
+        device: Option<Arc<ffi::BufferRef>>,
+        ten_bit: bool,
+        planar: bool,
+    ) -> io::Result<FfEncoder> {
+        Ok(FfEncoder {
+            enc,
+            nv12: ffi::Frame::nv12(cfg.width, cfg.height)?,
+            p010: ten_bit
+                .then(|| ffi::Frame::p010(cfg.width, cfg.height))
+                .transpose()?,
+            i420: planar
+                .then(|| ffi::Frame::i420(cfg.width, cfg.height))
+                .transpose()?,
+            codec: cfg.codec,
+            size: (cfg.width, cfg.height),
+            timing: (0.0, 0.0, 0),
+            timing_since: std::time::Instant::now(),
+            drawn_on_gpu: false,
+            in_pipeline: std::collections::VecDeque::new(),
+            _device: device,
+            captions: Vec::new(),
+            #[cfg(all(feature = "gpu", any(target_os = "linux", windows)))]
+            gpu_writer: None,
+        })
+    }
+
     /// The end of a file: the pictures it still holds (media::convert).
     pub(crate) fn finish(&mut self) -> io::Result<Vec<Encoded>> {
         let out = self.enc.flush()?;
@@ -430,9 +473,19 @@ impl FfEncoder {
         self.enc.parameters()
     }
 
-    pub(super) fn encoded(&self, out: Vec<(Vec<u8>, bool)>) -> Vec<Encoded> {
+    /// The next picture, given `pts`, goes into the encoder: noted, for its access unit.
+    fn going_in(&mut self, pts: i64) {
+        self.in_pipeline.push_back((self.enc.next_index(), pts));
+        if self.in_pipeline.len() > PIPELINE_MAX {
+            self.in_pipeline.pop_front();
+        }
+    }
+
+    /// The access units FFmpeg gave, each keyframe's parameter sets beside it and each
+    /// with the pts of the picture it is of.
+    pub(super) fn encoded(&mut self, out: Vec<(Vec<u8>, bool, i64)>) -> Vec<Encoded> {
         out.into_iter()
-            .map(|(data, keyframe)| {
+            .map(|(data, keyframe, index)| {
                 let extra = if keyframe {
                     parameter_sets(self.codec, &data)
                 } else {
@@ -442,10 +495,103 @@ impl FfEncoder {
                     data,
                     keyframe,
                     extra,
+                    pts: pts_of(&mut self.in_pipeline, index),
                 }
             })
             .collect()
     }
+
+    /// One picture's time into the sums (`t0` started, `t1` handed to the encoder, now
+    /// encoded); every 10 s the averages logged: why a recording is slow, on every path
+    /// (8 bits on the CPU, drawn on the GPU, 10 bits).
+    fn timed(&mut self, t0: std::time::Instant, t1: std::time::Instant) {
+        self.timing.0 += (t1 - t0).as_secs_f64();
+        self.timing.1 += t1.elapsed().as_secs_f64();
+        self.timing.2 += 1;
+        if self.timing_since.elapsed() >= std::time::Duration::from_secs(10) {
+            let n = self.timing.2.max(1) as f64;
+            idn_open_protocol::log::log(&format!(
+                "{} encoder {}x{}: {:.1} pictures/s, per picture convert {:.1} ms, upload + encode {:.1} ms",
+                self.codec.name(),
+                self.size.0,
+                self.size.1,
+                n / self.timing_since.elapsed().as_secs_f64(),
+                self.timing.0 * 1e3 / n,
+                self.timing.1 * 1e3 / n
+            ));
+            self.timing = (0.0, 0.0, 0);
+            self.timing_since = std::time::Instant::now();
+        }
+    }
+}
+
+/// The pts of the picture with encoder index `index`, taken out of `pipeline` with the
+/// older ones (gone through without an access unit). `None`: not known (the encoder gave
+/// no index, or the picture was forgotten).
+pub(super) fn pts_of(
+    pipeline: &mut std::collections::VecDeque<(i64, i64)>,
+    index: i64,
+) -> Option<i64> {
+    while let Some(&(i, pts)) = pipeline.front() {
+        if i > index {
+            return None;
+        }
+        pipeline.pop_front();
+        if i == index {
+            return Some(pts);
+        }
+    }
+    None
+}
+
+/// An 8-bit picture fits a `w` × `h` encoder: Y at that size, Cb and Cr the same size as
+/// each other, not empty, their data as long as their sizes say (one too short, or a
+/// plane 0 high, panicked the encode thread).
+pub(super) fn check_planes(planes: &[Plane], (w, h): (usize, usize)) -> io::Result<()> {
+    let fits = |p: &Plane| p.width > 0 && p.height > 0 && p.data.len() >= p.width * p.height;
+    if planes.len() < 3
+        || (planes[0].width, planes[0].height) != (w, h)
+        || !planes[..3].iter().all(fits)
+        || (planes[1].width, planes[1].height) != (planes[2].width, planes[2].height)
+    {
+        return Err(io::Error::other(format!(
+            "picture {}x{} (chroma {}x{}) for a {w}x{h} encoder",
+            planes.first().map_or(0, |p| p.width),
+            planes.first().map_or(0, |p| p.height),
+            planes.get(1).map_or(0, |p| p.width),
+            planes.get(1).map_or(0, |p| p.height),
+        )));
+    }
+    Ok(())
+}
+
+/// A 16-bit picture fits a `w` × `h` encoder: Y `w` wide, Cb and Cr half as wide, 4:2:2
+/// or 4:2:0 rows, the data as long as that (rows are read at those widths: a picture of
+/// another width was encoded sheared). The chroma rows taken.
+pub(super) fn check_planes16(
+    planes: &[idn_open_protocol::shq::Plane16],
+    (w, h): (usize, usize),
+) -> io::Result<usize> {
+    let cw = w.div_ceil(2);
+    // 4:2:2 (P216's planes), or 4:2:0 (an HDR program composed so: its chroma rows
+    // taken as they are).
+    let ch = planes.get(1).map_or(h, |c| c.height.min(h));
+    if planes.len() < 3
+        || planes[0].width != w
+        || planes[0].data.len() < w * h
+        || planes[1].width != cw
+        || planes[2].width != cw
+        || !(ch == h || ch == h.div_ceil(2))
+        || planes[1].data.len() < cw * ch
+        || planes[2].data.len() < cw * ch
+    {
+        return Err(io::Error::other(format!(
+            "16-bit picture {}x{} for a {w}x{h} encoder",
+            planes.first().map_or(0, |p| p.width),
+            planes.first().map_or(0, |p| p.height),
+        )));
+    }
+    Ok(ch)
 }
 
 impl VideoEncoder for FfEncoder {
@@ -454,7 +600,7 @@ impl VideoEncoder for FfEncoder {
         &mut self,
         picture: &idn_open_protocol::gpu::GpuPicture,
         hand: &idn_open_protocol::gpu::GpuHandIn,
-        _pts: i64,
+        pts: i64,
         force_keyframe: bool,
     ) -> Option<io::Result<Vec<Encoded>>> {
         // (`IDN_GPU_ENCODE=0`: read back as before, to compare.)
@@ -483,7 +629,8 @@ impl VideoEncoder for FfEncoder {
             self.gpu_writer = Some(Err(()));
             return None;
         }
-        if self.timing.2 == 0 && self.timing.0 == 0.0 {
+        if !self.drawn_on_gpu {
+            self.drawn_on_gpu = true;
             idn_open_protocol::log::log(&format!(
                 "{} encoder: pictures drawn into it on the GPU (none read back)",
                 self.codec.name()
@@ -491,13 +638,12 @@ impl VideoEncoder for FfEncoder {
         }
         let t1 = std::time::Instant::now();
         let cc = std::mem::take(&mut self.captions);
+        self.going_in(pts);
         let out = match self.enc.encode_surface(hw, force_keyframe, &cc) {
             Ok(o) => o,
             Err(e) => return Some(Err(e)),
         };
-        self.timing.0 += (t1 - t0).as_secs_f64();
-        self.timing.1 += t1.elapsed().as_secs_f64();
-        self.timing.2 += 1;
+        self.timed(t0, t1);
         Some(Ok(self.encoded(out)))
     }
 
@@ -508,27 +654,24 @@ impl VideoEncoder for FfEncoder {
     fn encode16(
         &mut self,
         planes: &[idn_open_protocol::shq::Plane16],
-        _pts: i64,
+        pts: i64,
         force_keyframe: bool,
     ) -> io::Result<Vec<Encoded>> {
-        let (w, h) = self.size;
-        let Some(f) = self.p010.as_mut() else {
+        let size = self.size;
+        if self.p010.is_none() {
             return Err(io::Error::other("an encoder for 8 bits"));
-        };
-        let cw = w.div_ceil(2);
-        if planes.len() < 3
-            || planes[0].data.len() < w * h
-            || planes[1].data.len() < cw * h
-            || planes[2].data.len() < cw * h
-        {
-            return Err(io::Error::other(format!(
-                "16-bit picture for a {w}x{h} encoder"
-            )));
         }
+        let ch = check_planes16(planes, size)?;
+        let t0 = std::time::Instant::now();
+        let f = self.p010.as_mut().expect("checked above");
         f.make_writable()?;
-        p216_to_p010(planes, f, (w, h));
+        p216_to_p010(planes, ch, f, size);
+        let t1 = std::time::Instant::now();
         let cc = std::mem::take(&mut self.captions);
+        self.going_in(pts);
+        let f = self.p010.as_ref().expect("checked above");
         let out = self.enc.encode(f, force_keyframe, &cc)?;
+        self.timed(t0, t1);
         Ok(self.encoded(out))
     }
 
@@ -536,21 +679,10 @@ impl VideoEncoder for FfEncoder {
         &mut self,
         planes: &[Plane],
         _layout: Fourcc,
-        _pts: i64,
+        pts: i64,
         force_keyframe: bool,
     ) -> io::Result<Vec<Encoded>> {
-        if planes.len() < 3
-            || (planes[0].width, planes[0].height) != self.size
-            || planes[0].data.len() < self.size.0 * self.size.1
-        {
-            return Err(io::Error::other(format!(
-                "picture {}x{} for a {}x{} encoder",
-                planes.first().map_or(0, |p| p.width),
-                planes.first().map_or(0, |p| p.height),
-                self.size.0,
-                self.size.1
-            )));
-        }
+        check_planes(planes, self.size)?;
         let t0 = std::time::Instant::now();
         let cc = std::mem::take(&mut self.captions);
         // VA-API: the picture written straight into a mapped surface (one pass, not
@@ -564,6 +696,7 @@ impl VideoEncoder for FfEncoder {
             to_nv12(&planes[..3], &m);
             drop(m);
             let t1 = std::time::Instant::now();
+            self.going_in(pts);
             (t1, self.enc.encode_surface(hw, force_keyframe, &cc)?)
         } else {
             // Planar encoders (OpenH264): I420 written at once, not NV12 then I420.
@@ -575,6 +708,7 @@ impl VideoEncoder for FfEncoder {
                 to_nv12(&planes[..3], &self.nv12);
             }
             let t1 = std::time::Instant::now();
+            self.going_in(pts);
             (
                 t1,
                 self.enc.encode(
@@ -584,27 +718,10 @@ impl VideoEncoder for FfEncoder {
                 )?,
             )
         };
-        self.timing.0 += (t1 - t0).as_secs_f64();
-        self.timing.1 += t1.elapsed().as_secs_f64();
-        self.timing.2 += 1;
-        if self.timing_since.elapsed() >= std::time::Duration::from_secs(10) {
-            let n = self.timing.2.max(1) as f64;
-            idn_open_protocol::log::log(&format!(
-                "{} encoder {}x{}: {:.1} pictures/s, per picture convert {:.1} ms, upload + encode {:.1} ms",
-                self.codec.name(),
-                self.size.0,
-                self.size.1,
-                n / self.timing_since.elapsed().as_secs_f64(),
-                self.timing.0 * 1e3 / n,
-                self.timing.1 * 1e3 / n
-            ));
-            self.timing = (0.0, 0.0, 0);
-            self.timing_since = std::time::Instant::now();
-        }
+        self.timed(t0, t1);
         Ok(self.encoded(out))
     }
 }
-
 /// A keyframe's parameter sets (H.264/HEVC) or sequence header (AV1): the extra data
 /// (§7.1.1, §E.18.2).
 pub(super) fn parameter_sets(c: Codec, data: &[u8]) -> Vec<u8> {
@@ -647,8 +764,6 @@ pub(super) fn av1_sequence_header(mut d: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// 16-bit Y'CbCr 4:2:2 planes into a P010 frame: luma as it is (P010 keeps the top 10
-/// bits), chroma interleaved and averaged down to 4:2:0 (two rows into one).
 /// A 16-bit picture's planes (Y, then 4:2:2 Cb and Cr; alpha left out) scaled to
 /// `w` × `h` by swscale (area-averaged, as the 8-bit pictures are): an HDR output whose
 /// recording or stream has a size of its own. The scaler and its frame are kept between
@@ -660,7 +775,13 @@ pub(crate) fn scale_p216(
     scaled: &mut Option<crate::ffi::Frame>,
 ) -> io::Result<Vec<idn_open_protocol::shq::Plane16>> {
     use ffmpeg_sys_next as ff;
-    let fmt = ff::AVPixelFormat::AV_PIX_FMT_YUV422P16LE;
+    // 4:2:0 planes (half the chroma rows) are scaled as 4:2:0 and stay so.
+    let s420 = src.len() >= 3 && src[0].height > 1 && src[1].height < src[0].height;
+    let fmt = if s420 {
+        ff::AVPixelFormat::AV_PIX_FMT_YUV420P16LE
+    } else {
+        ff::AVPixelFormat::AV_PIX_FMT_YUV422P16LE
+    };
     let view = crate::ffi::Frame::view16(src, fmt)?;
     if scaled
         .as_ref()
@@ -670,22 +791,27 @@ pub(crate) fn scale_p216(
     }
     let dst = scaled.as_ref().expect("made above");
     crate::ffi::Scaler::run(scaler, view.as_ref(), dst)?;
-    let cw = w.div_ceil(2);
+    let (cw, ch) = (w.div_ceil(2), if s420 { h.div_ceil(2) } else { h });
     Ok(vec![
         dst.to_plane16(0, w, h),
-        dst.to_plane16(1, cw, h),
-        dst.to_plane16(2, cw, h),
+        dst.to_plane16(1, cw, ch),
+        dst.to_plane16(2, cw, ch),
     ])
 }
 
+/// 16-bit Y'CbCr planes (checked: [`check_planes16`]; `ch` chroma rows, 4:2:2 or 4:2:0)
+/// into a P010 frame: luma as it is (P010 keeps the top 10 bits), chroma brought to 4:2:0
+/// ([`chroma_420_row`]) and interleaved.
 pub(super) fn p216_to_p010(
     src: &[idn_open_protocol::shq::Plane16],
+    ch: usize,
     f: &ffi::Frame,
     (w, h): (usize, usize),
 ) {
     let cw = w.div_ceil(2);
     let (y, ys) = f.plane(0);
     let (uv, uvs) = f.plane(1);
+    let (mut cb, mut cr) = (vec![0u16; cw], vec![0u16; cw]);
     // SAFETY: the frame's planes, allocated for w × h P010 (rows of `ys` and `uvs` bytes).
     unsafe {
         for r in 0..h {
@@ -693,49 +819,88 @@ pub(super) fn p216_to_p010(
             row.copy_from_slice(&src[0].data[r * w..r * w + w]);
         }
         for r in 0..h.div_ceil(2) {
-            let (a, b) = (2 * r, (2 * r + 1).min(h - 1));
+            chroma_420_row(&src[1].data, (cw, ch), (w, h), r, &mut cb);
+            chroma_420_row(&src[2].data, (cw, ch), (w, h), r, &mut cr);
             let row = std::slice::from_raw_parts_mut(uv.add(r * uvs) as *mut u16, 2 * cw);
-            for c in 0..cw {
-                let avg =
-                    |p: &[u16]| (p[a * cw + c] as u32 + p[b * cw + c] as u32).div_ceil(2) as u16;
-                row[2 * c] = avg(&src[1].data);
-                row[2 * c + 1] = avg(&src[2].data);
-            }
+            interleave(&cb, &cr, row);
         }
     }
 }
 
-/// Y'CbCr planes of any subsampling into the NV12 frame (chroma averaged down to
-/// 4:2:0).
-/// NV12's interleaved chroma into I420's two planes.
-#[cfg(test)]
-pub(super) fn nv12_to_i420(src: &ffi::Frame, dst: &ffi::Frame, (w, h): (usize, usize)) {
-    let ((sy, sys), (suv, suvs)) = (src.plane(0), src.plane(1));
-    let ((dy, dys), (du, dus), (dv, dvs)) = (dst.plane(0), dst.plane(1), dst.plane(2));
-    // SAFETY: `src` is NV12 and `dst` I420, both allocated at the encoder's size (w × h),
-    // so every row read or written is inside its plane.
-    unsafe {
-        for r in 0..h {
-            std::ptr::copy_nonoverlapping(sy.add(r * sys), dy.add(r * dys), w);
-        }
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        for r in 0..ch {
-            let uv = std::slice::from_raw_parts(suv.add(r * suvs), cw * 2);
-            let (u, v) = (
-                std::slice::from_raw_parts_mut(du.add(r * dus), cw),
-                std::slice::from_raw_parts_mut(dv.add(r * dvs), cw),
-            );
-            for (i, p) in uv.as_chunks::<2>().0.iter().enumerate() {
-                u[i] = p[0];
-                v[i] = p[1];
-            }
-        }
+/// A sample of a picture's plane: 8 or 16 bits.
+pub(super) trait Sample: Copy {
+    fn wide(self) -> u32;
+    fn narrow(v: u32) -> Self;
+}
+
+impl Sample for u8 {
+    fn wide(self) -> u32 {
+        self as u32
+    }
+    fn narrow(v: u32) -> u8 {
+        v as u8
     }
 }
 
-/// `planes` (4:2:2 or 4:2:0, Y Cb Cr) into an I420 frame of their size, in one pass:
-/// for encoders that take planar 4:2:0 (OpenH264). 4:2:2 chroma rows are averaged in
-/// pairs, 4:2:0 copied, anything else averaged 2×2, as [`to_nv12`] does.
+impl Sample for u16 {
+    fn wide(self) -> u32 {
+        self as u32
+    }
+    fn narrow(v: u32) -> u16 {
+        v as u16
+    }
+}
+
+/// Row `j` of a chroma plane (`data`, `pw` × `ph`, not empty) brought to 4:2:0 for a
+/// `w` × `h` picture, into `out` (`w.div_ceil(2)` samples): 4:2:2 rows averaged in pairs,
+/// rounded up (as the switcher's 4:2:0 program is made, idn-switcher.md §S.2a: the same
+/// picture either way); 4:2:0 rows as they are; any other layout (4:4:4) 2×2, rounded
+/// to the nearest. The one rule for every encoder's chroma (NV12, I420, P010).
+pub(super) fn chroma_420_row<T: Sample>(
+    data: &[T],
+    (pw, ph): (usize, usize),
+    (w, h): (usize, usize),
+    j: usize,
+    out: &mut [T],
+) {
+    let cw = out.len();
+    // Chroma samples per 4:2:0 sample, across and down: 1 (already halved) or 2.
+    let fx = if pw < w { 1 } else { 2 };
+    let fy = if ph < h { 1 } else { 2 };
+    let r0 = (j * fy).min(ph - 1);
+    let r1 = (j * fy + fy - 1).min(ph - 1);
+    // 4:2:2 and 4:2:0 without per-sample index arithmetic (the general loop took
+    // several ms for a 4K picture).
+    if fx == 1 && pw == cw {
+        let (a, b) = (&data[r0 * pw..][..cw], &data[r1 * pw..][..cw]);
+        if r0 == r1 {
+            out.copy_from_slice(a);
+        } else {
+            for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
+                *o = T::narrow((a.wide() + b.wide()).div_ceil(2));
+            }
+        }
+        return;
+    }
+    for (i, o) in out.iter_mut().enumerate() {
+        let c0 = (i * fx).min(pw - 1);
+        let c1 = (i * fx + fx - 1).min(pw - 1);
+        let at = |r: usize, c: usize| data[r * pw + c].wide();
+        *o = T::narrow((at(r0, c0) + at(r0, c1) + at(r1, c0) + at(r1, c1) + 2) / 4);
+    }
+}
+
+/// Cb and Cr rows into one interleaved row (Cb Cr Cb Cr …).
+fn interleave<T: Copy>(cb: &[T], cr: &[T], out: &mut [T]) {
+    for ((o, &b), &c) in out.chunks_exact_mut(2).zip(cb).zip(cr) {
+        o[0] = b;
+        o[1] = c;
+    }
+}
+
+/// `planes` (checked: [`check_planes`]; any subsampling, Y Cb Cr) into an I420 frame of
+/// their size, in one pass: for encoders that take planar 4:2:0 (OpenH264). Chroma as
+/// [`chroma_420_row`] brings it to 4:2:0.
 pub(super) fn to_i420(planes: &[Plane], f: &ffi::Frame) {
     let (y, cb, cr) = (&planes[0], &planes[1], &planes[2]);
     let (w, h) = (y.width, y.height);
@@ -748,34 +913,17 @@ pub(super) fn to_i420(planes: &[Plane], f: &ffi::Frame) {
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     for (p, k) in [(cb, 1), (cr, 2)] {
         let (d, s) = f.plane(k);
-        let fx = if p.width < w { 1 } else { 2 };
-        let fy = if p.height < h { 1 } else { 2 };
         for j in 0..ch {
             // SAFETY: row j of the frame's plane k (ch rows of cw bytes at stride `s`).
             let out = unsafe { std::slice::from_raw_parts_mut(d.add(j * s), cw) };
-            let r0 = (j * fy).min(p.height - 1);
-            let r1 = (j * fy + fy - 1).min(p.height - 1);
-            if fx == 1 && p.width == cw {
-                let (a, b) = (&p.data[r0 * cw..][..cw], &p.data[r1 * cw..][..cw]);
-                if r0 == r1 {
-                    out.copy_from_slice(a);
-                } else {
-                    for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
-                        *o = (a as u16 + b as u16).div_ceil(2) as u8;
-                    }
-                }
-                continue;
-            }
-            for (i, o) in out.iter_mut().enumerate() {
-                let c0 = (i * fx).min(p.width - 1);
-                let c1 = (i * fx + fx - 1).min(p.width - 1);
-                let at = |r: usize, c: usize| p.data[r * p.width + c] as u32;
-                *o = ((at(r0, c0) + at(r0, c1) + at(r1, c0) + at(r1, c1) + 2) / 4) as u8;
-            }
+            chroma_420_row(&p.data, (p.width, p.height), (w, h), j, out);
         }
     }
 }
 
+/// `planes` (checked: [`check_planes`]; any subsampling, Y Cb Cr) into an NV12 frame of
+/// their size (the encoder's own, or its mapped surface). Chroma as [`chroma_420_row`]
+/// brings it to 4:2:0, then interleaved.
 pub(super) fn to_nv12(planes: &[Plane], f: &ffi::Frame) {
     let (y, cb, cr) = (&planes[0], &planes[1], &planes[2]);
     let (w, h) = (y.width, y.height);
@@ -788,44 +936,13 @@ pub(super) fn to_nv12(planes: &[Plane], f: &ffi::Frame) {
     }
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let (duv, suv) = f.plane(1);
-    // Chroma samples per NV12 sample, across and down: 1 (already halved) or 2.
-    let fx = if cb.width < w { 1 } else { 2 };
-    let fy = if cb.height < h { 1 } else { 2 };
-    // 4:2:2 (two rows averaged) and 4:2:0 (rows as they are) without per-sample index
-    // arithmetic: the general loop below took several ms for a 4K picture.
-    if fx == 1 && cb.width == cw && cr.width == cw {
-        for j in 0..ch {
-            // SAFETY: CbCr row j of the NV12 frame (ch rows of 2 × cw bytes at stride `suv`).
-            let out = unsafe { std::slice::from_raw_parts_mut(duv.add(j * suv), cw * 2) };
-            let r0 = (j * fy).min(cb.height - 1);
-            let r1 = (j * fy + fy - 1).min(cb.height - 1);
-            fn row(p: &Plane, r: usize, cw: usize) -> &[u8] {
-                &p.data[r * cw..(r + 1) * cw]
-            }
-            let (b0, b1) = (row(cb, r0, cw), row(cb, r1, cw));
-            let (c0, c1) = (row(cr, r0, cw), row(cr, r1, cw));
-            for (i, o) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                o[0] = (b0[i] as u16 + b1[i] as u16).div_ceil(2) as u8;
-                o[1] = (c0[i] as u16 + c1[i] as u16).div_ceil(2) as u8;
-            }
-        }
-        return;
-    }
+    let (mut b, mut c) = (vec![0u8; cw], vec![0u8; cw]);
     for j in 0..ch {
+        chroma_420_row(&cb.data, (cb.width, cb.height), (w, h), j, &mut b);
+        chroma_420_row(&cr.data, (cr.width, cr.height), (w, h), j, &mut c);
         // SAFETY: CbCr row j of the NV12 frame (ch rows of 2 × cw bytes at stride `suv`).
         let out = unsafe { std::slice::from_raw_parts_mut(duv.add(j * suv), cw * 2) };
-        let r0 = (j * fy).min(cb.height - 1);
-        let r1 = (j * fy + fy - 1).min(cb.height - 1);
-        for i in 0..cw {
-            let c0 = (i * fx).min(cb.width - 1);
-            let c1 = (i * fx + fx - 1).min(cb.width - 1);
-            let avg = |p: &Plane| {
-                let at = |r: usize, c: usize| p.data[r * p.width + c] as u32;
-                ((at(r0, c0) + at(r0, c1) + at(r1, c0) + at(r1, c1) + 2) / 4) as u8
-            };
-            out[2 * i] = avg(cb);
-            out[2 * i + 1] = avg(cr);
-        }
+        interleave(&b, &c, out);
     }
 }
 
@@ -853,6 +970,80 @@ mod p216_tests {
                 data: vec![c; cw * h],
             },
         ]
+    }
+
+    /// A 4:2:0 16-bit picture (an HDR program composed in 4:2:0) scales as 4:2:0: half
+    /// the chroma rows out too, the levels kept.
+    #[test]
+    fn a_420_16_bit_picture_scales_as_420() {
+        let mut src = picture(1920, 1080, 40_000, 30_000);
+        for p in &mut src[1..] {
+            p.height = 540;
+            p.data.truncate(960 * 540);
+        }
+        let (mut s, mut f) = (None, None);
+        let out = scale_p216(&src, (1280, 720), &mut s, &mut f).unwrap();
+        assert_eq!(
+            (out[0].width, out[0].height, out[1].width, out[1].height),
+            (1280, 720, 640, 360)
+        );
+        for (p, want) in out.iter().zip([40_000u16, 30_000, 30_000]) {
+            assert!(p.data.iter().all(|&v| v.abs_diff(want) <= 2));
+        }
+    }
+
+    /// 4:2:0 16-bit planes make the same P010 picture as the 4:2:2 planes they were
+    /// averaged down from (each pair of rows, rounded up; the odd last row alone).
+    #[test]
+    fn p010_from_420_planes_is_p010_from_the_422_ones() {
+        let (w, h) = (8usize, 5usize);
+        let (cw, ch) = (w / 2, h.div_ceil(2));
+        let down = |c422: &[u16]| -> Vec<u16> {
+            let mut out = Vec::with_capacity(cw * ch);
+            for r in 0..ch {
+                let (a, b) = (2 * r, (2 * r + 1).min(h - 1));
+                for c in 0..cw {
+                    out.push((c422[a * cw + c] as u32 + c422[b * cw + c] as u32).div_ceil(2) as u16);
+                }
+            }
+            out
+        };
+        let cb: Vec<u16> = (0..cw * h).map(|i| (i as u16) * 997 + 3).collect();
+        let cr: Vec<u16> = (0..cw * h).map(|i| 60_000 - (i as u16) * 1201).collect();
+        let planes = |cb: &[u16], cr: &[u16], rows: usize| {
+            vec![
+                Plane16 {
+                    width: w,
+                    height: h,
+                    data: (0..(w * h) as u16).map(|v| v << 6).collect(),
+                },
+                Plane16 {
+                    width: cw,
+                    height: rows,
+                    data: cb.to_vec(),
+                },
+                Plane16 {
+                    width: cw,
+                    height: rows,
+                    data: cr.to_vec(),
+                },
+            ]
+        };
+        let chroma_of = |src: &[Plane16]| -> Vec<u16> {
+            let f = crate::ffi::Frame::p010(w, h).unwrap();
+            super::p216_to_p010(src, src[1].height.min(h), &f, (w, h));
+            let (uv, uvs) = f.plane(1);
+            (0..ch)
+                .flat_map(|r| {
+                    // SAFETY: row r of the P010 frame's chroma plane, 2 × cw samples.
+                    unsafe { std::slice::from_raw_parts(uv.add(r * uvs) as *const u16, 2 * cw) }
+                        .to_vec()
+                })
+                .collect()
+        };
+        let from_422 = chroma_of(&planes(&cb, &cr, h));
+        let from_420 = chroma_of(&planes(&down(&cb), &down(&cr), ch));
+        assert_eq!(from_420, from_422);
     }
 
     /// A flat 16-bit picture scaled down stays flat, at its sizes (4:2:2: chroma full height).

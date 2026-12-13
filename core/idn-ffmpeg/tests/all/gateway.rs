@@ -8,6 +8,7 @@ use common::free_port;
 use idn_common::testing::TempDir;
 use idn_ffmpeg::Ffmpeg;
 use idn_ffmpeg::gateway::{AddOptions, Container, Destination, Gateway, State, StreamSettings};
+use idn_open_protocol::api::AudioOptions;
 use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, Publisher, PublisherConfig, VideoFrame,
 };
@@ -92,10 +93,7 @@ fn rig_with(channels: usize) -> Rig {
                 .collect();
             phase = (phase + 1600.0 * 2.0 * std::f64::consts::PI * 440.0 / 48000.0)
                 % (2.0 * std::f64::consts::PI);
-            f.audio = Some(AudioBlock {
-                sample_rate: 48_000,
-                channels: vec![tone; channels],
-            });
+            f.audio = Some(AudioBlock::new(48_000, vec![tone; channels]));
             let _ = o.send(f);
             n += 1;
             let due = start + Duration::from_secs_f64(n as f64 / 30.0);
@@ -475,13 +473,12 @@ fn a_recording_keeps_sound_with_its_pictures() {
                 }
             })
             .collect();
-        let _ = out.send_audio_at(
-            AudioBlock {
-                sample_rate: 48_000,
-                channels: vec![block.clone(), block],
+        let _ = out.send_audio(
+            AudioBlock::new(48_000, vec![block.clone(), block]),
+            AudioOptions {
+                timestamp: Some(from),
+                ..Default::default()
             },
-            None,
-            from,
         );
         let y = if (n * 10_000_000 / 30 - 5_000_000).rem_euclid(10_000_000) < 10_000_000 / 30 {
             235

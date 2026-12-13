@@ -6,6 +6,7 @@ use common::idn;
 
 use idn_omt::vmx::to_uyvy;
 use idn_omt::{Event, Receiver, Sender, SenderConfig};
+use idn_open_protocol::api::AudioOptions;
 use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, Publisher, PublisherConfig, VideoFrame,
 };
@@ -62,11 +63,8 @@ fn an_idn_source_goes_out_as_omt() {
     while Instant::now() < end && (v < 5 || a < 3) {
         let _ = out.send(VideoFrame::rgba(640, 360, rgba.clone(), AlphaMode::Opaque));
         let _ = out.send_audio(
-            AudioBlock {
-                sample_rate: 48000,
-                channels: vec![vec![0.5; 1600]; 2],
-            },
-            None,
+            AudioBlock::new(48000, vec![vec![0.5; 1600]; 2]),
+            AudioOptions::default(),
         );
         while let Some(e) = rx.recv(Duration::from_millis(30)) {
             match e {

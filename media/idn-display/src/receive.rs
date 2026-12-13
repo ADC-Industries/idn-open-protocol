@@ -5,7 +5,7 @@ use idn_open_protocol::color::{AlphaMode, ColorConfig, Transfer};
 use idn_open_protocol::input::{Input, InputConfig, InputEvent};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A picture to show: its Y'CbCr planes, turned into RGB by the GPU as it draws (they
 /// were converted to RGBA here first: 12% of a core at 1080p30 and twice the upload),
@@ -149,11 +149,13 @@ impl ToneOnGpu {
 }
 
 /// The newest picture, waiting to be drawn (older ones not drawn are dropped: the screen
-/// shows the latest, never a queue).
+/// shows the latest, never a queue). A wall's pictures shown by time (§D.8.7) wait
+/// instead in a queue of three, by moment, each for its refresh.
 #[derive(Default)]
 pub struct Latest {
     slot: Mutex<Option<Picture>>,
     ready: Condvar,
+    timed: Mutex<crate::timing::Queue<Picture>>,
 }
 
 impl Latest {
@@ -165,6 +167,35 @@ impl Latest {
     /// The newest picture not yet taken.
     pub fn take(&self) -> Option<Picture> {
         self.slot.lock_ok().take()
+    }
+
+    /// A picture to be shown at about `at` (handed over early, by time).
+    pub fn put_timed(&self, at: Instant, p: Picture) {
+        self.timed.lock_ok().push(at, p);
+    }
+
+    /// The picture to draw now: the newest one put without a moment, as [`Latest::take`];
+    /// else, with `due` (a refresh and the period), the one the queue's
+    /// [`choose`](crate::timing::choose) gives for that refresh, with its moment. `None`:
+    /// nothing new (what is on the screen stays).
+    pub fn take_due(&self, due: Option<(Instant, Duration)>) -> Option<(Picture, Option<Instant>)> {
+        if let Some(p) = self.take() {
+            return Some((p, None));
+        }
+        let (refresh, period) = due?;
+        let (at, p) = self.timed.lock_ok().take(refresh, period)?;
+        Some((p, Some(at)))
+    }
+
+    /// The earliest moment of the pictures waiting by time.
+    pub fn first_moment(&self) -> Option<Instant> {
+        self.timed.lock_ok().first()
+    }
+
+    /// Pictures waiting by time never shown (a newer one was due by the same refresh, or
+    /// three more were waiting).
+    pub fn skipped(&self) -> u64 {
+        self.timed.lock_ok().skipped
     }
 
     /// Waits up to `timeout` for a picture.
@@ -221,6 +252,58 @@ pub struct Seen {
     pub on_gpu: bool,
     /// How it came (`squic`, `quic`, `tcp`, …).
     pub via: &'static str,
+    /// Pictures that came but couldn't be shown: HDR on the GPU that could be neither
+    /// tone-mapped there nor read back.
+    pub unshown: u64,
+    /// The sound's lane on the card, about once a second while sound comes: whether it
+    /// plays by time, its latency, how it is locked to the source.
+    pub sound: Option<idn_open_protocol::audio::LaneStats>,
+}
+
+/// The sound's latency on the card, ms: by the card's level, as it always was, or by time
+/// (each sample this long after its site time) for a block on this machine's grandmaster.
+const SOUND_MS: u32 = 40;
+
+/// How early a synced input (a wall, §E.14) hands sound over before its moment: the
+/// latency a lane by level holds, so sound played by level is heard at the moment, and
+/// sound played by time is in its lane that long before it is due.
+const SOUND_LEAD: Duration = Duration::from_millis(SOUND_MS as u64);
+
+/// A lane's latency within this of what it should be is left as it is (a source whose
+/// moments follow its arrivals moves them by its jitter: set again with every block, the
+/// lane would cut or pad each time).
+const SOUND_SLACK_MS: u32 = 2;
+
+/// The latency the sound's lane holds for a block, ms, given what it holds `now`. `ours`:
+/// the block is on this machine's grandmaster (`audio::site_time`); `present_site_us`:
+/// its moment on a synced input; `timestamp`: its timestamp (100 ns).
+///
+/// Unsynced, [`SOUND_MS`], by time when the block is ours (two displays of one source
+/// play the same sample together), else by level as before.
+///
+/// Synced, the picture is shown at the block's timestamp plus the group's delay (its
+/// moment). The input used to hold sound until that moment and the lane added its own
+/// 40 ms on top: the sound came 40 ms after the picture. Now the input hands it over
+/// [`SOUND_LEAD`] early, and a block that is ours plays by time with the group's delay as
+/// the lane's latency (its moment less its timestamp): each sample is heard at its
+/// picture's moment, the card's own delay counted in, on every screen of the wall alike.
+/// One not ours plays by level at [`SOUND_MS`]: handed over that much early, it is heard
+/// at about its moment (plus the card's delay, as before). A delay out of range (a clock
+/// step: the moment is "now") leaves the latency as it is.
+fn lane_ms(now: u32, ours: bool, present_site_us: Option<i64>, timestamp: i64) -> u32 {
+    let Some(moment) = present_site_us.filter(|_| ours) else {
+        return SOUND_MS;
+    };
+    let delay_us = moment.saturating_sub(timestamp / 10);
+    if !(0..=10_000_000).contains(&delay_us) {
+        return now;
+    }
+    let ms = ((delay_us + 500) / 1000).max(1) as u32;
+    if ms.abs_diff(now) <= SOUND_SLACK_MS {
+        now
+    } else {
+        ms
+    }
 }
 
 /// What to receive and where its sound goes.
@@ -242,6 +325,10 @@ pub struct Config {
     pub game: bool,
     /// Presented in step with the other screens of a video wall (`sync/1`, §E.14).
     pub sync: Option<idn_open_protocol::sync::SyncConfig>,
+    /// Synced pictures shown by time (§D.8.7): handed over this early and put with their
+    /// moment ([`Latest::put_timed`]), each shown at its refresh. `None`: handed over at
+    /// their moment and shown as they come, as before.
+    pub lead: Option<Duration>,
 }
 
 /// Receives until `stop`, handing pictures to `latest` and calling `woken` for each
@@ -256,7 +343,9 @@ pub fn run(
     std::thread::Builder::new()
         .name("idn-display-in".into())
         .spawn(move || {
-            let input = match Input::open(InputConfig {
+            let sound = link.sound.lock_ok().clone();
+            let mut asked = channels_asked(cfg.audio.is_some(), sound.as_ref());
+            let make = || InputConfig {
                 receiver_name: cfg.receiver_name.clone(),
                 secure: cfg.secure.clone(),
                 discovery_server: cfg.discovery_server.clone(),
@@ -274,18 +363,28 @@ pub fn run(
                 // on the CPU (to compare).
                 coefficients: cfg.gpu.is_some()
                     && idn_common::switches::on("IDN_DISPLAY_GPU_DECODE"),
-                sync: cfg.sync.clone(),
+                // Sound handed over a little before its moment, played there by time or
+                // by level ([`lane_ms`]); pictures by time a refresh and a little early.
+                sync: cfg.sync.clone().map(|s| {
+                    let s = s.with_audio_lead(SOUND_LEAD);
+                    match cfg.lead {
+                        Some(l) => s.with_lead(l),
+                        None => s,
+                    }
+                }),
                 // The source's requests are shown (below): `identify/1` announced.
                 identify: true,
+                // Only the channels played: none without a sound card.
+                audio_channels: asked.clone(),
                 ..InputConfig::new(&cfg.source)
-            }) {
-                Ok(i) => Arc::new(i),
-                Err(e) => {
-                    eprintln!("idn-display: {}: {e}", cfg.source);
-                    link.seen.lock_ok().reason = e.to_string();
-                    return;
-                }
             };
+            // Tried again while it can't open (the screen said "connecting" for ever
+            // with this thread gone).
+            let failed = |e: &std::io::Error| link.seen.lock_ok().reason = e.to_string();
+            let Some(input) = open_kept(&cfg.source, make, &stop, failed) else {
+                return;
+            };
+            let input = Arc::new(input);
             *link.input.lock_ok() = Some(input.clone());
             if cfg.game && !idn_common::rt::audio_this_thread() {
                 eprintln!(
@@ -295,9 +394,10 @@ pub fn run(
             let playback = cfg.audio.as_ref().and_then(|d| {
                 let pc = idn_audio::PlaybackConfig {
                     device: Some(d.clone()).filter(|d| !d.is_empty() && d != "default"),
-                    latency_ms: 40,
+                    latency_ms: SOUND_MS,
                     max_correction_ppm: 1000.0,
                     device_buffer: None,
+                    ..Default::default()
                 };
                 match idn_audio::Playback::start(&pc) {
                     Ok(p) => Some(p),
@@ -308,7 +408,12 @@ pub fn run(
                 }
             });
             let lane = playback.as_ref().map(|p| p.lane());
+            // When the lane's figures were last put in what was seen, and when the last
+            // sound block came.
+            let mut sound_said: Option<std::time::Instant> = None;
+            let mut sound_last: Option<std::time::Instant> = None;
             let mut on_gpu_said = false;
+            let mut unshown_said = false;
             // A picture too large for the GPU's buffers on the CPU alone; every one once the
             // GPU fails (one 8K picture kept a display on the CPU for good: A2).
             let mut tone = ToneOnGpu::new(cfg.gpu_software);
@@ -320,6 +425,20 @@ pub fn run(
                 if let Some(i) = input.take_identify() {
                     identify(&cfg.source, i);
                 }
+                // The sound stopped (the pictures may go on): its figures are no longer
+                // said (§D.8.7: only while it plays; a lane that wasn't there was shown
+                // locked and playing).
+                if sound_stopped(sound_last, std::time::Instant::now()) {
+                    sound_last = None;
+                    sound_said = None;
+                    link.seen.lock_ok().sound = None;
+                }
+                // Other channels chosen (or the card didn't start): asked for from now on.
+                let want = channels_asked(lane.is_some(), link.sound.lock_ok().as_ref());
+                if want != asked {
+                    input.set_audio_channels(want.clone());
+                    asked = want;
+                }
                 match input.recv(Duration::from_millis(200)) {
                     Some(InputEvent::Video(mut v)) => {
                         let (w, h) = (v.picture.width, v.picture.height);
@@ -330,14 +449,12 @@ pub fn run(
                         // handed over there; on the CPU what the GPU can't take.
                         if let Some(c) = v.picture.coefficients.take() {
                             let rebuilt = recon.reconstruct_gpu_or_cpu(&c);
-                            match recon.take_note() {
-                                Some(idn_shq_gpu::Note::TooLarge(e)) => eprintln!(
-                                    "idn-display: SpeedHQ pictures too large for the GPU reconstructed on the CPU ({e})"
-                                ),
-                                Some(idn_shq_gpu::Note::Failed(e)) => eprintln!(
-                                    "idn-display: SpeedHQ reconstructed on the CPU from now ({e})"
-                                ),
-                                None => {}
+                            if let Some(n) = recon.take_note() {
+                                eprintln!("idn-display: {}: {}", cfg.source, n.line());
+                                // The input's own decoder from now on (all the cores).
+                                if n.gpu_gone() {
+                                    input.set_coefficients(false);
+                                }
                             }
                             match rebuilt {
                                 idn_shq_gpu::Rebuilt::Gpu(g) => {
@@ -383,7 +500,18 @@ pub fn run(
                                         }
                                         on_gpu = None;
                                     }
-                                    Err(_) => continue,
+                                    // Not shown: said once (the screen stayed black
+                                    // with nothing in the log), and counted.
+                                    Err(e) => {
+                                        if !unshown_said {
+                                            eprintln!(
+                                                "idn-display: HDR pictures on the GPU can't be tone-mapped there nor read back ({e}): not shown"
+                                            );
+                                            unshown_said = true;
+                                        }
+                                        link.seen.lock_ok().unshown += 1;
+                                        continue;
+                                    }
                                 }
                             }
                         } else if v.rgb.transfer != Transfer::Sdr
@@ -445,11 +573,18 @@ pub fn run(
                                 && !toned_from_memory;
                             s.via = v.via;
                         }
-                        latest.put(Picture {
+                        let picture = Picture {
                             width: w as u32,
                             height: h as u32,
                             kind,
-                        });
+                        };
+                        // By time: queued with its moment, shown at its refresh. (The
+                        // screen is still woken: one due by the next refresh goes at
+                        // once.)
+                        match v.present_at.filter(|_| cfg.lead.is_some()) {
+                            Some(at) => latest.put_timed(at, picture),
+                            None => latest.put(picture),
+                        }
                         woken();
                     }
                     // The source's capabilities: whether it takes keyboard and mouse.
@@ -505,6 +640,18 @@ pub fn run(
                     }
                     Some(InputEvent::Audio(a)) => {
                         if let Some(lane) = &lane {
+                            // Its site time when it is on our grandmaster: played by time,
+                            // at the latency `lane_ms` gives (by level without one).
+                            let at = idn_open_protocol::audio::site_time(
+                                a.header.timestamp,
+                                a.header.metadata.as_deref(),
+                            );
+                            lane.follow_latency(lane_ms(
+                                lane.latency_ms(),
+                                at.is_some(),
+                                a.present_site_us,
+                                a.header.timestamp,
+                            ));
                             let sound = link.sound.lock_ok().clone();
                             match sound {
                                 // Left and right on the card's first two outputs.
@@ -512,19 +659,40 @@ pub fn run(
                                     let map: Vec<(usize, u16)> = (0..a.channels.len().min(2))
                                         .map(|c| (c, c as u16))
                                         .collect();
-                                    lane.push(a.header.sample_rate, &a.channels, &map);
+                                    lane.push_timed(
+                                        a.header.sample_rate,
+                                        &a.channels,
+                                        Some(&map[..]),
+                                        at,
+                                    );
                                 }
                                 // The channels chosen, in order, at their level (§D.8).
                                 Some((chosen, gain)) => {
-                                    let picked: Vec<Vec<f32>> = chosen
+                                    let have = a.source_channels();
+                                    let found = picks(&chosen, have.as_deref(), a.channels.len());
+                                    let picked: Vec<Vec<f32>> = found
                                         .iter()
-                                        .filter_map(|&c| a.channels.get(c as usize))
-                                        .map(|ch| ch.iter().map(|x| x * gain).collect())
+                                        .map(|&(i, _)| {
+                                            a.channels[i].iter().map(|x| x * gain).collect()
+                                        })
                                         .collect();
-                                    let map: Vec<(usize, u16)> =
-                                        (0..picked.len()).map(|k| (k, k as u16)).collect();
-                                    lane.push(a.header.sample_rate, &picked, &map);
+                                    let map: Vec<(usize, u16)> = found
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(k, &(_, o))| (k, o))
+                                        .collect();
+                                    lane.push_timed(
+                                        a.header.sample_rate,
+                                        &picked,
+                                        Some(&map[..]),
+                                        at,
+                                    );
                                 }
+                            }
+                            sound_last = Some(std::time::Instant::now());
+                            if sound_said.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                                sound_said = Some(std::time::Instant::now());
+                                link.seen.lock_ok().sound = Some(lane.stats());
                             }
                         }
                     }
@@ -563,5 +731,175 @@ pub fn identify(from: &str, i: idn_open_protocol::ext::Identify) {
         });
     if spawned.is_err() {
         *IDENTIFY.lock_ok() = (None, false);
+    }
+}
+
+/// The input `make` gives for `source`, opened: tried again while it fails, 1 s after
+/// the first try and twice as long each time up to `IDN_INPUT_OPEN_RETRY_S` (default
+/// 30 s), until it opens or `stop`. It fails only when its local ports can't be opened,
+/// which can pass (an interface not up yet at boot, a fixed port a closing program still
+/// holds). Why is said once; `failed` hears every failure. `None` once stopped.
+pub(crate) fn open_kept(
+    source: &str,
+    make: impl Fn() -> InputConfig,
+    stop: &AtomicBool,
+    mut failed: impl FnMut(&std::io::Error),
+) -> Option<Input> {
+    // (Made at the first failure: the switch is read only then.)
+    let mut wait: Option<idn_common::backoff::Backoff> = None;
+    let mut said = false;
+    loop {
+        match Input::open(make()) {
+            Ok(i) => {
+                if said {
+                    eprintln!("idn-display: {source}: opened");
+                }
+                return Some(i);
+            }
+            Err(e) => {
+                if !said {
+                    eprintln!("idn-display: {source}: {e} (trying again)");
+                    said = true;
+                }
+                failed(&e);
+                let backoff = wait.get_or_insert_with(|| {
+                    idn_common::backoff::Backoff::new(Duration::from_secs(1), retry_max())
+                });
+                let until = std::time::Instant::now() + backoff.next();
+                while std::time::Instant::now() < until {
+                    if stop.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+}
+
+/// The longest wait between tries to open an input (`IDN_INPUT_OPEN_RETRY_S`, seconds,
+/// at least 1; default 30).
+fn retry_max() -> Duration {
+    let s = idn_common::switches::value("IDN_INPUT_OPEN_RETRY_S")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(30);
+    Duration::from_secs(s.max(1))
+}
+
+/// The source's channels to receive (`channels/1`, §E.21): none without a sound card,
+/// else those played, once each (left and right, 0 and 1, when none were chosen). A
+/// 64-channel desk source then sends a screen the two it plays, not all 64.
+fn channels_asked(card: bool, sound: Option<&(Vec<u16>, f32)>) -> Option<Vec<u16>> {
+    if !card {
+        return Some(Vec::new());
+    }
+    let mut p = sound.map_or_else(|| vec![0, 1], |(chosen, _)| chosen.clone());
+    p.sort_unstable();
+    p.dedup();
+    Some(p)
+}
+
+/// Where the source's channel `c` is in a block holding `have` (`None`: every channel,
+/// in order); `None` when the block hasn't it.
+fn block_index(c: u16, have: Option<&[u16]>) -> Option<usize> {
+    match have {
+        Some(h) => h.iter().position(|&x| x == c),
+        None => Some(c as usize),
+    }
+}
+
+/// The chosen channels in a block of `n` holding `have` (as [`block_index`]): each
+/// one there as (its index in the block, the card output it plays on), in the order
+/// chosen. A chosen channel the block lacks leaves its output silent; the ones after it
+/// keep theirs (bug run 2026-12: they moved one output down).
+fn picks(chosen: &[u16], have: Option<&[u16]>, n: usize) -> Vec<(usize, u16)> {
+    chosen
+        .iter()
+        .enumerate()
+        .filter_map(|(k, &c)| Some((block_index(c, have).filter(|&i| i < n)?, k as u16)))
+        .collect()
+}
+
+/// How long without a sound block before the sound counts as stopped and its figures
+/// leave the status (§D.8.7): well over a block's time, and over the 1 s they are said at.
+const SOUND_GONE: Duration = Duration::from_secs(2);
+
+/// The sound stopped by `now`: a block came once (`last_block`), none since for
+/// [`SOUND_GONE`].
+fn sound_stopped(last_block: Option<Instant>, now: Instant) -> bool {
+    last_block.is_some_and(|t| now.saturating_duration_since(t) >= SOUND_GONE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sound's figures go about 2 s after its last block (bug run 2026-12: they stayed
+    /// for the rest of the feed, a lane shown locked and playing that wasn't there).
+    #[test]
+    fn the_sound_counts_as_stopped_2_s_after_its_last_block() {
+        let t = Instant::now();
+        assert!(
+            !sound_stopped(None, t + Duration::from_secs(60)),
+            "never came"
+        );
+        assert!(!sound_stopped(Some(t), t));
+        assert!(!sound_stopped(Some(t), t + Duration::from_millis(1_900)));
+        assert!(sound_stopped(Some(t), t + SOUND_GONE));
+        // A block after the moment asked about: not stopped.
+        assert!(!sound_stopped(Some(t + Duration::from_secs(1)), t));
+    }
+
+    #[test]
+    fn a_chosen_channel_missing_keeps_the_others_outputs() {
+        // Chosen 3 then 0; the source sends 0 and 1: channel 0 on the second output.
+        assert_eq!(picks(&[3, 0], None, 2), [(0, 1)]);
+        assert_eq!(picks(&[3, 0], Some(&[0]), 1), [(0, 1)]);
+        assert_eq!(picks(&[1, 0], None, 2), [(1, 0), (0, 1)]);
+        assert_eq!(picks(&[4, 9], Some(&[4, 9]), 2), [(0, 0), (1, 1)]);
+    }
+
+    #[test]
+    fn synced_sound_on_our_clock_waits_the_groups_delay_in_its_lane() {
+        // A timestamp (100 ns) and moments 120 ms and 121.4 ms after it (µs).
+        let ts = 17_650_000_000_000_000_i64;
+        let at = |ms: f64| Some(ts / 10 + (ms * 1000.0) as i64);
+        // Unsynced: 40 ms, by time or by level.
+        assert_eq!(lane_ms(SOUND_MS, true, None, ts), SOUND_MS);
+        assert_eq!(lane_ms(SOUND_MS, false, None, ts), SOUND_MS);
+        // Synced, ours: the group's delay (its moment less its timestamp).
+        assert_eq!(lane_ms(SOUND_MS, true, at(120.0), ts), 120);
+        // A ms or two off what it holds: left as it is.
+        assert_eq!(lane_ms(120, true, at(121.4), ts), 120);
+        assert_eq!(lane_ms(120, true, at(126.0), ts), 126);
+        // Synced, not ours: by level at 40 ms (handed over 40 ms early), whatever it held.
+        assert_eq!(lane_ms(120, false, at(120.0), ts), SOUND_MS);
+        // A clock step (the moment before the timestamp, or seconds after): unchanged.
+        assert_eq!(lane_ms(120, true, at(-5_000.0), ts), 120);
+        assert_eq!(lane_ms(120, true, at(20_000.0), ts), 120);
+        // No delay at all: the least a lane holds.
+        assert_eq!(lane_ms(SOUND_MS, true, at(0.0), ts), 1);
+        // The lead is the latency by level: sound by level is heard at its moment.
+        assert_eq!(SOUND_LEAD.as_millis(), u128::from(SOUND_MS));
+    }
+
+    #[test]
+    fn only_the_channels_played_are_asked_for() {
+        // No sound card: no sound at all.
+        assert_eq!(channels_asked(false, None), Some(vec![]));
+        assert_eq!(channels_asked(false, Some(&(vec![3], 1.0))), Some(vec![]));
+        // A card and nothing chosen: left and right.
+        assert_eq!(channels_asked(true, None), Some(vec![0, 1]));
+        // The chosen ones, once each.
+        assert_eq!(
+            channels_asked(true, Some(&(vec![9, 4, 9], 1.0))),
+            Some(vec![4, 9])
+        );
+        // Asked for 4 and 9: the block holds them in that order.
+        assert_eq!(block_index(9, Some(&[4, 9])), Some(1));
+        assert_eq!(block_index(4, Some(&[4, 9])), Some(0));
+        assert_eq!(block_index(5, Some(&[4, 9])), None);
+        // A source that sends everything (NDI).
+        assert_eq!(block_index(9, None), Some(9));
     }
 }

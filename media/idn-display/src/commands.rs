@@ -8,6 +8,7 @@
 use crate::proto::{FromChild, ScreenInfo, Settings, Showing, State, Status, ToChild};
 use crate::receive::{self, Latest, Link};
 use crate::render::Mode;
+use crate::timing::{self, Target};
 use crate::{App, Wake};
 use idn_common::sync::LockOk as _;
 use idn_display_proto::fallback;
@@ -19,6 +20,8 @@ use std::time::{Duration, Instant};
 
 /// The test pattern's place among the stills (no file has this name).
 const TEST_PATTERN: &str = "\u{0}test-pattern";
+/// How often a slideshow's folder with no pictures is listed again.
+const EMPTY_SLIDES_EVERY: Duration = Duration::from_secs(2);
 
 /// One feed being received.
 struct Rx {
@@ -28,6 +31,10 @@ struct Rx {
     link: Arc<Link>,
     /// What it was started with: the source, the sound card, the sync group.
     with: (String, Option<String>, Option<String>),
+    /// Its pictures are shown by time (a wall's, on a screen whose refreshes are read,
+    /// §D.8.7), and how they met their moments.
+    by_time: bool,
+    timing: timing::Timing,
 }
 
 impl Rx {
@@ -66,13 +73,20 @@ pub struct Child {
     /// It could be read (else black is shown).
     still_ok: bool,
     slides: Vec<PathBuf>,
+    /// When the slideshow's folder was last listed.
+    slides_at: Option<Instant>,
     /// The logo and slides read so far (each file decoded once per settings).
     stills: crate::still::Kept,
     identify_until: Option<Instant>,
+    /// A thumbnail on its way back from the GPU, answered at a tick once it is.
+    thumb: Option<crate::render::ThumbRead>,
     /// The test pattern is up (`test_pattern`).
     test: bool,
     /// Pictures put on the screen.
     shown_count: u64,
+    /// The picture just taken by time: its moment, the refresh it was meant for and the
+    /// period (where it landed is counted once it is drawn).
+    planned: Option<(Instant, Instant, Duration)>,
     /// The last status line sent, and when; the counters a second ago (rates).
     said: String,
     said_at: Instant,
@@ -94,10 +108,13 @@ impl Default for Child {
             still: None,
             still_ok: false,
             slides: Vec::new(),
+            slides_at: None,
             stills: crate::still::Kept::default(),
             identify_until: None,
+            thumb: None,
             test: false,
             shown_count: 0,
+            planned: None,
             said: String::new(),
             said_at: Instant::now(),
             rate_at: (Instant::now(), 0, 0),
@@ -116,6 +133,24 @@ impl Child {
             (Some(n), _) => Some(n),
             (None, s) => s.as_ref(),
         }
+    }
+}
+
+/// Thumbnail `id`'s answer: the picture as a JPEG, or why not.
+fn thumbnail_answer(id: u64, got: Result<(u32, u32, Vec<u8>), String>) -> FromChild {
+    match got {
+        Ok((w, h, rgba)) => FromChild::Thumbnail {
+            id,
+            jpeg: idn_common::text::base64(idn_common::jpeg::encode_rgba(
+                w as usize, h as usize, &rgba, 80,
+            )),
+            error: None,
+        },
+        Err(e) => FromChild::Thumbnail {
+            id,
+            jpeg: String::new(),
+            error: Some(e),
+        },
     }
 }
 
@@ -221,26 +256,17 @@ impl App {
                 self.redraw();
             }
             ToChild::Thumbnail { id, width } => {
-                let m = match self.renderer.as_mut().map(|r| r.thumbnail(width)) {
-                    Some(Ok((w, h, rgba))) => FromChild::Thumbnail {
-                        id,
-                        jpeg: idn_common::text::base64(idn_common::jpeg::encode_rgba(
-                            w as usize, h as usize, &rgba, 80,
-                        )),
-                        error: None,
-                    },
-                    Some(Err(e)) => FromChild::Thumbnail {
-                        id,
-                        jpeg: String::new(),
-                        error: Some(e),
-                    },
-                    None => FromChild::Thumbnail {
-                        id,
-                        jpeg: String::new(),
-                        error: Some("the screen isn't up yet".into()),
-                    },
+                // Drawn now, answered at a tick once back from the GPU (bug run 2026-12:
+                // the event loop waited for it).
+                let busy = self.cmd.as_ref().is_some_and(|ch| ch.thumb.is_some());
+                let started = match (self.renderer.as_mut(), &mut self.cmd) {
+                    (Some(_), _) if busy => Err("a thumbnail is being taken: try again".into()),
+                    (Some(r), Some(ch)) => r.thumbnail(id, width).map(|t| ch.thumb = Some(t)),
+                    _ => Err("the screen isn't up yet".into()),
                 };
-                say(&m);
+                if let Err(e) = started {
+                    say(&thumbnail_answer(id, Err(e)));
+                }
             }
         }
     }
@@ -273,6 +299,11 @@ impl App {
         }
         let latest = Arc::new(Latest::default());
         let stop = Arc::new(AtomicBool::new(false));
+        // A wall's pictures by time on a screen whose refreshes are read (§D.8.7).
+        let lead = match (&with.2, &self.paced) {
+            (Some(_), Some(c)) => Some(c.lead()),
+            _ => None,
+        };
         let cfg = receive::Config {
             source: with.0.clone(),
             receiver_name: base.receiver_name.clone(),
@@ -294,6 +325,7 @@ impl App {
                     idn_open_protocol::sync::SyncDelay::Auto,
                 )
             }),
+            lead,
         };
         let proxy = self.proxy.clone();
         let thread = receive::run(cfg, latest.clone(), link.clone(), stop.clone(), move || {
@@ -305,6 +337,8 @@ impl App {
             latest,
             link,
             with,
+            by_time: lead.is_some(),
+            timing: timing::Timing::default(),
         })
     }
 
@@ -327,6 +361,9 @@ impl App {
             ch.track = fallback::Track::default();
             if let Some(r) = &mut self.renderer {
                 r.mode = Mode::Black;
+                // Not held for the next feed: it was set off (bug run 2026-12: the old
+                // program's last picture came back while the next feed connected).
+                r.clear_picture();
             }
             self.redraw();
             return;
@@ -358,6 +395,7 @@ impl App {
                 ch.still = None;
                 ch.still_ok = false;
                 ch.slides.clear();
+                ch.slides_at = None;
                 ch.stills.clear();
                 ch.feed.clone()
             }
@@ -467,7 +505,9 @@ impl App {
         self.set_feed(feed);
     }
 
-    /// The newest picture to draw (the new feed's once it has one: it takes over).
+    /// The newest picture to draw (the new feed's once it has one: it takes over). A
+    /// wall's pictures by time (§D.8.7): the one due by the next refresh, if a new one is;
+    /// while the refreshes aren't known, the newest whose moment has come.
     pub(crate) fn commands_picture(&mut self) -> Option<receive::Picture> {
         let ch = self.cmd.as_mut()?;
         if ch
@@ -479,16 +519,77 @@ impl App {
         {
             old.stop();
         }
-        let p = ch.shown.as_ref()?.latest.take();
+        ch.planned = None;
+        let rx = ch.shown.as_ref()?;
+        let p = match &self.paced {
+            Some(c) if rx.by_time => {
+                let target = c.target(Instant::now());
+                let due = match target {
+                    Target::Now(t) => Some((t, Duration::ZERO)),
+                    Target::Refresh(r, p) => Some((r, p)),
+                    Target::Wait => None,
+                };
+                let got = rx.latest.take_due(due);
+                if let (Some((_, Some(at))), Target::Refresh(r, p)) = (&got, target) {
+                    ch.planned = Some((*at, r, p));
+                }
+                got.map(|(p, _)| p)
+            }
+            _ => rx.latest.take(),
+        };
         if p.is_some() {
             ch.shown_count += 1;
         }
         p
     }
 
+    /// After a draw: where the picture taken by time landed against its moment (the
+    /// refresh it was meant for, or the one after when its draw was handed over too late).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn commands_presented(&mut self) {
+        let now = Instant::now();
+        let Some(ch) = &mut self.cmd else { return };
+        let (Some((at, refresh, period)), Some(rx)) = (ch.planned.take(), ch.shown.as_mut()) else {
+            return;
+        };
+        let shown = timing::shown_at(refresh, period, now);
+        rx.timing
+            .record(timing::ms_between(at, shown), period.as_secs_f64() * 1e3);
+    }
+
+    /// The feed shown (or the one taking over) shows its pictures by time: the screen's
+    /// refreshes are wanted.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn commands_by_time(&self) -> bool {
+        self.cmd.as_ref().is_some_and(|ch| {
+            [&ch.shown, &ch.next]
+                .into_iter()
+                .flatten()
+                .any(|r| r.by_time)
+        })
+    }
+
+    /// When to draw next for pictures by time while the screen's refreshes aren't known:
+    /// the earliest moment waiting (each drawn at its moment, as before). `None`: no such
+    /// wait (the refreshes wake the loop, or nothing is waiting).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn commands_due_at(&self) -> Option<Instant> {
+        let c = self.paced.as_ref()?;
+        let rx = self.cmd.as_ref()?.shown.as_ref().filter(|r| r.by_time)?;
+        let first = rx.latest.first_moment()?;
+        matches!(c.target(Instant::now()), Target::Now(_)).then_some(first)
+    }
+
     /// Four times a second: the state, the fallback on the screen or off it, the
-    /// identify overlay's end, the status to the service.
+    /// identify overlay's end, a thumbnail back from the GPU, the status to the service.
     pub(crate) fn commands_tick(&mut self) {
+        if let (Some(ch), Some(r)) = (&mut self.cmd, &self.renderer)
+            && let Some(t) = &ch.thumb
+            && let Some(got) = r.thumbnail_read(t)
+        {
+            say(&thumbnail_answer(t.id, got));
+            ch.thumb = None;
+        }
         let has_picture = self
             .renderer
             .as_ref()
@@ -551,8 +652,15 @@ impl App {
         let still = match showing {
             Showing::Logo => Some(PathBuf::from(&f.logo)).filter(|p| !p.as_os_str().is_empty()),
             Showing::Slideshow => {
-                if ch.slides.is_empty() {
+                // An empty folder listed again every [`EMPTY_SLIDES_EVERY`] (pictures put
+                // in it are seen then), not at every tick (bug run 2026-12).
+                if ch.slides.is_empty()
+                    && ch
+                        .slides_at
+                        .is_none_or(|t| now.duration_since(t) >= EMPTY_SLIDES_EVERY)
+                {
                     ch.slides = crate::still::slides(std::path::Path::new(&f.slideshow));
+                    ch.slides_at = Some(now);
                 }
                 let at = ch
                     .fallback_since
@@ -627,6 +735,22 @@ impl App {
         let seen = newest
             .map(|r| r.link.seen.lock_ok().clone())
             .unwrap_or_default();
+        let pictures = newest
+            .filter(|r| r.with.2.is_some())
+            .map(|r| crate::proto::PictureStats {
+                by_time: r.by_time,
+                refresh_ms: self
+                    .paced
+                    .as_ref()
+                    .and_then(|c| c.period(now))
+                    .map_or(0.0, |p| (p.as_secs_f64() * 1e6).round() / 1e3),
+                early: r.timing.early,
+                on_time: r.timing.on_time,
+                late: r.timing.late,
+                skipped: r.latest.skipped(),
+                mean_ms: (r.timing.mean_ms() * 10.0).round() / 10.0,
+                worst_ms: (r.timing.worst_ms * 10.0).round() / 10.0,
+            });
         let dt = now.duration_since(ch.rate_at.0).as_secs_f64();
         if dt >= 1.0 {
             let bytes = st.as_ref().map_or(0, |s| s.video_bytes + s.audio_bytes);
@@ -700,6 +824,16 @@ impl App {
                         delay_ms: y.delay_ms,
                         late: y.late as u64,
                     }),
+                sound: seen.sound.as_ref().map(|l| crate::proto::SoundStats {
+                    by_time: l.by_time,
+                    latency_ms: l.target_ms,
+                    late_ms: (l.late_ms * 10.0).round() / 10.0,
+                    lock: l.lock_state().json(),
+                    cost: l.cost.json(),
+                }),
+                // A wall's pictures: by time or as they come, and how they met their
+                // moments (§D.8.7).
+                pictures,
             },
         };
         // Said again when what matters changes (not the figures), or each second.

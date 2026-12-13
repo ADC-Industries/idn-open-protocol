@@ -27,7 +27,7 @@ clean-room, from public documentation and black-box testing, without vendor code
 
   See [docs/INTEGRATION.md](docs/INTEGRATION.md) for the guide, and
   [CHANGELOG.md](CHANGELOG.md) for versioning and what to depend on — pin the tagged
-  release **`v0.4.10-Beta51`** (a pre-release; 0.4 is the baseline of the one IDN Node
+  release **`v0.4.26-Beta61-PraisingPanda`** (a pre-release; 0.4 is the baseline of the one IDN Node
   and Site Manager), not `main`. For the API reference, run
   `scripts/build-docs.sh` and open `docs/api/index.html` (static HTML, works offline);
   if you depend on the crate, `cargo doc -p idn-open-protocol` from your own workspace
@@ -71,7 +71,14 @@ One Cargo workspace:
 | `installer/` | No installers: the Linux build of the release zip (`installer/linux/build`), sample units and rules (`installer/linux`), the Site Manager's two container images (`installer/docker`) |
 
 The library keeps what every program needs, including how a program talks to its Node
-(`idn_open_protocol::node`) and the Node's settings; the Node service itself is in
+(`idn_open_protocol::node`). Beside it, each a crate of its own
+since 2026-12-09 (before: modules of the library): `idn-web` (the small web server,
+sessions, site tokens; was `idn_open_protocol::web`), `idn-library` (the site's media
+library; was `::library`), `idn-doctor` (the setup checker; was `::doctor`),
+`idn-authority` (the site authority; was `::trust::Authority` and its types),
+`idn-node-support` (the Node's bridge and service settings and the session agent; was
+`::node::bridges` and `::node::session`) and
+`idn-release-file` (release files; still also `idn_open_protocol::release`); the Node service itself is in
 `idn-node`, the Site Manager in `idn-site-manager`.
 
 ## Building from source

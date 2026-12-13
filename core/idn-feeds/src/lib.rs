@@ -53,7 +53,7 @@ impl Format {
 
 /// The rules for an address: its redirect limit and which addresses it may connect to
 /// ([`ReadOptions::web`]).
-pub use idn_open_protocol::web::httpc::{Policy, not_this_machine, public_only};
+pub use idn_web::httpc::{Policy, not_this_machine, public_only};
 
 /// How [`read_table_with`] reads a source.
 #[derive(Clone, Debug)]
@@ -109,7 +109,7 @@ pub fn read_table_with(
 ) -> std::io::Result<(Vec<Row>, Vec<String>)> {
     let at = sheets_csv(from).unwrap_or_else(|| from.to_owned());
     let body = if at.starts_with("http://") || at.starts_with("https://") {
-        idn_open_protocol::web::httpc::get_with(&at, Duration::from_secs(10), &options.web)?
+        idn_web::httpc::get_with(&at, Duration::from_secs(10), &options.web)?
     } else if !options.files {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
@@ -291,6 +291,22 @@ fn delimited(text: &str, sep: char) -> (Vec<Row>, Vec<String>) {
             } else {
                 h.chars().take(64).collect()
             }
+        })
+        .collect();
+    // Each name once, a later repeat named "Name 2", "Name 3", …: a row is a map by name,
+    // and a repeated one (two long names cut alike, a colN in the header) took the other's
+    // value (bug run 2026-12).
+    let mut seen = std::collections::BTreeSet::new();
+    let names: Vec<String> = names
+        .into_iter()
+        .map(|n| {
+            let mut name = n.clone();
+            let mut k = 2;
+            while !seen.insert(name.clone()) {
+                name = format!("{n} {k}");
+                k += 1;
+            }
+            name
         })
         .collect();
     let rows = it
@@ -595,6 +611,19 @@ mod tests {
         assert_eq!(columns, ["Team", "Score"]);
         let m = idn_open_protocol::text::DataMessage::rows_in_order(rows, &columns);
         assert_eq!(m.columns, ["Team", "Score"]);
+    }
+
+    /// A repeated header name keeps both columns' values (the second was lost).
+    #[test]
+    fn repeated_header_names_keep_every_column() {
+        let (rows, columns) =
+            parse_table("Name,Name,col4,\nAnn,Bob,x,y\n", Format::Csv, "x.csv").unwrap();
+        // (The fourth, unnamed, is col4 too.)
+        assert_eq!(columns, ["Name", "Name 2", "col4", "col4 2"]);
+        assert_eq!(rows[0]["Name"], "Ann");
+        assert_eq!(rows[0]["Name 2"], "Bob");
+        assert_eq!(rows[0]["col4"], "x");
+        assert_eq!(rows[0]["col4 2"], "y");
     }
 
     #[test]

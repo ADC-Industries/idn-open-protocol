@@ -19,7 +19,7 @@ const USAGE: &str = "usage: idn channel --server HOST[:PORT] --trust-dir DIR [--
      \x20                 [--to FINGERPRINT-PREFIX|NAME] [--send KIND TEXT]... [--request KIND TEXT]...\n\
      \x20                 [--fetch ID OUT-PATH]... [--push ID PATH]... [--devices] [--site] [--keep-going]\n\
      Serves until --seconds (default 30) run out; actions go to the --to device, in the order given.\n\
-     A failed send, request or push ends the run; with --keep-going it is printed and the next runs.\n\
+     A failed send, request, fetch or push ends the run; with --keep-going it is printed and the next runs.\n\
      A request's line ends with the transport of the connections to the device (quic or tcp).\n\
      Requests answered: test.echo (payload back), test.sleep (5 s, then ok), idn.status (built in).";
 
@@ -260,12 +260,11 @@ pub fn main() -> io::Result<()> {
         std::thread::sleep(Duration::from_secs(2));
         for d in ch.devices() {
             println!(
-                "device: {} {} {} {}{}",
+                "device: {} {} {} {}",
                 d.fingerprint,
                 d.name,
                 d.kind,
-                d.address,
-                if d.admin { " admin" } else { "" }
+                d.address
             );
         }
     }
@@ -326,10 +325,16 @@ pub fn main() -> io::Result<()> {
                         t0.elapsed().as_secs_f64(),
                         info.size as f64 / 1e6 / t0.elapsed().as_secs_f64().max(1e-9)
                     ),
-                    Err(e) => println!(
-                        "-> fetch {id} failed after {:.1} s: {e} (run again with the same OUT-PATH to resume)",
-                        t0.elapsed().as_secs_f64()
-                    ),
+                    Err(e) => {
+                        println!(
+                            "-> fetch {id} failed after {:.1} s: {e} (run again with the same OUT-PATH to resume)",
+                            t0.elapsed().as_secs_f64()
+                        );
+                        // Like a failed send: the exit code tells a script (bug run 2026-12).
+                        if !keep_going {
+                            return Err(e);
+                        }
+                    }
                 }
             }
             Action::Push(id, path) => match ch.push(fp, id, path, t) {

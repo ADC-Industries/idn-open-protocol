@@ -9,7 +9,6 @@ use super::proto;
 use idn_common::hex::{hex, unhex};
 use sha2::{Digest, Sha256};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
-use std::io;
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -60,7 +59,7 @@ pub const JOIN_MODE_KEY: &str = "join.mode";
 pub const MAX_CODES: usize = 4;
 
 /// The file the authority keeps its codes in, beside its keys (mode 0600).
-pub(crate) const CODES_FILE: &str = "join_codes.tsv";
+pub const CODES_FILE: &str = "join_codes.tsv";
 
 /// A code just issued (`POST /api/v1/join_code`): shown to the operator once, then only
 /// its expiry and tries are listed.
@@ -89,7 +88,7 @@ pub struct JoinCodeInfo {
 
 /// What happened to a code, for the authority's events.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Burned {
+pub enum Burned {
     /// Its tries ran out.
     Tries(u64),
     /// A newer code took its place ([`MAX_CODES`]).
@@ -118,7 +117,7 @@ impl Code {
 
 /// The authority's codes and the failed tries by address.
 #[derive(Debug, Default)]
-pub(crate) struct Codes {
+pub struct Codes {
     list: Vec<Code>,
     next_id: u64,
     /// Failed tries by address.
@@ -127,8 +126,13 @@ pub(crate) struct Codes {
 
 impl Codes {
     /// The codes kept in `dir` (none if the file is missing or unreadable lines).
-    pub(crate) fn load(dir: &Path) -> Self {
-        let text = std::fs::read_to_string(dir.join(CODES_FILE)).unwrap_or_default();
+    pub fn load(dir: &Path) -> Self {
+        Self::from_text(&std::fs::read_to_string(dir.join(CODES_FILE)).unwrap_or_default())
+    }
+
+    /// The codes of a text as [`text`](Self::text) makes it (lines that can't be read
+    /// passed over).
+    pub fn from_text(text: &str) -> Self {
         let list: Vec<Code> = text
             .lines()
             .filter_map(|l| {
@@ -156,10 +160,10 @@ impl Codes {
         }
     }
 
-    /// Keeps the codes in `dir` (readable by this account only).
-    pub(crate) fn save(&self, dir: &Path) -> io::Result<()> {
-        let t: String = self
-            .list
+    /// The codes as their file ([`CODES_FILE`]) keeps them, one line each; the authority
+    /// writes it, readable by this account only.
+    pub fn text(&self) -> String {
+        self.list
             .iter()
             .map(|c| {
                 format!(
@@ -172,12 +176,11 @@ impl Codes {
                     c.issuer.replace(['\t', '\n', '\r'], " ")
                 )
             })
-            .collect();
-        super::pki::write_private(&dir.join(CODES_FILE), t.as_bytes())
+            .collect()
     }
 
     /// Drops the codes expired at `now`; whether any was.
-    pub(crate) fn prune(&mut self, now: u64) -> bool {
+    pub fn prune(&mut self, now: u64) -> bool {
         let n = self.list.len();
         self.list.retain(|c| c.live(now));
         n != self.list.len()
@@ -185,7 +188,7 @@ impl Codes {
 
     /// A new code from `issuer`, good until `now` + [`CODE_LIFE`]. Past [`MAX_CODES`] the
     /// oldest is burned.
-    pub(crate) fn issue(&mut self, issuer: &str, now: u64) -> (IssuedCode, Option<Burned>) {
+    pub fn issue(&mut self, issuer: &str, now: u64) -> (IssuedCode, Option<Burned>) {
         self.prune(now);
         let replaced = (self.list.len() >= MAX_CODES).then(|| {
             let old = self.list.remove(0);
@@ -214,14 +217,14 @@ impl Codes {
     }
 
     /// Removes the code `id`; whether it was there.
-    pub(crate) fn cancel(&mut self, id: u64) -> bool {
+    pub fn cancel(&mut self, id: u64) -> bool {
         let n = self.list.len();
         self.list.retain(|c| c.id != id);
         n != self.list.len()
     }
 
     /// The codes waiting, oldest first.
-    pub(crate) fn info(&self, now: u64) -> Vec<JoinCodeInfo> {
+    pub fn info(&self, now: u64) -> Vec<JoinCodeInfo> {
         self.list
             .iter()
             .filter(|c| c.live(now))
@@ -236,7 +239,7 @@ impl Codes {
 
     /// The codes an exchange starting now runs against, each with one try taken: (id,
     /// code). Empty: no code waits.
-    pub(crate) fn take_tries(&mut self, now: u64) -> Vec<(u64, String)> {
+    pub fn take_tries(&mut self, now: u64) -> Vec<(u64, String)> {
         self.list
             .iter_mut()
             .filter(|c| c.live(now))
@@ -251,7 +254,7 @@ impl Codes {
     /// against get their try back. Whether `used` was still there: two exchanges may run
     /// against the same code at once (or it was cancelled meanwhile), and only the one
     /// that takes it away may enrol.
-    pub(crate) fn matched(&mut self, used: u64, others: &[u64]) -> bool {
+    pub fn matched(&mut self, used: u64, others: &[u64]) -> bool {
         let n = self.list.len();
         self.list.retain(|c| c.id != used);
         for c in self.list.iter_mut().filter(|c| others.contains(&c.id)) {
@@ -262,7 +265,7 @@ impl Codes {
 
     /// The exchange over `ids` failed: their tries stay taken. Returns the most tries any
     /// of them has left, and those burned (none left).
-    pub(crate) fn failed(&mut self, ids: &[u64]) -> (u32, Vec<Burned>) {
+    pub fn failed(&mut self, ids: &[u64]) -> (u32, Vec<Burned>) {
         let left = self
             .list
             .iter()
@@ -281,12 +284,12 @@ impl Codes {
     }
 
     /// Seconds until `addr` may try a code again, if it is refused now.
-    pub(crate) fn limited(&mut self, addr: Option<IpAddr>, now: u64) -> Option<u64> {
+    pub fn limited(&mut self, addr: Option<IpAddr>, now: u64) -> Option<u64> {
         self.fails.limited(addr, now)
     }
 
     /// A failed try from `addr`.
-    pub(crate) fn note_fail(&mut self, addr: Option<IpAddr>, now: u64) {
+    pub fn note_fail(&mut self, addr: Option<IpAddr>, now: u64) {
         self.fails.note(addr, now);
     }
 }
@@ -373,7 +376,7 @@ fn start(
 /// big-endian length and its bytes)`, over the device's and the CA's SPKI, the join's
 /// `name` and `kind` as sent, both nonces and both SPAKE2 messages.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn transcript(
+pub fn transcript(
     device_spki: &[u8],
     ca_spki: &[u8],
     name: &str,
@@ -402,7 +405,7 @@ pub(crate) fn transcript(
 
 /// The two confirmations from SPAKE2's key `k` and the transcript `t`:
 /// `HMAC-SHA256(k, "authority" || t)` and `HMAC-SHA256(k, "device" || t)`.
-pub(crate) fn confirmations(k: &[u8], t: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+pub fn confirmations(k: &[u8], t: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, k);
     let mac = |who: &[u8]| -> [u8; 32] {
         let mut c = ring::hmac::Context::with_key(&key);
@@ -418,15 +421,15 @@ pub(crate) fn confirmations(k: &[u8], t: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
 
 /// The device's side: its SPAKE2 message `X` and nonce `Nd`, and what it needs to check
 /// the authority's runs.
-pub(crate) struct DeviceSide {
+pub struct DeviceSide {
     seed: [u8; 32],
     code: String,
-    pub(crate) x: Vec<u8>,
-    pub(crate) nd: [u8; 32],
+    pub x: Vec<u8>,
+    pub nd: [u8; 32],
 }
 
 impl DeviceSide {
-    pub(crate) fn new(code: &str, device_spki: &[u8], ca_spki: &[u8]) -> Self {
+    pub fn new(code: &str, device_spki: &[u8], ca_spki: &[u8]) -> Self {
         let seed = crate::random::secure_random::<32>();
         let (_, x) = start(true, code, device_spki, ca_spki, seed);
         DeviceSide {
@@ -440,7 +443,7 @@ impl DeviceSide {
     /// The authority's runs `(Y, its confirmation)` with its nonce `na`: the device's
     /// confirmation for the run that proves the code (and so the CA), if one does. Every
     /// run is checked, so the time doesn't tell which.
-    pub(crate) fn check(
+    pub fn check(
         &self,
         device_spki: &[u8],
         ca_spki: &[u8],
@@ -466,7 +469,7 @@ impl DeviceSide {
 /// One run of the authority's side for one code: its `Y`, its confirmation, and the
 /// device's confirmation it expects. `None`: the device's `X` is malformed.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn authority_run(
+pub fn authority_run(
     code: &str,
     device_spki: &[u8],
     ca_spki: &[u8],

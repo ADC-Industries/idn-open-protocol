@@ -42,10 +42,7 @@ impl IdnSink {
     ) -> Result<(), SendError> {
         let mut f = VideoFrame::rgba(w, h, rgba, AlphaMode::Premultiplied);
         f.timestamp = Some(timestamp_100ns);
-        f.audio = audio.map(|(sample_rate, channels)| AudioBlock {
-            sample_rate,
-            channels,
-        });
+        f.audio = audio.map(|(sample_rate, channels)| AudioBlock::new(sample_rate, channels));
         self.out.send(f)
     }
 }
@@ -101,21 +98,20 @@ fn run_source(name: &str) -> std::io::Result<()> {
 /// §5 of the guide: site trust with approve/deny/revoke (not run by `main`).
 #[allow(dead_code)]
 fn site_trust(dir: &str, passphrase: &str) -> std::io::Result<()> {
-    use idn_open_protocol::discovery::DiscoveryServer;
+    use idn_authority::{Authority, AuthorityConfig, AuthorityEvent};
     use idn_open_protocol::secure::SecureConfig;
     use idn_open_protocol::trust::{
-        Authority, AuthorityConfig, AuthorityEvent, DeviceRole, Enrollment, EnrollmentConfig,
-        TrustState, show_code,
+        DeviceRole, Enrollment, EnrollmentConfig, TrustState, show_code,
     };
     let authority = Authority::open(AuthorityConfig {
         state_dir: format!("{dir}/authority").into(),
         passphrase: Some(passphrase.into()),
     })?;
-    let _ds = DiscoveryServer::start(5959, Some(authority.clone()))?;
+    let _ds = authority.discovery_server(5959)?;
     authority.open_pairing(Duration::from_secs(120));
     if let Some(AuthorityEvent::JoinRequested(r)) = authority.recv(Duration::from_secs(1)) {
         println!("{} wants to join, code {}", r.name, show_code(&r.code));
-        authority.approve(r.id)?;
+        authority.approve(r.id, None)?;
     }
     for d in authority.devices() {
         if d.name.contains("old laptop") {
@@ -128,7 +124,6 @@ fn site_trust(dir: &str, passphrase: &str) -> std::io::Result<()> {
         name: "BOOTH-PC (Presentation)".into(),
         role: DeviceRole::App,
         passphrase: Some(passphrase.into()),
-        admin_code: None,
     })?;
     if let Some(TrustState::Pending { code }) = me.recv(Duration::from_secs(1)) {
         println!("show this code: {}", show_code(&code));

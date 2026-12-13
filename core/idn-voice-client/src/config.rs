@@ -5,6 +5,7 @@
 //! with the credential; so do the Site Manager's `GET /api/v1/voice` answer's (`https`,
 //! `cert_sha256`, `link` as an object), with a site token as the credential.
 
+use idn_voice_audio::hello as H;
 use serde_json::Value;
 
 /// How the client reaches the server.
@@ -95,6 +96,20 @@ pub struct Config {
     /// How much of a talk is kept while the link is down, seconds (0–300): sent when it
     /// comes back. Past it the oldest goes.
     pub hold_mic_s: u64,
+    /// How long a command (a call, an answer, a hang-up, any other but a message, an SOS,
+    /// a join or a leave) may wait to be sent, seconds (1–3,600; 30): one that waited
+    /// longer (the link down) is dropped when it would go, not sent late, and an
+    /// [`Event::Error`](crate::Event::Error) with its `t` as `what` says so. Joins and
+    /// leaves are never dropped (the session puts the channels right after a reconnect).
+    pub hold_cmd_s: u64,
+    /// The same for a text message, seconds (1–86,400; 600).
+    pub hold_message_s: u64,
+    /// The same for an SOS, seconds (1–86,400; 3,600; at least `hold_cmd_s` and
+    /// `hold_message_s`: an SOS never goes before the others).
+    pub hold_sos_s: u64,
+    /// Commands waiting kept at most (1–10,000; 100; joins and leaves not counted): past
+    /// it the oldest goes, an SOS only when no other is left, told as for `hold_cmd_s`.
+    pub hold_cmds: u64,
     /// The loss the microphone's Opus plans its in-band FEC for, % (0–50; 0: no FEC).
     /// Each packet then carries a coarse copy of the one before, so a frame the server
     /// dropped is rebuilt from the next. Opus adds it only from about 10 % on, out of
@@ -125,12 +140,16 @@ impl Config {
             app: String::new(),
             app_version: String::new(),
             transport: TransportChoice::Auto,
-            link_connect_ms: 3_000,
-            link_retry_s: 60,
-            link_keepalive_ms: 5_000,
+            link_connect_ms: H::LINK_CONNECT_MS.default as u64,
+            link_retry_s: H::LINK_RETRY_S.default as u64,
+            link_keepalive_ms: H::LINK_KEEPALIVE_MS.default as u64,
             ws_connect_ms: 10_000,
             retry_overlap_ms: 3_000,
             hold_mic_s: 30,
+            hold_cmd_s: 30,
+            hold_message_s: 600,
+            hold_sos_s: 3_600,
+            hold_cmds: 100,
             fec_loss_pct: 10,
             listen: true,
             allow_plain: false,
@@ -164,7 +183,8 @@ impl Config {
     ///  "app": "Fleet Driver", "version": "2.4.0",
     ///  "transport": "auto", "link_connect_ms": 3000, "link_retry_s": 60,
     ///  "link_keepalive_ms": 5000, "ws_connect_ms": 10000, "retry_overlap_ms": 3000,
-    ///  "hold_mic_s": 30, "fec_loss_pct": 10, "listen": true, "allow_plain": false}
+    ///  "hold_mic_s": 30, "hold_cmd_s": 30, "hold_message_s": 600, "hold_sos_s": 3600,
+    ///  "hold_cmds": 100, "fec_loss_pct": 10, "listen": true, "allow_plain": false}
     /// ```
     ///
     /// `urls` may be the enrolment's base addresses (`https://…/voice`) or WebSocket ones
@@ -254,6 +274,10 @@ impl Config {
         c.ws_connect_ms = num("ws_connect_ms", c.ws_connect_ms)?;
         c.retry_overlap_ms = num("retry_overlap_ms", c.retry_overlap_ms)?;
         c.hold_mic_s = num("hold_mic_s", c.hold_mic_s)?;
+        c.hold_cmd_s = num("hold_cmd_s", c.hold_cmd_s)?;
+        c.hold_message_s = num("hold_message_s", c.hold_message_s)?;
+        c.hold_sos_s = num("hold_sos_s", c.hold_sos_s)?;
+        c.hold_cmds = num("hold_cmds", c.hold_cmds)?;
         c.fec_loss_pct = num("fec_loss_pct", c.fec_loss_pct as u64)?.min(255) as u8;
         c.listen = match &v["listen"] {
             Value::Null => true,
@@ -315,14 +339,26 @@ impl Config {
             }
             _ => {}
         }
-        range("link_connect_ms", self.link_connect_ms, 100, 60_000)?;
-        range("link_retry_s", self.link_retry_s, 1, 3_600)?;
-        range("link_keepalive_ms", self.link_keepalive_ms, 500, 60_000)?;
+        // The ranges the server checks the same settings against (`hello.link`).
+        for (h, v) in [
+            (H::LINK_CONNECT_MS, self.link_connect_ms),
+            (H::LINK_RETRY_S, self.link_retry_s),
+            (H::LINK_KEEPALIVE_MS, self.link_keepalive_ms),
+        ] {
+            range(h.name, v, h.min.into(), h.max.into())?;
+        }
         range("ws_connect_ms", self.ws_connect_ms, 1_000, 120_000)?;
         if self.retry_overlap_ms != 0 {
             range("retry_overlap_ms", self.retry_overlap_ms, 500, 60_000)?;
         }
         range("hold_mic_s", self.hold_mic_s, 0, 300)?;
+        range("hold_cmd_s", self.hold_cmd_s, 1, 3_600)?;
+        range("hold_message_s", self.hold_message_s, 1, 86_400)?;
+        range("hold_sos_s", self.hold_sos_s, 1, 86_400)?;
+        if self.hold_sos_s < self.hold_cmd_s.max(self.hold_message_s) {
+            return Err("hold_sos_s: at least hold_cmd_s and hold_message_s".into());
+        }
+        range("hold_cmds", self.hold_cmds, 1, 10_000)?;
         range("fec_loss_pct", self.fec_loss_pct as u64, 0, 50)?;
         Ok(())
     }
@@ -512,7 +548,32 @@ mod tests {
             (3000, 60, 5000)
         );
         assert_eq!(c.hold_mic_s, 30);
+        assert_eq!(
+            (c.hold_cmd_s, c.hold_message_s, c.hold_sos_s, c.hold_cmds),
+            (30, 600, 3600, 100)
+        );
         assert_eq!(c.fec_loss_pct, 10);
+    }
+
+    #[test]
+    fn the_command_limits_are_read_and_checked() {
+        let c = Config::from_json(
+            r#"{"credential": "c", "urls": ["https://h"], "hold_cmd_s": 10,
+                "hold_message_s": 60, "hold_sos_s": 60, "hold_cmds": 5}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (c.hold_cmd_s, c.hold_message_s, c.hold_sos_s, c.hold_cmds),
+            (10, 60, 60, 5)
+        );
+        let bad = |j: &str| Config::from_json(j).unwrap_err();
+        assert!(bad(r#"{"credential": "c", "urls": ["https://h"], "hold_cmd_s": 0}"#)
+            .contains("hold_cmd_s"));
+        assert!(bad(r#"{"credential": "c", "urls": ["https://h"], "hold_cmds": 0}"#)
+            .contains("hold_cmds"));
+        // An SOS never waits less than the other commands.
+        assert!(bad(r#"{"credential": "c", "urls": ["https://h"], "hold_sos_s": 60}"#)
+            .contains("hold_sos_s"));
     }
 
     #[test]

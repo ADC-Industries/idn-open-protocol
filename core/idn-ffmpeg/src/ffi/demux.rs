@@ -87,16 +87,48 @@ pub struct Demuxer {
     pub bit_rate: i64,
     /// A file's path, to read it again from the start ([`Demuxer::rewind`]).
     path: Option<String>,
-    /// Set, it interrupts whatever FFmpeg waits on (kept alive with the context, which
-    /// points at it).
-    _stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Its stop flag and read deadline: they interrupt whatever FFmpeg waits on (kept
+    /// alive with the context, which points at it).
+    interrupt: Option<std::sync::Arc<Interrupt>>,
+    /// How long one read may wait for data ([`Demuxer::set_read_timeout`]).
+    read_timeout: Option<std::time::Duration>,
 }
 
+/// What interrupts FFmpeg's waits on a network stream: `stop`, or a read that waited past
+/// its deadline.
+struct Interrupt {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    epoch: std::time::Instant,
+    /// When the read under way gives up: ms after `epoch` (0: no deadline).
+    deadline_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Interrupt {
+    fn late(&self) -> bool {
+        match self.deadline_ms.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => false,
+            d => self.epoch.elapsed().as_millis() as u64 >= d,
+        }
+    }
+}
+
+/// A listener's round ended with no caller's open finished ([`Demuxer::listen_until`]).
+#[derive(Debug)]
+struct NoCaller;
+
+impl std::fmt::Display for NoCaller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("nobody called")
+    }
+}
+
+impl std::error::Error for NoCaller {}
+
 unsafe extern "C" fn demux_interrupt(opaque: *mut std::ffi::c_void) -> c_int {
-    // SAFETY: `opaque` is the AtomicBool in the Demuxer's `_stop`, alive as long as the
+    // SAFETY: `opaque` is the Interrupt in the Demuxer's `interrupt`, alive as long as the
     // context that calls this.
-    let stop = unsafe { &*(opaque as *const std::sync::atomic::AtomicBool) };
-    c_int::from(stop.load(std::sync::atomic::Ordering::Relaxed))
+    let i = unsafe { &*(opaque as *const Interrupt) };
+    c_int::from(i.stop.load(std::sync::atomic::Ordering::Relaxed) || i.late())
 }
 
 // SAFETY: the format context and packet are its own, used through &mut self; the stop
@@ -112,7 +144,7 @@ impl Drop for Demuxer {
 
 impl Demuxer {
     pub fn open(path: &str) -> io::Result<Self> {
-        let mut d = Demuxer::open_with(path, ptr::null(), &[], None)?;
+        let mut d = Demuxer::open_with(path, ptr::null(), &[], None, None, None)?;
         d.path = Some(path.to_owned());
         Ok(d)
     }
@@ -133,13 +165,41 @@ impl Demuxer {
 
     /// A network stream (`srt://`, `rist://`, `rtsp://`, …) with FFmpeg's options for it,
     /// which `stop` interrupts: opening, and every read after (a listener nobody calls, a pull that stalled: they waited for ever, and the
-    /// thread was left behind holding its source and port).
+    /// thread was left behind holding its source and port). Once it is open, reading what
+    /// it holds (its streams) gives up after `probe_timeout` (`None`: as long as it takes).
     pub fn open_url_until(
         url: &str,
         options: &[(&str, &str)],
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        probe_timeout: Option<std::time::Duration>,
     ) -> io::Result<Self> {
-        Demuxer::open_with(url, ptr::null(), options, Some(stop))
+        Demuxer::open_with(url, ptr::null(), options, Some(stop), None, probe_timeout)
+    }
+
+    /// As [`Demuxer::open_url_until`], for a listener (an RTMP server) that waits for its
+    /// caller one `round` at a time: `None` when no caller's open finished within it, to
+    /// listen again. A caller that connected and said nothing (or stopped mid-handshake)
+    /// held the listener for good (bug run 2026-12); one whose open finished is not
+    /// limited by the round.
+    pub fn listen_until(
+        url: &str,
+        options: &[(&str, &str)],
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        round: std::time::Duration,
+        probe_timeout: Option<std::time::Duration>,
+    ) -> io::Result<Option<Self>> {
+        match Demuxer::open_with(
+            url,
+            ptr::null(),
+            options,
+            Some(stop),
+            Some(round),
+            probe_timeout,
+        ) {
+            Ok(d) => Ok(Some(d)),
+            Err(e) if e.get_ref().is_some_and(|e| e.is::<NoCaller>()) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// A capture device (roadmap R.19): FFmpeg's input `format` (`x11grab`, `v4l2`,
@@ -155,7 +215,7 @@ impl Demuxer {
                 "this FFmpeg has no {format:?} capture"
             )));
         }
-        Demuxer::open_with(url, fmt, options, None)
+        Demuxer::open_with(url, fmt, options, None, None, None)
     }
 
     fn open_with(
@@ -163,10 +223,27 @@ impl Demuxer {
         fmt: *const ff::AVInputFormat,
         options: &[(&str, &str)],
         stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        open_timeout: Option<std::time::Duration>,
+        probe_timeout: Option<std::time::Duration>,
     ) -> io::Result<Self> {
         let p = CString::new(path).map_err(io::Error::other)?;
+        // The options first: a NUL in one returns before anything is allocated.
+        let opts = options
+            .iter()
+            .map(|(k, v)| -> Result<(CString, CString), std::ffi::NulError> {
+                Ok((CString::new(*k)?, CString::new(*v)?))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io::Error::other)?;
         let mut ic = ptr::null_mut();
-        if let Some(s) = &stop {
+        let interrupt = stop.map(|stop| {
+            std::sync::Arc::new(Interrupt {
+                stop,
+                epoch: std::time::Instant::now(),
+                deadline_ms: Default::default(),
+            })
+        });
+        if let Some(s) = &interrupt {
             // Made first, so the interruption is there while opening (on a failed open
             // avformat_open_input frees it).
             // SAFETY: a plain allocation, checked for null.
@@ -184,20 +261,34 @@ impl Demuxer {
             }
         }
         let mut dict: *mut ff::AVDictionary = ptr::null_mut();
-        for (k, v) in options {
-            let (k, v) = (
-                CString::new(*k).map_err(io::Error::other)?,
-                CString::new(*v).map_err(io::Error::other)?,
-            );
+        for (k, v) in &opts {
             // SAFETY: NUL-terminated strings, copied into the dictionary.
             unsafe { ff::av_dict_set(&mut dict, k.as_ptr(), v.as_ptr(), 0) };
         }
+        // A listener's round: opening gives up when no caller finished it in time.
+        let opening = match (&interrupt, open_timeout) {
+            (Some(i), Some(t)) => {
+                let at = (i.epoch.elapsed() + t).as_millis().max(1) as u64;
+                i.deadline_ms.store(at, std::sync::atomic::Ordering::Relaxed);
+                Some(i.clone())
+            }
+            _ => None,
+        };
         // SAFETY: `ic` is null or ours (FFmpeg frees it on failure); `fmt` is null or FFmpeg's;
         // the dictionary is ours.
         let r = unsafe { ff::avformat_open_input(&mut ic, p.as_ptr(), fmt, &mut dict) };
         // SAFETY: the dictionary of the call above, freed once.
         unsafe { ff::av_dict_free(&mut dict) };
-        check(r, &format!("opening {path}"))?;
+        if let Some(i) = opening {
+            let late = i.late();
+            i.deadline_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+            // (A stop is an error as before; an open that finished is kept, late or not.)
+            if r < 0 && late && !i.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, NoCaller));
+            }
+        }
+        // A stream's address may hold a login or a passphrase: hidden in the message.
+        check(r, &format!("opening {}", crate::mux::redact(path)))?;
         let mut d = Demuxer {
             ic,
             pkt: Packet::checked()?,
@@ -206,15 +297,36 @@ impl Demuxer {
             start_us: 0,
             bit_rate: 0,
             path: None,
-            _stop: stop,
+            interrupt,
+            read_timeout: None,
         };
+        // Reading what it holds waits on whoever sends it: limited, as reads are (a pusher
+        // gone quiet after connecting held an RTMP listener for good; bug run 2026-12).
+        let probing = match (&d.interrupt, probe_timeout) {
+            (Some(i), Some(t)) => {
+                let at = (i.epoch.elapsed() + t).as_millis().max(1) as u64;
+                i.deadline_ms.store(at, std::sync::atomic::Ordering::Relaxed);
+                Some((i.clone(), t))
+            }
+            _ => None,
+        };
+        // SAFETY: `ic` opened above.
+        let found = unsafe { ff::avformat_find_stream_info(ic, ptr::null_mut()) };
+        if let Some((i, t)) = probing {
+            let late = i.late();
+            i.deadline_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+            // (Cut short: what it found may be part of it; not taken.)
+            if late {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("nothing came for {} s while reading its streams", t.as_secs()),
+                ));
+            }
+        }
         // SAFETY: `ic` opened above; its `nb_streams` streams and their parameters are FFmpeg's,
         // read (and copied) while it is open.
         unsafe {
-            check(
-                ff::avformat_find_stream_info(ic, ptr::null_mut()),
-                "reading the file",
-            )?;
+            check(found, "reading the file")?;
             d.bit_rate = (*ic).bit_rate.max(0);
             let dur = (*ic).duration;
             d.duration_us = (dur > 0).then_some(dur);
@@ -269,12 +381,42 @@ impl Demuxer {
         Ok(d)
     }
 
+    /// A network stream's reads give up when nothing came for `t` (`None`: they wait as
+    /// long as it takes). Only for one opened with [`Demuxer::open_url_until`]; opening
+    /// (a listener waiting for its caller) is not limited by it.
+    pub fn set_read_timeout(&mut self, t: Option<std::time::Duration>) {
+        self.read_timeout = t;
+    }
+
     /// The next packet; `None` at the end.
     pub fn read(&mut self) -> io::Result<Option<ReadPacket>> {
+        // The read's deadline, for the interrupt callback; cleared after.
+        let armed = match (&self.interrupt, self.read_timeout) {
+            (Some(i), Some(t)) => {
+                let at = (i.epoch.elapsed() + t).as_millis().max(1) as u64;
+                i.deadline_ms.store(at, std::sync::atomic::Ordering::Relaxed);
+                Some(i)
+            }
+            _ => None,
+        };
+        // SAFETY: our open context and packet.
+        let r = unsafe { ff::av_read_frame(self.ic, self.pkt.0) };
+        if let Some(i) = armed {
+            let late = i.late();
+            i.deadline_ms.store(0, std::sync::atomic::Ordering::Relaxed);
+            if r < 0 && r != ff::AVERROR_EOF && late {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "nothing came for {} s",
+                        self.read_timeout.unwrap_or_default().as_secs()
+                    ),
+                ));
+            }
+        }
         // SAFETY: our open context and packet; the packet's data and side data are copied out
         // before it is unreferenced.
         unsafe {
-            let r = ff::av_read_frame(self.ic, self.pkt.0);
             if r == ff::AVERROR_EOF {
                 return Ok(None);
             }
@@ -322,5 +464,95 @@ impl Demuxer {
             "seeking",
         )
         .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stream that can't be opened: its login is not in the message (it goes into an
+    /// ingest's status and log). An option with a NUL in it is refused (before anything
+    /// is allocated).
+    #[test]
+    fn a_failed_open_hides_the_login() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let url = "rtsp://user:secret@127.0.0.1:9/cam?passphrase=hidden";
+        let Err(e) = Demuxer::open_url_until(url, &[], stop.clone(), None) else {
+            panic!("nothing listens at port 9")
+        };
+        let msg = e.to_string();
+        assert!(!msg.contains("secret") && !msg.contains("hidden"), "{msg}");
+        assert!(msg.contains("127.0.0.1:9"), "{msg}");
+        assert!(Demuxer::open_url_until(url, &[("a\0b", "1")], stop, None).is_err());
+    }
+
+    /// A sender that connects, starts and goes quiet while its streams are being read: the
+    /// open gives up after its probe timeout (it waited for ever, holding a listener; bug
+    /// run 2026-12).
+    #[test]
+    fn a_sender_quiet_while_probed_times_out() {
+        use std::io::Write as _;
+        use std::time::{Duration, Instant};
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let url = format!("tcp://127.0.0.1:{port}?listen=1");
+                let r = Demuxer::open_url_until(&url, &[], stop, Some(Duration::from_millis(500)));
+                let _ = tx.send(r.err().map(|e| e.kind()));
+            });
+        }
+        let start = Instant::now();
+        let mut s = loop {
+            match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                Ok(s) => break s,
+                Err(_) if start.elapsed() < Duration::from_secs(5) => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(e) => panic!("connecting: {e}"),
+            }
+        };
+        // An FLV start (enough to be known as FLV), one tag of a kind skipped, then quiet.
+        let size = 4096usize;
+        let mut b = b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00".to_vec();
+        b.push(0x0f);
+        b.extend_from_slice(&(size as u32).to_be_bytes()[1..]);
+        b.extend_from_slice(&[0; 7]);
+        b.resize(b.len() + size, 0);
+        b.extend_from_slice(&(size as u32 + 11).to_be_bytes());
+        s.write_all(&b).unwrap();
+        let got = rx.recv_timeout(Duration::from_secs(5));
+        // (Let go either way: a hanging open doesn't outlive the test.)
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(got, Ok(Some(io::ErrorKind::TimedOut)));
+        drop(s);
+    }
+
+    /// A listener nobody calls gives its round up (`None`: listen again; it waited for
+    /// ever, bug run 2026-12); a stop is still an error.
+    #[test]
+    fn a_listeners_round_ends_with_nobody() {
+        use std::time::{Duration, Instant};
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("tcp://127.0.0.1:{port}?listen=1");
+        let round = Duration::from_millis(300);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let t = Instant::now();
+        let r = Demuxer::listen_until(&url, &[], stop.clone(), round, None);
+        assert!(matches!(r, Ok(None)), "{:?}", r.as_ref().err());
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(Demuxer::listen_until(&url, &[], stop, round, None).is_err());
     }
 }

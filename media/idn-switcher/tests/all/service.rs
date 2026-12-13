@@ -2,9 +2,9 @@
 //! started in its own folder, driven by commands, its state and HTTP API answering, its
 //! setup kept in its folder.
 
-use idn_open_protocol::web::Request;
 use idn_switcher::SwitcherConfig;
 use idn_switcher::service::{Service, ServiceConfig};
+use idn_web::Request;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -35,19 +35,24 @@ fn a_switcher_service_embedded_in_this_process() {
     let st = svc.state();
     let inputs = st["inputs"].as_array().expect("inputs");
     assert!(inputs.iter().any(|i| i["label"] == "Blue"), "{inputs:?}");
-    // The same through the HTTP API.
-    let r = svc.handle(Request {
-        method: "GET".into(),
-        path: "/api/v1/state".into(),
-        query: String::new(),
-        headers: Default::default(),
-        body: Vec::new(),
-        peer: [127, 0, 0, 1].into(),
-        tls: false,
+    // The same through the HTTP API. (The version moves by itself, on the timers' seconds
+    // and as the setup is kept: the two looks are taken again if it moved between them.)
+    let same = (0..20).any(|_| {
+        let st = svc.state();
+        let r = svc.handle(Request {
+            method: "GET".into(),
+            path: "/api/v1/state".into(),
+            query: String::new(),
+            headers: Default::default(),
+            body: Vec::new(),
+            peer: [127, 0, 0, 1].into(),
+            tls: false,
+        });
+        assert_eq!(r.status, "200 OK");
+        let v: Value = serde_json::from_slice(&r.body).unwrap();
+        v["version"] == st["version"] && v["inputs"] == st["inputs"]
     });
-    assert_eq!(r.status, "200 OK");
-    let v: Value = serde_json::from_slice(&r.body).unwrap();
-    assert_eq!(v["version"], st["version"]);
+    assert!(same, "the HTTP API's state is not the service's");
     // Its setup kept in its folder.
     assert!(idn_common::testing::wait_until(
         Duration::from_secs(5),
@@ -57,11 +62,11 @@ fn a_switcher_service_embedded_in_this_process() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let handler: idn_open_protocol::web::Handler = {
+    let handler: idn_web::Handler = {
         let svc = svc.clone();
         std::sync::Arc::new(move |r| svc.handle(r))
     };
-    idn_open_protocol::web::serve(listener, None, handler, stop.clone()).unwrap();
+    idn_web::serve(listener, None, handler, stop.clone()).unwrap();
     let (mut ws, _) =
         tungstenite::connect(format!("ws://127.0.0.1:{port}/api/v1/events")).expect("it upgrades");
     let mut next = |want: &str| -> Value {
@@ -131,6 +136,7 @@ fn a_switcher_service_embedded_in_this_process() {
     title_data_only_from_its_folders(&svc, &dir);
     files_only_in_its_folders(&svc, &dir);
     undo_and_setups_after_whole_changes(&svc, &dir);
+    inputs_by_label(&svc);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     svc.close(Duration::from_secs(1));
     drop(svc);
@@ -158,7 +164,7 @@ fn a_switcher_service_embedded_in_this_process() {
             .unwrap()
             .iter()
             .find(|i| i["label"] == label)
-            .and_then(|i| i["audio_offset_ms"].as_u64())
+            .and_then(|i| i["delay"]["sound_ms"].as_i64())
     };
     assert!(
         idn_common::testing::wait_until(Duration::from_secs(5), || offset("Blue") == Some(200)),
@@ -314,7 +320,7 @@ fn setups_keep_the_program(svc: &std::sync::Arc<Service>, dir: &std::path::Path)
             .unwrap_or_else(|| panic!("no input {label}"))
     };
     let id = |label: &str| input(label)["id"].as_u64().unwrap();
-    let offset = |label: &str| input(label)["audio_offset_ms"].as_u64();
+    let offset = |label: &str| input(label)["delay"]["sound_ms"].as_i64();
     let cmd = |c: &str, v: Value| {
         svc.command(c, &v).unwrap_or_else(|e| panic!("{c}: {e}"));
     };
@@ -325,12 +331,12 @@ fn setups_keep_the_program(svc: &std::sync::Arc<Service>, dir: &std::path::Path)
             .unwrap_or(Value::Null)
     };
     // Kept by label as it changes.
-    cmd("audio_offset", json!({"id": id("Blue"), "ms": 120}));
-    cmd("audio_offset", json!({"id": id("Green"), "ms": 80}));
+    cmd("input_delay", json!({"id": id("Blue"), "sound_ms": 120}));
+    cmd("input_delay", json!({"id": id("Green"), "sound_ms": 80}));
     assert!(
         idn_common::testing::wait_until(Duration::from_secs(5), || {
             let f = offsets_file();
-            f["Blue"] == 120 && f["Green"] == 80
+            f["Blue"]["sound_ms"] == 120 && f["Green"]["sound_ms"] == 80
         }),
         "{}",
         offsets_file()
@@ -369,14 +375,17 @@ fn setups_keep_the_program(svc: &std::sync::Arc<Service>, dir: &std::path::Path)
         "Green"
     );
     assert!(saved["files"]["multiview.json"].is_object());
-    assert_eq!(saved["files"]["audio-offsets.json"]["Blue"], 120);
+    assert_eq!(
+        saved["files"]["audio-offsets.json"]["Blue"]["sound_ms"],
+        120
+    );
     // Everything changed, then the setup loaded: as it was saved, in the state at once.
     cmd("transition", json!({"kind": "mix", "duration": 1.0}));
     cmd("stinger", json!({"n": 2, "input": null}));
     let g = before["global_layers"][0]["id"].clone();
     cmd("global_layer_remove", json!({"id": g}));
-    cmd("audio_offset", json!({"id": id("Blue"), "ms": 0}));
-    cmd("audio_offset", json!({"id": id("Green"), "ms": 300}));
+    cmd("input_delay", json!({"id": id("Blue"), "sound_ms": 0}));
+    cmd("input_delay", json!({"id": id("Green"), "sound_ms": 300}));
     cmd("setup_load", json!({"name": "Live"}));
     let st = svc.state();
     let t = &st["transition"];
@@ -418,8 +427,8 @@ fn setups_keep_the_program(svc: &std::sync::Arc<Service>, dir: &std::path::Path)
         "transition",
         json!({"kind": "wipe-up", "soft": 0.15, "duration": 0.5}),
     );
-    cmd("audio_offset", json!({"id": id("Blue"), "ms": 200}));
-    cmd("audio_offset", json!({"id": id("Green"), "ms": 0}));
+    cmd("input_delay", json!({"id": id("Blue"), "sound_ms": 200}));
+    cmd("input_delay", json!({"id": id("Green"), "sound_ms": 0}));
     let before = svc.state();
     cmd("setup_load", json!({"name": "Old"}));
     let st = svc.state();
@@ -431,7 +440,7 @@ fn setups_keep_the_program(svc: &std::sync::Arc<Service>, dir: &std::path::Path)
     assert!(
         idn_common::testing::wait_until(Duration::from_secs(5), || {
             let f = offsets_file();
-            f["Blue"] == 200 && f.get("Green").is_none()
+            f["Blue"]["sound_ms"] == 200 && f.get("Green").is_none()
         }),
         "{}",
         offsets_file()
@@ -470,9 +479,8 @@ fn setups_keep_the_program(svc: &std::sync::Arc<Service>, dir: &std::path::Path)
 /// the last five; a setup's input that can't be made is kept, and the last setup's
 /// leftovers go with the next load. The setup as it was is loaded back at the end.
 fn undo_and_setups_after_whole_changes(svc: &std::sync::Arc<Service>, dir: &std::path::Path) {
-    let cmd = |c: &str, v: Value| -> Value {
-        svc.command(c, &v).unwrap_or_else(|e| panic!("{c}: {e}"))
-    };
+    let cmd =
+        |c: &str, v: Value| -> Value { svc.command(c, &v).unwrap_or_else(|e| panic!("{c}: {e}")) };
     let id_of = |label: &str| -> u64 {
         svc.state()["inputs"]
             .as_array()
@@ -498,7 +506,10 @@ fn undo_and_setups_after_whole_changes(svc: &std::sync::Arc<Service>, dir: &std:
     let layer = json!({"source": red, "rect": [0.0, 0.0, 1.0, 1.0]});
     cmd("scene_items", json!({"id": scene, "items": [layer]}));
     cmd("scene_items", json!({"id": scene, "items": [layer, layer]}));
-    cmd("stinger", json!({"n": 3, "input": red, "duration": 2.0, "cut": 0.8}));
+    cmd(
+        "stinger",
+        json!({"n": 3, "input": red, "duration": 2.0, "cut": 0.8}),
+    );
     cmd(
         "transition",
         json!({"kind": "luma", "pattern": red, "soft": 0.1, "duration": 1.0}),
@@ -508,11 +519,19 @@ fn undo_and_setups_after_whole_changes(svc: &std::sync::Arc<Service>, dir: &std:
     let new = id_of("Red");
     assert_ne!(Some(new), red.as_u64());
     let st = svc.state();
-    assert_eq!(st["stingers"][2]["input"].as_u64(), Some(new), "{}", st["stingers"]);
+    assert_eq!(
+        st["stingers"][2]["input"].as_u64(),
+        Some(new),
+        "{}",
+        st["stingers"]
+    );
     assert_eq!(st["transition"]["luma"]["pattern"].as_u64(), Some(new));
     let items = items_of("Red scene");
     assert_eq!(items.len(), 2);
-    assert!(items.iter().all(|it| it["source"].as_u64() == Some(new)), "{items:?}");
+    assert!(
+        items.iter().all(|it| it["source"].as_u64() == Some(new)),
+        "{items:?}"
+    );
     // The scene's edit before the removal, undone: its layer names the new id.
     cmd("undo", json!({}));
     let items = items_of("Red scene");
@@ -536,10 +555,16 @@ fn undo_and_setups_after_whole_changes(svc: &std::sync::Arc<Service>, dir: &std:
     let failing: Vec<Value> = (0..7)
         .map(|_| json!({"do": "switcher", "command": "no_such"}))
         .collect();
-    cmd("cue_add", json!({"cue": {"name": "Seven", "actions": failing}}));
+    cmd(
+        "cue_add",
+        json!({"cue": {"name": "Seven", "actions": failing}}),
+    );
     let r = cmd("cue_fire", json!({"n": 1}));
     assert_eq!(r["errors"].as_array().map(Vec::len), Some(7), "{r}");
-    let error = svc.state()["show"]["error"].as_str().unwrap_or("").to_owned();
+    let error = svc.state()["show"]["error"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
     assert_eq!(error.split(" · ").count(), 5, "{error}");
     // A setup's input that can't be made: kept in the saved inputs, its layer in the saved
     // scenes; gone with the next setup loaded.
@@ -557,14 +582,107 @@ fn undo_and_setups_after_whole_changes(svc: &std::sync::Arc<Service>, dir: &std:
         cmd("remove_input", json!({"id": id_of("Nudge")}));
     };
     nudge();
-    assert!(file("sources.json").contains("not_an_input"), "{}", file("sources.json"));
-    assert!(file("scenes.json").contains("\"Odd\""), "{}", file("scenes.json"));
+    assert!(
+        file("sources.json").contains("not_an_input"),
+        "{}",
+        file("sources.json")
+    );
+    assert!(
+        file("scenes.json").contains("\"Odd\""),
+        "{}",
+        file("scenes.json")
+    );
     cmd("setup_load", json!({"name": "Before wide run"}));
     nudge();
-    assert!(!file("sources.json").contains("not_an_input"), "{}", file("sources.json"));
-    assert!(!file("scenes.json").contains("\"Odd\""), "{}", file("scenes.json"));
+    assert!(
+        !file("sources.json").contains("not_an_input"),
+        "{}",
+        file("sources.json")
+    );
+    assert!(
+        !file("scenes.json").contains("\"Odd\""),
+        "{}",
+        file("scenes.json")
+    );
     let _ = std::fs::remove_file(dir.join("setups/Odd.json"));
     let _ = std::fs::remove_file(dir.join("setups/Before wide run.json"));
+}
+
+/// Inputs given by label (bug run 2026-12): a stinger's input set by label or as a cue
+/// sends it, one that names no input refused (the slot was emptied, answering ok); an
+/// edit by label undone as one by id (it left no step back, and undo undid an older edit).
+fn inputs_by_label(svc: &std::sync::Arc<Service>) {
+    let cmd =
+        |c: &str, v: Value| -> Value { svc.command(c, &v).unwrap_or_else(|e| panic!("{c}: {e}")) };
+    let stinger = || svc.state()["stingers"][3]["input"].as_u64();
+    let id = cmd("add_input", json!({"colour": "#ffff00", "label": "Yellow"}))["id"]
+        .as_u64()
+        .unwrap();
+    cmd(
+        "stinger",
+        json!({"n": 4, "input": "Yellow", "duration": 1.0}),
+    );
+    assert_eq!(stinger(), Some(id));
+    cmd("stinger", json!({"n": 4, "input": null}));
+    assert_eq!(stinger(), None);
+    // As a cue sends it: its label already the id.
+    cmd("stinger", json!({"n": 4, "id": id, "duration": 1.0}));
+    assert_eq!(stinger(), Some(id));
+    for bad in [json!("Nobody"), json!(true), json!(-1)] {
+        let r = svc.command("stinger", &json!({"n": 4, "input": bad}));
+        assert!(r.is_err(), "{bad}: {r:?}");
+    }
+    assert_eq!(stinger(), Some(id), "kept");
+    cmd("stinger", json!({"n": 4, "input": null}));
+    // Renamed by label: undone.
+    cmd("rename_input", json!({"id": "Yellow", "label": "Amber"}));
+    assert_eq!(svc.state()["undo"]["back"], "renaming Yellow");
+    cmd("undo", json!({}));
+    let st = svc.state();
+    let me = st["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"].as_u64() == Some(id));
+    assert_eq!(me.map(|i| &i["label"]), Some(&json!("Yellow")), "{st}");
+    // A cue's command that takes its input as `input`, by label: run (it failed with
+    // "input: a number"; bug run 2026-12).
+    let solo = json!({"do": "switcher", "command": "monitor_solo",
+        "body": {"input": "Yellow", "on": true}});
+    let n = cmd(
+        "cue_add",
+        json!({"cue": {"name": "Solo", "actions": [solo]}}),
+    )["n"]
+        .clone();
+    let r = cmd("cue_fire", json!({"n": n}));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert_eq!(svc.state()["monitor"]["solo"], json!([id]), "{r}");
+    cmd("monitor_solo", json!({"input": id, "on": false}));
+    cmd("cue_delete", json!({"n": n}));
+    // An id past 32 bits names no input, not this one cut down (bug run 2026-12).
+    let wide = id + (1u64 << 32);
+    for (c, v) in [
+        (
+            "add_input",
+            json!({"virtual": {"input": wide}, "label": "Wide"}),
+        ),
+        (
+            "add_input",
+            json!({"ptz": {"camera": wide, "preset": 1}, "label": "Wide"}),
+        ),
+        ("audio", json!({"source": {"input": wide}})),
+    ] {
+        let r = svc.command(c, &v);
+        assert!(r.is_err(), "{c} {v}: {r:?}");
+    }
+    // Captions with a bad layer: refused, and nothing changed (bug run 2026-12).
+    let on = svc.state()["captions"]["on"].clone();
+    for layer in [json!(99_999_999_999u64), json!(4_000_000)] {
+        let r = svc.command("captions", &json!({"on": on != true, "layer": layer}));
+        assert!(r.is_err(), "{layer}: {r:?}");
+        assert_eq!(svc.state()["captions"]["on"], on, "{layer}");
+    }
+    cmd("remove_input", json!({"id": id}));
 }
 
 /// What the deleted panel did on its own, now the API's (one Service a process: run from
@@ -921,19 +1039,21 @@ fn http(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &st
 fn tokens_and_the_audit(svc: &std::sync::Arc<Service>) {
     use idn_open_protocol::trust::pki::KeyFile;
     use idn_open_protocol::trust::token::{self, Claims, Scope};
-    use idn_open_protocol::web::{self, PasswordGate, SiteKeys, TokenCheck};
+    use idn_web::{self as web, PasswordGate, SiteKeys, TokenCheck};
     use std::sync::Arc;
     let key = KeyFile::generate().unwrap();
     let site = key.fingerprint()[..16].to_owned();
     let (public, s2) = (key.public, site.clone());
-    let check = TokenCheck::new("switcher", move || {
-        Some(SiteKeys {
-            ca_public: public,
-            site: s2.clone(),
-            machine: "this-machine".into(),
-            options: Default::default(),
+    let check = TokenCheck::builder("switcher")
+        .keys(move || {
+            Some(SiteKeys {
+                ca_public: public,
+                site: s2.clone(),
+                machine: "this-machine".into(),
+                options: Default::default(),
+            })
         })
-    });
+        .build();
     let gate = Arc::new(PasswordGate::tokens_only(
         check,
         "idn_switcher",
@@ -1270,4 +1390,47 @@ fn the_state_keys_are_declared() {
         .unwrap();
     assert_eq!(r["restart"], false);
     assert!(svc.state()["format_next"].is_null());
+}
+
+/// The program reaches its recordings for as long as the service runs (found
+/// 2026-12-09: the program's tap was dropped when `Service::start` returned, so a
+/// recording or stream of the program started through the service got no pictures).
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn a_services_program_recording_gets_its_pictures() {
+    let dir = idn_common::testing::TempDir::new("idn-switcher-service-rec");
+    let svc = Service::start(ServiceConfig {
+        switcher: SwitcherConfig {
+            name: "ServiceRec".into(),
+            width: 320,
+            height: 180,
+            fps: (25, 1),
+            mdns: Some(false),
+            gpu: false,
+            data_access: idn_switcher::data::Access {
+                dirs: vec![dir.to_path_buf()],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        dir: Some(dir.to_path_buf()),
+        inputs: Vec::new(),
+        node: None,
+        rate: Some(48_000),
+        machine_rate: None,
+    })
+    .expect("it starts");
+    svc.command("add_input", &json!({"colour": "#204080", "label": "Blue"}))
+        .expect("an input added");
+    let file = dir.join("program.mkv");
+    svc.command("stream_add", &json!({"file": file.to_string_lossy()}))
+        .expect("a recording started");
+    assert!(
+        idn_common::testing::wait_until(Duration::from_secs(15), || {
+            std::fs::metadata(&file).is_ok_and(|m| m.len() > 20_000)
+        }),
+        "the recording has no pictures: {:?} bytes, {}",
+        std::fs::metadata(&file).map(|m| m.len()).ok(),
+        svc.state()["streams"]
+    );
 }

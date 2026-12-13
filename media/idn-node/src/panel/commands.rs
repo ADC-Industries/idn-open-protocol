@@ -30,11 +30,49 @@ pub(super) const COMMANDS: &[&str] = &[
     "pairs/remove",
 ];
 
+/// The commands a session opened by a program (`limited`) is refused: they change the
+/// site, which such a panel can't do otherwise (it set the site and the site password;
+/// bug run 4). `site/confirm` stays open to it (by design).
+pub(super) const NOT_FROM_PROGRAMS: &[&str] = &[
+    "site/create",
+    "site/join",
+    "site/leave",
+    "site/switch",
+    "site/forget",
+];
+
+/// The longest a computer's typed name may take to be looked up (the system's lookup has
+/// no limit of its own, and held the panel's request; bug run 2026-12).
+const LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `host` (`name[:port]`, the link's port when none) looked up on a thread of its own, for
+/// at most [`LOOKUP_WAIT`]: its first IPv4 address.
+fn lookup_v4(host: &str) -> Option<std::net::SocketAddr> {
+    let host = idn_common::net::with_default_port(host, crate::pairs::LINK_PORT);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("idn-lookup".into())
+        .spawn(move || {
+            use std::net::ToSocketAddrs;
+            let a = host
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut a| a.find(|x| x.is_ipv4()));
+            let _ = tx.send(a);
+        });
+    rx.recv_timeout(LOOKUP_WAIT).ok().flatten()
+}
+
 impl State {
     /// Command `cmd` with its JSON `body`, from a session opened by a program (`limited`:
-    /// some changes refused) or on the network (`lan`).
-    #[allow(unused_variables)]
-    pub(super) fn command(&self, cmd: &str, body: &[u8], limited: bool, lan: bool) -> Response {
+    /// [`NOT_FROM_PROGRAMS`] refused).
+    pub(super) fn command(&self, cmd: &str, body: &[u8], limited: bool) -> Response {
+        if limited && NOT_FROM_PROGRAMS.contains(&cmd) {
+            return Response::json_err(
+                "403 Forbidden",
+                "this panel was opened by a program: the site is changed from the IDN Node's own panel",
+            );
+        }
         match cmd {
             "settings" => match self.settings(body, limited) {
                 Ok(()) => Response::json(r#"{"ok":true}"#),
@@ -161,13 +199,7 @@ impl State {
                 // or an address, `:port` only when not the usual one.
                 let addr = match (v["addr"].as_str(), v["port"].as_u64(), v["host"].as_str()) {
                     (Some(a), Some(p), _) => format!("{a}:{p}").parse().ok(),
-                    (_, _, Some(h)) => {
-                        use std::net::ToSocketAddrs;
-                        idn_common::net::with_default_port(h, crate::pairs::LINK_PORT)
-                            .to_socket_addrs()
-                            .ok()
-                            .and_then(|mut a| a.find(|x| x.is_ipv4()))
-                    }
+                    (_, _, Some(h)) => lookup_v4(h),
                     _ => None,
                 };
                 match addr {
@@ -210,12 +242,6 @@ impl State {
             }
             // A new site on this machine (§N.11.7):
             // `{"password"}`, its Site Manager's site password.
-            // (Neither from a panel a program opened: it set the site and the site
-            // password, which such a panel can't change otherwise; bug run 4.)
-            "site/create" | "site/join" if limited => Response::json_err(
-                "403 Forbidden",
-                "this panel was opened by a program: the site is changed from the Node's own panel",
-            ),
             "site/create" => {
                 let v: Value = serde_json::from_slice(body).unwrap_or_default();
                 match self.core.create_site(v["password"].as_str().unwrap_or("")) {
@@ -238,27 +264,12 @@ impl State {
                 }
             }
             // Leaves the site (§N.42): its certificates forgotten, no site after.
-            // (Not from a panel a program opened: the site is changed from the Node's own.)
-            "site/leave" => {
-                if limited {
-                    return Response::json_err(
-                        "403 Forbidden",
-                        "this panel was opened by a program: leave the site from the IDN Node's own panel",
-                    );
-                }
-                match self.core.leave_site() {
-                    Ok(()) => Response::json(r#"{"ok":true}"#),
-                    Err(e) => Response::json_err("400 Bad Request", &e),
-                }
-            }
+            "site/leave" => match self.core.leave_site() {
+                Ok(()) => Response::json(r#"{"ok":true}"#),
+                Err(e) => Response::json_err("400 Bad Request", &e),
+            },
             // Remembered sites (§N.43): one made active, or one not active forgotten.
             "site/switch" | "site/forget" => {
-                if limited {
-                    return Response::json_err(
-                        "403 Forbidden",
-                        "this panel was opened by a program: switch sites from the IDN Node's own panel",
-                    );
-                }
                 let v: Value = serde_json::from_slice(body).unwrap_or_default();
                 let which = v["site"].as_str().unwrap_or("");
                 let r = if cmd == "site/switch" {
@@ -291,5 +302,21 @@ impl State {
             }
             _ => Response::json_err("404 Not Found", &format!("no command {cmd:?}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lookup_v4;
+
+    /// A typed computer looked up off the request: its IPv4 address, the link's port
+    /// unless one is given; an IPv6 address only is none.
+    #[test]
+    fn a_typed_computer_is_looked_up() {
+        let at = |s: &str| lookup_v4(s).map(|a| a.to_string());
+        let port = crate::pairs::LINK_PORT;
+        assert_eq!(at("192.0.2.7"), Some(format!("192.0.2.7:{port}")));
+        assert_eq!(at("192.0.2.7:4000").as_deref(), Some("192.0.2.7:4000"));
+        assert_eq!(at("[::1]:4000"), None);
     }
 }

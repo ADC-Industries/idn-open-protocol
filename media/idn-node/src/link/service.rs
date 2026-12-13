@@ -213,7 +213,6 @@ pub fn start(
         check_listen(a)?;
     }
     std::fs::create_dir_all(state)?;
-    crate::link::update::set_service(service);
     let slot: Arc<std::sync::Mutex<Slot>> = Arc::default();
     // The link's whole status and its token join, for the Node's status and its one join
     // (§N.46): reached through the slot, so the Node's core keeps no link alive.
@@ -281,14 +280,20 @@ fn start_now(
             Err(e) => {
                 // What is sent down isn't held for it any longer.
                 node.no_downlink();
+                let at = mqtt
+                    .loopback
+                    .as_deref()
+                    .unwrap_or(crate::link::bridge::default_loopback(state));
+                // Another port than the one taken (it said 1885 when 1885 was taken).
+                let instead = match crate::link::bridge::other_loopback(at) {
+                    Some(p) => format!("set [mqtt] loopback = \"127.0.0.1:{p}\" (free now)"),
+                    None => "set [mqtt] loopback = \"127.0.0.1:PORT\", a port no other \
+                             program uses,"
+                        .to_owned(),
+                };
                 say(&format!(
-                    "no local MQTT endpoint: {} ({e}). Another program has the port (a Site \
-                 Manager on this machine?): set [mqtt] loopback = \"127.0.0.1:{}\" in \
-                 node.toml, or turn the module off",
-                    mqtt.loopback
-                        .as_deref()
-                        .unwrap_or(crate::link::bridge::default_loopback(state)),
-                    idn_common::ports::NODE_MQTT_LOOPBACK,
+                    "no local MQTT endpoint: {at} ({e}). Another program has the port (a Site \
+                 Manager on this machine?): {instead} in node.toml, or turn the module off"
                 ))
             }
         }
@@ -299,6 +304,7 @@ fn start_now(
     // The modules, restarted when their settings change; their commands taken first, the
     // rest to the local API.
     let sup = Supervisor::start(node.clone(), state.to_owned());
+    sup.set_service(service);
     sup.remote().set_interactive(interactive(service));
     // Remote support over the trust connection too, for a machine with no link
     // (idn-site-manager.md §SM.10.7).
@@ -453,10 +459,12 @@ fn start_desktop_worker(
     );
     // A desktop worker left by a service that ended without stopping it (a crash, a
     // kill): ended first, not run twice beside the new one. (Only the desktop workers:
-    // the session agents, `idn-session` without `--desktop`, keep running.)
+    // the session agents, `idn-session` without `--desktop`, keep running.) At most ten
+    // seconds: a stalled query doesn't hold the link and the local API from starting.
     {
+        use idn_common::cmd::RunWithin;
         use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("powershell")
+        let ended = std::process::Command::new(crate::service::powershell())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -465,11 +473,11 @@ fn start_desktop_worker(
                  Where-Object { $_.CommandLine -like '*--desktop*' } | \
                  Invoke-CimMethod -Name Terminate | Out-Null",
             ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
             .creation_flags(idn_common::supervisor::CREATE_NO_WINDOW)
-            .status();
+            .output_within(std::time::Duration::from_secs(10));
+        if let Err(e) = ended {
+            say(&format!("the desktop workers left running weren't ended: {e}"));
+        }
     }
     crate::link::session::HelperSupervisor::start_desktop(cmdline, launches)
 }

@@ -4,9 +4,9 @@
 //! from standard input; the IDN Node runs its own `routers` setting itself
 //! ([`RouterSet`]), with no program of its own.
 
+use idn_node_support::bridges::RoutersSetting;
 use idn_open_protocol::api::{Publisher, PublisherConfig, RouterSet};
 use idn_open_protocol::node::Node;
-use idn_open_protocol::node::bridges::RoutersSetting;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -75,7 +75,7 @@ pub fn main() -> io::Result<()> {
                 eprintln!("idn router: {e}");
             }
         }
-        routers.apply(&want);
+        routers.apply(&want.routers);
         if end.is_some_and(|e| Instant::now() >= e) {
             return Ok(());
         }

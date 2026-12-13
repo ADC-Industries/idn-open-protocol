@@ -66,6 +66,10 @@ fn once(answer: Answer, done: Arc<AtomicBool>) -> impl FnOnce(bool, String) + Se
     }
 }
 
+/// The refusal when the question can't be shown.
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+const NOT_SHOWN: &str = "the question couldn't be shown on this machine's screen";
+
 fn no_answer(wait: Duration) -> String {
     format!(
         "no answer from the person at the machine in {} s",
@@ -103,6 +107,7 @@ impl Question {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use idn_common::sync::LockOk as _;
     use idn_common::win::wide;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND,
@@ -143,9 +148,16 @@ mod imp {
                     press_no(&title);
                 });
         }
+        // Kept here too: a box that can't be shown (no thread for it) is still answered,
+        // refused (bug run 2026-12).
+        let answer = Arc::new(std::sync::Mutex::new(Some(answer)));
+        let for_box = answer.clone();
         let r = std::thread::Builder::new()
             .name("idn-ask".into())
             .spawn(move || {
+                let Some(answer) = for_box.lock_ok().take() else {
+                    return;
+                };
                 // SAFETY: NUL-terminated strings alive for the call; no owner window.
                 let r = unsafe {
                     MessageBoxW(
@@ -174,8 +186,10 @@ mod imp {
                     answer(false, String::new());
                 }
             });
-        if r.is_err() {
-            done.store(true, Ordering::SeqCst);
+        if r.is_err()
+            && let Some(answer) = answer.lock_ok().take()
+        {
+            answer(false, NOT_SHOWN.into());
         }
         q
     }
@@ -240,7 +254,11 @@ mod imp {
         match spawned {
             Ok(c) => {
                 *child.lock_ok() = Some(c);
-                let _ = std::thread::Builder::new()
+                // Kept here too: with no thread to wait for the box, it is taken off and
+                // the question refused, not left unanswered (bug run 2026-12).
+                let answer = Arc::new(std::sync::Mutex::new(Some(answer)));
+                let for_waiter = answer.clone();
+                let waiter = std::thread::Builder::new()
                     .name("idn-ask".into())
                     .spawn(move || {
                         let code = loop {
@@ -253,6 +271,9 @@ mod imp {
                             }
                             drop(g);
                             std::thread::sleep(Duration::from_millis(200));
+                        };
+                        let Some(answer) = for_waiter.lock_ok().take() else {
+                            return;
                         };
                         if closing.load(Ordering::SeqCst) {
                             answer(false, no_answer(wait));
@@ -269,6 +290,15 @@ mod imp {
                             ),
                         }
                     });
+                if waiter.is_err() {
+                    if let Some(mut c) = q.child.lock_ok().take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    if let Some(answer) = answer.lock_ok().take() {
+                        answer(false, NOT_SHOWN.into());
+                    }
+                }
             }
             Err(e) => answer(
                 false,

@@ -24,25 +24,6 @@ struct P { yoff: u32, yrow: u32, sw: u32, sh: u32, cboff: u32, croff: u32, crow:
 @group(0) @binding(1) var<storage, read_write> dst: array<u32>;
 @group(0) @binding(2) var<uniform> p: P;
 
-fn at(off: u32, row: u32, x: u32, y: u32) -> f32 {
-    let i = off + y * row + x;
-    return f32((src[i >> 2u] >> ((i & 3u) * 8u)) & 255u);
-}
-
-fn sample(off: u32, row: u32, w: u32, h: u32, fx: f32, fy: f32) -> u32 {
-    let x = clamp(fx, 0.0, f32(w - 1u));
-    let y = clamp(fy, 0.0, f32(h - 1u));
-    let x0 = u32(floor(x));
-    let y0 = u32(floor(y));
-    let x1 = min(x0 + 1u, w - 1u);
-    let y1 = min(y0 + 1u, h - 1u);
-    let ax = x - f32(x0);
-    let ay = y - f32(y0);
-    let top = mix(at(off, row, x0, y0), at(off, row, x1, y0), ax);
-    let bot = mix(at(off, row, x0, y1), at(off, row, x1, y1), ax);
-    return u32(round(clamp(mix(top, bot, ay), 0.0, 255.0)));
-}
-
 @compute @workgroup_size(64, 1, 1)
 fn main(@builtin(global_invocation_id) g: vec3<u32>) {
     let y = g.y;
@@ -54,7 +35,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         for (var i = 0u; i < 4u; i = i + 1u) {
             let x = min(x4 + i, p.dw - 1u);
             let fx = (f32(x) + 0.5) * f32(p.sw) / f32(p.dw) - 0.5;
-            word = word | (sample(p.yoff, p.yrow, p.sw, p.sh, fx, fy) << (8u * i));
+            word = word | (byte(sample(p.yoff, p.yrow, p.sw, p.sh, fx, fy)) << (8u * i));
         }
         dst[(y * p.ypitch) / 4u + g.x] = word;
     } else {
@@ -66,8 +47,8 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         for (var j = 0u; j < 2u; j = j + 1u) {
             let x = min(x2 + j, cw - 1u);
             let fx = (f32(x) + 0.5) * f32(p.scw) / f32(cw) - 0.5;
-            let cb = sample(p.cboff, p.crow, p.scw, p.sch, fx, fy);
-            let cr = sample(p.croff, p.crow, p.scw, p.sch, fx, fy);
+            let cb = byte(sample(p.cboff, p.crow, p.scw, p.sch, fx, fy));
+            let cr = byte(sample(p.croff, p.crow, p.scw, p.sch, fx, fy));
             word = word | (cb << (16u * j)) | (cr << (16u * j + 8u));
         }
         dst[(p.uvoff + y * p.uvpitch) / 4u + g.x] = word;
@@ -95,10 +76,32 @@ pub(crate) struct D3d12Writer {
 // objects, used by the writer's owner only (the encoder's thread).
 unsafe impl Send for D3d12Writer {}
 
+/// `WaitForSingleObject`'s "no time limit" (`INFINITE`).
+const NO_LIMIT_MS: u32 = u32::MAX;
+
 impl Drop for D3d12Writer {
     fn drop(&mut self) {
-        // SAFETY: our own event handle.
+        // SAFETY: our own fence, event and objects. A copy still running (its wait in
+        // `write` ran out, which retires the writer) is waited for with no limit: its
+        // allocator, list and staging buffer were freed under the GPU (bug run 2026-12).
+        // A wait that fails leaves them leaked, never freed while in use.
         unsafe {
+            if self.fence.GetCompletedValue() < self.value {
+                let done = self.fence.SetEventOnCompletion(self.value, self.event).is_ok()
+                    && WaitForSingleObject(self.event, NO_LIMIT_MS) == WAIT_OBJECT_0;
+                if !done {
+                    idn_open_protocol::log::log(
+                        "D3D12 encoder: can't wait for its last copy on the GPU; \
+                         its buffers are left allocated",
+                    );
+                    std::mem::forget(self.staging.take());
+                    std::mem::forget(self.alloc.clone());
+                    std::mem::forget(self.list.clone());
+                    std::mem::forget(self.fence.clone());
+                    // (The event, still to be signalled, is left open.)
+                    return;
+                }
+            }
             let _ = CloseHandle(self.event);
         }
     }
@@ -149,7 +152,7 @@ impl D3d12Writer {
         let d = &hand.device;
         let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("into the encoder (D3D12)"),
-            source: wgpu::ShaderSource::Wgsl(NV12_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(super::shader(NV12_WGSL).into()),
         });
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
@@ -234,9 +237,8 @@ impl D3d12Writer {
         pic: &GpuPicture,
         (dw, dh): (usize, usize),
     ) -> io::Result<()> {
-        let [y, cb, cr] = &pic.planes[..] else {
-            return Err(err("a picture without three planes"));
-        };
+        let (dw, dh) = (dw as u32, dh as u32);
+        let mut words = super::sample_params(pic, (dw, dh))?.to_vec();
         // SAFETY: FFmpeg's frame and its texture are live while `hw` is; the GPU's work
         // on them is waited for before this returns.
         unsafe {
@@ -288,26 +290,14 @@ impl D3d12Writer {
                 }));
             }
             let staging = self.staging.as_ref().expect("made above");
-            let (dw, dh) = (dw as u32, dh as u32);
-            let words = [
-                y.offset as u32,
-                y.row_bytes,
-                y.width,
-                y.height,
-                cb.offset as u32,
-                cr.offset as u32,
-                cb.row_bytes,
-                cb.width,
-                cb.height,
-                dw,
-                dh,
+            words.extend([
                 fp[0].Footprint.RowPitch,
                 fp[1].Offset as u32,
                 fp[1].Footprint.RowPitch,
                 0,
                 0,
-            ];
-            let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+            ]);
+            let bytes = super::param_bytes(&words);
             self.hand.queue.write_buffer(&self.params, 0, &bytes);
             let group = self
                 .hand
@@ -339,13 +329,7 @@ impl D3d12Writer {
                 pass.dispatch_workgroups(dw.div_ceil(4).div_ceil(64), dh, 2);
             }
             let sub = self.hand.queue.submit([enc.finish()]);
-            self.hand
-                .device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: Some(sub),
-                    timeout: Some(std::time::Duration::from_secs(2)),
-                })
-                .map_err(err)?;
+            super::wait(&self.hand, sub)?;
             // The copy into the texture's planes, on the application's queue.
             let src = staging
                 .as_hal::<Dx12>()

@@ -166,7 +166,7 @@ pub(super) fn event_words(event: &str, screen: &str, f: &Value) -> (&'static str
 /// What is wrong on a screen now (idn-node.md §N.41): its feed lost, the fallback up,
 /// reconnecting given up, its process failing.
 pub fn screen_problems(screen: &str, s: &Status, error: &str) -> Vec<Value> {
-    use idn_open_protocol::web::problems::problem;
+    use idn_web::problems::problem;
     let mut out = Vec::new();
     match s.state {
         State::Lost | State::Fallback => out.push(problem(
@@ -174,7 +174,7 @@ pub fn screen_problems(screen: &str, s: &Status, error: &str) -> Vec<Value> {
             "warning",
             &format!("{screen}: {}", s.reason),
             json!({"screen": screen, "reason": s.reason, "attempts": s.attempts,
-                   "cause": idn_open_protocol::web::problems::loss_cause(&s.reason),
+                   "cause": idn_web::problems::loss_cause(&s.reason),
                    "fallback": s.state == State::Fallback}),
         )),
         _ => {}
@@ -194,7 +194,7 @@ pub fn screen_problems(screen: &str, s: &Status, error: &str) -> Vec<Value> {
 /// its feed (shown scaled down: a wall's screens excepted, each shows a part), and
 /// pictures dropped over the last minute.
 pub fn size_and_drop_problems(s: &Value) -> Vec<Value> {
-    use idn_open_protocol::web::problems::problem;
+    use idn_web::problems::problem;
     let id = s["id"].as_str().unwrap_or("");
     let mut out = Vec::new();
     let src = s["stats"]["source_size"]
@@ -248,7 +248,7 @@ pub fn transitions(before: &Status, now: &Status, feed: &str) -> Vec<(&'static s
     let was = before.state;
     match now.state {
         State::Lost if was != State::Lost => {
-            let cause = idn_open_protocol::web::problems::loss_cause(&now.reason);
+            let cause = idn_web::problems::loss_cause(&now.reason);
             out.push((
                 "lost",
                 json!({"feed": feed, "reason": now.reason, "cause": cause}),

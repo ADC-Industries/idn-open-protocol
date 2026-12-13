@@ -470,9 +470,10 @@ fn stingers_and_luma_wipes() {
     // A luma wipe by a left-to-right ramp: half way, the new picture (A) on the left.
     let ramp = sw.add_input("Ramp", Source::Feed).unwrap();
     let mut r = Frame::solid(W, H, Ycc::BLACK);
+    let luma = r.y_mut();
     for row in 0..H {
         for x in 0..W {
-            r.y[row * W + x] = (16 + x * 219 / (W - 1)) as u8;
+            luma[row * W + x] = (16 + x * 219 / (W - 1)) as u8;
         }
     }
     sw.feed(ramp, Arc::new(r)).unwrap();

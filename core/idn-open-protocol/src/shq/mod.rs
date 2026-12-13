@@ -103,9 +103,35 @@ impl Fourcc {
         }
     }
 
+    /// The FourCC code, e.g. `*b"SHQ2"`: the inverse of [`from_bytes`](Self::from_bytes).
+    pub fn bytes(self) -> [u8; 4] {
+        match self {
+            Fourcc::Shq0 => *b"SHQ0",
+            Fourcc::Shq2 => *b"SHQ2",
+            Fourcc::Shq4 => *b"SHQ4",
+            Fourcc::Shq7 => *b"SHQ7",
+            Fourcc::Shq9 => *b"SHQ9",
+        }
+    }
+
     /// Pictures with this layout have a fourth (alpha) plane.
     pub fn has_alpha(self) -> bool {
         matches!(self, Fourcc::Shq7 | Fourcc::Shq9)
+    }
+
+    /// The planes of a `w` × `h` picture in this layout, (width, height) each: Y, Cb and Cr
+    /// subsampled as the layout says, and A the size of Y for layouts with alpha.
+    pub fn plane_sizes(self, w: usize, h: usize) -> Vec<(usize, usize)> {
+        let chroma = match self {
+            Fourcc::Shq0 => (w.div_ceil(2), h.div_ceil(2)),
+            Fourcc::Shq2 | Fourcc::Shq7 => (w.div_ceil(2), h),
+            Fourcc::Shq4 | Fourcc::Shq9 => (w, h),
+        };
+        let mut sizes = vec![(w, h), chroma, chroma];
+        if self.has_alpha() {
+            sizes.push((w, h));
+        }
+        sizes
     }
 
     /// Chroma samples per MB (width, height).
@@ -698,6 +724,57 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Two legacy 4:2:0 fields of odd height weave to the picture's plane sizes (bug run
+    /// 2026-12: the chroma planes had a row more than `plane_sizes` says).
+    #[test]
+    fn two_legacy_420_fields_of_odd_height_weave_to_the_pictures_size() {
+        let (w, fh) = (16, 9);
+        let field = |v: u8| {
+            let planes: Vec<Plane> = Fourcc::Shq0
+                .plane_sizes(w, fh)
+                .into_iter()
+                .map(|(pw, ph)| Plane {
+                    width: pw,
+                    height: ph,
+                    data: vec![v; pw * ph],
+                })
+                .collect();
+            let inp = encode::EncodeInput {
+                fourcc: Fourcc::Shq0,
+                width: w,
+                height: fh,
+                planes: &planes,
+                precise: None,
+            };
+            let opt = encode::EncodeOptions {
+                quality: 80,
+                new_format: false,
+                ..Default::default()
+            };
+            encode::encode(&inp, &opt)
+        };
+        let (a, b) = (field(60), field(180));
+        // Two fields in one payload (§3.11.2): the first's slices, then the second's.
+        let first = &a[4..a.len() - 4];
+        let offset = 4 + first.len();
+        let mut payload = vec![80u8];
+        payload.extend_from_slice(&(offset as u32).to_le_bytes()[..3]);
+        payload.extend_from_slice(first);
+        payload.extend_from_slice(&b[4..]);
+        let p = VideoParams {
+            fourcc: *b"SHQ0",
+            width: w as u32,
+            height: 2 * fh as u32,
+            field_id: 0,
+        };
+        let pic = decode(&p, &payload, &Limits::default()).expect("two fields");
+        let want = Fourcc::Shq0.plane_sizes(w, 2 * fh);
+        assert_eq!(pic.planes.len(), want.len());
+        for (pl, (pw, ph)) in pic.planes.iter().zip(want) {
+            assert_eq!((pl.width, pl.height, pl.data.len()), (pw, ph, pw * ph));
         }
     }
 

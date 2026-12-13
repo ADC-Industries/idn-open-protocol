@@ -10,10 +10,26 @@
 //!
 //! What a side keeps of its own (the LAN API's sessions, the link's revoke rule) it gives
 //! through [`SiteSide`].
+//!
+//! The operations only the link's API offers so far are written once here too, in
+//! [`messages`] (the inbox, requests, dead letters, commands, the down queue),
+//! [`machine_admin`] (tags, pins, offers, remote access), [`support`] (chat, the screen
+//! sessions: their start, list and end), [`site_admin`] (enrolment tokens, module
+//! settings, the site's settings) and [`files`] (large files: uploads, the list, a file
+//! opened, deleted, offered to a machine): each of its handlers checks the caller's role,
+//! reads its request and calls one (code review 2026-12). What is HTTP's alone stays
+//! in the handler: an upload's body as a stream and its length, a file served with its
+//! ranges, a screen session's viewer ticket and the shape of a machine's refusal.
+
+pub(crate) mod files;
+pub(crate) mod machine_admin;
+pub(crate) mod messages;
+pub(crate) mod site_admin;
+pub(crate) mod support;
 
 use crate::status::MachineStatus;
 use crate::users::{Role, Users};
-use idn_open_protocol::trust::Authority;
+use idn_authority::Authority;
 use std::io;
 use std::path::Path;
 
@@ -26,6 +42,15 @@ pub enum ApiError {
     Forbidden(String),
     /// 404: no such machine, user, release.
     NotFound(String),
+    /// 409: the name asked for is another's (a file id a machine's file has). No I/O
+    /// error kind is read as it: an operation says it.
+    Conflict(String),
+    /// 413: what was sent is too large (a chat message over remote support's cap). No I/O
+    /// error kind is read as it: an operation says it.
+    TooLarge(String),
+    /// 507: no room left to keep it (the file store full). No I/O error kind is read as
+    /// it: an operation says it.
+    InsufficientStorage(String),
     /// 503: what it needs isn't there now (the link, a store).
     Unavailable(String),
     /// 504: a machine didn't answer in time.
@@ -41,6 +66,9 @@ impl ApiError {
             ApiError::BadRequest(_) => 400,
             ApiError::Forbidden(_) => 403,
             ApiError::NotFound(_) => 404,
+            ApiError::Conflict(_) => 409,
+            ApiError::TooLarge(_) => 413,
+            ApiError::InsufficientStorage(_) => 507,
             ApiError::Unavailable(_) => 503,
             ApiError::Timeout(_) => 504,
             ApiError::Internal(_) => 500,
@@ -53,6 +81,9 @@ impl ApiError {
             ApiError::BadRequest(_) => "400 Bad Request",
             ApiError::Forbidden(_) => "403 Forbidden",
             ApiError::NotFound(_) => "404 Not Found",
+            ApiError::Conflict(_) => "409 Conflict",
+            ApiError::TooLarge(_) => "413 Payload Too Large",
+            ApiError::InsufficientStorage(_) => "507 Insufficient Storage",
             ApiError::Unavailable(_) => "503 Service Unavailable",
             ApiError::Timeout(_) => "504 Gateway Timeout",
             ApiError::Internal(_) => "500 Internal Server Error",
@@ -65,6 +96,9 @@ impl ApiError {
             ApiError::BadRequest(m)
             | ApiError::Forbidden(m)
             | ApiError::NotFound(m)
+            | ApiError::Conflict(m)
+            | ApiError::TooLarge(m)
+            | ApiError::InsufficientStorage(m)
             | ApiError::Unavailable(m)
             | ApiError::Timeout(m)
             | ApiError::Internal(m) => m,
@@ -72,8 +106,8 @@ impl ApiError {
     }
 
     /// The LAN API's answer for it.
-    pub(crate) fn lan(&self) -> idn_open_protocol::web::Response {
-        idn_open_protocol::web::Response::json_err(self.status_line(), self.message())
+    pub(crate) fn lan(&self) -> idn_web::Response {
+        idn_web::Response::json_err(self.status_line(), self.message())
     }
 
     /// As an I/O error (for the Rust methods that answer `io::Result`): the kind its
@@ -83,6 +117,10 @@ impl ApiError {
             ApiError::BadRequest(_) => io::ErrorKind::InvalidInput,
             ApiError::Forbidden(_) => io::ErrorKind::PermissionDenied,
             ApiError::NotFound(_) => io::ErrorKind::NotFound,
+            ApiError::Conflict(_) => io::ErrorKind::AlreadyExists,
+            ApiError::InsufficientStorage(_) => io::ErrorKind::StorageFull,
+            // (The kind the machine's own refusal of a chat message's size comes as.)
+            ApiError::TooLarge(_) => io::ErrorKind::InvalidInput,
             ApiError::Unavailable(_) => io::ErrorKind::NotConnected,
             ApiError::Timeout(_) => io::ErrorKind::TimedOut,
             ApiError::Internal(_) => io::ErrorKind::Other,
@@ -197,11 +235,13 @@ impl SiteSide for crate::link::server::SiteManager {
 
 /// Every machine and the site's roll-up (`attention`, `versions`, `rollout`,
 /// §SM.7.4) from the authority's devices and reports, what the link knows (`linked`) and
-/// the update manager's job (`rollout`: `Updates::state()["job"]`).
+/// the update manager's job (`rollout`: `Updates::state()["job"]`); `lan_tags`: the tags of
+/// the machines with no link record.
 pub(crate) fn machines_with_rollup(
-    devices: &[idn_open_protocol::trust::EnrolledDevice],
-    reports: &[idn_open_protocol::trust::NodeReport],
+    devices: &[idn_authority::EnrolledDevice],
+    reports: &[idn_authority::NodeReport],
     linked: &crate::machines::LinkSides,
+    lan_tags: &crate::machines::LanTags,
     rollout: &serde_json::Value,
 ) -> (Vec<MachineStatus>, serde_json::Value) {
     let roll = crate::attention::rollup(
@@ -211,7 +251,8 @@ pub(crate) fn machines_with_rollup(
         &crate::attention::own_version(),
         rollout,
     );
-    let list = crate::status::machine_list(devices, reports, linked, &roll["attention"]);
+    let list =
+        crate::status::machine_list(devices, reports, linked, lan_tags, &roll["attention"]);
     (list, roll)
 }
 
@@ -220,10 +261,11 @@ pub(crate) fn machines_with_rollup(
 pub(crate) fn machines(
     authority: &Authority,
     linked: &crate::machines::LinkSides,
+    lan_tags: &crate::machines::LanTags,
     rollout: &serde_json::Value,
 ) -> Vec<MachineStatus> {
     let (devices, reports) = (authority.devices(), authority.node_reports());
-    machines_with_rollup(&devices, &reports, linked, rollout).0
+    machines_with_rollup(&devices, &reports, linked, lan_tags, rollout).0
 }
 
 // --- Users (§SM.3.1) --------------------------------------------------------------------
@@ -380,9 +422,11 @@ pub(crate) struct TokenCaller<'a> {
 /// (`{aud: {engine, machine?}, scope, ttl_s?}`), the scopes the caller's role allows
 /// ([`crate::tokens::allowed`]). Asked with a token: never one for this API itself (it
 /// would outlive the one presented), never living past it, and none once it is at its
-/// end. A wrong ask: 400; refused: 403.
+/// end. A wrong ask: 400; refused: 403. Recorded in the site's `store` (the live tokens
+/// the command line lists, [`crate::tokens::record_issue`]).
 pub(crate) fn engine_token(
     authority: &Authority,
+    store: &idn_store::Store,
     who: &TokenCaller,
     ask: &serde_json::Value,
 ) -> Result<serde_json::Value, ApiError> {
@@ -405,7 +449,7 @@ pub(crate) fn engine_token(
     if let Some(why) = crate::tokens::refusal(who.role, &a) {
         return Err(ApiError::Forbidden(why));
     }
-    crate::tokens::issue_on(authority, who.sub, &a).map_err(ApiError::BadRequest)
+    crate::tokens::issue_on(authority, store, who.sub, &a).map_err(ApiError::BadRequest)
 }
 
 #[cfg(test)]
@@ -432,6 +476,27 @@ mod tests {
                 assert_eq!(e.clone().into_io().kind(), kind);
             }
         }
+        // Too large: said by an operation only, never read from an I/O kind.
+        let big = ApiError::TooLarge("too large".into());
+        assert_eq!(
+            (big.status(), big.status_line()),
+            (413, "413 Payload Too Large")
+        );
+        assert_eq!(big.into_io().kind(), io::ErrorKind::InvalidInput);
+        // A conflict and a full store: said by an operation only too (the file store's).
+        let taken = ApiError::Conflict("taken".into());
+        assert_eq!((taken.status(), taken.status_line()), (409, "409 Conflict"));
+        assert_eq!(taken.into_io().kind(), io::ErrorKind::AlreadyExists);
+        let full = ApiError::InsufficientStorage("full".into());
+        assert_eq!(
+            (full.status(), full.status_line()),
+            (507, "507 Insufficient Storage")
+        );
+        assert_eq!(full.into_io().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(
+            ApiError::from(io::Error::new(io::ErrorKind::AlreadyExists, "x")).status(),
+            500
+        );
         let lan = ApiError::NotFound("no such user".into()).lan();
         assert_eq!(lan.status, "404 Not Found");
         let body: serde_json::Value = serde_json::from_slice(&lan.body).unwrap();

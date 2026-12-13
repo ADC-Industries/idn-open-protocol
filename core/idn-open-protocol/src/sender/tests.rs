@@ -212,7 +212,6 @@ fn silent_and_excess_connections_are_dropped() {
 #[test]
 fn a_busy_encoder_drops_pictures_not_audio_blocks() {
     let frame = |picture: bool, tc: i64| MediaFrame {
-        captions: Vec::new(),
         fourcc: crate::shq::Fourcc::Shq2,
         width: if picture { 16 } else { 0 },
         height: if picture { 16 } else { 0 },
@@ -229,19 +228,12 @@ fn a_busy_encoder_drops_pictures_not_audio_blocks() {
         audio: if picture {
             Vec::new()
         } else {
-            vec![vec![0.0; 480]]
+            crate::samples::Samples::share(vec![vec![0.0; 480]])
         },
         sample_rate: 48_000,
         timecode: tc,
         timestamp: tc,
-        metadata: None,
-        interlaced: false,
-        hx_video: None,
-        hx_audio: None,
-        content_id: None,
-        precise: None,
-        #[cfg(feature = "gpu")]
-        gpu: None,
+        ..Default::default()
     };
     let q = FrameQueue::default();
     let mut dropped = 0;
@@ -259,27 +251,76 @@ fn a_busy_encoder_drops_pictures_not_audio_blocks() {
     assert_eq!(dropped, 8, "all but the two newest pictures");
 }
 
+/// The sound of a picture a receiver's queue drops still goes through this machine's
+/// sound ring (§E.26; bug run 2026-12): never numbered, it counted as written there by
+/// another receiver's thread, and was neither written nor sent.
+#[test]
+fn the_sound_of_a_dropped_picture_goes_through_the_rings() {
+    let cache = EncodeCache::default();
+    let _rings = super::RingUse::new(&cache.machine);
+    let frame = |tc: i64| MediaFrame {
+        fourcc: crate::shq::Fourcc::Shq2,
+        width: 16,
+        height: 16,
+        planes: Arc::new(vec![Plane {
+            width: 16,
+            height: 16,
+            data: vec![0; 256],
+        }]),
+        frame_rate: (30, 1),
+        audio: crate::samples::Samples::share(vec![vec![0.0; 1600]]),
+        sample_rate: 48_000,
+        timecode: tc,
+        timestamp: tc,
+        ..Default::default()
+    };
+    let q = FrameQueue::default();
+    let kept = |f: &Arc<MediaFrame>, s: &Arc<MediaFrame>| cache.machine.number_like(f, s);
+    // Three pictures for a queue of two: the first picture goes, its sound stays.
+    for tc in 0..3 {
+        let f = Arc::new(frame(tc));
+        cache.machine.number(&f);
+        q.push_keeping(f, &kept).unwrap();
+    }
+    let sound = q.recv_timeout(std::time::Duration::ZERO).unwrap();
+    assert!(sound.planes.is_empty() && !sound.audio.is_empty());
+    assert!(matches!(cache.machine.sound(&sound), super::InRing::At(_)));
+}
+
+/// Changed regions over QUIC (§E.15.3): once the driver skipped a picture, updates against
+/// it are skipped too until a whole picture goes (bug run 2026-12: they went, against a
+/// picture the receiver never had).
+#[test]
+fn quic_skips_region_updates_after_a_skipped_picture_until_a_whole_one() {
+    let mut need_key = false;
+    let behind = 600 << 10; // unacknowledged: more than a small picture may wait behind
+    let goes = |unacked: u64, whole: bool, need_key: &mut bool| {
+        super::video_goes(10_000, unacked, Some(whole), need_key)
+    };
+    assert!(goes(0, true, &mut need_key));
+    assert!(goes(0, false, &mut need_key));
+    assert!(!goes(behind, false, &mut need_key), "skipped: behind");
+    assert!(!goes(0, false, &mut need_key), "based on the skipped one");
+    assert!(goes(0, true, &mut need_key), "a whole picture");
+    assert!(goes(0, false, &mut need_key));
+    // Without regions (or HX) a frame stands alone.
+    assert!(!super::video_goes(10_000, behind, None, &mut need_key));
+    assert!(super::video_goes(10_000, 0, None, &mut need_key));
+}
+
 #[test]
 fn a_receiver_far_behind_on_hx_restarts_on_a_keyframe() {
     let hx = |n: usize, key: bool| MediaFrame {
-        captions: Vec::new(),
         fourcc: crate::shq::Fourcc::Shq2,
         width: 64,
         height: 36,
-        planes: Arc::default(),
         frame_rate: (30, 1),
-        audio: vec![vec![0.0; 1600]],
+        audio: crate::samples::Samples::share(vec![vec![0.0; 1600]]),
         sample_rate: 48_000,
         timecode: n as i64,
         timestamp: n as i64,
-        metadata: None,
-        interlaced: false,
         hx_video: Some((*b"H264", key, vec![n as u8])),
-        hx_audio: None,
-        content_id: None,
-        precise: None,
-        #[cfg(feature = "gpu")]
-        gpu: None,
+        ..Default::default()
     };
     let q = FrameQueue::default();
     let mut dropped = 0;
@@ -310,24 +351,16 @@ fn a_receiver_far_behind_on_hx_restarts_on_a_keyframe() {
 #[test]
 fn a_full_hx_queue_never_loses_its_front_keyframe() {
     let hx = |n: usize, key: bool| MediaFrame {
-        captions: Vec::new(),
         fourcc: crate::shq::Fourcc::Shq2,
         width: 64,
         height: 36,
-        planes: Arc::default(),
         frame_rate: (30, 1),
-        audio: vec![vec![0.0; 1600]],
+        audio: crate::samples::Samples::share(vec![vec![0.0; 1600]]),
         sample_rate: 48_000,
         timecode: n as i64,
         timestamp: n as i64,
-        metadata: None,
-        interlaced: false,
         hx_video: Some((*b"H264", key, vec![n as u8])),
-        hx_audio: None,
-        content_id: None,
-        precise: None,
-        #[cfg(feature = "gpu")]
-        gpu: None,
+        ..Default::default()
     };
     let q = FrameQueue::default();
     let drain = |q: &FrameQueue| -> Vec<(i64, bool)> {
@@ -366,7 +399,17 @@ fn receivers_of_one_picture_share_one_encode() {
             let (cache, encodes, start) = (cache.clone(), encodes.clone(), start.clone());
             std::thread::spawn(move || {
                 start.wait();
-                cache.get_or_encode(Some((7, true, true, (1920, 1080), 92, 0, None)), || {
+                let key = super::CacheKey {
+                    content: 7,
+                    new_format: true,
+                    short_dc: true,
+                    size: (1920, 1080),
+                    quality: 92,
+                    field_id: 0,
+                    base: None,
+                    precise: false,
+                };
+                cache.shq.get_or_encode(Some(key), || {
                     encodes.fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(std::time::Duration::from_millis(50));
                     vec![1, 2, 3]
@@ -417,24 +460,15 @@ fn hevc_goes_to_receivers_of_sdk_4_2_and_later() {
 #[test]
 fn requested_sizes_fit_inside_keep_the_aspect_or_take_an_exact_fraction() {
     let f = |w: usize, h: usize| MediaFrame {
-        captions: Vec::new(),
         fourcc: crate::shq::Fourcc::Shq2,
         width: w,
         height: h,
-        planes: Arc::default(),
         frame_rate: (30, 1),
         audio: Vec::new(),
         sample_rate: 48_000,
         timecode: 0,
         timestamp: 0,
-        metadata: None,
-        interlaced: false,
-        hx_video: None,
-        hx_audio: None,
-        content_id: None,
-        precise: None,
-        #[cfg(feature = "gpu")]
-        gpu: None,
+        ..Default::default()
     };
     let want = |size: Option<(u32, u32)>, low: bool| Wants {
         size,
@@ -488,7 +522,6 @@ fn odd_heights_go_out_even_and_huge_frame_metadata_is_left_off() {
         data: vec![100; pw * h],
     };
     let f = MediaFrame {
-        captions: Vec::new(),
         fourcc: crate::shq::Fourcc::Shq2,
         width: w,
         height: h,
@@ -499,13 +532,7 @@ fn odd_heights_go_out_even_and_huge_frame_metadata_is_left_off() {
         timecode: 0,
         timestamp: 0,
         metadata: Some(format!("<big>{}</big>", "x".repeat(5000))),
-        interlaced: false,
-        hx_video: None,
-        hx_audio: None,
-        content_id: None,
-        precise: None,
-        #[cfg(feature = "gpu")]
-        gpu: None,
+        ..Default::default()
     };
     let wants = Wants {
         video: true,
@@ -526,4 +553,381 @@ fn odd_heights_go_out_even_and_huge_frame_metadata_is_left_off() {
     let mut f = Arc::try_unwrap(f).ok().expect("the only reference");
     f.metadata = Some("<small/>".into());
     assert_eq!(header(&Arc::new(f)).metadata.as_deref(), Some("<small/>"));
+}
+
+/// A 64 × 32 4:2:2 picture whose luma is `left` on its left half and `right` on its right,
+/// with 16-bit planes (as P216 has them) whose luma is `left16` and `right16`.
+fn halves(left: u8, right: u8, left16: u8, right16: u8) -> Arc<MediaFrame> {
+    let (w, h) = (64usize, 32usize);
+    let luma = |a: u8, b: u8| (0..w * h).map(move |i| if i % w < w / 2 { a } else { b });
+    let chroma = || Plane {
+        width: w / 2,
+        height: h,
+        data: vec![128; w / 2 * h],
+    };
+    let chroma16 = || crate::shq::Plane16 {
+        width: w / 2,
+        height: h,
+        data: vec![128 << 8; w / 2 * h],
+    };
+    Arc::new(MediaFrame {
+        width: w,
+        height: h,
+        planes: Arc::new(vec![
+            Plane {
+                width: w,
+                height: h,
+                data: luma(left, right).collect(),
+            },
+            chroma(),
+            chroma(),
+        ]),
+        precise: Some(Arc::new(vec![
+            crate::shq::Plane16 {
+                width: w,
+                height: h,
+                data: luma(left16, right16).map(|v| u16::from(v) << 8).collect(),
+            },
+            chroma16(),
+            chroma16(),
+        ])),
+        content_id: Some(1),
+        ..Default::default()
+    })
+}
+
+/// The picture a receiver wanting `w` decodes from the first message made of `f`.
+fn sent_picture(f: &Arc<MediaFrame>, w: &Wants, cache: &EncodeCache) -> crate::shq::Picture {
+    let m = super::media_frames(f, w, 92, cache, None);
+    let (fr, _) = crate::frame::Frame::decode(&m[0].1, &Default::default())
+        .unwrap()
+        .unwrap();
+    let vh = crate::media::VideoHeader::parse(&fr.ext).unwrap();
+    let params = crate::shq::VideoParams {
+        fourcc: vh.fourcc,
+        width: vh.width,
+        height: vh.height,
+        field_id: vh.field_id,
+    };
+    crate::shq::decode(&params, &fr.payload, &Default::default()).unwrap()
+}
+
+/// A 16-bit source to a receiver that asked for a smaller picture: the whole picture,
+/// scaled (it was coded from the 16-bit planes at the small size: their top-left corner).
+#[test]
+fn a_16_bit_source_at_a_smaller_size_is_the_whole_picture() {
+    let f = halves(40, 200, 40, 200);
+    let wants = Wants {
+        video: true,
+        new_format: true,
+        size: Some((32, 16)),
+        ..Default::default()
+    };
+    let pic = sent_picture(&f, &wants, &EncodeCache::default());
+    assert_eq!((pic.width, pic.height), (32, 16));
+    let (left, right) = (pic.planes[0].data[4], pic.planes[0].data[28]);
+    assert!(
+        left < 60 && right > 180,
+        "left {left}, right {right}: the picture's right half is there"
+    );
+}
+
+/// A source no wider than the proxy: its proxy receiver gets the 8-bit planes coded, a
+/// full receiver the 16-bit ones, at the same size: two payloads, not one shared.
+#[test]
+fn a_small_16_bit_source_is_coded_apart_for_the_proxy_and_the_full_receiver() {
+    // 8-bit planes unlike the 16-bit ones, to tell which a payload was coded from.
+    let f = halves(40, 40, 200, 200);
+    let cache = EncodeCache::default();
+    let full = Wants {
+        video: true,
+        new_format: true,
+        ..Default::default()
+    };
+    let proxy = Wants {
+        low: true,
+        ..full.clone()
+    };
+    let p = sent_picture(&f, &proxy, &cache);
+    let g = sent_picture(&f, &full, &cache);
+    assert_eq!((p.width, g.width), (64, 64));
+    assert!(
+        p.planes[0].data[0] < 60,
+        "the proxy's from the 8-bit planes"
+    );
+    assert!(
+        g.planes[0].data[0] > 180,
+        "the full receiver's from the 16-bit ones"
+    );
+}
+
+/// An IDN receiver answers every UDP probe (§6.3.1): one whose port answers neither is
+/// behind a path UDP doesn't cross, and its media goes on the control connection instead
+/// (UDP was used anyway: no media at all). An NDI receiver's silence proves nothing.
+#[test]
+fn udp_unanswered_by_an_idn_receiver_is_not_used() {
+    use crate::transport::udp::{is_probe, probe_reply};
+    use std::net::UdpSocket;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    assert!(super::open_udp(ip, (port, 7), (port, 8), true).is_err());
+    assert!(super::open_udp(ip, (port, 7), (port, 8), false).is_ok());
+    let answering = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = answering.local_addr().unwrap().port();
+    answering
+        .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let replier = {
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let mut b = [0u8; 64];
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok((n, from)) = answering.recv_from(&mut b)
+                    && is_probe(&b[..n], &[7, 8])
+                {
+                    let p: [u8; 7] = b[..7].try_into().unwrap();
+                    let _ = answering.send_to(&probe_reply(&p), from);
+                }
+            }
+        })
+    };
+    assert!(super::open_udp(ip, (port, 7), (port, 8), true).is_ok());
+    stop.store(true, Ordering::Relaxed);
+    replier.join().unwrap();
+}
+
+/// A receiver far behind on a shared encoder's HX, its queue cut with no keyframe left in
+/// it, asks the encoder for one (bug run 2026-12): nothing asked, and its picture waited
+/// for the encoder's own interval, or a file's next keyframe.
+#[test]
+fn an_hx_cut_asks_the_shared_encoder_for_a_keyframe() {
+    use super::{CodecHub, EncKey, EncSlot};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let slot = EncSlot {
+        key: EncKey {
+            codec: crate::codec::Codec::H264,
+            size: None,
+            low: false,
+            only: false,
+        },
+        input: Arc::default(),
+        subscribers: Default::default(),
+        keyframe: AtomicBool::new(false),
+        passing: AtomicBool::new(false),
+    };
+    let q = Arc::new(FrameQueue::default());
+    slot.subscribers.lock_ok().push(q.clone());
+    let hx = |n: usize| {
+        Arc::new(MediaFrame {
+            hx_video: Some((*b"H264", n == 0, vec![n as u8])),
+            ..Default::default()
+        })
+    };
+    for n in 0..FrameQueue::MAX {
+        CodecHub::deliver(&slot, hx(n));
+    }
+    assert!(!slot.keyframe.load(Ordering::Relaxed));
+    // Nobody reads: the next finds the queue full, its only keyframe at the front.
+    CodecHub::deliver(&slot, hx(FrameQueue::MAX));
+    assert!(q.needs_key());
+    assert!(slot.keyframe.load(Ordering::Relaxed));
+}
+
+/// A sound block that comes twice (straight, then from a shared encoder the receiver just
+/// joined, out of its input) is taken once (bug run 2026-12: heard twice).
+#[test]
+fn a_sound_block_is_taken_once() {
+    use super::session::sound_sent_before;
+    let block = || {
+        Arc::new(MediaFrame {
+            audio: crate::samples::Samples::share(vec![vec![0.0; 128]; 2]),
+            sample_rate: 48_000,
+            ..Default::default()
+        })
+    };
+    let mut sent = std::collections::VecDeque::new();
+    let a = block();
+    assert!(!sound_sent_before(&mut sent, &a));
+    let again = Arc::clone(&a);
+    assert!(sound_sent_before(&mut sent, &again));
+    // Another block, the same sound: not the same block.
+    assert!(!sound_sent_before(&mut sent, &block()));
+}
+
+/// A receiver taking its sound from this machine's rings (§E.26) gets no bundling, whatever
+/// `x_idn_audio_ms` it asks: every block goes into the sound ring as it was made (bug run
+/// 2026-12: a joined block isn't numbered, counted as there already, and was lost). One
+/// over the network asking the same still gets bundles.
+#[test]
+fn a_receiver_on_the_rings_gets_every_sound_block_unjoined() {
+    use super::bundle::Bundle;
+    use super::session::bundle_ms;
+    let cache = EncodeCache::default();
+    let _rings = super::RingUse::new(&cache.machine);
+    let block = |k: i64| {
+        let f = Arc::new(MediaFrame {
+            audio: crate::samples::Samples::share(vec![vec![0.5; 32]; 2]),
+            sample_rate: 48_000,
+            timestamp: k * 6667,
+            ..Default::default()
+        });
+        cache.machine.number(&f);
+        f
+    };
+    let (mut ring, mut net) = (Bundle::default(), Bundle::default());
+    let (mut to_ring, mut to_net) = (Vec::new(), Vec::new());
+    for k in 0..16 {
+        let f = block(k);
+        to_ring.extend(ring.take(f.clone(), bundle_ms(10, false, true)));
+        to_net.extend(net.take(f, bundle_ms(10, false, false)));
+    }
+    assert_eq!(to_ring.len(), 16, "each block as it was made");
+    for f in &to_ring {
+        assert!(matches!(cache.machine.sound(f), super::InRing::At(_)));
+    }
+    // 10 ms is 480 samples: fifteen blocks of 32 make one packet.
+    assert_eq!(to_net.len(), 1);
+    assert_eq!(to_net[0].audio[0].len(), 480);
+    // (Such a joined block, on the rings, would count as there already.)
+    assert_eq!(cache.machine.sound(&to_net[0]), super::InRing::Stale);
+}
+
+/// A receiver on this machine that can take the rings (§E.26) gets its sound unjoined from
+/// before they are offered until it answers, whatever `x_idn_audio_ms` it asks (bug run
+/// 2026-12: a sound-only output's blocks were all joined, none was one the rings numbered,
+/// and the rings were never offered). It said no, or didn't answer in time: joined as asked.
+#[test]
+fn a_receiver_that_can_take_the_rings_is_offered_them_before_any_joining() {
+    use super::bundle::Bundle;
+    use super::session::{RINGS_ANSWER_WAIT, bundle_ms, rings_unjoined};
+    use std::time::Instant;
+    let cache = EncodeCache::default();
+    let _rings = super::RingUse::new(&cache.machine);
+    let block = |k: i64| {
+        let f = Arc::new(MediaFrame {
+            audio: crate::samples::Samples::share(vec![vec![0.5; 32]; 2]),
+            sample_rate: 48_000,
+            timestamp: k * 6667,
+            ..Default::default()
+        });
+        cache.machine.number(&f);
+        f
+    };
+    let mut b = Bundle::default();
+    let mut waiting = None;
+    // Not offered yet: each block as it was made, written in the sound ring (with which the
+    // session offers the rings).
+    let unjoined = rings_unjoined(true, false, false, &mut waiting);
+    assert!(unjoined);
+    let mut sent = Vec::new();
+    for k in 0..4 {
+        sent.extend(b.take(block(k), bundle_ms(10, false, unjoined)));
+    }
+    assert_eq!(sent.len(), 4);
+    for f in &sent {
+        assert!(matches!(cache.machine.sound(f), super::InRing::At(_)));
+    }
+    let (_, offer) = cache.machine.offer().expect("offered");
+    assert!(offer.contains("audio_ring"), "{offer}");
+    // Offered, the answer on its way: still each block as it was made.
+    assert!(rings_unjoined(true, true, false, &mut waiting));
+    assert!(waiting.is_some());
+    // It took them: still each block as it was made.
+    assert!(rings_unjoined(true, true, true, &mut waiting));
+    // It said no (no candidate any more): joined as it asked, 10 ms of 32-sample blocks.
+    let joined = rings_unjoined(false, true, false, &mut waiting);
+    assert!(!joined);
+    assert!(waiting.is_none());
+    let mut sent = Vec::new();
+    for k in 4..20 {
+        sent.extend(b.take(block(k), bundle_ms(10, false, joined)));
+    }
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].audio[0].len(), 480);
+    // An offer unanswered in time: joined as asked; a yes later, unjoined again.
+    let mut waiting = Instant::now().checked_sub(RINGS_ANSWER_WAIT);
+    assert!(waiting.is_some());
+    assert!(!rings_unjoined(true, true, false, &mut waiting));
+    assert!(rings_unjoined(true, true, true, &mut waiting));
+}
+
+/// A receiver on multicast has nothing made for it: it is credited with what the stream put
+/// on the wire while it was on it (bug run 2026-12: a message was made for it alone, thrown
+/// away, and counted), the full picture or the proxy and the sound. Its first look only
+/// notes where the streams are.
+#[test]
+fn a_multicast_receiver_is_credited_with_what_the_stream_sent() {
+    use super::McSent;
+    use super::session::{GroupShare, group_share};
+    let sent = McSent::default();
+    // Sent before the receivers looked: not theirs.
+    sent.message(0, 5_000);
+    sent.frame([true, false, false]);
+    let full = Wants {
+        video: true,
+        audio: true,
+        ..Default::default()
+    };
+    let proxy = Wants {
+        low: true,
+        ..full.clone()
+    };
+    let (mut seen_full, mut seen_proxy) = (None, None);
+    assert_eq!(
+        group_share(&sent, &mut seen_full, &full),
+        GroupShare::default()
+    );
+    assert_eq!(
+        group_share(&sent, &mut seen_proxy, &proxy),
+        GroupShare::default()
+    );
+    let mut seen_sound = seen_full;
+    // An interlaced picture (two fields) with its proxy and a block of sound, then a block.
+    sent.message(0, 40_000);
+    sent.message(0, 39_000);
+    sent.message(1, 9_000);
+    sent.message(2, 800);
+    sent.frame([true, true, true]);
+    sent.message(2, 800);
+    sent.frame([false, false, true]);
+    assert_eq!(
+        group_share(&sent, &mut seen_full, &full),
+        GroupShare {
+            video_messages: 2,
+            pictures: 1,
+            video_bytes: 79_000,
+            audio_messages: 2,
+            audio_bytes: 1_600,
+        }
+    );
+    assert_eq!(
+        group_share(&sent, &mut seen_proxy, &proxy),
+        GroupShare {
+            video_messages: 1,
+            pictures: 1,
+            video_bytes: 9_000,
+            audio_messages: 2,
+            audio_bytes: 1_600,
+        }
+    );
+    // Nothing new: nothing more. Sound only: no pictures.
+    assert_eq!(
+        group_share(&sent, &mut seen_full, &full),
+        GroupShare::default()
+    );
+    let sound = Wants {
+        audio: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        group_share(&sent, &mut seen_sound, &sound),
+        GroupShare {
+            audio_messages: 2,
+            audio_bytes: 1_600,
+            ..Default::default()
+        }
+    );
 }

@@ -18,13 +18,16 @@ struct Globals {
     size: vec4<u32>,
     // Words a row: luma, chroma; first word of Cb, of Cr.
     strides: vec4<u32>,
-    // Transition: kind (0 none, 1 mix, 2 wipe, 3 fade, 4 luma wipe, 5 zoom: the preview
-    // layer placed where it has grown to), wipe direction (0 left,
+    // Transition: kind (0 none, 1 mix, 2 wipe, 3 fade, 4 luma wipe, 5 zoom: the preview's
+    // bus scaled into `zoom`), wipe direction (0 left,
     // 1 right, 2 down, 3 up, 4 circle; a luma wipe: 1 inverted), soft edge, position.
     trans: vec4<f32>,
     // Fade-to-black level; whether the preview layer is there; whether a stinger's clip
     // (layer 2) goes over the bus.
     misc: vec4<f32>,
+    // A zoom's rectangle in the program: x (even), y, width, height (compose.rs's
+    // `zoom_rect`).
+    zoom: vec4<f32>,
 };
 
 struct Layer {
@@ -50,7 +53,8 @@ struct Layer {
 // The HDR program's pass (R.24, idn-switcher.md §S.34): built from this file with these
 // two set (gpu_hdr.rs). Its pictures are 16-bit BT.2100 samples (two to a word; an 8-bit
 // value v is v × 256), mixed without the 8-bit rounding, and written as P216 (Y, then Cb
-// and Cr interleaved, two samples to a word).
+// and Cr interleaved, two samples to a word), or as P016 when `size.w` is 1 (§S.2a: half
+// the chroma rows, each the mean, rounded up, of the two 16-bit rows it replaces).
 const HDR: bool = false;
 const S: f32 = 1.0;
 
@@ -160,6 +164,56 @@ fn coverage(l: Layer, plane: u32, i: i32, j: i32) -> f32 {
     return ceil((a + b) / 2.0);
 }
 
+// The preview's bus picture at a sample of the program, its bars too: plane 3 is its
+// coverage (0 in its bars; the picture's alpha inside them).
+fn preview_bus(plane: u32, i: u32, row: u32) -> f32 {
+    if plane < 3u {
+        return bus(1u, plane, i, row);
+    }
+    let l = layers[1];
+    let p = inside(l, 0u, i, row);
+    if p.x == 0 {
+        return 0.0;
+    }
+    return sample(l, 3u, p.y, p.z);
+}
+
+// A zoom's preview at index (i, j) of its rectangle (`g.zoom`): the whole bus picture
+// (`preview_bus`, the program's size) scaled into it, bilinear with the CPU's 8-bit
+// weights, as compose.rs scales the bus picture.
+fn zoomed(plane: u32, i: u32, j: u32) -> f32 {
+    let chroma = plane == 1u || plane == 2u;
+    let sw = select(g.size.x, g.size.z, chroma);
+    let sh = g.size.y;
+    let ow = select(u32(g.zoom.z), (u32(g.zoom.z) + 1u) / 2u, chroma);
+    let oh = u32(g.zoom.w);
+    let fx = clamp((f32(i) + 0.5) * f32(sw) / f32(ow) - 0.5, 0.0, f32(sw - 1u));
+    let fy = clamp((f32(j) + 0.5) * f32(sh) / f32(oh) - 0.5, 0.0, f32(sh - 1u));
+    let xa = u32(floor(fx));
+    let ya = u32(floor(fy));
+    let wx = round((fx - floor(fx)) * 256.0);
+    let wy = round((fy - floor(fy)) * 256.0);
+    let xb = min(xa + 1u, sw - 1u);
+    let yb = min(ya + 1u, sh - 1u);
+    let top = preview_bus(plane, xa, ya) * (256.0 - wx) + preview_bus(plane, xb, ya) * wx;
+    let bot = preview_bus(plane, xa, yb) * (256.0 - wx) + preview_bus(plane, xb, yb) * wx;
+    if HDR {
+        return (top * (256.0 - wy) + bot * wy) / 65536.0;
+    }
+    return floor((top * (256.0 - wy) + bot * wy + 32768.0) / 65536.0);
+}
+
+// The coverage (0–255) of a zoom's preview with alpha at index (i, j) of its rectangle:
+// for chroma the mean of its two pixels', rounded up (as `coverage`).
+fn zoomed_coverage(plane: u32, i: u32, j: u32) -> f32 {
+    if plane == 0u {
+        return round(zoomed(3u, i, j) / S);
+    }
+    let a = round(zoomed(3u, 2u * i, j) / S);
+    let b = select(a, round(zoomed(3u, 2u * i + 1u, j) / S), 2u * i + 1u < u32(g.zoom.z));
+    return ceil((a + b) / 2.0);
+}
+
 fn key_weight(a: f32, o: f32) -> f32 {
     return floor((a * o + 127.0) / 255.0);
 }
@@ -211,9 +265,19 @@ fn composite(plane: u32, i: u32, row: u32) -> f32 {
                 v = lerp8(v, n, k);
             }
         } else if kind == 5u {
-            // A zoom: the preview where its (grown) layer covers, the program around it.
-            if inside(layers[1], plane, i, row).x != 0 {
-                v = n;
+            // A zoom: the preview's bus picture, bars and all, scaled into the zoom's
+            // rectangle (keyed by its coverage when it has alpha), the program around it.
+            let chroma = plane == 1u || plane == 2u;
+            let zx = select(u32(g.zoom.x), u32(g.zoom.x) / 2u, chroma);
+            let zw = select(u32(g.zoom.z), (u32(g.zoom.z) + 1u) / 2u, chroma);
+            let zy = u32(g.zoom.y);
+            if i >= zx && i < zx + zw && row >= zy && row < zy + u32(g.zoom.w) {
+                let s = zoomed(plane, i - zx, row - zy);
+                if layers[1].size.w == 0u {
+                    v = s;
+                } else {
+                    v = lerp8(v, s, key_weight(zoomed_coverage(plane, i - zx, row - zy), 256.0));
+                }
             }
         } else if kind == 3u {
             if t < 0.5 {
@@ -255,7 +319,9 @@ fn composite(plane: u32, i: u32, row: u32) -> f32 {
             }
         }
     }
-    // A stinger's clip over the bus, keyed by its coverage.
+    // A stinger's clip over the bus, keyed by its coverage. Its bars (a clip not the
+    // program's shape) are black over the bus when it has no alpha and clear when it
+    // has, as the CPU's fitted clip is.
     if g.misc.z > 0.5 {
         let l = layers[2];
         let p = inside(l, plane, i, row);
@@ -266,6 +332,8 @@ fn composite(plane: u32, i: u32, row: u32) -> f32 {
             } else {
                 v = lerp8(v, s, key_weight(coverage(l, plane, p.y, p.z), 256.0));
             }
+        } else if l.size.w == 0u {
+            v = black(plane);
         }
     }
     // Fade to black.
@@ -300,12 +368,30 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 outb[(row * w + x) >> 1u] = a | (b << 16u);
             }
         }
+        let c0 = (w * g.size.y) >> 1u;
+        if g.size.w == 0u {
+            for (var b = 0u; b < 4u; b++) {
+                let c = gx * 4u + b;
+                if c < g.size.z {
+                    let cb = q16(composite(1u, c, row));
+                    let cr = q16(composite(2u, c, row));
+                    outb[c0 + row * g.size.z + c] = cb | (cr << 16u);
+                }
+            }
+            return;
+        }
+        // P016: a chroma row for each two rows, made on the first (the last row of an
+        // odd height alone), as the P216 picture's rows averaged down would be.
+        if (row & 1u) == 1u {
+            return;
+        }
+        let below = min(row + 1u, g.size.y - 1u);
         for (var b = 0u; b < 4u; b++) {
             let c = gx * 4u + b;
             if c < g.size.z {
-                let cb = q16(composite(1u, c, row));
-                let cr = q16(composite(2u, c, row));
-                outb[((w * g.size.y) >> 1u) + row * g.size.z + c] = cb | (cr << 16u);
+                let cb = (q16(composite(1u, c, row)) + q16(composite(1u, c, below)) + 1u) / 2u;
+                let cr = (q16(composite(2u, c, row)) + q16(composite(2u, c, below)) + 1u) / 2u;
+                outb[c0 + (row / 2u) * g.size.z + c] = cb | (cr << 16u);
             }
         }
         return;

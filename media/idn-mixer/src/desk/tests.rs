@@ -29,7 +29,8 @@ fn peak(v: &[f32]) -> f32 {
 }
 
 /// A stand-in for the plugin host: each chain a gain of 2 after `latency` samples;
-/// with `drop`, results never come; with `nan`, they are NaN.
+/// with `drop`, results never come; with `nan`, they are NaN. Counts the blocks' results
+/// handed back.
 #[derive(Default)]
 struct Fake {
     latency: u32,
@@ -37,6 +38,7 @@ struct Fake {
     nan: std::sync::atomic::AtomicBool,
     lines: std::sync::Mutex<BTreeMap<(u32, usize), std::collections::VecDeque<f32>>>,
     done: std::sync::Mutex<BTreeMap<u64, Vec<ChainAudio>>>,
+    recycled: std::sync::atomic::AtomicUsize,
 }
 
 impl Inserts for Fake {
@@ -66,6 +68,11 @@ impl Inserts for Fake {
     fn take(&self, seq: u64, _wait: Duration) -> Option<Vec<ChainAudio>> {
         self.done.lock_ok().remove(&seq)
     }
+
+    fn recycle(&self, _results: Vec<ChainAudio>) {
+        self.recycled
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 fn impulse_at(block: usize, at: usize) -> impl Fn(usize) -> Vec<Vec<f32>> {
@@ -84,6 +91,11 @@ fn plain(d: &Desk) -> Settings {
     for c in &mut s.channels {
         c.eq_on = false;
         c.pan = -1.0;
+    }
+    // Every bus on the output of its own number (a new desk leaves the matrix mixes, the
+    // FX returns and the stream bus unpatched).
+    for (j, o) in s.outputs.iter_mut().enumerate() {
+        *o = format!("bus:{j}");
     }
     // No built-in effects either: the FX returns pass their sends as they are.
     for f in &mut s.fx {

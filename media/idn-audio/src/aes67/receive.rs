@@ -41,11 +41,13 @@ pub struct Aes67Receiver {
 }
 
 impl Aes67Receiver {
-    /// Starts receiving; `on_block(block, timestamp)` gets the sound (`timestamp` in IDN's
-    /// units: 100 ns since 1970, UTC, of the block's first sample).
+    /// Starts receiving; `on_block(block, timestamp, on_site_clock)` gets the sound
+    /// (`timestamp` in IDN's units: 100 ns since 1970, UTC, of the block's first sample;
+    /// `on_site_clock`: it is the stream's media clock on this machine's grandmaster, so
+    /// its samples are cut by the site clock, [`RecvStats::ptp`]).
     pub fn start(
         cfg: &RecvConfig,
-        mut on_block: impl FnMut(AudioBlock, i64) + Send + 'static,
+        mut on_block: impl FnMut(AudioBlock, i64, bool) + Send + 'static,
     ) -> io::Result<Aes67Receiver> {
         let d = cfg.sdp.clone();
         let clock: Arc<Mutex<Option<(String, u8)>>> = Arc::new(Mutex::new(d.ptp.clone()));
@@ -213,13 +215,7 @@ impl Aes67Receiver {
                             for (i, x) in whole.iter().enumerate() {
                                 chans[i % ch].push(*x);
                             }
-                            on_block(
-                                AudioBlock {
-                                    sample_rate: d.rate,
-                                    channels: chans,
-                                },
-                                idn_timestamp(t.0),
-                            );
+                            on_block(AudioBlock::new(d.rate, chans), idn_timestamp(t.0), t.1);
                             let mut x = st.lock_ok();
                             x.blocks += 1;
                             x.ptp = t.1;
@@ -260,7 +256,6 @@ impl Aes67Receiver {
         *self.clock.lock_ok() = ptp;
     }
 }
-
 
 /// A block's first sample (an RTP timestamp) as site time, and whether that is the
 /// media clock on this machine's grandmaster. On it: the full media time is the one

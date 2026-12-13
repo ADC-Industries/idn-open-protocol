@@ -8,6 +8,11 @@ use super::*;
 /// The format kept for the next start.
 pub(super) const FORMAT_FILE: &str = "format.json";
 
+/// How long the streams and recordings get to finish before a restart for a new format
+/// (as at the program's end).
+#[cfg(feature = "ffmpeg")]
+const RESTART_CLOSE_WAIT: Duration = Duration::from_secs(5);
+
 /// The format kept in `dir` for the next start: (width, height, frame rate, as asked).
 pub fn saved_format(dir: &std::path::Path) -> Option<(usize, usize, (u32, u32), String)> {
     let v: Value = super::saved::load_state(&dir.join(FORMAT_FILE))?;
@@ -39,8 +44,7 @@ impl Service {
         let b = serde_json::to_vec(&json!({ "format": f })).map_err(|e| e.to_string())?;
         idn_common::fsutil::write_atomic(&state_dir().join(FORMAT_FILE), &b)
             .map_err(|e| format!("saving the format: {e}"))?;
-        let now = self.sw.state()["format"].clone();
-        let same = now["width"] == w && now["height"] == h && now["fps"] == json!([fps.0, fps.1]);
+        let same = self.sw.program_format() == (w, h, fps);
         if same {
             return Ok(json!({ "restart": false }));
         }
@@ -50,9 +54,16 @@ impl Service {
             idn_open_protocol::log::log(&format!(
                 "switcher: the format is now {f}: starting again"
             ));
+            // Streams and recordings started since the check above (another client, a cue)
+            // are finished, not cut off by the exit: an mp4 without its index can't be
+            // played (bug run 2026-12).
+            #[cfg(feature = "ffmpeg")]
+            let gateway = self.streams.gateway.clone();
             // (After the answer has gone.)
-            std::thread::spawn(|| {
+            std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(300));
+                #[cfg(feature = "ffmpeg")]
+                gateway.close(RESTART_CLOSE_WAIT);
                 std::process::exit(idn_common::supervisor::AGAIN_NOW);
             });
             return Ok(json!({ "restart": true }));
@@ -63,8 +74,7 @@ impl Service {
     /// The format kept for the next start, when it isn't the one running.
     pub(super) fn format_next(&self) -> Option<String> {
         let (w, h, fps, f) = saved_format(&state_dir())?;
-        let now = self.sw.state()["format"].clone();
-        let same = now["width"] == w && now["height"] == h && now["fps"] == json!([fps.0, fps.1]);
+        let same = self.sw.program_format() == (w, h, fps);
         (!same).then_some(f)
     }
 }

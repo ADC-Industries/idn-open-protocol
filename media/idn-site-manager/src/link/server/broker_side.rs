@@ -23,11 +23,7 @@ impl SiteManager {
 
     /// `idn/<machine>/status`, retained.
     pub(super) fn publish_status(&self, fp: &str) {
-        let Some(m) = self
-            .machines()
-            .ok()
-            .and_then(|v| v.into_iter().find(|m| m.fingerprint == fp))
-        else {
+        let Some(m) = self.machine_now(fp) else {
             return;
         };
         if m.topic.is_empty() {
@@ -111,7 +107,7 @@ impl SiteManager {
                     .collect()
             }
             // A Node's local MQTT, bridged up (idn-site-manager.md §SM.6.4): `idn/<machine>/local/<topic>`.
-            wire::OP_MESSAGE if it.kind == "idn.mqtt" => {
+            wire::OP_MESSAGE if it.kind == KIND_MQTT => {
                 let Some(mut msg) = idn_mqtt::bridge_decode(&it.payload) else {
                     return Vec::new();
                 };
@@ -157,15 +153,33 @@ impl SiteManager {
         let mut cursor = 0u64;
         // Items at or below this were published to everyone once already.
         let mut published_upto = 0u64;
-        // The held items are read again from the start when a session subscribes (one that
-        // may take them); and, as a fallback, every [`RESCAN_EVERY`] while a persistent
-        // session exists, else every [`RESCAN_IDLE`] (items past the hold let go). The
-        // fallback's deadline is kept across passes, so traffic doesn't push it back.
+        // Items at or below this are published again in the reading under way, to the
+        // persistent sessions: set when a session subscribed (one that may take what is
+        // held), cleared once that reading is through. Only then is a held item published
+        // again: a fallback reading lets go of the items past the hold and publishes
+        // nothing again (code review 2026-12).
+        let mut again_upto = 0u64;
+        // The held items are read again from the start when a session subscribes; and, as
+        // a fallback, every [`RESCAN_EVERY`] while a persistent session exists, else every
+        // [`RESCAN_IDLE`] (items past the hold let go). The fallback's deadline is kept
+        // across passes, so traffic doesn't push it back.
         let mut fallback = Fallback::new(std::time::Instant::now());
         loop {
+            // A session that subscribed while every pass found new items: its reading
+            // starts now, not once the inbox runs dry.
+            let subscribed = tokio::select! {
+                biased;
+                _ = self.0.rescan.notified() => true,
+                _ = std::future::ready(()) => false,
+            };
+            if subscribed {
+                cursor = 0;
+                again_upto = published_upto;
+                fallback.read_all(std::time::Instant::now());
+            }
             if fallback.due(std::time::Instant::now()) {
                 // Reached here too, not only while waiting, so a site that never runs
-                // out of new items still reads the held ones again.
+                // out of new items still lets go of the held ones past the hold.
                 if self.fallback_fires(&mut fallback) {
                     cursor = 0;
                 }
@@ -177,11 +191,14 @@ impl SiteManager {
                 .and_then(Result::ok)
                 .unwrap_or_default();
             if batch.is_empty() {
+                // Every held item read: the reading for a subscription is through.
+                again_upto = 0;
                 let deadline = tokio::time::Instant::from_std(fallback.next);
                 tokio::select! {
                     _ = ev.recv() => {}
                     _ = self.0.rescan.notified() => {
                         cursor = 0;
+                        again_upto = published_upto;
                         fallback.read_all(std::time::Instant::now());
                     }
                     _ = tokio::time::sleep_until(deadline) => {
@@ -192,36 +209,76 @@ impl SiteManager {
                 }
                 continue;
             }
-            // Those delivered (or whose machine is gone) marked done together, in one commit
-            // off the runtime's threads, after the batch.
-            let mut done = Vec::new();
-            for (seq, fp, at, it) in batch {
-                cursor = seq;
+            // The batch handed over off the runtime's threads: its reads, the broker's
+            // commits for what persistent sessions keep, and the one commit of those done
+            // (code review 2026-12).
+            let me = self.clone();
+            let handed = tokio::task::spawn_blocking(move || {
+                me.deliver_batch(batch, cursor, published_upto, again_upto)
+            })
+            .await;
+            match handed {
+                Ok((c, p)) => {
+                    cursor = c;
+                    published_upto = p;
+                }
+                Err(e) => {
+                    // (As a panic here in the task itself would: delivery ends.)
+                    idn_open_protocol::log::log(&format!("site manager: inbox delivery: {e}"));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// One batch of the inbox ([`deliver`](Self::deliver)'s) handed to the broker, in
+    /// order: each item published unless it was already and no session subscribed since
+    /// ([`publish_now`]); those delivered, past the hold, or whose machine is gone marked
+    /// done together in one commit after the batch. The last sequence read and the newest
+    /// published come back.
+    fn deliver_batch(
+        &self,
+        batch: Vec<(u64, String, i64, Item)>,
+        mut cursor: u64,
+        mut published_upto: u64,
+        again_upto: u64,
+    ) -> (u64, u64) {
+        let mut done = Vec::new();
+        // Each machine's record read once a batch, not for each of its items (bug run
+        // 2026-12); one not found is looked for again at its next item, as before.
+        let mut machines: HashMap<String, Machine> = HashMap::new();
+        for (seq, fp, at, it) in batch {
+            cursor = seq;
+            if !machines.contains_key(&fp) {
                 let Some(m) = self.machine(&fp) else {
                     done.push(seq);
                     continue;
                 };
-                let again = seq <= published_upto;
-                let mut stored = 0;
+                machines.insert(fp.clone(), m);
+            }
+            let m = &machines[&fp];
+            let again = seq <= published_upto;
+            let mut stored = 0;
+            if publish_now(seq, published_upto, again_upto) {
                 let tags = self.inbox_tags(seq).unwrap_or_else(|| tags_text(&m.tags));
-                for msg in Self::to_mqtt(&m, at, &it, &tags) {
+                for msg in Self::to_mqtt(m, at, &it, &tags) {
                     stored += if again {
                         self.0.broker.publish_persistent(&msg).unwrap_or(0)
                     } else {
                         self.0.broker.publish(&msg).map_or(0, |r| r.0)
                     };
                 }
-                published_upto = published_upto.max(seq);
-                let hold = self.hold_days() as i64;
-                let young = hold == 0 || wire::now_ms() - at < hold * 24 * 3600 * 1000;
-                let keep = it.op != wire::OP_VALUES && stored == 0 && young;
-                if !keep {
-                    done.push(seq);
-                }
             }
-            let me = self.clone();
-            let _ = tokio::task::spawn_blocking(move || me.inbox_done_all(&done)).await;
+            published_upto = published_upto.max(seq);
+            let hold = self.hold_days() as i64;
+            let young = hold == 0 || wire::now_ms() - at < hold * 24 * 3600 * 1000;
+            let keep = it.op != wire::OP_VALUES && stored == 0 && young;
+            if !keep {
+                done.push(seq);
+            }
         }
+        let _ = self.inbox_done_all(&done);
+        (cursor, published_upto)
     }
 
     /// Runs the due fallback: whether the held items are read again from the start now
@@ -256,33 +313,14 @@ impl SiteManager {
                 Hook::Down {
                     machine,
                     topic,
-                    mut msg,
+                    msg,
                 } => {
-                    let Some(m) = self.machine_by_topic(&machine) else {
-                        continue;
-                    };
-                    if !rumqttc::v5::mqttbytes::valid_topic(&topic) {
-                        continue;
-                    }
-                    // The API's checks for its `to`: not revoked, its queue not full.
-                    if let Err(e) = self.down_open(&m.fingerprint) {
-                        static SAID: std::sync::Mutex<idn_open_protocol::log::Throttle> =
-                            std::sync::Mutex::new(idn_open_protocol::log::Throttle::new(
-                                Duration::from_secs(60),
-                            ));
-                        SAID.lock_ok().log(
-                            &format!("site manager: down to {machine}: {e} (dropped)"),
-                            "down messages dropped",
-                        );
-                        continue;
-                    }
-                    msg.topic = topic;
-                    let it = Item::new(wire::OP_MESSAGE, "idn.mqtt", idn_mqtt::bridge_encode(&msg));
-                    if let Err(e) = self.send_down(&m.fingerprint, &it) {
-                        idn_open_protocol::log::log(&format!(
-                            "site manager: down to {machine}: {e}"
-                        ));
-                    }
+                    // (Its reads and its commit off the runtime's workers, one after
+                    // another as they came: code review 2026-12.)
+                    let me = self.clone();
+                    let _ =
+                        tokio::task::spawn_blocking(move || me.bridge_down(&machine, topic, msg))
+                            .await;
                 }
                 Hook::Nack { machine, id, msg } => {
                     let body: serde_json::Value = serde_json::from_slice(&msg.payload)
@@ -310,6 +348,34 @@ impl SiteManager {
                     tokio::spawn(self.clone().run_command(machine, kind, msg, saved));
                 }
             }
+        }
+    }
+
+    /// A message an application published to `idn/<machine>/to/<topic>`, queued to go
+    /// down to the machine's own broker (idn-site-manager.md §SM.6.4) after the API's
+    /// checks for its `to` (not revoked, its queue not full); one that can't go is dropped
+    /// and said in the log.
+    fn bridge_down(&self, machine: &str, topic: String, mut msg: Msg) {
+        let Some(m) = self.machine_by_topic(machine) else {
+            return;
+        };
+        if !rumqttc::v5::mqttbytes::valid_topic(&topic) {
+            return;
+        }
+        if let Err(e) = self.down_open(&m.fingerprint) {
+            static SAID: std::sync::Mutex<idn_open_protocol::log::Throttle> = std::sync::Mutex::new(
+                idn_open_protocol::log::Throttle::new(Duration::from_secs(60)),
+            );
+            SAID.lock_ok().log(
+                &format!("site manager: down to {machine}: {e} (dropped)"),
+                "down messages dropped",
+            );
+            return;
+        }
+        msg.topic = topic;
+        let it = Item::new(wire::OP_MESSAGE, KIND_MQTT, idn_mqtt::bridge_encode(&msg));
+        if let Err(e) = self.send_down(&m.fingerprint, &it) {
+            idn_open_protocol::log::log(&format!("site manager: down to {machine}: {e}"));
         }
     }
 
@@ -420,8 +486,10 @@ impl SiteManager {
                 }
             }
         }
+        // (Kept for its life: a start that fails, or a stop, ends them; they stay held in
+        // the store for the next start. Bug run 2026-12.)
         for h in held {
-            tokio::spawn(self.clone().run_held(h));
+            self.keep_task(tokio::spawn(self.clone().run_held(h)));
         }
     }
 
@@ -442,7 +510,9 @@ impl SiteManager {
     }
 
     fn release_command(&self, id: &str) -> io::Result<()> {
-        self.0.store.write(|w| w.remove(COMMANDS, id).map(|_| ()))
+        self.0.store.write(|w| w.remove(COMMANDS, id).map(|_| ()))?;
+        self.0.commands_let_go.notify_waiters();
+        Ok(())
     }
 
     fn command_held(&self, id: &str) -> bool {
@@ -457,13 +527,21 @@ impl SiteManager {
     /// Cancels a held command (an administrator, idn-site-manager.md §SM.6.3): it isn't sent any more; one
     /// already being run isn't stopped. False when no such command is held.
     pub fn cancel_command(&self, id: &str, by: &str) -> io::Result<bool> {
-        let held = self.held_all().into_iter().find(|h| h.id() == id);
-        let Some(h) = held else { return Ok(false) };
-        self.release_command(id)?;
-        let kind = h.item().map(|i| i.kind).unwrap_or_default();
+        // By its key, and taken out in the same write (every held one was read to find
+        // it).
+        let Some(rec) = self.0.store.write(|w| w.remove(COMMANDS, id))? else {
+            return Ok(false);
+        };
+        self.0.commands_let_go.notify_waiters();
+        let h = serde_json::from_slice::<Held>(&rec).ok();
+        let kind = h
+            .as_ref()
+            .and_then(|h| h.item())
+            .map(|i| i.kind)
+            .unwrap_or_default();
         self.audit(
             by,
-            &h.fingerprint,
+            h.as_ref().map_or("", |h| h.fingerprint.as_str()),
             "command.cancel",
             serde_json::json!({ "id": id, "type": kind }),
         );
@@ -510,13 +588,48 @@ impl SiteManager {
             .collect()
     }
 
+    /// Waits until machine `fp` links (its `Online` among `linked`), `let_go` is told (a
+    /// held command let go: the caller looks at whether its own still is), or `left_ms`
+    /// pass.
+    async fn wait_linked(
+        &self,
+        fp: &str,
+        linked: &mut broadcast::Receiver<Event>,
+        let_go: tokio::sync::futures::Notified<'_>,
+        left_ms: i64,
+    ) {
+        let until = tokio::time::Instant::now() + Duration::from_millis(left_ms.max(0) as u64);
+        tokio::pin!(let_go);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep_until(until) => return,
+                _ = &mut let_go => return,
+                e = linked.recv() => match e {
+                    Ok(Event::Online(f)) if f == fp => return,
+                    Ok(_) => {}
+                    // Some missed (a burst of events): looked at again.
+                    Err(broadcast::error::RecvError::Lagged(_)) => return,
+                    // (Not while the Site Manager is: it holds the sender.)
+                    Err(broadcast::error::RecvError::Closed) => {
+                        tokio::time::sleep_until(until).await;
+                        return;
+                    }
+                },
+            }
+        }
+    }
+
     async fn run_held(self, h: Held) {
         let id = h.id();
         let Some(it) = h.item() else {
-            let _ = self.release_command(&id);
+            // (The commit off the runtime's workers: code review 2026-12.)
+            let me = self.clone();
+            let _ = tokio::task::spawn_blocking(move || me.release_command(&id)).await;
             return;
         };
         let deadline = h.deadline_ms;
+        // Machines linking, from before the first look at whether this one is online.
+        let mut linked = self.0.events.subscribe();
         let (status, payload) = loop {
             let left = deadline - wire::now_ms();
             if left <= 0 {
@@ -525,40 +638,54 @@ impl SiteManager {
                     b"the machine wasn't reachable in time".to_vec(),
                 );
             }
+            // (Waiting from before the look: a cancel after it wakes the wait below.)
+            let let_go = self.0.commands_let_go.notified();
+            // Stopping (a stop wakes the wait below too): it stays held for the next start,
+            // and this task lets go of the Site Manager and its store now, not at the
+            // deadline (bug run 2026-12).
+            if self.stopping() {
+                return;
+            }
             // Cancelled meanwhile (an administrator; a pin, a newer offer): not sent.
             if !self.command_held(&id) {
                 return;
             }
             let online = self.0.online.lock_ok().contains_key(&h.fingerprint);
             if !online {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                // Until it links, a held command is let go, or the deadline: the store
+                // isn't read meanwhile (it was every 500 ms, for a day for an update
+                // offer: code review 2026-12).
+                self.wait_linked(&h.fingerprint, &mut linked, let_go, left)
+                    .await;
                 continue;
             }
             let t = Duration::from_millis(left.min(60_000) as u64);
             match self.command_item(&h.fingerprint, &it, t).await {
                 Ok(a) => break a,
-                // The link dropped meanwhile, or the program is still at it: the same
-                // command again (the machine's claim gives the first run's answer,
-                // waiting for it while it runs), until the deadline.
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::NotConnected | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
-                }
-                Err(e) => break (wire::ST_ERROR, e.to_string().into_bytes()),
+                // The link dropped meanwhile (however it ended: cut mid-exchange too), or
+                // the program is still at it: the same command again (the machine's claim
+                // gives the first run's answer, waiting for it while it runs), until the
+                // deadline.
+                Err(e) => match held_again(&e) {
+                    Some(pause) => {
+                        let left = Duration::from_millis(left.max(0) as u64);
+                        tokio::time::sleep(pause.min(left)).await;
+                        continue;
+                    }
+                    None => break (wire::ST_ERROR, e.to_string().into_bytes()),
+                },
             }
         };
         let correlation = h.correlation.as_deref().and_then(unb64);
-        // The Site Manager's own (an update): its answer in the audit.
+        // The Site Manager's own (an update): its answer in the audit, with the way it
+        // went (an update's delivery on the LAN has its own entry, `via` `lan`).
         if h.response_topic.is_none() && it.kind.starts_with("idn.") {
             self.audit(
                 "site manager",
                 &h.fingerprint,
                 &format!("{}.answer", it.kind),
                 serde_json::json!({
+                    "via": "link",
                     "status": status,
                     "answer": String::from_utf8_lossy(&payload),
                 }),
@@ -733,6 +860,24 @@ impl Held {
     }
 }
 
+/// A held command's pause before it is sent again after its link failed at once (a link
+/// that ended but isn't yet gone from the online machines): not tried in a tight loop.
+const HELD_AGAIN_AFTER: Duration = Duration::from_secs(1);
+
+/// Whether a held command whose exchange failed with `e` is kept and sent again, after
+/// the pause given: always, but when the machine's answer, or the item itself, can't be
+/// read (then answered as an error). Only "not connected" and "timed out" were: a link
+/// cut mid-exchange (end of stream, reset, "link ended") answered the command with an
+/// error and dropped it (bug run 2026-12).
+fn held_again(e: &io::Error) -> Option<Duration> {
+    match e.kind() {
+        io::ErrorKind::InvalidData => None,
+        // (Not linked: the next look waits for its link; timed out: waited already.)
+        io::ErrorKind::NotConnected | io::ErrorKind::TimedOut => Some(Duration::ZERO),
+        _ => Some(HELD_AGAIN_AFTER),
+    }
+}
+
 /// The held items' fallback reading while a persistent session exists (a session
 /// subscribing reads them at once).
 const RESCAN_EVERY: Duration = Duration::from_secs(300);
@@ -745,6 +890,14 @@ const RESCAN_IDLE: Duration = Duration::from_secs(3600);
 /// the last reading.
 fn fallback_rescan(persistent: bool, since_last: Duration) -> bool {
     persistent || since_last >= RESCAN_IDLE
+}
+
+/// Whether inbox item `seq` is published as it is read: not published yet (to everyone),
+/// or published already (`published_upto`) and a session subscribed since, when
+/// `again_upto` was the newest published (to the persistent sessions, again). A held item
+/// a fallback reading comes to is only looked at for the hold (code review 2026-12).
+fn publish_now(seq: u64, published_upto: u64, again_upto: u64) -> bool {
+    seq > published_upto || seq <= again_upto
 }
 
 /// The inbox fallback's timing: when it next comes due and when the held items were last
@@ -803,6 +956,71 @@ mod rescan_tests {
         assert!(fallback_rescan(true, RESCAN_EVERY));
     }
 
+    /// A held command waiting for an offline machine ends with a stop: it held the Site
+    /// Manager and its store until its deadline, a day for an update offer, though a
+    /// removed tenant's database is to be let go (bug run 2026-12).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_ends_the_waits_of_held_commands() {
+        let d = idn_common::testing::TempDir::new("idn-sm-stop-held");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            quic: None,
+            mqtt: None,
+            stun: Vec::new(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let it = Item::new(wire::OP_REQUEST, "idn.test", Vec::new());
+        let h = Held {
+            machine: "booth".into(),
+            fingerprint: "a".repeat(64),
+            item: b64(store::encode(&it)),
+            response_topic: None,
+            correlation: None,
+            deadline_ms: wire::now_ms() + 3_600_000,
+        };
+        sm.hold_command(&h).unwrap();
+        let task = tokio::spawn(sm.clone().run_held(h));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        sm.shutdown().await;
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("ended by the stop, not the deadline")
+            .unwrap();
+    }
+
+    /// A held command whose link is cut mid-exchange stays held and is sent again (bug
+    /// run 2026-12); only an answer or item that can't be read ends it as an error.
+    #[test]
+    fn a_held_command_cut_short_is_sent_again() {
+        use io::ErrorKind as K;
+        for kind in [K::UnexpectedEof, K::ConnectionReset, K::BrokenPipe, K::Other] {
+            let e = io::Error::new(kind, "link ended");
+            assert_eq!(held_again(&e), Some(HELD_AGAIN_AFTER), "{kind:?}");
+        }
+        for kind in [K::NotConnected, K::TimedOut] {
+            assert_eq!(held_again(&io::Error::from(kind)), Some(Duration::ZERO));
+        }
+        assert_eq!(held_again(&io::Error::from(K::InvalidData)), None);
+    }
+
+    /// A held item is published again only in the reading after a session subscribed,
+    /// never at each fallback reading (code review 2026-12).
+    #[test]
+    fn a_held_item_is_published_again_only_after_a_subscription() {
+        // Not published yet: published.
+        assert!(publish_now(11, 10, 0));
+        // Published already, no session subscribed since (a fallback reading): not again.
+        assert!(!publish_now(5, 10, 0));
+        assert!(!publish_now(10, 10, 0));
+        // A session subscribed when 8 was the newest published: up to 8 again; 9 and 10,
+        // published to everyone after it subscribed, not.
+        assert!(publish_now(1, 10, 8));
+        assert!(publish_now(8, 10, 8));
+        assert!(!publish_now(9, 10, 8));
+    }
+
     /// New items every second (each a pass of the deliver loop) don't hold the fallback
     /// off: with a persistent session it fires every [`RESCAN_EVERY`], with none (the
     /// idle reading that lets expired items go) once [`RESCAN_IDLE`] passed.
@@ -856,13 +1074,9 @@ mod bridge_tests {
             ("arrived_ms".into(), "1".into()),
             ("unit".into(), "m/s".into()),
         ];
-        local.props.response_topic = Some("idn/site/events".into());
+        local.props.response_topic = Some(idn_mqtt::topic::SITE_EVENTS.into());
         local.props.correlation = Some(b"x".to_vec());
-        let it = Item::new(
-            wire::OP_MESSAGE,
-            "idn.mqtt",
-            idn_mqtt::bridge_encode(&local),
-        );
+        let it = Item::new(wire::OP_MESSAGE, KIND_MQTT, idn_mqtt::bridge_encode(&local));
         let out = SiteManager::to_mqtt(&m, 5, &it, "plant=PD");
         assert_eq!(out.len(), 1);
         let msg = &out[0];

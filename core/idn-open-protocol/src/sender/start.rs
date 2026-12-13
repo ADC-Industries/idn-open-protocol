@@ -74,6 +74,7 @@ impl Sender {
                 out,
                 offered,
                 cpu,
+                scaled: cache.scaled.planes.clone(),
                 slots: Mutex::default(),
                 coded: Mutex::default(),
                 passed: Default::default(),
@@ -140,7 +141,7 @@ impl Sender {
                     // Bounded: sessions in all and per address (each costs two threads
                     // and, once media flows, an encode).
                     // Per address as every server counts (an IPv6 host by its /64).
-                    let key = crate::web::limits::address_key(peer.ip());
+                    let key = crate::access::limits::address_key(peer.ip());
                     {
                         let mut m = by_ip.lock_ok();
                         let total: usize = m.values().sum();
@@ -198,19 +199,22 @@ impl Sender {
                             shared: shared.clone(),
                         });
                     }
-                    let (cfg, stop, metadata, ann, demand, cache) = (
-                        cfg.clone(),
-                        stop.clone(),
-                        metadata.clone(),
-                        announcement.clone(),
-                        mc_demand.clone(),
-                        cache.clone(),
-                    );
+                    let start = SessionStart {
+                        sock: s,
+                        peer,
+                        cfg: cfg.clone(),
+                        frames: rx,
+                        stop: stop.clone(),
+                        metadata: metadata.clone(),
+                        multicast_announcement: announcement.clone(),
+                        mc_demand: mc_demand.clone(),
+                        cache: cache.clone(),
+                        client: shared,
+                        link,
+                    };
                     let leave2 = leave.clone();
                     let spawned = std::thread::Builder::new().spawn(move || {
-                        if let Err(e) = serve(
-                            s, peer, cfg, rx, stop, metadata, ann, demand, cache, shared, link,
-                        ) {
+                        if let Err(e) = serve(start) {
                             if e.kind() == io::ErrorKind::PermissionDenied {
                                 log_refusal(&format!("receiver {peer}: {e}"));
                             } else {
@@ -246,6 +250,7 @@ impl Sender {
             cache: cache.clone(),
             taps: Mutex::default(),
             tap_wanted: Mutex::default(),
+            taps_422: Mutex::default(),
             #[cfg(feature = "gpu")]
             gpu_copies: Default::default(),
             #[cfg(feature = "gpu")]

@@ -9,8 +9,8 @@
 //! event (watch.rs).
 
 use crate::machines::{LinkSide, LinkSides};
-use idn_open_protocol::trust::{EnrolledDevice, NodeReport};
-use idn_open_protocol::web::problems::problem;
+use idn_authority::{EnrolledDevice, NodeReport};
+use idn_web::problems::problem;
 use serde_json::{Value, json};
 
 /// This Site Manager's version and build, as the machines' are compared with.
@@ -81,7 +81,7 @@ fn update_problem(machine: &str, state: &str, version: &str, why: &str) -> Optio
 pub(crate) fn link_problems(machine: &str, l: &LinkSide, own: &(String, String)) -> Vec<Value> {
     let mut out = Vec::new();
     out.extend(version_problem(machine, &l.version, "", own));
-    if let Some(u) = l.values.get("node/update") {
+    if let Some(u) = l.values.get(crate::updates::UPDATE_VALUE) {
         let u = &u["value"];
         let s = |k: &str| u[k].as_str().unwrap_or("");
         out.extend(update_problem(
@@ -183,12 +183,16 @@ pub(crate) fn rollup(
     let mut mismatched = Vec::new();
     for d in devices.iter().filter(|d| !d.revoked) {
         let r = reports.iter().find(|r| r.fingerprint == d.fingerprint);
-        let link = linked.get(&d.fingerprint).filter(|l| l.online);
-        let machine = r
-            .and_then(|r| r.report.attr("name"))
-            .filter(|n| !n.is_empty())
-            .unwrap_or(&d.name)
-            .to_owned();
+        let record = linked.get(&d.fingerprint);
+        let link = record.filter(|l| l.online);
+        // The machine list's name (one rule, `crate::machines::name_now`): offline, its
+        // link record's rather than the one it was enrolled by.
+        let machine = crate::machines::name_now(
+            r.and_then(|r| r.report.attr("name")),
+            record.and_then(|l| l.record["name"].as_str()),
+            &d.name,
+        )
+        .to_owned();
         let problems = match (r, link) {
             (Some(r), _) => machine_problems(r, own),
             // A machine connected on the link (a token join, or its LAN gone) reports
@@ -273,7 +277,6 @@ mod tests {
             fingerprint: fp.into(),
             name: name.into(),
             kind: "app".into(),
-            admin: false,
             revoked: false,
             online,
             relay: false,
@@ -368,7 +371,7 @@ mod tests {
             values: update
                 .map(|u| {
                     std::collections::BTreeMap::from([(
-                        "node/update".to_owned(),
+                        crate::updates::UPDATE_VALUE.to_owned(),
                         json!({"value": u, "time_ms": 1, "quality": "good"}),
                     )])
                 })

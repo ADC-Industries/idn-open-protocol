@@ -205,4 +205,59 @@ mod tests {
         let other = crate::xml::parse(&forged).unwrap();
         assert!(GpuSlots::open(&b, |k| other.attr(k)).unwrap().is_none());
     }
+
+    /// A device without `VK_KHR_external_memory_fd` enabled: no exportable buffer, an
+    /// error rather than a panic (bug run 2026-12).
+    #[test]
+    fn no_exportable_buffer_without_the_extension() {
+        let Some((a, _)) = two_devices() else {
+            eprintln!("no Vulkan GPU here: not tested");
+            return;
+        };
+        if vk_share::extension_enabled(&a.device) {
+            eprintln!("this device has the extension enabled: not tested");
+            return;
+        }
+        let Err(e) = exportable_buffer(&a, 1 << 16) else {
+            panic!("an exportable buffer without the extension");
+        };
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+    }
+
+    /// Shared memory larger than the device binds as one storage buffer isn't imported (the
+    /// CPU copies instead): bound whole, it was a validation error (bug run 2026-12).
+    #[test]
+    fn no_import_past_the_storage_binding_limit() {
+        let Some(hand) = open_device("test", true) else {
+            eprintln!("no GPU here: not tested");
+            return;
+        };
+        let lim = hand.device.limits();
+        let most = lim.max_storage_buffer_binding_size.min(lim.max_buffer_size);
+        let n = (most + (4 << 20)) as usize;
+        // SAFETY: an anonymous mapping, never written, unmapped after the imports are gone.
+        let mem = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                n,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mem, libc::MAP_FAILED);
+        let mem = mem as *mut u8;
+        // SAFETY: the mapping outlives both imports (each dropped at once).
+        let small = unsafe { import_host(&hand.device, mem, 1 << 20) };
+        if matches!(small, Ok(Some(_))) {
+            drop(small);
+            let big = unsafe { import_host(&hand.device, mem, n) };
+            assert!(matches!(big, Ok(None)), "imported past the limit: {big:?}");
+        } else {
+            eprintln!("this GPU can't import memory ({small:?}): not tested");
+        }
+        // SAFETY: as above.
+        unsafe { libc::munmap(mem as *mut _, n) };
+    }
 }

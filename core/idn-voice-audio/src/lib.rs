@@ -11,6 +11,9 @@
 //!   waits than its target, fades; mono or stereo out.
 //! - [`limit`]: talkers summed held under full scale (a smoothed limiter, a soft clip).
 //! - [`frame`]: the sound frame's 13-byte header from the server, and the client's.
+//! - [`hello`]: the timing settings in `hello`'s `link` block; [`have`]: a resume's
+//!   `have` text; [`reason`]: the `bye` and `talking` off reasons clients act on (the
+//!   server's and the handset library's one copy).
 //! - [`resample`]: a small streaming sample-rate converter (a 44.1 kHz microphone to
 //!   48 kHz, a mix to a sound card's rate).
 //!
@@ -19,12 +22,15 @@
 //! built (the Site Manager's Voice, which needs only the frame's header).
 
 pub mod frame;
+pub mod have;
+pub mod hello;
 pub mod jitter;
 pub mod limit;
 #[cfg(feature = "link")]
 pub mod link;
 #[cfg(feature = "opus")]
 pub mod opus;
+pub mod reason;
 pub mod resample;
 #[cfg(feature = "opus")]
 pub mod talker;

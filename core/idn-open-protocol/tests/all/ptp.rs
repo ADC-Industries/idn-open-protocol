@@ -474,3 +474,43 @@ fn a_v1_clock_told_to_lead_leads() {
         std::thread::sleep(Duration::from_millis(200));
     }
 }
+
+/// The automatic protocol's ear (idn-clock.md §C.8): a clock on v2 hears that a v1 leader
+/// keeps time on its group, without following it; a v2 clock beside it is not one; and
+/// once it leads v2 alone its grandmaster's priority is its own (above 128: an IDN
+/// machine on its own time, which is when the Node bridges).
+#[test]
+fn a_v2_clock_hears_a_v1_leader() {
+    use idn_open_protocol::ptp::Protocol;
+    let cfg = |protocol: Protocol, id: u8, ports: (u16, u16)| ClockConfig {
+        protocol,
+        event_port: port(ports.0),
+        general_port: port(ports.1),
+        ..ClockConfig::standard([0x1d, 0x4e, 0, 0, 0, id, 0, 0], 200)
+    };
+    // Automatic starts as v2. Alone with another v2 clock: no v1 leader heard.
+    let quiet = Clock::start(cfg(Protocol::Auto, 1, (26919, 26920))).unwrap();
+    let _v2 = Clock::start(cfg(Protocol::V2, 2, (26919, 26920))).unwrap();
+    // On other ports: one beside a v1 clock, which leads where there is no equipment.
+    let node = Clock::start(cfg(Protocol::Auto, 3, (26929, 26930))).unwrap();
+    let _v1 = Clock::start(cfg(Protocol::V1, 4, (26929, 26930))).unwrap();
+    let start = Instant::now();
+    loop {
+        let heard = node.v1_leader_heard();
+        if heard.is_some_and(|h| h < Duration::from_secs(5)) && node.status().state == State::Master
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(40),
+            "heard {heard:?}, state {:?}",
+            node.status().state
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // It speaks v2 only: it leads its own time and never took the v1 clock's.
+    let s = node.status();
+    assert_eq!(s.grandmaster, [0x1d, 0x4e, 0, 0, 0, 3, 0, 0]);
+    assert_eq!(s.grandmaster_priority1, 200);
+    assert_eq!(quiet.v1_leader_heard(), None);
+}

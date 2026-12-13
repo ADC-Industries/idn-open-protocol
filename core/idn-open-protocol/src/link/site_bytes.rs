@@ -28,6 +28,17 @@ pub(super) struct Bytes {
     why: Mutex<Option<String>>,
 }
 
+/// Ends the link when the last [`SiteConn`] handle goes (bug run 2026-12: a session only
+/// dropped, its streams' task holding it, stayed up with the byte stream under it for as
+/// long as the peer kept it).
+pub(super) struct LastHandle(Arc<Bytes>);
+
+impl Drop for LastHandle {
+    fn drop(&mut self) {
+        self.0.mux.close();
+    }
+}
+
 const BOTH_WAYS: u8 = 0;
 const ONE_WAY: u8 = 1;
 /// Streams the peer opened that nobody took yet, of each kind.
@@ -84,6 +95,7 @@ impl SiteConn {
             }
         });
         SiteConn {
+            _last: Arc::new(LastHandle(b.clone())),
             way: b,
             peer_name,
             peer_fingerprint,
@@ -273,5 +285,28 @@ mod tests {
         assert!(near.stats().0 >= 9);
         near.close("done");
         assert_eq!(near.closed().as_deref(), Some("done"));
+    }
+
+    /// Dropping the last handle ends the link (bug run 2026-12): the session and the
+    /// byte stream under it stayed up for as long as the peer kept them.
+    #[test]
+    fn dropping_a_site_link_ends_it() {
+        let (a, b) = {
+            let _g = crate::quic::runtime().enter();
+            tokio::io::duplex(1 << 16)
+        };
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let near = SiteConn::over(a, true, "far".into(), "f".into(), addr);
+        let far = SiteConn::over(b, false, "near".into(), "n".into(), addr);
+        let copy = near.clone();
+        drop(near);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(far.closed().is_none(), "a copy still holds it");
+        drop(copy);
+        let t = Instant::now();
+        while far.closed().is_none() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(far.closed().is_some(), "the peer sees it end");
     }
 }

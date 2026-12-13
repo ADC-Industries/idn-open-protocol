@@ -15,6 +15,7 @@ use crate::ptp::{Mapping, Ns, State, Status, identity_str, mono_ns};
 use crate::xml::Element;
 use idn_common::sync::RwLockOk as _;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 /// The clock as a program last heard it from the Node.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +42,21 @@ impl ClockInfo {
             && (self.state == "master"
                 || self.state == "machine"
                 || (self.state == "slave" && self.locked))
+    }
+
+    /// [`usable`](Self::usable), and the site's clock: PTP (master, or a locked slave),
+    /// not this machine's own clock given in its place (state `machine`, the Node's clock
+    /// off or its PTP unable to run). For what follows the site's time only while there
+    /// is one (the switcher's frame clock: its own clock otherwise).
+    pub fn site_usable(&self) -> bool {
+        self.usable() && self.state != "machine"
+    }
+
+    /// How far the mapping's rate (site time per tick of this machine's monotonic clock)
+    /// is off 1.0, in parts per million: positive, site time runs faster than the machine's
+    /// clock. `None` without a mapping.
+    pub fn rate_ppm(&self) -> Option<f64> {
+        self.mapping.map(|m| (m.rate - 1.0) * 1e6)
     }
 
     /// The element for a clock's status (the Node).
@@ -101,9 +117,17 @@ impl ClockInfo {
 
 static HEARD: RwLock<Option<ClockInfo>> = RwLock::new(None);
 
+/// When the clock was last heard ([`mono_ns`]): the Node sends it at least every 10 s.
+static HEARD_AT: AtomicI64 = AtomicI64::new(i64::MIN);
+
+/// The clock not heard for this long (ns): the Node is gone (three of its 10 s sends
+/// missed), not restarting, for [`site_usable_mapping`].
+const GONE_NS: i64 = 30_000_000_000;
+
 /// Takes a `<clock>` from the Node (at connection and at every change).
 pub(crate) fn heard(e: &Element) {
     *HEARD.write_ok() = Some(ClockInfo::from_element(e));
+    HEARD_AT.store(mono_ns(), Ordering::Relaxed);
 }
 
 /// Takes the clock from the Node running in this very process (`idn_node::host::start`,
@@ -111,6 +135,13 @@ pub(crate) fn heard(e: &Element) {
 /// those in other processes hear it.
 pub fn set_here(info: ClockInfo) {
     *HEARD.write_ok() = Some(info);
+    HEARD_AT.store(mono_ns(), Ordering::Relaxed);
+}
+
+/// Whether a clock last heard at `at` ([`mono_ns`]) is still the Node's at `now`: heard
+/// within [`GONE_NS`].
+fn heard_lately(at: i64, now: i64) -> bool {
+    now.saturating_sub(at) < GONE_NS
 }
 
 /// The Node running in this process stopped ([`set_here`]): no clock heard, so
@@ -136,6 +167,22 @@ pub fn usable_mapping() -> Option<Mapping> {
         .and_then(|c| c.mapping)
 }
 
+/// [`usable_mapping`] while the clock is the site's PTP clock ([`ClockInfo::site_usable`])
+/// and the Node is there: `None` on this machine's own clock (state `machine`), and once
+/// the Node hasn't been heard for 30 s (gone: [`usable_mapping`] keeps the last mapping,
+/// which then no longer follows the site). A Node restarting within that is not a change.
+/// Read as cheaply.
+pub fn site_usable_mapping() -> Option<Mapping> {
+    if !heard_lately(HEARD_AT.load(Ordering::Relaxed), mono_ns()) {
+        return None;
+    }
+    HEARD
+        .read_ok()
+        .as_ref()
+        .filter(|c| c.site_usable())
+        .and_then(|c| c.mapping)
+}
+
 /// Site time now (TAI ns since the PTP epoch), when the machine's Node is master or a
 /// locked slave; else `None`. Cheap: no request to the Node.
 pub fn site_now() -> Option<Ns> {
@@ -153,12 +200,63 @@ pub fn grandmaster() -> Option<String> {
         .map(|c| c.grandmaster.clone())
 }
 
+/// `f` of the grandmaster's identity when site time is usable: [`grandmaster`] without
+/// copying it, for what looks at it every frame.
+pub fn with_grandmaster<R>(f: impl FnOnce(&str) -> R) -> Option<R> {
+    let c = HEARD.read_ok();
+    c.as_ref()
+        .filter(|c| c.usable())
+        .map(|c| f(c.grandmaster.as_str()))
+}
+
+/// Whether a block's or frame's metadata says its timestamp is site time from the
+/// grandmaster this machine follows, while site time is usable here
+/// (`<x_idn_clock gm>`, idn-clock.md §C.3): then its timestamp and this machine's site
+/// time are one clock.
+pub fn on_our_clock(metadata: Option<&str>) -> bool {
+    our_clock_mark(metadata).is_some()
+}
+
+/// [`on_our_clock`], and what the mark says of the sender's pacing: `None` when the
+/// metadata doesn't name the grandmaster this machine follows (or site time isn't usable
+/// here), else whether the sender's blocks were cut by that clock too (`paced="site"`,
+/// idn-clock.md §C.3). One look at the metadata.
+pub fn our_clock_mark(metadata: Option<&str>) -> Option<bool> {
+    let (gm, paced) = crate::ext::parse_clock_mark(metadata)?;
+    with_grandmaster(|g| g == gm)
+        .unwrap_or(false)
+        .then_some(paced)
+}
+
+/// For tests: this machine's site clock usable, master on grandmaster `gm`, in step with
+/// the system's clock (site time = system time + the UTC offset), so timestamps on either
+/// clock agree.
+#[cfg(test)]
+pub(crate) fn set_test(gm: &str) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_nanos() as Ns;
+    set_here(ClockInfo {
+        state: "master".into(),
+        locked: true,
+        grandmaster: gm.into(),
+        offset_ns: 0.0,
+        delay_ns: 0.0,
+        mapping: Some(Mapping {
+            mono_ns: mono_ns(),
+            site_ns: now + crate::ptp::UTC_OFFSET_S as Ns * 1_000_000_000,
+            rate: 1.0,
+        }),
+    });
+}
+
 /// [`grandmaster`] when it is a PTP clock's (not this machine's own clock, state
 /// `machine`): what AES67 and other PTP equipment may be told (`ts-refclk:ptp=…`).
 pub fn ptp_grandmaster() -> Option<String> {
     let c = HEARD.read_ok();
     c.as_ref()
-        .filter(|c| c.usable() && c.state != "machine")
+        .filter(|c| c.site_usable())
         .map(|c| c.grandmaster.clone())
 }
 
@@ -179,6 +277,7 @@ mod tests {
                 rate: 1.000_012,
             },
             two_domains: false,
+            grandmaster_priority1: 248,
         };
         let e = ClockInfo::element(&s, 0, (319, 320));
         let back = ClockInfo::from_element(&crate::xml::parse(&e.to_xml()).unwrap());
@@ -186,8 +285,61 @@ mod tests {
         assert_eq!(back.grandmaster, "00-1d-00-00-00-00-00-07");
         assert_eq!(back.mapping.unwrap().site_ns, s.mapping.site_ns);
         assert!((back.mapping.unwrap().rate - 1.000_012).abs() < 1e-12);
+        // The rate as `idn-node status` and the panel give it: +12 ppm.
+        assert!((back.rate_ppm().unwrap() - 12.0).abs() < 1e-6);
+        let slow = ClockInfo {
+            mapping: Some(Mapping {
+                rate: 0.999_995_5,
+                ..s.mapping
+            }),
+            ..back.clone()
+        };
+        assert!((slow.rate_ppm().unwrap() + 4.5).abs() < 1e-6);
+        assert_eq!(ClockInfo { mapping: None, ..back.clone() }.rate_ppm(), None);
         heard(&e);
         let t = site_now().unwrap();
         assert!((t - s.mapping.site(mono_ns())).abs() < 1_000_000);
+    }
+
+    /// This machine's own clock (the Node's clock off) is usable for stamping, but isn't
+    /// the site's; a locked slave and a master are, a slave not locked is neither.
+    #[test]
+    fn the_machine_s_own_clock_is_not_the_site_s() {
+        let info = |state: &str, locked: bool| ClockInfo {
+            state: state.into(),
+            locked,
+            grandmaster: "machine-0123456789abcdef".into(),
+            offset_ns: 0.0,
+            delay_ns: 0.0,
+            mapping: Some(Mapping {
+                mono_ns: 0,
+                site_ns: 1_761_400_000_000_000_000,
+                rate: 1.0,
+            }),
+        };
+        let machine = info("machine", true);
+        assert!(machine.usable());
+        assert!(!machine.site_usable());
+        assert!(info("master", true).site_usable());
+        assert!(info("slave", true).site_usable());
+        assert!(!info("slave", false).site_usable());
+        assert!(
+            !ClockInfo {
+                mapping: None,
+                ..info("master", true)
+            }
+            .site_usable()
+        );
+    }
+
+    /// The Node sends its clock at least every 10 s: one not heard for 30 s is gone (a
+    /// restart within that isn't), and one never heard isn't there.
+    #[test]
+    fn a_clock_not_heard_for_30_s_is_gone() {
+        let now = 1_000_000_000_000;
+        assert!(heard_lately(now - 10_000_000_000, now));
+        assert!(heard_lately(now - 29_000_000_000, now));
+        assert!(!heard_lately(now - 30_000_000_000, now));
+        assert!(!heard_lately(i64::MIN, now));
     }
 }

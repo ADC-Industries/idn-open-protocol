@@ -2,7 +2,9 @@
 //!
 //! [`push_inner`] runs the steps in order; each step is a function below. The ring is
 //! locked once for the columns, then once from taking the block in to the re-level, and
-//! every step between runs under that one lock, as it did in one function.
+//! every step between runs under that one lock, as it did in one function. No other lock
+//! is taken while the ring is held (the target is set before it, the stats after it): a
+//! device callback that finds the ring held must not wait behind a status reader.
 
 use super::*;
 
@@ -15,6 +17,7 @@ pub(crate) struct PushCfg {
     pub(crate) adaptive: bool,
     pub(crate) min_ms: u32,
     pub(crate) keep_start_level: bool,
+    pub(crate) extra_ms: u32,
 }
 
 impl PushCfg {
@@ -25,6 +28,7 @@ impl PushCfg {
             adaptive: c.adaptive,
             min_ms: c.min_ms,
             keep_start_level: c.keep_start_level,
+            extra_ms: c.extra_ms,
         }
     }
 }
@@ -75,19 +79,43 @@ struct Resampled {
     rw: usize,
 }
 
+/// The lists a push works with, kept between pushes (each was allocated anew for every
+/// block of every lane; bug run 2026-12).
+#[derive(Default)]
+pub(super) struct PushScratch {
+    /// A routed lane's device channels in use.
+    used: Vec<bool>,
+    /// The device channels with sound now.
+    live: Vec<usize>,
+    /// Every device channel (a lane that isn't routed).
+    all: Vec<usize>,
+    /// The ring's columns (lent to the block's [`Resampled`], given back after).
+    cols: Vec<usize>,
+    /// (Column, device channel) of each channel copied in.
+    copy: Vec<(usize, usize)>,
+}
+
 /// The pushing side, apart from the device (see [`Playback::push`]).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn push_inner(
+pub(crate) fn push_inner<C: AsRef<[f32]>>(
     shared: &Shared,
     inner: &mut Inner,
     cfg: &PushCfg,
     stats: &Mutex<LaneStats>,
     sample_rate: u32,
-    channels: &[Vec<f32>],
+    channels: &[C],
     map: Option<&[(usize, u16)]>,
     at: Option<(Ns, Mapping)>,
 ) {
-    let Some(frames) = channels.iter().map(Vec::len).max().filter(|&n| n > 0) else {
+    // The block's cost ([`LaneCost`]): from here to the end, for a block taken in (one
+    // refused or empty costs next to nothing and isn't counted).
+    let cost_from = Instant::now();
+    let Some(frames) = channels
+        .iter()
+        .map(|c| c.as_ref().len())
+        .max()
+        .filter(|&n| n > 0)
+    else {
         return;
     };
     // Whatever pushes it: a rate no sound has would size the resampler absurdly.
@@ -125,8 +153,12 @@ pub(crate) fn push_inner(
         rw,
     } = resample(shared, inner, map, &mapped, paused);
     inner.mapped = mapped;
-    let mut ring = shared.ring.lock_ok();
-    let fresh_frames = take_in(shared, inner, &mut ring, fresh, &gone, &cols, rw);
+    // Passing through for this block's chunks (a change the servo makes below takes
+    // effect with the next): which of the two the block's cost is counted to.
+    let through = inner
+        .rate
+        .as_ref()
+        .is_some_and(|(_, _, r)| r.is_through());
     let underruns = shared.underruns.load(Ordering::Relaxed);
     // By time an underrun right after a start counts too: the start was at the
     // sample's time, so running dry again means the latency can't be met.
@@ -138,12 +170,18 @@ pub(crate) fn push_inner(
         underruns,
         in_block_ms: frames as f64 * 1000.0 / sample_rate as f64,
     };
+    // The target before the ring is locked: adapting takes the sync group's and the
+    // stats' locks, which status threads hold too, and a device callback waiting for the
+    // ring must never wait behind them (bug run 2026-12).
     if cfg.adaptive {
         // (Adapting: underruns are taken in the target.)
         adapt_target(shared, inner, cfg, stats, arrival);
     } else {
         step_margin(inner, cfg, arrival);
     }
+    let mut ring = shared.ring.lock_ok();
+    let fresh_frames = take_in(shared, inner, &mut ring, fresh, &gone, &cols, rw);
+    inner.scratch.cols = cols;
     let lv = set_levels(shared, inner, cfg, &ring, rw, arrival);
     let late_ns = lateness(shared, inner, &ring, lv, frames, sample_rate, at);
     follow_clock(inner, late_ns.is_some());
@@ -153,11 +191,14 @@ pub(crate) fn push_inner(
     let (mut dropped, recovering) =
         trim_surplus(inner, &mut ring, lv, late_ns.is_some(), recovering);
     let young = hear_source(inner, &mut ring, lv, late_ns.is_some());
+    // What the stats are told of this block, written once the ring is let go.
+    let mut too_old_ms = None;
+    let mut through_fixed_ms = 0.0;
     if let Some(late) = late_ns {
         if !was_ready && young {
             // A new lane, still hearing its source: nothing plays yet.
         } else if !was_ready {
-            start_by_time(shared, inner, cfg, stats, &mut ring, lv, late);
+            too_old_ms = start_by_time(shared, inner, cfg, &mut ring, lv, late);
         } else {
             inner.late_sum += late;
             inner.late_n += 1;
@@ -172,7 +213,7 @@ pub(crate) fn push_inner(
         shared,
         inner,
         &mut ring,
-        stats,
+        &mut through_fixed_ms,
         Look {
             now,
             per_ms: lv.per_ms,
@@ -184,6 +225,13 @@ pub(crate) fn push_inner(
         },
     );
     drop(ring);
+    if too_old_ms.is_some() || through_fixed_ms > 0.0 {
+        let mut st = stats.lock_ok();
+        if let Some(late_ms) = too_old_ms {
+            st.late_ms = late_ms;
+        }
+        st.through_fixed_ms += through_fixed_ms;
+    }
     servo_second(
         shared,
         inner,
@@ -201,6 +249,21 @@ pub(crate) fn push_inner(
             recovering,
         },
     );
+    let cost_to = Instant::now();
+    let sound_ns = frames as u64 * 1_000_000_000 / sample_rate as u64;
+    shared.cost.pushed(
+        through,
+        cost_to.duration_since(cost_from).as_nanos() as u64,
+        sound_ns,
+    );
+    if let Some((push_us, pull_us)) =
+        inner.cost_window.step(cost_to, &shared.cost, shared.dev_rate)
+    {
+        // (About once a second.)
+        let mut st = stats.lock_ok();
+        st.cost.push_us_per_s = push_us;
+        st.cost.pull_us_per_s = pull_us;
+    }
 }
 
 /// Keeps the resampler for the block's rate and channels (`ch`, 0 for a routed lane),
@@ -292,6 +355,7 @@ fn resample(
         rate,
         watch,
         fresh_buf,
+        scratch,
         ..
     } = inner;
     let (_, _, rate) = rate.as_mut().expect("set above");
@@ -306,13 +370,15 @@ fn resample(
     // from its routes fades out over what the ring still holds of it.
     let mut gone = Vec::new();
     if let Some(m) = map {
-        let mut used = vec![false; dev_ch];
+        let used = &mut scratch.used;
+        used.clear();
+        used.resize(dev_ch, false);
         for &(_, d) in m {
             if let Some(u) = used.get_mut(d as usize) {
                 *u = true;
             }
         }
-        gone = rate.set_used(&used);
+        gone = rate.set_used(used);
     }
     rate.push(mapped);
     let mut fresh = std::mem::take(fresh_buf);
@@ -321,23 +387,33 @@ fn resample(
     // others silent; copied in by column, each its channel's (only those with sound:
     // the others, a channel being flushed among them, stay the zeros a block starts
     // as).
-    let live: Vec<usize> = (0..dev_ch).filter(|&c| rate.is_used(c)).collect();
-    let cols = {
+    let live = &mut scratch.live;
+    live.clear();
+    live.extend((0..dev_ch).filter(|&c| rate.is_used(c)));
+    if map.is_none() && scratch.all.len() != dev_ch {
+        scratch.all.clear();
+        scratch.all.extend(0..dev_ch);
+    }
+    let mut cols = std::mem::take(&mut scratch.cols);
+    {
         let mut r = shared.ring.lock_ok();
         if map.is_some() {
-            r.add_cols(&live);
+            r.add_cols(live);
         } else {
-            r.add_cols(&(0..dev_ch).collect::<Vec<_>>());
+            r.add_cols(&scratch.all);
         }
-        r.cols.clone()
-    };
+        cols.clear();
+        cols.extend_from_slice(&r.cols);
+    }
     let rw = cols.len().max(1);
-    let copy: Vec<(usize, usize)> = cols
-        .iter()
-        .enumerate()
-        .filter(|&(_, c)| live.contains(c))
-        .map(|(k, &c)| (k, c))
-        .collect();
+    let copy = &mut scratch.copy;
+    copy.clear();
+    copy.extend(
+        cols.iter()
+            .enumerate()
+            .filter(|&(_, c)| live.contains(c))
+            .map(|(k, &c)| (k, c)),
+    );
     let _ = rate.pull(|planar, n| {
         let at = fresh.len();
         fresh.resize(at + n * rw, 0.0);
@@ -414,8 +490,26 @@ fn adapt_target(
         settled_from,
         published,
         group_ms,
+        timed,
+        rate,
         ..
     } = inner;
+    // By time, a block must be here a device block before its first sample is heard: the
+    // callback that plays it takes its whole block at once. And a block's last samples
+    // wait in the resampler (up to a chunk of it, and its filter's delay) for the block
+    // after. So the need there is the arrivals' lateness and those. (Without them the
+    // first settling went to a target a late block couldn't meet: an underrun within
+    // seconds, the start guess taken back, and minutes of coming down from it: ±50 ms
+    // jumps in a lane's first seconds, lab round 2026-12.)
+    let dev_ms = if *timed {
+        let dev = shared.dev_rate as f64 / 1000.0;
+        let held = rate.as_ref().map_or(0.0, |(src, _, r)| {
+            r.chunk() as f64 * 1000.0 / (*src as f64).max(1.0) + r.output_delay() as f64 / dev
+        });
+        shared.block.load(Ordering::Relaxed) as f64 / dev + held
+    } else {
+        0.0
+    };
     // The arrivals are measured but for a start's (or a resume's) first seconds,
     // whatever the ring does: an underrun or a refill changes nothing about the
     // path, and the late block behind an underrun is the one to measure.
@@ -453,7 +547,7 @@ fn adapt_target(
     } else if let Some(need) = jitter.need_ms(now, ADAPT_RISE_S) {
         // (A rise is taken from the last seconds' arrivals; a fall only from the whole
         // window.)
-        let want = (need * 1.2 + 0.5).max(floor);
+        let want = (need * 1.2 + 0.5 + dev_ms).max(floor);
         if want > *auto_ms {
             *auto_ms = want.min(500.0);
             *auto_at = Some(now);
@@ -478,7 +572,7 @@ fn adapt_target(
                 *starting = true;
             }
         } else if let Some(long) = jitter.need_ms(now, ADAPT_WINDOW_S) {
-            let want = (long * 1.2 + 0.5).max(floor);
+            let want = (long * 1.2 + 0.5 + dev_ms).max(floor);
             let calm =
                 |t: &Option<Instant>, d: Duration| t.is_none_or(|t| now.duration_since(t) >= d);
             // (Not below where it last underran, for a while.)
@@ -506,7 +600,7 @@ fn adapt_target(
     } else {
         jitter
             .need_ms(now, ADAPT_RISE_S)
-            .map_or(floor, |n| (n * 1.2 + 0.5).max(floor))
+            .map_or(floor, |n| (n * 1.2 + 0.5 + dev_ms).max(floor))
             .min(*auto_ms)
     };
     // (At most every 20 ms unless it changed: with 32 sources a mixer's group was
@@ -522,7 +616,7 @@ fn adapt_target(
     *group_ms = group_ms.max(*auto_ms);
     let mut st = stats.lock_ok();
     st.adaptive = true;
-    st.target_ms = group_ms.round() as u32;
+    st.target_ms = group_ms.round() as u32 + cfg.extra_ms;
     st.jitter_ms = jitter.need_ms(now, 1).map_or(st.jitter_ms, |_| {
         jitter
             .need_ms(now, ADAPT_WINDOW_S)
@@ -592,7 +686,7 @@ fn set_levels(
 ) -> Levels {
     let per_ms = shared.dev_rate as f64 / 1000.0; // frames per ms
     let target = if cfg.adaptive {
-        inner.group_ms.max(inner.auto_ms)
+        inner.group_ms.max(inner.auto_ms) + f64::from(cfg.extra_ms)
     } else {
         cfg.latency_ms as f64 + inner.margin_ms
     };
@@ -844,17 +938,17 @@ fn mark_ready(shared: &Shared, inner: &mut Inner, now: Instant) {
 
 /// By time, not playing yet: starts when the front sample is due (`late` ns, the front's
 /// lateness): what is older is cut (nothing has been heard yet); younger, it waits for its
-/// time.
+/// time. Gives the age that raised the target, ms, for the stats (written once the ring
+/// is let go).
 #[inline]
 fn start_by_time(
     shared: &Shared,
     inner: &mut Inner,
     cfg: &PushCfg,
-    stats: &Mutex<LaneStats>,
     ring: &mut Ring,
     lv: Levels,
     late: f64,
-) {
+) -> Option<f64> {
     let Levels {
         now,
         per_ms,
@@ -871,13 +965,15 @@ fn start_by_time(
         inner.late_sum = 0.0;
         inner.late_n = 0;
         inner.too_old = None;
+        None
     } else if late >= 0.0 {
         ring.moved += 1;
         ring.clear(); // all of it too old
-        raise_for_age(inner, cfg, stats, now, late);
+        raise_for_age(inner, cfg, now, late)
     } else {
         // Younger than its time: it waits, and will start.
         inner.too_old = None;
+        None
     }
 }
 
@@ -886,15 +982,10 @@ fn start_by_time(
 /// here (a network-audio device's, stamped with its time on its network: 5 ms before; the
 /// lane aimed at 2 ms, never started, and said nothing: R33-A). The target then has to
 /// cover that age: raised by the least of what was seen and a little, as after an
-/// underrun (adapting: its own target; else the margin on the latency set).
+/// underrun (adapting: its own target; else the margin on the latency set). Gives the
+/// age, ms, when it raised the target.
 #[inline]
-fn raise_for_age(
-    inner: &mut Inner,
-    cfg: &PushCfg,
-    stats: &Mutex<LaneStats>,
-    now: Instant,
-    late: f64,
-) {
+fn raise_for_age(inner: &mut Inner, cfg: &PushCfg, now: Instant, late: f64) -> Option<f64> {
     let Inner {
         margin_ms,
         margin_at,
@@ -929,9 +1020,10 @@ fn raise_for_age(
             *margin_floor = *margin_ms;
             *margin_at = Some(now);
         }
-        stats.lock_ok().late_ms = late_ms;
         *too_old = None;
+        return Some(late_ms);
     }
+    None
 }
 
 /// By the buffer level, not playing yet, the ring within a source block of the prime

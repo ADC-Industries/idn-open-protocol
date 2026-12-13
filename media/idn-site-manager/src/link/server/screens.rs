@@ -18,7 +18,7 @@ struct TrustTraffic {
     rt: tokio::runtime::Handle,
 }
 
-impl idn_open_protocol::trust::NodeTraffic for TrustTraffic {
+impl idn_authority::NodeTraffic for TrustTraffic {
     fn message(&self, fingerprint: &str, kind: &str, payload: &str) {
         let Some(sm) = self.sm.upgrade() else {
             return;
@@ -104,9 +104,7 @@ impl idn_open_protocol::trust::NodeTraffic for TrustTraffic {
             .is_some_and(|s| s.fp == fingerprint);
         if still {
             self.rt.spawn(async move {
-                let _ = sm
-                    .stop_screen(&session, "the machine's stream ended")
-                    .await;
+                sm.end_screen(&session, "the machine's stream ended").await;
             });
         }
     }
@@ -357,7 +355,7 @@ impl SiteManager {
                             s.viewers.load(std::sync::atomic::Ordering::SeqCst) == 0
                         });
                     if unwatched {
-                        let _ = me.stop_screen(&id, "no viewer").await;
+                        me.end_screen(&id, "no viewer").await;
                     }
                 });
                 Ok((session, w, h))
@@ -433,19 +431,8 @@ impl SiteManager {
             }
         };
         if let Some(sess) = sess {
+            self.screen_stopped(session, &sess).await;
             let machine = self.machine(&sess.fp).map(|m| m.topic).unwrap_or_default();
-            // The way it started; nothing to tell when that way is gone.
-            let _ = self
-                .remote_command_via(
-                    &sess.fp,
-                    sess.via,
-                    "remote.screen.stop",
-                    serde_json::json!({ "session": session })
-                        .to_string()
-                        .into_bytes(),
-                    Duration::from_secs(5),
-                )
-                .await;
             self.audit(
                 user,
                 &machine,
@@ -454,6 +441,41 @@ impl SiteManager {
             );
         }
         Ok(())
+    }
+
+    /// Ends a screen session no person stopped (its last viewer left, none came, the
+    /// machine's stream ended): audited under the session's own user, with `reason` (it
+    /// was audited with the reason as the user, and who held the session lost; bug run
+    /// 2026-12).
+    async fn end_screen(&self, session: &str, reason: &str) {
+        let sess = self.0.screens.lock_ok().remove(session);
+        let Some(sess) = sess else {
+            return;
+        };
+        self.screen_stopped(session, &sess).await;
+        let machine = self.machine(&sess.fp).map(|m| m.topic).unwrap_or_default();
+        self.audit(
+            &sess.user,
+            &machine,
+            "session.end",
+            serde_json::json!({ "session": session, "reason": reason }),
+        );
+    }
+
+    /// The machine told a session taken off the table has ended, the way it started;
+    /// nothing to tell when that way is gone.
+    async fn screen_stopped(&self, session: &str, sess: &ScreenSession) {
+        let _ = self
+            .remote_command_via(
+                &sess.fp,
+                sess.via,
+                "remote.screen.stop",
+                serde_json::json!({ "session": session })
+                    .to_string()
+                    .into_bytes(),
+                Duration::from_secs(5),
+            )
+            .await;
     }
 
     /// Whether a screen session is running here.
@@ -494,26 +516,37 @@ impl SiteManager {
             }
         };
         if last {
-            let _ = self.stop_screen(session, "viewer left").await;
+            self.end_screen(session, "viewer left").await;
         }
     }
 
     /// The running sessions (`GET /api/screens`).
     pub fn screens(&self) -> Vec<serde_json::Value> {
-        self.0
+        // Each machine's topic read once the lock is let go: every picture relayed waits
+        // on it (bug run 2026-12).
+        let listed: Vec<(String, serde_json::Value)> = self
+            .0
             .screens
             .lock_ok()
             .iter()
             .map(|(id, s)| {
-                serde_json::json!({
+                let v = serde_json::json!({
                     "session": id,
                     "fp": s.fp,
-                    "machine": self.machine(&s.fp).map(|m| m.topic),
+                    "machine": null,
                     "user": s.user,
                     "control": s.control,
                     "started_ms": s.started_ms,
                     "via": s.via,
-                })
+                });
+                (s.fp.clone(), v)
+            })
+            .collect();
+        listed
+            .into_iter()
+            .map(|(fp, mut v)| {
+                v["machine"] = serde_json::json!(self.machine(&fp).map(|m| m.topic));
+                v
             })
             .collect()
     }
@@ -533,9 +566,7 @@ impl SiteManager {
         }
         self.relay_pictures(&session, r).await;
         if self.0.screens.lock_ok().contains_key(&session) {
-            let _ = self
-                .stop_screen(&session, "the machine's stream ended")
-                .await;
+            self.end_screen(&session, "the machine's stream ended").await;
         }
     }
 
@@ -562,8 +593,8 @@ impl SiteManager {
 
     /// One picture record from the machine (its 13-byte head and its H.264), whichever
     /// way it came, to the browsers watching `session` as the browser's record (keyframe
-    /// flag, the machine's timestamp, the H.264); the latest keyframe kept for a browser
-    /// that joins. False once the session is gone.
+    /// flag, the machine's timestamp, the H.264); the latest keyframe kept. False once the
+    /// session is gone.
     fn relay_picture(&self, session: &str, head: &[u8; 13], data: &[u8]) -> bool {
         let mut rec = Vec::with_capacity(9 + data.len());
         rec.push(head[0]);
@@ -658,5 +689,59 @@ impl SiteManager {
         } else {
             Err(io::Error::other(String::from_utf8_lossy(&p).into_owned()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A session no person stopped (its last viewer left) is audited under its own user,
+    /// with the reason beside it (bug run 2026-12: the reason stood in for the user).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_no_one_stopped_is_audited_under_its_user() {
+        let d = idn_common::testing::TempDir::new("idn-sm-screen-end");
+        let sm = SiteManager::start(Config {
+            data_dir: d.path().to_owned(),
+            quic: None,
+            mqtt: None,
+            stun: Vec::new(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (frames, _) = broadcast::channel(16);
+        let sess = ScreenSession {
+            fp: "ab".repeat(32),
+            via: "link",
+            frames,
+            last_keyframe: Mutex::new(None),
+            control: true,
+            user: "sam".into(),
+            started_ms: wire::now_ms(),
+            viewers: std::sync::atomic::AtomicUsize::new(0),
+        };
+        sm.0.screens.lock_ok().insert("s1".into(), Arc::new(sess));
+        // Listed with its machine's topic (none: no record of it here).
+        let listed = sm.screens();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["session"], "s1");
+        assert_eq!(listed[0]["user"], "sam");
+        assert!(listed[0]["machine"].is_null(), "{}", listed[0]);
+        sm.viewer_joined("s1");
+        sm.viewer_left("s1").await;
+        assert!(!sm.has_screen("s1"), "ended with its last viewer");
+        let me = sm.clone();
+        let log = tokio::task::spawn_blocking(move || me.audit_log(0, 50))
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, end) = log
+            .iter()
+            .find(|(_, l)| l["action"] == "session.end")
+            .expect("its end audited");
+        assert_eq!(end["user"], "sam");
+        assert_eq!(end["detail"]["reason"], "viewer left");
+        sm.shutdown().await;
     }
 }

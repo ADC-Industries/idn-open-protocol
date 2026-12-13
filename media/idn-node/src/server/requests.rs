@@ -2,7 +2,7 @@
 //! them, each with who may make it, and the requests that have no other home here.
 
 use super::*;
-use Access::{Approved, ApprovedLinking, ApprovedPanel, Open};
+use Access::{AdminWhileApproving, Approved, ApprovedLinking, ApprovedPanel, Open};
 
 /// Who may make a request (§N.8.1). Each entry of [`REQUESTS`] names its own, so a new
 /// request is decided where it is added (a list of the ones needing approval kept apart
@@ -22,6 +22,11 @@ enum Access {
     /// As `Approved`; and while programs need approval, from the Node's own tools only for
     /// an administrator: an API session.
     ApprovedPanel,
+    /// As `Approved`; and while programs need approval, from any program only for root or
+    /// an elevated administrator (the panel does it otherwise): leaving, switching and
+    /// forgetting sites, as setting the site's address. (A check of its own in each
+    /// handler let a blocked program run by an administrator leave; code review 2026-12.)
+    AdminWhileApproving,
 }
 
 /// One request as its handler sees it: the program's connection, the request, and its
@@ -80,7 +85,6 @@ const REQUESTS: &[Request] = &[
     Request { name: "site_transmitters", access: Open, run: NodeCore::req_site_transmitters },
     Request { name: "directory", access: Approved, run: NodeCore::req_directory },
     Request { name: "endpoint", access: Approved, run: NodeCore::req_endpoint },
-    Request { name: "admin", access: Approved, run: NodeCore::req_admin },
     Request { name: "status", access: Open, run: NodeCore::req_status },
     // (Every program's and the Node's events, the site's problems.)
     Request { name: "notices", access: Approved, run: NodeCore::req_notices },
@@ -129,15 +133,15 @@ const REQUESTS: &[Request] = &[
     Request { name: "pair_remove", access: ApprovedLinking, run: NodeCore::req_pair_remove },
     Request { name: "pair_find", access: Open, run: NodeCore::req_pair_find },
     // Joining and leaving (node_core.rs).
-    Request { name: "site_confirm", access: Approved, run: NodeCore::req_site_confirm },
+    // (As joining: "the codes match" is the join's last step, code review 2026-12.)
+    Request { name: "site_confirm", access: ApprovedLinking, run: NodeCore::req_site_confirm },
     Request { name: "site_join", access: ApprovedLinking, run: NodeCore::req_site_join },
-    // (Its own check: an administrator while programs need approval.)
-    Request { name: "site_leave", access: Open, run: NodeCore::req_site_leave },
+    Request { name: "site_leave", access: AdminWhileApproving, run: NodeCore::req_site_leave },
     // Remembered sites (§N.43; sites.rs). (The sites this machine is in, their
     // addresses; switching among them.)
     Request { name: "sites", access: Approved, run: NodeCore::req_sites },
-    Request { name: "site_switch", access: Approved, run: NodeCore::req_site_switch_or_forget },
-    Request { name: "site_forget", access: Approved, run: NodeCore::req_site_switch_or_forget },
+    Request { name: "site_switch", access: AdminWhileApproving, run: NodeCore::req_site_switch_or_forget },
+    Request { name: "site_forget", access: AdminWhileApproving, run: NodeCore::req_site_switch_or_forget },
     Request { name: "site_hold", access: Approved, run: NodeCore::req_site_hold },
     // What the desktop session tells the Node (session_lists.rs).
     Request { name: "audio_apps", access: Approved, run: NodeCore::req_audio_apps },
@@ -172,27 +176,23 @@ impl NodeCore {
     /// the machine's identity or changes it waits for the operator (§N.8.1).
     fn may_make(&self, rq: &Req<'_>, access: Access) -> Result<(), Element> {
         let cid = rq.cid;
-        let exe = self
+        // (The program and the settings read once: this runs for every request but the
+        // open ones.)
+        let (exe, admin) = self
             .clients
             .lock_ok()
             .get(&cid)
-            .map(|c| c.exe.clone())
+            .map(|c| (c.exe.clone(), c.admin))
             .unwrap_or_default();
+        let s = self.settings();
+        let approving = s.approve_programs;
         // Linking and joining through the Node's own tools (allowed without asking:
         // any program may run them) are for an administrator while programs need
         // approval: a waiting program read a link's code with `idn-node link`, then
         // had `idn-node link accept CODE` answer it (bug run 4).
         let own_tool = installed_with_node(&exe)
-            && !self
-                .settings()
-                .programs
-                .iter()
-                .any(|r| super::same_path(&r.path, &exe));
-        if own_tool
-            && self.settings().approve_programs
-            && access == ApprovedLinking
-            && !self.clients.lock_ok().get(&cid).is_some_and(|c| c.admin)
-        {
+            && !s.programs.iter().any(|r| super::same_path(&r.path, &exe));
+        if own_tool && approving && access == ApprovedLinking && !admin {
             return Err(rq.error(
                 "denied",
                 "while programs need approval, linking and joining from the command line are for root / an elevated administrator (or use the panel)",
@@ -201,27 +201,34 @@ impl NodeCore {
         // An API session likewise (a waiting program ran one of the Node's own tools to
         // get a session, and linked the machine, cleared the PIN or switched services
         // through the API): only an administrator.
-        if own_tool
-            && self.settings().approve_programs
-            && access == ApprovedPanel
-            && !self.clients.lock_ok().get(&cid).is_some_and(|c| c.admin)
-        {
+        if own_tool && approving && access == ApprovedPanel && !admin {
             return Err(rq.error(
                 "denied",
                 "while programs need approval, an API session from the Node's own tools is for root / an elevated administrator",
             ));
         }
         match self.approval(&exe) {
-            Approval::Allowed => Ok(()),
-            Approval::Pending => Err(rq.error(
-                "approval",
-                "this program waits for approval on the IDN Node (idn-node set program-allow=PATH, or the application carrying it)",
-            )),
-            Approval::Blocked => Err(rq.error(
-                "approval",
-                "this program is blocked on the IDN Node (idn-node set program-forget=PATH asks again)",
-            )),
+            Approval::Allowed => {}
+            Approval::Pending => {
+                return Err(rq.error(
+                    "approval",
+                    "this program waits for approval on the IDN Node (idn-node set program-allow=PATH, or the application carrying it)",
+                ));
+            }
+            Approval::Blocked => {
+                return Err(rq.error(
+                    "approval",
+                    "this program is blocked on the IDN Node (idn-node set program-forget=PATH asks again)",
+                ));
+            }
         }
+        if approving && access == AdminWhileApproving && !admin {
+            return Err(rq.error(
+                "denied",
+                "while programs need approval, leaving, switching or forgetting sites is done from the panel, or as root / an elevated administrator",
+            ));
+        }
+        Ok(())
     }
 
     fn req_media(&self, rq: &Req<'_>) -> Element {
@@ -397,10 +404,9 @@ impl NodeCore {
     /// on another machine of the site directly, answered `<direct_path id to addr
     /// worked="true|false" error/>` (asked again: the same port, and how its paths went).
     fn req_direct_path(&self, rq: &Req<'_>) -> Element {
-        let Some(to) = rq
-            .m
-            .attr("to")
-            .and_then(|t| t.parse::<std::net::SocketAddr>().ok())
+        let Some(to) =
+            rq.m.attr("to")
+                .and_then(|t| t.parse::<std::net::SocketAddr>().ok())
         else {
             return rq.error("bad", "to: the source's IP:port");
         };
@@ -487,21 +493,29 @@ impl NodeCore {
         }
     }
 
-    fn req_admin(&self, rq: &Req<'_>) -> Element {
-        let m = rq.m;
-        let (Some(e), Some(req)) = (self.enrollment(), m.children.first()) else {
-            return rq.error("state", "not in a site, or no request");
-        };
-        match e.admin(req, Duration::from_secs(10)) {
-            Ok(r) => r.with_attr("id", &rq.id),
-            Err(x) => rq
-                .error("failed", &x.to_string())
-                .with_attr("kind", &format!("{:?}", x.kind())),
-        }
-    }
-
     fn req_status(&self, rq: &Req<'_>) -> Element {
-        self.status().with_attr("id", &rq.id)
+        let mut parts = self.status_parts();
+        // The links' codes (a request waiting here, this machine's own) only to a caller
+        // the `pairs` request is for: a program waiting for approval read them here (bug
+        // run 2026-12). Others get the links only, as `identity` gives them.
+        if self.may_make(rq, ApprovedLinking).is_err() {
+            let site = self.in_site();
+            parts.pairs = self
+                .pairs
+                .element(!site, false)
+                .with_attr("in_site", if site { "true" } else { "false" });
+            // One of the Node's own programs (its session agent) is told that a request
+            // waits and from whom, without its code, so it can say so on the desktop
+            // while programs need approval; any other program is told
+            // nothing of it.
+            let exe = self.clients.lock_ok().get(&rq.cid).map(|c| c.exe.clone());
+            if exe.is_some_and(|e| installed_with_node(&e))
+                && let Some(asking) = self.pairs.asking()
+            {
+                parts.pairs = parts.pairs.with_child(asking);
+            }
+        }
+        parts.element().with_attr("id", &rq.id)
     }
 
     /// The Node's typed events after place `after` (§N.41), for a client: each its
@@ -579,18 +593,6 @@ impl NodeCore {
             if name.trim().is_empty() || channels.is_none() {
                 return rq.error("bad", "a receiver needs a name and 1 to 256 channels");
             }
-            // One program per receiver name on the machine.
-            let taken = self.clients.lock_ok().iter().find_map(|(c, cl)| {
-                cl.regs
-                    .iter()
-                    .any(|(h, r)| {
-                        r.kind == "audio_rx" && r.name == name && (*c != cid || *h != handle)
-                    })
-                    .then(|| cl.app.clone())
-            });
-            if let Some(app) = taken {
-                return rq.error("in_use", &format!("receiver {name:?} is offered by {app}"));
-            }
         }
         let reg = Reg {
             kind: kind.clone(),
@@ -619,6 +621,8 @@ impl NodeCore {
                     && m.attr("origin_channels").map_or(0, str::len) <= 16 * 1024
             }),
             via: BTreeMap::new(),
+            lock: BTreeMap::new(),
+            cost: BTreeMap::new(),
         };
         {
             // What registrations carry in all (name, labels, status), per program
@@ -637,6 +641,21 @@ impl NodeCore {
                     })
             };
             let mut clients = self.clients.lock_ok();
+            // One program per receiver name on the machine: looked at under the same hold
+            // as the insert below (two registering at once both passed; bug run 2026-12).
+            if kind == "audio_rx" {
+                let taken = clients.iter().find_map(|(c, cl)| {
+                    cl.regs
+                        .iter()
+                        .any(|(h, r)| {
+                            r.kind == "audio_rx" && r.name == name && (*c != cid || *h != handle)
+                        })
+                        .then(|| cl.app.clone())
+                });
+                if let Some(app) = taken {
+                    return rq.error("in_use", &format!("receiver {name:?} is offered by {app}"));
+                }
+            }
             let (mut mine, mut all) = (size(&reg), size(&reg));
             // (A program's share counted over all its connections: one that opened
             // eight filled the machine's, and no other program could register; bug
@@ -711,7 +730,6 @@ mod tests {
                 .collect()
         };
         let approved: BTreeSet<&str> = [
-            "admin",
             "audio_apps",
             "crash",
             "data_panel",
@@ -752,6 +770,7 @@ mod tests {
             "site_forget",
             "site_hold",
             "site_join",
+            "site_leave",
             "site_switch",
             "sites",
         ]
@@ -760,7 +779,8 @@ mod tests {
             with(&[
                 Access::Approved,
                 Access::ApprovedLinking,
-                Access::ApprovedPanel
+                Access::ApprovedPanel,
+                Access::AdminWhileApproving,
             ]),
             approved
         );
@@ -771,6 +791,7 @@ mod tests {
             "pair_request",
             "pair_use",
             "pairs",
+            "site_confirm",
             "site_join",
         ]
         .into();
@@ -778,6 +799,12 @@ mod tests {
         assert_eq!(
             with(&[Access::ApprovedPanel]),
             BTreeSet::from(["panel_token"])
+        );
+        // An administrator's only while programs need approval, whatever the program
+        // (each handler checked it apart, and leaving needed no approval at all).
+        assert_eq!(
+            with(&[Access::AdminWhileApproving]),
+            BTreeSet::from(["site_forget", "site_leave", "site_switch"])
         );
     }
 }

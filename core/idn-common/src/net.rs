@@ -382,12 +382,19 @@ pub fn accept_or_wait(
             std::thread::sleep(ACCEPT_POLL);
             None
         }
-        Err(e) if crate::backoff::retry_at_once(&e) => None,
+        Err(e) if accept_retries_at_once(&e) => None,
         Err(_) => {
             std::thread::sleep(ACCEPT_ERROR_WAIT);
             None
         }
     }
+}
+
+/// Whether an accept error passes on its own: [`crate::backoff::retry_at_once`]'s, and a
+/// queued connection that died before it was taken (ECONNABORTED, WSAECONNABORTED): one
+/// connection's, so a flood of them doesn't cost a wait each (bug run 2026-12).
+fn accept_retries_at_once(e: &std::io::Error) -> bool {
+    crate::backoff::retry_at_once(e) || e.kind() == std::io::ErrorKind::ConnectionAborted
 }
 
 /// `aa:bb:cc:dd:ee:ff` as six bytes (`None` for anything else, or all zeros).
@@ -548,6 +555,14 @@ mod tests {
         assert_eq!(resolve_with_default("::1", 9).unwrap()[0].port(), 9);
         assert_eq!(resolve_with_default("127.0.0.1:7", 9).unwrap()[0].port(), 7);
         assert!(resolve_with_default("", 9).is_err());
+    }
+
+    #[test]
+    fn an_aborted_queued_connection_is_not_a_lasting_accept_error() {
+        use std::io::{Error, ErrorKind as K};
+        assert!(super::accept_retries_at_once(&Error::from(K::ConnectionAborted)));
+        assert!(super::accept_retries_at_once(&Error::from(K::WouldBlock)));
+        assert!(!super::accept_retries_at_once(&Error::from(K::Other)));
     }
 
     #[test]

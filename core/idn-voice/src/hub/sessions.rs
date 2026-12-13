@@ -1,6 +1,7 @@
 //! Sessions: connecting, resuming, disconnecting, and a session's identity.
 
 use super::*;
+use idn_voice_audio::reason;
 
 impl Hub {
     // ---- sessions
@@ -44,7 +45,7 @@ impl Hub {
         let id = st.next_sid;
         st.next_sid = st.next_sid.wrapping_add(1).max(1);
         let frames = Arc::new(FrameQueue::new(self.budget.clone()));
-        let resume = who.handset.as_ref().map(|_| handsets::resume_token());
+        let resume = who.handset.as_ref().map(|_| signin::resume_token());
         let s = Session {
             who: who.clone(),
             tx,
@@ -75,7 +76,7 @@ impl Hub {
         }
         st.sessions.insert(id, s);
         if who.user && who.feed.is_none() {
-            self.broadcast_presence(&st);
+            Self::presence_changed(&mut st);
         }
         Ok((id, frames))
     }
@@ -126,23 +127,30 @@ impl Hub {
         drop(st);
     }
 
+    /// Ends session `id` from the server's side (a handset revoked or taken over, an
+    /// account removed, a password changed, a sign-in token withdrawn): its connection is
+    /// sent `bye` with `why`, and the session goes now, its talk, floors and calls with
+    /// it. (Ending some only by the `bye` let such a session act until its client read
+    /// it, 20 s or more for one that didn't, its `bye` queued again at every check.)
+    pub(super) fn end_session_locked(&self, st: &mut State, id: Sid, why: &str) {
+        if let Some(s) = st.sessions.get(&id) {
+            let _ = s.tx.send(Out::Close(why.into()));
+        }
+        self.drop_session_locked(st, id);
+    }
+
     /// A session ended: its talk, channels and calls, then the session itself.
     pub(super) fn drop_session_locked(&self, st: &mut State, id: Sid) {
-        self.stop_talk_locked(st, id, "left");
+        self.stop_talk_locked(st, id, reason::talk::LEFT);
         let chans: Vec<u32> = st
             .sessions
             .get(&id)
             .map(|s| s.channels.keys().copied().collect())
             .unwrap_or_default();
         for c in chans {
-            self.leave_locked(st, id, c, "left");
+            self.leave_locked(st, id, c, reason::talk::LEFT);
         }
-        let calls: Vec<u64> = st
-            .calls
-            .iter()
-            .filter(|(_, c)| c.a == id || c.b == Some(id))
-            .map(|(k, _)| *k)
-            .collect();
+        let calls = st.calls_of(id);
         for c in calls {
             self.end_call_locked(st, c, "hung up");
         }
@@ -151,7 +159,7 @@ impl Hub {
             .remove(&id)
             .is_some_and(|s| s.who.user && s.who.feed.is_none());
         if was_user {
-            self.broadcast_presence(st);
+            Self::presence_changed(st);
         }
     }
 

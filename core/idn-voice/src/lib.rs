@@ -24,8 +24,12 @@ pub use link::{LinkOffer, VoiceLink};
 
 use idn_common::switches;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// A site user as the Site Manager knows them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +69,7 @@ pub fn site_users<R>(
 
 /// Why [`Host::login`] refused: core's, as the Site Managers' limiters give it
 /// (`Logins::check_as`; refactor 2026-12-02).
-pub use idn_open_protocol::web::LoginRefused;
+pub use idn_web::LoginRefused;
 
 /// What Voice asks of the Site Manager it runs in. Handsets (§V.13) need nothing more of
 /// it: their records and credentials are Voice's own.
@@ -187,6 +191,108 @@ pub const HTTPS_CONNECTIONS: usize = 1024;
 pub const HTTPS_PER_ADDRESS: usize = 32;
 /// A TLS handshake not finished by then: dropped.
 pub const HTTPS_HANDSHAKE: Duration = Duration::from_secs(10);
+/// A connection with no byte read or written for this long is closed, its slot free
+/// again: one that finished TLS and then sent nothing, or sat idle between requests, held
+/// it for ever (bug run 2026-12). A WebSocket leaves this watch once upgraded, so a live
+/// session is never cut by it.
+pub const HTTPS_IDLE: Duration = Duration::from_secs(60);
+
+/// When a connection's bytes last moved, either way (ms since `start`).
+struct Seen {
+    start: tokio::time::Instant,
+    last_ms: AtomicU64,
+}
+
+impl Seen {
+    fn new() -> Arc<Seen> {
+        Arc::new(Seen {
+            start: tokio::time::Instant::now(),
+            last_ms: AtomicU64::new(0),
+        })
+    }
+
+    fn moved(&self) {
+        let ms = self.start.elapsed().as_millis() as u64;
+        self.last_ms.store(ms, Ordering::Relaxed);
+    }
+
+    fn last(&self) -> tokio::time::Instant {
+        self.start + Duration::from_millis(self.last_ms.load(Ordering::Relaxed))
+    }
+
+    /// Returns once nothing has moved for `idle`.
+    async fn quiet(&self, idle: Duration) {
+        loop {
+            let at = self.last() + idle;
+            if tokio::time::Instant::now() >= at {
+                return;
+            }
+            tokio::time::sleep_until(at).await;
+        }
+    }
+}
+
+/// `io` with each byte read or written noted in `seen`.
+struct Watched<T> {
+    io: T,
+    seen: Arc<Seen>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Watched<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let r = Pin::new(&mut this.io).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            this.seen.moved();
+        }
+        r
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Watched<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.io).poll_write(cx, buf);
+        if matches!(&r, Poll::Ready(Ok(n)) if *n > 0) {
+            this.seen.moved();
+        }
+        r
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
+        if matches!(&r, Poll::Ready(Ok(n)) if *n > 0) {
+            this.seen.moved();
+        }
+        r
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
 
 /// A running Voice server. Cheap to clone.
 #[derive(Clone)]
@@ -260,7 +366,7 @@ impl Voice {
                     n += 1;
                 }
             })?;
-        v.feeds.sync(&v.hub.channels());
+        v.feeds.sync(|| v.hub.channels());
         Ok(v)
     }
 
@@ -299,7 +405,8 @@ impl Voice {
     /// Serves the routes at their base path over HTTPS on `listener` (IDN Site Manager:
     /// port 29203 with its own certificate), on `rt`. HTTP/1.1 (WebSockets upgrade there).
     /// At most [`HTTPS_CONNECTIONS`] connections at once, [`HTTPS_PER_ADDRESS`] from one
-    /// address (IPv6: one /64); the TLS handshake within [`HTTPS_HANDSHAKE`].
+    /// address (IPv6: one /64); the TLS handshake within [`HTTPS_HANDSHAKE`]; closed after
+    /// [`HTTPS_IDLE`] with nothing either way.
     pub fn serve_tls(
         &self,
         listener: std::net::TcpListener,
@@ -313,7 +420,7 @@ impl Voice {
         listener.set_nonblocking(true)?;
         let base = self.cfg.base.clone();
         let app = axum::Router::new().nest_service(&base, self.router());
-        let slots = idn_open_protocol::web::limits::ConnSlots::new(
+        let slots = idn_web::limits::ConnSlots::new(
             HTTPS_CONNECTIONS,
             HTTPS_PER_ADDRESS,
         );
@@ -350,10 +457,19 @@ impl Voice {
                             app.clone().oneshot(req.map(axum::body::Body::new))
                         },
                     );
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
-                        .with_upgrades()
-                        .await;
+                    let seen = Seen::new();
+                    let io = Watched {
+                        io: tls,
+                        seen: seen.clone(),
+                    };
+                    let conn = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(io), svc)
+                        .with_upgrades();
+                    // (Upgraded to a WebSocket, `conn` ends and its socket goes on there.)
+                    tokio::select! {
+                        _ = conn => {}
+                        _ = seen.quiet(HTTPS_IDLE) => {}
+                    }
                 });
             }
         });
@@ -378,6 +494,33 @@ fn prune(h: &hub::Hub) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bytes moving either way on an HTTPS connection put its idle end off; with nothing
+    /// moving the wait ends (the connection is closed then).
+    #[tokio::test]
+    async fn an_https_connection_idle_is_noticed_and_one_in_use_is_not() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (a, mut b) = tokio::io::duplex(64);
+        let seen = Seen::new();
+        let mut w = Watched {
+            io: a,
+            seen: seen.clone(),
+        };
+        let first = seen.last();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        w.write_all(b"x").await.unwrap();
+        let wrote = seen.last();
+        assert!(wrote > first);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        b.write_all(b"y").await.unwrap();
+        let mut got = [0u8; 1];
+        w.read_exact(&mut got).await.unwrap();
+        assert!(seen.last() > wrote);
+        // Nothing more: the wait ends (bounded generously, whatever the host's load).
+        tokio::time::timeout(Duration::from_secs(30), seen.quiet(Duration::from_millis(50)))
+            .await
+            .expect("idle noticed");
+    }
 
     /// A password set again (a new hash) has another stamp; the same hash the same one.
     #[test]

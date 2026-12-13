@@ -1,0 +1,473 @@
+//! One part of a destination's output: one connection, or one file of a recording. Where
+//! its time starts, the sound held for its first keyframe, each stream's last time, and
+//! what goes on into the next part when a recording is split (the destination's thread
+//! keeps only connecting and retrying).
+
+use super::*;
+
+/// How a part writes a packet: (muxer stream, data, pts, length, time base, keyframe).
+pub(super) trait Sink {
+    fn put(
+        &mut self,
+        stream: usize,
+        data: &[u8],
+        pts: i64,
+        length: i64,
+        tb: (i32, i32),
+        key: bool,
+    ) -> io::Result<()>;
+}
+
+/// What [`Part::take`] did with a packet.
+pub(super) enum Took {
+    /// Written, held for the start, or left out (from before the part's start, or a sound
+    /// track this destination doesn't carry).
+    Done,
+    /// The part started on this keyframe: its first packets are written.
+    Started,
+    /// A keyframe passed over for want of the sound packet it falls in: ask the encoder
+    /// for another.
+    AskKey,
+    /// A recording past its split limit: this keyframe is not written here; it starts the
+    /// next part ([`Part::next`]).
+    Split(Arc<Pkt>),
+}
+
+/// When a recording goes on in a new part: every `s` seconds and/or every `mb` megabytes
+/// (0: no limit).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SplitAt {
+    pub(super) s: u64,
+    pub(super) mb: u64,
+}
+
+/// One part's state.
+pub(super) struct Part {
+    /// Sound tracks past the first that this destination carries (a stream: none).
+    n_extra: usize,
+    /// The sound's sample rate.
+    rate: i64,
+    /// Where the part's time starts: (video, 90 kHz; sound, samples). `None`: not started
+    /// yet, or paused.
+    base: Option<(i64, i64)>,
+    /// The sound packets before the first keyframe (about 2 s).
+    held_audio: VecDeque<Arc<Pkt>>,
+    /// Keyframes passed over for want of the sound packet they fall in.
+    passed: u32,
+    /// Per muxer stream (video, the first sound track, the later ones): the last time
+    /// written.
+    last: Vec<i64>,
+    /// Per muxer stream: the last packet's length, to put the next one right after it.
+    dur: Vec<i64>,
+    /// A pause: the part's time to carry on from (video, 90 kHz; sound, samples).
+    resume: Option<(i64, i64)>,
+    /// Something was written.
+    wrote: bool,
+    /// Bytes written, for the size-based split.
+    bytes: u64,
+    /// The sound written last (about 2 s): the next part of a split recording holds it, so
+    /// it can start with the sound packet its keyframe falls in.
+    recent_audio: VecDeque<Arc<Pkt>>,
+}
+
+impl Part {
+    /// A part not started yet: it starts on the next keyframe.
+    pub(super) fn new(n_extra: usize, rate: u32) -> Part {
+        let mut dur = vec![AAC_FRAME; 2 + n_extra];
+        dur[0] = 3_000;
+        Part {
+            n_extra,
+            rate: rate.max(1) as i64,
+            base: None,
+            held_audio: VecDeque::new(),
+            passed: 0,
+            last: vec![i64::MIN; 2 + n_extra],
+            dur,
+            resume: None,
+            wrote: false,
+            bytes: 0,
+            recent_audio: VecDeque::new(),
+        }
+    }
+
+    /// The next part of a recording split at a keyframe ([`Took::Split`]). It holds the
+    /// sound written last, so it starts with the sound packet the keyframe falls in: the
+    /// sound from there on, which runs a little ahead of the pictures, is in both parts and
+    /// nothing is lost. It starts on that keyframe even when that sound packet is missing:
+    /// asking for another keyframe would lose the pictures up to it.
+    pub(super) fn next(&mut self) -> Part {
+        let mut n = Part::new(self.n_extra, self.rate as u32);
+        n.held_audio = std::mem::take(&mut self.recent_audio);
+        n.passed = MAX_PASSED;
+        n
+    }
+
+    /// Something was written into this part.
+    pub(super) fn wrote(&self) -> bool {
+        self.wrote
+    }
+
+    /// Paused: the first time, note where the part's time stops, so that after the pause
+    /// the next keyframe starts as at the beginning, its time carrying on (one file, no
+    /// gap).
+    pub(super) fn pause(&mut self) {
+        if self.base.is_some() && self.wrote {
+            // A stream nothing was written on yet (a part started on the pictures, its
+            // sound not come) carries on from the other's time (bug run 2026-12: from
+            // i64::MIN, and the sound after the pause was lost).
+            let at = |i: usize| (self.last[i] != i64::MIN).then(|| self.last[i] + self.dur[i]);
+            let (v, a) = (at(0), at(1));
+            let rate = self.rate;
+            self.resume = Some((
+                v.or(a.map(|a| a * 90_000 / rate)).unwrap_or(0),
+                a.or(v.map(|v| v * rate / 90_000)).unwrap_or(0),
+            ));
+            self.base = None;
+            self.held_audio.clear();
+            self.recent_audio.clear();
+            self.passed = 0;
+        }
+    }
+
+    fn held_max(&self) -> usize {
+        100 * (1 + self.n_extra)
+    }
+
+    /// One packet into the part: held, written, or the start of the next part. `file`:
+    /// a recording (only recordings split); `expects_sound`: the program has sound, so a
+    /// keyframe without its sound packet is passed over (three at most).
+    pub(super) fn take(
+        &mut self,
+        p: Arc<Pkt>,
+        file: bool,
+        split: SplitAt,
+        expects_sound: bool,
+        out: &mut impl Sink,
+    ) -> io::Result<Took> {
+        // A sound track this destination doesn't carry (a stream: the first only).
+        if !p.video && p.track > self.n_extra {
+            return Ok(Took::Done);
+        }
+        // Auto-split a recording into parts at a keyframe once past the limit: the
+        // keyframe starts the next part.
+        if let Some((bv, _)) = self.base
+            && self.wrote
+            && p.video
+            && p.key
+            && file
+        {
+            let elapsed_s = ((p.pts - bv) / 90_000).max(0) as u64;
+            if (split.s > 0 && elapsed_s >= split.s)
+                || (split.mb > 0 && self.bytes >= split.mb.saturating_mul(1_000_000))
+            {
+                return Ok(Took::Split(p));
+            }
+        }
+        let rate = self.rate;
+        let mut started = false;
+        if self.base.is_none() {
+            if !p.video {
+                self.held_audio.push_back(p);
+                if self.held_audio.len() > self.held_max() {
+                    self.held_audio.pop_front();
+                }
+                return Ok(Took::Done);
+            }
+            if !p.key {
+                return Ok(Took::Done);
+            }
+            // The part starts with the sound packet the keyframe falls in, at 0 exactly: a
+            // fragmented MP4 can't say that sound starts later than the pictures (the
+            // muxer moved its first packet to 0, so players that play sound end to end
+            // heard it 0-21 ms early, different every recording); the first picture can
+            // start a little late, being shown by its time.
+            // Its sound packet is among those held: sound runs ahead of the pictures (the
+            // GPU's encoder takes longer), so not the newest (that one came after the
+            // keyframe: the file started on the pictures, its first sound moved to 0,
+            // 0-21 ms early). None held for it: the next keyframe, asked for (three times
+            // at most, sound held or not yet come; a source without sound starts on the
+            // pictures).
+            let key_in_samples = p.pts * rate / 90_000;
+            let at = self.held_audio.iter().rposition(|a| {
+                a.track == 0 && a.pts <= key_in_samples && key_in_samples - a.pts < rate / 10
+            });
+            match at {
+                Some(i) => {
+                    let a = self.held_audio.remove(i).expect("found above");
+                    let (rv, ra) = self.resume.take().unwrap_or((0, 0));
+                    self.base = Some((a.pts * 90_000 / rate - rv, a.pts - ra));
+                    self.sound(out, 1, &a, ra)?;
+                    // The sound after it that came before the keyframe. The later tracks'
+                    // packets of its time came before it (they are handed out first):
+                    // kept, or those tracks started a frame or two after the first
+                    // (bug run 2026-12).
+                    let held: Vec<Arc<Pkt>> = self
+                        .held_audio
+                        .drain(..)
+                        .filter(|q| q.pts >= a.pts)
+                        .collect();
+                    for q in held {
+                        let pts = q.pts - a.pts + ra;
+                        let si = 1 + q.track;
+                        if pts <= self.last[si] {
+                            continue;
+                        }
+                        self.sound(out, si, &q, pts)?;
+                    }
+                }
+                // No sound yet either (it came after the keyframe): started on the
+                // pictures, the first sound packet a few ms in was moved to 0 by the
+                // fragmented MP4, a hole of 3-17 ms after it.
+                None if self.passed < MAX_PASSED
+                    && (!self.held_audio.is_empty() || expects_sound) =>
+                {
+                    self.passed += 1;
+                    return Ok(Took::AskKey);
+                }
+                None => {
+                    let (rv, ra) = self.resume.take().unwrap_or((0, 0));
+                    self.base = Some((p.pts - rv, key_in_samples - ra));
+                }
+            }
+            started = true;
+        }
+        let done = if started { Took::Started } else { Took::Done };
+        let (bv, ba) = self.base.expect("set above");
+        let (i, pts, tb) = if p.video {
+            (0, p.pts - bv, VIDEO_TB)
+        } else {
+            (1 + p.track, p.pts - ba, (1, rate as i32))
+        };
+        if pts < 0 || pts <= self.last[i] {
+            return Ok(done); // from before this part's start
+        }
+        if i != 0 {
+            self.sound(out, i, &p, pts)?;
+            return Ok(done);
+        }
+        if self.last[0] != i64::MIN {
+            self.dur[0] = (pts - self.last[0]).clamp(1, 90_000);
+        }
+        self.last[0] = pts;
+        // A picture: as long as the one before it.
+        out.put(0, &p.data, pts, self.dur[0], tb, p.key)?;
+        self.wrote = true;
+        self.bytes += p.data.len() as u64;
+        Ok(done)
+    }
+
+    /// Writes a sound packet (an AAC frame) into muxer stream `si` at `pts`, and keeps it
+    /// for the next part of a split recording.
+    fn sound(&mut self, out: &mut impl Sink, si: usize, q: &Arc<Pkt>, pts: i64) -> io::Result<()> {
+        if self.last[si] != i64::MIN {
+            self.dur[si] = (pts - self.last[si]).clamp(1, 48_000);
+        }
+        self.last[si] = pts;
+        out.put(si, &q.data, pts, AAC_FRAME, (1, self.rate as i32), true)?;
+        self.wrote = true;
+        self.bytes += q.data.len() as u64;
+        self.recent_audio.push_back(q.clone());
+        if self.recent_audio.len() > self.held_max() {
+            self.recent_audio.pop_front();
+        }
+        Ok(())
+    }
+}
+
+/// Keyframes a part passes over, at most, waiting for one whose sound packet has come.
+const MAX_PASSED: u32 = 3;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a part wrote: (stream, pts, keyframe, source packet's pts).
+    #[derive(Default)]
+    struct Written(Vec<(usize, i64, bool, i64)>);
+
+    impl Sink for Written {
+        fn put(
+            &mut self,
+            stream: usize,
+            data: &[u8],
+            pts: i64,
+            _length: i64,
+            _tb: (i32, i32),
+            key: bool,
+        ) -> io::Result<()> {
+            let src = i64::from_le_bytes(data[..8].try_into().unwrap());
+            self.0.push((stream, pts, key, src));
+            Ok(())
+        }
+    }
+
+    fn pkt(video: bool, pts: i64, key: bool) -> Arc<Pkt> {
+        Arc::new(Pkt {
+            made: Instant::now(),
+            video,
+            track: 0,
+            data: pts.to_le_bytes().to_vec(),
+            pts,
+            key,
+        })
+    }
+
+    /// 30 fps pictures (a keyframe every second) and 48 kHz sound running 40 ms ahead of
+    /// them, in the order they come, for `secs` seconds.
+    fn program(secs: i64) -> Vec<Arc<Pkt>> {
+        let mut v: Vec<(i64, Arc<Pkt>)> = Vec::new();
+        for f in 0..secs * 30 {
+            let pts = f * 3_000;
+            v.push((pts * 1_000 / 90, pkt(true, pts, f % 30 == 0)));
+        }
+        for s in 0..secs * 48_000 / 1_024 {
+            let pts = s * 1_024;
+            // Comes 40 ms before the pictures of its time.
+            v.push((pts * 1_000_000 / 48_000 - 40_000, pkt(false, pts, true)));
+        }
+        v.sort_by_key(|(at, _)| *at);
+        v.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Feeds the program through parts split every `s` seconds, as the destination's
+    /// thread does; each part's writes.
+    fn record(packets: Vec<Arc<Pkt>>, s: u64, n_extra: usize) -> Vec<Written> {
+        let mut parts = vec![Written::default()];
+        let mut part = Part::new(n_extra, 48_000);
+        for p in packets {
+            let mut p = Some(p);
+            while let Some(q) = p.take() {
+                let out = parts.last_mut().unwrap();
+                match part.take(q, true, SplitAt { s, mb: 0 }, true, out).unwrap() {
+                    Took::Split(k) => {
+                        part = part.next();
+                        parts.push(Written::default());
+                        p = Some(k);
+                    }
+                    Took::AskKey => panic!("a keyframe was passed over"),
+                    Took::Done | Took::Started => {}
+                }
+            }
+        }
+        parts
+    }
+
+    #[test]
+    fn a_split_recording_loses_no_picture_and_no_sound() {
+        let packets = program(5);
+        let pictures = packets.iter().filter(|p| p.video).count();
+        let sounds: Vec<i64> = packets.iter().filter(|p| !p.video).map(|p| p.pts).collect();
+        let parts = record(packets, 2, 0);
+        assert!(parts.len() >= 2, "it split");
+        // Every picture in exactly one part, each part starting on a keyframe at 0.
+        let mut seen = Vec::new();
+        for w in &parts {
+            let v: Vec<_> = w.0.iter().filter(|x| x.0 == 0).collect();
+            assert!(v[0].2, "a part starts on a keyframe");
+            seen.extend(v.iter().map(|x| x.3));
+        }
+        assert_eq!(seen.len(), pictures, "pictures in = pictures out");
+        seen.dedup();
+        assert_eq!(seen.len(), pictures, "no picture twice");
+        // Every sound packet from the first one written on is in some part, and each
+        // part's sound starts at 0 with the packet its first keyframe falls in.
+        let mut heard: Vec<i64> = parts
+            .iter()
+            .flat_map(|w| w.0.iter().filter(|x| x.0 == 1).map(|x| x.3))
+            .collect();
+        heard.sort();
+        heard.dedup();
+        let from = heard[0];
+        let want: Vec<i64> = sounds.into_iter().filter(|&p| p >= from).collect();
+        assert_eq!(heard, want, "no sound packet lost at a split");
+        for w in &parts[1..] {
+            let first_sound = w.0.iter().find(|x| x.0 == 1).unwrap();
+            assert_eq!(first_sound.1, 0);
+            let key = w.0.iter().find(|x| x.0 == 0).unwrap();
+            let key_in_samples = key.3 * 48_000 / 90_000;
+            assert!(first_sound.3 <= key_in_samples && key_in_samples - first_sound.3 < 1_024);
+        }
+    }
+
+    /// A second sound track (its packets handed out before the first track's of the same
+    /// time, as push_sound does) starts with the same packet as the first track, at 0, in
+    /// every part.
+    #[test]
+    fn extra_tracks_start_with_the_first_in_every_part() {
+        let mut packets = Vec::new();
+        for p in program(5) {
+            if !p.video {
+                packets.push(Arc::new(Pkt {
+                    made: p.made,
+                    video: false,
+                    track: 1,
+                    data: p.data.clone(),
+                    pts: p.pts,
+                    key: true,
+                }));
+            }
+            packets.push(p);
+        }
+        let parts = record(packets, 2, 1);
+        assert!(parts.len() >= 2, "it split");
+        for w in &parts {
+            let first = |s: usize| *w.0.iter().find(|x| x.0 == s).unwrap();
+            let (t1, t2) = (first(1), first(2));
+            assert_eq!(t1.1, 0);
+            assert_eq!((t2.1, t2.3), (0, t1.3), "the second track starts with the first");
+        }
+    }
+
+    #[test]
+    fn a_paused_part_carries_on_from_where_it_stopped() {
+        let mut part = Part::new(0, 48_000);
+        let mut w = Written::default();
+        let none = SplitAt::default();
+        for p in program(1) {
+            part.take(p, true, none, true, &mut w).unwrap();
+        }
+        let (last_v, last_a) = (part.last[0], part.last[1]);
+        part.pause();
+        // After the pause the program goes on 10 s later: the part's time carries on.
+        let later: Vec<Arc<Pkt>> = program(2)
+            .into_iter()
+            .map(|p| pkt(p.video, p.pts + if p.video { 900_000 } else { 480_000 }, p.key))
+            .collect();
+        let n = w.0.len();
+        for p in later {
+            part.take(p, true, none, true, &mut w).unwrap();
+        }
+        let first_v = w.0[n..].iter().find(|x| x.0 == 0).unwrap();
+        let first_a = w.0[n..].iter().find(|x| x.0 == 1).unwrap();
+        assert_eq!(first_a.1, last_a + AAC_FRAME);
+        assert!(first_v.1 >= last_v + 3_000 && first_v.1 < last_v + 3_000 + 3_000);
+    }
+
+    /// Paused before any sound was written (the part started on the pictures): after the
+    /// pause the sound carries on from the pictures' time (bug run 2026-12: its time was
+    /// i64::MIN + 1024, and the sound was lost to the end of the file).
+    #[test]
+    fn a_part_paused_before_its_sound_carries_on_with_sound() {
+        let mut part = Part::new(0, 48_000);
+        let mut w = Written::default();
+        let none = SplitAt::default();
+        for p in program(1).into_iter().filter(|p| p.video) {
+            part.take(p, true, none, false, &mut w).unwrap();
+        }
+        assert!(w.0.iter().all(|x| x.0 == 0), "pictures only");
+        let last_v = part.last[0];
+        part.pause();
+        let later: Vec<Arc<Pkt>> = program(2)
+            .into_iter()
+            .map(|p| pkt(p.video, p.pts + if p.video { 900_000 } else { 480_000 }, p.key))
+            .collect();
+        let n = w.0.len();
+        for p in later {
+            part.take(p, true, none, true, &mut w).unwrap();
+        }
+        let first_v = w.0[n..].iter().find(|x| x.0 == 0).unwrap();
+        let first_a = w.0[n..].iter().find(|x| x.0 == 1).expect("sound after the pause");
+        assert_eq!(first_a.1, (last_v + 3_000) * 48_000 / 90_000);
+        assert!(first_v.1 >= last_v + 3_000 && first_v.1 < last_v + 3_000 + 3_000);
+    }
+}

@@ -140,6 +140,7 @@ pub fn process_cpu_time() -> std::time::Duration {
     pool::process_cpu()
 }
 
+pub mod access;
 pub mod api;
 pub mod audio;
 pub mod backup;
@@ -150,11 +151,9 @@ pub mod codec;
 pub mod color;
 pub mod diag;
 pub mod discovery;
-pub mod doctor;
 pub mod ext;
 pub mod hash;
 pub mod input;
-pub mod library;
 pub mod link;
 pub mod localtime;
 pub mod log;
@@ -164,8 +163,9 @@ pub mod node;
 pub mod osc;
 pub mod ptp;
 pub mod random;
-pub mod release;
+pub use idn_release_file as release;
 pub mod remote;
+pub mod samples;
 pub mod secure;
 pub mod shutdown;
 pub mod simple;
@@ -215,7 +215,5 @@ pub mod squic;
 pub mod thin;
 #[doc(hidden)]
 pub mod transport;
-#[doc(hidden)]
-pub mod web;
 #[doc(hidden)]
 pub mod xml;

@@ -536,6 +536,24 @@ mod tests {
                 CertificateError::UnknownIssuer
             ))
         );
+        // With a refusal of its own: that, not webpki's error, whether webpki found the
+        // issuer by name (a bad signature) or not at all (an unknown issuer). The default
+        // refusal is webpki's UnknownIssuer too, so only this shows the swap (bug run
+        // 2026-12).
+        let refusal = rustls::Error::General("enrol again".into());
+        let mine = Pin::new(provider())
+            .certificate(ca)
+            .refusal(refusal.clone());
+        assert_eq!(check(&mine, foreign.der(), "desk.site"), Err(refusal.clone()));
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let mut named = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        named.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        named
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Another site");
+        let named = rcgen::Issuer::new(named, key);
+        let unknown = lan_params().signed_by(&leaf_key, &named).unwrap();
+        assert_eq!(check(&mine, unknown.der(), "desk.site"), Err(refusal));
     }
 
     #[test]

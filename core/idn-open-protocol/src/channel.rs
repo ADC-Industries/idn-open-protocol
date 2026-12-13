@@ -97,8 +97,6 @@ pub struct Peer {
     pub name: String,
     /// `output`, `input` or `app`.
     pub kind: String,
-    /// It holds the administrator role.
-    pub admin: bool,
 }
 
 /// The answer to a request (§E.12.4).
@@ -403,6 +401,8 @@ struct Conn {
     /// connections to the same one (§E.12.3).
     port: u16,
     last_used: Arc<Mutex<Instant>>,
+    /// File transfers under way on it, either way ([`Transfer`]): it isn't idle meanwhile.
+    transfers: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// At most this many endpoints of one device are kept connected; more: the least

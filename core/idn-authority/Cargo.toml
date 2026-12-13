@@ -1,0 +1,20 @@
+[package]
+name = "idn-authority"
+description = "The site authority (E.10): issues device certificates, keeps the revocation list, the site's options, tokens and the machines' reports"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version.workspace = true
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+# Above the protocol library (until 2026-12-09 its `trust::authority` module, code review
+# 2026-12 section 5): a program that only joins a site builds without it.
+[dependencies]
+idn-common = { path = "../idn-common" }
+idn-open-protocol = { path = "../idn-open-protocol" }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde_json = "1"
+sha2 = "0.11"
+x509-parser = { version = "0.16", features = ["verify"] }

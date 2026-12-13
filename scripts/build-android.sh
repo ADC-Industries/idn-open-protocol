@@ -17,8 +17,8 @@
 # and the test app's minimum and target (the test app's manifest has no `uses-sdk`).
 #
 # Tools (build-kit/android, see env.sh): the NDK, a JDK, the Kotlin compiler and the SDK's
-# platform and build-tools of that API level. Run under the heavy-build lock (package.sh
-# holds it): IDN_HEAVY_LOCK_HELD=1, else it takes it itself.
+# platform and build-tools of that API level. Run under the heavy-build lock
+# (scripts/lock.sh): package.sh holds it (IDN_HEAVY_LOCK_HELD=1), else it takes it itself.
 set -euo pipefail
 IMPL="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT="$(cd "$IMPL/.." && pwd)"
@@ -42,15 +42,21 @@ STDLIB="$K/kotlinc/lib/kotlin-stdlib.jar"
 for f in "$AJAR" "$BT/d8" "$KC" "$JAVA_HOME/bin/jar"; do
   [ -e "$f" ] || { echo "build-android: missing $f (build-kit/android)" >&2; exit 1; }
 done
-VER="$(sed -n 's/^version = "\(.*\)"/\1/p' "$IMPL/media/idn-android/Cargo.toml" | head -1)"
+VER="$("$IMPL/scripts/workspace-version.sh")"
 OUT="${ANDROID_OUT:-$IMPL/target/android}"
 W="$OUT/work"
+# The lock before anything in OUT is touched (another run may be using it).
+# shellcheck source=lock.sh
+source "$IMPL/scripts/lock.sh"
+heavy_lock build-android
+# Its capped builds stop when this script is gone (scripts/dev/capped.sh).
+export IDN_CAP_OWNER="${IDN_CAP_OWNER:+$IDN_CAP_OWNER }$$"
+# This version's earlier AAR and test app go first: a build that fails leaves none to be
+# taken for this one's (code review 2026-12).
+AAR="$OUT/idn-android-$VER.aar"
+APK="$OUT/idn-android-demo-$VER.apk"
+rm -f "$AAR" "$APK"
 rm -rf "$W" && mkdir -p "$W"
-
-if [ -z "${IDN_HEAVY_LOCK_HELD:-}" ]; then
-  exec 9>/tmp/heavy-build.lock
-  flock 9
-fi
 
 # ---- The native library, one per ABI (stripped: symbols stay in target/).
 CAP="${IDN_CAP:-$IMPL/scripts/dev/capped.sh}"
@@ -75,8 +81,6 @@ cp "$A/AndroidManifest.xml" "$W/aar/"
 : > "$W/aar/R.txt"
 # (An app that shrinks its code keeps the native methods' class as it is.)
 printf '%s\n' '-keep class org.idn.android.** { *; }' > "$W/aar/proguard.txt"
-AAR="$OUT/idn-android-$VER.aar"
-rm -f "$AAR"
 (cd "$W/aar" && zip -q -r -X "$AAR" AndroidManifest.xml classes.jar R.txt proguard.txt jni)
 
 # ---- The test app.
@@ -101,7 +105,6 @@ if [ ! -f "$KS" ]; then
   "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$KS" -storepass android -keypass android \
     -alias idn-debug -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=IDN test app" >/dev/null 2>&1
 fi
-APK="$OUT/idn-android-demo-$VER.apk"
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:android --key-pass pass:android \
   --ks-key-alias idn-debug --out "$APK" "$W/aligned.apk"
 rm -rf "$W"

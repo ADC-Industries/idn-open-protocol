@@ -1,6 +1,7 @@
 //! Talking: who talks where (the floor, priority, limits), and forwarding each talker's sound.
 
 use super::*;
+use idn_voice_audio::reason;
 
 impl Hub {
     pub(super) fn talkers(st: &State, channel: u32) -> Vec<Value> {
@@ -9,7 +10,9 @@ impl Hub {
             .filter(|(_, s)| {
                 s.talk.as_ref().is_some_and(|t| match t.target {
                     Target::Channel(c) => c == channel,
-                    Target::All => s.channels.get(&channel) == Some(&true),
+                    Target::All => {
+                        s.channels.get(&channel) == Some(&true) && t.reach.contains(&channel)
+                    }
                     _ => false,
                 })
             })
@@ -71,24 +74,17 @@ impl Hub {
             let Some(me) = st.sessions.get_mut(&id) else {
                 return Err("gone".into());
             };
-            while me
-                .talks
-                .front()
-                .is_some_and(|t| t.elapsed() > Duration::from_secs(60))
-            {
-                me.talks.pop_front();
-            }
-            if me.talks.len() >= TALK_STARTS_PER_MINUTE && me.who.feed.is_none() {
+            let limit = me.who.feed.is_none().then_some(TALK_STARTS_PER_MINUTE);
+            if !me.talks.allow(limit) {
                 return Err("too many talk starts: wait a moment".into());
             }
-            me.talks.push_back(Instant::now());
         }
-        self.stop_talk_locked(&mut st, id, "replaced");
+        self.stop_talk_locked(&mut st, id, reason::talk::REPLACED);
         let Some(s) = st.sessions.get(&id) else {
             return Err("gone".into());
         };
         let who = s.who.clone();
-        let dispatch = who.admin || listed(&who, &st.settings.dispatch).is_some();
+        let dispatch = is_dispatch(&who, &st.settings);
         let mut until = None;
         let mut users: Vec<String> = Vec::new();
         match &target {
@@ -107,7 +103,7 @@ impl Hub {
                             return Err("busy".into());
                         }
                         // Priority: the floor taken from the other.
-                        self.stop_talk_locked(&mut st, holder, "taken");
+                        self.stop_talk_locked(&mut st, holder, reason::talk::TAKEN);
                         if let Some(h) = st.sessions.get(&holder) {
                             send(h, json!({"t": "taken", "channel": c, "by": who.name}));
                         }
@@ -128,7 +124,7 @@ impl Hub {
                         if let Some(&holder) = st.floor.get(c)
                             && holder != id
                         {
-                            self.stop_talk_locked(&mut st, holder, "taken");
+                            self.stop_talk_locked(&mut st, holder, reason::talk::TAKEN);
                             if let Some(h) = st.sessions.get(&holder) {
                                 send(h, json!({"t": "taken", "channel": c, "by": who.name}));
                             }
@@ -188,6 +184,9 @@ impl Hub {
             }
         }
         // Recordings: each recorded channel the talk reaches, or one for a person or call.
+        // Their files are made and written by the hub's one writer thread: nothing here
+        // waits for it, nor starts a thread (an all-call into N recorded channels: one
+        // queued copy of each packet for its N files).
         let s = &st.sessions[&id];
         let mut recordings = Vec::new();
         let start_ms = now_ms();
@@ -204,24 +203,26 @@ impl Hub {
             let Ok(tid) = self.store.next_transmission() else {
                 continue;
             };
-            let Ok(rec) = Recorder::create(&self.dir, tid) else {
-                continue;
-            };
-            recordings.push(Recording {
-                t: Transmission {
-                    id: tid,
-                    channel,
-                    to,
-                    from: who.name.clone(),
-                    from_id: who.ident.clone(),
-                    start_ms,
-                    end_ms: start_ms,
-                    frames: 0,
-                    handset: who.handset.as_ref().map(|h| h.name.clone()),
-                },
-                rec,
+            recordings.push(Transmission {
+                id: tid,
+                channel,
+                to,
+                from: who.name.clone(),
+                from_id: who.ident.clone(),
+                start_ms,
+                end_ms: start_ms,
+                frames: 0,
+                handset: who.handset.as_ref().map(|h| h.name.clone()),
             });
         }
+        let ids: Vec<u64> = recordings.iter().map(|t| t.id).collect();
+        let rec = if ids.is_empty() {
+            None
+        } else {
+            self.recorder.begin(&ids)
+        };
+        // (Those whose file the writer couldn't take: not recorded.)
+        recordings.retain(|t| rec.as_ref().is_some_and(|r| r.ids().contains(&t.id)));
         // Its latency mode (§V.8): `talking` tells the client the frame length to code
         // it in.
         let latency = talk_latency(&st.settings, &st.channels, &target);
@@ -232,10 +233,16 @@ impl Hub {
                 until,
                 heard: None,
                 recordings,
+                rec,
                 n,
                 up_seq: None,
                 up_datagrams: false,
                 up_streamed: 0,
+                reach: if target == Target::All {
+                    chans.clone()
+                } else {
+                    BTreeSet::new()
+                },
             });
         }
         Self::talkers_changed(&st, &chans);
@@ -257,7 +264,7 @@ impl Hub {
 
     pub fn talk_stop(&self, id: Sid) {
         let mut st = self.st.lock_ok();
-        self.stop_talk_locked(&mut st, id, "released");
+        self.stop_talk_locked(&mut st, id, reason::talk::RELEASED);
     }
 
     pub(super) fn stop_talk_locked(&self, st: &mut State, id: Sid, why: &str) {
@@ -312,11 +319,17 @@ impl Hub {
     /// only if its file holds frames (a file that couldn't be made is gone, never listed).
     pub(super) fn finish_talk(&self, t: Talk) {
         let end = now_ms();
-        for Recording { mut t, rec } in t.recordings {
-            t.end_ms = end;
+        let Some(rec) = t.rec else {
+            return;
+        };
+        // (`recordings` and the recorder's files are in the same order: those the writer
+        // didn't take were left out of both at the talk's start.)
+        for (mut tr, file) in t.recordings.into_iter().zip(rec.finish()) {
+            debug_assert_eq!(tr.id, file.id());
+            tr.end_ms = end;
             self.store.put_transmission_when_recorded(move || {
-                let frames = rec.finish();
-                (frames > 0).then_some(Transmission { frames, ..t })
+                let frames = file.wait();
+                (frames > 0).then_some(Transmission { frames, ..tr })
             });
         }
     }
@@ -425,8 +438,10 @@ impl Hub {
             None => t.up_seq = Some(t.up_seq.map_or(0, |l| l.wrapping_add(1))),
         }
         t.heard = Some(Instant::now());
-        for r in &mut t.recordings {
-            let _ = r.rec.frame(data);
+        // One copy of the packet for every listener's queue and the recordings.
+        let body: Arc<[u8]> = Arc::from(data);
+        if let Some(r) = t.rec.as_mut() {
+            r.frame(&body);
         }
         s.seq = s.seq.wrapping_add(gap).wrapping_add(1);
         let seq = s.seq;
@@ -436,19 +451,25 @@ impl Hub {
         let mut to: Vec<(Sid, u32)> = Vec::new();
         match &target {
             Target::Channel(_) | Target::All => {
-                let chans = Self::talk_channels(&st.sessions[&id], &target);
-                let mut seen = BTreeSet::new();
+                let me = &st.sessions[&id];
+                let mut chans = Self::talk_channels(me, &target);
+                // (An all-call: only the channels it reaches, not one joined since.)
+                if target == Target::All
+                    && let Some(t) = me.talk.as_ref()
+                {
+                    chans.retain(|c| t.reach.contains(c));
+                }
                 for (rid, r) in &st.sessions {
                     if *rid == id {
                         continue;
                     }
                     // (In a talkback channel only its program listener and the
-                    // administrators who joined it hear.)
+                    // administrators who joined it hear. Each session comes once: one
+                    // copy, shown in the first of its channels the talk is in.)
                     if let Some(c) = r
                         .channels
                         .keys()
                         .find(|c| chans.contains(c) && hears(&st.channels, r, **c))
-                        && seen.insert(*rid)
                     {
                         to.push((*rid, *c));
                     }
@@ -472,8 +493,6 @@ impl Hub {
         }
         let kind = if iem { 3 } else { 1 };
         let mut dropped = 0u64;
-        // One copy of the packet for every listener's queue.
-        let body: Arc<[u8]> = Arc::from(data);
         let (sf_on, live_keep) = (st.settings.store_forward, st.settings.ws_queue_s);
         for (rid, channel) in to {
             let window = st

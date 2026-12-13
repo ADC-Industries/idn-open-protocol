@@ -8,7 +8,7 @@
 
 use super::*;
 use idn_open_protocol::node::routing::RouteChange;
-use idn_open_protocol::trust::NodeReport;
+use idn_authority::NodeReport;
 use idn_open_protocol::xml::Element;
 use serde_json::Value;
 
@@ -252,8 +252,16 @@ pub(super) fn sweep_later(a: &Authority, dir: &std::path::Path, held: Vec<(Strin
     let spawned = std::thread::Builder::new()
         .name("idn-site-pool-sweep".into())
         .spawn(move || {
+            // Let go however the sweep ends: a panic in it left every later sweep
+            // refused (bug run 2026-12).
+            struct Done;
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    SWEEPING.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let _done = Done;
             sweep(&a, &dir, &held);
-            SWEEPING.store(false, Ordering::Relaxed);
         });
     if spawned.is_err() {
         SWEEPING.store(false, Ordering::Relaxed);
@@ -338,12 +346,14 @@ fn routes_of(r: &NodeReport) -> Vec<(String, u16)> {
         .collect()
 }
 
-/// The channels (from 1) of `source` some receiver routes from.
+/// The channels (from 1) of `source` some receiver routes from. (A report's channel
+/// 65535 has no number from 1: left out, not wrapped to 0 or a panic that left the
+/// sweep marked running for good; bug run 2026-12.)
 fn in_use(routes: &[(String, u16)], source: &str) -> Vec<u16> {
     let mut v: Vec<u16> = routes
         .iter()
         .filter(|(tx, _)| tx == source)
-        .map(|(_, c)| c + 1)
+        .filter_map(|(_, c)| c.checked_add(1))
         .collect();
     v.sort_unstable();
     v.dedup();
@@ -385,5 +395,12 @@ mod tests {
         assert!(pool_machine(&rs, "Nothing", "").is_err());
         let routes: Vec<_> = rs.iter().flat_map(routes_of).collect();
         assert_eq!(in_use(&routes, "b (AoIP)"), vec![1, 5]);
+    }
+
+    /// A report's channel 65535 is left out, not wrapped to 0 (or a panic in the sweep).
+    #[test]
+    fn the_last_channel_number_does_not_wrap() {
+        let routes = vec![("b".to_owned(), u16::MAX), ("b".to_owned(), 2)];
+        assert_eq!(in_use(&routes, "b"), vec![3]);
     }
 }

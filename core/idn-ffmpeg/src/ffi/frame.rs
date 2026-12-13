@@ -1,6 +1,7 @@
 //! Frames and packets: owned AVFrames and AVPackets, and frames that look at pictures or hand them on.
 
 use super::*;
+use idn_open_protocol::shq::{Plane, Plane16};
 
 /// An owned AVFrame.
 pub struct Frame(pub *mut ff::AVFrame);
@@ -18,12 +19,12 @@ impl Frame {
         Ok(Frame(f))
     }
 
-    /// An NV12 frame in system memory.
-    pub fn i420(w: usize, h: usize) -> io::Result<Self> {
+    /// A frame of `format` and size with its own buffers.
+    pub fn alloc(w: usize, h: usize, format: ff::AVPixelFormat) -> io::Result<Self> {
         let f = Frame::new()?;
         // SAFETY: a new frame of ours, its buffers allocated by FFmpeg for the size and format set.
         unsafe {
-            (*f.0).format = ff::AVPixelFormat::AV_PIX_FMT_YUV420P as c_int;
+            (*f.0).format = format as c_int;
             (*f.0).width = w as c_int;
             (*f.0).height = h as c_int;
             check(ff::av_frame_get_buffer(f.0, 0), "frame buffer")?;
@@ -31,30 +32,20 @@ impl Frame {
         Ok(f)
     }
 
+    /// An I420 frame (planar 4:2:0) in system memory.
+    pub fn i420(w: usize, h: usize) -> io::Result<Self> {
+        Frame::alloc(w, h, ff::AVPixelFormat::AV_PIX_FMT_YUV420P)
+    }
+
+    /// An NV12 frame (chroma interleaved 4:2:0) in system memory.
     pub fn nv12(w: usize, h: usize) -> io::Result<Self> {
-        let f = Frame::new()?;
-        // SAFETY: a new frame of ours, its buffers allocated by FFmpeg for the size and format set.
-        unsafe {
-            (*f.0).format = ff::AVPixelFormat::AV_PIX_FMT_NV12 as c_int;
-            (*f.0).width = w as c_int;
-            (*f.0).height = h as c_int;
-            check(ff::av_frame_get_buffer(f.0, 0), "frame buffer")?;
-        }
-        Ok(f)
+        Frame::alloc(w, h, ff::AVPixelFormat::AV_PIX_FMT_NV12)
     }
 
     /// A P010 frame (10 bits in the top of 16, chroma interleaved 4:2:0): an HDR picture
     /// for an encoder (R.24).
     pub fn p010(w: usize, h: usize) -> io::Result<Self> {
-        let f = Frame::new()?;
-        // SAFETY: a new frame of ours, its buffers allocated by FFmpeg for the size and format set.
-        unsafe {
-            (*f.0).format = ff::AVPixelFormat::AV_PIX_FMT_P010LE as c_int;
-            (*f.0).width = w as c_int;
-            (*f.0).height = h as c_int;
-            check(ff::av_frame_get_buffer(f.0, 0), "frame buffer")?;
-        }
-        Ok(f)
+        Frame::alloc(w, h, ff::AVPixelFormat::AV_PIX_FMT_P010LE)
     }
 
     /// Makes the buffers this frame's own (an encoder may still hold the last ones).
@@ -67,6 +58,315 @@ impl Frame {
     pub fn plane(&self, i: usize) -> (*mut u8, usize) {
         // SAFETY: a frame of ours; `data` and `linesize` are fixed arrays (`i` bounds-checked).
         unsafe { ((*self.0).data[i], (*self.0).linesize[i] as usize) }
+    }
+
+    /// An AVFrame looking at our planes (no copy): valid while `planes` lives.
+    pub fn view(planes: &[Plane], format: ff::AVPixelFormat) -> io::Result<Self> {
+        Frame::view_of(planes, format)
+    }
+
+    /// A view of 16-bit planes (Y, Cb, Cr; `format` a 16-bit planar one), as [`view`](Self::view).
+    pub fn view16(planes: &[Plane16], format: ff::AVPixelFormat) -> io::Result<Self> {
+        Frame::view_of(planes, format)
+    }
+
+    fn view_of<P: Samples>(planes: &[P], format: ff::AVPixelFormat) -> io::Result<Self> {
+        if planes.len() < 3 {
+            return Err(io::Error::other("a picture needs three planes"));
+        }
+        planes_fit(
+            format,
+            &planes
+                .iter()
+                .map(|p| (p.size().0, p.size().1, p.samples().len()))
+                .collect::<Vec<_>>(),
+        )?;
+        let f = Frame::new()?;
+        // SAFETY: fields of a frame of ours; the plane pointers are only stored (the caller
+        // keeps `planes` alive while the view is used, as documented).
+        unsafe {
+            let fr = &mut *f.0;
+            fr.format = format as c_int;
+            fr.width = planes[0].size().0 as c_int;
+            fr.height = planes[0].size().1 as c_int;
+            for (i, p) in planes.iter().take(3).enumerate() {
+                fr.data[i] = p.samples().as_ptr() as *mut u8;
+                fr.linesize[i] = (p.size().0 * std::mem::size_of::<P::S>()) as c_int;
+            }
+        }
+        Ok(f)
+    }
+
+    /// Plane `i` of a planar 8-bit frame as one of ours (`w` × `h` samples).
+    pub fn to_plane(&self, i: usize, w: usize, h: usize) -> Plane {
+        self.plane_of(i, w, h)
+    }
+
+    /// Plane `i` of a planar 16-bit frame as one of ours (`w` × `h` samples).
+    pub fn to_plane16(&self, i: usize, w: usize, h: usize) -> Plane16 {
+        self.plane_of(i, w, h)
+    }
+
+    fn plane_of<P: Samples>(&self, i: usize, w: usize, h: usize) -> P {
+        let (p, stride) = self.plane(i);
+        let mut data = Vec::with_capacity(w * h);
+        for r in 0..h {
+            // SAFETY: row r of the plane, w samples (the size the caller allocated the frame
+            // with; 16-bit ones aligned: FFmpeg's buffers).
+            data.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(p.add(r * stride) as *const P::S, w)
+            });
+        }
+        P::make(w, h, data)
+    }
+}
+
+/// A plane of ours, 8 or 16 bits a sample: for views of planes and copies out of frames.
+trait Samples {
+    type S: Copy;
+    fn size(&self) -> (usize, usize);
+    fn samples(&self) -> &[Self::S];
+    fn make(width: usize, height: usize, data: Vec<Self::S>) -> Self;
+}
+
+impl Samples for Plane {
+    type S = u8;
+    fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+    fn samples(&self) -> &[u8] {
+        &self.data
+    }
+    fn make(width: usize, height: usize, data: Vec<u8>) -> Self {
+        Plane {
+            width,
+            height,
+            data,
+        }
+    }
+}
+
+impl Samples for Plane16 {
+    type S = u16;
+    fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+    fn samples(&self) -> &[u16] {
+        &self.data
+    }
+    fn make(width: usize, height: usize, data: Vec<u16>) -> Self {
+        Plane16 {
+            width,
+            height,
+            data,
+        }
+    }
+}
+
+/// The FFmpeg pixel format of planes laid out as `layout`.
+pub fn planar_format(layout: idn_open_protocol::shq::Fourcc) -> ff::AVPixelFormat {
+    use idn_open_protocol::shq::Fourcc;
+    match layout {
+        Fourcc::Shq0 => ff::AVPixelFormat::AV_PIX_FMT_YUV420P,
+        Fourcc::Shq4 | Fourcc::Shq9 => ff::AVPixelFormat::AV_PIX_FMT_YUV444P,
+        Fourcc::Shq2 | Fourcc::Shq7 => ff::AVPixelFormat::AV_PIX_FMT_YUV422P,
+    }
+}
+
+/// Whether planes of these (width, height, samples) hold a picture of `format` as big as the
+/// first: swscale reads what the format says is there, so a short plane (a picture from the
+/// network) would have it read past the end.
+fn planes_fit(format: ff::AVPixelFormat, planes: &[(usize, usize, usize)]) -> io::Result<()> {
+    // SAFETY: a descriptor lookup (static; null for an unknown format, checked).
+    let d = unsafe { ff::av_pix_fmt_desc_get(format) };
+    if d.is_null() {
+        return Err(io::Error::other("an unknown pixel format"));
+    }
+    // SAFETY: checked non-null; FFmpeg's static table.
+    let (cw, ch) = unsafe { ((*d).log2_chroma_w, (*d).log2_chroma_h) };
+    let (w, h) = (planes[0].0, planes[0].1);
+    let ok = planes
+        .iter()
+        .take(3)
+        .enumerate()
+        .all(|(i, &(pw, ph, len))| {
+            let (need_w, need_h) = if i == 0 {
+                (w, h)
+            } else {
+                (w.div_ceil(1 << cw), h.div_ceil(1 << ch))
+            };
+            pw >= need_w && ph >= need_h && pw.checked_mul(ph).is_some_and(|n| len >= n)
+        });
+    if ok && w > 0 && h > 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "the planes are smaller than the picture's format needs",
+        ))
+    }
+}
+
+/// A picture's Y'CbCr as IDN says it, (full range, matrix: `bt_709`, `bt_601` or
+/// `bt_2020`), from FFmpeg's range and colour space as integers (range 1 limited, 2 full;
+/// space 1 BT.709, 5–7 BT.601, 9 and 10 BT.2020) and its pixel format: JPEG's `yuvj`
+/// formats are full range whatever the frame says. `None`: not said. The one mapping for
+/// the decoders and the file player.
+pub fn ycbcr_colour(
+    range: c_int,
+    space: c_int,
+    format: ff::AVPixelFormat,
+) -> (Option<bool>, Option<&'static str>) {
+    use ff::AVPixelFormat::*;
+    let jpeg = matches!(
+        format,
+        AV_PIX_FMT_YUVJ420P
+            | AV_PIX_FMT_YUVJ422P
+            | AV_PIX_FMT_YUVJ444P
+            | AV_PIX_FMT_YUVJ440P
+            | AV_PIX_FMT_YUVJ411P
+    );
+    (
+        match range {
+            _ if jpeg => Some(true),
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        },
+        match space {
+            1 => Some("bt_709"),
+            5..=7 => Some("bt_601"),
+            9 | 10 => Some("bt_2020"),
+            _ => None,
+        },
+    )
+}
+
+/// A decoded 4:2:0 picture's planes as ours (Y, Cb, Cr, 8 bits), made straight from it
+/// (swscale into a frame of its own and a copy out of that took 8.4 ms (NV12 to 4:2:2)
+/// and 11.7 ms (P010) of a 2160p picture): I420 and `yuvj420p` copied, NV12's Cb Cr pairs
+/// split, 10 bits (P010, the value in the high bits; `yuv420p10le`, in the low ones)
+/// rounded to the nearest 8-bit value (10-bit 64..940 to 16..235; the network decoders
+/// took the high byte and the file player rounded, the same picture a step apart). Rows
+/// are read with streaming loads when `uncached` (a mapped GPU surface). The one converter
+/// for the network decoders and the file player.
+pub fn planes_of(p: &Picture) -> io::Result<[Plane; 3]> {
+    use ff::AVPixelFormat::*;
+    let (w, h) = (p.width, p.height);
+    if w == 0 || h == 0 {
+        return Err(io::Error::other("an empty picture"));
+    }
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    // Chroma interleaved; 10 bits, with the value in the high bits or the low ones.
+    let (nv, ten) = match p.format {
+        AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => (false, Ten::No),
+        AV_PIX_FMT_NV12 => (true, Ten::No),
+        AV_PIX_FMT_P010LE => (true, Ten::High),
+        AV_PIX_FMT_YUV420P10LE => (false, Ten::Low),
+        f => {
+            return Err(io::Error::other(format!(
+                "decoded format {f:?} not handled"
+            )));
+        }
+    };
+    let bytes = if ten == Ten::No { 1 } else { 2 };
+    let fetch = |dst: &mut [u8], src: &[u8]| {
+        if p.uncached {
+            copy_uncached(dst, src);
+        } else {
+            dst.copy_from_slice(src);
+        }
+    };
+    // Rows that need work after reading (10-bit samples, NV12's pairs) are read into
+    // `scratch` first, then worked on in cache. Each plane grows a row at a time (not
+    // zeroed whole first: 12 MB of a 2160p picture written twice).
+    let mut scratch = vec![0u8; 2 * w.max(2 * cw)];
+    let mut y = Vec::with_capacity(w * h);
+    for r in 0..h {
+        let src = picture_row(p, 0, r, bytes * w)?;
+        let out = grow(&mut y, w);
+        match ten {
+            Ten::No => fetch(out, src),
+            Ten::High => {
+                fetch(&mut scratch[..2 * w], src);
+                round_high_bytes(&scratch[..2 * w], out);
+            }
+            Ten::Low => {
+                fetch(&mut scratch[..2 * w], src);
+                round_low_bits(&scratch[..2 * w], out);
+            }
+        }
+    }
+    let (mut cb, mut cr) = (Vec::with_capacity(cw * ch), Vec::with_capacity(cw * ch));
+    if nv {
+        let n = bytes * 2 * cw;
+        let mut pairs = vec![0u8; 2 * cw];
+        for r in 0..ch {
+            let src = picture_row(p, 1, r, n)?;
+            fetch(&mut scratch[..n], src);
+            let (b, c) = (grow(&mut cb, cw), grow(&mut cr, cw));
+            if ten == Ten::High {
+                round_high_bytes(&scratch[..n], &mut pairs);
+                crate::split_pairs(&pairs, b, c);
+            } else {
+                crate::split_pairs(&scratch[..n], b, c);
+            }
+        }
+    } else {
+        for (i, c) in [(1, &mut cb), (2, &mut cr)] {
+            for r in 0..ch {
+                let src = picture_row(p, i, r, bytes * cw)?;
+                let out = grow(c, cw);
+                if ten == Ten::Low {
+                    fetch(&mut scratch[..2 * cw], src);
+                    round_low_bits(&scratch[..2 * cw], out);
+                } else {
+                    fetch(out, src);
+                }
+            }
+        }
+    }
+    let plane = |pw: usize, ph: usize, data: Vec<u8>| Plane {
+        width: pw,
+        height: ph,
+        data,
+    };
+    Ok([plane(w, h, y), plane(cw, ch, cb), plane(cw, ch, cr)])
+}
+
+/// Where a 10-bit picture's value is in its 16-bit samples.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ten {
+    /// 8 bits.
+    No,
+    /// The high bits (P010).
+    High,
+    /// The low bits (`yuv420p10le`).
+    Low,
+}
+
+/// Row `r` of plane `i` of `p`, its first `n` bytes; a plane shorter or narrower than
+/// that is an error, never a read past it.
+fn picture_row<'a>(p: &Picture<'a>, i: usize, r: usize, n: usize) -> io::Result<&'a [u8]> {
+    let (d, stride) = p.planes[i];
+    let short = || io::Error::other("a picture's plane is smaller than its size");
+    if stride < n {
+        return Err(short());
+    }
+    d.get(r * stride..r * stride + n).ok_or_else(short)
+}
+
+/// `v` longer by `n` samples, the new ones to write.
+fn grow(v: &mut Vec<u8>, n: usize) -> &mut [u8] {
+    let at = v.len();
+    v.resize(at + n, 0);
+    &mut v[at..]
+}
+
+/// 16-bit little-endian samples with the value in the low 10 bits (`yuv420p10le`) to
+/// 8 bits, rounded.
+fn round_low_bits(src: &[u8], out: &mut [u8]) {
+    for (o, s) in out.iter_mut().zip(src.as_chunks::<2>().0) {
+        *o = ((u16::from_le_bytes(*s) as u32 + 2) >> 2).min(255) as u8;
     }
 }
 
@@ -211,20 +511,20 @@ impl FrameRef {
         }
     }
 
+    /// (full range, matrix) as [`ycbcr_colour`] says them for this picture.
+    fn colour(&self) -> (Option<bool>, Option<&'static str>) {
+        // SAFETY: a FrameRef points at a live frame (its contract: until its owner changes it).
+        let f = unsafe { &*self.0 };
+        ycbcr_colour(
+            f.color_range as c_int,
+            f.colorspace as c_int,
+            super::pix_fmt(f.format),
+        )
+    }
+
     /// Whether the picture's Y'CbCr is full range: flagged so, or one of the JPEG formats.
     pub fn full_range(&self) -> bool {
-        use ff::AVPixelFormat::*;
-        // SAFETY: a FrameRef points at a live frame (its contract: until its owner changes it).
-        let (range, fmt) = unsafe { ((*self.0).color_range, (*self.0).format) };
-        range == ff::AVColorRange::AVCOL_RANGE_JPEG
-            || matches!(
-                super::pix_fmt(fmt),
-                AV_PIX_FMT_YUVJ420P
-                    | AV_PIX_FMT_YUVJ422P
-                    | AV_PIX_FMT_YUVJ444P
-                    | AV_PIX_FMT_YUVJ440P
-                    | AV_PIX_FMT_YUVJ411P
-            )
+        self.colour().0 == Some(true)
     }
 
     /// Its pixel format is RGB (not YCbCr).
@@ -235,22 +535,8 @@ impl FrameRef {
     /// YCbCr: (BT.709 matrix, else BT.601; full range). JPEG's `yuvj` formats are full
     /// range whatever the frame says.
     pub fn ycbcr(&self) -> (bool, bool) {
-        use ff::AVPixelFormat::*;
-        // SAFETY: a FrameRef points at a live frame (its contract: until its owner changes it).
-        unsafe {
-            let f = &*self.0;
-            let j = matches!(
-                super::pix_fmt(f.format),
-                AV_PIX_FMT_YUVJ420P
-                    | AV_PIX_FMT_YUVJ422P
-                    | AV_PIX_FMT_YUVJ444P
-                    | AV_PIX_FMT_YUVJ440P
-            );
-            (
-                f.colorspace == ff::AVColorSpace::AVCOL_SPC_BT709,
-                j || f.color_range == ff::AVColorRange::AVCOL_RANGE_JPEG,
-            )
-        }
+        let (full, matrix) = self.colour();
+        (matrix == Some("bt_709"), full == Some(true))
     }
 
     /// Y'CbCr with its chroma halved both ways (4:2:0: NV12, I420, P010, …), as nearly
@@ -279,96 +565,41 @@ impl FrameRef {
         )
     }
 
-    /// An NV12, I420 or P010 picture's planes as ours (Y, Cb, Cr at 4:2:0, 8-bit), made
-    /// straight from it: swscale into a frame of its own and a copy out of that took 8.4
-    /// (NV12 to 4:2:2) and 11.7 ms (P010) of a 2160p picture. `uncached`: the planes are a
-    /// mapped GPU surface ([`Frame::mapped`]), read with streaming loads. `None` for other
-    /// formats.
-    pub fn planes_420(&self, uncached: bool) -> Option<[idn_open_protocol::shq::Plane; 3]> {
-        use ff::AVPixelFormat::*;
-        use idn_open_protocol::shq::Plane;
-        // SAFETY: a FrameRef points at a live frame (its contract: until its owner changes it).
-        let f = unsafe { &*self.0 };
-        // (chroma interleaved, two bytes a sample with the value in the high bits)
-        let (nv, p010) = match super::pix_fmt(f.format)
-        {
-            AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P => (false, false),
-            AV_PIX_FMT_NV12 => (true, false),
-            AV_PIX_FMT_P010LE => (true, true),
-            _ => return None,
-        };
-        let (w, h) = self.size();
-        if w == 0 || h == 0 {
+    /// An NV12, I420 or P010 picture's planes as ours (Y, Cb, Cr at 4:2:0, 8-bit), by
+    /// [`planes_of`]. `uncached`: the planes are a mapped GPU surface ([`Frame::mapped`]),
+    /// read with streaming loads. `None` for other formats.
+    pub fn planes_420(&self, uncached: bool) -> Option<[Plane; 3]> {
+        if !self.direct_420() {
             return None;
         }
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        let bytes = if p010 { 2 } else { 1 };
-        // Plane i's rows, each `rw` bytes long (null or too narrow: none).
-        let rows = |i: usize, rw: usize, rh: usize| -> Option<Vec<&[u8]>> {
-            let (p, stride) = (f.data[i], f.linesize[i]);
-            if p.is_null() || stride <= 0 || (stride as usize) < rw {
-                return None;
-            }
-            Some(
-                (0..rh)
-                    // SAFETY: row r of plane i: `p` non-null and `rw` ≤ stride checked above; the
-                    // formats taken (4:2:0) have `rh` rows in the plane.
-                    .map(|r| unsafe { std::slice::from_raw_parts(p.add(r * stride as usize), rw) })
-                    .collect(),
-            )
-        };
-        let fetch = |dst: &mut [u8], src: &[u8]| {
-            if uncached {
-                copy_uncached(dst, src);
+        // SAFETY: a FrameRef points at a live frame (its contract: until its owner changes it).
+        let f = unsafe { &*self.0 };
+        let (w, h) = self.size();
+        // Plane i's `n` rows (a null or bottom-up plane: none, refused by `planes_of`).
+        let rows = |i: usize, n: usize| -> (&[u8], usize) {
+            let (d, stride) = (f.data[i], f.linesize[i]);
+            if d.is_null() || stride <= 0 {
+                (&[][..], 0)
             } else {
-                dst.copy_from_slice(src);
+                // SAFETY: plane i of the live frame: FFmpeg's buffers hold `n` rows of
+                // `stride` bytes for the 4:2:0 formats taken.
+                (
+                    unsafe { std::slice::from_raw_parts(d, stride as usize * n) },
+                    stride as usize,
+                )
             }
         };
-        let plane = |pw: usize, ph: usize, data: Vec<u8>| Plane {
-            width: pw,
-            height: ph,
-            data,
+        let ch = h.div_ceil(2);
+        let pic = Picture {
+            format: super::pix_fmt(f.format),
+            width: w,
+            height: h,
+            planes: [rows(0, h), rows(1, ch), rows(2, ch)],
+            color_range: f.color_range as c_int,
+            colorspace: f.colorspace as c_int,
+            uncached,
         };
-        // Rows that need work after reading (P010's samples, NV12's pairs) are read into
-        // `row` first, then worked on in cache.
-        let mut row = vec![0u8; bytes * w.max(2 * cw)];
-        let mut y = vec![0u8; w * h];
-        for (src, out) in rows(0, bytes * w, h)?
-            .into_iter()
-            .zip(y.chunks_exact_mut(w))
-        {
-            if p010 {
-                fetch(&mut row[..2 * w], src);
-                round_high_bytes(&row[..2 * w], out);
-            } else {
-                fetch(out, src);
-            }
-        }
-        let (mut cb, mut cr) = (vec![0u8; cw * ch], vec![0u8; cw * ch]);
-        if nv {
-            let mut pairs = vec![0u8; 2 * cw];
-            for ((src, b), r) in rows(1, bytes * 2 * cw, ch)?
-                .into_iter()
-                .zip(cb.chunks_exact_mut(cw))
-                .zip(cr.chunks_exact_mut(cw))
-            {
-                let n = bytes * 2 * cw;
-                fetch(&mut row[..n], src);
-                if p010 {
-                    round_high_bytes(&row[..n], &mut pairs);
-                    crate::split_pairs(&pairs, b, r);
-                } else {
-                    crate::split_pairs(&row[..n], b, r);
-                }
-            }
-        } else {
-            for (i, c) in [(1, &mut cb), (2, &mut cr)] {
-                for (src, out) in rows(i, cw, ch)?.into_iter().zip(c.chunks_exact_mut(cw)) {
-                    fetch(out, src);
-                }
-            }
-        }
-        Some([plane(w, h, y), plane(cw, ch, cb), plane(cw, ch, cr)])
+        planes_of(&pic).ok()
     }
 }
 

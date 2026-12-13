@@ -19,7 +19,7 @@ use idn_common::err::other as err;
 
 /// The reason the server gives when it rolls an always-on feed's recording over (every ten
 /// minutes, §V.9): it ends the talk and starts it again at once, so the feed carries on.
-const ROLL_OVER: &str = "a new recording";
+const ROLL_OVER: &str = idn_voice_audio::reason::talk::NEW_RECORDING;
 
 /// Whether a server message ends (or refuses) this program's talk: `talking` off (but not
 /// a recording's roll-over: the server starts the talk again at once), `busy`, `taken`, or
@@ -173,7 +173,7 @@ mod tests {
         let roll = json!({"t": "talking", "on": false, "why": ROLL_OVER, "n": 3});
         assert!(!talk_ended(&roll));
         assert!(talk_ended(
-            &json!({"t": "talking", "on": false, "why": "no sound"})
+            &json!({"t": "talking", "on": false, "why": idn_voice_audio::reason::talk::NO_SOUND})
         ));
         assert!(!talk_ended(&json!({"t": "talking", "on": true, "n": 4})));
         assert!(talk_ended(&json!({"t": "busy"})));

@@ -9,7 +9,7 @@ use idn_common::sync::LockOk;
 use idn_common::testing::wait_for;
 use idn_open_protocol::secure::crypto_provider;
 use idn_open_protocol::trust::Enrollment;
-use idn_open_protocol::web::{self, Handler, Request, Response};
+use idn_web::{self as web, Handler, Request, Response};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};

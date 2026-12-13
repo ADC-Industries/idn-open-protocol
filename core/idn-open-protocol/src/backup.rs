@@ -10,7 +10,7 @@
 
 use idn_common::err::invalid_data;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 
 const MAGIC: &[u8] = b"IDNBACKUP/1\n";
@@ -125,19 +125,35 @@ pub fn make_with(
         sizes.push(serde_json::json!([rel, b.len()]));
         body.extend_from_slice(b);
     }
+    // A file gone since the folder was listed (a save's temporary file, renamed over its
+    // target meanwhile) is left out: it failed the whole backup (bug run 2026-12).
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     for (rel, p) in &files {
         // The size looked at before the file is read (a large file was
         // read whole first, on a host short of memory).
-        if total + std::fs::metadata(p)?.len() > MAX_SIZE {
+        let len = match std::fs::metadata(p) {
+            Ok(m) => m.len(),
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        if total + len > MAX_SIZE {
             return Err(invalid_data("the folder is too large for a backup"));
         }
-        let b = std::fs::read(p)?;
-        total += b.len() as u64;
+        // Read onto the end of the archive itself, not whole and then copied (one byte
+        // past the limit is enough to see it passed).
+        let f = match std::fs::File::open(p) {
+            Ok(f) => f,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        let start = body.len();
+        f.take(MAX_SIZE - total + 1).read_to_end(&mut body)?;
+        let n = body.len() - start;
+        total += n as u64;
         if total > MAX_SIZE {
             return Err(invalid_data("the folder is too large for a backup"));
         }
-        sizes.push(serde_json::json!([rel, b.len()]));
-        body.extend_from_slice(&b);
+        sizes.push(serde_json::json!([rel, n]));
     }
     let t = crate::localtime::now();
     let head = serde_json::json!({
@@ -146,23 +162,31 @@ pub fn make_with(
         "build": crate::build_line(),
         "files": sizes,
     });
-    let mut plain = head.to_string().into_bytes();
-    plain.push(b'\n');
-    plain.extend_from_slice(&body);
     let salt = crate::random::secure_random::<16>();
     let nonce = crate::random::secure_random::<12>();
-    key(passphrase, &salt)?
-        .seal_in_place_append_tag(
+    // The file is put together in `body` itself: what goes before the files moved in ahead
+    // of them, the archive sealed in place (the files were held three times at once, near
+    // 1.5 GB at the largest; bug run 2026-12).
+    let mut front = MAGIC.to_vec();
+    front.extend_from_slice(&salt);
+    front.extend_from_slice(&nonce);
+    let sealed_from = front.len();
+    front.extend_from_slice(head.to_string().as_bytes());
+    front.push(b'\n');
+    let n = body.len();
+    body.reserve_exact(front.len() + CHACHA20_POLY1305.tag_len());
+    body.resize(n + front.len(), 0);
+    body.copy_within(..n, front.len());
+    body[..front.len()].copy_from_slice(&front);
+    let tag = key(passphrase, &salt)?
+        .seal_in_place_separate_tag(
             Nonce::assume_unique_for_key(nonce),
             Aad::from(MAGIC),
-            &mut plain,
+            &mut body[sealed_from..],
         )
         .map_err(|_| invalid_data("sealing the backup"))?;
-    let mut out = MAGIC.to_vec();
-    out.extend_from_slice(&salt);
-    out.extend_from_slice(&nonce);
-    out.extend_from_slice(&plain);
-    Ok(out)
+    body.extend_from_slice(tag.as_ref());
+    Ok(body)
 }
 
 /// A backup's files: (path relative to the folder, bytes).
@@ -194,7 +218,8 @@ pub fn open(data: &[u8], passphrase: &str) -> io::Result<(Manifest, Files)> {
         .map_err(|e| invalid_data(format!("the backup's index: {e}")))?;
     let s = |k: &str| head[k].as_str().unwrap_or("").to_owned();
     let mut at = nl + 1;
-    let mut files = Vec::new();
+    // Where each file is in `buf`, all checked before any is copied out.
+    let mut places = Vec::new();
     let mut list = Vec::new();
     for f in head["files"]
         .as_array()
@@ -207,15 +232,28 @@ pub fn open(data: &[u8], passphrase: &str) -> io::Result<(Manifest, Files)> {
         let n = f[1]
             .as_u64()
             .ok_or_else(|| invalid_data("a file without a size"))? as usize;
-        let bytes = at
+        let end = at
             .checked_add(n)
-            .and_then(|end| plain.get(at..end))
+            .filter(|&end| end <= plain.len())
             .ok_or_else(|| invalid_data("the backup is cut short"))?;
-        at += n;
         safe_relative(&rel)?;
         list.push((rel.clone(), n as u64));
-        files.push((rel, bytes.to_vec()));
+        places.push((rel, at));
+        at = end;
     }
+    // The files copied out from the last, `buf` cut back behind each: the archive and its
+    // files are not held whole at once (with the backup itself, three copies of it; bug run
+    // 2026-12). Its memory given back once a quarter of it is free.
+    buf.truncate(at);
+    let mut files = Vec::with_capacity(places.len());
+    for (rel, from) in places.into_iter().rev() {
+        files.push((rel, buf[from..].to_vec()));
+        buf.truncate(from);
+        if buf.capacity() - buf.len() >= buf.capacity() / 4 {
+            buf.shrink_to_fit();
+        }
+    }
+    files.reverse();
     Ok((
         Manifest {
             kind: s("kind"),
@@ -282,13 +320,21 @@ pub const HOST_CERT: &str = "host-issued.der";
 /// Stages a backup's files in `dir` to take the folder's place at the next start (a
 /// running server can't swap its own keys): [`apply_staged`] does it.
 pub fn stage(files: &[(String, Vec<u8>)], dir: &Path) -> io::Result<()> {
+    stage_with(files, dir, &devices_now(dir))
+}
+
+/// [`stage`] by an application that keeps the site's machine list elsewhere than
+/// `devices.tsv` in `dir` (the IDN Site Manager: in its store): `devices` is the list as
+/// it is now, for [`apply_staged_with`] to hold the list then against.
+pub fn stage_with(files: &[(String, Vec<u8>)], dir: &Path, devices: &[u8]) -> io::Result<()> {
     let s = dir.join(STAGED);
     let _ = std::fs::remove_dir_all(&s);
     // (A new one is checked afresh: an old marker left behind skipped its checks.)
     let _ = std::fs::remove_file(dir.join(STAGED_APPLYING));
+    let _ = std::fs::remove_file(dir.join(STAGED_NOTE));
     restore(files, &s, false)?;
     // The machines the site had when it was staged (none, as the panel allows it).
-    std::fs::write(dir.join(STAGED_GUARD), devices_now(dir))
+    std::fs::write(dir.join(STAGED_GUARD), devices)
 }
 
 /// Beside a staged restore: the site's machine list as it was then.
@@ -304,6 +350,39 @@ const APPLY_TRIES: u32 = 3;
 /// How long a staged restore waits for a start.
 const STAGED_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
+/// Beside a staged restore: its application's note ([`stage_note`]).
+const STAGED_NOTE: &str = "restore-pending.note";
+/// In a folder that was restored and whose application hasn't yet done what follows a
+/// restore ([`mark_renew`]): it holds the application's note.
+const RENEW_PENDING: &str = "restore-pending.renew";
+
+/// A note of the application's kept with the restore staged in `dir` (a choice made when
+/// it was staged): given back by [`renew_pending`] once the restore is in place.
+pub fn stage_note(dir: &Path, note: &str) -> io::Result<()> {
+    idn_common::fsutil::write(&dir.join(STAGED_NOTE), note)
+}
+
+/// Marks `dir` as restored, with what follows a restore still to do by its application
+/// (new ids, what the backup can't know voided), and the application's `note`. The mark
+/// stays until [`renewed`], over restarts: kept only in memory, a renewal that failed or
+/// was cut short was never tried again (bug run 2026-12).
+pub fn mark_renew(dir: &Path, note: &str) -> io::Result<()> {
+    idn_common::fsutil::write(&dir.join(RENEW_PENDING), note)
+}
+
+/// Whether `dir` was restored and not yet renewed ([`mark_renew`]): the note.
+pub fn renew_pending(dir: &Path) -> Option<String> {
+    std::fs::read_to_string(dir.join(RENEW_PENDING)).ok()
+}
+
+/// What follows a restore is done in `dir`: the mark goes.
+pub fn renewed(dir: &Path) -> io::Result<()> {
+    match std::fs::remove_file(dir.join(RENEW_PENDING)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 fn devices_now(dir: &Path) -> Vec<u8> {
     std::fs::read(dir.join("devices.tsv")).unwrap_or_default()
 }
@@ -314,6 +393,13 @@ fn devices_now(dir: &Path) -> Vec<u8> {
 /// every machine that joined meanwhile dropped off; bug round F, F6-3): then set aside
 /// (`restore-pending.not-used-TIME`) and said.
 pub fn apply_staged(dir: &Path) -> io::Result<bool> {
+    apply_staged_with(dir, &|| devices_now(dir))
+}
+
+/// [`apply_staged`] by an application that keeps the site's machine list elsewhere than
+/// `devices.tsv` in `dir`: `devices` reads the list as it is now (asked only when a
+/// restore is staged), as [`stage_with`] was given it.
+pub fn apply_staged_with(dir: &Path, devices: &dyn Fn() -> Vec<u8>) -> io::Result<bool> {
     let s = dir.join(STAGED);
     if !s.is_dir() {
         return Ok(false);
@@ -324,15 +410,20 @@ pub fn apply_staged(dir: &Path) -> io::Result<bool> {
         .ok()
         .map(|t| t.trim().parse::<u32>().unwrap_or(1));
     let resuming = tries.is_some_and(|n| n < APPLY_TRIES);
-    let same = resuming || std::fs::read(&guard).is_ok_and(|g| g == devices_now(dir));
+    let same = resuming || std::fs::read(&guard).is_ok_and(|g| g == devices());
     let fresh = std::fs::metadata(&guard)
         .and_then(|m| m.modified())
         .is_ok_and(|t| t.elapsed().is_ok_and(|e| e < STAGED_FOR));
     if tries.is_some_and(|n| n >= APPLY_TRIES) {
         let aside = dir.join(format!("{STAGED}.failed-{}", idn_common::epoch::secs()));
+        // Part of the backup may be in the folder (each try wrote its files in order):
+        // marked for what follows a restore, as one put in place whole is (it counted as
+        // not restored: the backup's unused tokens stayed good; bug run 2026-12).
+        mark_renew(dir, &staged_note(dir))?;
         std::fs::rename(&s, &aside)?;
         let _ = std::fs::remove_file(&guard);
         let _ = std::fs::remove_file(&applying);
+        let _ = std::fs::remove_file(dir.join(STAGED_NOTE));
         crate::log::log(&format!(
             "the restore staged in the panel failed {APPLY_TRIES} times: set aside in {} (the folder may be part restored)",
             aside.display()
@@ -343,6 +434,7 @@ pub fn apply_staged(dir: &Path) -> io::Result<bool> {
         let aside = dir.join(format!("{STAGED}.not-used-{}", idn_common::epoch::secs()));
         std::fs::rename(&s, &aside)?;
         let _ = std::fs::remove_file(&guard);
+        let _ = std::fs::remove_file(dir.join(STAGED_NOTE));
         crate::log::log(&format!(
             "the restore staged in the panel was not used ({}): set aside in {}",
             if same {
@@ -360,10 +452,17 @@ pub fn apply_staged(dir: &Path) -> io::Result<bool> {
         .collect::<io::Result<_>>()?;
     idn_common::fsutil::write(&applying, (tries.unwrap_or(0) + 1).to_string())?;
     restore(&files, dir, true)?;
+    // Marked before the staged copy goes: a start cut short from here on still renews.
+    mark_renew(dir, &staged_note(dir))?;
     std::fs::remove_dir_all(&s)?;
     let _ = std::fs::remove_file(&guard);
     let _ = std::fs::remove_file(&applying);
+    let _ = std::fs::remove_file(dir.join(STAGED_NOTE));
     Ok(true)
+}
+
+fn staged_note(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join(STAGED_NOTE)).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -459,5 +558,69 @@ mod tests {
                 .to_string_lossy()
                 .starts_with("restore-pending.not-used-")
         }));
+    }
+
+    /// Files of all sizes (empty ones too) and a caller's extra come back whole and in
+    /// order: the backup put together and opened in place, not copied whole.
+    #[test]
+    fn a_backup_of_many_files_comes_back_whole_in_order() {
+        let from = idn_common::testing::TempDir::new("backup-many");
+        std::fs::create_dir_all(&*from).unwrap();
+        let sizes = [0usize, 1, 100_000, 3, 0, 70_000, 5];
+        let mut want = vec![("db.sqlite".to_owned(), b"a copy held open".to_vec())];
+        for (i, n) in sizes.iter().enumerate() {
+            let bytes: Vec<u8> = (0..*n).map(|k| (k * 7 + i) as u8).collect();
+            let rel = format!("f{i}");
+            std::fs::write(from.join(&rel), &bytes).unwrap();
+            want.push((rel, bytes));
+        }
+        let extra = vec![want[0].clone()];
+        let b = make_with(&from, "site-manager", &["db.sqlite"], &extra, "volunteers!").unwrap();
+        let (m, files) = open(&b, "volunteers!").unwrap();
+        assert_eq!(files, want);
+        let listed: Vec<(String, u64)> = want
+            .iter()
+            .map(|(r, b)| (r.clone(), b.len() as u64))
+            .collect();
+        assert_eq!(m.files, listed);
+    }
+
+    /// A staged restore put in place leaves the folder marked "restored, not yet renewed"
+    /// with the application's note, until the application says it is done; one given up
+    /// after its tries (the folder part restored) is marked too.
+    #[test]
+    fn a_restore_stays_marked_until_its_application_renewed() {
+        let to = idn_common::testing::TempDir::new("backup-renew-mark");
+        std::fs::create_dir_all(&*to).unwrap();
+        let files = vec![("ca.key".to_owned(), b"key".to_vec())];
+        assert_eq!(renew_pending(&to), None);
+        stage(&files, &to).unwrap();
+        stage_note(&to, "a note").unwrap();
+        assert_eq!(renew_pending(&to), None, "not before it is in place");
+        assert!(apply_staged(&to).unwrap());
+        assert_eq!(renew_pending(&to).as_deref(), Some("a note"));
+        // Over later starts, until done.
+        assert!(!apply_staged(&to).unwrap());
+        assert_eq!(renew_pending(&to).as_deref(), Some("a note"));
+        renewed(&to).unwrap();
+        assert_eq!(renew_pending(&to), None);
+        renewed(&to).unwrap();
+        // A new one staged without a note doesn't take the last one's.
+        stage(&files, &to).unwrap();
+        assert!(apply_staged(&to).unwrap());
+        assert_eq!(renew_pending(&to).as_deref(), Some(""));
+        renewed(&to).unwrap();
+        // Given up after its tries: the folder may hold part of the backup.
+        stage(&files, &to).unwrap();
+        std::fs::write(to.join(STAGED_APPLYING), APPLY_TRIES.to_string()).unwrap();
+        assert!(!apply_staged(&to).unwrap());
+        assert_eq!(renew_pending(&to).as_deref(), Some(""));
+        // The mark is not part of a backup.
+        assert!(
+            files_of(&to, &[STAGED])
+                .unwrap()
+                .iter()
+                .all(|(rel, _)| !rel.starts_with(STAGED))
+        );
     }
 }

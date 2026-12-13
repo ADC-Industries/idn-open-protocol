@@ -1,9 +1,9 @@
 //! The mDNS side of finding sources: the record cache and the querier's sockets (§5.1).
 
 use super::dns::{Name, RData, TYPE_A, TYPE_PTR, TYPE_SRV, TYPE_TXT, name, name_eq};
+use super::engine;
 use super::*;
 use idn_common::backoff::Backoff;
-use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::BTreeMap;
 use std::net::{SocketAddrV4, UdpSocket};
 use std::time::Instant;
@@ -257,32 +257,20 @@ pub fn hostname() -> String {
         .unwrap_or_else(|| "IDN".into())
 }
 
-pub(crate) fn udp_socket(
-    bind: SocketAddrV4,
-    reuse: bool,
-    iface: Ipv4Addr,
-) -> io::Result<UdpSocket> {
-    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    if reuse {
-        s.set_reuse_address(true)?;
-        #[cfg(unix)]
-        s.set_reuse_port(true)?;
-    }
-    s.bind(&SocketAddr::V4(bind).into())?;
-    // Room for a burst of queries (a flood) so that a real querier's
-    // packet behind it isn't dropped by the kernel before the responder gets to it.
-    let _ = s.set_recv_buffer_size(1 << 20);
-    s.set_multicast_if_v4(&iface)?;
-    s.set_multicast_ttl_v4(255)?;
+/// The browser's socket on the mDNS port (shared with the other programs on it), its
+/// multicast sent through `iface`, never waiting in a read: the responder engine's socket
+/// (hearing every group the host joined, as the browser always did), made non-blocking.
+fn shared_socket(iface: Ipv4Addr) -> io::Result<UdpSocket> {
+    let s = engine::socket(iface, false)?;
     s.set_nonblocking(true)?;
-    Ok(s.into())
+    Ok(s)
 }
 
-/// Browses for NDI sources for up to `timeout`, stopping early when `done` returns true
-/// for the sources found so far.
 /// The mDNS sockets of a browser: a shared port-5353 socket joined on every interface,
 /// plus one-shot sockets per interface (RFC 6762 §5.1). Queries go out on every IPv4
 /// interface explicitly, so hosts without a multicast route still query (milestone 4).
+/// Its queries and one-shot sockets are the lookup engine's, as [`engine::Ask::SOURCES`]
+/// says.
 pub(super) struct MdnsQuerier {
     /// The interfaces were chosen automatically (not given): [`refresh`] follows changes.
     ///
@@ -298,20 +286,13 @@ pub(super) struct MdnsQuerier {
 /// The interfaces to use: the given one, else every multicast-capable IPv4 interface
 /// (the unspecified address while there is none).
 pub(super) fn mdns_interfaces(opts: &BrowseOptions) -> Vec<Ipv4Addr> {
-    match opts.interface {
-        Some(a) => vec![a],
-        None => {
-            let v: Vec<Ipv4Addr> = ifaces::ipv4_multicast_interfaces()
-                .iter()
-                .map(|i| i.addr)
-                .collect();
-            if v.is_empty() {
-                vec![Ipv4Addr::UNSPECIFIED]
-            } else {
-                v
-            }
-        }
-    }
+    let mode = match opts.interface {
+        Some(a) => engine::Interfaces::One(a),
+        None => engine::Interfaces::All {
+            main: Some(Ipv4Addr::UNSPECIFIED),
+        },
+    };
+    mode.now().into_iter().map(|i| i.addr).collect()
 }
 
 impl MdnsQuerier {
@@ -333,12 +314,7 @@ impl MdnsQuerier {
     /// Opens and joins what `now` needs, drops what it no longer has.
     pub(super) fn use_interfaces(&mut self, now: Vec<Ipv4Addr>) {
         if self.shared.is_none() {
-            self.shared = udp_socket(
-                SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, MDNS_PORT),
-                true,
-                now[0],
-            )
-            .ok();
+            self.shared = shared_socket(now[0]).ok();
             self.joined.clear();
         }
         if let Some(s) = &self.shared {
@@ -360,7 +336,7 @@ impl MdnsQuerier {
         self.oneshot.retain(|(i, _)| now.contains(i));
         for &i in &now {
             if !self.oneshot.iter().any(|(o, _)| *o == i)
-                && let Ok(s) = udp_socket(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), false, i)
+                && let Ok(s) = engine::asking_socket(i, &engine::Ask::SOURCES)
             {
                 self.oneshot.push((i, s));
             }
@@ -386,7 +362,6 @@ impl MdnsQuerier {
     /// Sends the PTR query plus follow-ups for what the cache still lacks. Fails only if
     /// nothing could be sent on any interface.
     pub(super) fn query(&self, cache: &Cache) -> io::Result<()> {
-        let dest = SocketAddr::V4(SocketAddrV4::new(MDNS_GROUP, MDNS_PORT));
         let mut qs = vec![(name(SERVICE), TYPE_PTR)];
         qs.extend(cache.missing());
         let (mut sent, mut last_err) = (0, None);
@@ -394,17 +369,8 @@ impl MdnsQuerier {
             Ok(_) => sent += 1,
             Err(e) => last_err = Some(e),
         };
-        for chunk in qs.chunks(16) {
-            let q = dns::encode_query(0, chunk, false);
-            for (_, s) in &self.oneshot {
-                record(s.send_to(&q, dest));
-            }
-            if let Some(s) = &self.shared {
-                for i in &self.ifaces {
-                    let r = socket2::SockRef::from(s).set_multicast_if_v4(i);
-                    record(r.and_then(|_| s.send_to(&q, dest)));
-                }
-            }
+        for q in engine::query_datagrams(&qs, &engine::Ask::SOURCES) {
+            self.send_out(&q, &mut record);
         }
         if sent == 0 {
             let e = last_err.map_or_else(|| "no interface".to_owned(), |e| e.to_string());
@@ -415,8 +381,23 @@ impl MdnsQuerier {
         Ok(())
     }
 
-    /// Applies every queued response to `cache`; returns whether anything arrived.
-    pub(super) fn drain(&self, cache: &mut Cache) -> bool {
+    /// Sends the query `q` to the mDNS group from every one-shot socket, then from the
+    /// shared one out through each interface; each try's result to `record`.
+    pub(super) fn send_out(&self, q: &[u8], mut record: impl FnMut(io::Result<usize>)) {
+        let dest = SocketAddr::V4(SocketAddrV4::new(MDNS_GROUP, MDNS_PORT));
+        for (_, s) in &self.oneshot {
+            record(s.send_to(q, dest));
+        }
+        if let Some(s) = &self.shared {
+            for i in &self.ifaces {
+                let r = socket2::SockRef::from(s).set_multicast_if_v4(i);
+                record(r.and_then(|_| s.send_to(q, dest)));
+            }
+        }
+    }
+
+    /// Passes every queued response to `f`; returns whether anything arrived.
+    pub(super) fn each_response(&self, mut f: impl FnMut(&dns::Message)) -> bool {
         let mut buf = [0u8; 9000];
         let mut got = false;
         for s in self
@@ -432,11 +413,16 @@ impl MdnsQuerier {
                 };
                 got = true;
                 if let Some(m) = dns::parse(&buf[..n]).filter(|m| m.is_response()) {
-                    cache.apply(&m);
+                    f(&m);
                 }
             }
         }
         got
+    }
+
+    /// Applies every queued response to `cache`; returns whether anything arrived.
+    pub(super) fn drain(&self, cache: &mut Cache) -> bool {
+        self.each_response(|m| cache.apply(m))
     }
 }
 

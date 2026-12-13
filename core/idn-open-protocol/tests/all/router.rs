@@ -1,12 +1,14 @@
 //! A router (a routing source, §1.8): an input connected to it gets the source it is
 //! routed to, and the next one when it is switched, without being opened again.
 
+use crate::common::free_port;
+use idn_node_support::bridges::RoutersSetting;
 use idn_open_protocol::api::{
     Output, OutputConfig, Publisher, PublisherConfig, Router, RouterSet, VideoFrame,
 };
 use idn_open_protocol::color::AlphaMode;
+use idn_open_protocol::ext::Departure;
 use idn_open_protocol::input::{ConnectionState, Input, InputConfig, InputEvent};
-use idn_open_protocol::node::bridges::RoutersSetting;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -92,7 +94,10 @@ fn an_input_follows_the_router_to_each_source() {
 
 #[test]
 fn an_encrypting_site_routes_too() {
+    use idn_common::sync::LockOk as _;
     use idn_open_protocol::secure::SecureConfig;
+    // Secure QUIC: not while another test simulates UDP blocked (bug run 2026-12).
+    let _g = crate::secure::SQUIC.lock_ok();
     let mut sc = SecureConfig::new("St Mark's AV").unwrap();
     sc.require = true;
     let publisher = Publisher::new(PublisherConfig {
@@ -260,6 +265,74 @@ fn a_router_started_again_on_its_port_is_followed_too() {
     feeder.join().unwrap();
 }
 
+/// The router's target restarts (resume/1): the input starts again from the router, not
+/// with a fast reconnect to the target's address, so a later route still reaches it
+/// (bug run 2026-12).
+#[test]
+fn a_routed_input_whose_target_restarts_follows_the_next_route() {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let feed = |out: Arc<Output>, px: [u8; 4], stop: Arc<AtomicBool>| {
+        std::thread::spawn(move || {
+            let pic = solid(160, 90, px);
+            while !stop.load(Ordering::Relaxed) {
+                let _ = out.send(VideoFrame::rgba(160, 90, pic.clone(), AlphaMode::Opaque));
+                std::thread::sleep(Duration::from_millis(33));
+            }
+        })
+    };
+    let (black, white) = ([0, 0, 0, 255], [255, 255, 255, 255]);
+    let pa = free_port();
+    let cfg_a = OutputConfig {
+        port: pa,
+        ..OutputConfig::new("Cam A")
+    };
+    let a = Arc::new(Output::new(&publisher, cfg_a.clone()).unwrap());
+    let b = Arc::new(Output::new(&publisher, OutputConfig::new("Cam B")).unwrap());
+    let pb = b.port();
+    let (stop_a, stop_b) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let feed_a = feed(a.clone(), black, stop_a.clone());
+    let feed_b = feed(b, white, stop_b.clone());
+    let router = Router::new(&publisher, "Restarts").unwrap();
+    router.route(Some(&format!("127.0.0.1:{pa}")));
+    let input = Input::open(InputConfig::new(&format!("127.0.0.1:{}", router.port()))).unwrap();
+    let mut routed = 0;
+    assert!(wait_for(&input, 16, &mut routed), "routed to A");
+    std::thread::sleep(Duration::from_millis(500)); // ndi_version: resume/1 on
+    // A restarts: announced, gone, back on its port.
+    stop_a.store(true, Ordering::Relaxed);
+    feed_a.join().unwrap();
+    Arc::try_unwrap(a)
+        .ok()
+        .unwrap()
+        .close(Departure::Restart { retry_ms: 100 });
+    let end = Instant::now() + Duration::from_secs(3);
+    loop {
+        assert!(Instant::now() < end, "A's session lost");
+        if let Some(InputEvent::State(ConnectionState::Lost(_))) =
+            input.recv(Duration::from_millis(50))
+        {
+            break;
+        }
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    let a = Arc::new(Output::new(&publisher, cfg_a).unwrap());
+    let stop_a = Arc::new(AtomicBool::new(false));
+    let feed_a = feed(a, black, stop_a.clone());
+    assert!(wait_for(&input, 16, &mut routed), "on A again");
+    // Switched: the input, through the router again, follows.
+    router.route(Some(&format!("127.0.0.1:{pb}")));
+    assert!(wait_for(&input, 235, &mut routed), "followed the router to B");
+    for s in [&stop_a, &stop_b] {
+        s.store(true, Ordering::Relaxed);
+    }
+    feed_a.join().unwrap();
+    feed_b.join().unwrap();
+}
+
 /// Lab 497-C: switched between two sources again and again on a busy machine, an input
 /// never shows a picture of the source it left after the first of the one it went to.
 /// (A link's reader that handed over one more picture just after the switch had it
@@ -394,7 +467,7 @@ fn a_router_set_starts_switches_and_ends_routers_as_its_setting_says() {
     let mut want = RoutersSetting::default();
     want.set("list", &format!("{lobby}=127.0.0.1:1000; {stage}="))
         .unwrap();
-    set.apply(&want);
+    set.apply(&want.routers);
     assert_eq!(set.len(), 2, "both started");
     let r = set.get(&lobby.to_uppercase()).expect("found in any case");
     assert!(r.name().ends_with(&format!("({lobby})")));
@@ -404,7 +477,7 @@ fn a_router_set_starts_switches_and_ends_routers_as_its_setting_says() {
     // Switched: the same router (its port), now routing elsewhere.
     want.set("route", &format!("{lobby}=127.0.0.1:2000"))
         .unwrap();
-    set.apply(&want);
+    set.apply(&want.routers);
     let r = set.get(&lobby).unwrap();
     assert_eq!(r.port(), port, "switched, not started again");
     assert_eq!(r.wanted().as_deref(), Some("127.0.0.1:2000"));
@@ -413,15 +486,38 @@ fn a_router_set_starts_switches_and_ends_routers_as_its_setting_says() {
     let upper = lobby.to_uppercase();
     want.set("list", &format!("{upper}=127.0.0.1:2000"))
         .unwrap();
-    set.apply(&want);
+    set.apply(&want.routers);
     assert_eq!(set.len(), 1, "stage ended");
     assert!(set.get(&stage).is_none());
     let r = set.get(&lobby).unwrap();
     assert!(r.name().ends_with(&format!("({upper})")), "{}", r.name());
     assert_eq!(r.wanted().as_deref(), Some("127.0.0.1:2000"));
     // None left.
-    set.apply(&RoutersSetting::default());
+    set.apply(&[]);
     assert!(set.is_empty());
+}
+
+/// Two entries whose names differ only in a non-ASCII letter's case are one router, the
+/// first entry's: it is not switched back and forth at every call.
+#[test]
+fn a_router_named_twice_in_any_case_keeps_the_first_entrys_source() {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut set = RouterSet::new(&publisher);
+    let id = std::process::id();
+    let want = vec![
+        (format!("Salle É {id}"), "127.0.0.1:1000".to_owned()),
+        (format!("Salle é {id}"), "127.0.0.1:2000".to_owned()),
+    ];
+    for _ in 0..2 {
+        set.apply(&want);
+        assert_eq!(set.len(), 1);
+        let r = set.get(&want[0].0).unwrap();
+        assert_eq!(r.wanted().as_deref(), Some("127.0.0.1:1000"));
+    }
 }
 
 /// Each router's state: running with its full name and port, or failed with why and when
@@ -441,7 +537,7 @@ fn a_router_set_reports_each_routers_state() {
     let want = RoutersSetting {
         routers: vec![(good.clone(), String::new()), (bad.clone(), String::new())],
     };
-    set.apply(&want);
+    set.apply(&want.routers);
     let states = set.states();
     assert_eq!(states.len(), 2, "{states:?}");
     let running = states
@@ -462,17 +558,15 @@ fn a_router_set_reports_each_routers_state() {
     assert!(!error.is_empty());
     assert!(*retry > Instant::now(), "a wait before the next try");
     // Called again at once: not tried again yet, the same wait.
-    set.apply(&want);
+    set.apply(&want.routers);
     let again = set.states();
     assert!(
         again.contains(&(bad.clone(), failed.1.clone())),
         "{again:?}"
     );
     // Taken out of the setting: no state left for it.
-    set.apply(&RoutersSetting {
-        routers: vec![(good.clone(), String::new())],
-    });
+    set.apply(&[(good.clone(), String::new())]);
     assert_eq!(set.states().len(), 1);
-    set.apply(&RoutersSetting::default());
+    set.apply(&[]);
     assert!(set.states().is_empty());
 }

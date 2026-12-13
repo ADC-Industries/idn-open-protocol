@@ -68,23 +68,18 @@ impl NodeCore {
 
     /// `<audio_apps at?><app exe name playing/>…</audio_apps>`.
     pub fn audio_apps_element(&self) -> Element {
+        self.audio_apps_now().element()
+    }
+
+    /// The session runner's programs with sound as they are now, and whether the panel
+    /// wants them listed.
+    pub(crate) fn audio_apps_now(&self) -> AudioAppsNow {
         let a = self.audio_apps.lock_ok();
-        let mut e = Element::new("audio_apps");
-        if let Some(t) = a.at {
-            e = e.with_attr("at", &t.to_string());
+        AudioAppsNow {
+            at: a.at,
+            wanted: a.wanted_until.is_some_and(|t| Instant::now() < t),
+            list: a.list.clone(),
         }
-        if a.wanted_until.is_some_and(|t| Instant::now() < t) {
-            e = e.with_attr("wanted", "true");
-        }
-        for (exe, name, playing) in &a.list {
-            e = e.with_child(
-                Element::new("app")
-                    .with_attr("exe", exe)
-                    .with_attr("name", name)
-                    .with_attr("playing", if *playing { "true" } else { "false" }),
-            );
-        }
-        e
     }
 
     /// The programs with sound open in the session runner's session (for the
@@ -184,8 +179,12 @@ impl NodeCore {
                 Some((x.attr("id")?.to_owned(), st))
             })
             .collect();
+        // `here="false"`: the runner stopped them (its session not the one in front): its
+        // last states go, or they hid those of the runner that has them now (bug run
+        // 2026-12).
+        let here = m.attr("here") != Some("false");
         if let Some(c) = self.clients.lock_ok().get_mut(&cid) {
-            c.services = Some(states);
+            c.services = here.then_some(states);
         }
         rq.ok()
     }

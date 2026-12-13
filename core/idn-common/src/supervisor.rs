@@ -6,7 +6,7 @@
 //!   below (the Site Manager's site media gateway and tunnel, Voice's feeds, the
 //!   switcher's stream inputs);
 //! - [`Supervisor`]: the Node's bridges (spec/extensions/idn-node.md §N.14, roadmap R.19),
-//!   the commands the Node's settings ask for (`idn_open_protocol::node::bridges`), each
+//!   the commands the Node's settings ask for (`idn_node_support::bridges`), each
 //!   an `idn` process of its own, kept running in the logged-in user's session by the
 //!   session agent (`idn-session`, `idn session`). How they are doing goes to the Node with
 //!   `idn_open_protocol::node::ReportServices`.
@@ -156,22 +156,38 @@ fn read_lines(
         .spawn(move || {
             use std::io::BufRead;
             let mut r = std::io::BufReader::new(from);
+            // Cut at \n and \r alike as the bytes come, each part kept to LINE_MAX: \r
+            // status lines with no \n are seen as they come and can't fill the memory
+            // (bug run 2026-12).
             let mut buf = Vec::new();
-            loop {
-                buf.clear();
-                match r.read_until(b'\n', &mut buf) {
-                    Ok(0) | Err(_) => return,
-                    Ok(_) => {}
-                }
-                buf.truncate(LINE_MAX);
-                for part in String::from_utf8_lossy(&buf)
-                    .split('\r')
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
+            let mut emit = |buf: &mut Vec<u8>| {
                 {
-                    line(part);
+                    let s = String::from_utf8_lossy(buf.as_slice());
+                    let p = s.trim();
+                    if !p.is_empty() {
+                        line(p);
+                    }
                 }
+                buf.clear();
+            };
+            loop {
+                let chunk = match r.fill_buf() {
+                    Ok([]) => break,
+                    Ok(c) => c,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
+                for &b in chunk {
+                    if b == b'\n' || b == b'\r' {
+                        emit(&mut buf);
+                    } else if buf.len() < LINE_MAX {
+                        buf.push(b);
+                    }
+                }
+                let n = chunk.len();
+                r.consume(n);
             }
+            emit(&mut buf);
         })
         .ok()
 }
@@ -446,6 +462,46 @@ mod tests {
         let u = s.state(&unable).unwrap();
         assert!(u.gave_up && !u.up && u.restarts == 0, "{u:?}");
         assert_eq!(u.line, "no sound server");
+    }
+
+    /// \r status lines with no \n come out as they come, not when a \n (or the end) does.
+    #[test]
+    fn status_lines_without_a_newline_come_out_at_once() {
+        struct Then(Option<Vec<u8>>, std::sync::mpsc::Receiver<()>);
+        impl std::io::Read for Then {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if let Some(b) = self.0.take() {
+                    out[..b.len()].copy_from_slice(&b);
+                    return Ok(b.len());
+                }
+                // The program still running, printing nothing more.
+                let _ = self.1.recv();
+                Ok(0)
+            }
+        }
+        let (end_tx, end_rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let from = Then(Some(b"progress 1%\rprogress 2%\r".to_vec()), end_rx);
+        let t = read_lines(from, move |l| {
+            let _ = tx.send(l.to_owned());
+        })
+        .unwrap();
+        let wait = Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), "progress 1%");
+        assert_eq!(rx.recv_timeout(wait).unwrap(), "progress 2%");
+        drop(end_tx);
+        t.join().unwrap();
+        // A line longer than LINE_MAX: cut, the rest read and dropped.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut long = vec![b'x'; LINE_MAX * 3];
+        long.extend_from_slice(b"\nnext\n");
+        read_lines(std::io::Cursor::new(long), move |l| {
+            let _ = tx.send(l.len());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [LINE_MAX, 4]);
     }
 
     #[test]

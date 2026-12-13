@@ -33,7 +33,7 @@ impl State {
 
     pub(super) fn write_presets(&self, list: &[serde_json::Value]) -> Result<(), String> {
         let body = serde_json::json!({ "presets": list }).to_string();
-        idn_open_protocol::trust::pki::write_private(&self.dir.join(presets::FILE), body.as_bytes())
+        idn_common::fsutil::write_private(&self.dir.join(presets::FILE), body.as_bytes())
             .map_err(|e| e.to_string())?;
         crate::files::changed(&self.dir);
         Ok(())
@@ -152,16 +152,18 @@ impl State {
                 Vec::new()
             });
         kept.into_iter()
-            .filter_map(|e| match serde_json::from_str::<serde_json::Value>(&e.value) {
-                Ok(settings) => Some(serde_json::json!({"name": e.name, "settings": settings})),
-                Err(err) => {
-                    idn_open_protocol::log::log(&format!(
-                        "site manager: template {:?}: {err}",
-                        e.name
-                    ));
-                    None
-                }
-            })
+            .filter_map(
+                |e| match serde_json::from_str::<serde_json::Value>(&e.value) {
+                    Ok(settings) => Some(serde_json::json!({"name": e.name, "settings": settings})),
+                    Err(err) => {
+                        idn_open_protocol::log::log(&format!(
+                            "site manager: template {:?}: {err}",
+                            e.name
+                        ));
+                        None
+                    }
+                },
+            )
             .collect()
     }
 
@@ -299,31 +301,40 @@ impl State {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        // Every machine at once: one that is slow to answer doesn't hold up the others.
+        // Each machine once: a list naming one a thousand times sent it a thousand messages,
+        // each on a thread of its own (bug run 2026-12).
+        let mut seen = std::collections::BTreeSet::new();
+        let to: Vec<&String> = to.iter().filter(|fp| seen.insert(fp.as_str())).collect();
+        // Many machines at once: one that is slow to answer doesn't hold up the others.
         let results: Vec<serde_json::Value> = std::thread::scope(|sc| {
-            let hs: Vec<_> = to
-                .iter()
-                .map(|fp| {
-                    let refs = &refs;
-                    sc.spawn(move || {
-                        let r = self.authority.set_node(fp, refs, Duration::from_secs(8));
-                        let error = match r {
-                            Ok(reply) if reply.attr("ok") == Some("true") => None,
-                            Ok(reply) => Some(
-                                reply
-                                    .attr("error")
-                                    .unwrap_or("the machine refused")
-                                    .to_owned(),
-                            ),
-                            Err(e) => Some(e.to_string()),
-                        };
-                        serde_json::json!({"fingerprint": fp, "ok": error.is_none(), "error": error})
+            let mut out = Vec::with_capacity(to.len());
+            for part in to.chunks(SEND_AT_ONCE) {
+                let hs: Vec<_> = part
+                    .iter()
+                    .map(|fp| {
+                        let refs = &refs;
+                        sc.spawn(move || {
+                            let r = self.authority.set_node(fp, refs, Duration::from_secs(8));
+                            let error = match r {
+                                Ok(reply) if reply.attr("ok") == Some("true") => None,
+                                Ok(reply) => Some(
+                                    reply
+                                        .attr("error")
+                                        .unwrap_or("the machine refused")
+                                        .to_owned(),
+                                ),
+                                Err(e) => Some(e.to_string()),
+                            };
+                            serde_json::json!({"fingerprint": fp, "ok": error.is_none(), "error": error})
+                        })
                     })
-                })
-                .collect();
-            hs.into_iter()
-                .map(|h| h.join().unwrap_or(serde_json::Value::Null))
-                .collect()
+                    .collect();
+                out.extend(
+                    hs.into_iter()
+                        .map(|h| h.join().unwrap_or(serde_json::Value::Null)),
+                );
+            }
+            out
         });
         let ok = results.iter().filter(|r| r["ok"] == true).count();
         self.log(&format!(
@@ -334,6 +345,9 @@ impl State {
         Ok(serde_json::json!({ "results": results }))
     }
 }
+
+/// The most machines sent settings at once, a thread each; more go in turn.
+const SEND_AT_ONCE: usize = 64;
 
 /// A JSON list's strings.
 fn strings(v: &serde_json::Value) -> Vec<String> {

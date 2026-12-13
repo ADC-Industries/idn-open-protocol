@@ -19,6 +19,7 @@ mod receive;
 mod render;
 mod service;
 mod still;
+mod timing;
 mod vcam;
 use idn_display_proto::view;
 
@@ -90,6 +91,11 @@ enum Wake {
     Command(Box<proto::ToChild>),
     /// The display service's screen's tick (`--commands`).
     Tick,
+    /// The screen refreshed (a screen driven directly showing a wall's pictures by time,
+    /// §D.8.7): the picture due by the next refresh is drawn, if there is a new one.
+    // (Made on Linux only: the refreshes are read through KMS.)
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Refresh,
 }
 
 /// What wakes the program's loop: winit's event loop, or (a screen with no desktop,
@@ -160,6 +166,10 @@ struct App {
     /// is drawn again; the mode asked for changed (the screen is set up again).
     dirty: std::cell::Cell<bool>,
     remode: std::cell::Cell<bool>,
+    /// A screen showing a wall's pictures by time (§D.8.7): its refreshes. Only a screen
+    /// driven directly has them (its vertical blanks); `None` on a desktop, and with
+    /// `IDN_DISPLAY_BY_TIME=0`: pictures shown as they come.
+    paced: Option<Arc<timing::ScreenClock>>,
 }
 
 /// The source names known, sorted, with `current` among them.
@@ -211,6 +221,7 @@ impl App {
             gpu_software: self.renderer.as_ref().is_some_and(|r| r.software),
             game: self.game,
             sync: None,
+            lead: None,
         };
         if let Some(w) = &self.window {
             w.set_title(&format!("{} - IDN Display", cfg.source));
@@ -367,6 +378,7 @@ fn main() {
         gpu_software: false,
         game,
         sync: None,
+        lead: None,
     });
     // As a webcam (§D.5).
     if vcam {
@@ -457,6 +469,7 @@ fn main() {
         gpu_software: false,
         game,
         sync: None,
+        lead: None,
     };
     let mut app = App {
         source: cfg,
@@ -488,6 +501,7 @@ fn main() {
         cmd: commands.then(commands::Child::default),
         dirty: Default::default(),
         remode: Default::default(),
+        paced: None,
     };
     if commands {
         commands::read_stdin(proxy.clone());

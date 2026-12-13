@@ -185,6 +185,8 @@ pub struct Recorder {
     frames: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
     error: Arc<Mutex<Option<String>>>,
+    /// The writer ended (at an error): set before it lets go of the queues.
+    ended: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -249,11 +251,13 @@ impl Recorder {
         }
         // 4 s of blocks waiting at most, whatever their size (the disk stalling that long
         // drops blocks, counted, rather than holding up the desk).
-        let (tx, rx) = sync_channel::<Vec<Vec<f32>>>((4 * rate as usize / block.max(1)).max(64));
-        let (back, spare) = sync_channel::<Vec<Vec<f32>>>(64);
-        // Blocks made here, ahead: the clock thread takes a spare (made on it while none
-        // had come back yet; bug round F, F7-8).
-        for _ in 0..64 {
+        let depth = (4 * rate as usize / block.max(1)).max(64);
+        let (tx, rx) = sync_channel::<Vec<Vec<f32>>>(depth);
+        let (back, spare) = sync_channel::<Vec<Vec<f32>>>(depth);
+        // Blocks made here, ahead, as many as can wait: the clock thread only ever takes a
+        // spare (made on it while none had come back yet, 64 against a queue of 1500; bug
+        // round F, F7-8, code review).
+        for _ in 0..depth {
             // (Each its own capacity: a cloned empty Vec keeps none.)
             let b = (0..tracks.len())
                 .map(|_| Vec::with_capacity(block))
@@ -262,10 +266,11 @@ impl Recorder {
         }
         let frames = Arc::new(AtomicU64::new(0));
         let error = Arc::new(Mutex::new(None));
-        let (fr, er) = (frames.clone(), error.clone());
+        let ended = Arc::new(AtomicBool::new(false));
+        let (fr, er, en) = (frames.clone(), error.clone(), ended.clone());
         let thread = std::thread::Builder::new()
             .name("idn-mixer-record".into())
-            .spawn(move || write_loop(rx, back, outs, rate, &fr, &er))?;
+            .spawn(move || write_loop(rx, back, outs, rate, &fr, &er, &en))?;
         Ok(Recorder {
             dir,
             tracks,
@@ -276,6 +281,7 @@ impl Recorder {
             frames,
             dropped: Arc::new(AtomicU64::new(0)),
             error,
+            ended,
             thread: Some(thread),
         })
     }
@@ -283,11 +289,21 @@ impl Recorder {
     /// This block of the desk's inputs: the recorded ones' samples queued for the writer.
     pub fn push(&self, inputs: &[Vec<f32>]) {
         let Some(tx) = &self.tx else { return };
-        // The writer gone (it stopped at an error): nothing more made on the clock.
+        // The writer gone (it stopped at an error): nothing more taken, filled or freed on
+        // the clock (bug run 2026-12: each block freed one of the spares it had given
+        // back, until none was left). None spare: every block is waiting for the writer
+        // (the queue full), so this one is dropped, counted, as a full queue drops it
+        // (nothing made on the clock thread).
+        if self.ended.load(Ordering::Acquire) {
+            return;
+        }
         let mut block = match self.spare.try_recv() {
             Ok(b) => b,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
-            Err(std::sync::mpsc::TryRecvError::Empty) => Vec::new(),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
         };
         block.resize_with(self.tracks.len(), Vec::new);
         for (b, t) in block.iter_mut().zip(&self.tracks) {
@@ -344,6 +360,7 @@ fn write_loop(
     rate: u32,
     frames: &AtomicU64,
     error: &Mutex<Option<String>>,
+    ended: &AtomicBool,
 ) {
     let mut synced = Instant::now();
     let fail = |e: io::Error| *error.lock_ok() = Some(e.to_string());
@@ -408,6 +425,8 @@ fn write_loop(
             fail(e);
         }
     }
+    // (Before the queues go, with the function's end: the clock sees it first.)
+    ended.store(true, Ordering::Release);
 }
 
 /// The recordings under `root`, newest first: each folder's name, start, length, tracks.
@@ -670,11 +689,17 @@ pub struct Soundcheck {
     frames: u64,
     st: Arc<(Mutex<PlayState>, Condvar)>,
     stop: Arc<AtomicBool>,
+    /// Blocks played, back to the reader to be freed there ([`Soundcheck::done`]).
+    used: SyncSender<Block>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 /// Read ahead, at most, in seconds (in blocks: by the block's size).
 const AHEAD_SECS: usize = 2;
+
+/// Blocks played that can wait to be freed by the reader (it frees them each time it
+/// wakes, which a block taken does).
+const USED_DEPTH: usize = 64;
 
 /// The soundcheck's reader: blocks read ahead into `st`'s queue, up to `ahead`; then (or
 /// at the end) it sleeps until the desk takes a block, a transport command comes, or
@@ -683,6 +708,7 @@ fn read_ahead(
     mut session: Session,
     st: &(Mutex<PlayState>, Condvar),
     stop: &AtomicBool,
+    used: &Receiver<Block>,
     block: usize,
     inputs: usize,
     ahead: usize,
@@ -692,6 +718,8 @@ fn read_ahead(
     // to play (a recording with no frames), ended rather than going round again at once.
     let mut wrapped = false;
     loop {
+        // The blocks the desk played, freed here (not on its clock thread; code review).
+        while used.try_recv().is_ok() {}
         let mut g = lock.lock_ok();
         // (Checked under the lock: `Drop` sets it under the lock too, so its wakeup
         // isn't missed.)
@@ -805,9 +833,10 @@ impl Soundcheck {
         let stop = Arc::new(AtomicBool::new(false));
         let (labels, ins, frames) = (session.labels(), session.inputs(), session.frames);
         let (s2, stop2) = (st.clone(), stop.clone());
+        let (used, used_rx) = sync_channel::<Block>(USED_DEPTH);
         let thread = std::thread::Builder::new()
             .name("idn-mixer-soundcheck".into())
-            .spawn(move || read_ahead(session, &s2, &stop2, block, inputs, ahead))?;
+            .spawn(move || read_ahead(session, &s2, &stop2, &used_rx, block, inputs, ahead))?;
         Ok(Soundcheck {
             name: dir
                 .file_name()
@@ -819,8 +848,16 @@ impl Soundcheck {
             frames,
             st,
             stop,
+            used,
             thread: Some(thread),
         })
+    }
+
+    /// A block [`Soundcheck::next`] gave, played: back to the reader, which frees it (the
+    /// clock thread freed one a block, a list a track; code review). With the reader that
+    /// far behind, freed here.
+    pub fn done(&self, b: Block) {
+        let _ = self.used.try_send(b);
     }
 
     pub fn transport(&self, t: Transport) {
@@ -1027,6 +1064,8 @@ mod tests {
         };
         assert_eq!(on(2)[1], 0.0001);
         assert_eq!(on(5)[1], -0.0001);
+        // Played: back to the reader to be freed (as the clock thread hands it).
+        sc.done(b);
         // Locate to 0.1 s: the next block starts at frame 4800.
         sc.transport(Transport::Locate(0.1));
         let mut got = None;
@@ -1073,7 +1112,10 @@ mod tests {
         ));
         let stop = Arc::new(AtomicBool::new(false));
         let (s2, stop2) = (st.clone(), stop.clone());
-        let t = std::thread::spawn(move || read_ahead(session, &s2, &stop2, 96, 4, 16));
+        // (No played blocks come back in this test: the sender is kept so the reader's
+        // channel stays open.)
+        let (_used_tx, used_rx) = std::sync::mpsc::sync_channel::<Block>(1);
+        let t = std::thread::spawn(move || read_ahead(session, &s2, &stop2, &used_rx, 96, 4, 16));
         let mut ended = false;
         for _ in 0..200 {
             if st.0.lock_ok().ended {

@@ -177,7 +177,7 @@ impl Reconstructor {
             return Err(io::Error::other("an empty picture"));
         }
         let (planes, bytes) = idn_open_protocol::gpu::slot_layout(&sizes);
-        // The same limit as the read-back's (lab 524(c): this path, the switcher's, had
+        // The same limit as the read-back's (a lab check: this path, the switcher's, had
         // none, so the test limit never took and an over-large picture went to the GPU):
         // the samples' buffer, and the coefficients' (about as large) under it.
         let most = most_bytes(&self.gpu.device);
@@ -381,7 +381,7 @@ impl Reconstructor {
 
 /// The most bytes one buffer may hold on `device` (its limits), or less with
 /// `IDN_SHQ_GPU_MOST_MB` (for trying the per-picture fallback on a GPU that takes 8K,
-/// lab 488(h)).
+/// a lab check).
 fn most_bytes(device: &wgpu::Device) -> u64 {
     let limits = device.limits();
     let most = limits
@@ -424,20 +424,13 @@ mod tests {
                 })
                 .collect(),
         };
-        // NDI 6.3 sends 4:2:0 above 1080p (spec §3.1).
-        let ch = if fourcc == Fourcc::Shq0 {
-            h.div_ceil(2)
-        } else {
-            h
-        };
-        let mut planes = vec![
-            plane(w, h, 60),
-            plane(w.div_ceil(2), ch, 100),
-            plane(w.div_ceil(2), ch, 120),
-        ];
-        if fourcc == Fourcc::Shq7 {
-            planes.push(plane(w, h, 128));
-        }
+        // (4:2:0 for SHQ0: NDI 6.3 sends it above 1080p, spec §3.1; alpha for SHQ7.)
+        let planes: Vec<Plane> = fourcc
+            .plane_sizes(w, h)
+            .into_iter()
+            .zip([60, 100, 120, 128])
+            .map(|((pw, ph), base)| plane(pw, ph, base))
+            .collect();
         let payload = encode(
             &EncodeInput {
                 fourcc,
@@ -452,11 +445,7 @@ mod tests {
             },
         );
         let vp = VideoParams {
-            fourcc: match fourcc {
-                Fourcc::Shq0 => *b"SHQ0",
-                Fourcc::Shq7 => *b"SHQ7",
-                _ => *b"SHQ2",
-            },
+            fourcc: fourcc.bytes(),
             width: w as u32,
             height: h as u32,
             field_id: 0,

@@ -125,7 +125,7 @@ pub struct Captioner {
     /// Pairs handed out, and frames seen (to keep 30 pairs a second at any rate).
     sent: u64,
     frames: u64,
-    /// Frames since the last text; the captions are cleared after `clear_after`.
+    /// Frames since the last text went out; the captions are cleared after `clear_after`.
     quiet: u64,
     shown: bool,
 }
@@ -160,7 +160,13 @@ impl Captioner {
     /// rate of `fps` (frames a second), clearing after `clear_after` seconds with no text.
     pub fn next_frame(&mut self, fps: f64, clear_after: f64) -> Vec<u8> {
         self.frames += 1;
-        self.quiet += 1;
+        // Quiet from when the last text went out, not from when it was queued: a long
+        // backlog's last rows were erased a frame after they showed (bug run 2026-12).
+        if self.queue.is_empty() {
+            self.quiet += 1;
+        } else {
+            self.quiet = 0;
+        }
         if self.shown
             && clear_after > 0.0
             && self.queue.is_empty()
@@ -251,5 +257,27 @@ mod tests {
         // The erase, sent twice, at the end.
         assert_eq!(&out[out.len() - 6..], &[0xFC, 0x94, 0x2C, 0xFC, 0x94, 0x2C]);
         assert_eq!(c.pending(), 0);
+    }
+
+    /// A caption that takes longer to send than the quiet time stays up for that time
+    /// after its last row went out (it was erased a frame after).
+    #[test]
+    fn the_quiet_time_runs_from_the_last_row_sent() {
+        let edm = [0xFC, 0x94, 0x2C];
+        let mut c = Captioner::new();
+        c.say(&"Word ".repeat(60));
+        let mut frames = 0;
+        while c.pending() > 0 {
+            let out = c.next_frame(30.0, 6.0);
+            assert!(!out.chunks(3).any(|p| p == edm), "erased while still sending");
+            frames += 1;
+        }
+        assert!(frames > 6 * 30, "a backlog longer than the quiet time: {frames}");
+        for _ in 0..(5 * 30) {
+            let out = c.next_frame(30.0, 6.0);
+            assert!(!out.chunks(3).any(|p| p == edm), "erased too soon");
+        }
+        let out: Vec<u8> = (0..(2 * 30)).flat_map(|_| c.next_frame(30.0, 6.0)).collect();
+        assert!(out.chunks(3).any(|p| p == edm), "erased after the quiet time");
     }
 }

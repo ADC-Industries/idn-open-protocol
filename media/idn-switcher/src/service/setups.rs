@@ -24,14 +24,8 @@ impl Service {
         self.replaying
             .store(true, std::sync::atomic::Ordering::Relaxed);
         // The mixes go (made again from the setup).
-        for m in self.sw.state()["mixes"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-        {
-            if let Some(id) = m["id"].as_u64() {
-                let _ = self.command_inner("remove_mix", &json!({"mix": id}));
-            }
+        for (id, _) in self.sw.mix_names() {
+            let _ = self.command_inner("remove_mix", &json!({"mix": id}));
         }
         // The inputs: those the setup has as they are stay, the others go.
         let st = self.sw.state();
@@ -79,14 +73,8 @@ impl Service {
             self.setup_gen
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        for t in self.sw.state()["timers"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-        {
-            if let Some(n) = t["name"].as_str() {
-                let _ = self.sw.timer(n, TimerAction::Remove);
-            }
+        for n in self.sw.timer_names() {
+            let _ = self.sw.timer(&n, TimerAction::Remove);
         }
         self.restore_timers();
         for x in &left {
@@ -243,7 +231,7 @@ impl Service {
                             let x = match saved.get(label) {
                                 Some(x) => x.clone(),
                                 None if field == "filters" => json!([]),
-                                None if field == "audio_offset_ms" => json!(0),
+                                None if field == "delay" => json!(0),
                                 None if field == "keep_active" => json!(false),
                                 None => continue,
                             };
@@ -263,6 +251,7 @@ impl Service {
                         let v = &i[field];
                         // (None: null, an empty list, a zero offset, or false.)
                         let has = !v.is_null()
+                            && !(field == "delay" && pick(v).is_null())
                             && v.as_array().is_none_or(|a| !a.is_empty())
                             && v.as_u64() != Some(0)
                             && v.as_bool() != Some(false);
@@ -309,7 +298,14 @@ impl Service {
     /// The way back from `cmd` with `v`, as things are now (§S.28).
     pub(super) fn inverse(&self, cmd: &str, v: &Value) -> Option<Step> {
         let st = self.sw.state();
-        let id = v["id"].as_u64();
+        // The input as the command takes it, by id or by label (bug run 2026-12: a label
+        // gave no step back, and undo undid an older edit).
+        let call = super::commands::Call {
+            name: cmd,
+            v,
+            sw: &self.sw,
+        };
+        let id = call.id("id").ok().map(u64::from);
         let input = || {
             st["inputs"]
                 .as_array()?
@@ -427,21 +423,21 @@ impl Service {
             "remove_input" => {
                 let i = input()?;
                 let label = i["label"].as_str()?.to_owned();
-                // (Its sound offset back with it, at once.)
-                let offset = &i["audio_offset_ms"];
+                // (Its delays back with it, at once.)
+                let offset = &i["delay"];
                 if i["source"]["scene"].is_object() {
                     step(
                         format!("removing {label}"),
                         "restore_scene",
                         json!({"old_id": id?, "label": label, "items": i["source"]["scene"]["items"],
-                            "audio_offset_ms": offset}),
+                            "delay": offset}),
                     )
                 } else {
                     let body = self.saved_input(&st, &i)?;
                     step(
                         format!("removing {label}"),
                         "restore_input",
-                        json!({"old_id": id?, "input": body, "audio_offset_ms": offset}),
+                        json!({"old_id": id?, "input": body, "delay": offset}),
                     )
                 }
             }
@@ -472,14 +468,7 @@ impl Service {
             .as_array()
             .and_then(|a| a.iter().find(|x| x["name"] == name))
             .ok_or(format!("no starter {name:?}"))?;
-        let have: Vec<String> = self.sw.state()["inputs"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|i| i["label"].as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let have: Vec<String> = self.sw.input_names().into_iter().map(|i| i.label).collect();
         let (mut added, mut kept) = (Vec::new(), Vec::new());
         for i in s["inputs"].as_array().into_iter().flatten() {
             let label = i["label"].as_str().unwrap_or("").to_owned();
@@ -573,8 +562,8 @@ impl Service {
             .map_err(|e| format!("saving the setup: {e}"))
     }
 
-    /// The inputs' sound sync offsets by label (`audio-offsets.json`) as they are now: the
-    /// file's (inputs not here keep theirs), with every input here as it is (0: left out).
+    /// The inputs' delays by label (`audio-offsets.json`) as they are now: the file's
+    /// (inputs not here keep theirs), with every input here as it is (none: left out).
     pub(super) fn audio_offsets_now(&self) -> serde_json::Map<String, Value> {
         let mut m = super::saved::load_saved_value(AUDIO_OFFSETS_FILE)
             .and_then(|v| v.as_object().cloned())
@@ -583,27 +572,23 @@ impl Service {
             let Some(label) = i["label"].as_str() else {
                 continue;
             };
-            match i["audio_offset_ms"].as_u64() {
-                Some(ms) if ms > 0 => m.insert(label.to_owned(), json!(ms)),
-                _ => m.remove(label),
+            match saved_delay(&i["delay"]) {
+                Value::Null => m.remove(label),
+                d => m.insert(label.to_owned(), d),
             };
         }
         m
     }
 
-    /// Gives every input here its sound offset from `offsets` by label (none: 0).
+    /// Gives every input here its delays from `offsets` by label (none: 0).
     fn apply_audio_offsets(&self, offsets: &serde_json::Map<String, Value>) {
         for i in self.sw.state()["inputs"].as_array().into_iter().flatten() {
             let (Some(id), Some(label)) = (i["id"].as_u64(), i["label"].as_str()) else {
                 continue;
             };
-            let ms = offsets
-                .get(label)
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .min(500);
-            if i["audio_offset_ms"].as_u64() != Some(ms) {
-                let _ = self.sw.input_audio_offset(id as u32, ms as u32);
+            let want = delays_from(offsets.get(label).unwrap_or(&Value::Null));
+            if delays_from(&i["delay"]) != want {
+                let _ = self.sw.input_delays(id as u32, want.0, want.1);
             }
         }
     }
@@ -642,14 +627,10 @@ impl Service {
     /// Applies what [`saved_live`](Self::saved_live) kept, each part only if the setup has
     /// it: what couldn't be (an input not here: that stinger emptied, a luma wipe a mix).
     fn apply_live(&self, doc: &Value) -> Vec<String> {
-        let st = self.sw.state();
         let by_label = |l: &Value| -> Option<u64> {
-            st["inputs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|i| l.is_string() && i["label"] == *l)
-                .and_then(|i| i["id"].as_u64())
+            l.as_str()
+                .and_then(|l| self.sw.input_by_label(l))
+                .map(u64::from)
         };
         let num = |v: &Value, d: f32| v.as_f64().map_or(d, |x| x as f32);
         let mut notes = Vec::new();
@@ -771,7 +752,18 @@ impl Service {
                 self.show_changed();
                 Ok(json!({"done": step.what}))
             }
-            Err(e) => Err(format!("{}: {e}", step.what)),
+            Err(e) => {
+                // Kept to be tried again (a port another program holds, a file moved):
+                // it was lost for good (bug run 2026-12).
+                let what = format!("{}: {e}", step.what);
+                let mut log = self.undo.lock_ok();
+                if undo {
+                    back(&mut log.back, step)
+                } else {
+                    back(&mut log.forward, step)
+                }
+                Err(what)
+            }
         }
     }
 
@@ -781,8 +773,9 @@ impl Service {
             "restore_input" => {
                 let id = self.restore_input(&body["input"])?;
                 self.save_sources();
-                if let (Some(id), Some(ms)) = (id, body["audio_offset_ms"].as_u64()) {
-                    self.sw.input_audio_offset(id, ms.min(500) as u32)?;
+                if let Some(id) = id {
+                    let (picture, sound) = delays_from(&body["delay"]);
+                    self.sw.input_delays(id, picture, sound)?;
                 }
                 Ok(json!({"id": id}))
             }
@@ -794,9 +787,8 @@ impl Service {
                 let items = crate::scene::items_from_json(&body["items"])?;
                 self.sw.scene_items(id, items)?;
                 self.save_scenes();
-                if let Some(ms) = body["audio_offset_ms"].as_u64() {
-                    self.sw.input_audio_offset(id, ms.min(500) as u32)?;
-                }
+                let (picture, sound) = delays_from(&body["delay"]);
+                self.sw.input_delays(id, picture, sound)?;
                 Ok(json!({"id": id}))
             }
             _ => self.command(cmd, body),
@@ -858,5 +850,30 @@ pub(super) fn transition_kind(t: &Value, by_label: &dyn Fn(&Value) -> Option<u64
             invert: t["luma"]["invert"].as_bool().unwrap_or(false),
         }),
         name => Kind::parse(name, soft(&t["soft"])).unwrap_or(Kind::Mix),
+    }
+}
+
+/// An input's picture delay and sound delay from a saved value or the state's `delay`:
+/// `{picture_ms, sound_ms}`, or a number alone (as kept before 2026-12-11: a sound
+/// delay); anything else: none.
+pub(super) fn delays_from(v: &Value) -> (u32, i32) {
+    let (picture, sound) = match v.as_i64() {
+        Some(ms) => (0, ms),
+        None => (
+            v["picture_ms"].as_i64().unwrap_or(0),
+            v["sound_ms"].as_i64().unwrap_or(0),
+        ),
+    };
+    (
+        picture.clamp(0, 2000) as u32,
+        sound.clamp(-500, 2000) as i32,
+    )
+}
+
+/// An input's delays as kept by label: `{picture_ms, sound_ms}`, null when both are 0.
+pub(super) fn saved_delay(v: &Value) -> Value {
+    match delays_from(v) {
+        (0, 0) => Value::Null,
+        (picture_ms, sound_ms) => json!({"picture_ms": picture_ms, "sound_ms": sound_ms}),
     }
 }

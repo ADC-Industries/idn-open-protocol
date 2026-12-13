@@ -1,14 +1,21 @@
 //! Sources over the link: subscribing, sending one, receiving the far side's.
 
 use super::*;
+use idn_open_protocol::api::AudioOptions;
 
 impl Session {
     pub(super) fn subscribe(self: &Arc<Self>, source: &str) {
         let refuse =
             |why: String| self.send_ctl(json!({"t": "refused", "source": source, "why": why}));
-        if !self.catalogue.lock_ok().contains_key(source) {
+        // Received from where the catalogue found it: its Discovery Server, or mDNS.
+        let Some(server) = self
+            .catalogue
+            .lock_ok()
+            .get(source)
+            .map(|l| l.server.clone())
+        else {
             return refuse("not a source that crosses this link".into());
-        }
+        };
         let mut subs = self.subs.lock_ok();
         if subs.contains_key(source) {
             return;
@@ -48,7 +55,7 @@ impl Session {
         std::thread::Builder::new()
             .name("idn-site-send".into())
             .spawn(move || {
-                if let Err(e) = me.send_source(&name, &stop, &reserved, &keyframe, &back)
+                if let Err(e) = me.send_source(&name, server, &stop, &reserved, &keyframe, &back)
                     && !stop.load(Ordering::Relaxed)
                 {
                     log(&format!("{name}: {e}"));
@@ -62,17 +69,21 @@ impl Session {
             .expect("thread");
     }
 
-    /// Receives `name` here and sends it across until told to stop.
+    /// Receives `name` here, looked up on `server` (`None`: mDNS) as the catalogue found
+    /// it, and sends it across until told to stop.
     pub(super) fn send_source(
         &self,
         name: &str,
+        server: Option<String>,
         stop: &AtomicBool,
         reserved: &AtomicU64,
         keyframe: &AtomicBool,
         back: &Mutex<Vec<Back>>,
     ) -> io::Result<()> {
+        // `None` is mDNS: the Input puts the Node's Discovery Server in its place, but a
+        // link end looks on mDNS only when its Node has none (`idn link` takes the Node's).
         let input = Input::open(InputConfig {
-            discovery_server: self.settings.discovery_server.clone(),
+            discovery_server: server,
             secure: Some(self.settings.secure.clone()),
             receiver_name: "site link".into(),
             queue: 4,
@@ -95,6 +106,13 @@ impl Session {
         // Sound as Opus once the link is tight (X.12.8); kept from then on, so it doesn't
         // switch back and forth.
         let mut opus: Option<crate::opus::OpusEncoder> = None;
+        // What crosses without the link's encoder (sound, NDI|HX as it came, metadata),
+        // bytes: a source the encoder never opens for reserves what it really sends.
+        let carried = std::cell::Cell::new(0u64);
+        let carry = |s: &mut SiteSend, m: &[u8]| -> io::Result<()> {
+            carried.set(carried.get() + 4 + m.len() as u64);
+            s.send(m)
+        };
         let mut sound =
             |audio: &mut Option<SiteSend>, rate: u32, ch: &[Vec<f32>]| -> io::Result<()> {
                 let fits = rate == 48_000 && ch.len() == 2 && self.far_opus.load(Ordering::Relaxed);
@@ -112,16 +130,21 @@ impl Session {
                         log(&format!("{name}: sound as Opus"));
                     }
                     for p in opus.as_mut().unwrap().push(ch)? {
-                        audio.as_mut().unwrap().send(&opus_message(&p))?;
+                        carry(audio.as_mut().unwrap(), &opus_message(&p))?;
                     }
                     return Ok(());
                 }
-                audio.as_mut().unwrap().send(&audio_message(rate, ch))
+                carry(audio.as_mut().unwrap(), &audio_message(rate, ch))
             };
         // Codec errors in a row: each costs a packet; too many end the link (the video's
         // are the live encoder's).
         let mut audio_failures = crate::failures::FailureRun::default();
         let started = Instant::now();
+        // The encoder opened (its bit rate reserved), and since when `carried` counts.
+        let (mut fitted, mut window) = (false, Instant::now());
+        // The encoder's share, and what is sent beside it (sound) as last measured: both
+        // reserved (the sound was left out once the encoder opened: bug run 2026-12).
+        let (mut video_res, mut beside) = (0u64, 0u64);
         while !stop.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed) {
             // What the far receivers send the source (tally lights, PTZ).
             for b in std::mem::take(&mut *back.lock_ok()) {
@@ -129,6 +152,20 @@ impl Session {
                     Back::Tally(program, preview) => input.set_tally(program, preview),
                     Back::Meta(xml) => input.send_metadata(&xml),
                 }
+            }
+            // A source the encoder never opened for (sound alone, NDI|HX): reserved what
+            // it sends (it kept the first reservation for good: bug run 2026-12); one it
+            // opened for, its share and its sound.
+            if window.elapsed() >= RESERVE_EVERY {
+                let (bytes, dt) = (carried.take(), window.elapsed());
+                beside = super::rate::beside_reserve(bytes, dt);
+                let r = if fitted {
+                    video_res + beside
+                } else {
+                    super::rate::carried_reserve(bytes, dt)
+                };
+                reserved.store(r, Ordering::Relaxed);
+                window = Instant::now();
             }
             let Some(ev) = input.recv(Duration::from_millis(200)) else {
                 continue;
@@ -162,9 +199,11 @@ impl Session {
                         &self.ff,
                         &pic,
                         |(w, h)| {
+                            fitted = true;
                             enc_scale = scale;
                             period = Duration::from_secs_f64(fps.1 as f64 / fps.0 as f64);
-                            let full = self.fit(w, h, reserved);
+                            let full = self.fit(w, h, reserved, beside);
+                            video_res = full;
                             (full * scale as u64 / 100).max(bitrate_for(1.0, w, h, MIN_BITRATE))
                         },
                         pts,
@@ -196,15 +235,18 @@ impl Session {
                     open(&mut video, "video")?;
                     let h = &c.header;
                     let size = (h.width as usize, h.height as usize);
-                    video.as_mut().unwrap().send(&video_message(
-                        c.codec,
-                        c.keyframe,
-                        size,
-                        (h.frame_rate_n, h.frame_rate_d),
-                        c.pts,
-                        &c.extra,
-                        &c.data,
-                    ))?;
+                    carry(
+                        video.as_mut().unwrap(),
+                        &video_message(
+                            c.codec,
+                            c.keyframe,
+                            size,
+                            (h.frame_rate_n, h.frame_rate_d),
+                            c.pts,
+                            &c.extra,
+                            &c.data,
+                        ),
+                    )?;
                 }
                 InputEvent::Audio(a) => {
                     open(&mut audio, "audio")?;
@@ -213,15 +255,16 @@ impl Session {
                 // The far side takes AAC as it came: sent so (no decode, no re-encode).
                 InputEvent::CompressedAudio(c) if self.far_aac.load(Ordering::Relaxed) => {
                     open(&mut audio, "audio")?;
-                    audio.as_mut().unwrap().send(&aac_message(
-                        &idn_open_protocol::codec::CodedAudio {
+                    carry(
+                        audio.as_mut().unwrap(),
+                        &aac_message(&idn_open_protocol::codec::CodedAudio {
                             data: c.data.clone(),
                             config: c.config.clone(),
                             samples: c.header.samples,
                             channels: c.header.channels,
                             sample_rate: c.header.sample_rate,
-                        },
-                    ))?;
+                        }),
+                    )?;
                 }
                 InputEvent::CompressedAudio(c) => {
                     if aac.as_ref().is_none_or(|a| a.0 != c.config) {
@@ -257,7 +300,7 @@ impl Session {
                 }
                 InputEvent::Metadata { kind: 3, xml } => {
                     open(&mut video, "video")?;
-                    video.as_mut().unwrap().send(&meta_message(&xml))?;
+                    carry(video.as_mut().unwrap(), &meta_message(&xml))?;
                 }
                 InputEvent::State(ConnectionState::Lost(why)) => log(&format!("{name}: {why}")),
                 _ => {}
@@ -354,7 +397,7 @@ impl Session {
                 }
                 Some(b'A') => {
                     if let Some(block) = parse_audio(&m) {
-                        let _ = output.send_audio(block, None);
+                        let _ = output.send_audio(block, AudioOptions::default());
                     }
                 }
                 // One Opus packet: 20 ms of stereo 48 kHz sound (X.12.8).
@@ -370,13 +413,8 @@ impl Session {
                     }
                     match opus.as_mut().unwrap().decode(&m[1..]) {
                         Ok(ch) if !ch.is_empty() => {
-                            let _ = output.send_audio(
-                                AudioBlock {
-                                    sample_rate: 48_000,
-                                    channels: ch,
-                                },
-                                None,
-                            );
+                            let _ = output
+                                .send_audio(AudioBlock::new(48_000, ch), AudioOptions::default());
                         }
                         Ok(_) => {}
                         Err(e) => log(&format!("{name}: Opus: {e}")),
@@ -395,11 +433,14 @@ impl Session {
                     }
                     match aac.as_mut().unwrap().1.decode(&c.data) {
                         Ok(ch) if !ch.is_empty() => {
-                            let block = AudioBlock {
-                                sample_rate: c.sample_rate,
-                                channels: ch,
-                            };
-                            let _ = output.send_audio_coded(block, None, c);
+                            let block = AudioBlock::new(c.sample_rate, ch);
+                            let _ = output.send_audio(
+                                block,
+                                AudioOptions {
+                                    coded: Some(c),
+                                    ..Default::default()
+                                },
+                            );
                         }
                         Ok(_) => {}
                         Err(e) => {

@@ -4,7 +4,7 @@ use crate::LockOk as _;
 use crate::config::{Config, Latency, ResumeState};
 use crate::event::{Event, Transport};
 use crate::mic::to_f32;
-use crate::outbox::Item;
+use crate::outbox::{Cmd, Item};
 use crate::session::{self, Shared};
 use serde_json::{Value, json};
 use std::io;
@@ -133,10 +133,17 @@ impl Client {
     }
 
     /// A command, in order with the talk; kept until confirmed and sent again after a
-    /// drop (a command sent in the second before a silent drop may arrive twice).
+    /// drop (a command sent in the second before a silent drop may arrive twice). Held
+    /// within the configuration's limits (`hold_cmd_s`, `hold_message_s`, `hold_sos_s`,
+    /// `hold_cmds`): one dropped is told as an [`Event::Error`], on the library's threads.
     fn send(&self, v: Value) {
-        self.sh.outbox.lock_ok().push(Item::Cmd(v.to_string()));
+        let dropped = self.sh.outbox.lock_ok().push_cmd(Cmd::new(v.to_string()));
         self.sh.out_ready.notify_one();
+        if dropped {
+            // (Never from the app's own call: its callback may be running it.)
+            let sh = self.sh.clone();
+            self.handle.spawn(async move { sh.report_dropped_cmds() });
+        }
     }
 
     /// Joins a channel (`password` for a password channel). The channel is remembered
@@ -279,7 +286,9 @@ impl Client {
     /// [`Client::talk_start`]/[`Client::talk_stop`] do (the microphone follows it); a
     /// `talk` on needs its target (`channel`, `user`, `all` or `call`). `bye` is refused:
     /// use [`Client::close`]. A `ping` is ignored: the library pings (its pongs confirm
-    /// what was sent). Commands are kept until confirmed and sent again after a drop.
+    /// what was sent). Commands are kept until confirmed and sent again after a drop,
+    /// within the configuration's limits (`hold_cmd_s` and the others: one dropped is
+    /// told as an [`Event::Error`]).
     pub fn send_json(&self, raw: &str) -> io::Result<()> {
         let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidInput, m.to_owned());
         let v: Value = serde_json::from_str(raw).map_err(|e| bad(&format!("not JSON: {e}")))?;
@@ -292,12 +301,12 @@ impl Client {
         if t == "bye" {
             return Err(bad("sign off with close, not bye"));
         }
-        let targeted = ["channel", "user", "all", "call"]
-            .iter()
-            .any(|k| !v[*k].is_null());
+        let targeted = talk_target_ok(&v);
         match (t, v["on"].as_bool()) {
             ("talk", Some(true)) if !targeted => {
-                return Err(bad("a talk needs channel, user, all or call"));
+                return Err(bad(
+                    "a talk needs channel (a number), user (text), all (true) or call (a number)",
+                ));
             }
             ("talk", Some(true)) => self.talk(v),
             ("talk", _) => self.talk_stop(),
@@ -339,17 +348,33 @@ impl Client {
             return Ok(());
         };
         let sh = &self.sh;
-        let r = mic.push(pcm, rate, |p| sh.send_mic(talk, p));
+        let mut made = false;
+        let r = mic.push(pcm, rate, |p| {
+            made = true;
+            sh.send_mic(talk, p);
+        });
         drop(mic);
-        self.sh.out_ready.notify_one();
+        // The session woken only when a packet was made: nothing else came for it here.
+        if made {
+            self.sh.out_ready.notify_one();
+        }
         r
     }
 
     /// As [`Client::push_mic_f32`], 16-bit samples.
     pub fn push_mic_i16(&self, pcm: &[i16], rate: u32) -> io::Result<()> {
-        let mut f = Vec::with_capacity(pcm.len());
-        to_f32(pcm, &mut f);
-        self.push_mic_f32(&f, rate)
+        // In pieces through a buffer on the stack: nothing allocated on the recording
+        // thread. (The microphone takes pieces of any length.)
+        if pcm.is_empty() {
+            return self.push_mic_f32(&[], rate);
+        }
+        let mut f = [0f32; 480];
+        for piece in pcm.chunks(f.len()) {
+            let f = &mut f[..piece.len()];
+            to_f32(piece, f);
+            self.push_mic_f32(f, rate)?;
+        }
+        Ok(())
     }
 
     /// The speaker: fills `out` with the next samples, 48 kHz mono (−1…+1), every
@@ -433,7 +458,8 @@ impl Client {
 
     /// Signs off (`bye`: the session ends now, not waiting for a resume) and stops the
     /// library's threads. No event comes after it returns. It waits up to a second or
-    /// two for the `bye` to go; from inside the event callback it doesn't wait.
+    /// two for the `bye` to go; from inside the event callback it doesn't wait (the `bye`
+    /// still goes, the threads stopped after it).
     pub fn close(&self) {
         if self.sh.close.send_replace(true) {
             return;
@@ -448,11 +474,19 @@ impl Client {
             drop(self.sh.cb.lock_ok());
         }
         // The runtime stops on a thread of its own: this may be one of its threads (the
-        // callback), or a thread inside another runtime, where it can't be dropped.
+        // callback), or a thread inside another runtime, where it can't be dropped. From
+        // the callback, that thread waits for the `bye` first (stopped at once, the
+        // session was cut before it; bug run 2026-12).
+        let done = self.done.lock_ok().take();
         if let Some(rt) = self.rt.lock_ok().take() {
             let _ = std::thread::Builder::new()
                 .name("idn-voice-client-stop".into())
-                .spawn(move || rt.shutdown_timeout(Duration::from_secs(1)));
+                .spawn(move || {
+                    if let Some(done) = done {
+                        let _ = done.recv_timeout(Duration::from_secs(2));
+                    }
+                    rt.shutdown_timeout(Duration::from_secs(1))
+                });
         }
     }
 }
@@ -463,8 +497,41 @@ impl Drop for Client {
     }
 }
 
+/// A talk's target as the server reads it: an integer channel, a text user, `all` true or
+/// an integer call. (One it can't read is never answered: its talk would stay awaited and
+/// every later answer go to the talk before; bug run 2026-12.)
+fn talk_target_ok(v: &Value) -> bool {
+    v["channel"].as_u64().is_some()
+        || v["user"].is_string()
+        || v["all"].as_bool() == Some(true)
+        || v["call"].as_u64().is_some()
+}
+
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    /// A talk's target is checked as the server reads it.
+    #[test]
+    fn a_talk_target_the_server_cant_read_is_refused() {
+        use super::talk_target_ok as ok;
+        assert!(ok(&json!({"channel": 3})));
+        assert!(ok(&json!({"user": "driver:7"})));
+        assert!(ok(&json!({"all": true})));
+        assert!(ok(&json!({"call": 9})));
+        for bad in [
+            json!({"channel": "3"}),
+            json!({"channel": 3.0}),
+            json!({"channel": -1}),
+            json!({"all": false}),
+            json!({"user": 7}),
+            json!({"call": "9"}),
+            json!({}),
+        ] {
+            assert!(!ok(&bad), "{bad}");
+        }
+    }
+
     /// [`Client::message`](super::Client::message)'s "1–2,000 characters" is the server's
     /// limit (idn-voice's `MAX_MESSAGE_CHARS`).
     #[test]

@@ -7,17 +7,31 @@ impl Console {
     pub fn state(&self) -> Value {
         let sh = &self.shared;
         // Each transmitter's lane into the desk (made apart: the state's json! is at the
-        // macro's recursion limit).
-        let lanes: Vec<Value> = sh.lanes.lock_ok().iter().map(|(tx, l)| {
-            let st = l.stats();
-            json!({"tx": tx, "underruns": st.underruns, "dropped_ms": st.dropped_ms, "fill_ms": st.fill_ms,
+        // macro's recursion limit), and each in-process feed's (`Console::feed`): with
+        // `lock`, whether it is locked to its source in words, for the page.
+        // With `cost`, what the lane spends taking its sound in and handing it on.
+        let lane_json = |st: idn_open_protocol::audio::LaneStats| {
+            let mut v = json!({"underruns": st.underruns, "dropped_ms": st.dropped_ms, "fill_ms": st.fill_ms,
                    "margin_ms": st.margin_ms, "by_time": st.by_time, "late_ms": st.late_ms,
                    "correction_ppm": st.correction_ppm, "through": st.through,
                    "through_fixed_ms": st.through_fixed_ms, "calm_drift_ppm": st.calm_drift_ppm,
                    "through_ended": st.through_ended, "jumps": st.jumps, "last_jump_ms": st.last_jump_ms,
                    "adaptive": st.adaptive, "target_ms": st.target_ms, "jitter_ms": st.jitter_ms,
-                   "source_block_ms": st.source_block_ms})
+                   "source_block_ms": st.source_block_ms, "lock": st.lock_state().json()});
+            // (Set apart: this json! is long already.)
+            v["cost"] = st.cost.json();
+            v
+        };
+        let mut lanes: Vec<Value> = sh.lanes.lock_ok().iter().map(|(tx, l)| {
+            let mut v = lane_json(l.stats());
+            v["tx"] = json!(tx);
+            v
         }).collect();
+        lanes.extend(sh.feeds.lock_ok().iter().map(|(name, l)| {
+            let mut v = lane_json(l.0.stats());
+            v["feed"] = json!(name);
+            v
+        }));
         let s = self.settings();
         // The delays the desk knows (§M.28.2), ms: its network lanes' (the longest, else
         // the configured latency), a block, its plugins, its noise suppression, its
@@ -126,10 +140,7 @@ impl Console {
                 .and_then(|c| sh.net_audio.lock_ok().map(|s| s.json(c)))
         );
         let clock_source = *sh.clock_source.lock_ok();
-        let start_late = sh
-            .start_late
-            .lock()
-            .map_or(0.0, |l| l.0.max(l.1) as f64 / 1000.0);
+        let start_late = sh.start_late.worst() as f64 / 1000.0;
         let snapshots_iem: Vec<String> = sh
             .snapshots
             .lock_ok()
@@ -147,9 +158,7 @@ impl Console {
             routable: self._router.is_some(),
             settings,
             buses: json!(s.output_labels()),
-            bus_ext: (0..crate::desk::OUTPUTS)
-                .map(crate::desk::bus_out)
-                .collect(),
+            bus_ext: (0..crate::desk::OUTPUTS).collect(),
             outputs: (0..io.1).map(|o| s.output_label(o)).collect(),
             inputs: io.0,
             active,
@@ -165,6 +174,8 @@ impl Console {
                 "latency_ms": plugin_latency as f64 * 1000.0 / f64::from(rate_hz()),
                 "errors": sh.plugins.errors(),
                 "restarts": plugin_restarts,
+                // What the host was in when it last crashed (code review).
+                "last_crash": sh.plugins.last_crash(),
             }),
             snapshots,
             afv,
@@ -305,7 +316,7 @@ impl Console {
 
 impl Console {
     /// One client's push channel (`GET /api/v1/events`,
-    /// [`idn_open_protocol::web::events`]): the whole state at once and again whenever it
+    /// [`idn_web::events`]): the whole state at once and again whenever it
     /// changes (`{"type": "state", "version", "state"}`: at most every ~50 ms; looked at
     /// once a second too, for what changes without a new version: the recorder, the
     /// soundcheck's place, the lanes, plugin errors); the meters every ~50 ms once asked
@@ -313,23 +324,19 @@ impl Console {
     /// commands (`{"id", "cmd", "body"}`) answered in order (`plugins_scan` with the list,
     /// as over HTTP). Locked (§M.11), only `lock`. On this machine: see
     /// [`events_as`](Self::events_as).
-    pub fn events(self: &Arc<Self>, ws: idn_open_protocol::web::WebSocket) {
-        self.events_as(ws, idn_open_protocol::web::Who::host(""));
+    pub fn events(self: &Arc<Self>, ws: idn_web::WebSocket) {
+        self.events_as(ws, idn_web::Who::host(""));
     }
 
     /// One client's push channel as `who` (`web::engine::events_as`, the desk's
-    /// [`Engine`](idn_open_protocol::web::engine::Engine), `engine/front.rs`): the state as
+    /// [`Engine`](idn_web::engine::Engine), `engine/front.rs`): the state as
     /// this caller sees it when that changes, typed failure events (not to a bus's or an
     /// IEM mix's token), `meters` every 40 ms once subscribed (`iem_meters` at the desk's
     /// `iem_meter_hz`, idn-iem.md §I.7.1), the audit, commands
     /// answered in order; a `denied` event for a command refused for its rights or the
     /// lock.
-    pub fn events_as(
-        self: &Arc<Self>,
-        ws: idn_open_protocol::web::WebSocket,
-        who: idn_open_protocol::web::Who,
-    ) {
-        idn_open_protocol::web::engine::events_as(self, ws, who);
+    pub fn events_as(self: &Arc<Self>, ws: idn_web::WebSocket, who: idn_web::Who) {
+        idn_web::engine::events_as(self, ws, who);
     }
 }
 
@@ -398,8 +405,9 @@ pub struct DeskState {
     pub settings: Value,
     /// The internal buses' channels (output patch `bus:J`), and the desk outputs.
     pub buses: Value,
-    /// Each internal bus channel's outside number (`bus:J`): the meters are by the
-    /// first, the output patch by the second.
+    /// Each bus channel's number in the output patch (`bus:J`): its own, as the meters
+    /// number it (an outside numbering kept the numbers of before 2026-11-08 until code
+    /// review).
     pub bus_ext: Vec<usize>,
     /// Each desk output's label.
     pub outputs: Vec<String>,
@@ -468,7 +476,9 @@ pub struct DeskState {
     pub clock: Value,
     /// The latest a block started after its time, the worst over 10 s.
     pub start_late_ms_worst_10s: f64,
-    /// Its network input lanes' figures.
+    /// Its input lanes' figures: each routed transmitter's (`tx`) and each in-process
+    /// feed's (`feed`), with `lock` (`{state, detail, why_stopped}`): whether the lane is
+    /// locked to its source, in words to show beside it.
     pub lanes: Value,
     /// The starters built in (§M.20).
     pub starters: Value,

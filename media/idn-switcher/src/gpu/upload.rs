@@ -11,12 +11,12 @@ impl Gpu {
         let ch = if half { h.div_ceil(2) } else { h };
         // (Nor one kept on the GPU.)
         let coefs = pic.deferred();
-        let len = |v: &Vec<u8>, n: usize| if coefs { n } else { v.len() };
+        let len = |v: &[u8], n: usize| if coefs { n } else { v.len() };
         let (ly, lc) = (
-            round4(len(&pic.y, w * h)),
-            round4(len(&pic.cb, Frame::chroma_width(w) * ch)),
+            round4(len(pic.y(), w * h)),
+            round4(len(pic.cb(), Frame::chroma_width(w) * ch)),
         );
-        let la = pic.a.as_ref().map_or(0, |a| round4(len(a, w * h)));
+        let la = pic.a.as_ref().map_or(0, |a| round4(len(&a[..], w * h)));
         ([0, ly, ly + lc, ly + 2 * lc], ly + 2 * lc + la)
     }
 
@@ -107,7 +107,7 @@ impl Gpu {
                 alpha: p.a.is_some(),
                 raw: raw.as_ref().is_some_and(|r| Arc::ptr_eq(r, p)),
             };
-            match crate::frame::hdr16_of(p) {
+            match p.hdr16.clone() {
                 // Its 8-bit samples already in the program's space: copied up.
                 // (With alpha too: its 16-bit planes go in without it, the raw copy has it.)
                 Some(h) if h.transfer == t && (h.y.is_empty() || p.a.is_some()) => {
@@ -164,6 +164,10 @@ impl Gpu {
                     // frame composed in 4:2:0). Rows not whole words can't be copied so:
                     // read back instead (below).
                     let (w, cw) = (p.width, Frame::chroma_width(p.width));
+                    // The region holds the picture as it came, not its read-back samples
+                    // (else never found held: read back and uploaded each frame, a still
+                    // too; bug run 2026-12).
+                    let came = p;
                     let samples;
                     let p = match &p.gpu {
                         Some(g) if w.is_multiple_of(4) && cw.is_multiple_of(4) => {
@@ -193,11 +197,10 @@ impl Gpu {
                             continue;
                         }
                         Some(_) => {
-                            samples = Arc::new(p.pixels());
+                            let mut s = p.pixels();
                             // (Its HDR marker goes with it: else lifted as SDR.)
-                            if let Some(h) = crate::frame::hdr16_of(p) {
-                                crate::frame::attach_hdr16(&samples, h);
-                            }
+                            s.hdr16 = p.hdr16.clone();
+                            samples = Arc::new(s);
                             &samples
                         }
                         None => p,
@@ -214,7 +217,7 @@ impl Gpu {
                         self.coefs.add(c.clone(), dst, doubled);
                         self.clears.push((base as u64, round4(size) as u64));
                         lift(&mut lifts, base, offs, p);
-                        held[r] = Some((*p).clone());
+                        held[r] = Some(Arc::clone(came));
                         out.push(offs.map(|o| (base + o) as u32));
                         continue;
                     }
@@ -226,7 +229,7 @@ impl Gpu {
                             .slice(base as u64..(base + size) as u64)
                             .get_mapped_range_mut()
                             .map_err(|e| format!("GPU: {e}"))?;
-                        for (k, data) in [Some(&p.y), Some(&p.cb), Some(&p.cr), p.a.as_ref()]
+                        for (k, data) in [Some(p.y()), Some(p.cb()), Some(p.cr()), p.a.as_deref()]
                             .into_iter()
                             .enumerate()
                         {
@@ -238,7 +241,7 @@ impl Gpu {
                     }
                     self.copies.push((base as u64, size as u64));
                     lift(&mut lifts, base, offs, p);
-                    held[r] = Some((*p).clone());
+                    held[r] = Some(Arc::clone(came));
                     r
                 }
             };
@@ -265,10 +268,11 @@ impl Gpu {
     /// `f` (a program passed through as it came: planes only, no alpha) uploaded, for its
     /// output to share GPU to GPU (§E.27): the buffer and its Y, Cb and Cr planes, each row
     /// as the picture has it. `None` where its rows aren't whole words (copies to the GPU
-    /// go in words), or it has alpha or coefficients.
+    /// go in words), or it has alpha or coefficients. Written only when it is another
+    /// picture than the last one.
     pub fn upload_program(
         &mut self,
-        f: &Frame,
+        f: &Arc<Frame>,
     ) -> Option<(&wgpu::Buffer, [idn_open_protocol::gpu::PlaneAt; 3])> {
         use idn_open_protocol::gpu::PlaneAt;
         let (w, h) = (f.width, f.height);
@@ -281,7 +285,7 @@ impl Gpu {
         {
             return None;
         }
-        if f.y.len() != w * h || f.cb.len() != cw * h || f.cr.len() != cw * h {
+        if f.y().len() != w * h || f.cb().len() != cw * h || f.cr().len() != cw * h {
             return None;
         }
         let size = ((w + 2 * cw) * h) as u64;
@@ -292,13 +296,18 @@ impl Gpu {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }));
+            self.passed_from = std::sync::Weak::new();
         }
         let b = self.passed.as_ref().expect("made above");
         let (c0, c1) = ((w * h) as u64, ((w + cw) * h) as u64);
-        // (Written before the output's copy out of it, which is the next submission.)
-        self.queue.write_buffer(b, 0, &f.y);
-        self.queue.write_buffer(b, c0, &f.cb);
-        self.queue.write_buffer(b, c1, &f.cr);
+        // (Written before the output's copy out of it, which is the next submission. The
+        // picture last written is held weakly: while it is, no other has its address.)
+        if !std::ptr::eq(self.passed_from.as_ptr(), Arc::as_ptr(f)) {
+            self.queue.write_buffer(b, 0, f.y());
+            self.queue.write_buffer(b, c0, f.cb());
+            self.queue.write_buffer(b, c1, f.cr());
+            self.passed_from = Arc::downgrade(f);
+        }
         let plane = |offset: u64, width: usize| PlaneAt {
             offset,
             row_bytes: width as u32,

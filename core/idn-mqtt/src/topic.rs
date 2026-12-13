@@ -13,6 +13,16 @@
 
 use std::borrow::Cow;
 
+/// The site's event topic (idn-site-manager.md §SM.6.2): one JSON object per event in
+/// one schema (the audit, enrolments, dead letters…), written by the Site Manager alone.
+pub const SITE_EVENTS: &str = "idn/site/events";
+/// The value a Node sends of where its update is (`{"state", "version", "error", …}`;
+/// idn-site-manager.md §SM.9.3), as a machine's topic `idn/<machine>/v/node/update`.
+pub const NODE_UPDATE: &str = "node/update";
+/// The value naming the product a machine runs, its carrier (`{"product"}`, empty: none;
+/// idn-site-manager.md §SM.9.3, idn-node.md), sent whenever it changes.
+pub const NODE_CARRIER: &str = "node/carrier";
+
 /// Characters a level can't have, or shouldn't: the level separator `/`, the wildcards `+`
 /// and `#`, NUL, and the control characters MQTT says not to send (U+0001–U+001F,
 /// U+007F–U+009F).
@@ -112,11 +122,7 @@ pub fn machine_level(name: &str) -> Option<String> {
 /// // Nothing of the name is left.
 /// assert_eq!(unique_machine_level(" / ", a, |_| false), "machine-ab12cd34");
 /// ```
-pub fn unique_machine_level(
-    name: &str,
-    fingerprint: &str,
-    taken: impl Fn(&str) -> bool,
-) -> String {
+pub fn unique_machine_level(name: &str, fingerprint: &str, taken: impl Fn(&str) -> bool) -> String {
     let base = machine_level(name)
         .filter(|t| !matches!(t.as_str(), "site" | "." | ".."))
         .unwrap_or_else(|| format!("machine-{}", start_of(fingerprint, 8)));
@@ -209,7 +215,10 @@ mod tests {
         );
         // Nothing of the name left, and the Site Manager's own level: never a machine's.
         assert_eq!(unique_machine_level("  ", a, |_| false), "machine-ab12cd34");
-        assert_eq!(unique_machine_level("site", a, |_| false), "machine-ab12cd34");
+        assert_eq!(
+            unique_machine_level("site", a, |_| false),
+            "machine-ab12cd34"
+        );
         // Two machines with nothing of a name are still apart.
         assert_ne!(
             unique_machine_level("#", a, |_| false),
@@ -222,10 +231,16 @@ mod tests {
     /// never lets go of.
     #[test]
     fn a_short_or_odd_fingerprint_still_gives_a_level() {
-        assert_eq!(unique_machine_level("  ", "AB:CD", |_| false), "machine-abcd");
+        assert_eq!(
+            unique_machine_level("  ", "AB:CD", |_| false),
+            "machine-abcd"
+        );
         assert_eq!(unique_machine_level("  ", "", |_| false), "machine-0");
         assert_eq!(unique_machine_level("pc", "", |_| true), "pc-0");
-        assert_eq!(unique_machine_level("pc", "abcdef0123", |_| true), "pc-abcdef0123");
+        assert_eq!(
+            unique_machine_level("pc", "abcdef0123", |_| true),
+            "pc-abcdef0123"
+        );
     }
 
     /// A machine whose own name gives the level another machine's suffix would: the

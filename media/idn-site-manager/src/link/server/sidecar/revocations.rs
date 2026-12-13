@@ -74,14 +74,11 @@ impl SiteManager {
         Ok(true)
     }
 
-    /// Whether `fp` is on the list of revoked fingerprints.
-    pub(super) fn listed_revoked(&self, fp: &str) -> bool {
-        self.0
-            .store
-            .read(|r| r.get(REVOKED, fp))
-            .ok()
-            .flatten()
-            .is_some()
+    /// Whether `fp` is on the list of revoked fingerprints. `Err`: the list can't be read
+    /// now; the callers refuse (read as "not listed", a store error let a revoked machine
+    /// link, code review 2026-12).
+    pub(super) fn listed_revoked(&self, fp: &str) -> io::Result<bool> {
+        Ok(self.0.store.read(|r| r.get(REVOKED, fp))?.is_some())
     }
 
     /// Revokes fingerprints, whether this Site Manager knows them or not: listed for good,

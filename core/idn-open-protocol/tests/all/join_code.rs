@@ -2,11 +2,10 @@
 //! and burning, expiry, codes kept across a restart, and a rogue authority.
 
 use crate::common::{Site, device_config, open_site, site, wait_event, wait_state};
+use idn_authority::{Authority, AuthorityConfig, AuthorityEvent};
 use idn_common::testing::{TempDir, wait_for};
 use idn_open_protocol::discovery::DiscoveryServer;
-use idn_open_protocol::trust::{
-    Authority, AuthorityConfig, AuthorityEvent, Enrollment, JoinMode, TrustState,
-};
+use idn_open_protocol::trust::{Enrollment, JoinMode, TrustState};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -115,7 +114,7 @@ fn code_and_approval_needs_both() {
     assert!(!enrolled(&d.state()), "not before approval");
     // Approved under the operator's name: the certificate,
     // the authority's record and the device all carry it.
-    a.approve_as(req.id, Some("Booth")).unwrap();
+    a.approve(req.id, Some("Booth")).unwrap();
     let st = wait_state(&d, 15, enrolled);
     assert!(enrolled(&st), "{st:?}");
     assert_eq!(d.name_in_site().as_deref(), Some("Booth"));
@@ -354,4 +353,232 @@ fn the_device_confirms_nothing_to_wrong_runs_and_refuses_too_many() {
         matches!(&st, TrustState::Error(x) if x.contains("too many runs")),
         "{st:?}"
     );
+}
+
+/// An authority that commits a second time in one join (each commitment gives a new
+/// comparison code: it would try codes until one matched a real authority's) is refused
+/// at the second: no second nonce goes out, and the join ends as an error.
+#[test]
+fn a_second_commitment_in_one_join_is_refused() {
+    use idn_open_protocol::trust::proto::{b64, commit};
+    let dir = TempDir::new("jc-commit-twice");
+    let throwaway = Authority::open(AuthorityConfig {
+        state_dir: dir.join("fake-ca-commit"),
+        passphrase: None,
+    })
+    .unwrap();
+    let ca = b64(&throwaway.ca_der());
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = l.local_addr().unwrap().to_string();
+    // What the device sent after the second commitment (`None`: it closed, sending nothing).
+    let t = std::thread::spawn(move || -> Option<Option<String>> {
+        let read_msg = |s: &mut std::net::TcpStream| -> Option<String> {
+            let mut out = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                if s.read(&mut b).ok()? == 0 {
+                    return None;
+                }
+                if b[0] == 0 {
+                    return String::from_utf8(out).ok();
+                }
+                out.push(b[0]);
+            }
+        };
+        let send = |s: &mut std::net::TcpStream, m: &str| -> Option<()> {
+            s.write_all(m.as_bytes()).ok()?;
+            s.write_all(&[0]).ok()
+        };
+        let (mut s, _) = l.accept().ok()?;
+        s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+        read_msg(&mut s)?; // the hello
+        send(
+            &mut s,
+            &format!(r#"<idn_trust_ok version="2" ca="{ca}" join="approval"/>"#),
+        )?;
+        read_msg(&mut s)?; // the join
+        // The first round, done honestly: a commitment, the device's nonce, the reveal.
+        let na = [7u8; 32];
+        send(
+            &mut s,
+            &format!(r#"<idn_commit c="{}"/>"#, b64(&commit(&na))),
+        )?;
+        let nonce = read_msg(&mut s)?;
+        assert!(nonce.starts_with("<idn_nonce"), "{nonce}");
+        send(&mut s, &format!(r#"<idn_reveal n="{}"/>"#, b64(&na)))?;
+        // A second commitment: another try at the code.
+        let nb = [8u8; 32];
+        send(
+            &mut s,
+            &format!(r#"<idn_commit c="{}"/>"#, b64(&commit(&nb))),
+        )?;
+        Some(read_msg(&mut s))
+    });
+    // (The device joins by itself once started.)
+    let d = device(&server, &dir, "TWICE (App)");
+    assert_eq!(
+        t.join().unwrap(),
+        Some(None),
+        "no second nonce: the device closed"
+    );
+    let st = wait_state(&d, 10, |s| matches!(s, TrustState::Error(_)));
+    assert!(
+        matches!(&st, TrustState::Error(x) if x.contains("second commitment")),
+        "{st:?}"
+    );
+}
+
+/// A fake authority that serves join after join, counting them (all, and those with a
+/// typed code): with `limited` each is answered "too many wrong codes" with a wait no
+/// clock can add; else one with a code gets a challenge with a wrong run, its
+/// confirmation is read and the connection closed (a rogue guessing at the code).
+fn fake_authority_for_good(
+    dir: &Path,
+    limited: bool,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let throwaway = Authority::open(AuthorityConfig {
+        state_dir: dir.join("fake-ca-for-good"),
+        passphrase: None,
+    })
+    .unwrap();
+    let ca = idn_open_protocol::trust::proto::b64(&throwaway.ca_der());
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = l.local_addr().unwrap().to_string();
+    let (joins, coded) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (j, c) = (joins.clone(), coded.clone());
+    std::thread::spawn(move || {
+        let read_msg = |s: &mut std::net::TcpStream| -> Option<String> {
+            let mut out = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                if s.read(&mut b).ok()? == 0 {
+                    return None;
+                }
+                if b[0] == 0 {
+                    return String::from_utf8(out).ok();
+                }
+                out.push(b[0]);
+            }
+        };
+        let one = |s: &mut std::net::TcpStream| -> Option<()> {
+            s.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
+            read_msg(s)?;
+            s.write_all(
+                format!(r#"<idn_trust_ok version="2" ca="{ca}" join="code_or_approval"/>"#)
+                    .as_bytes(),
+            )
+            .ok()?;
+            s.write_all(&[0]).ok()?;
+            let join = read_msg(s)?;
+            j.fetch_add(1, Ordering::SeqCst);
+            if limited {
+                s.write_all(
+                    b"<idn_join_status state=\"code_limited\" retry=\"18446744073709551615\"/>\0",
+                )
+                .ok()?;
+                return Some(());
+            }
+            if !join.contains("pake=") {
+                s.write_all(b"<idn_join_status state=\"closed\"/>\0").ok()?;
+                return Some(());
+            }
+            c.fetch_add(1, Ordering::SeqCst);
+            let mut y = vec![0x42u8];
+            y.extend(idn_open_protocol::random::secure_random::<32>());
+            let ch = format!(
+                r#"<idn_code_challenge na="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="><run y="{}" confirm="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="/></idn_code_challenge>"#,
+                idn_open_protocol::trust::proto::b64(&y)
+            );
+            s.write_all(ch.as_bytes()).ok()?;
+            s.write_all(&[0]).ok()?;
+            read_msg(s)?;
+            Some(())
+        };
+        while let Ok((mut s, _)) = l.accept() {
+            let _ = one(&mut s);
+        }
+    });
+    (server, joins, coded)
+}
+
+/// An authority that ends each join after the device answered its code challenge gets
+/// the typed code tried once: the joins after it carry no code, until the person types
+/// one again.
+#[test]
+fn a_code_is_tried_once_however_the_join_ends() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new("jc-guess");
+    let (server, joins, coded) = fake_authority_for_good(&dir, false);
+    let d = device(&server, &dir, "GUESSED (App)");
+    knows_mode(&d);
+    d.join_with_code("123456").unwrap();
+    wait_for("the code tried", Duration::from_secs(10), || {
+        coded.load(Ordering::SeqCst) == 1
+    });
+    let st = wait_state(&d, 10, |s| matches!(s, TrustState::Error(_)));
+    assert!(
+        matches!(&st, TrustState::Error(x) if x.contains("type the code again")),
+        "{st:?}"
+    );
+    // The tries after it (every 5 s) come without the code.
+    let before = joins.load(Ordering::SeqCst);
+    wait_for("a later join", Duration::from_secs(20), || {
+        joins.load(Ordering::SeqCst) >= before + 2
+    });
+    assert_eq!(coded.load(Ordering::SeqCst), 1);
+    assert!(d.creds().is_none());
+}
+
+/// "Too many wrong codes" with a wait no clock can add doesn't stop the device's trust
+/// thread: asked again, it joins again.
+#[test]
+fn a_huge_wait_from_the_authority_does_not_stop_the_device() {
+    use std::sync::atomic::Ordering;
+    let dir = TempDir::new("jc-huge-wait");
+    let (server, joins, _) = fake_authority_for_good(&dir, true);
+    let d = device(&server, &dir, "WAITS (App)");
+    let st = wait_state(&d, 10, |s| matches!(s, TrustState::Error(_)));
+    assert!(
+        matches!(&st, TrustState::Error(x) if x.contains("wait 1440 minutes")),
+        "{st:?}"
+    );
+    let before = joins.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(300));
+    d.retry_now();
+    wait_for("a join after Try again", Duration::from_secs(10), || {
+        joins.load(Ordering::SeqCst) > before
+    });
+}
+
+/// A membership held from its files alone (a machine joined over the link) takes a
+/// revocation list naming it as the end of its membership, read again while it runs or
+/// found at its start.
+#[test]
+fn a_files_only_member_revoked_by_its_folders_list_is_revoked() {
+    let s = site("jc-files-revoked", Some("the site's passphrase"));
+    for (name, running) in [("LINKED-A (App)", true), ("LINKED-B (App)", false)] {
+        let dir = s.dir.join(name);
+        let e = s.member(name);
+        let fp = e.fingerprint();
+        drop(e);
+        let files_only = || Enrollment::start(device_config("", &dir, name, None)).unwrap();
+        let mut d = running.then(files_only);
+        if let Some(d) = &d {
+            assert_eq!(d.state(), TrustState::Enrolled { connected: false });
+        }
+        s.authority.revoke(&fp).unwrap();
+        std::fs::write(dir.join("crl.der"), s.authority.crl_der()).unwrap();
+        match &d {
+            Some(d) => d.reload_crl(),
+            None => d = Some(files_only()),
+        }
+        let d = d.unwrap();
+        assert_eq!(d.state(), TrustState::Revoked, "{name}");
+        assert!(d.creds().is_none());
+    }
 }

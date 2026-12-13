@@ -246,7 +246,7 @@ pub fn controls() -> Value {
             "delay": ctl(0.0, 500.0, 0.1, 0.0, "ms", "lin"),
             "source": {
                 "grammar": ["<tap>:<channel>", "bus:<J>", "in:<K>", ""],
-                "about": "<channel> from 1; <J> a bus channel's outside number (a strip's `bus_ext`, the state's `buses`); <K> a desk input from 1; \"\": nothing",
+                "about": "<channel> from 1; <J> a bus channel's number, from 0 (a strip's `bus_ext`, the state's `buses`); <K> a desk input from 1; \"\": nothing",
                 "taps": options(&[(json!("input"), "Input"), (json!("preeq"), "Pre EQ"), (json!("posteq"), "Post EQ"), (json!("pre"), "Pre fader"), (json!("post"), "Post fader")]),
             },
         },

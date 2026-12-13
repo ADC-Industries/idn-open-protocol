@@ -89,8 +89,10 @@ pub struct MachineStatus {
     pub name: String,
     pub enrolled_as: String,
     pub kind: String,
-    pub admin: bool,
     pub revoked: bool,
+    /// Its tags (idn-site-manager.md §SM.4.5): its link record's, else those it was given
+    /// on the LAN; empty: none.
+    pub tags: BTreeMap<String, String>,
     /// Connected now, one way or the other.
     pub online: bool,
     /// How it is connected now: `trust` (the LAN trust connection), `link`; empty:
@@ -124,14 +126,16 @@ pub struct MachineStatus {
 /// Every machine of the site, one entry each (idn-site-manager.md §SM.7): the site
 /// authority's devices, their Nodes' reports and what the link knows (`link`), joined by
 /// fingerprint; a record only the link has (a machine recovered after a restore) too.
-/// `attention`: the roll-up's (its `attention`). By name.
+/// `lan_tags`: the tags of the machines with no record (on the LAN only). `attention`: the
+/// roll-up's (its `attention`). By name.
 pub(crate) fn machine_list(
-    devices: &[idn_open_protocol::trust::EnrolledDevice],
-    reports: &[idn_open_protocol::trust::NodeReport],
+    devices: &[idn_authority::EnrolledDevice],
+    reports: &[idn_authority::NodeReport],
     link: &crate::machines::LinkSides,
+    lan_tags: &crate::machines::LanTags,
     attention: &serde_json::Value,
 ) -> Vec<MachineStatus> {
-    use crate::machines::{connections, under, values_of};
+    use crate::machines::{connections, tags_of, under, values_of};
     let problems = |fp: &str| -> Vec<serde_json::Value> {
         attention
             .as_array()
@@ -141,61 +145,62 @@ pub(crate) fn machine_list(
             .flat_map(|m| m["problems"].as_array().cloned().unwrap_or_default())
             .collect()
     };
-    let entry =
-        |fp: &str, enrolled_as: &str, kind: &str, admin: bool, revoked: bool, trust: bool| {
-            let report = reports.iter().find(|r| r.fingerprint == fp);
-            let side = link.get(fp);
-            let values = values_of(report.map(|r| &r.report), side);
-            let link_name = side.and_then(|l| l.record["name"].as_str());
-            let version = report
-                .and_then(|r| r.report.attr("version"))
-                .filter(|v| !v.is_empty())
-                .or(side.map(|l| l.version.as_str()))
-                .unwrap_or("")
-                .to_owned();
-            MachineStatus {
-                fingerprint: fp.to_owned(),
-                // The Node's current name when it reports one (a rename from the panel
-                // doesn't change the enrolment record).
-                name: report
-                    .and_then(|n| n.report.attr("name"))
-                    .or(link_name)
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or(enrolled_as)
-                    .to_owned(),
-                enrolled_as: enrolled_as.to_owned(),
-                kind: kind.to_owned(),
-                admin,
-                revoked,
-                online: trust || side.is_some_and(|l| l.online),
-                connections: connections(trust, side),
-                // The version shown judged, whichever way it came (a machine updated while
-                // its link was down reports the new one on the trust connection).
-                compat: match side {
-                    Some(_) => crate::link::server::compat_json(&version),
-                    None => serde_json::Value::Null,
-                },
-                version,
-                node: report.map(node_view),
-                link: side.map(|l| l.record.clone()),
-                health: under(&values, "health"),
-                node_values: under(&values, "node"),
-                down_waiting: side.map_or(0, |l| l.down_waiting),
-                attention: problems(fp),
-            }
-        };
+    let silent = crate::reach::node_silent_limit();
+    let entry = |fp: &str, enrolled_as: &str, kind: &str, revoked: bool, trust: bool| {
+        let report = reports.iter().find(|r| r.fingerprint == fp);
+        // Its trust connection counts as one only while its Node reports there (as the Site
+        // Manager reaches it, `crate::reach::node_reporting`): a session cut off stayed
+        // listed for minutes, `last_seen_s` growing (a lab check: 198 s).
+        let quiet = reports
+            .iter()
+            .filter(|r| r.fingerprint == fp)
+            .map(|r| r.age)
+            .min()
+            .is_some_and(|age| age > silent);
+        let trust = trust && !quiet;
+        let side = link.get(fp);
+        let values = values_of(report.map(|r| &r.report), side);
+        let link_name = side.and_then(|l| l.record["name"].as_str());
+        let version = report
+            .and_then(|r| r.report.attr("version"))
+            .filter(|v| !v.is_empty())
+            .or(side.map(|l| l.version.as_str()))
+            .unwrap_or("")
+            .to_owned();
+        MachineStatus {
+            fingerprint: fp.to_owned(),
+            // The Node's current name when it reports one (a rename from the panel
+            // doesn't change the enrolment record): the one rule events name it by too.
+            name: crate::machines::name_now(
+                report.and_then(|n| n.report.attr("name")),
+                link_name,
+                enrolled_as,
+            )
+            .to_owned(),
+            enrolled_as: enrolled_as.to_owned(),
+            kind: kind.to_owned(),
+            revoked,
+            tags: tags_of(fp, side, lan_tags),
+            online: trust || side.is_some_and(|l| l.online),
+            connections: connections(trust, side),
+            // The version shown judged, whichever way it came (a machine updated while
+            // its link was down reports the new one on the trust connection).
+            compat: match side {
+                Some(_) => crate::link::server::compat_json(&version),
+                None => serde_json::Value::Null,
+            },
+            version,
+            node: report.map(node_view),
+            link: side.map(|l| l.record.clone()),
+            health: under(&values, "health"),
+            node_values: under(&values, "node"),
+            down_waiting: side.map_or(0, |l| l.down_waiting),
+            attention: problems(fp),
+        }
+    };
     let mut out: Vec<MachineStatus> = devices
         .iter()
-        .map(|d| {
-            entry(
-                &d.fingerprint,
-                &d.name,
-                &d.kind,
-                d.admin,
-                d.revoked,
-                d.online,
-            )
-        })
+        .map(|d| entry(&d.fingerprint, &d.name, &d.kind, d.revoked, d.online))
         .collect();
     for (fp, l) in link {
         if devices.iter().any(|d| &d.fingerprint == fp) {
@@ -208,7 +213,7 @@ pub(crate) fn machine_list(
         }
         let name = l.record["name"].as_str().unwrap_or("");
         let revoked = l.record["revoked"] == true;
-        out.push(entry(fp, name, "app", false, revoked, false));
+        out.push(entry(fp, name, "app", revoked, false));
     }
     out.sort_by(|a, b| (&a.name, &a.fingerprint).cmp(&(&b.name, &b.fingerprint)));
     out
@@ -383,8 +388,9 @@ pub fn status_schema() -> serde_json::Value {
 /// The status's numbers that move at every read with nothing having happened: each
 /// machine's `uptime_s`, `cpu_percent`, `gpu_percent`, `last_seen_s` and memory free, its
 /// clock's `offset_ns`, `delay_ns` and `jitter_ns`, a service's `for_s`, its link
-/// record's `last_seen_ms` and its `health` values. Left out of the hash the status's
-/// version follows (they still go in the status).
+/// record's `last_seen_ms` and its `health` values, a route's lane `lock` (its drift moves
+/// all the time) and `cost`. Left out of the hash the status's version follows (they still
+/// go in the status).
 const RUNNING_NUMBERS: &[&str] = &[
     "uptime_s",
     "cpu_percent",
@@ -397,6 +403,8 @@ const RUNNING_NUMBERS: &[&str] = &[
     "delay_ns",
     "jitter_ns",
     "for_s",
+    "lock",
+    "cost",
 ];
 
 /// How often the status's version also moves when only its running numbers changed: a
@@ -534,6 +542,7 @@ impl State {
         let reports = a.node_reports();
         let devices = a.devices();
         let linked = self.watch.linked.now();
+        let lan_tags = self.watch.linked.lan_tags();
         // What needs attention (idn-site-manager.md §SM.7.4): the machines' problems, the
         // versions, the rollout; each machine's own in the list too.
         // (One list for both APIs: `crate::site_api::machines`.)
@@ -541,7 +550,8 @@ impl State {
             &devices,
             &reports,
             &linked,
-            &self.updates.state()["job"],
+            &lan_tags,
+            &self.updates.job(),
         );
         let pending = a
             .pending()
@@ -655,44 +665,82 @@ impl State {
 
     /// The routing matrix's data (idn-routing.md §A.6): [`audio_json`] with the Discovery
     /// Server's sources.
-    pub(super) fn audio_value(
-        &self,
-        reports: &[idn_open_protocol::trust::NodeReport],
-    ) -> serde_json::Value {
+    pub(super) fn audio_value(&self, reports: &[idn_authority::NodeReport]) -> serde_json::Value {
         audio_json(reports, &self.ds_sources())
     }
 
-    /// The Discovery Server's sources, asked for at most every 5 s.
+    /// The Discovery Server's sources, asked for at most every 5 s. Once older than that,
+    /// they are given as they were while a thread of its own asks again: the status is
+    /// made under its lock, and every push channel and long poll waited on the query (up
+    /// to 0.5 s; bug run 2026-12). Only the first ask is waited for.
     pub(super) fn ds_sources(&self) -> Vec<String> {
-        let mut c = self.sources.lock_ok();
-        if let Some((at, v)) = c.as_ref()
-            && at.elapsed() < Duration::from_secs(5)
-        {
+        let old = {
+            let c = self.sources.names.lock_ok();
+            match c.as_ref() {
+                Some((at, v)) if at.elapsed() < SOURCES_FRESH => return v.clone(),
+                Some((_, v)) => Some(v.clone()),
+                None => None,
+            }
+        };
+        if let Some(v) = old {
+            if !self.sources.asking.swap(true, Ordering::Relaxed) {
+                let (sources, port) = (self.sources.clone(), self.ds_port);
+                let spawned = std::thread::Builder::new()
+                    .name("idn-site-ds-sources".into())
+                    .spawn(move || {
+                        let v = query_ds_sources(port);
+                        *sources.names.lock_ok() = Some((std::time::Instant::now(), v));
+                        sources.asking.store(false, Ordering::Relaxed);
+                    });
+                if spawned.is_err() {
+                    self.sources.asking.store(false, Ordering::Relaxed);
+                }
+            }
+            return v;
+        }
+        // (Held while asking: another caller meanwhile takes the same answer.)
+        let mut c = self.sources.names.lock_ok();
+        if let Some((_, v)) = c.as_ref() {
             return v.clone();
         }
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], self.ds_port));
-        let v: Vec<String> =
-            idn_open_protocol::discovery::ds::query_sources(addr, Duration::from_millis(500))
-                .map(|l| l.into_iter().map(|s| s.name).collect())
-                .unwrap_or_default();
+        let v = query_ds_sources(self.ds_port);
         *c = Some((std::time::Instant::now(), v.clone()));
         v
     }
+}
+
+/// How long the Discovery Server's sources are taken as they are ([`State::ds_sources`]).
+const SOURCES_FRESH: Duration = Duration::from_secs(5);
+
+/// The Discovery Server's source names, when they were asked for, and whether a thread is
+/// asking again now ([`State::ds_sources`]).
+#[derive(Default)]
+pub(crate) struct DsSources {
+    names: Mutex<Option<(std::time::Instant, Vec<String>)>>,
+    asking: AtomicBool,
+}
+
+/// The source names of the Discovery Server on this machine's `port` (none when it
+/// doesn't answer in 0.5 s).
+fn query_ds_sources(port: u16) -> Vec<String> {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    idn_open_protocol::discovery::ds::query_sources(addr, Duration::from_millis(500))
+        .map(|l| l.into_iter().map(|s| s.name).collect())
+        .unwrap_or_default()
 }
 
 /// The routing matrix's data (idn-routing.md §A.6): transmitters (from the Nodes'
 /// reports, then the Discovery Server's other `sources` as 2-channel guesses) and
 /// receivers with their routes.
 pub(super) fn audio_json(
-    reports: &[idn_open_protocol::trust::NodeReport],
+    reports: &[idn_authority::NodeReport],
     sources: &[String],
 ) -> serde_json::Value {
     use serde_json::{Value, json};
     let labels = |e: &idn_open_protocol::xml::Element| -> Vec<String> {
         idn_open_protocol::node::routing::parse_labels(e.attr("labels"))
     };
-    let machine =
-        |r: &idn_open_protocol::trust::NodeReport| r.report.attr("name").unwrap_or("").to_owned();
+    let machine = |r: &idn_authority::NodeReport| r.report.attr("name").unwrap_or("").to_owned();
     let mut txs: Vec<Value> = Vec::new();
     let mut known: std::collections::BTreeSet<String> = Default::default();
     let mut rxs: Vec<Value> = Vec::new();
@@ -747,7 +795,7 @@ pub(super) fn audio_json(
 }
 
 /// A machine's Node as its report says.
-fn node_view(n: &idn_open_protocol::trust::NodeReport) -> NodeView {
+fn node_view(n: &idn_authority::NodeReport) -> NodeView {
     let e = &n.report;
     // The parts every reporter shares, read as written (idn_open_protocol::node::report).
     let head = idn_open_protocol::node::report::Head::read(e).unwrap_or_default();
@@ -757,7 +805,7 @@ fn node_view(n: &idn_open_protocol::trust::NodeReport) -> NodeView {
     let clock = |k: &str| child("clock", k);
     NodeView {
         build: head.build,
-        uptime_s: e.attr("uptime_s").and_then(|v| v.parse().ok()),
+        uptime_s: e.attr("uptime_s").map(|_| head.uptime_s),
         cpu_percent: head.cpu_percent,
         gpu_percent: head.gpu_percent,
         last_seen_s: n.age.as_secs(),
@@ -765,10 +813,7 @@ fn node_view(n: &idn_open_protocol::trust::NodeReport) -> NodeView {
         interface: at("interface"),
         require: e.attr("require") == Some("true"),
         lan_panel: e.attr("lan_panel") == Some("true"),
-        lan_port: e
-            .attr("lan_port")
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(29201),
+        lan_port: Some(head.lan_port).filter(|&p| p != 0).unwrap_or(29201),
         state: head.state,
         address: n.address.map(|x| x.to_string()).unwrap_or_default(),
         video: VideoView {
@@ -843,7 +888,7 @@ fn node_view(n: &idn_open_protocol::trust::NodeReport) -> NodeView {
 #[cfg(test)]
 mod tests {
     use crate::machines::{LinkSide, LinkSides};
-    use idn_open_protocol::trust::{EnrolledDevice, NodeReport};
+    use idn_authority::{EnrolledDevice, NodeReport};
     use serde_json::json;
 
     fn device(fp: &str, name: &str, online: bool) -> EnrolledDevice {
@@ -851,7 +896,6 @@ mod tests {
             fingerprint: fp.into(),
             name: name.into(),
             kind: "app".into(),
-            admin: false,
             revoked: false,
             online,
             relay: false,
@@ -898,7 +942,7 @@ mod tests {
                 &format!(
                     r#"<idn_node_report name="TRUST" version="{v}"><health>
                          <value name="health/cpu/percent" value="12.5" time_ms="1000"/>
-                         <value name="health/mem_available_bytes" value="8000000000" time_ms="1000"/>
+                         <value name="health/memory/available_bytes" value="8000000000" time_ms="1000"/>
                        </health></idn_node_report>"#
                 ),
             ),
@@ -929,7 +973,12 @@ mod tests {
             &crate::attention::own_version(),
             &serde_json::Value::Null,
         );
-        let list = super::machine_list(&devices, &reports, &link, &roll["attention"]);
+        // TRUST, on the LAN only, was given tags there; BOTH's are its record's.
+        let lan_tags = crate::machines::LanTags::from([(
+            "tt".to_owned(),
+            std::collections::BTreeMap::from([("plant".to_owned(), "PD".to_owned())]),
+        )]);
+        let list = super::machine_list(&devices, &reports, &link, &lan_tags, &roll["attention"]);
         let fps: Vec<&str> = list.iter().map(|m| m.fingerprint.as_str()).collect();
         // By name, each once.
         assert_eq!(fps, ["bb", "oo", "ll", "rr", "tt"]);
@@ -946,6 +995,9 @@ mod tests {
         assert_eq!(trust.health["health/cpu/percent"]["value"], 12.5);
         assert_eq!(trust.health.len(), 2);
         assert_eq!(trust.version, v);
+        // Tags: on the LAN only, those given it there; with a record, the record's.
+        assert_eq!(trust.tags["plant"], "PD");
+        assert!(both.tags.is_empty());
         // The link alone: its values, no report.
         let linked = m("ll");
         assert_eq!(linked.connections, ["link"]);
@@ -962,6 +1014,20 @@ mod tests {
         // Only the link's record: listed, not enrolled in the site CA.
         assert_eq!(m("rr").name, "RECOVERED");
         assert!(!m("rr").online);
+    }
+
+    /// A Node silent on its trust connection for long isn't listed as reached there (a lab
+    /// check: `["trust", "link"]` with its last report 198 s old), its report still shown.
+    #[test]
+    fn a_silent_trust_connection_isnt_listed() {
+        let devices = vec![device("ss", "SILENT", true)];
+        let mut r = report("ss", r#"<idn_node_report name="SILENT"/>"#);
+        r.age = std::time::Duration::from_secs(198);
+        let link = LinkSides::from([("ss".to_owned(), side("SILENT", true, json!({})))]);
+        let list = super::machine_list(&devices, &[r], &link, &Default::default(), &json!([]));
+        assert_eq!(list[0].connections, ["link"]);
+        assert!(list[0].online, "on its link");
+        assert_eq!(list[0].node.as_ref().unwrap().last_seen_s, 198);
     }
 
     /// A machine's uptime, age and clock offset moving don't move the status's version;

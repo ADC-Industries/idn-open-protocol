@@ -564,14 +564,15 @@ impl Picture {
         let cw = Frame::chroma_width(w);
         let mut planes: [Vec<u8>; 4] = std::array::from_fn(|_| vec![0u8; w * h]);
         let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let (fy, fcb, fcr) = (f.y(), f.cb(), f.cr());
         for row in 0..h {
             for col in 0..w {
                 let i = row * w + col;
                 let a = f.alpha(col, row) as u32;
                 // (A 4:2:0 picture's chroma from its own row, §S.2a.)
                 let ci = f.sampling.chroma_row(row) * cw + col / 2;
-                let rgb = crate::frame::ycc_to_rgb(f.y[i] as f32, f.cb[ci] as f32, f.cr[ci] as f32)
-                    .map(q);
+                let rgb =
+                    crate::frame::ycc_to_rgb(fy[i] as f32, fcb[ci] as f32, fcr[ci] as f32).map(q);
                 for (p, c) in planes.iter_mut().zip(rgb) {
                     p[i] = ((c * a + 127) / 255) as u8;
                 }
@@ -712,18 +713,12 @@ impl Canvas {
     fn into_frame(self) -> Frame {
         let (w, h) = (self.w, self.h);
         let cw = Frame::chroma_width(w);
-        let mut f = Frame {
-            width: w,
-            height: h,
-            y: vec![16; w * h],
-            cb: vec![128; cw * h],
-            cr: vec![128; cw * h],
-            a: Some(vec![0; w * h]),
-            sampling: crate::frame::Sampling::S422,
-            coefs: None,
-            gpu: None,
-        };
-        let a_plane = f.a.as_mut().unwrap();
+        let s422 = crate::frame::Sampling::S422;
+        let (y, cb, cr) = (vec![16; w * h], vec![128; cw * h], vec![128; cw * h]);
+        let mut f = Frame::from_planes(w, h, s422, y, cb, cr);
+        f.a = Some(vec![0; w * h]);
+        let ([fy, fcb, fcr], a_plane) = f.planes_alpha_mut();
+        let a_plane = a_plane.unwrap();
         for row in 0..h {
             for cx in 0..cw {
                 let (mut cb, mut cr, mut wsum) = (0u32, 0u32, 0u32);
@@ -738,7 +733,7 @@ impl Canvas {
                     let un =
                         |c: u8| ((c as u32 * 255 + p[3] as u32 / 2) / p[3] as u32).min(255) as u8;
                     let c = Ycc::from_rgb(un(p[0]), un(p[1]), un(p[2]));
-                    f.y[row * w + x] = c.0;
+                    fy[row * w + x] = c.0;
                     a_plane[row * w + x] = p[3];
                     cb += c.1 as u32 * p[3] as u32;
                     cr += c.2 as u32 * p[3] as u32;
@@ -749,8 +744,8 @@ impl Canvas {
                     (cb + wsum / 2).checked_div(wsum),
                     (cr + wsum / 2).checked_div(wsum),
                 ) {
-                    f.cb[row * cw + cx] = b as u8;
-                    f.cr[row * cw + cx] = r as u8;
+                    fcb[row * cw + cx] = b as u8;
+                    fcr[row * cw + cx] = r as u8;
                 }
             }
         }
@@ -1150,7 +1145,7 @@ mod tests {
         // White letters in the middle: some samples near white, inside the box only.
         let bright = (144..216)
             .flat_map(|y| (160..480).map(move |x| (x, y)))
-            .filter(|&(x, y)| f.y[y * 640 + x] > 200)
+            .filter(|&(x, y)| f.y()[y * 640 + x] > 200)
             .count();
         assert!(bright > 200, "{bright} bright samples");
         let outside = (0..360)
@@ -1210,8 +1205,8 @@ mod tests {
         let a = f.a.as_ref().unwrap();
         assert_eq!((a[40 * 320 + 40], a[150 * 320 + 300]), (255, 0));
         let want = Ycc::from_rgb(255, 0, 0);
-        assert!((f.y[40 * 320 + 40] as i32 - want.0 as i32).abs() <= 2);
-        assert!((f.cr[40 * 160 + 20] as i32 - want.2 as i32).abs() <= 2);
+        assert!((f.y()[40 * 320 + 40] as i32 - want.0 as i32).abs() <= 2);
+        assert!((f.cr()[40 * 160 + 20] as i32 - want.2 as i32).abs() <= 2);
     }
 
     /// A picture's samples are premultiplied once, and each size it is fitted to is

@@ -94,6 +94,24 @@ extern "C" fn on_signal(sig: libc::c_int) {
     }
 }
 
+/// Sets each of `sigs` whose handler is [`on_signal`] back to its default; a signal the
+/// application handles itself (or ignores) is left as it is.
+#[cfg(unix)]
+fn default_if_ours(sigs: &[libc::c_int]) {
+    for &sig in sigs {
+        // SAFETY: a sigaction struct of our own (zeroed is valid) to read the current
+        // disposition into; a default disposition set, no handler pointers.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut old) == 0
+                && old.sa_sigaction == on_signal as extern "C" fn(libc::c_int) as usize
+            {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+        }
+    }
+}
+
 /// For a command-line program the user (or a script) stops with SIGINT or SIGTERM: sets
 /// either signal back to its default if this process was started with it ignored (a
 /// shell starts a script's background jobs with SIGINT ignored; [`install`] then leaves
@@ -169,12 +187,9 @@ pub fn install() -> Vec<i32> {
                         return;
                     }
                     // A second Ctrl+C or SIGTERM now ends the process at once, whatever
-                    // the hooks are doing.
-                    // SAFETY: default dispositions, no handler pointers.
-                    unsafe {
-                        libc::signal(libc::SIGINT, libc::SIG_DFL);
-                        libc::signal(libc::SIGTERM, libc::SIG_DFL);
-                    }
+                    // the hooks are doing (only those handled here: the application's own
+                    // handler of the other stays; bug run 2026-12).
+                    default_if_ours(&[libc::SIGINT, libc::SIGTERM]);
                     // The hooks get at most HOOK_TIME; one that stalls or panics doesn't
                     // keep the process alive.
                     run_hooks_bounded();
@@ -379,4 +394,55 @@ mod win {
 #[cfg(not(any(unix, windows)))]
 pub fn install() -> Vec<i32> {
     Vec::new()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// (Not an empty function: in an optimised test build, where nothing installs the
+    /// pipe, [`on_signal`] comes down to a bare return, and the two were made one
+    /// function with one address: the test took the application's handler for ours.)
+    extern "C" fn apps_own(sig: libc::c_int) {
+        static SEEN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+        SEEN.store(sig, Ordering::Relaxed);
+    }
+
+    fn handler(sig: libc::c_int) -> usize {
+        // SAFETY: a sigaction struct of our own to read the disposition into.
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(sig, std::ptr::null(), &mut old);
+            old.sa_sigaction
+        }
+    }
+
+    fn set(sig: libc::c_int, h: usize) {
+        // SAFETY: sigaction structs of our own; plain handlers of the right signature (or
+        // the default disposition).
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = h;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+
+    /// After a signal only the signals handled here go back to their default: the
+    /// application's own handler of the other stays (checked on SIGUSR1/2, which nothing
+    /// sends in a test).
+    #[test]
+    fn only_our_signals_go_back_to_default() {
+        let ours = on_signal as extern "C" fn(libc::c_int) as usize;
+        let theirs = apps_own as extern "C" fn(libc::c_int) as usize;
+        set(libc::SIGUSR1, ours);
+        set(libc::SIGUSR2, theirs);
+        default_if_ours(&[libc::SIGUSR1, libc::SIGUSR2]);
+        let (one, two) = (handler(libc::SIGUSR1), handler(libc::SIGUSR2));
+        set(libc::SIGUSR1, libc::SIG_DFL);
+        set(libc::SIGUSR2, libc::SIG_DFL);
+        assert_ne!(ours, theirs, "two handlers, to tell them apart");
+        assert_eq!(one, libc::SIG_DFL);
+        assert_eq!(two, theirs);
+    }
 }

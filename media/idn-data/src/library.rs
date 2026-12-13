@@ -1,6 +1,6 @@
 //! The media folder as a library, on IDN Data's side (idn-data.md §D.8, roadmap R.23).
 //! The folder is the Node's media folder; the Node keeps its index (media library v2,
-//! `idn_open_protocol::library::index`: lasting ids, titles and tags, items held in use,
+//! `idn_library::index`: lasting ids, titles and tags, items held in use,
 //! the trash) and serves it to the site when its library is on (idn-node.md §N.26).
 //! Here: what is found of each item (length, size in pixels, codec through `ffprobe`; a
 //! thumbnail through `ffmpeg`) in `.library/library.json` by its lasting id; the
@@ -13,9 +13,9 @@ use crate::downloads::{Downloads, JobState, folder_in};
 use idn_common::backoff::Backoff;
 use idn_common::cmd::RunWithin as _;
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::library::index::Index;
-use idn_open_protocol::library::server::UPLOADS_DIR;
-use idn_open_protocol::library::{self as lib, META_DIR, META_FILE};
+use idn_library::index::Index;
+use idn_library::server::UPLOADS_DIR;
+use idn_library::{self as lib, META_DIR, META_FILE};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -132,6 +132,66 @@ fn finished(state: &Value) -> bool {
     )
 }
 
+/// A request file that can't be read is taken as still being written this long after its
+/// last write; after that it fails.
+const REQUEST_SETTLE: Duration = Duration::from_secs(10);
+
+/// Whether `path` was written within [`REQUEST_SETTLE`] (or its time can't be read).
+fn written_lately(path: &Path) -> bool {
+    let age = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok());
+    age.is_none_or(|a| a < REQUEST_SETTLE)
+}
+
+/// A partial upload not written to for this long is given up on: its pieces are removed
+/// (looked for at start, then each [`UPLOAD_SWEEP_EVERY`] seconds).
+const UPLOAD_ABANDONED: Duration = Duration::from_secs(24 * 3600);
+const UPLOAD_SWEEP_EVERY: u32 = 3600;
+
+/// The partial uploads in `uploads` (a folder each) not written to for `older`, removed.
+fn sweep_uploads(uploads: &Path, older: Duration) {
+    let Ok(rd) = std::fs::read_dir(uploads) else {
+        return;
+    };
+    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    for e in rd.filter_map(Result::ok) {
+        let p = e.path();
+        // Its last write: its newest piece's (each piece is appended), else the folder's
+        // own time (none written yet).
+        let last = std::fs::read_dir(&p)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|f| mtime(&f.path()))
+            .max()
+            .or_else(|| mtime(&p));
+        if last.is_some_and(|t| t.elapsed().is_ok_and(|age| age >= older)) {
+            let _ = if p.is_dir() {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
+        }
+    }
+}
+
+/// Whether `more` bytes of an upload fit on the library's disk (`free` bytes free, `None`:
+/// not known), leaving [`lib::server::KEEP_FREE`] as the library's own uploads do (bug run
+/// 2026-12: partial uploads could fill the disk).
+fn upload_fits(free: Option<u64>, more: u64) -> Result<(), String> {
+    let keep = lib::server::KEEP_FREE;
+    match free {
+        Some(free) if free < more.saturating_add(keep) => Err(format!(
+            "no room: {} MB free on the library's disk (and {} GB kept free)",
+            free / 1_000_000,
+            keep / 1_000_000_000
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Where the library's index is changed: `{"op", …}` in, the answer out
 /// (`LibraryServer::local`). The machine's IDN Node, which keeps the index (its `library`
 /// request); a library server in this program in the tests.
@@ -192,17 +252,28 @@ impl Library {
     }
 
     /// Keeps it going: metadata for new and changed items every 20 s, programs'
-    /// download requests every second.
+    /// download requests every second, abandoned uploads removed at start and each hour.
+    /// The requests on a thread of their own: a long refresh (`ffprobe` and a thumbnail an
+    /// item at a time) held them up for minutes (bug run 2026-12).
     pub fn start(self: &Arc<Self>) {
         let me = self.clone();
         std::thread::spawn(move || {
             let mut k = 0u32;
             while !me.stop.load(Ordering::Relaxed) {
-                me.requests();
                 if k.is_multiple_of(20) {
                     me.refresh();
                 }
+                if k.is_multiple_of(UPLOAD_SWEEP_EVERY) {
+                    sweep_uploads(&me.dir.join(META_DIR).join(UPLOADS_DIR), UPLOAD_ABANDONED);
+                }
                 k += 1;
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+        let me = self.clone();
+        std::thread::spawn(move || {
+            while !me.stop.load(Ordering::Relaxed) {
+                me.requests();
                 std::thread::sleep(Duration::from_secs(1));
             }
         });
@@ -374,30 +445,42 @@ impl Library {
                     }
                     json!({"state": "failed", "error": "IDN Data restarted during the download: ask again"})
                 }
-                None => {
-                    let req: Value = std::fs::read(e.path())
-                        .ok()
-                        .and_then(|b| serde_json::from_slice(&b).ok())
-                        .unwrap_or_default();
-                    let s = |k: &str| req[k].as_str().unwrap_or("").to_owned();
-                    match self.downloads.start_in(
-                        &s("url"),
-                        &s("choice"),
-                        &s("title"),
-                        &s("folder"),
-                    ) {
-                        Ok(j) => {
-                            self.jobs.lock_ok().insert(id.to_owned(), j);
-                            json!({"state": "queued"})
+                None => match std::fs::read(e.path())
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                {
+                    // Being written still (the Node writes it in place): read again next
+                    // time; one that stays unreadable fails (bug run 2026-12: a
+                    // half-written one failed for good).
+                    None if written_lately(&e.path()) => continue,
+                    None => json!({"state": "failed", "error": "the request can't be read"}),
+                    Some(req) => {
+                        let s = |k: &str| req[k].as_str().unwrap_or("").to_owned();
+                        match self.downloads.start_in(
+                            &s("url"),
+                            &s("choice"),
+                            &s("title"),
+                            &s("folder"),
+                        ) {
+                            Ok(j) => {
+                                self.jobs.lock_ok().insert(id.to_owned(), j);
+                                json!({"state": "queued"})
+                            }
+                            // As many running as may: it waits its turn (asked again next
+                            // time). (No state written: one is an earlier run's, cut short.)
+                            Err(x) if x.contains("downloads are running") => continue,
+                            Err(x) => json!({"state": "failed", "error": x}),
                         }
-                        // As many running as may: it waits its turn (asked again next time).
-                        // (No state written: one is an earlier run's, cut short.)
-                        Err(x) if x.contains("downloads are running") => continue,
-                        Err(x) => json!({"state": "failed", "error": x}),
                     }
-                }
+                },
                 Some(j) => match self.downloads.job_state(j) {
-                    Some(JobState::Starting) | None => json!({"state": "queued"}),
+                    Some(JobState::Starting) => json!({"state": "queued"}),
+                    // Its job forgotten (the panel, the API) or pushed off the list before
+                    // its end was seen here: ended, not queued for ever (bug run 2026-12).
+                    None => {
+                        self.jobs.lock_ok().remove(id);
+                        json!({"state": "failed", "error": "the download is no longer listed"})
+                    }
                     Some(JobState::Downloading { done, total, .. }) => {
                         json!({"state": "downloading", "done": done, "total": total})
                     }
@@ -544,6 +627,8 @@ impl Library {
                 "upload: expected the piece at {have}, not {offset}"
             ));
         }
+        let free = idn_open_protocol::diag::free_space(&self.dir).map(|(f, _)| f);
+        upload_fits(free, data.len() as u64)?;
         use std::io::Write;
         std::fs::OpenOptions::new()
             .create(true)
@@ -691,6 +776,126 @@ mod tests {
         let none = Library::new(dir.to_path_buf(), dl, None);
         assert!(none.set_item(&id, "x", &[]).is_err());
         assert!(none.upload("", "a.mp4", 0, b"x", true).is_err());
+    }
+
+    /// A request read while the Node was still writing it (empty, or cut short) is read
+    /// again next time, not failed for good; one that stays unreadable fails, said so.
+    #[test]
+    fn a_half_written_request_is_read_again() {
+        let dir = idn_common::testing::TempDir::new("data-req-half");
+        std::fs::create_dir_all(dir.join(".library/requests")).unwrap();
+        let dl = Arc::new(Downloads::new(
+            Arc::new(YtDlp::new(dir.join(".tools"), None)),
+            dir.to_path_buf(),
+        ));
+        let l = Library::new(dir.to_path_buf(), dl, None);
+        let req = dir.join(".library/requests/7.json");
+        let state = dir.join(".library/requests/7.state");
+        for half in ["", "{\"url\": \"https://exa"] {
+            std::fs::write(&req, half).unwrap();
+            l.requests();
+            assert!(!state.exists(), "{half:?}");
+        }
+        // Still unreadable long after its last write: failed.
+        std::fs::File::options()
+            .write(true)
+            .open(&req)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        l.requests();
+        let v: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        assert_eq!(v["state"], "failed");
+        assert_eq!(v["error"], "the request can't be read");
+    }
+
+    /// A request whose download is no longer listed (forgotten before its end was seen)
+    /// ends as failed, not queued for ever (bug run 2026-12).
+    #[test]
+    fn a_request_whose_download_went_from_the_list_ends() {
+        let dir = idn_common::testing::TempDir::new("data-req-gone");
+        std::fs::create_dir_all(dir.join(".library/requests")).unwrap();
+        let dl = Arc::new(Downloads::new(
+            Arc::new(YtDlp::new(dir.join(".tools"), None)),
+            dir.to_path_buf(),
+        ));
+        let l = Library::new(dir.to_path_buf(), dl, None);
+        std::fs::write(
+            dir.join(".library/requests/7.json"),
+            json!({"url": "https://example.com/v"}).to_string(),
+        )
+        .unwrap();
+        l.jobs.lock_ok().insert("7".into(), 999);
+        l.requests();
+        let state = dir.join(".library/requests/7.state");
+        let v: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        assert_eq!(v["state"], "failed", "{v}");
+        assert!(l.jobs.lock_ok().is_empty());
+    }
+
+    /// The requests are answered while a refresh is slow (bug run 2026-12: they waited
+    /// behind it on the same thread).
+    #[test]
+    fn requests_dont_wait_behind_a_slow_refresh() {
+        let dir = idn_common::testing::TempDir::new("data-req-slow");
+        std::fs::create_dir_all(dir.join(".library/requests")).unwrap();
+        let dl = Arc::new(Downloads::new(
+            Arc::new(YtDlp::new(dir.join(".tools"), None)),
+            dir.to_path_buf(),
+        ));
+        // A refresh held up for 8 s (its first step, the keeper's rescan).
+        let keeper: Keeper = Arc::new(|v: &Value| -> Result<Value, String> {
+            if v["op"] == "rescan" {
+                std::thread::sleep(Duration::from_secs(8));
+            }
+            Err("no index here".into())
+        });
+        let l = Library::new(dir.to_path_buf(), dl, Some(keeper));
+        l.start();
+        std::thread::sleep(Duration::from_millis(300));
+        // An unreadable request long since written: failed at the next look.
+        let req = dir.join(".library/requests/7.json");
+        std::fs::write(&req, "").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&req)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        let state = dir.join(".library/requests/7.state");
+        let t0 = Instant::now();
+        while !state.exists() {
+            assert!(t0.elapsed() < Duration::from_secs(4), "waited behind the refresh");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Partial uploads not written to for a day are removed (others kept); an upload's
+    /// piece that would leave the disk under the library's free floor is refused.
+    #[test]
+    fn abandoned_uploads_go_and_uploads_keep_room() {
+        let dir = idn_common::testing::TempDir::new("data-up-sweep");
+        let ups = dir.join(META_DIR).join(UPLOADS_DIR);
+        let (old, new) = (ups.join("aaaa"), ups.join("bbbb"));
+        for d in [&old, &new] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("a.mp4.part"), b"abc").unwrap();
+        }
+        let day_ago = std::time::SystemTime::now() - Duration::from_secs(25 * 3600);
+        std::fs::File::options()
+            .write(true)
+            .open(old.join("a.mp4.part"))
+            .unwrap()
+            .set_modified(day_ago)
+            .unwrap();
+        sweep_uploads(&ups, UPLOAD_ABANDONED);
+        assert!(!old.exists(), "abandoned: removed");
+        assert!(new.join("a.mp4.part").exists(), "under way: kept");
+        // The room left.
+        let keep = lib::server::KEEP_FREE;
+        assert!(upload_fits(Some(keep + 10), 10).is_ok());
+        assert!(upload_fits(Some(keep + 9), 10).unwrap_err().contains("no room"));
+        assert!(upload_fits(None, 10).is_ok());
     }
 
     /// A program's download request (§D.8), with a stand-in for yt-dlp: picked up,

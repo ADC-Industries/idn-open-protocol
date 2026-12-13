@@ -8,6 +8,7 @@
 //! receiver here (NDI programs too) gets it as before.
 
 use super::*;
+use idn_open_protocol::api::AudioOptions;
 
 /// A remote end's default: sources go direct when the link's limit is at least this many
 /// Mbit/s (a 1080p60 source at full quality is about 100–150).
@@ -105,14 +106,12 @@ fn feed(
                     coded: None,
                 });
             }
-            InputEvent::Audio(a) => {
+            InputEvent::Audio(mut a) => {
                 last = Some(Instant::now());
+                // (Sent on in the input's own buffers, which go back to it afterwards.)
                 let _ = output.send_audio(
-                    AudioBlock {
-                        sample_rate: a.header.sample_rate,
-                        channels: a.channels,
-                    },
-                    None,
+                    AudioBlock::shared(a.header.sample_rate, a.share_channels()),
+                    AudioOptions::default(),
                 );
             }
             InputEvent::Metadata { kind: 3, xml } => {

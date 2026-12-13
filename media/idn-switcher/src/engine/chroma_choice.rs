@@ -5,124 +5,92 @@
 use super::*;
 use crate::chroma::{Forced, Live, Native};
 use crate::frame::Sampling;
-use std::collections::BTreeSet;
 
-/// The inputs this frame's choice looks at: those in use (`live`: program and preview
-/// with what they show, a stinger's clip while it runs, the multiview's tiles while it is
-/// drawn) and those on air (`on_air`: the program, the preview while a transition takes
-/// it there, the stinger's clip). Graphics count only on air.
-fn live_ids(
-    sh: &Shared,
-    rs: &State,
-    inputs: &BTreeMap<u32, Arc<Slot>>,
-    scenes: &BTreeMap<u32, Vec<crate::scene::Item>>,
-) -> (BTreeSet<u32>, BTreeSet<u32>) {
-    let with = |id: Option<u32>, set: &mut BTreeSet<u32>| {
-        if let Some(i) = id {
-            set.insert(i);
-            set.extend(shown_through(Some(i), inputs, scenes));
-        }
-    };
-    let mut on_air = BTreeSet::new();
-    with(rs.program, &mut on_air);
-    let moving = rs.position > 0.0 && rs.kind != Kind::Cut;
-    if moving && !matches!(rs.kind, Kind::Stinger(_)) {
-        with(rs.preview, &mut on_air);
-    }
-    if let Kind::Stinger(n) = rs.kind
-        && (rs.running || rs.position > 0.0)
-    {
-        with(stinger_of(rs, n).map(|st| st.input), &mut on_air);
-    }
-    let mut live = on_air.clone();
-    with(rs.preview, &mut live);
-    if multiview_wanted(sh) {
-        for t in layout_of(sh, inputs) {
-            match t.kind {
-                crate::multiview::TileKind::Input(id) | crate::multiview::TileKind::Scene(id) => {
-                    with(Some(id), &mut live)
-                }
-                // (The program and preview are in already; a mix isn't this compositor's.)
-                _ => {}
-            }
-        }
-    }
-    (live, on_air)
-}
-
-/// An input as the choice sees it: a video input with its pictures' chroma, a graphic, or
-/// neither (a colour, a scene, a shot or delay: what they show is looked at itself).
-fn live_of(slot: &Slot) -> Option<Live> {
-    let label = slot.label.lock_ok().clone();
+/// An input as the choice sees it, by its id: a video input with its pictures' chroma, a
+/// graphic, or neither (a colour, a scene, a shot or delay: what they show is looked at
+/// itself).
+fn live_of(id: u32, slot: &Slot) -> Option<Live> {
     match &slot.source {
         Source::Network(_) => Some(Live::Video(
-            label,
-            Native::from_code(slot.chroma_in.load(Ordering::Relaxed)),
+            id,
+            Native::from_code(slot.status.chroma_in.load(Ordering::Relaxed)),
         )),
         Source::Still { .. } | Source::Title | Source::Slideshow(_) | Source::Feed => {
-            Some(Live::Graphic(label))
+            Some(Live::Graphic(id))
         }
         _ => None,
     }
 }
 
-/// What this frame has live and what forces 4:2:2: an HDR program; a chroma or colour key
-/// on an input in use.
-fn what_is_live(
-    sh: &Shared,
-    rs: &State,
-    inputs: &BTreeMap<u32, Arc<Slot>>,
-    scenes: &BTreeMap<u32, Vec<crate::scene::Item>>,
-) -> (Vec<Live>, Vec<Forced>) {
-    let (live_set, on_air) = live_ids(sh, rs, inputs, scenes);
+/// What this frame has live and what forces 4:2:2: a chroma or colour key on an input in
+/// use. (An HDR program doesn't: it goes out 4:2:0 too, §S.2a.) The inputs looked at are
+/// this frame's [`Usage::live`]; graphics count only on air ([`Usage::on_air`]: a
+/// stinger's clip and the source it brings in too, while it runs). Inputs by id: no label
+/// is copied here, each frame.
+fn what_is_live(inputs: &BTreeMap<u32, Arc<Slot>>, usage: &Usage) -> (Vec<Live>, Vec<Forced>) {
     let mut live = Vec::new();
     let mut forced = Vec::new();
-    if sh.program_hdr.is_some() {
-        forced.push(Forced::Hdr);
-    }
-    for id in &live_set {
-        let Some(slot) = inputs.get(id) else { continue };
-        match live_of(slot) {
-            Some(Live::Graphic(_)) if !on_air.contains(id) => {}
+    for &id in &usage.live {
+        let Some(slot) = inputs.get(&id) else {
+            continue;
+        };
+        match live_of(id, slot) {
+            Some(Live::Graphic(_)) if !usage.on_air.contains(&id) => {}
             Some(l) => live.push(l),
             None => {}
         }
-        if let Some(chain) = slot.filters.lock_ok().clone() {
-            for it in chain.items().iter().filter(|it| it.on) {
-                let label = || slot.label.lock_ok().clone();
-                match it.filter {
-                    crate::filter::Filter::ChromaKey { .. } => {
-                        forced.push(Forced::ChromaKey(label()))
-                    }
-                    crate::filter::Filter::ColourKey { .. } => {
-                        forced.push(Forced::ColourKey(label()))
-                    }
-                    _ => {}
-                }
+        // (Read under its lock: no clone of the chain's `Arc` each frame.)
+        let chain = slot.pics.filters.lock_ok();
+        for it in chain
+            .iter()
+            .flat_map(|c| c.items().iter())
+            .filter(|it| it.on)
+        {
+            match it.filter {
+                crate::filter::Filter::ChromaKey { .. } => forced.push(Forced::ChromaKey(id)),
+                crate::filter::Filter::ColourKey { .. } => forced.push(Forced::ColourKey(id)),
+                _ => {}
             }
         }
     }
     (live, forced)
 }
 
-/// The compositor's chroma for this frame (§S.2a), from what is live and the setting in
-/// `rs`, through the hold: a change is said in the log and the state.
+/// An input's label for a reason said (`#id` for one no longer there).
+fn label_in(inputs: &BTreeMap<u32, Arc<Slot>>, id: u32) -> String {
+    inputs
+        .get(&id)
+        .map_or_else(|| format!("#{id}"), |slot| slot.label.lock_ok().clone())
+}
+
+/// The chooser's reason as the state says it (§S.2a), with the inputs' labels of now.
+pub(super) fn chroma_why(sh: &Shared) -> String {
+    let chooser = sh.comp.chroma.lock_ok().chooser.clone();
+    let inputs = sh.inputs.lock_ok();
+    chooser.why(&|id: u32| label_in(&inputs, id))
+}
+
+/// The compositor's chroma for this frame (§S.2a), from what is live (`usage`) and the
+/// setting in `rs`, through the hold: a change is said in the log and the state. The
+/// reason's text is made only then.
 pub(super) fn choose_chroma(
     sh: &Shared,
     rs: &State,
     inputs: &BTreeMap<u32, Arc<Slot>>,
-    scenes: &BTreeMap<u32, Vec<crate::scene::Item>>,
+    usage: &Usage,
 ) -> Sampling {
-    let (live, forced) = what_is_live(sh, rs, inputs, scenes);
+    let (live, forced) = what_is_live(inputs, usage);
     let wanted = crate::chroma::want(&rs.chroma, &live, &forced);
     let hold = crate::chroma::hold_frames(&rs.chroma, sh.cfg.fps);
     let (mode, changed) = {
-        let mut run = sh.chroma.lock_ok();
+        let mut run = sh.comp.chroma.lock_ok();
         let before = run.chooser.mode();
         let mode = run.chooser.next(wanted, hold);
-        (mode, (mode != before).then(|| run.chooser.why()))
+        (mode, (mode != before).then(|| run.chooser.clone()))
     };
-    if let Some(why) = changed {
+    if let Some(chooser) = changed {
+        // (Labels looked up with the chroma lock let go.)
+        let why = chooser.why(&|id: u32| label_in(inputs, id));
         idn_open_protocol::log::log(&format!("switcher: compositing in {why}"));
         bump(&mut sh.state.lock_ok(), &sh.changed);
     }
@@ -130,43 +98,69 @@ pub(super) fn choose_chroma(
 }
 
 /// Whether the program output takes this frame's 4:2:0 picture as it is (§S.2a):
-/// composed in 4:2:0 and nothing on the output needs 4:2:2 ([`takes_420`]).
+/// composed in 4:2:0 and nothing on the output needs 4:2:2 ([`takes_420`]). An HDR
+/// program too: its 16-bit picture goes out 4:2:0 (P016, SHQ0) by the same rule.
 pub(super) fn feed_420(sh: &Shared, mode: Sampling) -> bool {
-    let out = &sh.program_out;
-    // (Not asked for the multicast count unless it decides: `stats` walks the receivers.)
-    takes_420(mode, sh.program_hdr.is_some(), out.receivers(), || {
-        out.stats().mc_receivers
+    // (Not asked for the multicast count unless it decides; in the usual 4:2:0 state it
+    // does, each frame: so `orphans` counts at most once per check.)
+    takes_420(mode, sh.outs.program_out.receivers_needing_422(), || {
+        orphans(sh)
     })
 }
 
-/// Whether a program composed in `mode` goes out as 4:2:0 (§S.2a): composed in 4:2:0, not
-/// HDR, and no receiver on the output. Receivers take SpeedHQ 4:2:2, over the network,
-/// this machine's shared memory or its GPU; each keeps its session with the output, so
-/// `receivers` counts them all, multicast ones too (`mc_receivers`, those on encrypted
-/// multicast, is asked as well in case one is ever left without its session). Streams and
-/// recordings take 4:2:0, encoded with no step down, on the CPU or on the GPU: the GPU
-/// encoders' writers (VA-API, NVENC, Vulkan Video, Direct3D 12) sample each chroma plane by
-/// its own rows, so a 4:2:0 program goes into them as it is; so does this process's input
-/// taking the program on the GPU (a 4:2:0 picture there, as a decoder's).
+/// Encrypted multicast members on the program output without a session of their own
+/// ([`takes_420`]'s `orphans`), counted at most once per
+/// [`SwitcherConfig::multicast_check`]: a count walks the output's receivers and its
+/// multicast group. A count above 0 is taken again at once and the smaller kept: a
+/// receiver joining or leaving between its two numbers' reads made one for that moment.
+fn orphans(sh: &Shared) -> usize {
+    let now = Instant::now();
+    let kept = sh.comp.chroma.lock_ok().orphans;
+    if let Some((at, n)) = kept {
+        if now.duration_since(at) < sh.cfg.multicast_check {
+            return n;
+        }
+    }
+    let out = &sh.outs.program_out;
+    let count = || out.stats().mc_receivers.saturating_sub(out.receivers());
+    let mut n = count();
+    if n > 0 {
+        n = n.min(count());
+    }
+    sh.comp.chroma.lock_ok().orphans = Some((now, n));
+    n
+}
+
+/// Whether a program composed in `mode` goes out as 4:2:0 (§S.2a): composed in 4:2:0,
+/// and no receiver on the output that needs 4:2:2 (`needing_422`). A receiver says it
+/// takes 4:2:0 (`x_idn_420`, idn-extensions.md §E.16.4; IDN's own receivers do, over the
+/// network, this machine's shared memory or its GPU); one that doesn't (an NDI receiver)
+/// is sent SpeedHQ 4:2:2. Each keeps its session with the output, multicast ones too, so
+/// `needing_422` counts them all; encrypted multicast members without a session of their
+/// own (`orphans`: members beyond the sessions, never seen, asked in case) count as
+/// needing 4:2:2. Streams and recordings take 4:2:0, encoded with no step down, on the CPU
+/// or on the GPU: the GPU encoders' writers (VA-API, NVENC, Vulkan Video, Direct3D 12)
+/// sample each chroma plane by its own rows, so a 4:2:0 program goes into them as it is;
+/// so does this process's input taking the program on the GPU (a 4:2:0 picture there, as
+/// a decoder's).
 pub(super) fn takes_420(
     mode: Sampling,
-    hdr: bool,
-    receivers: usize,
-    mc_receivers: impl FnOnce() -> usize,
+    needing_422: usize,
+    orphans: impl FnOnce() -> usize,
 ) -> bool {
-    mode == Sampling::S420 && !hdr && receivers == 0 && mc_receivers() == 0
+    mode == Sampling::S420 && needing_422 == 0 && orphans() == 0
 }
 
 /// Whether pictures are kept 4:2:0 where they come so (§S.2a; `ChromaRun::keep_420`).
 pub(super) fn keep_420(shared: &std::sync::Weak<Shared>) -> bool {
     shared
         .upgrade()
-        .is_some_and(|sh| sh.chroma.lock_ok().keep_420)
+        .is_some_and(|sh| sh.comp.chroma.lock_ok().keep_420)
 }
 
 /// Sets [`keep_420`], saying a change in the log.
 pub(super) fn set_keep_420(sh: &Shared, on: bool) {
-    let mut run = sh.chroma.lock_ok();
+    let mut run = sh.comp.chroma.lock_ok();
     if run.keep_420 != on {
         run.keep_420 = on;
         drop(run);
@@ -181,7 +175,7 @@ pub(super) fn set_keep_420(sh: &Shared, on: bool) {
 /// Notes the program output's layout as sent (for the state), and says a change in the
 /// log.
 pub(super) fn note_sent(sh: &Shared, sent: Sampling) {
-    let mut run = sh.chroma.lock_ok();
+    let mut run = sh.comp.chroma.lock_ok();
     if run.sent != sent {
         run.sent = sent;
         drop(run);

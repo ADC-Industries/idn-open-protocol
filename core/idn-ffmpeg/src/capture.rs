@@ -285,6 +285,100 @@ fn machine_codecs(
     }
 }
 
+/// The longest a picture is taken to have waited between its capture and its arrival
+/// here: a timestamp further back, or ahead, is on some other clock.
+const MAX_AGE_NS: i64 = 500_000_000;
+
+/// How long before `now` (ns) a picture timestamped `pts` (ns, on the clock `now` is
+/// read from) was captured, when that is a plausible age: 0 to 500 ms.
+pub(crate) fn plausible_age(pts: i64, now: i64) -> Option<i64> {
+    let age = now.checked_sub(pts)?;
+    (0..=MAX_AGE_NS).contains(&age).then_some(age)
+}
+
+/// The clock a capture device's timestamps were found on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PtsClock {
+    /// This machine's monotonic clock ([`idn_open_protocol::ptp::mono_ns`]): V4L2's kernel
+    /// timestamps (CLOCK_MONOTONIC, as FFmpeg passes them on by default), FFmpeg's own
+    /// relative clock where a device stamps with it.
+    Monotonic,
+    /// The system's clock (ns since 1970): FFmpeg's wall clock, where a device stamps
+    /// with it (x11grab, as FFmpeg's versions do).
+    Wall,
+}
+
+/// The moment of capture (monotonic ns) of a device's picture whose timestamp is
+/// `pts_ns` (ns, on a clock FFmpeg doesn't name), its packet having come at `arrived`
+/// (monotonic ns, before decoding) while the system's clock said `wall` (ns since 1970):
+/// the timestamp's age on whichever of the two clocks it is a plausible age on
+/// ([`plausible_age`]), taken back from the arrival; else the arrival itself (a device
+/// counting from its own start, DirectShow's graph clock, no timestamp at all). With the
+/// clock it was found on.
+pub(crate) fn capture_moment(
+    pts_ns: Option<i64>,
+    arrived: i64,
+    wall: i64,
+) -> (i64, Option<PtsClock>) {
+    if let Some(pts) = pts_ns {
+        if let Some(age) = plausible_age(pts, arrived) {
+            return (arrived - age, Some(PtsClock::Monotonic));
+        }
+        if let Some(age) = plausible_age(pts, wall) {
+            return (arrived - age, Some(PtsClock::Wall));
+        }
+    }
+    (arrived, None)
+}
+
+/// A timestamp of `pts` stream ticks of `time_base` (seconds a tick) in ns, if it fits.
+fn pts_ns(pts: i64, time_base: (i32, i32)) -> Option<i64> {
+    let (num, den) = time_base;
+    if num <= 0 || den <= 0 {
+        return None;
+    }
+    i64::try_from(pts as i128 * num as i128 * 1_000_000_000 / den as i128).ok()
+}
+
+/// The system's clock now, ns since 1970.
+fn wall_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i64)
+}
+
+/// A device capture's frame timestamps: the moment each picture was captured
+/// ([`capture_moment`]), never before the previous picture's. Says in the log which
+/// clock the device's timestamps were found on, the first time each way is taken.
+#[derive(Default)]
+struct DeviceStamps {
+    last: i64,
+    /// The ways taken so far (monotonic, wall clock, arrival), not to say again.
+    said: [bool; 3],
+}
+
+impl DeviceStamps {
+    /// The timestamp of a picture timestamped `pts_ns` that came at (`arrived`, `wall`).
+    fn stamp(&mut self, pts_ns: Option<i64>, arrived: i64, wall: i64) -> i64 {
+        let (moment, clock) = capture_moment(pts_ns, arrived, wall);
+        let (i, how) = match clock {
+            Some(PtsClock::Monotonic) => (0, "on the monotonic clock: stamped when captured"),
+            Some(PtsClock::Wall) => (1, "on the system's clock: stamped when captured"),
+            None => (
+                2,
+                "on no clock known here: stamped when the picture came, before decoding",
+            ),
+        };
+        if !self.said[i] {
+            self.said[i] = true;
+            idn_open_protocol::log::log(&format!("capture: the device's timestamps {how}"));
+        }
+        let t = idn_open_protocol::api::timestamp_at(moment).max(self.last);
+        self.last = t;
+        t
+    }
+}
+
 /// A running capture; stops when dropped.
 pub struct Capture {
     out: Arc<Output>,
@@ -338,6 +432,7 @@ impl Capture {
         let mut dec = FileDecoder::open_live(&demux.streams[v])?;
         // (Packets name FFmpeg's stream number, not the place in `streams`.)
         let v_idx = demux.streams[v].index;
+        let time_base = demux.streams[v].time_base;
         machine_codecs(&mut out, ff, cfg.encoding, cfg.format);
         out.frame_rate = (cfg.fps.max(1), 1);
         let output = Arc::new(Output::new(publisher, out)?);
@@ -346,6 +441,8 @@ impl Capture {
         let thread = {
             let (output, stop, sent) = (output.clone(), stop.clone(), sent.clone());
             let game = cfg.game;
+            // A screen's pictures are opaque whatever their format says (Windows: BGRA).
+            let screen = matches!(src, Source::Screen(_));
             std::thread::Builder::new()
                 .name("idn-capture".into())
                 .spawn(move || -> io::Result<()> {
@@ -359,6 +456,7 @@ impl Capture {
                     #[cfg(feature = "gpu")]
                     let mut gpu = OnGpu::open(&output);
                     let mut last_ok = Instant::now();
+                    let mut stamps = DeviceStamps::default();
                     while !stop.load(Ordering::Relaxed) {
                         let Some(p) = demux.read()? else {
                             return Err(io::Error::other("the device stopped"));
@@ -366,20 +464,39 @@ impl Capture {
                         if p.stream != v_idx {
                             continue;
                         }
+                        // When the picture came, before it is decoded and converted: its
+                        // stamp is the moment it was captured (its timestamp's age on
+                        // the device's clock), else this (it was the moment it was sent).
+                        let (arrived, wall) = (idn_open_protocol::ptp::mono_ns(), wall_ns());
                         dec.send_or_skip(&p)?;
-                        while let Some((frame, _)) = dec.receive()? {
+                        while let Some((frame, ts)) = dec.receive()? {
+                            let pts = ts.or(p.pts).and_then(|t| pts_ns(t, time_base));
+                            let taken = Some(stamps.stamp(pts, arrived, wall));
                             // A screen's RGB made planar on the GPU while what takes its
                             // pictures takes them there (§E.27).
                             #[cfg(feature = "gpu")]
                             if let Some(g) = gpu.as_mut()
                                 && let Some((data, stride, bgr)) =
-                                    frame.packed_rgb().filter(|_| !frame.has_alpha())
+                                    frame.packed_rgb().filter(|_| screen || !frame.has_alpha())
                             {
                                 let (w, h) = frame.size();
                                 let cpu = || {
-                                    crate::player::to_planar(frame, &mut scaler, &mut scaled, None)
+                                    if screen {
+                                        crate::player::screen_to_planar(
+                                            frame,
+                                            &mut scaler,
+                                            &mut scaled,
+                                        )
+                                    } else {
+                                        crate::player::to_planar(
+                                            frame,
+                                            &mut scaler,
+                                            &mut scaled,
+                                            None,
+                                        )
+                                    }
                                 };
-                                match g.send(&output, data, w, h, stride, bgr, cpu) {
+                                match g.send(&output, data, w, h, stride, bgr, taken, cpu) {
                                     Ok(true) => {
                                         sent.fetch_add(1, Ordering::Relaxed);
                                         last_ok = Instant::now();
@@ -395,8 +512,12 @@ impl Capture {
                                     }
                                 }
                             }
-                            let planar =
-                                crate::player::to_planar(frame, &mut scaler, &mut scaled, None)?;
+                            let mut planar = if screen {
+                                crate::player::screen_to_planar(frame, &mut scaler, &mut scaled)?
+                            } else {
+                                crate::player::to_planar(frame, &mut scaler, &mut scaled, None)?
+                            };
+                            planar.timestamp = taken;
                             let _ = output.send_planes(planar);
                             sent.fetch_add(1, Ordering::Relaxed);
                             last_ok = Instant::now();
@@ -600,7 +721,9 @@ impl Capture {
 /// What takes a Wayland screen's pictures (direct or the screen share's) to `o`: kept
 /// on the capture's GPU where the desktop's buffers import there (DMA-BUF: planar
 /// there, SpeedHQ and the GPU's encoder from there), else made planar from memory. The
-/// device the pictures may stay on, and the sink.
+/// device the pictures may stay on, and the sink. A picture is stamped with the moment
+/// the desktop captured it (the stream's `taken`), a repeat of the last one (a still
+/// screen) with the moment it is sent; never before the picture before.
 #[cfg(target_os = "linux")]
 #[allow(clippy::type_complexity)]
 fn share_sink(
@@ -608,7 +731,7 @@ fn share_sink(
     sent: &Arc<AtomicU64>,
 ) -> (
     Option<crate::wayland::ShareDevice>,
-    Box<dyn FnMut(usize, usize, crate::wayland::Shot) + Send>,
+    Box<dyn FnMut(usize, usize, crate::wayland::Shot, Option<i64>) + Send>,
 ) {
     use crate::wayland;
     let (o, n) = (output.clone(), sent.clone());
@@ -618,7 +741,13 @@ fn share_sink(
     let share_dev = gpu.as_ref().map(|g| g.hand.clone());
     #[cfg(not(feature = "gpu"))]
     let share_dev: Option<wayland::ShareDevice> = None;
-    let sink = move |w: usize, h: usize, shot: wayland::Shot| {
+    let mut last = i64::MIN;
+    let sink = move |w: usize, h: usize, shot: wayland::Shot, taken: Option<i64>| {
+        let t = taken
+            .unwrap_or_else(idn_open_protocol::api::timestamp_now)
+            .max(last);
+        last = t;
+        let taken = Some(t);
         // In memory as the desktop gave it (BGRx mostly, its stride kept): converted as
         // it is, here or on the GPU, with no reordered copy first. (Without `gpu` a shot
         // is only ever in memory: the match is kept for the GPU's arm.)
@@ -628,7 +757,7 @@ fn share_sink(
             #[cfg(feature = "gpu")]
             wayland::Shot::Gpu(pic) => {
                 if let Some(g) = gpu.as_ref() {
-                    g.send_picture(&o, w, h, &pic);
+                    g.send_picture(&o, w, h, &pic, taken);
                 }
                 n.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -650,9 +779,9 @@ fn share_sink(
                     AlphaMode::Opaque,
                     &ColorConfig::default(),
                 );
-                Ok(OnGpu::planar(w, h, planes))
+                Ok(OnGpu::planar(w, h, planes, taken))
             };
-            match g.send(&o, &data, w, h, stride, bgr, cpu) {
+            match g.send(&o, &data, w, h, stride, bgr, taken, cpu) {
                 Ok(true) => {
                     n.fetch_add(1, Ordering::Relaxed);
                     return;
@@ -667,13 +796,16 @@ fn share_sink(
                 }
             }
         }
-        let alpha = idn_open_protocol::color::AlphaMode::Opaque;
-        let frame = if bgr {
-            idn_open_protocol::api::VideoFrame::bgra(w, h, data, alpha)
-        } else {
-            idn_open_protocol::api::VideoFrame::rgba(w, h, data, alpha)
+        let pixels = idn_open_protocol::api::Pixels::Rgba {
+            data,
+            stride,
+            alpha: idn_open_protocol::color::AlphaMode::Opaque,
+            bgr,
         };
-        let _ = o.send(idn_open_protocol::api::VideoFrame { stride, ..frame });
+        let _ = o.send(idn_open_protocol::api::VideoFrame {
+            timestamp: taken,
+            ..idn_open_protocol::api::VideoFrame::new(w, h, pixels)
+        });
         n.fetch_add(1, Ordering::Relaxed);
     };
     (share_dev, Box::new(sink))
@@ -705,8 +837,17 @@ impl OnGpu {
         {
             return None;
         }
-        let hand = idn_open_protocol::gpu::open_device("idn capture", false)?;
-        output.use_gpu(Some(hand.clone()));
+        // A second sink for the same output (the direct stream failed: the screen share
+        // instead) takes the device the first gave it: no second device opened and given
+        // (bug run 2026-12).
+        let hand = match output.gpu() {
+            Some(hand) => hand,
+            None => {
+                let hand = idn_open_protocol::gpu::open_device("idn capture", false)?;
+                output.use_gpu(Some(hand.clone()));
+                hand
+            }
+        };
         Some(OnGpu {
             conv: idn_open_protocol::rgb_gpu::RgbToPlanes::new(&hand),
             hand,
@@ -714,8 +855,9 @@ impl OnGpu {
         })
     }
 
-    /// A picture already planar on this GPU (a Wayland desktop's, DMA-BUF) sent from
-    /// there: its samples read back only while a receiver takes them in memory.
+    /// A picture already planar on this GPU (a Wayland desktop's, DMA-BUF), timestamped
+    /// `taken`, sent from there: its samples read back only while a receiver takes them
+    /// in memory.
     #[cfg(target_os = "linux")]
     fn send_picture(
         &self,
@@ -723,6 +865,7 @@ impl OnGpu {
         w: usize,
         h: usize,
         pic: &idn_open_protocol::gpu::GpuPicture,
+        taken: Option<i64>,
     ) {
         if output.samples_wanted() {
             match pic.read_planes(&self.hand) {
@@ -738,7 +881,7 @@ impl OnGpu {
                         })
                         .collect();
                     let _ = output.send_planes_gpu(
-                        OnGpu::planar(w, h, planes),
+                        OnGpu::planar(w, h, planes, taken),
                         &pic.buffer,
                         &pic.planes,
                     );
@@ -755,14 +898,14 @@ impl OnGpu {
                     data: Vec::new(),
                 })
                 .collect();
-            let _ =
-                output.send_planes_gpu_sizes(OnGpu::planar(w, h, sizes), &pic.buffer, &pic.planes);
+            let f = OnGpu::planar(w, h, sizes, taken);
+            let _ = output.send_planes_gpu_sizes(f, &pic.buffer, &pic.planes);
         }
     }
 
-    /// The picture (`data`, RGB rows `stride` apart, BGRA with `bgr`) sent from the GPU,
-    /// `cpu` making its planes in memory if they are wanted too; false (not sent) while
-    /// nothing takes it on the GPU.
+    /// The picture (`data`, RGB rows `stride` apart, BGRA with `bgr`, its timestamp
+    /// `taken`) sent from the GPU, `cpu` making its planes in memory if they are wanted
+    /// too; false (not sent) while nothing takes it on the GPU.
     #[allow(clippy::too_many_arguments)]
     fn send(
         &mut self,
@@ -772,6 +915,7 @@ impl OnGpu {
         h: usize,
         stride: usize,
         bgr: bool,
+        taken: Option<i64>,
         cpu: impl FnOnce() -> io::Result<idn_open_protocol::api::PlanarFrame>,
     ) -> io::Result<bool> {
         let on = output.wants_gpu_pictures();
@@ -792,7 +936,8 @@ impl OnGpu {
             .convert(data, w, h, stride, bgr, &cfg)
             .map_err(io::Error::other)?;
         if output.samples_wanted() {
-            let f = cpu()?;
+            let mut f = cpu()?;
+            f.timestamp = taken;
             let _ = output.send_planes_gpu(f, &pic.buffer, &pic.planes);
         } else {
             let sizes = pic
@@ -804,23 +949,25 @@ impl OnGpu {
                     data: Vec::new(),
                 })
                 .collect();
-            let _ =
-                output.send_planes_gpu_sizes(OnGpu::planar(w, h, sizes), &pic.buffer, &pic.planes);
+            let f = OnGpu::planar(w, h, sizes, taken);
+            let _ = output.send_planes_gpu_sizes(f, &pic.buffer, &pic.planes);
         }
         Ok(true)
     }
 
+    /// A 4:2:2 picture of `planes`, timestamped `taken` (`None`: when sent).
     fn planar(
         w: usize,
         h: usize,
         planes: Vec<idn_open_protocol::shq::Plane>,
+        taken: Option<i64>,
     ) -> idn_open_protocol::api::PlanarFrame {
         idn_open_protocol::api::PlanarFrame {
             layout: idn_open_protocol::shq::Fourcc::Shq2,
             width: w,
             height: h,
             planes: Arc::new(planes),
-            timestamp: None,
+            timestamp: taken,
             timecode: None,
             audio: None,
             coded: None,
@@ -848,5 +995,63 @@ impl Drop for Capture {
                 idn_open_protocol::log::log("capture: the device didn't let go in 3 s: left");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_age_is_plausible_from_0_to_500_ms() {
+        assert_eq!(plausible_age(1_000, 1_000), Some(0));
+        assert_eq!(plausible_age(0, 40_000_000), Some(40_000_000));
+        assert_eq!(plausible_age(0, 500_000_000), Some(500_000_000));
+        assert_eq!(plausible_age(0, 500_000_001), None, "older: another clock");
+        assert_eq!(plausible_age(1_000, 999), None, "ahead: another clock");
+        assert_eq!(plausible_age(i64::MIN, 1), None, "no overflow");
+    }
+
+    #[test]
+    fn a_devices_timestamps_are_read_on_the_clock_they_fit() {
+        let (arrived, wall) = (3_600_000_000_000, 1_765_000_000_000_000_000);
+        // V4L2: the kernel's monotonic time of capture, 25 ms before it came.
+        assert_eq!(
+            capture_moment(Some(arrived - 25_000_000), arrived, wall),
+            (arrived - 25_000_000, Some(PtsClock::Monotonic))
+        );
+        // FFmpeg's wall clock (x11grab), 3 ms before.
+        assert_eq!(
+            capture_moment(Some(wall - 3_000_000), arrived, wall),
+            (arrived - 3_000_000, Some(PtsClock::Wall))
+        );
+        // Counted from the device's start, or none: when it came.
+        assert_eq!(capture_moment(Some(4_000_000_000), arrived, wall), (arrived, None));
+        assert_eq!(capture_moment(None, arrived, wall), (arrived, None));
+        // A second old on its clock: not believed.
+        assert_eq!(
+            capture_moment(Some(arrived - 1_000_000_000), arrived, wall),
+            (arrived, None)
+        );
+    }
+
+    #[test]
+    fn stream_ticks_become_nanoseconds() {
+        assert_eq!(pts_ns(1_500_000, (1, 1_000_000)), Some(1_500_000_000));
+        assert_eq!(pts_ns(15_000_000, (1, 10_000_000)), Some(1_500_000_000));
+        assert_eq!(pts_ns(3, (1001, 30_000)), Some(100_100_000));
+        assert_eq!(pts_ns(1, (0, 1)), None);
+        assert_eq!(pts_ns(i64::MAX, (1, 1)), None, "too far to fit");
+    }
+
+    #[test]
+    fn device_stamps_never_go_back() {
+        let mut s = DeviceStamps::default();
+        let now = idn_open_protocol::ptp::mono_ns();
+        let a = s.stamp(None, now, wall_ns());
+        // A picture captured before the last one was stamped: kept at the last one's.
+        let b = s.stamp(Some(now - 400_000_000), now, wall_ns());
+        assert!(b >= a);
+        assert!(b <= idn_open_protocol::api::timestamp_now() + 10_000);
     }
 }

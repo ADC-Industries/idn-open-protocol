@@ -33,14 +33,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-pub mod bridges;
 pub mod clock;
 pub mod command;
 pub mod meters;
 pub mod rate;
 pub mod report;
 pub mod routing;
-pub mod session;
 pub mod sites;
 pub mod video;
 
@@ -758,7 +756,7 @@ impl Node {
 
     /// As [`connect`](Node::connect), leaving this program's own state alone: the
     /// connection doesn't become the membership its network ports present the site's
-    /// certificate from ([`crate::web::lan::process_membership`]), and its log and crash
+    /// certificate from ([`crate::access::process_membership`]), and its log and crash
     /// reports aren't handed to the Node. For checks run inside another program
     /// ([`crate::doctor`]): dropping the connection takes nothing from that program.
     pub fn probe(app: &str) -> io::Result<Node> {
@@ -812,7 +810,7 @@ impl Node {
         if !quiet {
             // This program's network ports present the site's certificate from it
             // (§E.10.11).
-            crate::web::lan::use_membership(&enrollment);
+            crate::access::use_membership(&enrollment);
             // This program's log and crash reports, for the Site Manager (§N.16).
             report_diag(&conn);
         }
@@ -952,7 +950,7 @@ impl Node {
     /// A typed failure event for the Site Manager's log (§N.41): an alert (idn-site-manager.md §SM.7.1) that
     /// carries the event's name and fields (`detail`, JSON). The Node puts it on its own
     /// push channel too, and passes it on once a minute at most per event and subject.
-    /// Engines send these through [`web::problems::LogForward`](crate::web::problems::LogForward),
+    /// Engines send these through `idn_web::problems::LogForward`,
     /// rate-limited already.
     pub fn event(
         &self,
@@ -1018,6 +1016,11 @@ pub(crate) fn register_element(
         )),
         Err(err) => {
             conn.regs.lock_ok().remove(&handle);
+            // No answer in time: a slow Node may still register it, a registration no one
+            // holds (its name then refused to a retry). Taken back (bug run 2026-12).
+            if err.kind() == io::ErrorKind::TimedOut {
+                conn.send(Element::new("unregister").with_attr("handle", &handle));
+            }
             Err(err)
         }
     }
@@ -1116,5 +1119,37 @@ mod tests {
         // own readers take its environment lock.
         unsafe { std::env::remove_var("IDN_NODE") };
         assert_eq!(endpoints()[0], system_endpoint());
+    }
+
+    /// A register request the Node doesn't answer in time is taken back: an `unregister`
+    /// for its handle follows it (bug run 2026-12: a ghost registration blocked the name).
+    #[test]
+    fn a_register_not_answered_in_time_is_taken_back() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let conn = Arc::new(Conn {
+            endpoint: "test".into(),
+            app: "test".into(),
+            tx: Mutex::new(Some(tx)),
+            pending: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(1),
+            events: Mutex::new(None),
+            stop: AtomicBool::new(false),
+            up: AtomicBool::new(true),
+            welcome: Mutex::new(None),
+            regs: Mutex::new(BTreeMap::new()),
+            next_handle: AtomicU64::new(1),
+            route_watch: Mutex::new(HashMap::new()),
+        });
+        // Nothing answers: it times out (2 s).
+        let e = register_on(&conn, "audio_rx", "Desk", None).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(conn.regs.lock_ok().is_empty());
+        let sent: Vec<Element> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|m| crate::xml::parse(&m).expect("a message"))
+            .collect();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0].name, "register");
+        assert_eq!(sent[1].name, "unregister");
+        assert_eq!(sent[1].attr("handle"), sent[0].attr("handle"));
     }
 }

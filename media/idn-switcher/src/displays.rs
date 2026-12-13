@@ -74,7 +74,7 @@ const TEND_EVERY: Duration = Duration::from_secs(2);
 /// The longest one call to the display service may take.
 const CALL_WAIT: Duration = Duration::from_secs(3);
 /// The header a change to the display service carries (§D.8.3).
-const DISPLAY_HEADER: &str = "X-IDN-Display";
+const DISPLAY_HEADER: &str = idn_web::guard::DISPLAY.header;
 /// The display service isn't answering: said in each screen's status.
 const NO_SERVICE: &str =
     "the display service isn't running on this machine (the IDN Node runs it: turn on Displays)";
@@ -126,15 +126,9 @@ fn service_url(path: &str) -> String {
 
 /// `GET /api/v1/state` of the display service.
 fn service_state() -> Result<Value, String> {
-    let (code, body) = idn_open_protocol::web::httpc::request(
-        "GET",
-        &service_url("state"),
-        &[],
-        None,
-        false,
-        CALL_WAIT,
-    )
-    .map_err(|_| NO_SERVICE.to_owned())?;
+    let (code, body) =
+        idn_web::httpc::request("GET", &service_url("state"), &[], None, false, CALL_WAIT)
+            .map_err(|_| NO_SERVICE.to_owned())?;
     if code != 200 {
         return Err(format!("the display service answered {code}"));
     }
@@ -147,7 +141,7 @@ fn service_call(cmd: &str, body: &Value) -> Result<(), String> {
         (DISPLAY_HEADER.to_owned(), "1".to_owned()),
         ("Content-Type".to_owned(), "application/json".to_owned()),
     ];
-    let (code, answer) = idn_open_protocol::web::httpc::request(
+    let (code, answer) = idn_web::httpc::request(
         "POST",
         &service_url(cmd),
         &headers,
@@ -323,6 +317,9 @@ fn tend(inner: &Inner) {
                     &json!({"screen": s.service_ref(), "source": s.output}),
                 );
             }
+            // Showing the output once its feed is set: ours (cleared when dropped) even
+            // when its sound setting then fails (bug run 2026-12).
+            let showing = done.is_ok();
             let audio = s.service_audio();
             if done.is_ok()
                 && now.is_none_or(|x| x["settings"]["audio"]["device"] != audio["device"])
@@ -332,11 +329,11 @@ fn tend(inner: &Inner) {
                     &json!({"screen": s.service_ref(), "audio": audio}),
                 );
             }
-            match done {
-                Ok(()) => fed.push(s.clone()),
-                Err(e) => {
-                    failed.insert(s.screen.clone(), e);
-                }
+            if showing {
+                fed.push(s.clone());
+            }
+            if let Err(e) = done {
+                failed.insert(s.screen.clone(), e);
             }
         }
         // Screens no longer wanted: their feed cleared (the service's own idle picture).

@@ -532,7 +532,7 @@ async fn only_link(
 ) -> axum::response::Response {
     match req.uri().path() {
         idn_link::transport::WS_PATH | "/healthz" => next.run(req).await,
-        _ => idn_open_protocol::web::axum::err(
+        _ => idn_web::axum::err(
             axum::http::StatusCode::NOT_FOUND,
             "only /idn/link and /healthz are served here",
         ),

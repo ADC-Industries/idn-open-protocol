@@ -71,7 +71,10 @@ impl Hub {
             }
         };
         rt.spawn(async move {
-            axum::serve(l, router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            axum::serve(
+                l,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
             .await
             .unwrap();
         });
@@ -90,7 +93,7 @@ impl Hub {
     /// An API call: (status, JSON body or null).
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
         let b = body.map(|b| b.to_string().into_bytes());
-        let (st, out) = idn_open_protocol::web::httpc::request(
+        let (st, out) = idn_web::httpc::request(
             method,
             &format!("http://127.0.0.1:{}{path}", self.http),
             &[
@@ -212,9 +215,11 @@ impl Stream {
     fn send(&mut self, v: Value) {
         let ws = &mut self.ws;
         self.rt.block_on(async {
-            ws.send(tokio_tungstenite::tungstenite::Message::Text(v.to_string().into()))
-                .await
-                .unwrap()
+            ws.send(tokio_tungstenite::tungstenite::Message::Text(
+                v.to_string().into(),
+            ))
+            .await
+            .unwrap()
         });
     }
 }
@@ -272,7 +277,10 @@ fn the_stream_delivers_items_in_order_with_acks_and_after_a_reconnect() {
         let (_, v) = hub.call("GET", "/api/events?after=0", None);
         v["events"].as_array().cloned().unwrap_or_default()
     };
-    assert!(events_seen.iter().any(|e| e["event"] == "joined"), "{events_seen:?}");
+    assert!(
+        events_seen.iter().any(|e| e["event"] == "joined"),
+        "{events_seen:?}"
+    );
     assert!(events_seen.iter().any(|e| e["event"] == "online"));
     let last_event = events_seen.last().unwrap()["n"].as_u64().unwrap();
     drop(s);
@@ -285,12 +293,17 @@ fn the_stream_delivers_items_in_order_with_acks_and_after_a_reconnect() {
     );
     assert_eq!(s.next(10)["msg"], "hello");
     let again = s.items(3);
-    let ns: Vec<i64> = again.iter().map(|i| i["payload"]["n"].as_i64().unwrap()).collect();
+    let ns: Vec<i64> = again
+        .iter()
+        .map(|i| i["payload"]["n"].as_i64().unwrap())
+        .collect();
     assert_eq!(ns, vec![2, 3, 4]);
     // One refused: a dead letter, out of the inbox, and an event.
     let refused = again[0]["seq"].as_u64().unwrap();
-    s.send(json!({ "msg": "reject", "seq": refused, "code": "unsupported_version",
-        "reason": "version 2 of scada.silos" }));
+    s.send(
+        json!({ "msg": "reject", "seq": refused, "code": "unsupported_version",
+        "reason": "version 2 of scada.silos" }),
+    );
     let r = s.until(10, |v| v["msg"] == "rejected");
     assert!(r["dead_letter"].as_u64().is_some(), "{r}");
     let ev = s.until(10, |v| v["msg"] == "event" && v["event"] == "dead_letter");
@@ -320,15 +333,27 @@ fn links_wait_for_the_revocations_and_revoked_machines_stay_out() {
     // Joining doesn't wait; linking does.
     n.enrol(&hub.token()).unwrap();
     std::thread::sleep(Duration::from_secs(3));
-    assert!(!n.status().connected, "held until the revocations are applied");
-    assert_eq!(hub.call("GET", "/api/health", None).1["revocations_applied"], false);
+    assert!(
+        !n.status().connected,
+        "held until the revocations are applied"
+    );
+    assert_eq!(
+        hub.call("GET", "/api/health", None).1["revocations_applied"],
+        false
+    );
     let unknown = "ab".repeat(32);
     let v = hub.apply(&[&unknown]);
-    assert_eq!((v["added"].as_u64(), v["already"].as_u64()), (Some(1), Some(0)));
+    assert_eq!(
+        (v["added"].as_u64(), v["already"].as_u64()),
+        (Some(1), Some(0))
+    );
     wait("online once applied", 40, || n.status().connected);
     // Idempotent and add-only.
     let v = hub.apply(&[&unknown]);
-    assert_eq!((v["added"].as_u64(), v["already"].as_u64()), (Some(0), Some(1)));
+    assert_eq!(
+        (v["added"].as_u64(), v["already"].as_u64()),
+        (Some(0), Some(1))
+    );
     let v = hub.apply(&[]);
     assert_eq!(v["added"].as_u64(), Some(0));
     // A long list goes in bulk (one commit, not two per fingerprint): quick, and a second
@@ -337,10 +362,19 @@ fn links_wait_for_the_revocations_and_revoked_machines_stay_out() {
     let refs: Vec<&str> = many.iter().map(String::as_str).collect();
     let began = std::time::Instant::now();
     assert_eq!(hub.apply(&refs)["added"].as_u64(), Some(5000));
-    assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        began.elapsed()
+    );
     assert_eq!(hub.apply(&refs)["already"].as_u64(), Some(5000));
     let (_, list) = hub.call("GET", "/api/revocations", None);
-    assert!(list.as_array().unwrap().iter().any(|r| r["fingerprint"] == unknown.as_str()));
+    assert!(
+        list.as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["fingerprint"] == unknown.as_str())
+    );
     // Not a fingerprint: refused, nothing applied.
     let (st, _) = hub.call(
         "POST",
@@ -429,9 +463,12 @@ fn a_restored_snapshot_recovers_machines_enrolled_after_it() {
 
     // The restore, into a fresh folder, then a start at the same address.
     let restored = d.join("restored");
-    let files =
-        idn_site_manager::link::server::sidecar::restore_snapshot(&snaps.join("one"), &restored, false)
-            .unwrap();
+    let files = idn_site_manager::link::server::sidecar::restore_snapshot(
+        &snaps.join("one"),
+        &restored,
+        false,
+    )
+    .unwrap();
     assert!(files > 1);
     let hub = Hub::start(&restored, http, true, &snaps);
     let (_, events) = hub.call("GET", "/api/events?after=0", None);
@@ -450,15 +487,34 @@ fn a_restored_snapshot_recovers_machines_enrolled_after_it() {
     assert_eq!(hello["events_after"], 0);
     drop(s);
     // b isn't known here; a is, unrevoked: the application applies what it knows.
-    assert!(hub.sm.machines().unwrap().iter().all(|m| m.name != "batch-b"));
+    assert!(
+        hub.sm
+            .machines()
+            .unwrap()
+            .iter()
+            .all(|m| m.name != "batch-b")
+    );
     hub.apply(&[&fp_a]);
     wait("b back", 40, || b.status().connected);
     let m = hub.sm.machines().unwrap();
-    let rb = m.iter().find(|m| m.fingerprint == fp_b).expect("b recovered");
+    let rb = m
+        .iter()
+        .find(|m| m.fingerprint == fp_b)
+        .expect("b recovered");
     assert_eq!(rb.name, "batch-b");
     assert!(!rb.revoked);
+    // a revoked again by the apply, as the Site Manager's own record says (a offline in
+    // its backoff showed nothing either way; bug run 2026-12).
+    assert!(
+        m.iter().any(|m| m.fingerprint == fp_a && m.revoked),
+        "a's revocation applied again"
+    );
     let audit = hub.sm.audit_log(0, 1000).unwrap();
-    assert!(audit.iter().any(|(_, a)| a["action"] == "machine.recovered"));
+    assert!(
+        audit
+            .iter()
+            .any(|(_, a)| a["action"] == "machine.recovered")
+    );
     let (_, events) = hub.call("GET", "/api/events?after=0", None);
     assert!(
         events["events"]
@@ -468,7 +524,10 @@ fn a_restored_snapshot_recovers_machines_enrolled_after_it() {
             .any(|e| e["event"] == "recovered" && e["fingerprint"] == fp_b.as_str())
     );
     std::thread::sleep(Duration::from_secs(2));
-    assert!(!a.status().connected, "revoked after the snapshot, applied again: out");
+    assert!(
+        !a.status().connected,
+        "revoked after the snapshot, applied again: out"
+    );
     a.stop();
     b.stop();
     hub.stop();
@@ -510,7 +569,9 @@ fn a_machine_too_old_or_too_new_stays_linked_and_says_so() {
             .cloned()
             .unwrap_or_default();
         events.iter().filter(|e| e["event"] == "version").count() >= 2
-            && events.iter().any(|e| e["event"] == "online" && e["fingerprint"] == fp_old.as_str())
+            && events
+                .iter()
+                .any(|e| e["event"] == "online" && e["fingerprint"] == fp_old.as_str())
     });
     let v = events
         .iter()
@@ -527,7 +588,11 @@ fn a_machine_too_old_or_too_new_stays_linked_and_says_so() {
     // The stream's hello gives the range.
     let mut s = Stream::connect(hub.http, "window=1");
     let hello = s.next(10);
-    assert_eq!(hello["compat"]["engine"], env!("CARGO_PKG_VERSION"), "{hello}");
+    assert_eq!(
+        hello["compat"]["engine"],
+        env!("CARGO_PKG_VERSION"),
+        "{hello}"
+    );
     drop(s);
     old.stop();
     new.stop();

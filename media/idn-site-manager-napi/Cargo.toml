@@ -3,7 +3,7 @@ name = "idn-site-manager-napi"
 description = "IDN Site Manager inside a Node.js process (napi-rs): spec/extensions/idn-site-manager-napi.md"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.10"
+version.workspace = true
 edition = "2024"
 publish = false
 
@@ -20,7 +20,8 @@ idn-site-manager = { path = "../idn-site-manager" }
 # The link's WebSocket path.
 idn-link = { path = "../../core/idn-link" }
 idn-common = { path = "../../core/idn-common", features = ["tokio"] }
-idn-open-protocol = { path = "../../core/idn-open-protocol", features = ["axum"] }
+idn-open-protocol = { path = "../../core/idn-open-protocol" }
+idn-web = { path = "../../core/idn-web", features = ["axum"] }
 # `valid_public`, the check on a forwarded QUIC address.
 idn-nat = { path = "../../core/idn-nat" }
 # napi-rs 3 (Node-API 8: every Node.js from 16 has it). `async` runs

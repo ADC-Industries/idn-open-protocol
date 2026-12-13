@@ -3,6 +3,10 @@
 use super::requests::Req;
 use super::*;
 
+/// The longest route state a program may report (`ok`, `connecting`, `no_source`,
+/// `no_channel`, idn-routing.md §A.3); a longer one is dropped, as a long `via` is.
+pub(super) const MAX_ROUTE_STATE: usize = 32;
+
 impl NodeCore {
     /// Route changes, from this machine or the Site Manager (`from_site`; idn-routing.md
     /// §A.3, §A.4): kept in `routes.xml`, then told to the programs offering the receivers.
@@ -11,9 +15,20 @@ impl NodeCore {
         if !from_site && self.site_locked() {
             return Err(locked());
         }
-        let changed: Vec<String> = {
-            // On a copy, put in place once saved: a save that failed left the changes
-            // in force while the answer said they failed (bug round F, F6-10).
+        self.put_routes(changes, &[])
+    }
+
+    /// Route changes and receivers' latencies (`None`: the program's own) put in together:
+    /// on a copy of the table, saved once, then in force and told to the programs offering
+    /// the receivers. A save that fails leaves all of them out (a save that failed left
+    /// changes in force while the answer said they failed: bug round F, F6-10; and a
+    /// message's latencies were put in one by one, code review 2026-12).
+    pub(super) fn put_routes(
+        &self,
+        changes: &[RouteChange],
+        latencies: &[(String, Option<u32>)],
+    ) -> io::Result<()> {
+        let (changed, latencies_changed) = {
             let mut held = self.routes.lock_ok();
             let mut t = held.clone();
             let mut changed: Vec<String> = changes
@@ -21,13 +36,18 @@ impl NodeCore {
                 .filter(|c| t.apply(c))
                 .map(|c| c.receiver.clone())
                 .collect();
+            let latencies_changed: Vec<&(String, Option<u32>)> = latencies
+                .iter()
+                .filter(|(receiver, ms)| t.set_latency(receiver, *ms))
+                .collect();
+            changed.extend(latencies_changed.iter().map(|(r, _)| r.clone()));
             changed.sort();
             changed.dedup();
             if !changed.is_empty() {
                 t.save(&self.site_file("routes.xml"))?;
                 *held = t;
             }
-            changed
+            (changed, latencies_changed)
         };
         for c in changes {
             self.log(&match &c.to {
@@ -38,6 +58,12 @@ impl NodeCore {
                     tx_ch + 1
                 ),
                 None => format!("route: {} channel {} cleared", c.receiver, c.ch + 1),
+            });
+        }
+        for (receiver, ms) in latencies_changed {
+            self.log(&match ms {
+                Some(ms) => format!("latency: {receiver} {ms} ms"),
+                None => format!("latency: {receiver} as its program sets it"),
             });
         }
         for name in changed {
@@ -110,19 +136,8 @@ impl NodeCore {
         if receiver.trim().is_empty() {
             return Err(idn_common::err::invalid_input("latency: no receiver"));
         }
-        {
-            let mut t = self.routes.lock_ok();
-            if !t.set_latency(receiver, ms) {
-                return Ok(());
-            }
-            t.save(&self.site_file("routes.xml"))?;
-        }
-        self.log(&match ms {
-            Some(ms) => format!("latency: {receiver} {ms} ms"),
-            None => format!("latency: {receiver} as its program sets it"),
-        });
-        self.push_routes(receiver);
-        Ok(())
+        // (On a copy, as routes: it stayed set in memory when its save failed.)
+        self.put_routes(&[], &[(receiver.to_owned(), ms)])
     }
 
     /// Starts the site's file channel (media files, §N.25) once the machine is enrolled;
@@ -154,9 +169,8 @@ impl NodeCore {
     }
 
     /// (Re)starts the membership from the settings: after a start, or a change of the
-    /// name, server or passphrase. `admin_code` is the authority's one-time code to
-    /// become an administrator.
-    pub(super) fn rebuild_member(&self, admin_code: Option<String>) {
+    /// name, server or passphrase.
+    pub(super) fn rebuild_member(&self) {
         let s = self.settings();
         let mut m = Member::default();
         let site = s.psk.as_ref().and_then(|k| match SiteKey::from_psk(k) {
@@ -186,8 +200,9 @@ impl NodeCore {
             if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| self.slot_key(&dir)) {
                 self.log(&format!("site: {slot}'s folder: {e}"));
             }
-            // (No confirming here: there is no device-side "the code
-            // matches" step; the Site Manager's approval is enough, §N.11.4.)
+            // (Codes aren't confirmed on this machine: the Site Manager's approval is
+            // enough, §N.11.4; the library's step, `Enrollment::start_confirming`, is
+            // left off, so `site_confirm` has nothing to answer here.)
             match Enrollment::start_with_site_key(
                 EnrollmentConfig {
                     discovery_server: server.clone(),
@@ -195,13 +210,10 @@ impl NodeCore {
                     name: s.name.clone(),
                     role: DeviceRole::App,
                     passphrase: None,
-                    admin_code,
                 },
                 site.clone(),
             ) {
                 Ok(e) => {
-                    // Joined by code, the site is trusted only once its code is confirmed
-                    // here (on before its thread starts, F6-8).
                     m.site = e.site_key();
                     m.enrollment = Some(e);
                 }
@@ -233,24 +245,51 @@ impl NodeCore {
     pub(super) fn req_route_state(&self, rq: &Req<'_>) -> Element {
         let (cid, m) = (rq.cid, rq.m);
         let rx = m.attr("receiver").unwrap_or("");
+        // Only channels a route can name, and a state no longer than a real one: each
+        // goes into the status and the report, which any u16 and any length pushed past
+        // a message's size (bug run 2026-12).
+        let n_of = |c: &Element| -> Option<u16> {
+            c.attr("n")?
+                .parse::<u16>()
+                .ok()
+                .filter(|&n| n < idn_open_protocol::node::routing::MAX_CHANNELS)
+        };
         let states: BTreeMap<u16, String> = m
             .children_named("ch")
-            .filter_map(|c| Some((c.attr("n")?.parse().ok()?, c.attr("state")?.to_owned())))
+            .filter_map(|c| {
+                let s = c.attr("state").filter(|s| s.len() <= MAX_ROUTE_STATE)?;
+                Some((n_of(c)?, s.to_owned()))
+            })
             .collect();
         let need = m.attr("need_ms").and_then(|v| v.parse::<u32>().ok());
         // The channels with a signal arriving (§A.15).
         let signal: std::collections::BTreeSet<u16> = m
             .children_named("ch")
             .filter(|c| c.attr("sig") == Some("1"))
-            .filter_map(|c| c.attr("n")?.parse().ok())
+            .filter_map(n_of)
             .collect();
         // The transport each channel's sound comes by (§A.16).
         let via: BTreeMap<u16, String> = m
             .children_named("ch")
             .filter_map(|c| {
                 let v = c.attr("via").filter(|v| !v.is_empty() && v.len() <= 16)?;
-                Some((c.attr("n")?.parse().ok()?, v.to_owned()))
+                Some((n_of(c)?, v.to_owned()))
             })
+            .collect();
+        // Each playing channel's lane lock (`lock`, `lock_ms`, `lock_ppm`, `lock_ended`).
+        let lock: BTreeMap<u16, idn_open_protocol::audio::LaneLock> = m
+            .children_named("ch")
+            .filter_map(|c| {
+                Some((
+                    c.attr("n")?.parse().ok()?,
+                    idn_open_protocol::node::routing::lock_from(c)?,
+                ))
+            })
+            .collect();
+        // And its lane's cost (`cost`).
+        let cost: BTreeMap<u16, idn_open_protocol::audio::LaneCost> = m
+            .children_named("ch")
+            .filter_map(|c| Some((n_of(c)?, idn_open_protocol::node::routing::cost_from(c)?)))
             .collect();
         if let Some(c) = self.clients.lock_ok().get_mut(&cid) {
             for r in c.regs.values_mut() {
@@ -259,6 +298,8 @@ impl NodeCore {
                     r.need_ms = need;
                     r.signal = signal.clone();
                     r.via = via.clone();
+                    r.lock = lock.clone();
+                    r.cost = cost.clone();
                 }
             }
         }

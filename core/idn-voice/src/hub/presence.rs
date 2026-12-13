@@ -32,7 +32,13 @@ impl Hub {
             .collect()
     }
 
-    pub(super) fn broadcast_presence(&self, st: &State) {
+    /// Who is on changed: the presence list goes at the next tick ([`Self::send_presence`]).
+    pub(super) fn presence_changed(st: &mut State) {
+        st.presence_dirty = true;
+    }
+
+    /// The presence list to every signed-in session and the site's broker.
+    pub(super) fn send_presence(&self, st: &State) {
         let p = Self::presence(st);
         let h = Self::handsets_on(st);
         // Signed-in sessions only: a guest (no account) learnt the site's account names
@@ -139,9 +145,10 @@ impl Hub {
             "handsets": Self::handsets_on(&st),
             "frames_dropped": st.frames_dropped,
             "datagrams_dropped": self.datagrams_dropped(),
+            "stream_sound_dropped": self.stream_sounds_dropped(),
             "frame_bytes": self.budget.used(),
             "budget_dropped": self.budget.dropped.load(std::sync::atomic::Ordering::Relaxed),
-            "sos": st.alerts.values().map(handsets::Alert::json).collect::<Vec<_>>(),
+            "sos": st.alerts.values().map(sos::Alert::json).collect::<Vec<_>>(),
         })
     }
 }

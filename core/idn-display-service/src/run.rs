@@ -14,8 +14,11 @@ impl Service {
                 if source.len() > 256 || source.chars().any(char::is_control) {
                     return Err("source: a name (HOST (name)) or address:port".into());
                 }
-                let e = g.saved.entry(name.clone()).or_default();
-                if e.feed != source {
+                let old = g.saved.get(&name).cloned();
+                // (An entry made only for a change: the same value again added an empty
+                // one for a screen that had none; bug run 2026-12.)
+                if old.as_ref().map_or("", |o| o.feed.as_str()) != source {
+                    let e = g.saved.entry(name.clone()).or_default();
                     e.feed = source.clone();
                     e.feed_by = if by.is_empty() {
                         "local".into()
@@ -23,9 +26,12 @@ impl Service {
                         by.to_owned()
                     };
                     e.feed_at = idn_common::epoch::secs();
-                    self.save(&g);
+                    self.save_or_undo(&mut g, &name, old)?;
                     // A new feed: a screen waiting to be started again starts at once.
                     g.came_up(&name);
+                    // An ended process's status was the old feed's: the new feed's first
+                    // picture is `playing`, not `recovered` (bug run 2026-12).
+                    g.last.remove(&name);
                     g.list_soon();
                     self.bump(&mut g);
                 } else if let Some(r) = g.running.get_mut(&name) {
@@ -47,6 +53,9 @@ impl Service {
                 idle,
             } => {
                 let name = self.resolve(&g, &screen)?;
+                // Its files checked only when the fallback is given: a saved logo gone
+                // since doesn't block a rotation (bug run 2026-12).
+                let new_fallback = fallback.is_some();
                 let mut s = g
                     .saved
                     .get(&name)
@@ -91,7 +100,7 @@ impl Service {
                     s.idle = i;
                 }
                 s.check()?;
-                if !s.fallback.logo.trim().is_empty() {
+                if new_fallback && !s.fallback.logo.trim().is_empty() {
                     let p = self.allowed(&s.fallback.logo)?;
                     if !p.is_file() || !crate::is_picture(&p) {
                         return Err(format!(
@@ -100,16 +109,20 @@ impl Service {
                         ));
                     }
                 }
-                if s.fallback.show == Show::Slideshow || !s.fallback.slideshow.trim().is_empty() {
+                if new_fallback
+                    && (s.fallback.show == Show::Slideshow
+                        || !s.fallback.slideshow.trim().is_empty())
+                {
                     let p = self.allowed(&s.fallback.slideshow)?;
                     if !p.is_dir() {
                         return Err(format!("fallback: slideshow {}: a folder", p.display()));
                     }
                 }
-                let e = g.saved.entry(name.clone()).or_default();
-                if e.settings != s {
-                    e.settings = s.clone();
-                    self.save(&g);
+                let old = g.saved.get(&name).cloned();
+                // (An entry made only for a change, as for the feed.)
+                if old.as_ref().map(|o| o.settings.clone()).unwrap_or_default() != s {
+                    g.saved.entry(name.clone()).or_default().settings = s.clone();
+                    self.save_or_undo(&mut g, &name, old)?;
                     // New settings: a screen waiting to be started again starts at once.
                     g.came_up(&name);
                     g.list_soon();
@@ -149,8 +162,9 @@ impl Service {
             }
             Command::Forget { screen } => {
                 let name = self.resolve(&g, &screen)?;
-                if g.saved.remove(&name).is_some() {
-                    self.save(&g);
+                let old = g.saved.remove(&name);
+                if old.is_some() {
+                    self.save_or_undo(&mut g, &name, old)?;
                     self.bump(&mut g);
                 }
                 Ok(json!({"screen": name}))
@@ -161,10 +175,11 @@ impl Service {
                 if label.chars().count() > 60 || label.chars().any(char::is_control) {
                     return Err("label: at most 60 characters".into());
                 }
-                let e = g.saved.entry(name.clone()).or_default();
-                if e.label != label {
-                    e.label = label.clone();
-                    self.save(&g);
+                let old = g.saved.get(&name).cloned();
+                // (An entry made only for a change, as for the feed.)
+                if old.as_ref().map_or("", |o| o.label.as_str()) != label {
+                    g.saved.entry(name.clone()).or_default().label = label.clone();
+                    self.save_or_undo(&mut g, &name, old)?;
                     self.bump(&mut g);
                 }
                 Ok(json!({"screen": name, "label": label}))
@@ -202,7 +217,17 @@ impl Service {
                 let name = self.resolve(&g, &screen)?;
                 // Its process ended; started again at the next look (its feed and
                 // settings sent to the new one).
-                let was = g.running.remove(&name).is_some();
+                // (Its last status kept, as for a process that ended: a feed lost before is
+                // `recovered` once the new process plays it; bug run 2026-12.)
+                let was = match g.running.remove(&name) {
+                    Some(r) => {
+                        if let Some(st) = r.status {
+                            g.last.insert(name.clone(), st);
+                        }
+                        true
+                    }
+                    None => false,
+                };
                 g.came_up(&name);
                 self.event(&mut g, "restarted", &name, json!({"was_running": was}));
                 self.bump(&mut g);
@@ -212,15 +237,16 @@ impl Service {
                 if g.lan_off == !on {
                     return Ok(json!({"on": on}));
                 }
-                g.lan_off = !on;
                 let body =
                     serde_json::to_vec_pretty(&ServiceFile { lan_off: !on }).unwrap_or_default();
+                // Not saved: not changed, and said (bug run 2026-12: answered OK, and back
+                // as it was after a restart).
                 if let Err(e) = idn_common::fsutil::write(self.dir.join(SERVICE_FILE), body) {
-                    eprintln!(
-                        "idn-display: {}: {e}",
-                        self.dir.join(SERVICE_FILE).display()
-                    );
+                    let e = format!("{}: {e}", self.dir.join(SERVICE_FILE).display());
+                    eprintln!("idn-display: {e}");
+                    return Err(e);
                 }
+                g.lan_off = !on;
                 self.bump(&mut g);
                 Ok(json!({"on": on}))
             }

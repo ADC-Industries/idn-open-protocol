@@ -63,6 +63,15 @@ fn a_site_manager_hosted_in_this_process() {
         to: vec!["cd".into()],
     };
     assert!(site.run("admin", &tpl).unwrap_err().contains("no template"));
+    // A machine named many times is sent the settings once (bug run 2026-12).
+    let apply = SiteCommand::Apply {
+        to: vec!["cd".into(); 5],
+        settings: [("audio.mic".to_owned(), serde_json::json!(true))]
+            .into_iter()
+            .collect(),
+    };
+    let sent = site.run("admin", &apply).expect("answered");
+    assert_eq!(sent["results"].as_array().map(Vec::len), Some(1), "{sent}");
     // Join codes (extensions §E.10.10): a new site takes them; issued to an operator
     // and up, shown once, listed without the code, audited.
     assert_eq!(
@@ -206,7 +215,6 @@ fn events_health_and_callers(site: &Handle) {
         name: "Stage PC".into(),
         role: DeviceRole::App,
         passphrase: None,
-        admin_code: None,
     })
     .unwrap();
     // Waits for an event `pick` takes; the place after it.
@@ -309,7 +317,6 @@ fn events_health_and_callers(site: &Handle) {
         name: "Balcony box".into(),
         role: DeviceRole::App,
         passphrase: None,
-        admin_code: None,
     })
     .unwrap();
     let (asked, at) = wait_for(
@@ -612,12 +619,12 @@ fn events_health_and_callers(site: &Handle) {
     // identity.
     let oauth = idn_common::testing::TempDir::new("idn-sm-host-other-auth");
     let other =
-        idn_open_protocol::trust::Authority::open(idn_open_protocol::trust::AuthorityConfig {
+        idn_authority::Authority::open(idn_authority::AuthorityConfig {
             state_dir: oauth.to_path_buf(),
             passphrase: Some("other".into()),
         })
         .unwrap();
-    let ods = idn_open_protocol::discovery::DiscoveryServer::start(0, Some(other.clone())).unwrap();
+    let ods = other.discovery_server(0).unwrap();
     let xdir = idn_common::testing::TempDir::new("idn-sm-host-other");
     let x =
         idn_open_protocol::trust::Enrollment::start(idn_open_protocol::trust::EnrollmentConfig {
@@ -626,7 +633,6 @@ fn events_health_and_callers(site: &Handle) {
             name: "Media library".into(),
             role: DeviceRole::App,
             passphrase: Some("other".into()),
-            admin_code: None,
         })
         .unwrap();
     idn_common::testing::wait_for("in the other site", Duration::from_secs(10), || {
@@ -656,15 +662,13 @@ fn events_health_and_callers(site: &Handle) {
     let ldir = idn_common::testing::TempDir::new("idn-sm-host-lib");
     std::fs::create_dir_all(ldir.join("Media")).unwrap();
     std::fs::write(ldir.join("Media/Walk in.mp4"), b"walk-in loop").unwrap();
-    let library =
-        idn_open_protocol::library::server::LibraryServer::open(&ldir, "Media library").unwrap();
+    let library = idn_library::server::LibraryServer::open(&ldir, "Media library").unwrap();
     let _serving = library.serve(again.clone()).expect("served");
     let sdir = idn_common::testing::TempDir::new("idn-sm-host-show");
     let show = site
         .join_own_site(&sdir, "Show box", DeviceRole::App)
         .unwrap();
-    let lib = idn_open_protocol::library::Library::find(show, Duration::from_secs(20))
-        .expect("the library found");
+    let lib = idn_library::Library::find(show, Duration::from_secs(20)).expect("the library found");
     assert_eq!(lib.host_name(), "Media library");
     let cat = lib.catalog().unwrap();
     let item = cat
@@ -852,7 +856,7 @@ fn tokens_by_role(site: &Handle) {
                 machine: "any-machine",
                 now: idn_common::epoch::secs(),
             },
-            |_| None,
+            &idn_open_protocol::trust::SiteOptions::default(),
         )
     };
     let got = site
@@ -971,7 +975,7 @@ fn shared_front(site: &Handle) {
         ]
         .into();
         headers.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
-        let resp = st.serve(idn_open_protocol::web::Request {
+        let resp = st.serve(idn_web::Request {
             method: method.into(),
             path: path.into(),
             query: query.into(),
@@ -1057,7 +1061,7 @@ fn voice_where(site: &Handle) {
             headers.insert("authorization".to_owned(), format!("Bearer {b}"));
         }
         headers.insert("host".to_owned(), "10.0.0.5:29202".to_owned());
-        let resp = st.serve(idn_open_protocol::web::Request {
+        let resp = st.serve(idn_web::Request {
             method: "GET".into(),
             path: "/api/v1/voice".into(),
             query: "".into(),
@@ -1278,7 +1282,7 @@ fn where_voice_is_and_engine_tokens_on_the_link_side() {
 
 /// A TLS connection to the API on `port` (its self-signed certificate taken).
 fn tls(port: u16) -> rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream> {
-    let cfg = Arc::new(idn_open_protocol::web::httpc::client_config(true).unwrap());
+    let cfg = Arc::new(idn_web::httpc::client_config(true).unwrap());
     let conn = rustls::ClientConnection::new(cfg, "localhost".try_into().unwrap()).unwrap();
     let s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1785,7 +1789,7 @@ fn lan_api(
         ("x-idn-node".to_owned(), "1".to_owned()),
     ]
     .into();
-    let resp = st.serve(idn_open_protocol::web::Request {
+    let resp = st.serve(idn_web::Request {
         method: method.into(),
         path: path.into(),
         query: query.into(),
@@ -1924,7 +1928,8 @@ fn one_operation_on_both_apis() {
 /// next start (bug run 2026-12-08-2a-2).
 #[test]
 fn a_site_a_node_made_takes_join_codes() {
-    use idn_open_protocol::trust::{AuthorityConfig, JoinMode};
+    use idn_open_protocol::trust::JoinMode;
+    use idn_authority::AuthorityConfig;
     let dir = idn_common::testing::TempDir::new("idn-sm-node-made");
     drop(
         Authority::open(AuthorityConfig {
@@ -1942,4 +1947,204 @@ fn a_site_a_node_made_takes_join_codes() {
     drop(a);
     let a = open_authority(&dir, None, false, None, &settings, &|_| {}).unwrap();
     assert_eq!(a.join_mode(), JoinMode::Approval);
+}
+
+/// An item sent down that its machine refuses (or never takes) doesn't hold up the
+/// machine's queue for ever (code review 2026-12): it leaves the queue as a dead letter
+/// (`down`), the next goes on, and sent again from there it goes down again. One waiting
+/// is listed and dropped through the API.
+#[test]
+fn a_refused_item_sent_down_leaves_its_queue() {
+    use idn_link::wire::{Item, OP_MESSAGE};
+    let (_dir, site) = with_link("idn-sm-link-down-dead");
+    let link = site.link().unwrap();
+    let at = site.link_http().expect("its HTTP port");
+    let key = "test-key-0123456789abcdef0123456789";
+    let mk = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+    let (_, dev) = site
+        .authority()
+        .enrol_approved(&mk.spki(), "press", "app")
+        .unwrap();
+    let fp = dev.fingerprint.clone();
+    link.record_at_link(
+        &fp,
+        &serde_json::json!({ "name": "press", "version": "test" }),
+    )
+    .expect("its record");
+    let first = Item::new(OP_MESSAGE, "plant.recipe", b"one".to_vec());
+    let second = Item::new(OP_MESSAGE, "plant.recipe", b"two".to_vec());
+    link.send_down(&fp, &first).unwrap();
+    link.send_down(&fp, &second).unwrap();
+    // The machine refused the first: out of the queue, a dead letter; the second next.
+    let (k, it) = link.next_down(&fp).unwrap().expect("waiting");
+    assert_eq!(it.id, first.id);
+    let n = link
+        .down_to_dead(&fp, &k, &it, "error", "not taken: bad")
+        .unwrap()
+        .expect("a dead letter");
+    assert_eq!(link.waiting_down(&fp), 1);
+    assert_eq!(link.next_down(&fp).unwrap().unwrap().1.id, second.id);
+    let d = link.dead_letter(n).unwrap().expect("kept");
+    assert_eq!(d["down"], true, "{d}");
+    assert_eq!(d["code"], "error", "{d}");
+    // Gone from the queue already: no second dead letter.
+    assert_eq!(
+        link.down_to_dead(&fp, &k, &it, "error", "again").unwrap(),
+        None
+    );
+    // Sent again: down to the machine again, behind the second.
+    assert!(link.retry_dead(n, "test").unwrap());
+    assert_eq!(link.waiting_down(&fp), 2);
+    // Listed and dropped on the API.
+    let (st, list) = link_http(at, "GET", &format!("/api/machines/{fp}/to"), Some(key), "");
+    assert_eq!(st, 200, "{list}");
+    assert_eq!(list.as_array().map(Vec::len), Some(2), "{list}");
+    assert_eq!(list[0]["id"], second.id_hex(), "{list}");
+    let drop = format!("/api/machines/{fp}/to/{}", second.id_hex());
+    assert_eq!(link_http(at, "DELETE", &drop, Some(key), "").0, 204);
+    assert_eq!(link_http(at, "DELETE", &drop, Some(key), "").0, 404);
+    assert_eq!(link.waiting_down(&fp), 1);
+    site.stop();
+}
+
+/// A request with no key or token is answered 401 before its body is looked at, whatever
+/// the body (code review 2026-12: a bad body was answered 400, 415 or 422 first).
+#[test]
+fn no_key_is_401_before_the_body() {
+    let (_dir, site) = with_link("idn-sm-link-401-first");
+    let at = site.link_http().expect("its HTTP port");
+    for (method, path) in [
+        ("POST", "/api/machines/ab/command"),
+        ("POST", "/api/machines/ab/to"),
+        ("POST", "/api/tokens"),
+        ("PUT", "/api/site"),
+        ("POST", "/api/machines/ab/restart"),
+        ("PUT", "/api/modules/machine:ab/x"),
+        ("POST", "/api/dead-letters"),
+    ] {
+        let (status, _) = link_http(at, method, path, None, "not json");
+        assert_eq!(status, 401, "{method} {path}");
+    }
+    site.stop();
+}
+
+/// The site password given at the start withdraws the administrator's tokens when it
+/// changed, and only then: the same one at each start withdraws nothing (bug run 2026-12).
+#[test]
+fn a_changed_start_password_withdraws_the_admins_tokens() {
+    use idn_open_protocol::trust::{OptionScope, token};
+    let dir = idn_common::testing::TempDir::new("idn-sm-host-start-password");
+    let a = Authority::open(AuthorityConfig {
+        state_dir: dir.join("authority"),
+        passphrase: Some("start-password".into()),
+    })
+    .unwrap();
+    let cfg = |password: &str| Config {
+        dir: dir.to_path_buf(),
+        passphrase: None,
+        discovery_port: 0,
+        api_port: None,
+        announce: false,
+        open_new_site: None,
+        password: Some(password.into()),
+        restored: false,
+        host: None,
+        voice: false,
+        link: None,
+    };
+    let admin_nb = || token::not_before(&a.options(), "", crate::users::ADMIN);
+    let clear = || {
+        a.unset_option(
+            &OptionScope::Site,
+            &token::not_before_key(crate::users::ADMIN),
+        )
+        .unwrap();
+    };
+    let say = |_: String| {};
+    let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+    start_settings(&cfg("first-password"), &a, &store, &say);
+    assert!(admin_nb().is_some(), "the first password set");
+    clear();
+    start_settings(&cfg("first-password"), &a, &store, &say);
+    assert_eq!(admin_nb(), None, "the same password again: nothing withdrawn");
+    start_settings(&cfg("second-password"), &a, &store, &say);
+    assert!(admin_nb().is_some(), "a new password: the old tokens withdrawn");
+    let hash = crate::site_password_hash(&dir).expect("set");
+    assert!(idn_web::verify_password(&hash, "second-password"));
+}
+
+/// The site password reset while the Site Manager is stopped (the `admin-password`
+/// command's own call, `crate::set_password`) withdraws the administrator's tokens at the
+/// next start: one issued before is refused, one issued after holds; the start after
+/// withdraws nothing more; the first start, nothing remembered yet, nothing; a change the
+/// one way, not again at the next start (bug run 2026-12).
+#[test]
+fn a_password_reset_while_stopped_withdraws_the_admins_tokens_at_the_start() {
+    use crate::typed::TokenAud;
+    use idn_open_protocol::trust::token;
+    let dir = idn_common::testing::TempDir::new("idn-sm-host-reset-password");
+    std::fs::create_dir_all(dir.path()).unwrap();
+    let cfg = || Config {
+        dir: dir.to_path_buf(),
+        passphrase: None,
+        discovery_port: idn_common::testing::test_port(),
+        api_port: None,
+        announce: false,
+        open_new_site: None,
+        password: None,
+        restored: false,
+        host: None,
+        voice: false,
+        link: None,
+    };
+    let aud = TokenAud {
+        engine: crate::tokens::VOICE_APP.into(),
+        machine: None,
+    };
+    let admin = crate::users::ADMIN;
+    let users = crate::users::Users::new(&dir);
+    let issue = |site: &Handle| {
+        site.issue_token(admin, &aud, "control", Some(Duration::from_secs(600)))
+            .unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let ok = |site: &Handle, tok: &str| {
+        crate::voice::voice_token_ok(site.authority(), &users, tok)
+    };
+    let nb = |site: &Handle| token::not_before(&site.authority().options(), "", admin);
+    // A password set before the first start: nothing remembered yet, nothing withdrawn.
+    crate::set_password(&dir, "first-password").unwrap();
+    let site = start(cfg(), |_| {}).expect("it starts");
+    assert_eq!(nb(&site), None, "the first start: nothing withdrawn");
+    let before = issue(&site);
+    assert!(ok(&site, &before));
+    site.stop();
+    // Reset as the command does, while stopped; then started.
+    crate::set_password(&dir, "second-password").unwrap();
+    let site = start(cfg(), |_| {}).expect("it starts again");
+    let withdrawn = nb(&site).expect("withdrawn at the start");
+    assert!(!ok(&site, &before), "a token from before the reset is refused");
+    // (Tokens of the withdrawal's own second are stopped too.)
+    while idn_common::epoch::secs() < withdrawn {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let after = issue(&site);
+    assert!(ok(&site, &after), "one issued after holds");
+    site.stop();
+    // Started again, nothing changed: nothing more withdrawn.
+    let site = start(cfg(), |_| {}).expect("and again");
+    assert_eq!(nb(&site), Some(withdrawn), "not withdrawn again");
+    assert!(ok(&site, &after));
+    // Changed the one way: withdrawn there, not a second time at the next start.
+    site.set_password("third-password").unwrap();
+    let changed = nb(&site).expect("withdrawn by the change");
+    site.stop();
+    while idn_common::epoch::secs() <= changed {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let site = start(cfg(), |_| {}).expect("and once more");
+    assert_eq!(nb(&site), Some(changed), "not withdrawn a second time");
+    site.stop();
 }

@@ -20,7 +20,7 @@ use idn_common::sync::LockOk as _;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// A file larger than this stays in the folder only (logged): a row is read whole. Such a
 /// file is never removed or written over from the database, and a copy of it from when it
@@ -86,14 +86,17 @@ fn rel_ok(rel: &str) -> bool {
         })
 }
 
-/// The folder's files kept here, by their `/`-separated path under it.
+/// The folder's files kept here, by their `/`-separated path under it. The folder itself
+/// missing (moved aside, its volume gone) is an error, not an empty folder: a sync would
+/// take every file out of the database (bug run 2026-12).
 fn walk(dir: &Path) -> io::Result<HashMap<String, (PathBuf, std::fs::Metadata)>> {
     let mut out = HashMap::new();
     let mut stack = vec![(dir.to_path_buf(), String::new())];
     while let Some((d, prefix)) = stack.pop() {
         let rd = match std::fs::read_dir(&d) {
             Ok(rd) => rd,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            // A folder inside it gone since it was listed: the next sync sees it gone.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !prefix.is_empty() => continue,
             Err(e) => return Err(e),
         };
         for e in rd {
@@ -151,10 +154,19 @@ fn mode_of(_: &std::fs::Metadata) -> i32 {
     0o644
 }
 
+/// A file modified less than this before it was read may be written again within the same
+/// file-time tick at the same size: its time isn't trusted, and the next sync reads it
+/// again (bug run 2026-12: such a second write never reached the database).
+const RACY: Duration = Duration::from_secs(2);
+
 fn seen_of(m: &std::fs::Metadata, sha: Vec<u8>) -> FileSeen {
     FileSeen {
         len: m.len(),
-        modified: m.modified().ok(),
+        // (A time in the future is not trusted either.)
+        modified: m
+            .modified()
+            .ok()
+            .filter(|t| t.elapsed().is_ok_and(|age| age >= RACY)),
         sha,
     }
 }
@@ -429,5 +441,33 @@ mod tests {
             names,
             ["authority/ca.key", "authority/reports/x.txt", "settings.json"]
         );
+    }
+
+    /// A state folder that is gone is not an empty one: a sync then removed every file
+    /// from the database (bug run 2026-12).
+    #[test]
+    fn a_missing_folder_is_not_an_empty_one() {
+        let d = idn_common::testing::TempDir::new("kv-files-gone");
+        std::fs::create_dir_all(d.path()).unwrap();
+        let e = walk(&d.join("moved-aside")).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(walk(d.path()).unwrap().is_empty(), "an empty one is");
+    }
+
+    /// A file written just now isn't taken as unchanged by its size and time at the next
+    /// sync: a second write in the same file-time tick has both the same (bug run 2026-12).
+    #[test]
+    fn a_file_just_written_is_read_again_at_the_next_sync() {
+        let d = idn_common::testing::TempDir::new("kv-files-racy");
+        std::fs::create_dir_all(d.path()).unwrap();
+        let path = d.join("counter");
+        std::fs::write(&path, b"41").unwrap();
+        let seen = seen_of(&std::fs::metadata(&path).unwrap(), sha256(b"41"));
+        assert!(seen.modified.is_none(), "its time not trusted yet");
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+        drop(f);
+        let seen = seen_of(&std::fs::metadata(&path).unwrap(), sha256(b"41"));
+        assert!(seen.modified.is_some(), "an older file's time is");
     }
 }

@@ -6,8 +6,8 @@
 
 use crate::common::{device, wait_connected};
 use idn_common::testing::TempDir;
-use idn_open_protocol::discovery::DiscoveryServer;
-use idn_open_protocol::trust::{Authority, AuthorityConfig, install_issued, pki::KeyFile};
+use idn_open_protocol::trust::{install_issued, pki::KeyFile};
+use idn_authority::{Authority, AuthorityConfig};
 
 #[test]
 fn a_machine_issued_its_own_certificate_is_in_its_new_site_at_once() {
@@ -67,7 +67,7 @@ fn a_machine_issued_its_own_certificate_is_in_its_new_site_at_once() {
             .any(|d| d.fingerprint == key.fingerprint()),
         "recorded as any device"
     );
-    let ds = DiscoveryServer::start(0, Some(authority.clone())).unwrap();
+    let ds = authority.discovery_server(0).unwrap();
     let e = device(&format!("127.0.0.1:{}", ds.port()), &node, "BOX", None);
     wait_connected(&e);
     assert!(authority.pending().is_empty(), "no join asked");

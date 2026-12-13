@@ -145,7 +145,7 @@ impl Console {
     /// §I.7.1): the flow's channels' levels (the IEM hub's `meters`); nothing (null)
     /// while the desk's `iem_meter_hz` is 0, nor to a bus's token (the flow isn't its),
     /// nor before the first measurement after a pause.
-    pub(super) fn iem_meters_for(&self, who: &idn_open_protocol::web::Who) -> Value {
+    pub(super) fn iem_meters_for(&self, who: &idn_web::Who) -> Value {
         if scoped::limited_to_bus(who) || self.shared.iem_meter_hz.load(Ordering::Relaxed) == 0 {
             return Value::Null;
         }

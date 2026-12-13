@@ -158,7 +158,7 @@ impl Site {
 
     /// What the site's tokens are checked with as the link last said: for a device in the
     /// site by its link alone (no trust connection, e.g. off-site).
-    pub fn link_keys(&self) -> Option<idn_open_protocol::web::SiteKeys> {
+    pub fn link_keys(&self) -> Option<idn_web::SiteKeys> {
         self.link.site_keys()
     }
 
@@ -167,11 +167,7 @@ impl Site {
     pub fn serve_api(
         &self,
         name: &str,
-        handler: Arc<
-            dyn Fn(idn_open_protocol::web::Request) -> idn_open_protocol::web::Response
-                + Send
-                + Sync,
-        >,
+        handler: Arc<dyn Fn(idn_web::Request) -> idn_web::Response + Send + Sync>,
     ) -> io::Result<()> {
         idn_link::http::serve(self.link.streams(), name, handler)
     }
@@ -254,7 +250,6 @@ impl Site {
             name: format!("{} (Display)", self.name),
             role: DeviceRole::Input,
             passphrase: None,
-            admin_code: None,
         }) {
             Ok(e) => *m = Some(e),
             Err(e) => idn_open_protocol::log::log(&format!("site: the slot's certificates: {e}")),
@@ -424,9 +419,8 @@ impl Site {
             name: format!("{} (Display)", self.name),
             role: DeviceRole::Input,
             passphrase: None,
-            admin_code: None,
         })?;
-        idn_open_protocol::web::lan::use_membership(&e);
+        idn_web::lan::use_membership(&e);
         *self.enrollment.lock_ok() = Some(e.clone());
         Ok(e)
     }
@@ -459,16 +453,23 @@ impl Site {
                 while let Some(m) = e.next_node_set(Duration::ZERO) {
                     e.send_to_authority(&self.node_set(&m));
                 }
-                let r = self.report();
-                let x = r.to_xml();
-                let due = st.report_at.is_none_or(|t| {
-                    let since = now.duration_since(t);
-                    (x != st.last_report && since >= REPORT_MIN) || since >= REPORT_EVERY
-                });
-                if due {
-                    e.send_to_authority(&r);
-                    st.last_report = x;
-                    st.report_at = Some(now);
+                // (Built only once [`REPORT_MIN`] has passed: none goes sooner, and it
+                // was built at every turn to be compared; bug run 2026-12.)
+                let may = st
+                    .report_at
+                    .is_none_or(|t| now.duration_since(t) >= REPORT_MIN);
+                if may {
+                    let r = self.report();
+                    let x = steady(&r);
+                    let due = st.report_at.is_none_or(|t| {
+                        let since = now.duration_since(t);
+                        (x != st.last_report && since >= REPORT_MIN) || since >= REPORT_EVERY
+                    });
+                    if due {
+                        e.send_to_authority(&r);
+                        st.last_report = x;
+                        st.report_at = Some(now);
+                    }
                 }
             } else {
                 st.report_at = None;
@@ -702,6 +703,21 @@ fn run(site: std::sync::Weak<Site>) {
     }
 }
 
+/// The report as compared with the last one sent: without what moves with nothing having
+/// happened (its uptime, the health values and when they were read, the display's frame
+/// rate and dropped frames), as the Node and the Site Manager's status leave theirs out.
+/// Those go with the report every [`REPORT_EVERY`], or with a change; compared whole, the
+/// report went every 2 s (bug run 2026-12).
+fn steady(r: &Element) -> String {
+    let mut r = r.clone();
+    r.attrs.retain(|(k, _)| k != "uptime_s");
+    r.children.retain(|c| c.name != "health");
+    for c in r.children.iter_mut().filter(|c| c.name == "display") {
+        c.attrs.retain(|(k, _)| k != "fps" && k != "dropped");
+    }
+    r.to_xml()
+}
+
 /// A trust state for the app: its name (`TrustState::name`, the Node's: an application
 /// may embed both, so one state has one name, idn-node.md §N.11) and the state's own
 /// values.
@@ -791,6 +807,38 @@ mod tests {
         for (s, name) in &all {
             assert_eq!(trust_json(s)["state"], *name);
         }
+    }
+
+    /// Two reports that differ only in their running numbers are the same report; a
+    /// change in anything else isn't (bug run 2026-12: it was sent every 2 s).
+    #[test]
+    fn a_report_changes_only_with_more_than_its_running_numbers() {
+        let report = |up: &str, cpu: &str, fps: &str, state: &str| {
+            Element::new("idn_node_report")
+                .with_attr("uptime_s", up)
+                .with_attr("name", "Lobby left")
+                .with_child(Element::new("service").with_attr("state", state))
+                .with_child(
+                    Element::new("health").with_child(
+                        Element::new("value")
+                            .with_attr("name", "health/cpu/percent")
+                            .with_attr("value", cpu)
+                            .with_attr("time_ms", up),
+                    ),
+                )
+                .with_child(
+                    Element::new("display")
+                        .with_attr("state", "playing")
+                        .with_attr("fps", fps)
+                        .with_attr("dropped", fps),
+                )
+        };
+        let a = report("61", "3", "59.9", "running");
+        assert_ne!(a.to_xml(), report("63", "5", "60", "running").to_xml());
+        assert_eq!(steady(&a), steady(&report("63", "5", "60", "running")));
+        assert_ne!(steady(&a), steady(&report("63", "5", "60", "stopped")));
+        // (Only for comparing: the report sent keeps them.)
+        assert_eq!(a.attr("uptime_s"), Some("61"));
     }
 
     #[test]

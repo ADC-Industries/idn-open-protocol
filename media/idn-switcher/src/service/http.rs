@@ -3,7 +3,7 @@
 //! an embedder may serve it from its own server.
 
 use super::*;
-use idn_open_protocol::web::{Request, Response, Who, audit};
+use idn_web::{Request, Response, Who, audit};
 
 impl Service {
     /// Answers one API request (`GET /api/v1/state`, `POST /api/v1/<command>`,
@@ -26,7 +26,7 @@ impl Service {
     pub fn local_caller(&self, r: &Request) -> Result<Who, Response> {
         match self.tokens.as_ref().and_then(|t| t.who(r)) {
             Some(Ok(w)) => Ok(w),
-            Some(Err(e)) => Err(idn_open_protocol::web::auth::refused(&e)),
+            Some(Err(e)) => Err(idn_web::auth::refused(&e)),
             None => Ok(Who::local(r)),
         }
     }
@@ -36,7 +36,7 @@ impl Service {
     /// (`web::engine`) with the switcher's own pages; a read-only caller's changes refused
     /// (403), every change written in the audit as theirs.
     pub fn handle_as(self: &Arc<Self>, r: Request, who: Who) -> Response {
-        idn_open_protocol::web::engine::handle_as(self, r, who)
+        idn_web::engine::handle_as(self, r, who)
     }
 
     /// A command run for `who`, written in the audit as theirs (HTTP, the push channel;
@@ -56,8 +56,8 @@ impl Service {
     /// One client's push channel on this machine (`web::engine::events_as`): the state
     /// as it changes, typed failure events (§S.37), `meters` ten times a second once
     /// subscribed, the audit, commands answered in order.
-    pub fn events(self: &Arc<Self>, ws: idn_open_protocol::web::WebSocket) {
-        idn_open_protocol::web::engine::events_as(self, ws, Who::host(""));
+    pub fn events(self: &Arc<Self>, ws: idn_web::WebSocket) {
+        idn_web::engine::events_as(self, ws, Who::host(""));
     }
 
     /// The version a client holds: the engine's (the timers' seconds count), the show's and
@@ -67,18 +67,73 @@ impl Service {
             + self.show_version.load(std::sync::atomic::Ordering::Relaxed)
             + *self.streams.version.lock_ok()
     }
+
+    /// A count that moves when the streams' or the media players' state does, looked at
+    /// most every [`OutsideLook::EVERY`] for all the long-poll clients together.
+    fn outside_version(&self) -> u64 {
+        self.outside.version(Instant::now(), || {
+            (self.streams.state(), self.media.state())
+        })
+    }
 }
 
-impl idn_open_protocol::web::engine::Engine for Service {
+/// The streams' and media players' state (`streams.state()`, `media.state()`) as last
+/// looked at, and a count of the changes seen. Neither says when it changes (a
+/// destination's rate, a playing file's position move in `idn-ffmpeg`'s threads), so it
+/// is looked at; but once for every client waiting on the long poll, not once a second
+/// for each.
+#[derive(Default)]
+pub(super) struct OutsideLook {
+    last: Mutex<Option<Look>>,
+}
+
+/// One look: when, what was seen, the count then.
+struct Look {
+    at: Instant,
+    seen: (Value, Value),
+    version: u64,
+}
+
+impl OutsideLook {
+    /// How old a look may be before a client looks again (half the long poll's second,
+    /// so a change is seen within 1.5 s by every client, by at most two looks a second).
+    pub(super) const EVERY: Duration = Duration::from_millis(500);
+
+    /// The count of changes seen, `look` taken again first when the last look is older
+    /// than [`EVERY`](Self::EVERY) at `now`. (Clients asking meanwhile wait for that look,
+    /// then share it.)
+    pub(super) fn version(&self, now: Instant, look: impl FnOnce() -> (Value, Value)) -> u64 {
+        let mut last = self.last.lock_ok();
+        if let Some(l) = last.as_mut() {
+            if now.saturating_duration_since(l.at) >= Self::EVERY {
+                let seen = look();
+                if seen != l.seen {
+                    l.seen = seen;
+                    l.version += 1;
+                }
+                l.at = now;
+            }
+            return l.version;
+        }
+        *last = Some(Look {
+            at: now,
+            seen: look(),
+            version: 0,
+        });
+        0
+    }
+}
+
+impl idn_web::engine::Engine for Service {
     fn change_header(&self) -> &'static str {
-        "X-IDN-Switcher"
+        idn_web::guard::SWITCHER.header
     }
 
     fn audit(&self) -> &audit::Audit {
         &self.audit
     }
 
-    fn http_sequencer(&self) -> &Mutex<idn_open_protocol::web::events::Sequencer> {
+    fn http_sequencer(&self) -> &Mutex<idn_web::events::Sequencer> {
         &self.seq
     }
 
@@ -87,11 +142,11 @@ impl idn_open_protocol::web::engine::Engine for Service {
     }
 
     /// Long poll: answered when the state moves past `after`. Streams and media players
-    /// change without the engine knowing: looked at each second (a playing file's
-    /// position).
+    /// change without the engine knowing (a playing file's position): looked at each
+    /// second, through one look shared by every client ([`OutsideLook`]).
     fn wait_change(&self, after: u64, timeout: Duration) {
         let streams_v = *self.streams.version.lock_ok();
-        let (streams0, media0) = (self.streams.state(), self.media.state());
+        let outside_v = self.outside_version();
         for _ in 0..timeout.as_secs().max(1) {
             let show_v = self.show_version.load(std::sync::atomic::Ordering::Relaxed);
             // (The engine's version moves on the timers' seconds too.)
@@ -102,8 +157,7 @@ impl idn_open_protocol::web::engine::Engine for Service {
                 > after
                 || self.show_version.load(std::sync::atomic::Ordering::Relaxed) != show_v
                 || *self.streams.version.lock_ok() != streams_v
-                || self.streams.state() != streams0
-                || self.media.state() != media0
+                || self.outside_version() != outside_v
             {
                 break;
             }
@@ -124,6 +178,7 @@ impl idn_open_protocol::web::engine::Engine for Service {
         admin_permits(who, cmd)
     }
 
+    /// The commands and their bodies, as a JSON schema (`GET /api/v1/schema`).
     fn schema(&self) -> Value {
         typed::schema()
     }
@@ -137,7 +192,7 @@ impl idn_open_protocol::web::engine::Engine for Service {
         who: &Who,
         cmd: &str,
         body: &Value,
-    ) -> Result<Value, idn_open_protocol::web::engine::Refusal> {
+    ) -> Result<Value, idn_web::engine::Refusal> {
         self.command_as(who, cmd, body).map_err(Into::into)
     }
 
@@ -173,7 +228,6 @@ impl idn_open_protocol::web::engine::Engine for Service {
                     .min(500);
                 Response::json(Value::Array(this.events.newest(n)).to_string())
             }
-            // The sound cards with inputs, for the sound's source.
             // This machine's addresses, to send a stream from (§S.30).
             ("GET", "/api/v1/addresses") => {
                 let a: Vec<Value> =
@@ -184,6 +238,7 @@ impl idn_open_protocol::web::engine::Engine for Service {
                         .collect();
                 Response::json(json!({"addresses": a}).to_string())
             }
+            // The sound cards with inputs, for the sound's source.
             ("GET", "/api/v1/cards") => {
                 #[cfg(feature = "card")]
                 let cards: Vec<Value> = idn_audio::devices()
@@ -243,7 +298,6 @@ impl idn_open_protocol::web::engine::Engine for Service {
             ("GET", "/api/v1/filters_schema") => {
                 Response::json(crate::filter::schema_json().to_string())
             }
-            // The commands and their bodies, as a JSON schema.
             // The font families titles can use.
             ("GET", "/api/v1/fonts") => {
                 Response::json(json!({"fonts": this.sw.font_families()}).to_string())
@@ -289,7 +343,7 @@ impl idn_open_protocol::web::engine::Engine for Service {
                 resp.headers
                     .push(("Cache-Control".into(), "no-store".into()));
                 resp.headers
-                    .push(("X-IDN-Rate".into(), crate::engine::rate().to_string()));
+                    .push(("X-IDN-Rate".into(), this.sw.rate().to_string()));
                 resp
             }
             _ => return None,
@@ -303,7 +357,7 @@ pub(super) use crate::show::ADMIN_COMMANDS;
 /// program and a login with the switcher's own password may; a site token (any scope) may
 /// not.
 pub(super) fn admin_permits(who: &Who, cmd: &str) -> Result<(), String> {
-    use idn_open_protocol::web::Via;
+    use idn_web::Via;
     if !ADMIN_COMMANDS.contains(&cmd) || matches!(who.via, Via::Local | Via::LanPassword) {
         return Ok(());
     }

@@ -66,17 +66,18 @@ impl SiteManager {
                 stream.unwrap_or("none"),
             ));
         }
-        let hello = serde_json::json!({
-            "msg": "hello",
-            "stream": id,
-            "events_after": after,
-            "events_reset": events_reset,
-            "window": window,
-            "version": env!("CARGO_PKG_VERSION"),
+        let hello = serde_json::to_value(Hello {
+            msg: "hello",
+            stream: id.to_string(),
+            events_after: after,
+            events_reset,
+            window,
+            version: env!("CARGO_PKG_VERSION"),
             // The machine versions it works with (§SC.3.5).
-            "compat": self.compat_range(),
-            "revocations_applied": self.revocations_applied(),
-        });
+            compat: self.compat_range(),
+            revocations_applied: self.revocations_applied(),
+        })
+        .unwrap_or_default();
         let handle = Arc::new(PumpHandle {
             sm: self.clone(),
             in_flight: std::sync::Mutex::new(BTreeSet::new()),
@@ -146,12 +147,19 @@ impl EventPump {
     }
 
     /// Waits until something may be due: a new inbox item, a journal event, room in the
-    /// window.
+    /// window. The other items stored meanwhile are taken with it: a burst of N wakes the
+    /// next [`due`](Self::due) once, not N times (code review 2026-12).
     pub async fn changed(&mut self) {
         tokio::select! {
             _ = self.stored.recv() => {}
             _ = self.journal.changed() => {}
             () = self.handle.freed.notified() => {}
+        }
+        loop {
+            match self.stored.try_recv() {
+                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
         }
     }
 }
@@ -216,4 +224,18 @@ pub async fn blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(move || f(&sm))
         .await
         .map_err(io::Error::other)?
+}
+
+/// The first message of every stream (the napi binding's `HelloMessage`, held to its
+/// index.d.ts by `crate::dts`).
+#[derive(serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct Hello {
+    pub msg: &'static str,
+    pub stream: String,
+    pub events_after: u64,
+    pub events_reset: bool,
+    pub window: usize,
+    pub version: &'static str,
+    pub compat: serde_json::Value,
+    pub revocations_applied: bool,
 }

@@ -3,12 +3,11 @@
 //! outside the media folder is refused.
 
 use crate::common;
-use common::free_port;
+use common::{event, free_port, poll, poll_every};
 
 use idn_common::testing::{TempDir, wait_for};
-use idn_open_protocol::discovery::DiscoveryServer;
 use idn_open_protocol::node::Node;
-use idn_open_protocol::trust::{Authority, AuthorityConfig, AuthorityEvent};
+use idn_authority::{Authority, AuthorityConfig, AuthorityEvent};
 use idn_open_protocol::xml::Element;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -34,12 +33,6 @@ impl Drop for Kill {
 
 /// A Node of this test, joined to the site at `server` and approved.
 fn node(tag: &str, server: &str, authority: &Authority) -> (Node, Kill) {
-    node_as(tag, server, authority, false)
-}
-
-/// [`node`], joined as one of the site's administrators (`admin`: with the site's admin
-/// code).
-fn node_as(tag: &str, server: &str, authority: &Authority, admin: bool) -> (Node, Kill) {
     let endpoint = sock(tag);
     let state = TempDir::new(tag);
     let child = Command::new(env!("CARGO_BIN_EXE_idn-node"))
@@ -60,33 +53,30 @@ fn node_as(tag: &str, server: &str, authority: &Authority, admin: bool) -> (Node
         Node::connect_to(&endpoint, tag).is_ok()
     });
     let n = Node::connect_to(&endpoint, tag).unwrap();
-    let mut set = Element::new("set")
+    let set = Element::new("set")
         .with_attr("name", tag)
         .with_attr("server", server);
-    if admin {
-        set = set.with_attr(
-            "admin_code",
-            &authority.admin_code().expect("an admin code"),
-        );
-    }
     n.request(set).unwrap();
     let fp = n.enrollment().fingerprint();
     let end = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(AuthorityEvent::JoinRequested(r)) = authority.recv(Duration::from_millis(200))
-            && r.fingerprint == fp
-        {
-            authority.approve(r.id).unwrap();
-            break;
-        }
-        assert!(Instant::now() < end, "no join request from {tag}");
-    }
+    let req = event(
+        authority,
+        15,
+        &format!("no join request from {tag}"),
+        |e| match e {
+            AuthorityEvent::JoinRequested(r) if r.fingerprint == fp => Some(r),
+            _ => None,
+        },
+    );
+    authority.approve(req.id, None).unwrap();
     // This machine's person confirms the code too (§N.11).
-    // (No confirming on the machine since 2026-11-18, §N.11.4: approved is in.)
-    while n.enrollment().creds().is_none() {
-        assert!(Instant::now() < end, "the Node isn't in the site");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    // (No confirming on the machine since 2026-11-18, §N.11.4: approved is in; 15 s from
+    // the request, both together.)
+    wait_for(
+        "the Node in the site",
+        end.saturating_duration_since(Instant::now()),
+        || n.enrollment().creds().is_some(),
+    );
     (n, kill)
 }
 
@@ -98,28 +88,23 @@ fn a_media_file_goes_to_another_machine_of_the_site() {
         passphrase: None,
     })
     .unwrap();
-    let ds = DiscoveryServer::start(0, Some(authority.clone())).unwrap();
+    let ds = authority.discovery_server(0).unwrap();
     let server = format!("127.0.0.1:{}", ds.port());
     authority.open_pairing(Duration::from_secs(120));
     let (a, _ka) = node("a", &server, &authority);
     let (b, _kb) = node("b", &server, &authority);
     let b_fp = b.enrollment().fingerprint();
     // A sees B as a machine to send to.
-    let end = Instant::now() + Duration::from_secs(20);
-    let media_a = loop {
+    let media_a = poll_every(Duration::from_secs(20), Duration::from_millis(200), || {
         let m = a.request(Element::new("media")).unwrap();
         if m.children_named("machine")
             .any(|x| x.attr("fp") == Some(&b_fp))
         {
-            break m;
+            Ok(m)
+        } else {
+            Err(format!("B not in A's machines: {}", m.to_xml()))
         }
-        assert!(
-            Instant::now() < end,
-            "B not in A's machines: {}",
-            m.to_xml()
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    };
+    });
     let dir_a = PathBuf::from(media_a.attr("dir").unwrap());
     std::fs::create_dir_all(&dir_a).unwrap();
     let body: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
@@ -147,8 +132,7 @@ fn a_media_file_goes_to_another_machine_of_the_site() {
         )
         .unwrap();
     assert_eq!(r.name, "ok", "{}", r.to_xml());
-    let end = Instant::now() + Duration::from_secs(30);
-    let dir_b = loop {
+    let dir_b = poll_every(Duration::from_secs(30), Duration::from_millis(200), || {
         let m = b.request(Element::new("media")).unwrap();
         let done = m
             .children_named("transfer")
@@ -156,7 +140,7 @@ fn a_media_file_goes_to_another_machine_of_the_site() {
         if let Some(t) = done {
             assert_eq!(t.attr("peer"), Some("a"));
             if t.attr("state") == Some("received") {
-                break PathBuf::from(m.attr("dir").unwrap());
+                return Ok(PathBuf::from(m.attr("dir").unwrap()));
             }
             assert!(
                 !t.attr("state").unwrap_or("").starts_with("failed"),
@@ -164,9 +148,8 @@ fn a_media_file_goes_to_another_machine_of_the_site() {
                 m.to_xml()
             );
         }
-        assert!(Instant::now() < end, "not received: {}", m.to_xml());
-        std::thread::sleep(Duration::from_millis(200));
-    };
+        Err(format!("not received: {}", m.to_xml()))
+    });
     assert_eq!(
         std::fs::read(dir_b.join("Welcome video.mp4")).unwrap(),
         body
@@ -200,8 +183,7 @@ fn a_media_file_goes_to_another_machine_of_the_site() {
     assert_eq!(r.name, "ok", "{}", r.to_xml());
     let offer = r.attr("offer").expect("the offer's id").to_owned();
     assert!(offer.starts_with("media-replace:"), "{offer}");
-    let end = Instant::now() + Duration::from_secs(30);
-    loop {
+    poll_every(Duration::from_secs(30), Duration::from_millis(200), || {
         let m = b.request(Element::new("media")).unwrap();
         let t = m
             .children_named("transfer")
@@ -209,16 +191,15 @@ fn a_media_file_goes_to_another_machine_of_the_site() {
             .expect("B's incoming transfer");
         assert_eq!(t.attr("file"), Some("Welcome video.mp4"), "{}", m.to_xml());
         if t.attr("state") == Some("received") {
-            break;
+            return Ok(());
         }
         assert!(
             !t.attr("state").unwrap_or("").starts_with("failed"),
             "{}",
             m.to_xml()
         );
-        assert!(Instant::now() < end, "not received: {}", m.to_xml());
-        std::thread::sleep(Duration::from_millis(200));
-    }
+        Err(format!("not received: {}", m.to_xml()))
+    });
     assert_eq!(std::fs::read(dir_b.join("Welcome video.mp4")).unwrap(), cut);
     assert_eq!(
         std::fs::read(dir_b.join("Welcome video (2).mp4")).unwrap(),
@@ -231,9 +212,9 @@ fn a_media_file_goes_to_another_machine_of_the_site() {
 }
 
 /// Waits for A's outgoing transfer `offer` to be "sent", all `size` bytes done.
+#[track_caller]
 fn wait_sent(a: &Node, offer: &str, size: usize) {
-    let end = Instant::now() + Duration::from_secs(30);
-    loop {
+    poll_every(Duration::from_secs(30), Duration::from_millis(200), || {
         let m = a.request(Element::new("media")).unwrap();
         let t = m
             .children_named("transfer")
@@ -243,16 +224,15 @@ fn wait_sent(a: &Node, offer: &str, size: usize) {
         if state == "sent" {
             assert_eq!(t.attr("done"), Some(size.to_string().as_str()));
             assert_eq!(t.attr("size"), Some(size.to_string().as_str()));
-            return;
+            return Ok(());
         }
         assert!(
             state == "offered",
             "neither offered nor sent: {}",
             m.to_xml()
         );
-        assert!(Instant::now() < end, "never sent: {}", m.to_xml());
-        std::thread::sleep(Duration::from_millis(200));
-    }
+        Err(format!("never sent: {}", m.to_xml()))
+    });
 }
 
 /// The site's media library (§N.26, R.23): A's media folder as the library; a program on
@@ -260,20 +240,18 @@ fn wait_sent(a: &Node, offer: &str, size: usize) {
 /// (byte ranges), and asks for a download.
 #[test]
 fn a_program_uses_the_sites_library() {
-    use idn_open_protocol::library::Library;
+    use idn_library::Library;
     let auth_dir = TempDir::new("lauth");
     let authority = Authority::open(AuthorityConfig {
         state_dir: auth_dir.to_path_buf(),
         passphrase: None,
     })
     .unwrap();
-    let ds = DiscoveryServer::start(0, Some(authority.clone())).unwrap();
+    let ds = authority.discovery_server(0).unwrap();
     let server = format!("127.0.0.1:{}", ds.port());
     authority.open_pairing(Duration::from_secs(120));
     let (a, _ka) = node("la", &server, &authority);
-    // (B's program changes the library's folders and settings too: B is an
-    // administrator's machine.)
-    let (b, _kb) = node_as("lb", &server, &authority, true);
+    let (b, _kb) = node("lb", &server, &authority);
     a.request(Element::new("set").with_attr("data.library", "true"))
         .unwrap();
     let dir = PathBuf::from(
@@ -313,9 +291,7 @@ fn a_program_uses_the_sites_library() {
     let cat = lib.catalog().unwrap();
     assert_eq!(cat.folders, ["Sunday"]);
     // Items have lasting ids (v2), with their paths beside them.
-    let by_path = |c: &idn_open_protocol::library::Catalog, p: &str| {
-        c.items.iter().find(|i| i.path == p).cloned()
-    };
+    let by_path = |c: &idn_library::Catalog, p: &str| c.items.iter().find(|i| i.path == p).cloned();
     let w = by_path(&cat, "Sunday/Welcome.mp4").unwrap();
     assert_eq!(w.id.len(), 16, "{}", w.id);
     assert_eq!((w.kind.as_str(), w.size), ("video", 2_000_000));
@@ -344,7 +320,7 @@ fn a_program_uses_the_sites_library() {
         "127.0.0.1",
         1,
     );
-    let (status, body) = idn_open_protocol::web::httpc::request(
+    let (status, body) = idn_web::httpc::request(
         "GET",
         &url,
         &[("Range".into(), "bytes=1000-1999".into())],
@@ -356,15 +332,8 @@ fn a_program_uses_the_sites_library() {
     assert_eq!(status, 206);
     assert_eq!(body, &video[1000..2000]);
     let bad = url.replace("/lib/", "/lib/0");
-    let (status, _) = idn_open_protocol::web::httpc::request(
-        "GET",
-        &bad,
-        &[],
-        None,
-        false,
-        Duration::from_secs(5),
-    )
-    .unwrap();
+    let (status, _) =
+        idn_web::httpc::request("GET", &bad, &[], None, false, Duration::from_secs(5)).unwrap();
     assert_eq!(status, 404);
     // Not a library item: refused.
     assert!(lib.link("../secret.mp4").is_err());
@@ -396,7 +365,7 @@ fn a_program_uses_the_sites_library() {
             600,
         )
         .unwrap();
-    let (status, _) = idn_open_protocol::web::httpc::request(
+    let (status, _) = idn_web::httpc::request(
         "GET",
         &format!("{base}/lib/item/{}/Welcome.mp4?key={app_key}", w.id),
         &[("Range".into(), "bytes=10-19".into())],
@@ -406,7 +375,7 @@ fn a_program_uses_the_sites_library() {
     )
     .unwrap();
     assert_eq!(status, 404, "no keyed links");
-    library_v2(&lib, &dir, &w, &video, b.enrollment().clone());
+    library_v2(&lib, &dir, &w, &video, b.enrollment().clone(), &authority);
     // The library switched off: gone.
     a.request(Element::new("set").with_attr("data.library", "false"))
         .unwrap();
@@ -419,13 +388,14 @@ fn a_program_uses_the_sites_library() {
 /// and restore, its days, the space; and a show box's cache: pinned items fetched, states,
 /// room made.
 fn library_v2(
-    lib: &idn_open_protocol::library::Library,
+    lib: &idn_library::Library,
     dir: &std::path::Path,
-    w: &idn_open_protocol::library::Item,
+    w: &idn_library::Item,
     video: &[u8],
     member: std::sync::Arc<idn_open_protocol::trust::Enrollment>,
+    authority: &Authority,
 ) {
-    use idn_open_protocol::library::cache::{Cache, ItemState};
+    use idn_library::cache::{Cache, ItemState};
     let start = lib.changes(0, Duration::ZERO).unwrap().1;
     // Renamed and moved on the library's machine: the same id.
     std::fs::create_dir_all(dir.join("Easter")).unwrap();
@@ -491,7 +461,22 @@ fn library_v2(
     lib.marks("mediaapp", "set", &[]).unwrap();
     lib.delete(&uid, "Presenter").unwrap();
     lib.restore(&uid).unwrap();
-    // The trash's days and the space.
+    // The trash's days and the space. The library's folders and settings are the site's
+    // administrators' (a `node` token with `control`): refused without the token, and
+    // with an operator's.
+    use idn_open_protocol::trust::token::Scope;
+    assert!(lib.set_trash_days(14).is_err(), "no token");
+    let token = |engine: &str, scope: Scope| {
+        authority
+            .issue_token("ann", "Ann", engine, "*", scope, 600)
+            .unwrap()
+            .0
+    };
+    lib.set_admin_token(Some(&token("data", Scope::Control)));
+    assert!(lib.set_trash_days(14).is_err(), "not an administrator's");
+    lib.set_admin_token(Some(&token("node", Scope::Read)));
+    assert!(lib.set_trash_days(14).is_err(), "a reader's");
+    lib.set_admin_token(Some(&token("node", Scope::Control)));
     lib.set_trash_days(14).unwrap();
     assert!(lib.set_trash_days(0).is_err());
     let space = lib.space().unwrap();
@@ -524,22 +509,21 @@ fn library_v2(
     // A show box's cache: two items pinned (fetched, checked), a cap that holds one: the
     // pinned stay; unpinned, the oldest goes.
     let lib = std::sync::Arc::new(
-        idn_open_protocol::library::Library::find(member.clone(), Duration::from_secs(30)).unwrap(),
+        idn_library::Library::find(member.clone(), Duration::from_secs(30)).unwrap(),
     );
     let cdir = TempDir::new("showcache");
     let c = Cache::open(&cdir, 10_000_000, lib.clone()).unwrap();
     c.pin(&[w.id.clone(), uid.clone()]);
-    let end = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
+    poll(Duration::from_secs(30), || {
         let s = c.states();
         if matches!(s.get(&w.id), Some(ItemState::Cached(_)))
             && matches!(s.get(&uid), Some(ItemState::Cached(_)))
         {
-            break;
+            Ok(())
+        } else {
+            Err(format!("not cached: {s:?}"))
         }
-        assert!(std::time::Instant::now() < end, "not cached: {s:?}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    });
     assert_eq!(std::fs::read(c.path(&w.id).unwrap()).unwrap(), video);
     // The item rewritten in the library: the cache hears of it through the changes (not a
     // whole catalog) and fetches it again.
@@ -547,19 +531,19 @@ fn library_v2(
     let now_at = lib.item(&w.id).unwrap().path;
     std::fs::write(dir.join(&now_at), &video2).unwrap();
     lib.catalog().unwrap();
-    let end = std::time::Instant::now() + Duration::from_secs(30);
-    while c
-        .path(&w.id)
-        .is_none_or(|p| std::fs::read(p).ok().as_ref() != Some(&video2))
-    {
-        assert!(
-            std::time::Instant::now() < end,
-            "never fetched again: {:?} {:?}",
-            c.state(&w.id),
-            lib.item(&w.id)
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    poll(Duration::from_secs(30), || {
+        if c.path(&w.id)
+            .is_some_and(|p| std::fs::read(p).ok().as_ref() == Some(&video2))
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "never fetched again: {:?} {:?}",
+                c.state(&w.id),
+                lib.item(&w.id)
+            ))
+        }
+    });
     c.set_cap(400_000);
     c.pin(std::slice::from_ref(&uid));
     wait_for("room made", Duration::from_secs(10), || {
@@ -567,6 +551,14 @@ fn library_v2(
     });
     assert!(c.path(&uid).is_some(), "the pinned one stays");
     assert_eq!(c.state("ffffffffffffffff"), ItemState::NotKept);
+    // Wanted, but bigger than the room the pinned one leaves: failed, not fetched and
+    // removed at once (bug run 2026-12).
+    c.want(&w.id);
+    poll(Duration::from_secs(10), || match c.state(&w.id) {
+        ItemState::Failed(e) if e.contains("no room") => Ok(()),
+        s => Err(format!("not said: {s:?}")),
+    });
+    assert!(c.path(&w.id).is_none());
     // Over the program's own channel (one endpoint toward the library's machine;
     // 2026-11-22): an item asked for right after it was added waits (not
     // "missing") and is looked for at once, not at the cache's next look 5 s on; one the
@@ -582,12 +574,8 @@ fn library_v2(
     )
     .unwrap();
     let lib2 = std::sync::Arc::new(
-        idn_open_protocol::library::Library::find_on_via(
-            own,
-            lib.host_fingerprint(),
-            Duration::from_secs(30),
-        )
-        .unwrap(),
+        idn_library::Library::find_on_via(own, lib.host_fingerprint(), Duration::from_secs(30))
+            .unwrap(),
     );
     let cdir2 = TempDir::new("showcache2");
     let c2 = Cache::open(&cdir2, 10_000_000, lib2.clone()).unwrap();
@@ -608,22 +596,19 @@ fn library_v2(
         ItemState::Missing,
         "asked for, not looked for yet"
     );
-    while !matches!(c2.state(&fid), ItemState::Cached(_)) {
-        assert!(
-            asked.elapsed() < Duration::from_secs(4),
-            "not looked for at once: {:?}",
-            c2.state(&fid)
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // (4 s from the ask.)
+    poll(
+        Duration::from_secs(4).saturating_sub(asked.elapsed()),
+        || match c2.state(&fid) {
+            ItemState::Cached(_) => Ok(()),
+            s => Err(format!("not looked for at once: {s:?}")),
+        },
+    );
     c2.want("eeeeeeeeeeeeeeee");
-    let end = std::time::Instant::now() + Duration::from_secs(4);
-    while c2.state("eeeeeeeeeeeeeeee") != ItemState::Missing {
-        assert!(
-            std::time::Instant::now() < end,
-            "{:?}",
-            c2.state("eeeeeeeeeeeeeeee")
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    poll(Duration::from_secs(4), || {
+        match c2.state("eeeeeeeeeeeeeeee") {
+            ItemState::Missing => Ok(()),
+            s => Err(format!("{s:?}")),
+        }
+    });
 }

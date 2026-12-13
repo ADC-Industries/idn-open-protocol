@@ -166,18 +166,10 @@ pub(super) fn load_picture(path: &str) -> Result<Frame, String> {
         planes.next().unwrap_or_default(),
         planes.next().unwrap_or_default(),
     );
-    Ok(Frame {
-        width: p.width,
-        height: p.height,
-        y,
-        cb,
-        cr,
-        // Its alpha, for a layer keyed over the whole picture.
-        a: planes.next(),
-        sampling: crate::frame::Sampling::S422,
-        coefs: None,
-        gpu: None,
-    })
+    let mut f = Frame::from_planes(p.width, p.height, crate::frame::Sampling::S422, y, cb, cr);
+    // Its alpha, for a layer keyed over the whole picture.
+    f.a = planes.next();
+    Ok(f)
 }
 
 /// A picture file for a title (a logo): RGBA from the decoder, drawn with the title's

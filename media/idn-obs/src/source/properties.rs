@@ -12,7 +12,7 @@ pub(super) unsafe extern "C" fn get_defaults(settings: *mut ffi::obs_data_t) {
         ffi::obs_data_set_default_string(settings, S_DECODER.as_ptr(), c"machine".as_ptr());
         ffi::obs_data_set_default_string(settings, S_SHQ.as_ptr(), c"auto".as_ptr());
         ffi::obs_data_set_default_int(settings, crate::S_THREADS.as_ptr(), 0);
-        ffi::obs_data_set_default_bool(settings, S_USE_NODE.as_ptr(), true);
+        crate::net_settings::defaults(settings);
         ffi::obs_data_set_default_string(settings, S_HDR.as_ptr(), c"plugin".as_ptr());
         // A Windows desktop in HDR mode shows SDR content at its "SDR content brightness",
         // 80 nits on the laptops seen so far; a screen capture of it is PQ-coded at that.
@@ -182,28 +182,9 @@ pub(super) unsafe extern "C" fn get_properties(_: *mut c_void) -> *mut ffi::obs_
             1000,
             1,
         );
-        ffi::obs_properties_add_bool(
+        crate::net_settings::add_properties(
             props,
-            S_USE_NODE.as_ptr(),
-            c"Use the IDN Node (this machine's site identity; the fields below apply when off or with no Node running)".as_ptr(),
-        );
-        ffi::obs_properties_add_text(
-            props,
-            S_PASSPHRASE.as_ptr(),
-            c"Site passphrase (encryption, IDN sources)".as_ptr(),
-            ffi::obs_text_type_OBS_TEXT_PASSWORD,
-        );
-        ffi::obs_properties_add_text(
-            props,
-            S_SERVER.as_ptr(),
-            c"Discovery Server (host[:port])".as_ptr(),
-            ffi::obs_text_type_OBS_TEXT_DEFAULT,
-        );
-        ffi::obs_properties_add_text(
-            props,
-            S_TRUST_DIR.as_ptr(),
-            c"Site trust directory (enrols this OBS with the authority)".as_ptr(),
-            ffi::obs_text_type_OBS_TEXT_DEFAULT,
+            c"Site passphrase (encryption, IDN sources)",
         );
         props
     }

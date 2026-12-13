@@ -27,7 +27,7 @@ fn receive(sdp: &Sdp, jitter_ms: u32) -> (Aes67Receiver, Got) {
             jitter_ms,
             block_ms: 2,
         },
-        move |b, ts| {
+        move |b, ts, _| {
             let mut g = g.lock_ok();
             g.0.extend_from_slice(&b.channels[0]);
             g.1.push(ts);
@@ -62,13 +62,7 @@ fn a_stream_sent_here_is_received_here() {
                 ((k * 480 + i) as f32 * 2.0 * std::f32::consts::PI * 1000.0 / 48_000.0).sin() * 0.5
             })
             .collect();
-        tx.push(
-            &AudioBlock {
-                sample_rate: 48_000,
-                channels: vec![tone.clone(), tone],
-            },
-            None,
-        );
+        tx.push(&AudioBlock::new(48_000, vec![tone.clone(), tone]), None);
         let due = start + Duration::from_millis(10 * (k + 1));
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
     }

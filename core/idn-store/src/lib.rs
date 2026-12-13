@@ -460,6 +460,25 @@ impl Store {
         Ok(Store(Arc::new(Kept::Pg(pg::Pg::open(cfg)?))))
     }
 
+    /// The store `b` opened beside the program that owns it, running or not: for that
+    /// program's own command line. Postgres only: one reader and one connection for the
+    /// notes ([`notes`](Self::notes)), neither taking the schema's lock (§ST.5), so the
+    /// program's start and its writes go on as if it weren't there. Reads and the notes;
+    /// every write, the files and the restore mark are refused. The schema must have the
+    /// store's tables already (`NotFound` when it has none yet: the program never started
+    /// on it). A redb store is `Unsupported` (its program holds the file while it runs:
+    /// [`Store::open_redb`] once it is stopped).
+    pub fn open_beside(b: &Backend) -> io::Result<Store> {
+        match b {
+            Backend::Redb(_) => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "store: only a Postgres store is opened beside its program",
+            )),
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(cfg) => Ok(Store(Arc::new(Kept::Pg(pg::Pg::open_beside(cfg)?)))),
+        }
+    }
+
     /// Where it is, for a log line (never a password).
     pub fn describe(&self) -> String {
         match &*self.0 {
@@ -543,11 +562,12 @@ impl Store {
         match &*self.0 {
             Kept::Redb(db) => {
                 let w = db.begin_write().map_err(rb::db_err)?;
+                let made = rb::Made::default();
                 // A panic in `f` is caught to abort the transaction first: redb skips the
                 // abort while unwinding, and the file then needs repairing at the next
                 // start.
                 let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    f(&Write(Read(Inner::RedbWrite(&w))))
+                    f(&Write(Read(Inner::RedbWrite(&w, &made))))
                 }));
                 let out = match out {
                     Ok(out) => out,
@@ -698,11 +718,60 @@ impl Store {
             Kept::Pg(p) => p.clear_restored(),
         }
     }
+
+    /// The notes whose keys start with `prefix` (`""`: every one), in the order of their
+    /// keys. A note is a small text left for the program by its own command line through
+    /// a store opened beside it ([`open_beside`](Self::open_beside)), running or not, and
+    /// taken by the program once acted on ([`take_note`](Self::take_note)): Postgres's
+    /// `meta` rows `note.<key>` (§ST.3), outside the program's tables. None on redb (its
+    /// command line has the folder).
+    pub fn notes(&self, prefix: &str) -> io::Result<Vec<(String, String)>> {
+        self.not_writing()?;
+        match &*self.0 {
+            Kept::Redb(_) => {
+                let _ = prefix;
+                Ok(Vec::new())
+            }
+            #[cfg(feature = "postgres")]
+            Kept::Pg(p) => p.notes(prefix),
+        }
+    }
+
+    /// Sets the note `key` ([`notes`](Self::notes)) to `value`. `Unsupported` on redb.
+    pub fn set_note(&self, key: &str, value: &str) -> io::Result<()> {
+        self.not_writing()?;
+        match &*self.0 {
+            Kept::Redb(_) => {
+                let _ = (key, value);
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "store: notes are kept in Postgres only",
+                ))
+            }
+            #[cfg(feature = "postgres")]
+            Kept::Pg(p) => p.set_note(key, value),
+        }
+    }
+
+    /// Takes the note `key` away if it is still `value` (one set again meanwhile stays,
+    /// for the next look); whether it was. `false` on redb.
+    pub fn take_note(&self, key: &str, value: &str) -> io::Result<bool> {
+        self.not_writing()?;
+        match &*self.0 {
+            Kept::Redb(_) => {
+                let _ = (key, value);
+                Ok(false)
+            }
+            #[cfg(feature = "postgres")]
+            Kept::Pg(p) => p.take_note(key, value),
+        }
+    }
 }
 
 enum Inner<'a> {
     RedbRead(&'a ::redb::ReadTransaction),
-    RedbWrite(&'a ::redb::WriteTransaction),
+    /// With the tables it is known to hold ([`rb::Made`]).
+    RedbWrite(&'a ::redb::WriteTransaction, &'a rb::Made),
     #[cfg(feature = "postgres")]
     Pg(&'a pg::Session),
 }
@@ -759,7 +828,7 @@ impl Read<'_> {
     ) -> io::Result<Option<V::Owned>> {
         match &self.0 {
             Inner::RedbRead(r) => rb::get_r(r, t, k),
-            Inner::RedbWrite(w) => rb::get_w(w, t, k),
+            Inner::RedbWrite(w, made) => rb::get_w(w, made, t, k),
             #[cfg(feature = "postgres")]
             Inner::Pg(s) => s.get(t.name(), K::encode(k))?.map(|b| V::decode(&b)).transpose(),
         }
@@ -779,7 +848,7 @@ impl Read<'_> {
         }
         match &self.0 {
             Inner::RedbRead(r) => rb::page_r(r, t, lo, hi, rev, limit),
-            Inner::RedbWrite(w) => rb::page_w(w, t, lo, hi, rev, limit),
+            Inner::RedbWrite(w, made) => rb::page_w(w, made, t, lo, hi, rev, limit),
             #[cfg(feature = "postgres")]
             Inner::Pg(s) => s
                 .page(t.name(), encoded_bound(lo), encoded_bound(hi), rev, limit)?
@@ -865,7 +934,7 @@ impl Read<'_> {
     pub fn len<K: KeyCodec + ?Sized, V: Codec + ?Sized>(&self, t: Table<K, V>) -> io::Result<u64> {
         match &self.0 {
             Inner::RedbRead(r) => rb::len_r(r, t),
-            Inner::RedbWrite(w) => rb::len_w(w, t),
+            Inner::RedbWrite(w, made) => rb::len_w(w, made, t),
             #[cfg(feature = "postgres")]
             Inner::Pg(s) => s.count(t.name(), Bound::Unbounded, Bound::Unbounded),
         }
@@ -905,7 +974,7 @@ impl Read<'_> {
     pub fn tables(&self) -> io::Result<Vec<String>> {
         match &self.0 {
             Inner::RedbRead(r) => rb::tables_r(r),
-            Inner::RedbWrite(w) => rb::tables_w(w),
+            Inner::RedbWrite(w, _) => rb::tables_w(w),
             #[cfg(feature = "postgres")]
             Inner::Pg(s) => s.tables(),
         }
@@ -921,7 +990,7 @@ impl Write<'_> {
         t: Table<K, V>,
     ) -> io::Result<()> {
         match &self.0.0 {
-            Inner::RedbWrite(w) => rb::create_table(w, t),
+            Inner::RedbWrite(w, _) => rb::create_table(w, t),
             #[cfg(feature = "postgres")]
             Inner::Pg(_) => Ok(()),
             Inner::RedbRead(_) => Err(read_only()),
@@ -936,7 +1005,7 @@ impl Write<'_> {
         v: &V,
     ) -> io::Result<()> {
         match &self.0.0 {
-            Inner::RedbWrite(w) => rb::insert(w, t, k, v),
+            Inner::RedbWrite(w, _) => rb::insert(w, t, k, v),
             #[cfg(feature = "postgres")]
             Inner::Pg(s) => s.insert(t.name(), K::encode(k), V::encode(v)),
             Inner::RedbRead(_) => Err(read_only()),
@@ -950,7 +1019,7 @@ impl Write<'_> {
         k: &K,
     ) -> io::Result<Option<V::Owned>> {
         match &self.0.0 {
-            Inner::RedbWrite(w) => rb::remove(w, t, k),
+            Inner::RedbWrite(w, _) => rb::remove(w, t, k),
             #[cfg(feature = "postgres")]
             Inner::Pg(s) => s.remove(t.name(), K::encode(k))?.map(|b| V::decode(&b)).transpose(),
             Inner::RedbRead(_) => Err(read_only()),
@@ -979,7 +1048,7 @@ impl Write<'_> {
         last: bool,
     ) -> io::Result<Option<Row<K, V>>> {
         match &self.0.0 {
-            Inner::RedbWrite(w) => rb::pop(w, t, last),
+            Inner::RedbWrite(w, _) => rb::pop(w, t, last),
             #[cfg(feature = "postgres")]
             Inner::Pg(s) => s
                 .pop(t.name(), last)?
@@ -1058,7 +1127,7 @@ impl Write<'_> {
             return Ok(0);
         }
         match &self.0.0 {
-            Inner::RedbWrite(w) => rb::remove_keys(w, t, &keys),
+            Inner::RedbWrite(w, _) => rb::remove_keys(w, t, &keys),
             #[cfg(feature = "postgres")]
             Inner::Pg(s) => {
                 s.remove_keys(t.name(), keys.iter().map(|k| K::encode(k.borrow())).collect())
@@ -1071,6 +1140,26 @@ impl Write<'_> {
 /// A change asked of a read transaction (never made by this module's own code).
 fn read_only() -> io::Error {
     idn_common::err::other("store: a change in a read transaction")
+}
+
+/// Copies table `t` as `from` sees it into the write transaction `w` (of another store);
+/// how many rows. An empty table is made all the same. For a small copy made in one
+/// commit ([`snapshot::copy_tables_in_one`]).
+pub fn copy_table_in<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
+    from: &Read<'_>,
+    w: &Write<'_>,
+    t: Table<K, V>,
+) -> io::Result<u64> {
+    let mut rows = 0u64;
+    from.scan(t, .., false, |k, v| {
+        w.insert(t, k.borrow(), v.borrow())?;
+        rows += 1;
+        Ok(true)
+    })?;
+    if rows == 0 {
+        w.create_table(t)?;
+    }
+    Ok(rows)
 }
 
 /// Copies table `t` as `from` sees it into `to`, a commit every `per_commit` rows

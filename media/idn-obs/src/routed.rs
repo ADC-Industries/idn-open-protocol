@@ -249,6 +249,11 @@ fn run(
     );
     let mixer = Mixer::new(RATE, channels, "OBS");
     let lanes: Arc<Mutex<BTreeMap<String, Lane>>> = Arc::default();
+    // Each route's lane lock to the Node, for its status and the Site Manager's.
+    {
+        let lanes = lanes.clone();
+        rx.lanes_from(move |tx| lanes.lock_ok().get(tx).map(Lane::stats));
+    }
     let _router = {
         let (lanes, mixer, latency) = (lanes.clone(), mixer.clone(), latency.clone());
         let cfg = RouterConfig { lossless, ..Default::default() };
@@ -324,8 +329,8 @@ fn run(
                     .map(|(tx, x)| {
                         let st = x.stats();
                         format!(
-                            "{tx}: {} underruns, +{:.0} ms after underruns",
-                            st.underruns, st.margin_ms
+                            "{tx}: {} underruns, +{:.0} ms after underruns, {}",
+                            st.underruns, st.margin_ms, st.lock_state().state()
                         )
                     })
                     .collect();

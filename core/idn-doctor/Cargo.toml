@@ -1,0 +1,33 @@
+[package]
+name = "idn-doctor"
+description = "IDN's setup checker: the checks behind `idn doctor`, the Node's and the Site Manager's"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version.workspace = true
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+# Above the protocol library (until 2026-12-09 a module of it, code review 2026-12 section
+# 5): a media-only program builds without it.
+[dependencies]
+idn-common = { path = "../idn-common" }
+idn-open-protocol = { path = "../idn-open-protocol" }
+idn-web = { path = "../idn-web", optional = true }
+idn-pin = { path = "../idn-pin" }
+quinn = { version = "0.11", default-features = false, features = ["rustls", "ring", "runtime-tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# The Windows checks (a registry read).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry"] }
+
+[features]
+# The off-site checks that ask a Site Manager's API.
+http-client = ["dep:idn-web", "idn-web/http-client"]
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

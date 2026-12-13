@@ -122,6 +122,11 @@ pub fn receiver(
     );
     rx.attach_mixer(mixer);
     let lanes: Arc<Mutex<HashMap<String, Lane>>> = Arc::default();
+    // Each route's lane lock to the Node, for its status and the Site Manager's.
+    {
+        let lanes = lanes.clone();
+        rx.lanes_from(move |tx| lanes.lock_ok().get(tx).map(Lane::stats));
+    }
     let m = mixer.clone();
     // The floor at the start; it grows if a receiver asks for larger packets (the writer
     // then leads by more), and lanes are then held at it.
@@ -154,15 +159,16 @@ pub fn receiver(
                 } else {
                     b.latency_ms.map(|l| l.max(floor_ms))
                 });
-                let at = idn_open_protocol::audio::site_time(
+                let (at, paced) = idn_open_protocol::audio::site_stamp(
                     b.audio.header.timestamp,
                     b.audio.header.metadata.as_deref(),
                 );
-                lane.push_timed(
+                lane.push_timed_paced(
                     b.audio.header.sample_rate,
                     &b.audio.channels,
                     Some(b.map),
                     at,
+                    paced,
                 );
             }
             RouterEvent::Gone(tx) => {
@@ -331,9 +337,12 @@ pub fn spawn(
                 }
                 let Some(now) = clock.now() else {
                     // No clock: the mixer still runs (its lanes don't pile up).
+                    mixer.set_site_paced(false);
                     mixer.fill_planar(&mut planes);
                     continue;
                 };
+                // Its blocks taken at the media clock, site time × rate (§C.4).
+                mixer.set_site_paced(true);
                 if lead(fpp) > lead_now {
                     lead_now = lead(fpp);
                     mixer.set_output_delay(output_delay(lead_now, receivers_latency));

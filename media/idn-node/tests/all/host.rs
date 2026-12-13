@@ -90,6 +90,12 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
         node.panel_port()
     );
     let (mut ws, _) = tungstenite::connect(&ws_url).expect("it upgrades");
+    // Reads that end now and then, so the deadline below is looked at: with none, a
+    // channel that sent no state hung the test instead of failing it (bug run 2026-12).
+    if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_ref() {
+        s.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+    }
     let end = std::time::Instant::now() + Duration::from_secs(5);
     let mut status = None;
     while status.is_none() && std::time::Instant::now() < end {
@@ -144,7 +150,7 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
     // it) against this Node: it connects and follows its status.
     let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let agent =
-        idn_open_protocol::node::session::Agent::start(idn_open_protocol::node::session::Config {
+        idn_node_support::session::Agent::start(idn_node_support::session::Config {
             app: "host-test session".into(),
             endpoint: Some(endpoint.clone()),
             status: {
@@ -277,6 +283,21 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
         .block_on(link.next_command(Duration::from_millis(200)))
         .expect("the host takes the commands");
     assert!(none.is_none(), "no command came");
+    // Two callers at once: each waits its own wait, the other's turn included (the second
+    // waited the first's whole wait, then its own; bug run 2026-12).
+    let at = std::time::Instant::now();
+    let (a, b) = rt.block_on(async {
+        tokio::join!(
+            link.next_command(Duration::from_millis(300)),
+            link.next_command(Duration::from_millis(300))
+        )
+    });
+    assert!(a.unwrap().is_none() && b.unwrap().is_none());
+    assert!(
+        at.elapsed() < Duration::from_millis(550),
+        "{:?}",
+        at.elapsed()
+    );
     linked.stop().expect("the link preset stops");
     assert!(link.status().is_err(), "the link ended with the Node");
 

@@ -177,10 +177,67 @@ pub(crate) fn compile(mix: Option<&Mix>, channels: &[Channel]) -> Compiled {
     Compiled { chans }
 }
 
+/// A new mix on its way to the audio thread with its channels' decoders, so that thread
+/// neither makes nor frees any (bug run 2026-12: a change of the mix's channels made Opus
+/// decoders, and freed them and the mix played, in the audio callback). Offered by the
+/// thread that compiles the mix, taken by [`Engine::take`].
+#[derive(Default)]
+pub(crate) struct Handover {
+    /// The newest mix not taken yet, and its decoders: new ones for the channels the
+    /// engine has none for, with room for the engine's own it moves in.
+    next: Option<(Arc<Compiled>, Vec<(u16, Decoder)>)>,
+    /// The channels the engine has decoders for once it takes `next`.
+    promised: Vec<u16>,
+    /// The channels it has decoders for now (as of the last `next` it took).
+    held: Vec<u16>,
+    /// What the engine let go when it took a mix (the mix it played, the decoders of
+    /// channels gone): freed at the next offer, off the audio thread.
+    spent: Option<(Arc<Compiled>, Vec<(u16, Decoder)>)>,
+}
+
+impl Handover {
+    /// `c` for the engine to take: a decoder made here for each of its channels the
+    /// engine has none for.
+    pub fn offer(&mut self, c: Arc<Compiled>) {
+        // What the engine let go: freed here.
+        drop(self.spent.take());
+        // A mix not taken: its new decoders, never used, serve this one.
+        let mut unused: Vec<Decoder> = match self.next.take() {
+            Some((_, d)) => d.into_iter().map(|(_, d)| d).collect(),
+            None => {
+                self.held = std::mem::take(&mut self.promised);
+                Vec::new()
+            }
+        };
+        let mut decoders = Vec::with_capacity(c.chans.len());
+        let mut promised = Vec::with_capacity(c.chans.len());
+        for &(id, _, _) in &c.chans {
+            if self.held.contains(&id) {
+                promised.push(id);
+                continue;
+            }
+            let d = match unused.pop() {
+                Some(d) => d,
+                None => match Decoder::new() {
+                    Ok(d) => d,
+                    // (Tried again at the next offer.)
+                    Err(_) => continue,
+                },
+            };
+            decoders.push((id, d));
+            promised.push(id);
+        }
+        self.promised = promised;
+        self.next = Some((c, decoders));
+    }
+}
+
 /// The render side: each channel's decoder, the gains as last played (each frame glides
 /// from them to the mix's: no zipper noise), the frame being played out.
 pub(crate) struct Engine {
-    decoders: HashMap<u16, Decoder>,
+    /// By channel: those of the mix played, made and freed off the audio thread
+    /// ([`Handover`]).
+    decoders: Vec<(u16, Decoder)>,
     now: HashMap<u16, (f32, f32)>,
     pub compiled: Arc<Compiled>,
     pub version: u64,
@@ -197,16 +254,13 @@ pub(crate) struct Engine {
     pub level: [(f32, f32); 2],
 }
 
-/// The output meter's ballistics: its peak falls, and its RMS averages, with this time
-/// constant (s), as the desk's meters for the phones.
-pub(super) const OUTPUT_METER_S: f32 = 0.3;
-/// The loudest sample the output meter takes (+60 dB), so a frame's sum stays finite.
-const METER_SAMPLE_MAX: f32 = 1000.0;
+/// The output meter's ballistics, as the desk's meters for the phones.
+pub(super) const OUTPUT_METER_S: f32 = crate::levels::METER_TIME_S;
 
 impl Engine {
     pub fn new() -> Engine {
         Engine {
-            decoders: HashMap::new(),
+            decoders: Vec::new(),
             now: HashMap::new(),
             compiled: Arc::default(),
             version: u64::MAX,
@@ -217,6 +271,30 @@ impl Engine {
             samples: crate::FRAME_SAMPLES,
             level: [(0.0, 0.0); 2],
         }
+    }
+
+    /// The mix offered in `h`, if one is: its decoders taken, the engine's own for the
+    /// channels it keeps moved in (there is room), the rest and the mix played left in `h`
+    /// to be freed. Nothing made or freed here (the audio thread).
+    pub fn take(&mut self, h: &mut Handover) {
+        let Some((c, mut next)) = h.next.take() else {
+            return;
+        };
+        let mut i = 0;
+        while i < self.decoders.len() {
+            let id = self.decoders[i].0;
+            if next.len() < next.capacity()
+                && c.chans.iter().any(|x| x.0 == id)
+                && !next.iter().any(|d| d.0 == id)
+            {
+                next.push(self.decoders.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        let gone = std::mem::replace(&mut self.decoders, next);
+        let played = std::mem::replace(&mut self.compiled, c);
+        h.spent = Some((played, gone));
     }
 
     /// Fills `out` (stereo, interleaved, 48 kHz), taking frames from `next` as needed.
@@ -237,13 +315,9 @@ impl Engine {
 
     /// The next frame into `self.out`.
     fn play(&mut self, pop: Pop) {
-        // Decoders only for the channels in the mix.
+        // Gains only for the channels in the mix (the decoders come with it: `take`).
         // (Looked up in place: nothing allocated on the audio thread.)
         let chans = &self.compiled.chans;
-        if self.decoders.len() > chans.len() {
-            self.decoders
-                .retain(|id, _| chans.iter().any(|c| c.0 == *id));
-        }
         if self.now.len() > chans.len() {
             self.now.retain(|id, _| chans.iter().any(|c| c.0 == *id));
         }
@@ -295,20 +369,10 @@ impl Engine {
         if frames == 0 {
             return;
         }
-        let fall = (-(frames as f32 / crate::RATE as f32) / OUTPUT_METER_S).exp();
+        let fall = crate::levels::meter_fall(frames as f32 / crate::RATE as f32, OUTPUT_METER_S);
         for (side, (peak, ms)) in self.level.iter_mut().enumerate() {
-            let (mut top, mut sum) = (0f32, 0f32);
-            for &v in self.out.iter().skip(side).step_by(2) {
-                // (Not a NaN or infinity, and clamped: the meter stays finite.)
-                if v.is_finite() {
-                    let a = v.abs().min(METER_SAMPLE_MAX);
-                    top = top.max(a);
-                    sum += a * a;
-                }
-            }
-            let mean = (sum / frames as f32).min(METER_SAMPLE_MAX * METER_SAMPLE_MAX);
-            *peak = top.max(*peak * fall);
-            *ms = mean + (*ms - mean) * fall;
+            let samples = self.out.iter().skip(side).step_by(2).copied();
+            crate::levels::measure(peak, ms, samples, fall);
         }
     }
 
@@ -321,15 +385,13 @@ impl Engine {
         out.resize(samples * 2, 0.0);
         let compiled = self.compiled.clone();
         for &(id, tl, tr) in &compiled.chans {
-            let dec = match self.decoders.entry(id) {
-                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
-                std::collections::hash_map::Entry::Vacant(v) => match Decoder::new() {
-                    Ok(d) => v.insert(d),
-                    Err(_) => continue,
-                },
+            // (None when it couldn't be made: made again with the next mix.)
+            let Some((_, dec)) = self.decoders.iter_mut().find(|d| d.0 == id) else {
+                continue;
             };
             let data = f.and_then(|f| f.entries.iter().find(|e| e.0 == id).map(|e| &e.1[..]));
-            let Ok(pcm) = dec.decode(data, samples) else {
+            // (A malformed entry made its error's text here, on the audio thread.)
+            let Some(pcm) = dec.decode_quiet(data, samples) else {
                 continue;
             };
             let n = pcm.len().min(samples);
@@ -348,15 +410,26 @@ impl Engine {
                 self.now.insert(id, (tl, tr));
             }
         }
-        for v in out.iter_mut() {
-            *v = v.clamp(-1.0, 1.0);
-        }
+        // Held under full scale softly, as a Voice handset's speaker mix (code review: hard
+        // clipped, a loud mix distorted harshly, straight into the ear).
+        idn_voice_audio::soft_clip(out);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mix over full scale is bent softly under it, not cut flat (code review); one
+    /// under the knee passes unchanged.
+    #[test]
+    fn a_loud_mix_is_held_under_full_scale_softly() {
+        let mut out = vec![0.5f32, -0.5, 1.5, -1.5, 0.95, -0.95];
+        idn_voice_audio::soft_clip(&mut out);
+        assert_eq!(&out[..2], &[0.5, -0.5]);
+        assert!(out[2..].iter().all(|v| v.abs() < 1.0), "{out:?}");
+        assert!(out[2] > out[4] && out[4] > 0.9, "the order kept: {out:?}");
+    }
 
     /// A NaN or infinity in what plays, or a wild sample, leaves the output meter finite.
     #[test]
@@ -377,6 +450,50 @@ mod tests {
             assert!(peak.is_finite() && ms.is_finite(), "{:?}", e.level);
         }
         assert!((e.level[0].0 - 0.5).abs() < 1e-6, "{:?}", e.level);
+    }
+
+    /// A mix's decoders are made when it is offered and those of channels gone are left
+    /// to be freed there, not on the audio thread (bug run 2026-12); a decoder the engine
+    /// has is kept (its state goes on), and a mix it never took lends its new ones.
+    #[test]
+    fn decoders_are_made_and_freed_off_the_audio_thread() {
+        let mix_of = |ids: &[u16]| {
+            Arc::new(Compiled {
+                chans: ids.iter().map(|&id| (id, 1.0, 1.0)).collect(),
+            })
+        };
+        let ids = |d: &[(u16, Decoder)]| {
+            let mut v: Vec<u16> = d.iter().map(|d| d.0).collect();
+            v.sort_unstable();
+            v
+        };
+        let mut h = Handover::default();
+        let mut e = Engine::new();
+        h.offer(mix_of(&[1, 2]));
+        assert_eq!(ids(&h.next.as_ref().unwrap().1), [1, 2]);
+        e.take(&mut h);
+        assert_eq!(ids(&e.decoders), [1, 2]);
+        assert!(h.next.is_none() && h.spent.is_some());
+        // Channel 1 out, 3 in: one decoder made, for 3; channel 1's left in the hand-over.
+        let first = e.compiled.clone();
+        h.offer(mix_of(&[2, 3]));
+        assert!(h.spent.is_none(), "freed at the offer");
+        assert_eq!(ids(&h.next.as_ref().unwrap().1), [3]);
+        e.take(&mut h);
+        assert_eq!(ids(&e.decoders), [2, 3]);
+        let (played, gone) = h.spent.as_ref().unwrap();
+        assert!(Arc::ptr_eq(played, &first), "the mix played is freed off the thread");
+        assert_eq!(ids(gone), [1]);
+        // Two offers before the engine takes one: the second's new decoders are for what
+        // the engine lacks then (5, not 4).
+        h.offer(mix_of(&[2, 3, 4]));
+        h.offer(mix_of(&[2, 3, 5]));
+        assert_eq!(ids(&h.next.as_ref().unwrap().1), [5]);
+        e.take(&mut h);
+        assert_eq!(ids(&e.decoders), [2, 3, 5]);
+        // Nothing offered: nothing taken.
+        e.take(&mut h);
+        assert_eq!(ids(&e.decoders), [2, 3, 5]);
     }
 
     fn ch(id: u16, pair: Option<u16>, side: Option<Side>) -> Channel {

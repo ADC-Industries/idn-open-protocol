@@ -386,7 +386,7 @@ fn http(
 #[test]
 fn a_machines_display_api_through_the_site_manager_with_the_links_keys() {
     use idn_open_protocol::trust::token::Scope;
-    use idn_open_protocol::web::{Request, Response, TokenCheck};
+    use idn_web::{Request, Response, TokenCheck};
     let d = dir("streams-display");
     let hub = Hub::start(&d.join("hub"), |_| {});
     let stick = Arc::new(hub.join(&d, "STICK", "display"));
@@ -397,7 +397,9 @@ fn a_machines_display_api_through_the_site_manager_with_the_links_keys() {
     let k = stick.site_keys().unwrap();
     assert_eq!(k.machine, fp);
     let ls = Arc::downgrade(&stick);
-    let tokens = TokenCheck::new("display", move || ls.upgrade()?.site_keys());
+    let tokens = TokenCheck::builder("display")
+        .keys(move || ls.upgrade()?.site_keys())
+        .build();
     idn_link::http::serve(
         stick.streams(),
         "display.api",
@@ -412,7 +414,7 @@ fn a_machines_display_api_through_the_site_manager_with_the_links_keys() {
                 })
                 .to_string(),
             ),
-            Some(Err(e)) => idn_open_protocol::web::auth::refused(&e),
+            Some(Err(e)) => idn_web::auth::refused(&e),
             None => Response::json_err("401 Unauthorized", "a token"),
         }),
     )

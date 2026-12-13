@@ -19,6 +19,7 @@
 
 use crate::transport::{Link, Recv, Send};
 use crate::wire::{self, Item};
+use idn_common::fsutil::sync_dir;
 use idn_common::sync::LockOk as _;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -71,6 +72,10 @@ const END_WAIT: Duration = Duration::from_secs(30);
 const RESTARTS: usize = 3;
 /// Room reserved at a time for an upload of unknown length (fewer looks at the disk).
 const GROW_STEP: u64 = 64 << 20;
+/// A put's new description (`<id>.json.new`) older than this is of a put cut short (a put
+/// takes milliseconds): finished or undone when the file is next looked at
+/// ([`Folder::mend`]).
+const MEND_AFTER: Duration = Duration::from_secs(60);
 
 /// A file kept: its id, name, size and SHA-256 (64 hex), who sent it (a machine's
 /// fingerprint; none: an application's upload) and when it was complete.
@@ -157,30 +162,9 @@ pub fn dir_bytes(dir: &Path) -> u64 {
     n
 }
 
-/// The file at `path` synced to the disk (its bytes and length).
-pub fn sync_file(path: &Path) -> io::Result<()> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)?
-        .sync_all()
-}
-
-/// A folder's entries (a rename, a new or removed file) synced to the disk. (Windows
-/// can't open a folder to sync it; NTFS logs them.)
-pub fn sync_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::fs::File::open(dir)?.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-        Ok(())
-    }
-}
-
-/// A folder of files: `<id>` (the bytes), `<id>.json` (its [`FileInfo`]), `<id>.part`
-/// (a fetch under way) and `<id>.v.part` (the version that fetch is of).
+/// A folder of files: `<id>` (the bytes), `<id>.json` (its [`FileInfo`]), `<id>.json.new`
+/// (the description of a file being put in place), `<id>.part` (a fetch under way) and
+/// `<id>.v.part` (the version that fetch is of).
 #[derive(Debug, Clone)]
 pub struct Folder {
     dir: PathBuf,
@@ -216,8 +200,72 @@ impl Folder {
         self.dir.join(format!("{id}.json"))
     }
 
+    /// A put's new description, until its bytes are in place ([`Folder::put`]).
+    fn new_meta(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.json.new"))
+    }
+
+    /// A put of `id` cut short (the program stopped in the middle, its new description
+    /// left [`MEND_AFTER`] ago) finished or undone. Its bytes in place (their length and
+    /// SHA-256 the new description's): the description put beside them. Not (it stopped
+    /// before they came): the description goes, and the old bytes too, whose description
+    /// it had removed. Without this, bytes left with no description were answered "being
+    /// put in place" on every fetch, for good (code review 2026-12). Blocking (it may
+    /// read the file through, once).
+    fn mend(&self, id: &str) {
+        let Some(path) = self.path(id) else {
+            return;
+        };
+        let new = self.new_meta(id);
+        let stale = std::fs::metadata(&new)
+            .ok()
+            .and_then(|m| m.modified().ok()?.elapsed().ok())
+            .is_some_and(|age| age >= MEND_AFTER);
+        if !stale {
+            return;
+        }
+        // Stopped before the old description went: the old file stands.
+        if std::fs::symlink_metadata(self.meta(id)).is_ok() {
+            let _ = std::fs::remove_file(&new);
+            return;
+        }
+        let info: Option<FileInfo> = std::fs::read(&new)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok());
+        let in_place = match (&info, std::fs::metadata(&path)) {
+            (Some(i), Ok(m)) if i.id == id && m.len() == i.size => match sha256_file(&path) {
+                Ok(h) => h == i.sha256,
+                // (Not read now: looked at again next time.)
+                Err(_) => return,
+            },
+            (_, Err(e)) if e.kind() != io::ErrorKind::NotFound => return,
+            _ => false,
+        };
+        let done = if in_place {
+            std::fs::rename(&new, self.meta(id))
+        } else {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => std::fs::remove_file(&new),
+            }
+        };
+        match done.and_then(|()| sync_dir(&self.dir)) {
+            Ok(()) => idn_common::log::log(&format!(
+                "files: {id}: a put cut short {}",
+                if in_place { "finished" } else { "undone" }
+            )),
+            Err(e) => idn_common::log::log(&format!("files: {id}: mending a put cut short: {e}")),
+        }
+    }
+
     /// A file kept here, whole (its bytes there and of its size).
     pub fn get(&self, id: &str) -> Option<FileInfo> {
+        self.mend(id);
+        self.described(id)
+    }
+
+    /// [`Folder::get`] without the mend: its description, if of its bytes.
+    fn described(&self, id: &str) -> Option<FileInfo> {
         let path = self.path(id)?;
         let info: FileInfo = serde_json::from_slice(&std::fs::read(self.meta(id)).ok()?).ok()?;
         let len = std::fs::metadata(&path).ok()?.len();
@@ -240,6 +288,7 @@ impl Folder {
         let Some(path) = self.path(id) else {
             return Ok(None);
         };
+        self.mend(id);
         let read_meta = || match std::fs::read(self.meta(id)) {
             Ok(b) => Ok(Some(b)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -286,12 +335,31 @@ impl Folder {
         let Ok(rd) = std::fs::read_dir(&self.dir) else {
             return out;
         };
+        // Id → whether a new description is there. (A file whose put was cut short has
+        // only its new description: mended first. Only those: no look for one beside
+        // every file; bug run 2026-12.)
+        let mut ids: std::collections::BTreeMap<String, bool> = Default::default();
         for e in rd.flatten() {
             let name = e.file_name();
-            let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
+            let Some(n) = name.to_str() else {
                 continue;
             };
-            if let Some(i) = valid_id(id).then(|| self.get(id)).flatten() {
+            let (id, new) = match n.strip_suffix(".json.new") {
+                Some(id) => (id, true),
+                None => match n.strip_suffix(".json") {
+                    Some(id) => (id, false),
+                    None => continue,
+                },
+            };
+            if valid_id(id) {
+                *ids.entry(id.to_owned()).or_default() |= new;
+            }
+        }
+        for (id, new) in ids {
+            if new {
+                self.mend(&id);
+            }
+            if let Some(i) = self.described(&id) {
                 out.push(i);
             }
         }
@@ -299,37 +367,46 @@ impl Folder {
         out
     }
 
-    /// Keeps the file at `from` (on the same volume, synced) as `info.id`: one already
-    /// there loses its description first (so its description is never paired with the
-    /// new bytes, nor the new description with its bytes), then the bytes are moved into
-    /// place, then the new description written, and the folder synced.
+    /// Keeps the file at `from` (on the same volume, synced) as `info.id`: the new
+    /// description is written first beside it (`<id>.json.new`, on disk), then one already
+    /// there loses its description (so its description is never paired with the new
+    /// bytes, nor the new description with its bytes), the bytes are moved into place,
+    /// the new description renamed to its own name, and the folder synced. A stop half-way
+    /// is finished or undone when the file is next looked at ([`Folder::mend`]).
     pub fn put(&self, from: &Path, info: &FileInfo) -> io::Result<PathBuf> {
         let path = self
             .path(&info.id)
             .ok_or_else(|| idn_common::err::invalid_input("not a file id"))?;
         let json = serde_json::to_vec_pretty(info).map_err(io::Error::other)?;
         std::fs::create_dir_all(&self.dir)?;
+        let new = self.new_meta(&info.id);
+        idn_common::fsutil::write_atomic(&new, &json)?;
         match std::fs::remove_file(self.meta(&info.id)) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) => {
+                let _ = std::fs::remove_file(&new);
+                return Err(e);
+            }
         }
         std::fs::rename(from, &path)?;
-        idn_common::fsutil::write_atomic(&self.meta(&info.id), &json)?;
+        std::fs::rename(&new, self.meta(&info.id))?;
         sync_dir(&self.dir)?;
         Ok(path)
     }
 
     /// Removes the file, its description and any fetch of it under way; whether it was
-    /// kept here.
+    /// kept here. The bytes go first: a stop half-way leaves a description of no bytes
+    /// (not kept), never bytes with no description (being put in place, for good).
     pub fn remove(&self, id: &str) -> io::Result<bool> {
         let Some(path) = self.path(id) else {
             return Ok(false);
         };
         let was = self.get(id).is_some();
         for p in [
-            self.meta(id),
             path,
+            self.meta(id),
+            self.new_meta(id),
             self.dir.join(format!("{id}.part")),
             self.dir.join(format!("{id}.v.part")),
         ] {
@@ -881,7 +958,21 @@ pub async fn serve(
         wire::write_answer(&mut send, wire::ST_ERROR, b"bad fetch").await?;
         return Ok(false);
     };
-    let found = if valid_id(&id) { lookup(&id) } else { Ok(None) };
+    // The lookup blocks (Folder::open may mend a file cut short, reading it through once):
+    // on a multi-threaded runtime the worker says so (`block_in_place`), so the link's other
+    // tasks move to another thread meanwhile (bug run 2026-12). On a single-threaded one
+    // (the tests) it is simply called.
+    let found = if !valid_id(&id) {
+        Ok(None)
+    } else {
+        use tokio::runtime::{Handle, RuntimeFlavor};
+        match Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| lookup(&id))
+            }
+            _ => lookup(&id),
+        }
+    };
     let (f, info) = match found {
         Ok(Some(x)) => x,
         Ok(None) => {
@@ -978,6 +1069,31 @@ fn held(part: &Path) -> (Option<String>, u64) {
     (version, have)
 }
 
+/// The holder's last word on a fetch (no such file, refused) or a file too large to take
+/// here, carried in the fetch's error: only these may drop an offer for good. A failure
+/// here (the disk, a folder's permissions) can have the same kind and is worth another
+/// try (it was taken for the holder's refusal; bug run 2026-12).
+#[derive(Debug)]
+pub struct FinalAnswer(String);
+
+impl std::fmt::Display for FinalAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FinalAnswer {}
+
+/// A fetch's error of `kind` carrying a [`FinalAnswer`].
+pub fn final_answer(kind: io::ErrorKind, text: impl Into<String>) -> io::Error {
+    io::Error::new(kind, FinalAnswer(text.into()))
+}
+
+/// Whether a fetch's error is a [`FinalAnswer`], not a failure worth another try.
+pub fn is_final_answer(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|r| r.is::<FinalAnswer>())
+}
+
 /// Fetches file `id` from the other side of `link` into `part`, resuming from what `part`
 /// holds of the version it was of. `expect`: the SHA-256 offered, asked for from the
 /// start. The bytes still to come are reserved in `budget` first (else `StorageFull`,
@@ -1042,9 +1158,9 @@ async fn fetch_once(
             discard(part);
             return Ok(Attempt::Again);
         }
-        wire::ST_UNKNOWN => return Err(io::Error::new(io::ErrorKind::NotFound, "no such file")),
+        wire::ST_UNKNOWN => return Err(final_answer(io::ErrorKind::NotFound, "no such file")),
         wire::ST_REFUSED => {
-            return Err(io::Error::new(
+            return Err(final_answer(
                 io::ErrorKind::PermissionDenied,
                 format!("refused: {}", String::from_utf8_lossy(&body)),
             ));
@@ -1064,7 +1180,7 @@ async fn fetch_once(
         return Err(bad("the holder sent another version than asked"));
     }
     if file.size > limits.max_size {
-        return Err(io::Error::new(
+        return Err(final_answer(
             io::ErrorKind::FileTooLarge,
             format!(
                 "{} bytes: over the largest file taken here ({})",
@@ -1382,7 +1498,24 @@ mod tests {
         other.id = "../etc".into();
         let part = d.join("x.part");
         let (r, _) = once(&p, &other, &part, None).await;
-        assert_eq!(r.err().unwrap().kind(), io::ErrorKind::NotFound);
+        let e = r.err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(is_final_answer(&e), "the holder's answer: {e}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A failure here (the part can't be written) is not the holder's answer, whatever
+    /// its kind: the offer is tried again, not dropped (bug run 2026-12).
+    #[tokio::test]
+    async fn a_failure_here_is_not_the_holders_answer() {
+        let d = tmp("here");
+        let (p, info) = file(&d, &[2u8; 50_000]);
+        let part = d.join("in.part");
+        std::fs::create_dir_all(&part).unwrap();
+        let (r, whole) = once(&p, &info, &part, None).await;
+        let Err(e) = r else { panic!("a folder written as the part") };
+        assert!(!is_final_answer(&e), "{e}");
+        assert!(!whole);
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -1690,6 +1823,68 @@ mod tests {
         assert!(el < Duration::from_secs(5), "{el:?}");
     }
 
+    /// A put cut short is finished or undone once its new description is old enough to
+    /// be of no put under way (code review 2026-12: bytes left with no description were
+    /// "being put in place" for good).
+    #[test]
+    fn a_put_cut_short_is_finished_or_undone() {
+        let d = tmp("cut-short");
+        let folder = Folder::new(d.clone());
+        let info = |id: &str, bytes: &[u8]| FileInfo {
+            id: id.into(),
+            name: "x".into(),
+            size: bytes.len() as u64,
+            sha256: sha(bytes),
+            from: None,
+            time_ms: 0,
+        };
+        // A new description written long ago (an hour), as a put stopped would leave it.
+        let left = |i: &FileInfo| {
+            let p = d.join(format!("{}.json.new", i.id));
+            std::fs::write(&p, serde_json::to_vec(i).unwrap()).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+                .unwrap();
+        };
+        // Stopped after the bytes were moved in: finished.
+        let b = info("moved", &[7u8; 100]);
+        std::fs::write(d.join("moved"), [7u8; 100]).unwrap();
+        left(&b);
+        let (_, got) = folder.open("moved").unwrap().expect("finished");
+        assert_eq!(got, b);
+        assert!(!d.join("moved.json.new").exists());
+        // Stopped before: the old bytes (their description already gone) and the new
+        // description go; the file isn't kept.
+        let b = info("not-moved", &[8u8; 100]);
+        std::fs::write(d.join("not-moved"), [1u8; 100]).unwrap();
+        left(&b);
+        assert!(folder.open("not-moved").unwrap().is_none());
+        assert!(!d.join("not-moved").exists() && !d.join("not-moved.json.new").exists());
+        // Stopped before the old description went: the old file stands.
+        let t = d.join("old.up.part");
+        std::fs::write(&t, [3u8; 10]).unwrap();
+        let old = info("old", &[3u8; 10]);
+        folder.put(&t, &old).unwrap();
+        left(&info("old", &[4u8; 10]));
+        assert_eq!(folder.get("old"), Some(old));
+        let ids: Vec<String> = folder.list().into_iter().map(|i| i.id).collect();
+        assert_eq!(ids, ["moved", "old"]);
+        assert!(!d.join("old.json.new").exists());
+        // A new description just written is a put under way: left alone.
+        std::fs::write(d.join("young"), [5u8; 10]).unwrap();
+        let y = d.join("young.json.new");
+        std::fs::write(&y, serde_json::to_vec(&info("young", &[5u8; 10])).unwrap()).unwrap();
+        assert!(folder.open("young").is_err());
+        assert!(y.exists());
+        // A listing mends one too.
+        std::fs::write(d.join("listed"), [6u8; 10]).unwrap();
+        left(&info("listed", &[6u8; 10]));
+        let ids: Vec<String> = folder.list().into_iter().map(|i| i.id).collect();
+        assert_eq!(ids, ["listed", "moved", "old"]);
+        assert!(!d.join("listed.json.new").exists() && y.exists());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn a_file_not_there_is_none_and_a_failure_to_look_is_an_error() {
         let d = tmp("open");
@@ -1727,6 +1922,56 @@ mod tests {
         // Tried again (not NotFound, which drops the file for good).
         assert_eq!(e.kind(), io::ErrorKind::Other, "{e}");
         assert!(!holder.await.unwrap());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_slow_lookup_leaves_the_runtime_working() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        // One worker thread: a lookup that held it would hold every other task too.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ticked = Arc::new(AtomicBool::new(false));
+        let saw = Arc::new(AtomicBool::new(false));
+        let d = tmp("slowlook");
+        let part = d.join("in.part");
+        rt.block_on(async {
+            let ((fs, fr), (hs, mut hr)) = pair();
+            let (started, on_start) = tokio::sync::oneshot::channel();
+            let (t, s) = (ticked.clone(), saw.clone());
+            let holder = tokio::spawn(async move {
+                let it = wire::read_item(&mut hr).await.unwrap();
+                let lookup = move |_: &str| {
+                    let _ = started.send(());
+                    // Waits (up to 5 s) for a task spawned once it began.
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while !t.load(Ordering::Relaxed) && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    s.store(t.load(Ordering::Relaxed), Ordering::Relaxed);
+                    Err(io::Error::other("looked"))
+                };
+                serve(hs, hr, &it, lookup, None).await.unwrap_or(false)
+            });
+            let tick = async {
+                let _ = on_start.await;
+                let t = ticked.clone();
+                let _ = tokio::spawn(async move { t.store(true, Ordering::Relaxed) }).await;
+            };
+            let free = unbounded();
+            let (r, ()) = tokio::join!(
+                fetch_once(fs, fr, "abc", &part, None, LIMITS, &free),
+                tick
+            );
+            assert!(r.is_err());
+            assert!(!holder.await.unwrap());
+        });
+        assert!(saw.load(Ordering::Relaxed), "the runtime stalled behind the lookup");
         let _ = std::fs::remove_dir_all(d);
     }
 

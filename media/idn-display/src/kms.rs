@@ -9,7 +9,7 @@ use drm::control::{Device as ControlDevice, connector, crtc, plane};
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
@@ -412,15 +412,40 @@ pub fn run_screen(app: &mut App, rx: Receiver<Wake>, fd: i32) -> Result<(), Stri
             Err(RecvTimeoutError::Timeout) => break,
         }
     }
+    // A wall's pictures by time (§D.8.7): the CRTC's vertical blanks read while a synced
+    // feed is shown (`IDN_DISPLAY_BY_TIME=0`: pictures shown as they come, as before).
+    let reader_stop = Arc::new(AtomicBool::new(false));
+    if idn_common::switches::on("IDN_DISPLAY_BY_TIME") {
+        let clock = Arc::new(crate::timing::ScreenClock::new(Duration::from_millis(16)));
+        match read_refreshes(&card, clock.clone(), app.proxy.clone(), reader_stop.clone()) {
+            Ok(()) => app.paced = Some(clock),
+            Err(e) => eprintln!(
+                "idn-display: the screen's refreshes can't be read ({e}): a wall's pictures shown as they come"
+            ),
+        }
+    }
     let mut built = set_up(app, &card, connector)?;
     app.remode.set(false);
     let mut unplugged = false;
     loop {
-        let draw = match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(Wake::Picture) => true,
+        // Pictures by time while the refreshes aren't known yet: woken at the earliest
+        // moment waiting (as before, each drawn at its moment).
+        let due = if unplugged {
+            None
+        } else {
+            app.commands_due_at()
+        };
+        let wait = due.map_or(Duration::from_secs(1), |d| {
+            d.saturating_duration_since(std::time::Instant::now())
+                .min(Duration::from_secs(1))
+        });
+        let (draw, refresh) = match rx.recv_timeout(wait) {
+            Ok(Wake::Picture) => (true, false),
+            // A refresh: the picture due by the next one, if there is a new one.
+            Ok(Wake::Refresh) => (false, true),
             Ok(Wake::Command(c)) => {
                 app.on_command(*c);
-                false
+                (false, false)
             }
             Ok(Wake::Tick) => {
                 app.commands_tick();
@@ -432,10 +457,11 @@ pub fn run_screen(app: &mut App, rx: Receiver<Wake>, fd: i32) -> Result<(), Stri
                     eprintln!("idn-display: the display was unplugged");
                 }
                 unplugged = !on;
-                false
+                (false, false)
             }
             Ok(Wake::Quit) | Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => false,
+            // A picture's moment (refreshes not known yet).
+            Err(RecvTimeoutError::Timeout) => (false, due.is_some()),
         };
         if app.remode.take() && wanted(app) != built {
             app.commands_end();
@@ -444,20 +470,159 @@ pub fn run_screen(app: &mut App, rx: Receiver<Wake>, fd: i32) -> Result<(), Stri
             app.remode.set(false);
             continue;
         }
-        if (draw || app.dirty.take()) && !unplugged {
+        // (After a picture's draw something else changed is drawn at the next wake, as
+        // before.)
+        let dirty = !draw && app.dirty.take();
+        if (draw || refresh || dirty) && !unplugged {
             let p = app.commands_picture();
-            if let Some(r) = &mut app.renderer {
+            // By time, a wake with no new picture due draws nothing: the picture shown
+            // stays (a draw would only queue the same picture ahead of the next one).
+            // Anything else draws as before.
+            let by_time = app.commands_by_time();
+            if (p.is_some() || dirty || (draw && !by_time))
+                && let Some(r) = &mut app.renderer
+            {
                 if let Some(p) = p {
                     r.upload(&p);
                 }
                 if let Err(e) = r.draw() {
                     eprintln!("idn-display: {e}");
                 }
+                app.commands_presented();
             }
         }
+        // The refreshes read only while a feed by time is shown.
+        if let Some(c) = &app.paced {
+            c.wanted.store(app.commands_by_time(), Ordering::Relaxed);
+        }
     }
+    reader_stop.store(true, Ordering::Relaxed);
     app.commands_end();
     Ok(())
+}
+
+/// Reads the leased CRTC's vertical blanks (`DRM_IOCTL_WAIT_VBLANK`, the next one each
+/// time, its time as the kernel stamps it) while `clock` wants them, until `stop`: each
+/// one a reading of `clock` and a [`Wake::Refresh`] for the screen's loop. Not with the
+/// event flag: the Vulkan driver reads the lease's events (its page flips), and a vblank
+/// event there would be one it doesn't expect. Fails only when the lease can't be copied
+/// or the thread can't start; a CRTC not lit yet (before the first draw) just yields no
+/// readings until it is.
+fn read_refreshes(
+    card: &Card,
+    clock: Arc<crate::timing::ScreenClock>,
+    waker: crate::Waker,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    let file = card.0.try_clone()?;
+    std::thread::Builder::new()
+        .name("idn-display-vblank".into())
+        .spawn(move || {
+            // Failures in a row (said once, after two seconds' worth).
+            let mut failed = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                if !clock.wanted.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                match next_vblank(file.as_fd()) {
+                    Ok(t) => {
+                        failed = 0;
+                        clock.reading(t);
+                        if waker.send_event(Wake::Refresh).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        if failed == 20 {
+                            eprintln!(
+                                "idn-display: the screen's refreshes can't be read ({e}): a wall's pictures shown as they come"
+                            );
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        })?;
+    Ok(())
+}
+
+/// `DRM_IOCTL_WAIT_VBLANK`'s argument (`union drm_wait_vblank`, include/uapi/drm/drm.h):
+/// the request (type, sequence, signal) over the reply (type, sequence, seconds,
+/// microseconds); `signal` shares the reply's seconds.
+#[repr(C)]
+struct WaitVblank {
+    kind: u32,
+    sequence: u32,
+    sec: libc::c_long,
+    usec: libc::c_long,
+}
+
+/// `_DRM_VBLANK_RELATIVE`: `sequence` counts from the current vblank. (The CRTC is the
+/// lease's first, index 0: the kernel counts a lessee's CRTCs among its own.)
+const VBLANK_RELATIVE: u32 = 0x1;
+
+/// Waits for the leased CRTC's next vertical blank: the moment the kernel stamped it
+/// with (the start of the new frame's scan-out), on this machine's monotonic clock.
+fn next_vblank(fd: BorrowedFd<'_>) -> std::io::Result<std::time::Instant> {
+    let mut w = WaitVblank {
+        kind: VBLANK_RELATIVE,
+        sequence: 1,
+        sec: 0,
+        usec: 0,
+    };
+    // _IOWR('d', 0x3a, union drm_wait_vblank).
+    let size = std::mem::size_of::<WaitVblank>() as libc::c_ulong;
+    let request: libc::c_ulong = (3 << 30) | (size << 16) | ((b'd' as libc::c_ulong) << 8) | 0x3a;
+    loop {
+        // SAFETY: `fd` is the lease, open; `w` is the ioctl's argument, its size and
+        // layout as the kernel's, alive across the call.
+        let r = unsafe { libc::ioctl(fd.as_raw_fd(), request as _, &mut w as *mut WaitVblank) };
+        if r == 0 {
+            break;
+        }
+        let e = std::io::Error::last_os_error();
+        // Interrupted: the kernel turned the request into the same vblank's absolute
+        // number; asked again as it is.
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    let stamped = Duration::new(
+        w.sec.max(0) as u64,
+        (w.usec.clamp(0, 999_999) as u32) * 1000,
+    );
+    Ok(monotonic_instant(stamped))
+}
+
+/// A time on the monotonic clock (`CLOCK_MONOTONIC`, as DRM stamps vblanks) as an
+/// `Instant`; one more than a second from now (a clock not monotonic): now.
+fn monotonic_instant(t: Duration) -> std::time::Instant {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec to write.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    let now = std::time::Instant::now();
+    let mono = Duration::new(
+        ts.tv_sec.max(0) as u64,
+        ts.tv_nsec.clamp(0, 999_999_999) as u32,
+    );
+    let at = match mono.checked_sub(t) {
+        Some(ago) => now.checked_sub(ago),
+        None => now.checked_add(t - mono),
+    };
+    at.filter(|a| {
+        let d = if *a > now {
+            a.duration_since(now)
+        } else {
+            now.duration_since(*a)
+        };
+        d <= Duration::from_secs(1)
+    })
+    .unwrap_or(now)
 }
 
 /// The mode the settings ask for.
@@ -493,6 +658,13 @@ fn set_up(
         mode.size().1 as u32,
         millihertz(&mode),
     );
+    // Pictures by time: the mode's period (a picture's lead, what a gap in the refreshes
+    // is counted in); the old mode's refreshes forgotten.
+    if let Some(c) = &app.paced
+        && mhz > 0
+    {
+        c.set_nominal(Duration::from_secs_f64(1000.0 / mhz as f64));
+    }
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::VULKAN;
     let instance = wgpu::Instance::new(desc);

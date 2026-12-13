@@ -172,10 +172,10 @@ impl Graph {
     }
 }
 
-/// A command's output, or why it failed.
+/// A command's output, or why it failed. Run without this process's aim at its capture
+/// sink (`virtual_dev::aim_env`): the tools act on what they are told only.
 fn run(cmd: &str, args: &[&str]) -> io::Result<String> {
-    let out = Command::new(cmd)
-        .args(args)
+    let out = crate::virtual_dev::without_aim(Command::new(cmd).args(args))
         .output_within(std::time::Duration::from_secs(5))
         .map_err(|e| io::Error::new(e.kind(), format!("{cmd}: {e}")))?;
     if !out.status.success() {
@@ -246,27 +246,19 @@ impl AppTap {
         let thread = std::thread::Builder::new()
             .name("idn-app-tap".into())
             .spawn(move || {
-                let mut said = None::<usize>;
+                let mut said = None::<Result<usize, String>>;
                 while !s.load(Ordering::Relaxed) {
                     let streams = if links {
                         tap_pipewire(&app, &sink)
                     } else {
                         tap_pulse(&app, &sink)
                     };
-                    if let Ok(n) = streams
-                        && said != Some(n)
-                    {
-                        let text = if n == 0 {
-                            format!("waiting for {app} to play sound")
-                        } else {
-                            format!(
-                                "capturing {app}: {n} stream{}",
-                                if n == 1 { "" } else { "s" }
-                            )
-                        };
+                    let now = streams.map_err(|e| e.to_string());
+                    if said.as_ref() != Some(&now) {
+                        let text = tap_status(&app, &now);
                         status(&text);
                         *last.lock_ok() = text;
-                        said = Some(n);
+                        said = Some(now);
                     }
                     // Twice a second: a program that starts is captured within a second
                     // (2 s was measured at once a second).
@@ -298,6 +290,20 @@ impl AppTap {
     /// The last status said ("waiting for …", "capturing …").
     pub fn status(&self) -> String {
         self.status.lock_ok().clone()
+    }
+}
+
+/// The tap's status for `app`: waiting, capturing N streams, or why its streams can't be
+/// looked for (the sound server's tools failing: it said "waiting" while nothing was
+/// captured; bug run 2026-12).
+fn tap_status(app: &str, streams: &Result<usize, String>) -> String {
+    match streams {
+        Ok(0) => format!("waiting for {app} to play sound"),
+        Ok(n) => format!(
+            "capturing {app}: {n} stream{}",
+            if *n == 1 { "" } else { "s" }
+        ),
+        Err(e) => format!("can't look for {app}'s sound: {e}"),
     }
 }
 
@@ -444,5 +450,21 @@ mod tests {
             Graph::parse(&dump).plan("firefox", "no_such_sink"),
             (0, Vec::new())
         );
+    }
+
+    /// The tap's status says when the sound server's tools fail, not "waiting".
+    #[test]
+    fn the_tap_s_status_says_a_failure() {
+        assert_eq!(
+            tap_status("firefox", &Ok(0)),
+            "waiting for firefox to play sound"
+        );
+        assert_eq!(
+            tap_status("firefox", &Ok(2)),
+            "capturing firefox: 2 streams"
+        );
+        assert_eq!(tap_status("firefox", &Ok(1)), "capturing firefox: 1 stream");
+        let e = tap_status("firefox", &Err("pw-dump: EOF".into()));
+        assert_eq!(e, "can't look for firefox's sound: pw-dump: EOF");
     }
 }

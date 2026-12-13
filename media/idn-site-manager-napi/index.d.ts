@@ -153,6 +153,17 @@ export interface Token {
   expires_ms: number;
 }
 
+/** An item waiting to go down to a machine (`waitingDown`). */
+export interface WaitingDown {
+  /** The item's id (hex). */
+  id: string;
+  /** Its type (`idn.mqtt` for a publish on the machine's broker). */
+  type: string;
+  time_ms: number;
+  /** Tries so far that it wasn't taken (since the Site Manager started). */
+  tries: number;
+}
+
 /** A value a machine reports (`health/…`, `node/…`): the newest of the link's and its Node's. */
 export interface ReportedValue {
   value: unknown;
@@ -162,13 +173,18 @@ export interface ReportedValue {
 
 /** A machine's record on the link (null in `Machine.link` without one). */
 export interface LinkRecord {
+  fingerprint: string;
+  /** Its name on the link (as enrolled, or as its hello last said). */
+  name: string;
   topic: string;
   tags: Tags;
   version: string;
   carrier: string;
   enrolled_ms: number;
   last_seen_ms: number;
-  left: boolean;
+  revoked: boolean;
+  /** It left the site (its Node's `leave`); absent when not. */
+  left?: boolean;
   /** Connected over the link now; null when not. */
   online: null | {
     transport: string;
@@ -177,6 +193,8 @@ export interface LinkRecord {
     clock_offset_ms: number;
     quic_via: string | null;
     quic_error: string | null;
+    /** The link's round trip, ms; null until the first answer. */
+    rtt_ms: number | null;
   };
 }
 
@@ -190,8 +208,9 @@ export interface Machine {
   name: string;
   enrolled_as: string;
   kind: string;
-  admin: boolean;
   revoked: boolean;
+  /** Its tags: its link record's, else those it was given on the LAN; empty: none. */
+  tags: Record<string, string>;
   /** Connected now, one way or the other. */
   online: boolean;
   /** How it is connected now: "trust", "link"; empty when offline. */
@@ -265,6 +284,10 @@ export declare class Endpoint {
   command(fingerprint: string, type: string, payload?: unknown, opts?: { timeoutS?: number }): Promise<{ status: number; ok: boolean; payload: string }>;
   heldCommands(): Promise<unknown[]>;
   cancelCommand(id: string): Promise<null>;
+  /** Items waiting to go down to one machine (operators). */
+  waitingDown(fingerprint: string): Promise<WaitingDown[]>;
+  /** One waiting item dropped before it goes down (admins); rejects when it isn't waiting. */
+  dropDown(fingerprint: string, id: string): Promise<null>;
 
   inbox(opts?: { after?: number; limit?: number }): Promise<unknown[]>;
   inboxDone(seq: number): Promise<null>;

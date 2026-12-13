@@ -70,12 +70,12 @@ impl Meter {
     }
 
     /// A block's channels (planar): each one's peak kept. Call only when [`on`].
-    pub(crate) fn add(&self, channels: &[Vec<f32>]) {
+    pub(crate) fn add<C: AsRef<[f32]>>(&self, channels: &[C]) {
         let n = channels.len().min(self.peaks.len());
         self.channels.store(n as u32, Ordering::Relaxed);
         for (p, c) in self.peaks.iter().zip(&channels[..n]) {
             // (`max` passes over NaN; a value past 1e6 is clamped, not taken as loud.)
-            let m = c.iter().fold(0f32, |m, v| m.max(v.abs())).min(1e6);
+            let m = c.as_ref().iter().fold(0f32, |m, v| m.max(v.abs())).min(1e6);
             p.fetch_max(m.to_bits(), Ordering::Relaxed);
         }
     }

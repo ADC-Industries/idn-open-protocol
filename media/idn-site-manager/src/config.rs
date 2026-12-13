@@ -5,7 +5,8 @@
 //! 2. the environment (`IDN_HTTP`, `IDN_QUIC`, …);
 //! 3. `<folder>/settings.env` (`KEY=value` lines, `#` comments: the settings of a service
 //!    that has no environment of its own; the Windows installer writes it);
-//! 4. what the API saved (`settings.json`, `mqtt.json`: [`Layer::Api`]);
+//! 4. what the API saved (`mqtt.json`, and the link's settings in the site's store:
+//!    [`Layer::Api`]);
 //! 5. the defaults.
 //!
 //! One exception, by design: **remote access** saved through the API (`PUT

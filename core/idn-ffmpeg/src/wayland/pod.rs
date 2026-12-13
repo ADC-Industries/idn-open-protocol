@@ -1,5 +1,5 @@
-//! SPA pods: what is offered (EnumFormat), what buffers are wanted (Buffers), and reading
-//! the format chosen.
+//! SPA pods: what is offered (EnumFormat), what buffers are wanted (Buffers, and their
+//! header: Meta), and reading the format chosen.
 
 pub const TYPE_ID: u32 = 3;
 pub const TYPE_INT: u32 = 4;
@@ -13,6 +13,13 @@ pub const OBJECT_BUFFERS: u32 = 0x40004;
 pub const PARAM_ENUM_FORMAT: u32 = 3;
 pub const PARAM_FORMAT: u32 = 4;
 pub const PARAM_BUFFERS: u32 = 5;
+/// The buffers' metadata (`SPA_PARAM_Meta`): its object type, its keys (type, size), and
+/// the header (`SPA_META_Header`) as its type.
+pub const OBJECT_PARAM_META: u32 = 0x40005;
+pub const PARAM_META: u32 = 6;
+pub const KEY_META_TYPE: u32 = 1;
+pub const KEY_META_SIZE: u32 = 2;
+pub const META_HEADER: u32 = 1;
 pub const CHOICE_NONE: u32 = 0;
 pub const CHOICE_RANGE: u32 = 1;
 pub const CHOICE_ENUM: u32 = 3;
@@ -78,6 +85,15 @@ fn long_choice(values: &[u64]) -> Vec<u8> {
         })
         .collect();
     choice(CHOICE_ENUM, TYPE_LONG, 8, &words)
+}
+
+fn int(x: i32) -> Vec<u8> {
+    let mut v = Vec::new();
+    u(&mut v, 4);
+    u(&mut v, TYPE_INT);
+    v.extend_from_slice(&x.to_ne_bytes());
+    pad(&mut v);
+    v
 }
 
 fn id(x: u32) -> Vec<u8> {
@@ -212,6 +228,18 @@ pub fn buffers_dmabuf() -> Vec<u8> {
             KEY_DATA_TYPE,
             choice(CHOICE_FLAGS, TYPE_INT, 4, &[vec![1 << DATA_DMABUF]]),
         )],
+    )
+}
+
+/// The buffers' header (`spa_meta_header`: flags, offset, the picture's time `pts` in
+/// ns, its DTS offset, a sequence number; 32 bytes), for the moment the desktop captured
+/// each picture. Asked for beside [`buffers`] or [`buffers_dmabuf`]; a desktop that
+/// gives none leaves it out.
+pub fn meta_header() -> Vec<u8> {
+    object(
+        OBJECT_PARAM_META,
+        PARAM_META,
+        &[(KEY_META_TYPE, id(META_HEADER)), (KEY_META_SIZE, int(32))],
     )
 }
 

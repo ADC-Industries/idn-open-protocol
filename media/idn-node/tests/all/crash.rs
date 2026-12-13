@@ -3,15 +3,14 @@
 //! a program of the process connects to first, so another test's Node must not be there.
 
 use crate::common;
-use common::free_port;
+use common::{free_port, join_request};
 
 use idn_common::testing::{TempDir, wait_for};
-use idn_open_protocol::discovery::DiscoveryServer;
 use idn_open_protocol::node::Node;
-use idn_open_protocol::trust::{Authority, AuthorityConfig, AuthorityEvent};
+use idn_authority::{Authority, AuthorityConfig};
 use idn_open_protocol::xml::Element;
 use std::process::{Child, Command};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn sock(name: &str) -> String {
     let dir = std::env::var("XDG_RUNTIME_DIR")
@@ -41,7 +40,7 @@ fn crash_reports_and_logs_reach_the_site_manager() {
         passphrase: None,
     })
     .unwrap();
-    let ds = DiscoveryServer::start(0, Some(authority.clone())).unwrap();
+    let ds = authority.discovery_server(0).unwrap();
     // A program of this machine with a log, and a crash (a thread's panic, through the
     // crash hook).
     // (Programs keep theirs in a `logs` folder: the Node takes logs from no other.)
@@ -104,16 +103,8 @@ fn crash_reports_and_logs_reach_the_site_manager() {
         .unwrap();
     authority.open_pairing(Duration::from_secs(60));
     let fp = node.enrollment().fingerprint();
-    let end = Instant::now() + Duration::from_secs(15);
-    let req = loop {
-        if let Some(AuthorityEvent::JoinRequested(r)) = authority.recv(Duration::from_millis(200))
-            && r.fingerprint == fp
-        {
-            break r;
-        }
-        assert!(Instant::now() < end, "no join request");
-    };
-    authority.approve(req.id).unwrap();
+    let req = join_request(&authority, &fp);
+    authority.approve(req.id, None).unwrap();
     // This machine's person confirms the code too (§N.11).
     // (No confirming on the machine since 2026-11-18, §N.11.4: approved is in.)
     wait_for("the Node in the site", Duration::from_secs(15), || {

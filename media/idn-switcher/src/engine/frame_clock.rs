@@ -2,6 +2,7 @@
 //! sent, recorded, its sound mixed, and the monitor's picture made.
 
 use super::*;
+use idn_open_protocol::api::AudioOptions;
 
 pub(super) fn frame_clock(sh: &Arc<Shared>) {
     let mut clock = Clock::start(sh);
@@ -15,8 +16,15 @@ pub(super) fn frame_clock(sh: &Arc<Shared>) {
 /// dropped as the loop's own variables were (the preview and mixes first, the GPU and the
 /// sound last).
 struct Clock {
-    /// When frame 0 was due.
-    start: Instant,
+    /// When each frame is due: on the site's time while this machine's site clock is
+    /// usable (every switcher of the site then makes its frames at the same moments, at
+    /// the site's rate, as the desk's blocks are), else on this machine's own clock
+    /// (`IDN_SWITCHER_CLOCK`). A "block" of `den` at a rate of `num` is one frame. The
+    /// site's PTP clock only: this machine's own clock, which the Node gives in its place
+    /// with its clock off (state `machine`), is the switcher's own clock (`own`).
+    pacer: idn_open_protocol::audio::pace::Pacer,
+    /// A moment on both clocks (the pacer's is the monotonic one, in ns).
+    base: (Instant, i64),
     /// The preview output (§S.25).
     preview: PreviewOut,
     /// The mixes (§S.15).
@@ -59,6 +67,12 @@ struct Clock {
     /// `IDN_CLOCK_CRASH_TEST` (read once: a lookup in the environment every block or frame
     /// otherwise).
     crash_test: bool,
+    /// `IDN_SWITCHER_RING_READ`, read once as `crash_test` is.
+    #[cfg(feature = "gpu")]
+    ring_read: bool,
+    /// A frame too large for the GPU has been said in the log (once a run of the clock).
+    #[cfg(feature = "gpu")]
+    said_too_large: bool,
     /// The frame due next.
     k: u64,
     /// The program's size.
@@ -82,8 +96,14 @@ struct FrameSound {
     stamps: (i64, i64),
     /// How much earlier than the picture the sound is stamped (100 ns).
     offset: i64,
+    /// This frame's own stamps and offset (pipelined, `stamps` and `offset` are the held
+    /// frame's): the mixes, the ISO taps and the mixes' own feeds are made now.
+    now: ((i64, i64), i64),
     /// The sound of each mix with a feed of its own.
     mix_sound: BTreeMap<u32, AudioBlock>,
+    /// The sound held for a frame the GPU's pipeline lost (it failed), with its stamps and
+    /// offset: sent before this frame's.
+    lost: Option<(AudioBlock, (i64, i64), i64)>,
 }
 
 impl Clock {
@@ -96,6 +116,8 @@ impl Clock {
         let (w, h) = (sh.cfg.width, sh.cfg.height);
         let k: u64 = 0;
         let crash_test = idn_common::switches::on("IDN_CLOCK_CRASH_TEST");
+        #[cfg(feature = "gpu")]
+        let ring_read = idn_common::switches::on("IDN_SWITCHER_RING_READ");
         let samples_sent: u64 = 0;
         let sound = ProgramSound::default();
         drop_earlier_lanes(sh);
@@ -113,7 +135,10 @@ impl Clock {
         {
             scene_drawer.gpu = Some(g.scene_drawer());
             worker_drawer.gpu = Some(g.scene_drawer());
-            sh.compositor.lock_ok().push_str(" · scenes on the GPU");
+            sh.comp
+                .compositor
+                .lock_ok()
+                .push_str(" · scenes on the GPU");
         }
         spawn_scene_worker(sh, worker_drawer);
         let mv_jobs = spawn_multiview_worker(sh);
@@ -121,7 +146,7 @@ impl Clock {
         // the CPU as before).
         #[cfg(feature = "gpu")]
         if let Some(g) = gpu.as_ref() {
-            crate::gpu_filter::install(g.filter_gpu());
+            sh.comp.gpu_filters.install(g.filter_gpu());
         }
         let black = Arc::new(Frame::black(w, h));
         let black_420 = Arc::new(Frame::solid_as(
@@ -141,11 +166,24 @@ impl Clock {
         let pool = Vec::new();
         let shared_planes = None;
         let chroma = (crate::frame::Sampling::S422, false);
-        let mixes = Mixes::default();
+        let mixes = Mixes::new();
         let preview = PreviewOut::default();
         // The clock starts once the GPU is ready (its making counted as frames late).
         let start = Instant::now();
-        *sh.frame_clock.lock_ok() = Some((start, period));
+        let base = (start, idn_open_protocol::ptp::mono_ns());
+        let mut pacer = idn_open_protocol::audio::pace::Pacer::new(
+            "the switcher's frame",
+            "card",
+            den.min(u32::MAX as u64) as u32,
+            num.min(u32::MAX as u64) as u32,
+            None,
+        );
+        pacer.set_site_only(true);
+        if sh.clock.own_forced || sh.clock.own_clock.load(Ordering::Relaxed) {
+            pacer.set_prefer(Some(idn_open_protocol::audio::pace::Source::Own));
+        }
+        *sh.clock.source.lock_ok() = pacer.source_name();
+        *sh.clock.frame_clock.lock_ok() = Some((start, period, 0));
         Clock {
             num,
             den,
@@ -155,6 +193,10 @@ impl Clock {
             h,
             k,
             crash_test,
+            #[cfg(feature = "gpu")]
+            ring_read,
+            #[cfg(feature = "gpu")]
+            said_too_large: false,
             samples_sent,
             sound,
             #[cfg(feature = "gpu")]
@@ -173,7 +215,8 @@ impl Clock {
             chroma,
             mixes,
             preview,
-            start,
+            pacer,
+            base,
         }
     }
 
@@ -186,13 +229,30 @@ impl Clock {
         let (w, h) = (self.w, self.h);
         let t0 = Instant::now();
         let stamps = frame_stamps(sh, due, t0);
+        // The frame's sound is taken from its lanes as at the frame's due moment, not at
+        // the moment this thread got to it (lab round 2026-12: a late start read as the
+        // lanes' sound arriving early, and they never stayed locked).
+        idn_open_protocol::audio::block_due(Some(
+            idn_open_protocol::ptp::mono_ns()
+                - t0.saturating_duration_since(due).as_nanos() as i64,
+        ));
         let s = advance_state(sh, self.dt);
         let inputs = sh.inputs.lock_ok().clone();
+        release_held(&inputs);
         // (Scenes in use are drawn by their own thread: `scene_worker`; a mix's here.)
         let scene_defs = effective_scenes(sh);
         let rs = resolve_buses(&s, &scene_defs, &inputs);
+        // What is in use and on air this frame, by the one rule: for the chroma
+        // choice, the multiview and tally here, and kept for the virtual shots' workers.
+        let usage = Arc::new(Usage::of(
+            &s,
+            &scene_defs,
+            &facts_of(sh, &inputs),
+            &UsageViews::now(sh, &inputs),
+        ));
+        *sh.clock.usage.lock_ok() = usage.clone();
         // The compositor's chroma this frame (§S.2a), chosen before it is composed.
-        let mode = choose_chroma(sh, &rs, &inputs, &scene_defs);
+        let mode = choose_chroma(sh, &rs, &inputs, &usage);
         self.chroma = (mode, feed_420(sh, mode));
         let cpu_chroma = self.cpu_chroma(sh, mode);
         // On the GPU: this frame starts, the one before comes out.
@@ -217,36 +277,58 @@ impl Clock {
             audio,
             stamps,
             offset,
+            now,
             mix_sound,
+            lost,
         } = self.frame_sound(sh, &s, &inputs, &scene_defs, stamps, pipelined);
         self.send_preview(sh, &s, &rs, &inputs, &scene_defs, n);
         let t_mv = Instant::now();
-        self.send_multiview(sh, out.as_ref(), &s, &inputs, &scene_defs);
+        self.send_multiview(sh, out.as_ref(), &s, &inputs, &scene_defs, &usage);
         let t_send = Instant::now();
         // The program, its planes moved (not copied) into a set the pool keeps for again.
-        // The sound on its own, stamped with its own time (above).
-        send_audio(sh, audio, &mix_sound, stamps, offset);
+        // The sound on its own, stamped with its own time (above): a lost frame's first,
+        // to the program and the mixes that carry its sound.
+        if let Some((a, at, off)) = lost {
+            send_audio(sh, Some(a), &mix_sound, at, off, None);
+        }
+        send_audio(sh, audio, &mix_sound, stamps, offset, Some(now));
         if let Some(out) = out {
             self.send_program(sh, out, stamps);
         }
+        // A program read back straight into shared memory was read just now, after the
+        // GPU's parts were noted: its read counted in them too (it showed 0).
+        #[cfg(feature = "gpu")]
+        if let Some(g) = self.gpu.as_ref() {
+            let late = g.take_late_read();
+            if late > 0.0 {
+                sh.clock.gpu_parts[2]
+                    .store(((g.timing.2 + late) * 1000.0) as u64, Ordering::Relaxed);
+            }
+        }
+        // The mixes and the ISO taps are made from this frame's pictures: this frame's
+        // stamps, not the held program's (bug run 2026-12: a frame early on the GPU).
         self.mixes.frame(
             sh,
             &rs,
             &inputs,
             &scene_defs,
             &mut self.scene_drawer,
-            (due, stamps),
+            (due, now.0),
         );
-        iso_frame(&inputs, stamps);
-        tally(sh, &s, &inputs, &scene_defs);
+        iso_frame(&inputs, now.0, sh.rate());
+        tally(&inputs, &usage);
         let took = note_frame_parts(sh, t0, t_compose, t_mv, t_send);
         self.note_input_rates(&inputs);
-        sh.worst
+        sh.clock
+            .worst
             .lock_ok()
             .note(took, t0.saturating_duration_since(due).as_micros() as u64);
-        sh.frame_beat.beat();
+        sh.clock.frame_beat.beat();
         // For trying the restart (lab): one panic about 5 s in, with `IDN_CLOCK_CRASH_TEST`.
-        if self.crash_test && self.k >= 5 * self.num / self.den && sh.frame_beat.restarts() == 0 {
+        if self.crash_test
+            && self.k >= 5 * self.num / self.den
+            && sh.clock.frame_beat.restarts() == 0
+        {
             panic!("IDN_CLOCK_CRASH_TEST: the frame clock stops, as asked");
         }
         self.k += 1;
@@ -254,14 +336,16 @@ impl Clock {
 
     /// The CPU compositor's chroma this frame (§S.2a): the mode's while there is no GPU
     /// compositor (its 4:2:0 composed so, as the GPU's is), 4:2:2 beside one (its frames
-    /// too large for the GPU, the preview). Pictures are kept 4:2:0 where they come so
-    /// (decoded SpeedHQ) only then: composed in 4:2:0 on the CPU, none is made 4:2:2 first.
+    /// too large for the GPU, the preview), and 4:2:2 for an HDR program (made HDR from the
+    /// 4:2:2 composite, then taken down to 4:2:0 in 16 bits when it goes out so). Pictures
+    /// are kept 4:2:0 where they come so (decoded SpeedHQ, decoded H.264 and HEVC) only
+    /// then: composed in 4:2:0 on the CPU, none is made 4:2:2 first.
     fn cpu_chroma(&self, sh: &Shared, mode: crate::frame::Sampling) -> crate::frame::Sampling {
         #[cfg(feature = "gpu")]
         let on_cpu = self.gpu.is_none();
         #[cfg(not(feature = "gpu"))]
         let on_cpu = true;
-        let s = if on_cpu {
+        let s = if on_cpu && sh.outs.program_hdr.is_none() {
             mode
         } else {
             crate::frame::Sampling::S422
@@ -281,23 +365,45 @@ impl Clock {
     /// Sleeps until frame `k` is due and returns when that is; `None` (frames skipped)
     /// when the clock is far behind.
     fn wait_for_frame(&mut self, sh: &Shared) -> Option<Instant> {
+        use idn_open_protocol::audio::pace::Source;
         let (num, den, period) = (self.num, self.den, self.period);
+        // The setting, every frame (it may change while running; the switch
+        // `IDN_SWITCHER_CLOCK=own` holds it there whatever the setting): taken up by this
+        // frame's time. (Looked at once a second, and what was followed said only at the
+        // next look, a change took up to 2 s to show; a lab check.)
+        let own = sh.clock.own_forced || sh.clock.own_clock.load(Ordering::Relaxed);
+        self.pacer.set_prefer(own.then_some(Source::Own));
         // In 64 bits (`period * k as u32` wraps after 2³² frames).
-        let due = self.start + Duration::from_nanos(period.as_nanos() as u64 * self.k);
+        let due_mono = self.pacer.due(self.k);
+        // What is followed, for the state, as soon as it changes; and the routed sound's
+        // lanes told whether the frames that take it are on the site clock (a desk's mix
+        // paced by it then passes through after two steady seconds, idn-clock.md §C.3).
+        *sh.clock.source.lock_ok() = self.pacer.source_name();
+        sh.routing
+            .routed_mixer
+            .set_site_paced(self.pacer.source() == Source::Site);
+        // Its time stepped (site time set forward or back): it goes on from now, and no
+        // frame is behind for it.
+        let stepped = self.pacer.stepped();
+        let due =
+            self.base.0 + Duration::from_nanos(due_mono.saturating_sub(self.base.1).max(0) as u64);
+        // For the workers that make pictures ahead of each frame (`next_frame`): the grid
+        // from this frame on (it moves when the clock followed changes).
+        *sh.clock.frame_clock.lock_ok() = Some((due, period, self.k));
         let now = Instant::now();
         if let Some(d) = due.checked_duration_since(now) {
             std::thread::sleep(d);
-        } else if now - due > period * 3 {
+        } else if !stepped && now - due > period * 3 {
             // Far behind (a stall): skip ahead rather than rush.
             let skip = ((now - due).as_nanos() / period.as_nanos()) as u64;
-            sh.late.fetch_add(skip, Ordering::Relaxed);
+            sh.clock.late.fetch_add(skip, Ordering::Relaxed);
             self.k += skip;
             // The sound isn't skipped: the next frame carries what these frames would
             // have (up to a second). It was, and every stall left a gap in the program's
             // sound (85 gaps of 40–146 ms in 30 s were seen).
             self.samples_sent = self
                 .samples_sent
-                .max((rate() as u64 * self.k * den / num).saturating_sub(rate() as u64));
+                .max((sh.rate() as u64 * self.k * den / num).saturating_sub(sh.rate() as u64));
             return None;
         }
         Some(due)
@@ -316,33 +422,38 @@ impl Clock {
     ) -> Option<Option<Composed>> {
         let (w, h) = (self.w, self.h);
         let g = self.gpu.as_mut()?;
-        sh.views_on_gpu.store(true, Ordering::Relaxed);
+        sh.comp.views_on_gpu.store(true, Ordering::Relaxed);
         // On a GPU of its own memory, the program is kept for receivers on this machine
         // only while they take it there (§E.27).
-        g.share_program = sh.program_out.wants_gpu_pictures();
+        g.share_program = sh.outs.program_out.wants_gpu_pictures();
         // Not read back while nothing here or elsewhere wants its samples in memory
         // (no receiver over the network or reading memory, no recording or stream, no
         // multiview): §E.27.
-        let multiview_idle = sh.multiview_out.lock_ok().is_none()
-            && Instant::now() >= *sh.multiview_wanted.lock_ok();
+        let multiview_idle = sh.mv.multiview_out.lock_ok().is_none()
+            && Instant::now() >= *sh.mv.multiview_wanted.lock_ok();
         // (An HDR program always: it is made HDR from its samples.)
-        let wanted = sh.program_out.samples_wanted() || sh.program_hdr.is_some();
+        let wanted = sh.outs.program_out.samples_wanted() || sh.outs.program_hdr.is_some();
         // (Not only while it is shared there: with nothing taking it at all, a 2160p
         // program was read back each frame for nobody, 6-12 ms of the frame, lab 350.)
-        // The multiview takes its program tile shrunk on the GPU (`program_small`):
+        // The multiview takes its program tile shrunk on the GPU (`program_small_on_gpu`):
         // it needs none of it here either.
         g.gpu_only = !wanted;
+        // An HDR program composed in HDR there goes out from its 16-bit picture: its
+        // 8-bit one is read back only for the multiview (scaled here when the GPU can't
+        // shrink it), else not at all. A frame too large for the 16-bit pass is
+        // still read, to be made HDR here.
+        g.hdr_skips_8bit = sh.outs.program_hdr.is_some() && multiview_idle;
         // Wanted only by receivers reading this machine's shared memory: read back
         // straight into it, not into this memory first (§E.26).
         // `IDN_SWITCHER_RING_READ=0`: into this memory as before (to compare).
         // Not while a recorder takes the program on the GPU: read into the ring on one
         // memory, the program is neither there nor in this memory for it (lab 348-A).
         let ring_only = wanted
-            && sh.program_hdr.is_none()
+            && sh.outs.program_hdr.is_none()
             && multiview_idle
-            && !sh.program_out.samples_wanted_off_ring()
-            && !sh.program_out.gpu_taps_wanting()
-            && idn_common::switches::on("IDN_SWITCHER_RING_READ");
+            && !sh.outs.program_out.samples_wanted_off_ring()
+            && !sh.outs.program_out.gpu_taps_wanting()
+            && self.ring_read;
         if ring_only != g.ring_only {
             idn_open_protocol::log::log(if ring_only {
                 "switcher: the program read back straight into shared memory (only receivers on this machine want it in memory)"
@@ -351,17 +462,20 @@ impl Clock {
             });
         }
         g.ring_only = ring_only;
-        g.out_chroma = out_chroma_of(self.chroma, ring_only);
+        g.out_chroma = out_chroma_of(self.chroma);
+        // An HDR program's 16-bit pass writes 4:2:0 (P016) when the output takes it
+        // (§S.2a); its 8-bit pass stays 4:2:2, for the lifts and the CPU's HDR fallback.
+        g.hdr_420 = self.chroma.1;
         // The program's own picture, whole at its size and without alpha (a file, an
         // opaque scene), with nothing on it: sent as it is, a frame late as the
         // compositor's are, the compositor's last frame read out first. Composed, a
         // 2160p scene went up and the program came back: 15 ms of the frame and
         // 50 MB of copies.
         // (Not for an HDR program: it is composed, to be composed in HDR too.)
-        let direct = (bare(rs) && sh.program_hdr.is_none())
+        let direct = (bare(rs) && sh.outs.program_hdr.is_none())
             .then(|| rs.program.and_then(|i| inputs.get(&i)))
             .flatten()
-            .and_then(|sl| sl.latest.lock_ok().clone())
+            .and_then(|sl| sl.pics.latest.lock_ok().clone())
             .filter(|p| (p.width, p.height) == (w, h) && p.a.is_none() && !p.deferred());
         let mut f = recycled(&mut self.pool);
         let held_direct = &mut self.held_direct;
@@ -373,16 +487,18 @@ impl Clock {
                     held_direct.take()
                 };
                 *held_direct = Some(Composed::Shared(p));
-                sh.gpu_parts
+                sh.clock
+                    .gpu_parts
                     .iter()
                     .for_each(|t| t.store(0, Ordering::Relaxed));
                 last
             }),
             None => {
-                let views = sh.views.lock_ok().clone();
+                let views = sh.cams.views.lock_ok().clone();
                 let scene = gpu_scene(rs, inputs, w, h, &self.black, &views, due);
                 g.compose_next(&scene, &mut f).map(|ready| {
                     for (slot, ms) in sh
+                        .clock
                         .gpu_parts
                         .iter()
                         .zip([g.timing.0, g.timing.1, g.timing.2])
@@ -404,9 +520,7 @@ impl Clock {
             // One frame's pictures too large for the GPU's buffers together: that frame
             // on the CPU, the GPU kept (bug run L4-4: off it for good), said once.
             Err(e) if e.starts_with(crate::TOO_LARGE) => {
-                static SAID: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !SAID.swap(true, Ordering::Relaxed) {
+                if !std::mem::replace(&mut self.said_too_large, true) {
                     idn_open_protocol::log::log(&format!(
                         "switcher: {e}; such frames composed on the CPU"
                     ));
@@ -434,27 +548,30 @@ impl Clock {
                 idn_open_protocol::log::log(&format!(
                     "switcher: the GPU failed ({e}); compositing on the CPU"
                 ));
-                *sh.compositor.lock_ok() = format!("CPU (the GPU failed: {e})");
-                sh.program_out.use_gpu(None);
-                for o in sh.mix_outs.lock_ok().values() {
+                *sh.comp.compositor.lock_ok() = format!("CPU (the GPU failed: {e})");
+                sh.outs.program_out.use_gpu(None);
+                for o in sh.outs.mix_outs.lock_ok().values() {
                     o.use_gpu(None);
                 }
                 self.mixes.gpu.clear();
+                sh.comp.gpu_filters.remove();
                 // Inputs on that GPU too, as at a failed start: inputs opened from now
                 // take none, and those open go on in memory (else after a lost device
                 // every network input is black).
-                *sh.gpu_hand.lock_ok() = None;
-                *sh.gpu_seed.lock_ok() = Some(Err(format!("the GPU failed earlier: {e}")));
+                *sh.comp.gpu_hand.lock_ok() = None;
+                *sh.comp.gpu_seed.lock_ok() = Some(Err(format!("the GPU failed earlier: {e}")));
                 for slot in sh.inputs.lock_ok().values() {
-                    if let Some(i) = slot.input.lock_ok().as_ref() {
+                    if let Some(i) = slot.link.input.lock_ok().as_ref() {
                         i.stop_using_gpu();
                     }
                 }
                 self.gpu = None;
-                self.held_audio = None;
+                // (Its frame in the pipeline is lost; the sound held for it goes out with
+                // the next frame's, `frame_sound`.)
+                self.held_direct = None;
                 // Virtual shots' workers make whole pictures again (they stayed small,
                 // a frame in four, on the CPU's program).
-                sh.views_on_gpu.store(false, Ordering::Relaxed);
+                sh.comp.views_on_gpu.store(false, Ordering::Relaxed);
                 None
             }
         }
@@ -472,32 +589,39 @@ impl Clock {
         stamps: (i64, i64),
         pipelined: bool,
     ) -> FrameSound {
-        let n = (rate() as u64 * (self.k + 1) * self.den / self.num - self.samples_sent) as usize;
+        let n =
+            (sh.rate() as u64 * (self.k + 1) * self.den / self.num - self.samples_sent) as usize;
         self.samples_sent += n as u64;
         let Sound {
             channels,
             offset,
             mix_sound,
         } = self.sound.frame(sh, s, inputs, scene_defs, n, stamps);
-        let audio = AudioBlock {
-            sample_rate: rate(),
-            channels,
-        };
+        let audio = AudioBlock::new(sh.rate(), channels);
+        let now = (stamps, offset);
         // Pipelined, the frame that came out is the last one: so is its sound.
-        let (audio, stamps, offset) = if pipelined {
+        let (audio, stamps, offset, lost) = if pipelined {
             match self.held_audio.replace((audio, stamps.0, stamps.1, offset)) {
-                Some((a, tc, ts, off)) => (Some(a), (tc, ts), off),
-                None => (None, stamps, 0),
+                Some((a, tc, ts, off)) => (Some(a), (tc, ts), off, None),
+                None => (None, stamps, 0, None),
             }
         } else {
-            (Some(audio), stamps, offset)
+            // The pipeline given up (the GPU failed): the sound held for its lost frame
+            // goes first, with its own stamps (a frame's sound was never sent).
+            let lost = self
+                .held_audio
+                .take()
+                .map(|(a, tc, ts, off)| (a, (tc, ts), off));
+            (Some(audio), stamps, offset, lost)
         };
         FrameSound {
             n,
             audio,
             stamps,
             offset,
+            now,
             mix_sound,
+            lost,
         }
     }
 
@@ -511,7 +635,7 @@ impl Clock {
         scene_defs: &BTreeMap<u32, Vec<crate::scene::Item>>,
         n: usize,
     ) {
-        if let Some(po) = &sh.preview_out {
+        if let Some(po) = &sh.outs.preview_out {
             // Its sound: the preview scene's loudest input's (§S.25).
             let sound = s
                 .preview
@@ -528,17 +652,20 @@ impl Clock {
     }
 
     /// The multiview, about 15 times a second, while it's sent or looked at: a job for
-    /// its thread with the program `out` at its tile's size.
+    /// its thread with the program `out` at its tile's size and this frame's `usage`
+    /// (its tally).
     fn send_multiview(
         &mut self,
         sh: &Shared,
         out: Option<&Composed>,
         s: &State,
         inputs: &BTreeMap<u32, Arc<Slot>>,
-        scene_defs: &BTreeMap<u32, Vec<crate::scene::Item>>,
+        scene_defs: &Arc<BTreeMap<u32, Vec<crate::scene::Item>>>,
+        usage: &Arc<Usage>,
     ) {
         let (w, h) = (self.w, self.h);
-        let every = (self.num / self.den / 15).max(1);
+        // (As the multiview output's rate says.)
+        let every = u64::from(multiview_every(sh.cfg.fps));
         let wanted = multiview_wanted(sh);
         if let Some(out) = out
             && wanted
@@ -561,13 +688,13 @@ impl Clock {
             // (Read back on the multiview's thread: waited for here, it lengthened the
             // frame.)
             #[cfg(feature = "gpu")]
-            if out.y.is_empty()
+            if out.y().is_empty()
                 && let Some(g) = self.gpu.as_mut()
                 && let Some((pic, hand)) = g.program_small_on_gpu(tw, th)
             {
                 small = Some(MultiviewProgram::OnGpu(pic, hand, (tw, th)));
             }
-            if small.is_none() && !out.y.is_empty() {
+            if small.is_none() && !out.y().is_empty() {
                 small = Some(MultiviewProgram::Here(out.fitted(tw, th)));
             }
             if let Some(program) = small {
@@ -575,8 +702,9 @@ impl Clock {
                     state: s.clone(),
                     inputs: inputs.clone(),
                     scenes: scene_defs.clone(),
+                    usage: usage.clone(),
                     layout,
-                    program,
+                    program: Some(program),
                     size: (w, h),
                 });
             }
@@ -587,16 +715,16 @@ impl Clock {
     /// its closed captions.
     fn send_program(&mut self, sh: &Shared, out: Composed, stamps: (i64, i64)) {
         let (w, h) = (self.w, self.h);
-        // An HDR program composed on the GPU (P216), taken before the program's 8-bit
-        // planes borrow the GPU below.
+        // An HDR program composed on the GPU (P216, or P016 when written 4:2:0), taken
+        // before the program's 8-bit planes borrow the GPU below.
         #[cfg(feature = "gpu")]
-        let hdr_from_gpu = if sh.program_hdr.is_some() {
+        let hdr_from_gpu = if sh.outs.program_hdr.is_some() {
             self.gpu.as_mut().and_then(|g| g.take_hdr())
         } else {
             None
         };
         #[cfg(not(feature = "gpu"))]
-        let hdr_from_gpu: Option<Vec<u16>> = None;
+        let hdr_from_gpu: Option<(Vec<u16>, bool)> = None;
         // Composed on the GPU and still there: shared from there too (§E.27). Passed
         // through as it came: uploaded once, while a receiver here takes it on the GPU.
         // Left for the shared memory to read straight from the GPU's mapped memory.
@@ -606,12 +734,15 @@ impl Clock {
                 let g: &crate::gpu::Gpu = g;
                 (g.program_on_gpu(), g.read_pending().then_some(g))
             }
-            (Composed::Shared(p), Some(g)) if sh.program_out.wants_gpu_pictures() => {
+            (Composed::Shared(p), Some(g)) if sh.outs.program_out.wants_gpu_pictures() => {
                 (g.upload_program(p), None)
             }
             _ => (None, None),
         };
-        let want = if self.chroma.1 {
+        // An HDR program's 8-bit planes stay 4:2:2 (made HDR from them on the CPU, when
+        // they are): its own chroma is the HDR picture's, taken down in 16 bits.
+        let hdr_420 = sh.outs.program_hdr.is_some().then_some(self.chroma.1);
+        let want = if self.chroma.1 && hdr_420.is_none() {
             crate::frame::Sampling::S420
         } else {
             crate::frame::Sampling::S422
@@ -625,7 +756,14 @@ impl Clock {
             caption_next(sh, self.num, self.den);
             return;
         }
-        note_sent(sh, sent);
+        note_sent(
+            sh,
+            match hdr_420 {
+                Some(true) => crate::frame::Sampling::S420,
+                Some(false) => crate::frame::Sampling::S422,
+                None => sent,
+            },
+        );
         // The GPU's copy only where it is laid out as sent: a frame written in the other
         // chroma the frame before (pipelined), or a direct picture uploaded 4:2:2 and sent
         // 4:2:0, goes from memory.
@@ -635,10 +773,11 @@ impl Clock {
         f.layout = sent.fourcc();
         (f.timecode, f.timestamp) = (Some(stamps.0), Some(stamps.1));
         caption_next(sh, self.num, self.den);
+        let hdr = (hdr_from_gpu, hdr_420 == Some(true));
         #[cfg(feature = "gpu")]
-        send_program_picture(sh, f, (w, h), hdr_from_gpu, on_gpu, ring);
+        send_program_picture(sh, f, (w, h), hdr, on_gpu, ring);
         #[cfg(not(feature = "gpu"))]
-        send_program_picture(sh, f, (w, h), hdr_from_gpu);
+        send_program_picture(sh, f, (w, h), hdr);
     }
 
     /// The inputs' picture rates, once a second.
@@ -646,9 +785,10 @@ impl Clock {
         if self.fps_at.elapsed() >= Duration::from_secs(1) {
             let secs = self.fps_at.elapsed().as_secs_f64();
             for (id, slot) in inputs {
-                let seq = slot.seq.load(Ordering::Relaxed);
+                // (The pictures that came: not `pics.seq`, which redraws count too.)
+                let seq = slot.status.arrived.load(Ordering::Relaxed);
                 let before = self.fps_seq.insert(*id, seq).unwrap_or(seq);
-                slot.fps.store(
+                slot.status.fps.store(
                     ((seq - before) as f64 / secs * 100.0).round() as u32,
                     Ordering::Relaxed,
                 );
@@ -660,11 +800,13 @@ impl Clock {
 
 /// Lanes an earlier run of this clock made (it restarted after a panic) dropped: this
 /// run knows only its own, and an input left with one went on being mixed into the
-/// program (and the monitor) for good (bug round 2026-11-09).
-fn drop_earlier_lanes(sh: &Shared) {
+/// program (and the monitor) for good (bug round 2026-11-09). The Preview output's too:
+/// a new run's preview follows only its own (bug run 2026-12).
+pub(super) fn drop_earlier_lanes(sh: &Shared) {
     for slot in sh.inputs.lock_ok().values() {
-        *slot.lane.lock_ok() = None;
-        *slot.monitor_lane.lock_ok() = None;
+        *slot.sound.lane.lock_ok() = None;
+        *slot.sound.monitor_lane.lock_ok() = None;
+        *slot.sound.preview_lane.lock_ok() = None;
     }
 }
 
@@ -672,20 +814,25 @@ fn drop_earlier_lanes(sh: &Shared) {
 /// `None` (compositing on the CPU) when it couldn't be made.
 #[cfg(feature = "gpu")]
 fn start_gpu(sh: &Shared) -> Option<crate::gpu::Gpu> {
-    let made = sh.gpu_made.lock_ok().take().unwrap_or_else(|| make_gpu(sh));
+    let made = sh
+        .comp
+        .gpu_made
+        .lock_ok()
+        .take()
+        .unwrap_or_else(|| make_gpu(sh));
     match made {
         Ok(mut g) => {
             // An HDR program composed in its space on the GPU too (R.24, §S.34).
-            if sh.program_hdr.is_some() {
+            if sh.outs.program_hdr.is_some() {
                 g.set_hdr(sh.cfg.hdr);
             }
             // The program's pictures shared GPU to GPU with receivers on this machine
             // on the same GPU (the monitor, display outputs: §E.27).
             // (Not an HDR program: it is made HDR from its samples, in memory.)
-            if sh.program_hdr.is_none() {
-                sh.program_out.use_gpu(Some(g.hand_in()));
+            if sh.outs.program_hdr.is_none() {
+                sh.outs.program_out.use_gpu(Some(g.hand_in()));
             }
-            *sh.compositor.lock_ok() = if gpu_pictures() {
+            *sh.comp.compositor.lock_ok() = if gpu_pictures() {
                 format!("GPU: {} (SpeedHQ in {:?})", g.name, g.precision())
             } else {
                 format!("GPU: {} (SpeedHQ decoded on the CPU)", g.name)
@@ -694,8 +841,8 @@ fn start_gpu(sh: &Shared) -> Option<crate::gpu::Gpu> {
         }
         Err(e) => {
             idn_open_protocol::log::log(&format!("switcher: compositing on the CPU ({e})"));
-            *sh.compositor.lock_ok() = format!("CPU ({e})");
-            *sh.gpu_hand.lock_ok() = None;
+            *sh.comp.compositor.lock_ok() = format!("CPU ({e})");
+            *sh.comp.gpu_hand.lock_ok() = None;
             None
         }
     }
@@ -705,7 +852,7 @@ fn start_gpu(sh: &Shared) -> Option<crate::gpu::Gpu> {
 /// scene worker of an earlier run stops when it sees a later one (else each restart left
 /// one more drawing).
 fn spawn_scene_worker(sh: &Arc<Shared>, drawer: SceneDrawer) {
-    let run = sh.clock_runs.fetch_add(1, Ordering::Relaxed) + 1;
+    let run = sh.clock.clock_runs.fetch_add(1, Ordering::Relaxed) + 1;
     let shared = Arc::downgrade(sh);
     if let Err(e) = std::thread::Builder::new()
         .name("idn-switcher-sc".into())
@@ -768,7 +915,7 @@ fn picker<'a>(
 fn frame_stamps(sh: &Shared, due: Instant, t0: Instant) -> (i64, i64) {
     let lag = (t0.saturating_duration_since(due).as_nanos() / 100) as i64;
     (
-        sh.program_out.timecode_now() - lag,
+        sh.outs.program_out.timecode_now() - lag,
         idn_open_protocol::api::timestamp_now() - lag,
     )
 }
@@ -812,7 +959,7 @@ fn advance_state(sh: &Shared, dt: f32) -> State {
         }
     }
     // Scene layers fading in or out (§S.12): the state moves with them.
-    if !sh.layer_fades.lock_ok().is_empty() {
+    if !sh.layers.layer_fades.lock_ok().is_empty() {
         moved = true;
     }
     let ftb_target = if s.ftb { 1.0 } else { 0.0 };
@@ -856,29 +1003,47 @@ fn resolve_buses(
 }
 
 /// The frame's sound sent: to each mix (its own feed, or the program's) and the program,
-/// stamped with its own time plus `offset`.
+/// stamped with its own time plus `offset`. The mixes with a feed of their own (in
+/// `mix_sound`) are stamped with `fed`, this frame's stamps and offset (made now, as their
+/// pictures are); without it they are left out: theirs went with this frame already.
 fn send_audio(
     sh: &Shared,
     audio: Option<AudioBlock>,
     mix_sound: &BTreeMap<u32, AudioBlock>,
     stamps: (i64, i64),
     offset: i64,
+    fed: Option<((i64, i64), i64)>,
 ) {
     if let Some(a) = audio {
         // The mixes carry the stream's sound too, or their own feed (§S.26).
         let outs: Vec<(u32, Arc<Output>)> = sh
+            .outs
             .mix_outs
             .lock_ok()
             .iter()
             .map(|(id, o)| (*id, o.clone()))
             .collect();
+        let opts = AudioOptions {
+            timecode: Some(stamps.0 + offset),
+            timestamp: Some(stamps.1 + offset),
+            ..Default::default()
+        };
         for (id, o) in &outs {
-            let block = mix_sound.get(id).cloned().unwrap_or_else(|| a.clone());
-            let _ = o.send_audio_at(block, Some(stamps.0 + offset), stamps.1 + offset);
+            let (block, opts) = match (mix_sound.get(id), fed) {
+                (Some(own), Some((at, off))) => (
+                    own.clone(),
+                    AudioOptions {
+                        timecode: Some(at.0 + off),
+                        timestamp: Some(at.1 + off),
+                        ..Default::default()
+                    },
+                ),
+                (Some(_), None) => continue,
+                (None, _) => (a.clone(), opts.clone()),
+            };
+            let _ = o.send_audio(block, opts);
         }
-        let _ = sh
-            .program_out
-            .send_audio_at(a, Some(stamps.0 + offset), stamps.1 + offset);
+        let _ = sh.outs.program_out.send_audio(a, opts);
     }
 }
 
@@ -892,27 +1057,26 @@ pub(super) type SharedPlanes = Option<(
 /// The GPU compositor's output chroma for this frame (§S.2a), from the mode and whether
 /// the program output takes 4:2:0 as it is (`chroma`): 4:2:0 written as 4:2:0 then, else
 /// written as 4:2:2 (the one up-conversion, made in the same pass and shared by all that
-/// take the program). Never 4:2:0 while the program is read straight into shared memory:
-/// its receivers take 4:2:2.
+/// take the program). Read straight into shared memory too: its readers then all take
+/// 4:2:0 (§E.16.4; else the feed is 4:2:2), and `read_into` writes the 4:2:0 layout.
 #[cfg(feature = "gpu")]
-pub(super) fn out_chroma_of(
-    chroma: (crate::frame::Sampling, bool),
-    ring_only: bool,
-) -> crate::gpu::OutChroma {
+pub(super) fn out_chroma_of(chroma: (crate::frame::Sampling, bool)) -> crate::gpu::OutChroma {
     use crate::gpu::OutChroma;
     match chroma {
         (crate::frame::Sampling::S422, _) => OutChroma::S422,
-        (crate::frame::Sampling::S420, true) if !ring_only => OutChroma::S420,
-        (crate::frame::Sampling::S420, _) => OutChroma::S420As422,
+        (crate::frame::Sampling::S420, true) => OutChroma::S420,
+        (crate::frame::Sampling::S420, false) => OutChroma::S420As422,
     }
 }
 
 /// The program's planes in chroma `want` (§S.2a), and the chroma they are in: a composed
-/// frame's moved into a set from `pool`; a shared picture's made once and kept in
+/// frame's handed over (kept in `pool` to be used again); a shared picture's shared with it
+/// (no copy) when it is laid out as `want`, else made once and kept in
 /// `shared_planes` while it is shown. A frame of the other chroma is converted (on the CPU
 /// path: a 4:2:2 composite averaged down to 4:2:0 once; on the GPU, a frame composed in
-/// 4:2:0 the frame before an output came to need 4:2:2: written twice up). A frame with
-/// no samples here (sizes only, read from the GPU later) goes in its own chroma.
+/// 4:2:0 the frame before an output came to need 4:2:2: written twice up; a direct
+/// picture of the other chroma). A frame with no samples here (sizes only, read from the
+/// GPU later) goes in its own chroma.
 pub(super) fn program_planes(
     out: Composed,
     want: crate::frame::Sampling,
@@ -925,27 +1089,41 @@ pub(super) fn program_planes(
             let sampling = f.sampling;
             (to_planes(f, pool), sampling)
         }
-        // The same picture as last frame: the same planes.
-        Composed::Shared(f) => match &*shared_planes {
-            Some((last, s, p))
-                if *s == want && last.upgrade().is_some_and(|l| Arc::ptr_eq(&l, &f)) =>
-            {
-                (p.clone(), *s)
+        Composed::Shared(f) => {
+            // Passed through as it is: its own planes, shared.
+            if let Some(p) = f.planes_shared(Some(want)) {
+                return (p, want);
             }
-            _ => {
-                let pic = in_chroma((*f).clone(), want);
-                let sampling = pic.sampling;
-                let p = Arc::new(pic.into_planes());
-                *shared_planes = Some((Arc::downgrade(&f), sampling, p.clone()));
-                (p, sampling)
+            match &*shared_planes {
+                // The same picture as last frame: the same planes.
+                Some((last, s, p))
+                    if *s == want && last.upgrade().is_some_and(|l| Arc::ptr_eq(&l, &f)) =>
+                {
+                    (p.clone(), *s)
+                }
+                _ => {
+                    // Converted once, straight into the planes; a picture without
+                    // its samples here made as a composed one is.
+                    let (p, sampling) = match f.planes_copied(Some(want)) {
+                        Some(p) => (Arc::new(p), want),
+                        None => {
+                            let pic = in_chroma((*f).clone(), want);
+                            let sampling = pic.sampling;
+                            (pic.into_shared_planes(), sampling)
+                        }
+                    };
+                    *shared_planes = Some((Arc::downgrade(&f), sampling, p.clone()));
+                    (p, sampling)
+                }
             }
-        },
+        }
     }
 }
 
 /// `f` in chroma `want`, where it has samples to convert; else as it is.
 fn in_chroma(f: Frame, want: crate::frame::Sampling) -> Frame {
-    let f = if f.deferred() { f.pixels() } else { f };
+    // (A 4:2:0 picture as coefficients or on the GPU: its own rows for 4:2:0.)
+    let f = if f.deferred() { f.pixels_as(want) } else { f };
     if f.sampling == want || !f.has_samples() {
         return f;
     }
@@ -962,31 +1140,33 @@ fn caption_next(sh: &Shared, num: u64, den: u64) {
     if c.on {
         let after = c.clear_after;
         let cc = c.captioner.next_frame(num as f64 / den as f64, after);
-        sh.program_out.caption_next(cc);
+        sh.outs.program_out.caption_next(cc);
     }
 }
 
 /// The program's picture `f` (`size`) sent: an HDR program made HDR on its own thread
-/// (from the GPU's P216 `hdr_from_gpu` when there is one), else sent from the GPU
-/// (`on_gpu`) or read back from it (`ring`) where it is still there, or from memory.
+/// (from the GPU's 16-bit picture in `hdr`, P216 or P016 (`true`), when there is one) and
+/// sent 4:2:0 when `hdr.1` says so; else sent from the GPU (`on_gpu`) or read back from it
+/// (`ring`) where it is still there, or from memory.
 fn send_program_picture(
     sh: &Shared,
     f: PlanarFrame,
     size: (usize, usize),
-    hdr_from_gpu: Option<Vec<u16>>,
+    (hdr_from_gpu, hdr_420): (Option<(Vec<u16>, bool)>, bool),
     #[cfg(feature = "gpu")] on_gpu: Option<(&wgpu::Buffer, [idn_open_protocol::gpu::PlaneAt; 3])>,
     #[cfg(feature = "gpu")] ring: Option<&crate::gpu::Gpu>,
 ) {
     let (w, h) = size;
     // An HDR program: made HDR and sent on its own thread (the frame clock never
     // waits for the conversion).
-    if let Some(hdr) = &sh.program_hdr {
-        // Composed in HDR on the GPU: sent as it came back (P216).
-        if let Some(p216) = hdr_from_gpu {
-            sh.hdr_path.store(1, Ordering::Relaxed);
-            hdr.send_p216(p216, (w, h), (f.timecode, f.timestamp));
+    if let Some(hdr) = &sh.outs.program_hdr {
+        // Composed in HDR on the GPU: sent as it came back (P216 or P016), in the other
+        // layout only for the frame after the feed changed (pipelined).
+        if let Some((data, is_420)) = hdr_from_gpu {
+            sh.comp.hdr_path.store(1, Ordering::Relaxed);
+            hdr.send_hdr16(data, is_420, (w, h), (f.timecode, f.timestamp), hdr_420);
         } else {
-            sh.hdr_path.store(2, Ordering::Relaxed);
+            sh.comp.hdr_path.store(2, Ordering::Relaxed);
             #[cfg(feature = "gpu")]
             let f = match ring {
                 Some(g) if f.planes.first().is_some_and(|p| p.data.is_empty()) => {
@@ -1005,30 +1185,32 @@ fn send_program_picture(
             };
             #[cfg(feature = "gpu")]
             let _ = on_gpu;
-            hdr.send(f);
+            hdr.send(f, hdr_420);
         }
     } else {
         // (A frame left on the GPU has planes with sizes only: sent so, or not at all.)
         #[cfg(feature = "gpu")]
         let _ = match (on_gpu, ring) {
             (Some((buffer, from)), Some(g)) => {
-                sh.program_out
+                sh.outs
+                    .program_out
                     .send_planes_gpu_filled(f, buffer, &from, &mut |p| g.read_into(p))
             }
             (None, Some(g)) => sh
+                .outs
                 .program_out
                 .send_planes_filled(f, &mut |p| g.read_into(p)),
             (on_gpu, None) => match on_gpu {
                 Some((buffer, from)) if f.planes.first().is_some_and(|p| p.data.is_empty()) => {
-                    sh.program_out.send_planes_gpu_sizes(f, buffer, &from)
+                    sh.outs.program_out.send_planes_gpu_sizes(f, buffer, &from)
                 }
                 _ if f.planes.first().is_some_and(|p| p.data.is_empty()) => Ok(()),
-                Some((buffer, from)) => sh.program_out.send_planes_gpu(f, buffer, &from),
-                None => sh.program_out.send_planes(f),
+                Some((buffer, from)) => sh.outs.program_out.send_planes_gpu(f, buffer, &from),
+                None => sh.outs.program_out.send_planes(f),
             },
         };
         #[cfg(not(feature = "gpu"))]
-        let _ = sh.program_out.send_planes(f);
+        let _ = sh.outs.program_out.send_planes(f);
     }
 }
 
@@ -1043,11 +1225,11 @@ fn note_frame_parts(
     t_send: Instant,
 ) -> u64 {
     let took = t0.elapsed().as_micros() as u64;
-    sh.frame_us.store(took, Ordering::Relaxed);
+    sh.clock.frame_us.store(took, Ordering::Relaxed);
     let us = |a: Instant, b: Instant| b.saturating_duration_since(a).as_micros() as u64;
-    sh.parts[0].store(us(t0, t_compose), Ordering::Relaxed);
-    sh.parts[1].store(us(t_mv, t_send), Ordering::Relaxed);
-    sh.parts[2].store(
+    sh.clock.parts[0].store(us(t0, t_compose), Ordering::Relaxed);
+    sh.clock.parts[1].store(us(t_mv, t_send), Ordering::Relaxed);
+    sh.clock.parts[2].store(
         took.saturating_sub(us(t0, t_compose) + us(t_mv, t_send)),
         Ordering::Relaxed,
     );
@@ -1056,19 +1238,19 @@ fn note_frame_parts(
 
 /// ISO recording: each tapped input's newest picture, stamped as this program frame
 /// (`stamps`: its files line up with the program's), with its own sound since the last
-/// frame.
-pub(super) fn iso_frame(inputs: &BTreeMap<u32, Arc<Slot>>, stamps: (i64, i64)) {
+/// frame (at its own rate, else the program's, `program_rate`).
+pub(super) fn iso_frame(inputs: &BTreeMap<u32, Arc<Slot>>, stamps: (i64, i64), program_rate: u32) {
     for slot in inputs.values() {
-        let mut iso = slot.iso.lock_ok();
+        let mut iso = slot.rec.iso.lock_ok();
         if iso.is_empty() {
             continue;
         }
-        let Some(pic) = slot.latest.lock_ok().clone() else {
+        let Some(pic) = slot.pics.latest.lock_ok().clone() else {
             continue;
         };
-        let audio = std::mem::take(&mut *slot.iso_audio.lock_ok());
-        let rate = match slot.iso_rate.load(Ordering::Relaxed) {
-            0 => rate(),
+        let audio = std::mem::take(&mut *slot.rec.iso_audio.lock_ok());
+        let rate = match slot.rec.iso_rate.load(Ordering::Relaxed) {
+            0 => program_rate,
             r => r,
         };
         // A tap that is behind skips the picture but not the sound: kept, it goes with
@@ -1109,18 +1291,17 @@ pub(super) fn monitor_frame(
     scenes: &BTreeMap<u32, Vec<crate::scene::Item>>,
     stream: &[Vec<f32>],
     n: usize,
-    latency: u32,
     from: &mut Vec<(u32, u32)>,
 ) {
     let m = &s.monitor;
-    let mut out = sh.monitor_out.lock_ok();
+    let mut out = sh.monitor.monitor_out.lock_ok();
     out.stream.add(stream);
     #[cfg(feature = "card")]
-    let card = sh.monitor_card.lock_ok().as_ref().map(|c| c.lane());
+    let card = sh.monitor.monitor_card.lock_ok().as_ref().map(|c| c.lane());
     #[cfg(not(feature = "card"))]
     let card: Option<Arc<Lane>> = None;
     let listening = out.listened.is_some_and(|t| t.elapsed() < LISTEN_KEEP);
-    let received = sh.monitor_net.receivers() > 0;
+    let received = sh.monitor.monitor_net.receivers() > 0;
     let active = card.is_some()
         || listening
         || received
@@ -1146,18 +1327,24 @@ pub(super) fn monitor_frame(
     .into_iter()
     .filter_map(|id| {
         let slot = inputs.get(&id)?;
-        Some((id, latency + slot.audio_offset_ms.load(Ordering::Relaxed)))
+        Some((id, sound_latency_ms(slot)))
     })
     .collect();
-    follow(&sh.monitor_mixer, inputs, |sl| &sl.monitor_lane, want, from);
+    follow(
+        &sh.monitor.monitor_mixer,
+        inputs,
+        |sl| &sl.sound.monitor_lane,
+        want,
+        from,
+    );
     if !active {
-        out.monitor.add(&[]);
+        out.monitor.add::<Vec<f32>>(&[]);
         return;
     }
     let solo_or_preview = !m.solo.is_empty() || m.preview;
     let mut ch: Vec<Vec<f32>> = if solo_or_preview {
         let mut buf = vec![0f32; n * 2];
-        sh.monitor_mixer.fill(&mut buf);
+        sh.monitor.monitor_mixer.fill(&mut buf);
         (0..2)
             .map(|c| buf.iter().skip(c).step_by(2).copied().collect())
             .collect()
@@ -1174,17 +1361,22 @@ pub(super) fn monitor_frame(
             *v *= g;
         }
     }
+    // (Shared from here: the monitor's network send copies nothing.)
+    let ch = idn_open_protocol::api::Samples::share(ch);
     out.monitor.add(&ch);
     if let Some(lane) = card {
-        lane.push(rate(), &ch, &[(0, 0), (1, 1)]);
+        lane.push(sh.rate(), &ch, &[(0, 0), (1, 1)]);
     }
     if received {
-        let _ = sh.monitor_net.send_audio(
-            AudioBlock {
-                sample_rate: rate(),
-                channels: ch.clone(),
+        // Stamped with the frame's due moment, as the program's sound is (at the send's
+        // own moment its stamps stepped unevenly: 0.1 to 3.7 ms, lab round 2026-12).
+        let _ = sh.monitor.monitor_net.send_audio(
+            AudioBlock::shared(sh.rate(), ch.clone()),
+            AudioOptions {
+                timestamp: idn_open_protocol::audio::block_due_said()
+                    .map(idn_open_protocol::api::timestamp_at),
+                ..AudioOptions::default()
             },
-            None,
         );
     }
     if listening {
@@ -1193,85 +1385,28 @@ pub(super) fn monitor_frame(
                 out.ring.push_back((c[i].clamp(-1.0, 1.0) * 32767.0) as i16);
             }
         }
-        let extra = out.ring.len().saturating_sub(listen_ring() * 2);
+        let extra = out.ring.len().saturating_sub(listen_ring(sh.rate()) * 2);
         out.ring.drain(..extra);
         out.end += n as u64;
-        sh.monitor_ready.notify_all();
+        sh.monitor.monitor_ready.notify_all();
     }
-}
-
-/// The inputs whose sound `id` carries, each at its level, loudest first (§S.12): itself;
-/// a virtual shot's or preset's camera; a scene's inputs (nested scenes' too), each at its
-/// item's volume (none while muted or hidden), times the scene's own level inside
-/// another. An input in a scene more than once is heard once, at its loudest.
-pub(super) fn sound_of(
-    id: u32,
-    scenes: &BTreeMap<u32, Vec<crate::scene::Item>>,
-    inputs: &BTreeMap<u32, Arc<Slot>>,
-) -> Vec<(u32, f32)> {
-    fn walk(
-        id: u32,
-        gain: f32,
-        depth: usize,
-        scenes: &BTreeMap<u32, Vec<crate::scene::Item>>,
-        inputs: &BTreeMap<u32, Arc<Slot>>,
-        out: &mut BTreeMap<u32, f32>,
-    ) {
-        if depth > crate::scene::MAX_DEPTH + 2 {
-            return;
-        }
-        if let Some(items) = scenes.get(&id) {
-            for it in items {
-                if let crate::scene::ItemSource::Input(src) = it.source
-                    && src != id
-                {
-                    walk(src, gain * it.sound_gain(), depth + 1, scenes, inputs, out);
-                }
-            }
-            return;
-        }
-        match inputs.get(&id).map(|s| &s.source) {
-            Some(Source::Ptz { camera, .. }) | Some(Source::Virtual { input: camera, .. }) => {
-                walk(*camera, gain, depth + 1, scenes, inputs, out)
-            }
-            Some(_) => {
-                let e = out.entry(id).or_insert(0.0);
-                *e = e.max(gain);
-            }
-            None => {}
-        }
-    }
-    let mut out = BTreeMap::new();
-    walk(id, 1.0, 0, scenes, inputs, &mut out);
-    let mut v: Vec<(u32, f32)> = out.into_iter().collect();
-    v.sort_by(|a, b| b.1.total_cmp(&a.1));
-    v
 }
 
 /// A frame whose planes' memory is a set the library has finished with (none: new).
 // (Used by the GPU path only.)
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(super) fn recycled(pool: &mut Vec<Arc<Vec<Plane>>>) -> Frame {
-    let mut f = Frame {
-        width: 0,
-        height: 0,
-        y: Vec::new(),
-        cb: Vec::new(),
-        cr: Vec::new(),
-        a: None,
-        sampling: crate::frame::Sampling::S422,
-        coefs: None,
-        gpu: None,
-    };
+    let mut f = Frame::empty();
     if let Some(i) = pool.iter().position(|p| Arc::strong_count(p) == 1)
         && let Ok(planes) = Arc::try_unwrap(pool.swap_remove(i))
     {
         let mut it = planes.into_iter().map(|p| p.data);
-        (f.y, f.cb, f.cr) = (
+        let (y, cb, cr) = (
             it.next().unwrap_or_default(),
             it.next().unwrap_or_default(),
             it.next().unwrap_or_default(),
         );
+        f.set_planes(y, cb, cr);
     }
     f
 }
@@ -1298,13 +1433,10 @@ pub(super) fn cpu_compose(
 ) -> Composed {
     let program = pic(s.program);
     // A stinger's clip over the bus while it runs (§S.14).
-    let stinger = match s.kind {
-        Kind::Stinger(n) if s.running || s.position > 0.0 => stinger_of(s, n)
-            .and_then(|st| inputs.get(&st.input))
-            .and_then(|sl| fitted(sl, w, h)),
-        _ => None,
-    };
-    let mixing = s.position > 0.0 && s.kind != Kind::Cut && !matches!(s.kind, Kind::Stinger(_));
+    let stinger = clip_of(s)
+        .and_then(|clip| inputs.get(&clip))
+        .and_then(|sl| fitted(sl, w, h));
+    let mixing = blending(s);
     // Nothing on it: the program's picture as it is (a cut copied the whole picture every
     // frame: 8 ms at 2160p).
     if !mixing && stinger.is_none() && s.ftb_level <= 0.0 {
@@ -1386,20 +1518,13 @@ pub(super) fn gpu_scene(
     let bus = |id: Option<u32>| {
         shot(id).unwrap_or_else(|| Layer::fitted(raw(id).unwrap_or_else(|| black.clone()), w, h))
     };
-    let transition =
-        (s.position > 0.0 && s.kind != Kind::Cut && !matches!(s.kind, Kind::Stinger(_)))
-            .then(|| (bus(s.preview), s.kind, s.position));
+    let transition = blending(s).then(|| (bus(s.preview), s.kind, s.position));
     // A luma wipe's pattern; a stinger's clip while it runs (§S.14).
     let pattern = match s.kind {
         Kind::Luma { pattern, .. } => raw(Some(pattern)).map(|p| Layer::fitted(p, w, h)),
         _ => None,
     };
-    let stinger = match s.kind {
-        Kind::Stinger(n) if s.running || s.position > 0.0 => stinger_of(s, n)
-            .and_then(|st| raw(Some(st.input)))
-            .map(|p| Layer::fitted(p, w, h)),
-        _ => None,
-    };
+    let stinger = raw(clip_of(s)).map(|p| Layer::fitted(p, w, h));
     Scene {
         width: w,
         height: h,
@@ -1411,86 +1536,56 @@ pub(super) fn gpu_scene(
     }
 }
 
-/// Nothing on the program but its picture: no transition under way, nothing keyed over
+/// Nothing on the program but its picture: no preview blended in, no stinger's clip over
 /// it, no fade to black.
 #[cfg(feature = "gpu")]
 pub(super) fn bare(s: &State) -> bool {
-    let moving = s.position > 0.0 && s.kind != Kind::Cut;
-    let stinger = matches!(s.kind, Kind::Stinger(_)) && (s.running || s.position > 0.0);
-    !moving && !stinger && s.ftb_level <= 0.0
+    !blending(s) && clip_of(s).is_none() && s.ftb_level <= 0.0
+}
+
+/// Whether the frame clock was asked to stay on this machine's own clock
+/// (`IDN_SWITCHER_CLOCK=own`); otherwise it follows the site's time while that is usable.
+/// Read once, at the start (`ClockParts::own_forced`).
+pub(super) fn own_clock_asked() -> bool {
+    idn_common::switches::value("IDN_SWITCHER_CLOCK").is_some_and(|v| v.trim() == "own")
 }
 
 /// The compositor's next frame whose making (`lead` before it) is still ahead of `now`:
-/// (when the frame is due, when to make its picture). Without the clock yet, a period on.
+/// (when the frame is due, when to make its picture, its number). `clock`: a frame of the
+/// compositor's (the one it waits for now, or one before), the period and that frame's
+/// number. Without the clock yet, a period on.
 pub(super) fn next_frame(
-    clock: Option<(Instant, Duration)>,
+    clock: Option<(Instant, Duration, u64)>,
     period: Duration,
     lead: Duration,
     now: Instant,
-) -> (Instant, Instant) {
-    let Some((start, p)) = clock.filter(|(_, p)| !p.is_zero()) else {
-        return (now + period, now + period);
+) -> (Instant, Instant, u64) {
+    let Some((start, p, k)) = clock.filter(|(_, p, _)| !p.is_zero()) else {
+        return (now + period, now + period, 0);
     };
+    // The clock's own frame, while its making is still ahead (it was passed over: the
+    // frame after it was the first made for).
+    if now + lead < start {
+        return (start, start - lead, k);
+    }
     let since = (now + lead).saturating_duration_since(start).as_nanos() as u64;
-    let k = since / p.as_nanos() as u64 + 1;
-    let due = start + Duration::from_nanos(p.as_nanos() as u64 * k);
-    (due, due - lead)
+    let n = since / p.as_nanos() as u64 + 1;
+    let due = start + Duration::from_nanos(p.as_nanos() as u64 * n);
+    (due, due - lead, k + n)
 }
 
-/// Whether a virtual shot's own picture is needed whole, every frame: where the CPU takes
-/// it (a drawn scene, a stinger or pattern, a mix, an ISO, a delay, the preview output),
-/// rather than only the GPU's bus (which crops the camera itself, through a scene that
-/// passes it through) and the multiview.
-pub(super) fn wanted_whole(sh: &Shared, slot: &Slot) -> bool {
-    let id = slot.id;
-    if !slot.iso.lock_ok().is_empty() {
-        return true;
-    }
-    // One lock at a time (the inputs', then the state's).
-    let delayed = sh
-        .inputs
-        .lock_ok()
-        .values()
-        .any(|i| matches!(i.source, Source::Delay { input, .. } if input == id));
-    if delayed {
-        return true;
-    }
-    let (scenes, inputs) = (effective_scenes(sh), sh.inputs.lock_ok().clone());
-    // In a scene on a bus that is drawn (not passed through): drawn there from it.
-    let drawn = {
-        let s = sh.state.lock_ok();
-        let mut buses = vec![s.program, s.preview];
-        buses.extend(s.mixes.values().flat_map(|m| [m.program, m.preview]));
-        buses.into_iter().any(|b| {
-            resolve_bus(b, &scenes, &inputs).is_some_and(|r| {
-                r != id
-                    && scenes.contains_key(&r)
-                    && shown_through(Some(r), &inputs, &scenes).contains(&id)
-            })
-        })
-    };
-    if drawn {
-        return true;
-    }
-    let s = sh.state.lock_ok();
-    let used = |x: Option<u32>| resolve_bus(x, &scenes, &inputs) == Some(id);
-    s.stingers
-        .iter()
-        .any(|st| st.as_ref().is_some_and(|st| st.input == id))
-        || matches!(s.kind, Kind::Luma { pattern, .. } if pattern == id)
-        || !sh.mixes_on_gpu.load(Ordering::Relaxed)
-            && s.mixes.values().any(|m| used(m.program) || used(m.preview))
-        || sh.preview_out.is_some() && used(s.preview)
-}
-
-/// What the multiview's thread draws from: the state, the inputs, the scenes, the layout
-/// and the program at its tile's size, as the frame clock had them.
+/// What the multiview's thread draws from: the state, the inputs, the scenes, what is in
+/// use (its tally), the layout and the program at its tile's size, as the frame clock had
+/// them.
 pub(super) struct MultiviewJob {
     pub(super) state: State,
     pub(super) inputs: BTreeMap<u32, Arc<Slot>>,
-    pub(super) scenes: BTreeMap<u32, Vec<crate::scene::Item>>,
+    pub(super) scenes: Arc<BTreeMap<u32, Vec<crate::scene::Item>>>,
+    /// The frame's usage: what is on air and on preview.
+    pub(super) usage: Arc<Usage>,
     pub(super) layout: Vec<crate::multiview::TileSpec>,
-    program: MultiviewProgram,
+    /// Taken by the multiview's thread (moved into its tile, not copied).
+    program: Option<MultiviewProgram>,
     size: (usize, usize),
 }
 
@@ -1512,25 +1607,33 @@ fn multiview_worker(
     jobs: std::sync::mpsc::Receiver<MultiviewJob>,
 ) {
     let mut mv_preview: Option<PreviewTile> = None;
-    while let Ok(job) = jobs.recv() {
+    // Shown for an empty bus: made again only for another size (a program-size picture
+    // was made for every job, 15 a second).
+    let mut black_kept: Option<Arc<Frame>> = None;
+    while let Ok(mut job) = jobs.recv() {
         let Some(sh) = shared.upgrade() else { return };
         let (w, h) = job.size;
-        let black = Arc::new(Frame::black(w, h));
+        let black = match black_kept.take() {
+            Some(b) if (b.width, b.height) == (w, h) => b,
+            _ => Arc::new(Frame::black(w, h)),
+        };
+        black_kept = Some(black.clone());
+        let program = match job.program.take() {
+            Some(MultiviewProgram::Here(f)) => f,
+            #[cfg(feature = "gpu")]
+            Some(MultiviewProgram::OnGpu(small, hand, (tw, th))) => {
+                match crate::gpu::read_small(&small, &hand, tw, th) {
+                    Some(f) => f,
+                    None => continue,
+                }
+            }
+            None => continue,
+        };
         let pic = |id: Option<u32>| -> Arc<Frame> {
             id.and_then(|i| job.inputs.get(&i))
                 .and_then(|slot| fitted(slot, w, h))
                 .unwrap_or_else(|| black.clone())
         };
-        let program = match &job.program {
-            MultiviewProgram::Here(f) => f.clone(),
-            #[cfg(feature = "gpu")]
-            MultiviewProgram::OnGpu(small, hand, (tw, th)) => {
-                match crate::gpu::read_small(small, hand, *tw, *th) {
-                    Some(f) => f,
-                    None => continue,
-                }
-            }
-        };
-        multiview_frame(&sh, &job, &program, &pic, &mut mv_preview);
+        multiview_frame(&sh, &job, Arc::new(program), &pic, &mut mv_preview);
     }
 }

@@ -30,11 +30,11 @@ impl Play {
         let tb = self.astream.as_ref().unwrap().time_base;
         // This pass's end: sound past it is the encoder's padding (an AAC file's last
         // frame ran 10 ms over, into the next pass's first sound).
-        let pass_end = self
-            .demux
-            .duration_us
-            .filter(|d| *d > 0)
-            .map(|d| self.loop_offset + d);
+        let pass_end = super::play_control::pass_end(
+            self.loop_offset,
+            self.demux.start_us,
+            self.demux.duration_us,
+        );
         while let Ok(Some((f, ts))) = self.adec.as_mut().unwrap().receive() {
             // A whole AAC frame's sound (the start's priming and the end's padding come out
             // shorter, or are cut below).
@@ -69,10 +69,7 @@ impl Play {
             self.queue.insert(
                 (t, 1),
                 Item::Audio(
-                    AudioBlock {
-                        sample_rate: 48_000,
-                        channels: if mono { vec![l] } else { vec![l, r] },
-                    },
+                    AudioBlock::new(48_000, if mono { vec![l] } else { vec![l, r] }),
                     coded,
                 ),
             );

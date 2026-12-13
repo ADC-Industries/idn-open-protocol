@@ -24,8 +24,9 @@ pub(crate) async fn read_len(rs: &mut quinn::RecvStream, len: usize) -> Option<V
 
 /// The small private tokio runtime quinn runs on, for both the NDI QUIC profile and
 /// secure QUIC (`squic`). The rest of the crate is thread-based and uses blocking and
-/// channel interfaces on top.
-pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
+/// channel interfaces on top. (Public for the setup checker, `idn-doctor`.)
+#[doc(hidden)]
+pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()

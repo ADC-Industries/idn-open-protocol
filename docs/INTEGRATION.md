@@ -15,7 +15,7 @@ software, verified against NDI 6.3 in a lab. NDI® is a registered trademark of 
 AB; this project is not affiliated with or endorsed by Vizrt.
 
 **Versioning — what to depend on.** Pin a tagged release, not `main`: the current one is
-**`v0.4.10-Beta51`** (a pre-release). 0.4 is the baseline of the one product (one IDN
+**`v0.4.26-Beta61-PraisingPanda`** (a pre-release). 0.4 is the baseline of the one product (one IDN
 Node, one IDN Site Manager; the Media and Industrial editions are retired). It breaks the
 0.3 API and the link, so start an integration here: [../CHANGELOG.md](../CHANGELOG.md)
 lists what changed from 0.3, and a 0.3 machine shows `too_old` at a 0.4 Site Manager.
@@ -80,6 +80,14 @@ f.timestamp = Some(t_100ns);   // optional: 100 ns since the Unix epoch; None = 
 out.send(f)?;                  // returns at once
 ```
 
+- **Stamp captured pictures when they were captured.** `None` stamps a frame at the
+  `send` call; a picture that waited for capture, decoding or conversion is then late by
+  that wait, a fixed lip-sync error. Give its capture moment instead:
+  `api::timestamp_ago(age)` (it waited `age`) or `api::timestamp_at(mono_ns)` (a moment
+  on `ptp::mono_ns`, the machine's monotonic clock, as V4L2 and PipeWire stamp). Both
+  are on the clock `timestamp_now` uses (site time while the site clock is usable) and
+  never in the future. The library's own captures (webcams, screens, the OMT bridge) do.
+
 - **`send` never blocks.** Frames go into a one-slot mailbox and the newest wins. If you
   submit faster than the output processes, older frames are replaced and counted in
   `out.stats().replaced`. Your one-slot channel in front of the sink can therefore go:
@@ -89,23 +97,49 @@ out.send(f)?;                  // returns at once
   1080p30 output costs about 15× less CPU than a changing one. Passing the same
   `Arc<[u8]>` again is the cheapest; equal contents in a new buffer are detected too
   (a memcmp, about 1 ms at 1080p).
+- **One pixel layout per frame.** `f.pixels` is a `Pixels`: `Rgba { data, stride, alpha,
+  bgr }` (8-bit RGBA, or BGRA with `bgr`), `P216` or `P016` (16-bit Y'CbCr, below).
+  `VideoFrame::rgba`, `bgra`, `p216` and `p016` build the usual ones; for padded rows
+  (a screen's BGRx) build the `Pixels::Rgba` with its `stride` and pass it to
+  `VideoFrame::new(w, h, pixels)`.
 - **Alpha.** The wire carries *straight* alpha with full range 0–255, verified against NDI
   6.3 (spec §3.10.2). Pass your premultiplied RGBA with `AlphaMode::Premultiplied`; the
   library un-premultiplies. Opaque outputs (`alpha: false`) send SHQ2 and ignore alpha.
 - **Colour.** Limited-range BT.709, the matrix NDI 6.3 uses at every resolution (§3.10.3).
   Input is treated as sRGB-encoded R′G′B′.
 - **Audio.** Attach planar float samples for that frame's duration with
-  `f.audio = Some(AudioBlock { sample_rate, channels })`. Audio and video of one `send`
+  `f.audio = Some(AudioBlock::new(sample_rate, channels))`. Audio and video of one `send`
   stay together, and audio of a frame replaced before it was sent goes out with the next
   one. Or send audio on its own from your audio callback, in blocks of any length:
-  `out.send_audio(block, None)`. With `None` the timecode continues sample-accurately
-  from the previous block, and you can pass your own instead.
+  `out.send_audio(block, AudioOptions::default())`. By default the timecode continues
+  sample-accurately from the previous block and the timestamp is the time of the call;
+  set `AudioOptions { timecode: Some(t), timestamp: Some(ts), .. }` to give your own. The
+  block is taken, not copied.
+- **Shared sound buffers.** A block's channels are `Samples`: one channel of samples that
+  several owners share and nobody changes (it reads as `&[f32]`; cloning it copies a
+  pointer, not the sound). `AudioBlock::new(rate, Vec<Vec<f32>>)` wraps your buffers;
+  `AudioBlock::shared(rate, Vec<Samples>)` takes channels that are shared already, so one
+  block can go to several outputs with no copy (`block.clone()`). What a tap gets
+  (`TappedFrame::audio`) is those same buffers, read-only; `Samples::into_vec` gives an
+  own `Vec` (a copy only if somebody else still holds the buffer). To allocate nothing
+  per block, take your buffers from a `SamplePool`: `pool.take(len)` or
+  `pool.take_silent(len)`, fill, `pool.share(buf)`; the buffer goes back to the pool by
+  itself when its last holder lets go. The pool never waits: when it is empty it makes a
+  new buffer. The pool is optional.
+- **Received sound** comes in buffers of the input's own pool: a block (`AudioIn`) gives
+  them back when you drop it, so none is made per block. Read and change `a.channels` in
+  place as before. To keep the channels, take them out with `a.take_channels()` (they
+  can't be moved out by name); to send them on without a copy,
+  `AudioBlock::shared(rate, a.share_channels())`.
 - **Lip sync.** Attached audio's first sample gets its frame's timecode, so attach the
   samples that start with that picture. Audio queued for one frame but attached to the
   next comes out about a frame late (33 ms at 30 fps). By default, video and
-  `send_audio` both use the output's clock (`out.timecode_now()`). To use your own media
-  timeline, set `frame.timecode = Some(t)` on video and pass `Some(t)` to `send_audio`,
-  both on the same timeline.
+  `send_audio` both use the output's clock (`out.timecode_now()`): 100 ns since 1970,
+  starting at site time when the machine's site clock is usable as the output starts, and
+  running on without jumps, so outputs on any machine of the site stamp a moment alike
+  (one started without the site clock is as far off as the system's clock was then). To
+  use your own media timeline, set `frame.timecode = Some(t)` on video and
+  `AudioOptions::timecode` to `Some(t)` for `send_audio`, both on the same timeline.
 - **Format changes.** The frame size can change from one frame to the next.
   `out.set_alpha(true)` and `out.set_frame_rate((60, 1))` take effect from the next
   frame. Connected receivers stay connected and just get the new format.
@@ -145,6 +179,13 @@ out.send(f)?;                  // returns at once
   `out.stats().mc_receivers` and `mc_key_changes` show it working. On the input side,
   `Transport::Multicast` with the link takes it; `stats().mc_rejected` above zero means
   someone is injecting packets. `idn send --multicast --mc-encrypted`.
+  The quality of a receiver on the multicast stream is reported twice: `q` is its own
+  (rate control and `adapt/1`, as for any receiver; the stream doesn't follow it) and
+  `group_q` the quality the stream's pictures are encoded at, which is what it gets.
+  On the input side both are in `stats().sender_report` (`q`, `group_q`, which is `None`
+  off the stream; the `x_idn_sender_stats` attributes of the same names); on the output
+  side the low-level `sender::Sender::status()` has `per_receiver` (its own) and
+  `per_receiver_group_q` (the stream's, `None` for a receiver not on it).
 - **Receivers.** `out.receivers()` tells you how many are connected (useful for a "live"
   indicator).
 
@@ -314,7 +355,7 @@ player.pause(); player.seek(Duration::from_secs(30)); player.resume();
 - Sound: AAC files (MP4, MKV) pass their AAC through too, to the inputs that get
   compressed video and have the `idn-ffmpeg` decoder; they still hand your app float
   audio. Everyone else gets the file's sound decoded. A player of your own can do the same
-  with `Output::send_audio_coded`.
+  with `Output::send_audio` and the AAC frame in `AudioOptions::coded`.
 
 Lab tool: `idn-codec send --stream URL --record FILE.mp4`, `idn-codec play FILE [--loop]`.
 
@@ -386,9 +427,10 @@ authority that runs inside an IDN Discovery Server. The app that hosts the serve
 the approve/deny/revoke UI:
 
 ```rust
-// On the machine that runs the Discovery Server (e.g. the presentation server):
+// On the machine that runs the Discovery Server (e.g. the presentation server).
+// The authority is the crate `idn-authority`: use idn_authority::{Authority, AuthorityConfig};
 let authority = Authority::open(AuthorityConfig { state_dir: dir.into(), passphrase: Some(p.into()) })?;
-let _ds = DiscoveryServer::start(5959, Some(authority.clone()))?;
+let _ds = authority.discovery_server(5959)?;
 authority.open_pairing(Duration::from_secs(120));      // "Add device" button
 // authority.recv() → JoinRequested(r): show r.name and r.code, then approve(r.id) or deny(r.id)
 // authority.devices() / revoke(fingerprint): the device list with a Revoke button
@@ -396,7 +438,7 @@ authority.open_pairing(Duration::from_secs(120));      // "Add device" button
 // On every device (including that same app, for its own outputs and inputs):
 let me = Enrollment::start(EnrollmentConfig { discovery_server: "192.168.1.10".into(),
     state_dir: dir.into(), name: "BOOTH-PC (Presentation)".into(), role: DeviceRole::App,
-    passphrase: Some(p.into()), admin_code: None })?;
+    passphrase: Some(p.into()) })?;
 let sc = SecureConfig::with_site(me.clone());          // use it like any SecureConfig
 // me.recv() → TrustState::Pending { code }: show the code so the operator can compare it
 ```
@@ -417,7 +459,8 @@ let sc = SecureConfig::with_site(me.clone());          // use it like any Secure
   IDN device pointed at one notices within 2 s and uses the passphrase instead).
 
 **10-bit and HDR sources.** Send `VideoFrame::p216(w, h, data)` (16-bit 4:2:2 Y'CbCr,
-NDI's P216 layout) instead of RGBA. Then describe the source:
+NDI's P216 layout; `Pixels::P216`) instead of RGBA, or `VideoFrame::p016` for 4:2:0.
+Then describe the source:
 
 ```rust
 cfg.color_info = Some(ColorInfo { bits: 10, primaries: "bt_2020".into(),
@@ -579,14 +622,16 @@ at the next session, the channel caps at once.
 **Setting options.** At the server's console: `options`, `set adapt.floor 60`,
 `set channel.max_rate_mbps 50 device <fingerprint>`, `set mcast.mode encrypted output
 Program`, `unset …`. From an application embedding the server: `Authority::set_option`.
-From a device with the admin role: `idn dsctl --server … --trust-dir … set …`.
+From elsewhere: the Site Manager's API.
 
 **Access tokens.** The same site key signs access tokens for the media engines
 (idn-site-manager.md §SM.3.5): `Authority::issue_token(user, name, engine, machine, scope, ttl)`
-gives `idn1.…` (12 hours at most), and `idn_open_protocol::web::TokenCheck::from_enrollment`
-checks one with the enrolled device's CA certificate and the site options (the users'
-`tokens.not_before.<id>`, which `Authority::set_option` sets). The check takes the
-audience as its first argument (`from_enrollment("app:mywall", membership)`); `.pinned()`
+gives `idn1.…` (12 hours at most), and `idn_web::TokenCheck::builder(audience)` (crate
+`idn-web`; `.membership(…)`, `.build()`) checks one with the enrolled device's CA certificate and the site options (the users'
+`tokens.not_before.<id>`, and the tokens revoked one by one, `tokens.revoked.<jti>`, which
+`Authority::set_option` sets; `token::verify` takes the options whole and checks both, and
+`token::withdrawn` checks claims taken earlier). The check takes the
+audience as its first argument (`builder("app:mywall")`); `.pinned()`
 takes only tokens for this machine alone, refusing those for any machine of the site
 (`aud.machine` `*`, `TokenError::NotPinned`), so one box's token never works on another.
 A host serving its own API
@@ -727,7 +772,7 @@ the `idn` group, reading and writing as the owning account does:
   (mapped or forwarded), the tunnel, DDNS, the door answering a QUIC probe through the
   public address (many routers don't loop back: a warning, not a failure), and each
   service's way in from outside, each with what went wrong last and a fix.
-- **The same checks in your program:** `idn_open_protocol::doctor::run(&Options)` (or
+- **The same checks in your program:** `idn_doctor::run(&Options)` (crate `idn-doctor`) (or
   `run_with(&opts, |progress| …)` to show each check as it ends) returns a `Report` that
   serde serialises as is. Each check has a stable `id` (`doctor::ids`, e.g.
   `network.interface`, `clock.site`, `discovery.source`), an optional `subject` (the
@@ -740,7 +785,7 @@ the `idn` group, reading and writing as the owning account does:
   (`off_site.*` ids, `facts.off_site`) reads the Site Manager's status from
   `Options::site`: `SiteSource::Status(json)`, `GET /api/reach`'s answer as you have it
   (a program embedding the Site Manager), or `SiteSource::Api { url, key, insecure }`
-  (feature `http-client`) to ask it; none given, it is skipped and says how. The door
+  (`idn-doctor`'s feature `http-client`) to ask it; none given, it is skipped and says how. The door
   probe waits `Options::door_timeout` (3 s) at each address. Nothing needs a desktop.
   The run asks the IDN Node through `Node::probe` (or the connection you pass in
   `Options::node`), which leaves your program's own Node state (its LAN certificate
@@ -770,7 +815,7 @@ the `idn` group, reading and writing as the owning account does:
   - the APIs and their push channel: `serde_json`, `tungstenite` (WebSocket);
   - on Windows: `windows-sys`;
   - optional: `wgpu`, `ash`, `bytemuck`, `windows` (feature `gpu`: GPU pictures between
-    programs on one machine) and `webpki-roots` (feature `http-client`).
+    programs on one machine) and, in `idn-web`, `webpki-roots` (its feature `http-client`).
 
   The library has no FFmpeg and no codec library. FFmpeg is used only by the `idn-ffmpeg`
   crate and what is built on it: the switcher (recording, streaming, media inputs), the
@@ -810,8 +855,10 @@ It is unofficial: not made, authorised or supported by Audinate; Dante is a trad
 Audinate. Say so wherever you name it, and don't put "Dante" in a product or program name.
 
 ```sh
-# The Node's site clock on that network's time (equipment without AES67 speaks PTP v1):
-idn-node set clock-protocol=v1          # or: both, to carry it to IDN machines on v2
+# The Node's site clock goes onto that network's time by itself (clock-protocol is
+# automatic: with network audio on, the Node bridges to equipment that keeps time in
+# PTP v1, AES67 off). To set it by hand instead:
+#   idn-node set clock-protocol=both   # or v1; auto gives the choice back
 # The device, from boot:
 idn-node set netaudio-on=true netaudio-channels=16
 # With more than one network card, the audio network's by its address:

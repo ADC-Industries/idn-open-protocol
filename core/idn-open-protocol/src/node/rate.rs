@@ -114,8 +114,8 @@ pub fn set_here(identity: &Element) {
     heard(identity);
 }
 
-/// Asks `node` for the machine's rate now (and keeps it as heard); [`DEFAULT`] when it
-/// doesn't say (an older Node).
+/// Asks `node` for the machine's rate now (and keeps it as heard); the rate last heard
+/// ([`DEFAULT`] before any) when it can't be asked.
 pub fn ask(node: &super::Node) -> u32 {
     if let Ok(id) = node.request(Element::new("identity")) {
         heard(&id);

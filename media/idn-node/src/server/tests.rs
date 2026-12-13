@@ -80,6 +80,114 @@ fn the_nodes_own_routers_are_registered_and_reported() {
     assert_eq!(core.status().children_named("router_state").count(), 0);
 }
 
+/// A receiver's route states (§A.3): a short one reaches the status; one longer than a
+/// real state, or for a channel no route can name, is not kept (any length went into
+/// the status and the report, past a message's size; bug run 2026-12).
+#[test]
+fn route_states_too_long_or_out_of_range_are_dropped() {
+    let dir = idn_common::testing::TempDir::new("idn-node-route-state");
+    let core = NodeCore::start(dir.path()).unwrap();
+    let cid = 9_000;
+    core.clients.lock_ok().insert(
+        cid,
+        Client {
+            app: "Desk".into(),
+            pid: 1,
+            user: String::new(),
+            admin: false,
+            uid: None,
+            owner: None,
+            exe: String::new(),
+            since: SystemTime::now(),
+            regs: BTreeMap::from([(
+                "r1".to_owned(),
+                Reg {
+                    kind: "audio_rx".into(),
+                    name: "Desk In".into(),
+                    channels: Some(2),
+                    ..Default::default()
+                },
+            )]),
+            out: None,
+            services: None,
+        },
+    );
+    let route = |ch: &str| {
+        Element::new("route")
+            .with_attr("receiver", "Desk In")
+            .with_attr("ch", ch)
+            .with_attr("tx", "FOH (Desk)")
+            .with_attr("tx_ch", "0")
+    };
+    let changes = [
+        RouteChange::parse(&route("0")).unwrap(),
+        RouteChange::parse(&route("1")).unwrap(),
+    ];
+    core.apply_routes(&changes, false).unwrap();
+    let long = "A".repeat(routes_of::MAX_ROUTE_STATE + 1);
+    // The playing channel with its lane's lock and cost, which its status route carries.
+    let cost = idn_open_protocol::audio::LaneCost {
+        through_ns: 1_000,
+        through_blocks: 2,
+        through_sound_ns: 10_000_000,
+        push_us_per_s: 100.0,
+        ..Default::default()
+    };
+    let playing = idn_open_protocol::node::routing::with_cost(
+        Element::new("ch")
+            .with_attr("n", "0")
+            .with_attr("state", "ok"),
+        &cost,
+    )
+    .with_attr("lock", "1");
+    let m = Element::new("route_state")
+        .with_attr("id", "1")
+        .with_attr("receiver", "Desk In")
+        .with_child(playing)
+        .with_child(
+            Element::new("ch")
+                .with_attr("n", "1")
+                .with_attr("state", &long),
+        )
+        .with_child(
+            Element::new("ch")
+                .with_attr("n", "60000")
+                .with_attr("state", "ok"),
+        );
+    assert_eq!(core.handle(cid, &m).name, "ok");
+    let states: Vec<(String, String)> = core
+        .audio_elements()
+        .iter()
+        .filter(|e| e.name == "audio_rx")
+        .flat_map(|e| e.children_named("route").cloned().collect::<Vec<_>>())
+        .map(|r| {
+            (
+                r.attr("ch").unwrap_or("").to_owned(),
+                r.attr("state").unwrap_or("").to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("0".to_owned(), "ok".to_owned()),
+            ("1".to_owned(), "connecting".to_owned())
+        ]
+    );
+    let kept = core.clients.lock_ok()[&cid].regs["r1"].states.clone();
+    assert_eq!(kept, BTreeMap::from([(0, "ok".to_owned())]));
+    let routes: Vec<Element> = core
+        .audio_elements()
+        .iter()
+        .filter(|e| e.name == "audio_rx")
+        .flat_map(|e| e.children_named("route").cloned().collect::<Vec<_>>())
+        .collect();
+    let j = idn_open_protocol::node::routing::route_json(&routes[0]);
+    assert_eq!(j["cost"], cost.json());
+    assert_eq!(j["lock"]["state"], "locked");
+    assert!(idn_open_protocol::node::routing::route_json(&routes[1])["cost"].is_null());
+}
+
 #[test]
 fn damaged_settings_are_set_aside_not_saved_over() {
     let dir = idn_common::testing::TempDir::new("idn-node-damaged");
@@ -107,7 +215,7 @@ fn settings_round_trip_and_stay_private() {
         require: true,
         panel_port: 29201,
         saved_ports: None,
-        lan_password: Some(idn_open_protocol::web::hash_password("door").unwrap()),
+        lan_password: Some(idn_web::hash_password("door").unwrap()),
         auto_site: false,
         lan_port: 29203,
         video: idn_open_protocol::node::video::VideoSettings {
@@ -134,7 +242,7 @@ fn settings_round_trip_and_stay_private() {
             x32_name: None,
         },
         capture: CaptureBridges {
-            screens: vec![idn_open_protocol::node::bridges::CaptureSource {
+            screens: vec![idn_node_support::bridges::CaptureSource {
                 what: "1".into(),
                 name: "Slides".into(),
                 encoding: Some(idn_open_protocol::node::video::Encoding::Cpu),
@@ -143,7 +251,7 @@ fn settings_round_trip_and_stay_private() {
                 game: false,
                 sound: None,
             }],
-            webcams: vec![idn_open_protocol::node::bridges::CaptureSource {
+            webcams: vec![idn_node_support::bridges::CaptureSource {
                 what: "HD Pro Webcam C920".into(),
                 name: "Pulpit".into(),
                 encoding: None,
@@ -154,7 +262,7 @@ fn settings_round_trip_and_stay_private() {
             }],
         },
         sitelink: SiteLinkSetting {
-            mode: idn_open_protocol::node::bridges::SiteLinkMode::Remote,
+            mode: idn_node_support::bridges::SiteLinkMode::Remote,
             limit: Some(25),
             groups: None,
             sound: Some("opus".into()),
@@ -245,7 +353,7 @@ fn settings_round_trip_and_stay_private() {
                 app: String::new(),
             },
         ],
-        panel_pin: Some(idn_open_protocol::web::hash_password("2468").unwrap()),
+        panel_pin: Some(idn_web::hash_password("2468").unwrap()),
         panel_site_only: true,
         site_lock: true,
     };
@@ -267,54 +375,30 @@ fn settings_round_trip_and_stay_private() {
     }
 }
 
-/// A state folder from before remembered sites (§N.43.4): its membership's files beside
-/// `node.toml` move into a slot with the site's id; the machine's own settings are kept
-/// apart; nothing to approve again.
+/// A `node.toml` with a server and no slot (written by hand, §N.43.4): at the start the
+/// machine's own settings are made without the site's (its passphrase and lock go with
+/// it), and the site at that server gets a slot, as setting the server makes it; once.
 #[test]
-fn an_old_state_folder_moves_into_a_slot() {
+fn a_server_set_by_hand_gets_a_slot_at_the_start() {
     let dir = idn_common::testing::TempDir::new("idn-node-slots");
-    let auth = idn_common::testing::TempDir::new("idn-node-slots-auth");
-    let authority =
-        idn_open_protocol::trust::Authority::open(idn_open_protocol::trust::AuthorityConfig {
-            state_dir: auth.to_path_buf(),
-            passphrase: None,
-        })
-        .unwrap();
-    let ca = authority.ca_der();
-    std::fs::write(dir.join("ca.crt"), &ca).unwrap();
-    std::fs::write(dir.join("device.crt"), b"cert").unwrap();
-    std::fs::write(dir.join("options.xml"), b"<o/>").unwrap();
-    std::fs::write(dir.join("routes.xml"), b"<routes/>").unwrap();
-    std::fs::write(dir.join("device.key"), b"key").unwrap();
     let mut s = Settings::defaults();
-    s.server = Some("10.0.0.5:5959".into());
+    s.server = Some("10.255.255.1:5959".into());
     s.psk = Some([7; 32]);
     s.require = true;
     s.site_lock = true;
     s.save(&dir.join(SETTINGS_FILE)).unwrap();
-    sites::move_to_slots(&dir, &mut s).unwrap();
-    assert_eq!(s.site.as_deref(), Some("site-1"));
-    let slot = dir.join("sites/site-1");
-    for f in [
-        "ca.crt",
-        "device.crt",
-        "options.xml",
-        "routes.xml",
-        "device.key",
-    ] {
-        assert!(slot.join(f).exists(), "{f} in the slot");
-    }
-    for f in ["ca.crt", "device.crt", "options.xml", "routes.xml"] {
-        assert!(!dir.join(f).exists(), "{f} moved, not copied");
-    }
+    let core = NodeCore::start(dir.path()).unwrap();
+    let now = core.settings();
+    assert_eq!(
+        (now.site.as_deref(), now.server.as_deref(), now.psk),
+        (Some("site-1"), Some("10.255.255.1:5959"), Some([7; 32]))
+    );
     let saved = Settings::load(&dir.join(SETTINGS_FILE));
     assert_eq!(
         (saved.site.as_deref(), saved.server.as_deref()),
-        (Some("site-1"), Some("10.0.0.5:5959"))
+        (Some("site-1"), Some("10.255.255.1:5959"))
     );
-    let rec = std::fs::read_to_string(slot.join("site.xml")).unwrap();
-    assert!(rec.contains(&authority.ca_fingerprint()[..16]), "{rec}");
-    assert!(rec.contains("10.0.0.5:5959"), "{rec}");
+    assert_eq!(core.record("site-1").server, "10.255.255.1:5959");
     // The machine's own: its settings without the site (nor its passphrase).
     let own = Settings::load(&dir.join(sites::OWN));
     assert_eq!(
@@ -324,37 +408,64 @@ fn an_old_state_folder_moves_into_a_slot() {
     // The site's lock stays the site's: not the machine's own, or every later site
     // started locked (bug run 2026-12-02).
     assert!(!own.site_lock);
-    assert!(
-        !slot.join("moving").exists(),
-        "the move's mark gone once done"
-    );
-    // Once moved, nothing again.
-    let mut again = saved.clone();
-    sites::move_to_slots(&dir, &mut again).unwrap();
-    assert_eq!(again, saved);
+    // Once in a slot, nothing again.
+    core.take_server_without_slot();
+    assert_eq!(core.settings().site.as_deref(), Some("site-1"));
     assert!(!dir.join("sites/site-2").exists());
-    // A move cut short (files in the slot, node.toml not saved): finished in that slot,
-    // not a second one (the first was swept with its certificates; bug run 2026-12-02).
-    let cut = idn_common::testing::TempDir::new("idn-node-slots-cut");
-    std::fs::create_dir_all(cut.join("sites/site-1")).unwrap();
-    std::fs::write(cut.join("sites/site-1/moving"), b"").unwrap();
-    std::fs::write(cut.join("sites/site-1/ca.crt"), &ca).unwrap();
-    std::fs::write(cut.join("device.crt"), b"cert").unwrap();
-    let mut c = Settings::defaults();
-    c.server = Some("10.0.0.5:5959".into());
-    sites::move_to_slots(&cut, &mut c).unwrap();
-    assert_eq!(c.site.as_deref(), Some("site-1"));
-    assert!(cut.join("sites/site-1/ca.crt").exists());
-    assert!(cut.join("sites/site-1/device.crt").exists());
-    assert!(cut.join("sites/site-1/site.xml").exists());
-    assert!(!cut.join("sites/site-2").exists());
-    // A site's files left with no site set: gone.
-    let lone = idn_common::testing::TempDir::new("idn-node-slots-lone");
-    std::fs::write(lone.join("ca.crt"), &ca).unwrap();
-    let mut none = Settings::defaults();
-    sites::move_to_slots(&lone, &mut none).unwrap();
-    assert!(!lone.join("ca.crt").exists());
-    assert!(!lone.join("sites").exists());
+}
+
+/// Each service a site switches on or off is kept on its own (code review 2026-12: kept
+/// as the message's `service_off="ID"`, a second switch replaced the first): all are laid
+/// over the machine's own settings when the site is active, and a switch made here drops
+/// only that service's.
+#[test]
+fn a_sites_service_switches_are_each_kept() {
+    use idn_common::sync::LockOk as _;
+    let dir = idn_common::testing::TempDir::new("idn-node-pushed-services");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.audio.mic = true;
+    s.audio.speaker = true;
+    s.apps.mixer = false;
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    let slot = core.new_slot().unwrap();
+    core.settings.lock_ok().site = Some(slot.clone());
+    for (k, id) in [
+        ("service_off", "mic"),
+        ("service_off", "speaker"),
+        ("service_on", "mixer"),
+    ] {
+        core.keep_pushed(&Element::new("idn_node_set").with_attr(k, id));
+    }
+    let pushed = |core: &NodeCore| core.record(&slot).pushed;
+    let want: BTreeMap<String, String> = [
+        ("service:mic", "off"),
+        ("service:mixer", "on"),
+        ("service:speaker", "off"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    assert_eq!(pushed(&core), want);
+    let composed = core.compose(&core.settings(), Some(&slot));
+    assert_eq!(
+        (
+            composed.audio.mic,
+            composed.audio.speaker,
+            composed.apps.mixer
+        ),
+        (false, false, true)
+    );
+    // The microphone switched on here: the site's word on it goes, the others stay.
+    core.set(Change {
+        service: Some(("mic".into(), true)),
+        ..Default::default()
+    })
+    .unwrap();
+    let left: Vec<String> = pushed(&core).into_keys().collect();
+    assert_eq!(left, ["service:mixer", "service:speaker"]);
+    assert!(core.settings().audio.mic);
 }
 
 #[test]
@@ -408,9 +519,7 @@ fn a_token_joined_site_found_on_the_lan_uses_its_certificate() {
     let dir = idn_common::testing::TempDir::new("idn-node-token-lan");
     let core = NodeCore::start(dir.path()).unwrap();
     let ca = Ca::from_key(KeyFile::generate().unwrap()).unwrap();
-    let (cert, _) = ca
-        .issue(&core.device_key.spki(), "PC", "app", false)
-        .unwrap();
+    let (cert, _) = ca.issue(&core.device_key.spki(), "PC", "app").unwrap();
     let slot = core
         .join_by_token(&Joined {
             ca: ca.cert_der(),
@@ -738,4 +847,241 @@ fn the_node_takes_its_part_of_a_document() {
         (again.video.threads, again.sites.max, again.keep_awake),
         (Some(6), 4, false)
     );
+}
+
+/// A restore of the Site Manager this machine runs (idn-site-manager.md, restore; F6-4):
+/// in no site, the certificate from the restored keys goes into a slot that names that
+/// site, made the active site; in another site, that site's certificate is left alone
+/// and it stays active.
+#[test]
+fn a_restored_sites_certificate_is_joined_with_and_overwrites_no_other_site() {
+    use idn_open_protocol::backup::{HOST_CA, HOST_CERT};
+    let dir = idn_common::testing::TempDir::new("idn-node-restored-host");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    let sm = idn_common::testing::TempDir::new("idn-node-restored-sm");
+    std::fs::create_dir_all(sm.join("authority")).unwrap();
+    let (ca, cert) = {
+        let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+            state_dir: sm.join("authority"),
+            passphrase: None,
+        })
+        .unwrap();
+        let (cert, _) = a
+            .enrol_approved(&core.device_key.spki(), "HOST", "app")
+            .unwrap();
+        (a.ca_der(), cert)
+    };
+    let hand_over = || {
+        std::fs::write(sm.join(HOST_CA), &ca).unwrap();
+        std::fs::write(sm.join(HOST_CERT), &cert).unwrap();
+    };
+    hand_over();
+    core.take_host_issued(sm.path());
+    assert!(!sm.join(HOST_CERT).exists());
+    let own = core.settings().site.expect("the restored site active");
+    let rec = core.record(&own);
+    assert_eq!(rec.server, site_here::OWN_SERVER);
+    assert!(!rec.id.is_empty());
+    assert_eq!(
+        std::fs::read(core.slot_dir(&own).join("device.crt")).unwrap(),
+        cert
+    );
+    // In another site.
+    let other = core.new_slot().unwrap();
+    core.save_record(
+        &other,
+        &sites::SiteRecord {
+            server: "10.9.9.9:5959".into(),
+            ..Default::default()
+        },
+    );
+    core.settings.lock_ok().site = Some(other.clone());
+    std::fs::remove_file(core.slot_dir(&own).join("device.crt")).unwrap();
+    hand_over();
+    core.take_host_issued(sm.path());
+    assert_eq!(core.settings().site, Some(other.clone()), "stays active");
+    assert!(
+        !core.slot_dir(&other).join("ca.crt").exists(),
+        "not written over"
+    );
+    assert!(
+        core.slot_dir(&own).join("device.crt").exists(),
+        "in the restored one"
+    );
+}
+
+/// Two services restarted from the site one after the other, and a refused change of a
+/// service meanwhile: each restarted service comes back on (the second restart's change
+/// left the first off for good).
+#[test]
+fn services_restarted_one_after_the_other_both_come_back() {
+    use idn_open_protocol::node::command::Command;
+    let dir = idn_common::testing::TempDir::new("idn-node-restarts");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.audio.mic = true;
+    s.audio.speaker = true;
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    let on = |id: &str| {
+        core.settings()
+            .services()
+            .into_iter()
+            .any(|x| x.id == id && x.on)
+    };
+    for id in ["mic", "speaker"] {
+        core.do_command(&Command::Restart { service: id.into() })
+            .unwrap();
+        assert!(!on(id), "{id} off for now");
+    }
+    assert!(
+        core.set(Change {
+            service_now: Some(("nope".into(), false)),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    idn_common::testing::wait_for("both services on again", Duration::from_secs(30), || {
+        on("mic") && on("speaker")
+    });
+}
+
+/// A program's rule replaces the one for the same program however its path is written,
+/// where paths ignore letter case (Windows): a block, or a forget, in other letters left
+/// the old allow in force.
+#[test]
+fn a_program_rule_replaces_the_one_for_the_same_path() {
+    let mut s = Settings::defaults();
+    s.programs = vec![ProgramRule {
+        path: "C:\\Program Files\\OBS\\obs64.exe".into(),
+        allow: true,
+        app: "OBS".into(),
+    }];
+    let rule = |action: &str| {
+        let c = Change {
+            program: Some((
+                action.into(),
+                "c:\\program files\\obs\\obs64.exe".into(),
+                "OBS".into(),
+            )),
+            ..Default::default()
+        };
+        setting::Prepared::new(c, &Settings::defaults()).unwrap()
+    };
+    let mut blocked = s.clone();
+    setting::apply_to(&mut blocked, &rule("block")).unwrap();
+    let mut forgotten = s.clone();
+    setting::apply_to(&mut forgotten, &rule("forget")).unwrap();
+    let allows = |s: &Settings| s.programs.iter().filter(|r| r.allow).count();
+    if cfg!(windows) {
+        assert_eq!(blocked.programs.len(), 1, "{:?}", blocked.programs);
+        assert!(!blocked.programs[0].allow);
+        assert!(forgotten.programs.is_empty(), "{:?}", forgotten.programs);
+    } else {
+        // Another file elsewhere: both kept.
+        assert_eq!((blocked.programs.len(), allows(&blocked)), (2, 1));
+        assert_eq!(forgotten.programs, s.programs);
+    }
+}
+
+/// While programs need approval, the status tells one of the Node's own programs (its
+/// session agent) that a link request waits and from whom, never its code; another
+/// program is told nothing of it; an administrator gets the code.
+#[test]
+fn a_waiting_link_is_told_without_its_code_to_the_nodes_own_programs() {
+    let dir = idn_common::testing::TempDir::new("idn-node-link-asking");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.approve_programs = true;
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    let client = |exe: &str, admin: bool| Client {
+        app: "T".into(),
+        pid: 1,
+        user: String::new(),
+        admin,
+        uid: None,
+        owner: None,
+        exe: exe.into(),
+        since: SystemTime::now(),
+        regs: BTreeMap::new(),
+        out: None,
+        services: None,
+    };
+    let Some(programs) = idn_common::paths::programs_dir() else {
+        return;
+    };
+    let own = programs.join("idn-session").to_string_lossy().into_owned();
+    {
+        let mut c = core.clients.lock_ok();
+        c.insert(9_101, client(&own, false));
+        c.insert(9_102, client("/opt/other/program", false));
+        c.insert(9_103, client(&own, true));
+    }
+    core.pairs.asked_for_test("Laptop (192.0.2.7)", "123456");
+    let status = |cid| core.handle(cid, &Element::new("status").with_attr("id", "1"));
+    let asked = |e: &Element| e.child("pairs").and_then(|p| p.child("incoming")).cloned();
+    let agent = asked(&status(9_101)).expect("the Node's own program is told");
+    assert_eq!(agent.attr("by"), Some("Laptop (192.0.2.7)"));
+    assert_eq!(agent.attr("code"), None);
+    assert!(!status(9_101).to_xml().contains("123456"));
+    assert!(
+        asked(&status(9_102)).is_none(),
+        "another program is told nothing"
+    );
+    assert!(!status(9_102).to_xml().contains("Laptop"));
+    assert_eq!(asked(&status(9_103)).unwrap().attr("code"), Some("123456"));
+}
+
+/// A relayed pairing's ticket (§N.42.3) is answered to the program that asked: its file
+/// run by its account (a reconnect too), not another account's run of the same file; by
+/// its connection when the system didn't say the file or the account.
+#[test]
+fn a_relayed_pairings_ticket_is_only_the_asking_accounts() {
+    use idn_open_protocol::diag::Owner;
+    let dir = idn_common::testing::TempDir::new("idn-node-key-tickets");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    let client = |exe: &str, owner: Option<Owner>| Client {
+        app: "Relay".into(),
+        pid: 1,
+        user: String::new(),
+        admin: false,
+        uid: None,
+        owner,
+        exe: exe.into(),
+        since: SystemTime::now(),
+        regs: BTreeMap::new(),
+        out: None,
+        services: None,
+    };
+    let exe = "/usr/bin/idn";
+    {
+        let mut c = core.clients.lock_ok();
+        c.insert(9_001, client(exe, Some(Owner::Uid(1000))));
+        c.insert(9_002, client(exe, Some(Owner::Uid(1001))));
+        c.insert(9_003, client(exe, Some(Owner::Uid(1000))));
+        c.insert(9_004, client(exe, None));
+        c.insert(9_005, client(exe, None));
+    }
+    {
+        let mut kt = core.key_tickets.lock_ok();
+        kt.insert(3, (exe.into(), Some(Owner::Uid(1000)), 9_001));
+        kt.insert(4, (exe.into(), None, 9_004));
+    }
+    assert!(core.asked_by(3, 9_001));
+    assert!(!core.asked_by(3, 9_002), "another account, the same file");
+    assert!(core.asked_by(3, 9_003), "the same account, reconnected");
+    assert!(!core.asked_by(3, 9_004));
+    assert!(core.asked_by(4, 9_004));
+    assert!(
+        !core.asked_by(4, 9_005),
+        "no account said: its connection only"
+    );
+    assert!(!core.asked_by(5, 9_001), "no such ticket");
 }

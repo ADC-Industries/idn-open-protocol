@@ -1,0 +1,18 @@
+[package]
+name = "idn-release-file"
+description = "IDN release files: the signed manifest, its packages and the store of releases a Site Manager keeps (idn-site-manager.md §SM.9)"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version.workspace = true
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+# Below the protocol library (which re-exports it as `idn_open_protocol::release`):
+# nothing of the protocol is needed to read, check or sign a release.
+[dependencies]
+idn-common = { path = "../idn-common" }
+argon2 = "0.6"
+ring = "0.17"
+serde_json = "1"
+sha2 = "0.11"

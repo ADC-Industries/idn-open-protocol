@@ -151,7 +151,8 @@ impl TallyHub {
     }
 }
 
-/// A text message on a receiver's connection. A write that fails (or times out part way)
+/// A text message on a receiver's connection, with timecode 0 as senders write it (§1.2).
+/// A write that fails (or times out part way)
 /// leaves the stream cut mid-message: the connection is shut, not written on after it (the
 /// receiver read the next message from the middle of this one; bug round F, F5-5).
 pub(super) fn send_text(s: &Mutex<TcpStream>, k: u16, xml: &str) -> io::Result<()> {

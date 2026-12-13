@@ -3,13 +3,14 @@ name = "idn-voice"
 description = "IDN Voice: voice channels, calls, messages and recordings for both Site Managers (spec/extensions/idn-voice.md)"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.10"
+version.workspace = true
 edition = "2024"
 publish = false
 
 [dependencies]
 idn-common = { path = "../idn-common" }
-idn-open-protocol = { path = "../idn-open-protocol", features = ["axum"] }
+idn-open-protocol = { path = "../idn-open-protocol" }
+idn-web = { path = "../idn-web", features = ["axum"] }
 # The sound frame's bytes, as the clients read them (one definition); no Opus (no C
 # build for the Site Manager).
 idn-voice-audio = { path = "../idn-voice-audio", default-features = false, features = ["link"] }

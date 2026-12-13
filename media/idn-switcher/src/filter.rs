@@ -686,13 +686,13 @@ impl Chain {
                                 let p = picture.scaled((0.0, 0.0, 1.0, 1.0), f.width, f.height);
                                 let m: Vec<u8> = match &p.a {
                                     Some(a) => a.clone(),
-                                    None => {
-                                        p.y.iter()
-                                            .map(|&y| {
-                                                ((y.clamp(16, 235) as u32 - 16) * 255 / 219) as u8
-                                            })
-                                            .collect()
-                                    }
+                                    None => p
+                                        .y()
+                                        .iter()
+                                        .map(|&y| {
+                                            ((y.clamp(16, 235) as u32 - 16) * 255 / 219) as u8
+                                        })
+                                        .collect(),
                                 };
                                 let m = Arc::new(m);
                                 *c = Some((f.width, f.height, m.clone()));
@@ -714,27 +714,14 @@ impl Chain {
     }
 }
 
-/// A copy to filter, in pooled memory (reconstructed first if it came as coefficients).
+/// A copy to filter (reconstructed first if it came as coefficients): its Y, Cb and Cr
+/// shared until a filter writes to them (then copied, in pooled memory, as they were here
+/// before), its alpha copied.
 fn copy(f: &Frame) -> Frame {
     if f.deferred() {
         return f.pixels();
     }
-    let take = |s: &[u8]| {
-        let mut v = Plane::buffer(s.len());
-        v.copy_from_slice(s);
-        v
-    };
-    Frame {
-        width: f.width,
-        height: f.height,
-        y: take(&f.y),
-        cb: take(&f.cb),
-        cr: take(&f.cr),
-        a: f.a.as_deref().map(take),
-        sampling: f.sampling,
-        coefs: None,
-        gpu: None,
-    }
+    f.clone()
 }
 
 /// `len` bytes of `v`, in pooled memory.
@@ -783,13 +770,14 @@ fn par_rows(f: &mut Frame, work: impl Fn(Rows) + Sync) {
     };
     let sampling = f.sampling;
     let mut no_alpha: Vec<u8> = Vec::new();
-    let a: &mut [u8] = f.a.as_deref_mut().unwrap_or(&mut no_alpha);
+    let ([fy, fcb, fcr], fa) = f.planes_alpha_mut();
+    let a: &mut [u8] = fa.unwrap_or(&mut no_alpha);
     let has_a = !a.is_empty();
     let work = &work;
     crate::par::scope(|s| {
-        let mut ys = f.y.chunks_mut(band * w);
-        let mut cbs = f.cb.chunks_mut(cband * cw);
-        let mut crs = f.cr.chunks_mut(cband * cw);
+        let mut ys = fy.chunks_mut(band * w);
+        let mut cbs = fcb.chunks_mut(cband * cw);
+        let mut crs = fcr.chunks_mut(cband * cw);
         let mut as_ = a.chunks_mut(band * w);
         while let (Some(y), Some(cb), Some(cr)) = (ys.next(), cbs.next(), crs.next()) {
             let a = if has_a {
@@ -930,14 +918,15 @@ fn sharpen(f: &mut Frame, k: f32) {
         return;
     }
     let src = {
-        let mut v = Plane::buffer(f.y.len());
-        v.copy_from_slice(&f.y);
+        let mut v = Plane::buffer(f.y().len());
+        v.copy_from_slice(f.y());
         v
     };
     let kk = (k * 256.0) as i32;
     let rows_each = h.div_ceil(8).max(1);
+    let fy = f.y_mut();
     crate::par::scope(|s| {
-        for (band, out) in f.y.chunks_mut(rows_each * w).enumerate() {
+        for (band, out) in fy.chunks_mut(rows_each * w).enumerate() {
             let src = &src;
             s.spawn(move || {
                 // Each row's sums of three across, then three of those down.
@@ -991,9 +980,10 @@ fn scroll(f: &mut Frame, fx: f64, fy: f64) {
     let cw = Frame::chroma_width(w);
     let dx = ((fx.rem_euclid(1.0) * w as f64) as usize / 2 * 2) % w.max(1);
     let dy = (fy.rem_euclid(1.0) * h as f64) as usize % h;
-    let shift = |p: &mut Vec<u8>, pw: usize, sx: usize| {
+    // A plane moved (into new memory; none: it doesn't move).
+    let moved = |p: &[u8], pw: usize, sx: usize| -> Option<Vec<u8>> {
         if sx == 0 && dy == 0 {
-            return;
+            return None;
         }
         let mut out = Plane::buffer(p.len());
         for row in 0..h {
@@ -1005,19 +995,31 @@ fn scroll(f: &mut Frame, fx: f64, fy: f64) {
             d[sx..].copy_from_slice(&s[..pw - sx]);
             d[..sx].copy_from_slice(&s[pw - sx..]);
         }
-        let old = std::mem::replace(p, out);
+        Some(out)
+    };
+    let sc = (dx / 2).min(cw);
+    let (y, cb, cr) = (
+        moved(f.y(), w, dx),
+        moved(f.cb(), cw, sc),
+        moved(f.cr(), cw, sc),
+    );
+    if y.is_some() || cb.is_some() || cr.is_some() {
+        // (The three move together; one that didn't is kept as it was.)
+        let keep = |m: Option<Vec<u8>>, p: &[u8]| m.unwrap_or_else(|| p.to_vec());
+        let (y, cb, cr) = (keep(y, f.y()), keep(cb, f.cb()), keep(cr, f.cr()));
+        // (The old planes go back to the decoder when they were this picture's own.)
+        f.set_planes(y, cb, cr);
+    }
+    if let Some(a) = f.a.as_mut()
+        && let Some(out) = moved(&a[..], w, dx)
+    {
+        let old = std::mem::replace(a, out);
         Plane {
             width: 0,
             height: 0,
             data: old,
         }
         .recycle();
-    };
-    shift(&mut f.y, w, dx);
-    shift(&mut f.cb, cw, (dx / 2).min(cw));
-    shift(&mut f.cr, cw, (dx / 2).min(cw));
-    if let Some(a) = f.a.as_mut() {
-        shift(a, w, dx);
     }
 }
 
@@ -1214,13 +1216,14 @@ mod tests {
         let (w, h) = (64, 8);
         let mut f = Frame::solid(w, h, Ycc::from_rgb(0, 200, 0));
         let skin = Ycc::from_rgb(220, 170, 140);
+        let [y, cb, cr] = f.planes_mut();
         for row in 0..h {
             for x in w / 2..w {
-                f.y[row * w + x] = skin.0;
+                y[row * w + x] = skin.0;
             }
             for c in w / 4..w / 2 {
-                f.cb[row * (w / 2) + c] = skin.1;
-                f.cr[row * (w / 2) + c] = skin.2;
+                cb[row * (w / 2) + c] = skin.1;
+                cr[row * (w / 2) + c] = skin.2;
             }
         }
         f
@@ -1244,7 +1247,7 @@ mod tests {
         assert_eq!(f.a.as_ref().unwrap()[4 * 64 + 4], 0);
         // Graphics on black: the black goes.
         let mut g = Frame::black(64, 8);
-        for v in &mut g.y[..32] {
+        for v in &mut g.y_mut()[..32] {
             *v = 235;
         }
         let f = chain(json!([{"type": "luma_key", "min": 0.1, "min_smooth": 0.05}])).apply(&g, 0.0);
@@ -1256,9 +1259,9 @@ mod tests {
     fn correction_moves_luma_and_chroma() {
         let grey = Frame::solid(16, 4, Ycc(126, 140, 120));
         let f = chain(json!([{"type": "correct", "brightness": 0.2}])).apply(&grey, 0.0);
-        assert!(f.y[0] > 160, "{}", f.y[0]);
+        assert!(f.y()[0] > 160, "{}", f.y()[0]);
         let f = chain(json!([{"type": "correct", "saturation": 0.0}])).apply(&grey, 0.0);
-        assert_eq!((f.cb[0], f.cr[0]), (128, 128));
+        assert_eq!((f.cb()[0], f.cr()[0]), (128, 128));
         let f = chain(json!([{"type": "correct", "opacity": 0.5}])).apply(&grey, 0.0);
         assert_eq!(f.a.as_ref().unwrap()[0], 128);
     }
@@ -1282,13 +1285,17 @@ mod tests {
         let pic = Frame::solid(16, 4, Ycc::from_rgb(200, 60, 30));
         let f = chain(json!([{"type": "lut", "file": dir.join("id.cube")}])).apply(&pic, 0.0);
         let close = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 3;
-        assert!(close(f.y[0], pic.y[0]) && close(f.cb[0], pic.cb[0]) && close(f.cr[0], pic.cr[0]));
+        assert!(
+            close(f.y()[0], pic.y()[0])
+                && close(f.cb()[0], pic.cb()[0])
+                && close(f.cr()[0], pic.cr()[0])
+        );
         let f = chain(json!([{"type": "lut", "file": dir.join("inv.cube")}])).apply(&pic, 0.0);
         let want = Ycc::from_rgb(55, 195, 225);
         assert!(
-            close(f.y[0], want.0) && close(f.cb[0], want.1) && close(f.cr[0], want.2),
+            close(f.y()[0], want.0) && close(f.cb()[0], want.1) && close(f.cr()[0], want.2),
             "{:?}",
-            (f.y[0], f.cb[0], f.cr[0], want)
+            (f.y()[0], f.cb()[0], f.cr()[0], want)
         );
         assert!(
             Chain::new(
@@ -1303,9 +1310,10 @@ mod tests {
     fn mask_scroll_and_sharpen() {
         // A mask whose left half is white: only the left half shows.
         let mut m = Frame::black(32, 4);
+        let my = m.y_mut();
         for row in 0..4 {
             for x in 0..16 {
-                m.y[row * 32 + x] = 235;
+                my[row * 32 + x] = 235;
             }
         }
         let load = move |_: &str| Ok(m.clone());
@@ -1319,19 +1327,20 @@ mod tests {
         assert_eq!((a[2], a[60]), (255, 0));
         // A quarter of a frame a second, after 1 s: column 0 is now column 16.
         let mut p = Frame::black(64, 2);
-        p.y[0] = 200;
+        p.y_mut()[0] = 200;
         let s = chain(json!([{"type": "scroll", "x": 0.25}]));
         assert!(s.animated());
-        assert_eq!(s.apply(&p, 1.0).y[16], 200);
+        assert_eq!(s.apply(&p, 1.0).y()[16], 200);
         // Sharpening steepens an edge.
         let mut e = Frame::solid(16, 8, Ycc(100, 128, 128));
+        let ey = e.y_mut();
         for row in 0..8 {
             for x in 8..16 {
-                e.y[row * 16 + x] = 150;
+                ey[row * 16 + x] = 150;
             }
         }
         let f = chain(json!([{"type": "sharpen", "amount": 1.0}])).apply(&e, 0.0);
-        assert!(f.y[4 * 16 + 7] < 100 && f.y[4 * 16 + 8] > 150);
+        assert!(f.y()[4 * 16 + 7] < 100 && f.y()[4 * 16 + 8] > 150);
     }
 
     #[test]

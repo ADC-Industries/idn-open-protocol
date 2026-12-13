@@ -13,7 +13,7 @@
 use super::*;
 use crate::desk::{AUX, GROUPS, MATRIX, bus_strip};
 use idn_open_protocol::trust::token::Scope;
-use idn_open_protocol::web::Who;
+use idn_web::Who;
 
 /// The bus a `bus:` scope names (the part after `bus:`).
 #[derive(Debug, Clone, PartialEq, Eq)]

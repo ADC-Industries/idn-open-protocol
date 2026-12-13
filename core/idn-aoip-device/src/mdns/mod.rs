@@ -2,21 +2,21 @@
 //! with the QU bit), an announcement at start and goodbyes (TTL 0) at exit and when a
 //! service goes (§2.1's advice: as a normal responder does).
 //!
-//! Built on IDN's own mDNS pieces where they fit: the DNS messages
-//! (`idn_open_protocol::discovery::dns`) and the group and port. Not on its generic
-//! announcer (`discovery::service::ServiceAnnouncer`, consolidation F3e, 2026-12-07): a
-//! device answers on one interface with its own host name and address, with TXT records
-//! and per-service lifetimes, unicast to QU and legacy askers, with known-answer
-//! suppression, and holds multicast groups and lets the browser hear what it hears;
-//! the announcer offers instances of one service on every interface and no more.
+//! Built on IDN's own mDNS pieces: the DNS messages (`idn_open_protocol::discovery::dns`),
+//! the group and port, and the responder engine every IDN responder runs on
+//! (`idn_open_protocol::discovery::engine`, consolidation F3e, code review): answers with
+//! known-answer suppression, unicast to QU and one-shot askers, the rates kept to,
+//! announcements and goodbyes. What is the device's own: its services and their TXT
+//! (§2.2–§2.5), one interface, a host name of its own (its address record unique), the
+//! multicast groups it holds (§2.6) and the lookups' asking loops. The lookups' queries,
+//! sockets and reading of answers are the engine's lookup side (`engine::Ask::DEVICE`,
+//! `engine::Pick::DEVICE`), shared with the NDI browser and the DNS-SD `find`.
 
 use crate::device::Device;
 use idn_open_protocol::discovery::dns::{self, Name, RData, Record};
-use std::collections::BTreeSet;
+use idn_open_protocol::discovery::engine::{self, Entry, Host, RecordSet, Ttls};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod lookup;
@@ -141,12 +141,15 @@ mod tests {
         ))
         .unwrap();
         assert!(answer(&q, &svc, "Booth-IDN", ip).is_none());
-        // Goodbyes have TTL 0.
-        assert!(
-            all_records(&svc, "Booth-IDN", ip, true)
-                .iter()
-                .all(|r| r.ttl == 0)
-        );
+        // Goodbyes have TTL 0, the device's own address too.
+        let h = host("Booth-IDN");
+        let mut bye: Vec<Record> = entries(&svc)
+            .iter()
+            .flat_map(|e| e.records(&h.name(), true))
+            .collect();
+        bye.extend(h.record(ip, true));
+        assert_eq!(bye.len(), svc.len() * 3 + 1);
+        assert!(bye.iter().all(|r| r.ttl == 0));
         assert_eq!(host_label("Booth IDN!"), "Booth-IDN-");
     }
 
@@ -191,15 +194,22 @@ mod tests {
         let want = svc.iter().filter(|s| s.kind == "_netaudio-chan").count();
         assert_eq!(ptrs, want);
         // Announcements and goodbyes split the same way.
-        for p in announcement(&svc, "Booth-IDN", ip, true, true) {
+        let h = host("Booth-IDN");
+        let groups: Vec<Vec<Record>> = entries(&svc)
+            .iter()
+            .map(|e| e.records(&h.name(), true))
+            .collect();
+        let rules = engine::Rules::DEVICE;
+        for p in engine::announcement(&groups, h.record(ip, true).as_ref(), rules.host) {
             assert!(p.len() <= PACKET_MOST);
         }
         // A legacy reply: every record once, in datagrams within LEGACY_MOST (K3-5).
-        let legacy = legacy_reply(&q, &resp);
+        let a = engine::answer(&q, &record_set(&svc, "Booth-IDN", ip), &rules);
+        let legacy = engine::datagrams(&q, a, true, &rules);
         assert!(legacy.len() > 1);
         let mut once = std::collections::BTreeSet::new();
         for p in &legacy {
-            assert!(p.len() <= LEGACY_MOST + 600, "{}", p.len());
+            assert!(p.len() <= engine::LEGACY_MOST + 600, "{}", p.len());
             let m = dns::parse(p).unwrap();
             assert_eq!(m.id, q.id);
             for r in m.records {
@@ -214,7 +224,9 @@ mod tests {
         let svc = services(&dev(), Ports::block(None), &[]);
         let ip = Ipv4Addr::new(10, 0, 0, 7);
         let arc = type_name("_netaudio-arc");
-        let mine = ptr(&svc[0], svc[0].ttl);
+        // The device's PTR for its ARC service.
+        let mine = entry(&svc[0]).records(&host("Booth-IDN").name(), false)[0].clone();
+        assert_eq!(mine.rtype, dns::TYPE_PTR);
         let ask = |ttl: u32| {
             let mut k = mine.clone();
             k.ttl = ttl;
@@ -227,25 +239,25 @@ mod tests {
         assert!(answer(&ask(svc[0].ttl / 4), &svc, "Booth-IDN", ip).is_some());
     }
 
-    /// Announcements wait their turn: a burst at most every BURST_EVERY, each name again a
-    /// second on, once (K1-4, K3-3).
+    /// The device's announcements wait their turn as the engine's schedule has it, twice
+    /// (the test moved to the engine: `announcements_merge_and_wait` there); here, that
+    /// the device's services are announced by their full instance names, a rename's new
+    /// name only.
     #[test]
-    fn announcements_merge_and_wait() {
-        let t0 = std::time::Instant::now();
-        let mut p = Pending::default();
-        Pending::add(&mut p.now, ["a".to_owned(), "b".to_owned()]);
-        Pending::add(&mut p.now, ["A".to_owned()]);
-        assert_eq!(p.due(t0), Some(vec!["a".to_owned(), "b".to_owned()]));
-        Pending::add(&mut p.now, ["c".to_owned()]);
-        assert_eq!(p.due(t0 + Duration::from_millis(100)), None);
-        assert_eq!(
-            p.due(t0 + Duration::from_millis(300)),
-            Some(vec!["c".to_owned()])
-        );
-        assert_eq!(p.due(t0 + Duration::from_millis(600)), None);
-        let again = p.due(t0 + Duration::from_millis(1100)).unwrap();
-        assert_eq!(again.len(), 3);
-        // Twice in all, not again.
-        assert_eq!(p.due(t0 + Duration::from_millis(5000)), None);
+    fn a_rename_announces_the_new_name() {
+        let mut d = dev();
+        let before = entries(&services(&d, Ports::block(None), &[]));
+        d.tx[1].name = "Main R".into();
+        let after = entries(&services(&d, Ports::block(None), &[]));
+        let new: Vec<String> = after
+            .iter()
+            .filter(|e| !before.contains(e))
+            .map(Entry::key)
+            .collect();
+        assert_eq!(new.len(), 1);
+        assert!(new[0].contains("Main R@Booth-IDN"));
+        let mut p = engine::Schedule::new(2);
+        p.add(new.clone());
+        assert_eq!(p.due(std::time::Instant::now()), Some(new));
     }
 }

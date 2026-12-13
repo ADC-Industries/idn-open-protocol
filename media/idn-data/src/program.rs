@@ -10,8 +10,8 @@ use crate::downloads::Downloads;
 use crate::ytdlp::YtDlp;
 use crate::{Feed, Feeds, feeds::Format};
 use idn_open_protocol::api::{Publisher, PublisherConfig};
-use idn_open_protocol::web::{self, HandOff, Handler, Request, Response, Sessions};
 use idn_open_protocol::xml::Element;
+use idn_web::{self as web, HandOff, Handler, Request, Response, Sessions};
 use serde_json::{Value, json};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -43,7 +43,7 @@ const LOGIN: web::ui::Login = web::ui::Login {
     title: "IDN Data",
     hint: None,
     label: "Password",
-    header: "X-IDN-Data",
+    header: web::guard::DATA.header,
     who: "data",
     console: false,
     user: false,
@@ -192,7 +192,10 @@ pub fn main() {
         .unwrap_or_else(HandOff::random);
     // Site-signed tokens for IDN Data on this machine (idn-site-manager.md §SM.3.5), with a Node.
     let tokens = node.as_ref().map(|n| {
-        idn_open_protocol::web::TokenCheck::from_enrollment("data", n.enrollment().clone())
+        let e = n.enrollment().clone();
+        idn_web::TokenCheck::builder("data")
+            .membership(move || Some(e.clone()))
+            .build()
     });
     let app = Arc::new(App {
         feeds,
@@ -202,10 +205,10 @@ pub fn main() {
         dir: dir.clone(),
         handoff,
         sessions: Sessions::new(SESSION),
-        audit: idn_open_protocol::web::audit::Audit::for_engine(Some(&dir)),
-        lan: tokens
-            .clone()
-            .map(|t| web::PasswordGate::tokens_only(t, "idn_data", "X-IDN-Data")),
+        audit: idn_web::audit::Audit::for_engine(Some(&dir)),
+        lan: tokens.clone().map(|t| {
+            web::PasswordGate::tokens_only(t, web::guard::DATA.session(), web::guard::DATA.header)
+        }),
         tokens: tokens.clone(),
     });
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| {
@@ -218,7 +221,13 @@ pub fn main() {
     };
     // Uploads to the library come in pieces of up to 4 MB.
     let stop = Arc::new(AtomicBool::new(false));
-    web::serve_with(listener, None, handler, stop.clone(), UPLOAD_BODIES).unwrap_or_else(|e| {
+    web::Server {
+        large: UPLOAD_BODIES,
+        ..Default::default()
+    }
+    .start(listener, handler, stop.clone())
+    .map(drop)
+    .unwrap_or_else(|e| {
         eprintln!("idn-data: {e}");
         std::process::exit(1)
     });
@@ -279,10 +288,10 @@ struct App {
     handoff: HandOff,
     sessions: Sessions,
     /// Every change, who made it and from where (§D.9).
-    audit: Arc<idn_open_protocol::web::audit::Audit>,
+    audit: Arc<idn_web::audit::Audit>,
     /// Site-signed tokens (idn-site-manager.md §SM.3.5), with a Node: on this machine's API and
     /// on the network's (`lan`).
-    tokens: Option<Arc<idn_open_protocol::web::TokenCheck>>,
+    tokens: Option<Arc<idn_web::TokenCheck>>,
     lan: Option<web::PasswordGate>,
 }
 
@@ -305,17 +314,46 @@ fn source_in(
         return Ok(from.to_owned());
     }
     let roots = [media.to_path_buf(), state.to_path_buf()];
-    match idn_common::fsutil::file_inside(&roots, std::path::Path::new(from), Some(media)) {
+    match idn_common::fsutil::file_inside(&roots, std::path::Path::new(from), Some(media))
+        .filter(|p| readable_in_state(p, media, state))
+    {
         Some(p) => p
             .into_os_string()
             .into_string()
             .map_err(|_| "from: a file name that isn't UTF-8".to_owned()),
         None => Err(format!(
-            "from: an http(s) address, or a file in the media folder ({}) or {}",
+            "from: an http(s) address, or a file in the media folder ({}), or a data file \
+             ({}) in {}",
             media.display(),
+            STATE_TABLES.join(", "),
             state.display()
         )),
     }
+}
+
+/// The kinds of file a feed may read in the state directory (outside the media folder).
+const STATE_TABLES: [&str; 6] = ["csv", "tsv", "txt", "json", "xml", "rss"];
+
+/// Whether `p` (resolved, inside the media folder or the state directory) may be a feed's
+/// source: anything in the media folder; in the state directory only a data file, never
+/// the service's own (its panel's private key, its audit, its feed list; bug run 2026-12:
+/// those could be read back through a preview).
+fn readable_in_state(
+    p: &std::path::Path,
+    media: &std::path::Path,
+    state: &std::path::Path,
+) -> bool {
+    let real = |d: &std::path::Path| d.canonicalize().unwrap_or_else(|_| d.to_path_buf());
+    if p.starts_with(real(media)) || !p.starts_with(real(state)) {
+        return true;
+    }
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name == crate::FEEDS_FILE || name == crate::ROWS_FILE {
+        return false;
+    }
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| STATE_TABLES.iter().any(|t| t.eq_ignore_ascii_case(e)))
 }
 
 /// A feed's JSON with its source as checked ([`source_allowed`]); anything not an object
@@ -405,13 +443,15 @@ fn handle(app: &App, r: Request) -> Response {
     {
         if app.handoff.take(t) {
             let sid = app.sessions.create();
-            return Response::json(r#"{"ok":true}"#)
-                .with("Set-Cookie", &app.sessions.cookie("idn_data", &sid, false));
+            return Response::json(r#"{"ok":true}"#).with(
+                "Set-Cookie",
+                &app.sessions.cookie(web::guard::DATA.session(), &sid, false),
+            );
         }
         return Response::json_err("403 Forbidden", "that token isn't valid (any more)");
     }
     // The Node's session (this machine's client), else a site token.
-    let who = if app.sessions.valid(r.cookie("idn_data")) {
+    let who = if app.sessions.valid(r.cookie(web::guard::DATA.session())) {
         Some(web::Who::local(&r))
     } else {
         match app.tokens.as_ref().and_then(|t| t.who(&r)) {
@@ -475,7 +515,7 @@ fn serve(app: &App, r: Request, who: Option<web::Who>) -> Response {
         },
         // A piece of an upload: the body is the file's bytes.
         ("POST", "/api/v1/upload") => {
-            if !r.may_change("X-IDN-Data") {
+            if !r.may_change(web::guard::DATA.header) {
                 return Response::json_err("403 Forbidden", "missing X-IDN-Data: 1");
             }
             let offset = r.param("offset").and_then(|o| o.parse().ok()).unwrap_or(0);
@@ -502,7 +542,7 @@ fn serve(app: &App, r: Request, who: Option<web::Who>) -> Response {
             }
         }
         ("POST", p) => {
-            if !r.may_change("X-IDN-Data") {
+            if !r.may_change(web::guard::DATA.header) {
                 return Response::json_err("403 Forbidden", "missing X-IDN-Data: 1");
             }
             let Some(cmd) = p.strip_prefix("/api/v1/") else {
@@ -650,7 +690,7 @@ mod tests {
     use super::*;
     use idn_open_protocol::trust::pki::KeyFile;
     use idn_open_protocol::trust::token::{self, Claims, Scope};
-    use idn_open_protocol::web::{SiteKeys, TokenCheck};
+    use idn_web::{SiteKeys, TokenCheck};
 
     fn request(method: &str, path: &str, auth: Option<&str>, body: Value) -> Request {
         let mut headers: std::collections::HashMap<String, String> =
@@ -698,6 +738,20 @@ mod tests {
         ] {
             assert!(ok(bad).is_err(), "{bad}");
         }
+        // The service's own files in the state directory aren't data (bug run 2026-12:
+        // its panel's private key and its audit could be previewed).
+        for own in [
+            "panel-p256.key",
+            "audit.jsonl",
+            crate::FEEDS_FILE,
+            crate::ROWS_FILE,
+        ] {
+            std::fs::write(state.join(own), "x\n1\n").unwrap();
+            assert!(ok(state.join(own).to_str().unwrap()).is_err(), "{own}");
+        }
+        // The same names in the media folder are the library's: taken.
+        std::fs::write(media.join("audit.jsonl"), "x\n1\n").unwrap();
+        assert!(ok("audit.jsonl").is_ok());
     }
 
     /// Site tokens (idn-site-manager.md §SM.3.5): a read-only one reads and is refused changes, a
@@ -722,14 +776,16 @@ mod tests {
         let key = KeyFile::generate().unwrap();
         let site = key.fingerprint()[..16].to_owned();
         let (public, s2) = (key.public, site.clone());
-        let check = TokenCheck::new("data", move || {
-            Some(SiteKeys {
-                ca_public: public,
-                site: s2.clone(),
-                machine: "m1".into(),
-                options: Default::default(),
+        let check = TokenCheck::builder("data")
+            .keys(move || {
+                Some(SiteKeys {
+                    ca_public: public,
+                    site: s2.clone(),
+                    machine: "m1".into(),
+                    options: Default::default(),
+                })
             })
-        });
+            .build();
         let app = App {
             feeds,
             downloads,
@@ -738,7 +794,7 @@ mod tests {
             dir: dir.join("state"),
             handoff: HandOff::random(),
             sessions: Sessions::new(SESSION),
-            audit: idn_open_protocol::web::audit::Audit::for_engine(Some(&dir.join("state"))),
+            audit: idn_web::audit::Audit::for_engine(Some(&dir.join("state"))),
             lan: Some(web::PasswordGate::tokens_only(
                 check.clone(),
                 "idn_data",

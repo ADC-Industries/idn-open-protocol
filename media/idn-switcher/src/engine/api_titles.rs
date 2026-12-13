@@ -25,42 +25,68 @@ impl Switcher {
             return Err(format!("at most {} fields", crate::title::MAX_FIELDS));
         }
         let sh = &self.shared;
-        {
+        // The data run replaced (`Some`: what was there), put back if the title is refused.
+        let replaced = {
             // A new source is read soon; the same one keeps its rows and place.
-            let mut data = sh.title_data.lock_ok();
+            let mut data = sh.titling.title_data.lock_ok();
             match &title.data {
-                Some(src) if data.get(&id).is_some_and(|d| &d.source == src) => {}
-                Some(src) => {
-                    data.insert(
-                        id,
-                        DataRun {
-                            source: src.clone(),
-                            rows: Vec::new(),
-                            row: 0,
-                            advancing: true,
-                            error: None,
-                            read_at: None,
-                            moved_at: Instant::now(),
-                        },
-                    );
-                }
-                None => {
-                    data.remove(&id);
-                }
+                Some(src) if data.get(&id).is_some_and(|d| &d.source == src) => None,
+                Some(src) => Some(data.insert(
+                    id,
+                    DataRun {
+                        source: src.clone(),
+                        rows: Vec::new(),
+                        row: 0,
+                        advancing: true,
+                        error: None,
+                        read_at: None,
+                        moved_at: Instant::now(),
+                    },
+                )),
+                None => Some(data.remove(&id)),
             }
-        }
-        draw_title(sh, &slot, &title)?;
-        sh.titles.lock_ok().insert(id, title);
+        };
+        // One title's change at a time from here to letting go of unused pictures: one
+        // can't drop a picture another has read for its drawing (bug run 2026-12).
+        let setting = sh.titling.title_set.lock_ok();
+        // Shown and put in its place together: a drawing of the old one that lands later
+        // isn't shown (bug run 2026-12).
+        let drawn = match render_title(sh, &slot, &title) {
+            Ok(d) => d,
+            Err(e) => {
+                // Refused (a picture that can't be read): the title on air keeps its data
+                // (bug run 2026-12).
+                if let Some(old) = replaced {
+                    let mut data = sh.titling.title_data.lock_ok();
+                    match old {
+                        Some(d) => {
+                            data.insert(id, d);
+                        }
+                        None => {
+                            data.remove(&id);
+                        }
+                    }
+                }
+                return Err(e);
+            }
+        };
+        show_title(sh, &slot, drawn, |titles| {
+            titles.insert(id, title);
+            true
+        });
         // Pictures no title shows any more are let go.
         let used: std::collections::BTreeSet<String> = sh
+            .titling
             .titles
             .lock_ok()
             .values()
             .flat_map(|t| t.pictures().into_iter().map(str::to_owned))
             .collect();
-        sh.title_pictures
+        sh.titling
+            .title_pictures
             .lock_ok()
             .retain(|p, _| used.contains(p));
+        drop(setting);
         self.edit(|_| Ok(()))
     }
 
@@ -71,51 +97,71 @@ impl Switcher {
         id: u32,
         fields: BTreeMap<String, String>,
     ) -> Result<(), String> {
-        let slot = self.slot(id)?;
-        let sh = &self.shared;
-        let mut title = sh
-            .titles
-            .lock_ok()
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| format!("input {id} is not a title"))?;
-        title.fields.extend(fields);
-        if title.fields.len() > crate::title::MAX_FIELDS {
-            return Err(format!("at most {} fields", crate::title::MAX_FIELDS));
-        }
-        draw_title(sh, &slot, &title)?;
-        sh.titles.lock_ok().insert(id, title);
-        self.edit(|_| Ok(()))
+        self.change_title_fields(id, |f| f.extend(fields.clone()))
     }
 
     /// Adds `by` to a title's numeric field (a score; a field that isn't a number counts
     /// from 0): its new value.
     pub fn add_title_field(&self, id: u32, name: &str, by: f64) -> Result<String, String> {
-        let now = self
-            .shared
-            .titles
-            .lock_ok()
-            .get(&id)
-            .ok_or_else(|| format!("input {id} is not a title"))?
-            .fields
-            .get(name)
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .unwrap_or(0.0);
-        let v = now + by;
-        let text = if v.fract() == 0.0 && v.abs() < 1e15 {
-            format!("{}", v as i64)
-        } else {
-            format!("{}", (v * 1000.0).round() / 1000.0)
-        };
-        self.set_title_fields(id, BTreeMap::from([(name.to_owned(), text.clone())]))?;
-        Ok(text)
+        self.change_title_fields(id, |f| {
+            let now = f
+                .get(name)
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(0.0);
+            let v = now + by;
+            let text = if v.fract() == 0.0 && v.abs() < 1e15 {
+                format!("{}", v as i64)
+            } else {
+                format!("{}", (v * 1000.0).round() / 1000.0)
+            };
+            f.insert(name.to_owned(), text.clone());
+            text
+        })
+    }
+
+    /// Changes a title's fields with `change` and draws it: read, changed, drawn, and put
+    /// back only if the title is still the one read, else done again from the new one. Two
+    /// changes at once both count, and new layers set meanwhile are kept (bug run 2026-12).
+    fn change_title_fields<T>(
+        &self,
+        id: u32,
+        change: impl Fn(&mut BTreeMap<String, String>) -> T,
+    ) -> Result<T, String> {
+        let slot = self.slot(id)?;
+        let sh = &self.shared;
+        loop {
+            let was = sh
+                .titling
+                .titles
+                .lock_ok()
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| format!("input {id} is not a title"))?;
+            let mut title = was.clone();
+            let out = change(&mut title.fields);
+            if title.fields.len() > crate::title::MAX_FIELDS {
+                return Err(format!("at most {} fields", crate::title::MAX_FIELDS));
+            }
+            let drawn = render_title(sh, &slot, &title)?;
+            let put = show_title(sh, &slot, drawn, |titles| {
+                let same = titles.get(&id) == Some(&was);
+                if same {
+                    titles.insert(id, title);
+                }
+                same
+            });
+            if put {
+                self.edit(|_| Ok(()))?;
+                return Ok(out);
+            }
+        }
     }
 
     /// Moves a title's data on a row (§S.20): next, previous, a row (from 0); play and pause
     /// its moving on by itself. Reading it again: [`Switcher::title_data_read`].
     pub fn title_row(&self, id: u32, action: SlideAction) -> Result<(), String> {
         {
-            let mut data = self.shared.title_data.lock_ok();
+            let mut data = self.shared.titling.title_data.lock_ok();
             let d = data
                 .get_mut(&id)
                 .ok_or_else(|| format!("input {id} is not a title with data"))?;
@@ -136,7 +182,7 @@ impl Switcher {
 
     /// Reads a title's data again now (it is read every `every` seconds anyway).
     pub fn title_data_read(&self, id: u32) -> Result<(), String> {
-        let mut data = self.shared.title_data.lock_ok();
+        let mut data = self.shared.titling.title_data.lock_ok();
         let d = data
             .get_mut(&id)
             .ok_or_else(|| format!("input {id} is not a title with data"))?;
@@ -146,7 +192,7 @@ impl Switcher {
 
     /// The font families titles can use (loading the fonts if they aren't yet).
     pub fn font_families(&self) -> Vec<String> {
-        let mut fonts = self.shared.fonts.lock_ok();
+        let mut fonts = self.shared.titling.fonts.lock_ok();
         fonts
             .get_or_insert_with(crate::title::Fonts::new)
             .families()
@@ -158,7 +204,7 @@ impl Switcher {
         if name.is_empty() || name.len() > 64 || name.contains(['{', '}', ':']) {
             return Err("a timer's name: 1–64 characters, no braces or colons".into());
         }
-        let mut timers = self.shared.timers.lock_ok();
+        let mut timers = self.shared.titling.timers.lock_ok();
         match action {
             TimerAction::Set(mode) => {
                 if timers.len() >= 32 && !timers.contains_key(name) {
@@ -208,7 +254,7 @@ impl Switcher {
     /// The data feeds on the network (IDN Data's text-only sources, R.22), for a title's
     /// data. Needs the machine's Node.
     pub fn data_feeds(&self) -> Vec<String> {
-        self.shared.text_sources.lock_ok().clone()
+        self.shared.sources.text_sources.lock_ok().clone()
     }
 
     /// Replaces the automatic triggers (vMix-style): actions run on events such as an input

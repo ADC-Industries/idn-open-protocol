@@ -19,7 +19,7 @@ use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::routing::{MethodRouter, any_service, get};
 use idn_common::sync::RwLockOk as _;
-use idn_open_protocol::web::TrustedProxies;
+use idn_web::TrustedProxies;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, RwLock};
@@ -210,8 +210,14 @@ impl Tenants {
 }
 
 async fn dispatch(State(tenants): State<Tenants>, req: Request) -> Response {
-    let routes = host_of(&req)
-        .and_then(|h| tenants.0.read_ok().by_host.get(&h).map(|t| t.routes.clone()));
+    let routes = host_of(&req).and_then(|h| {
+        tenants
+            .0
+            .read_ok()
+            .by_host
+            .get(&h)
+            .map(|t| t.routes.clone())
+    });
     match routes {
         // (The request whole, its extensions too: the connection's address, and the
         // upgrade a WebSocket needs.)
@@ -234,21 +240,36 @@ mod tests {
 
     #[test]
     fn hosts_are_read_without_port_or_case() {
-        assert_eq!(normal_host("Acme.Example.COM:443").as_deref(), Some("acme.example.com"));
-        assert_eq!(normal_host("acme.example.com.").as_deref(), Some("acme.example.com"));
+        assert_eq!(
+            normal_host("Acme.Example.COM:443").as_deref(),
+            Some("acme.example.com")
+        );
+        assert_eq!(
+            normal_host("acme.example.com.").as_deref(),
+            Some("acme.example.com")
+        );
         assert_eq!(normal_host("[::1]:8080").as_deref(), Some("::1"));
         assert_eq!(normal_host("127.0.0.1").as_deref(), Some("127.0.0.1"));
         assert_eq!(normal_host(""), None);
         assert_eq!(normal_host("a b"), None);
         assert_eq!(normal_host("user@host"), None);
-        assert_eq!(host_of(&req(Some("A.example:80"), "/api")).as_deref(), Some("a.example"));
-        assert_eq!(host_of(&req(None, "http://a.example/api")).as_deref(), Some("a.example"));
+        assert_eq!(
+            host_of(&req(Some("A.example:80"), "/api")).as_deref(),
+            Some("a.example")
+        );
+        assert_eq!(
+            host_of(&req(None, "http://a.example/api")).as_deref(),
+            Some("a.example")
+        );
         assert_eq!(
             host_of(&req(Some("a.example"), "http://a.example:8080/api")).as_deref(),
             Some("a.example")
         );
         // Disagreeing: neither.
-        assert_eq!(host_of(&req(Some("a.example"), "http://b.example/api")), None);
+        assert_eq!(
+            host_of(&req(Some("a.example"), "http://b.example/api")),
+            None
+        );
         assert_eq!(host_of(&req(None, "/api")), None);
         let mut two = req(Some("a.example"), "/api");
         two.headers_mut()
@@ -260,7 +281,10 @@ mod tests {
     fn a_tenant_host_has_no_port() {
         assert!(tenant_host("acme.example.com:443").is_err());
         assert!(tenant_host("").is_err());
-        assert_eq!(tenant_host(" ACME.example.com ").unwrap(), "acme.example.com");
+        assert_eq!(
+            tenant_host(" ACME.example.com ").unwrap(),
+            "acme.example.com"
+        );
         assert_eq!(tenant_host("[::1]").unwrap(), "::1");
     }
 }

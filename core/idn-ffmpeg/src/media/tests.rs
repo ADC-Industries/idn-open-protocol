@@ -575,3 +575,44 @@ fn an_interlaced_file_deinterlaced_and_a_cancel() {
     assert!(!gone.exists() && !d.join("gone.mp4.part").exists());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A file whose trailer fails (here `+faststart`'s second pass can't read the part back)
+/// is a failed conversion: an error, no file put in place, no part left. Its errors were
+/// thrown away and the broken MP4 renamed into place (bug run 2026-12).
+#[cfg(unix)]
+#[test]
+fn a_file_that_cant_be_finished_is_a_failed_conversion() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("convert-unfinished");
+    let Some(src) = numbered(&d) else { return };
+    let locked = |p: &Path| std::fs::set_permissions(p, std::fs::Permissions::from_mode(0));
+    // As root a file without permissions still opens: nothing to show there.
+    let probe_file = d.join("probe");
+    std::fs::write(&probe_file, b"x").unwrap();
+    locked(&probe_file).unwrap();
+    if std::fs::File::open(&probe_file).is_ok() {
+        println!("files without permissions open here (root): skipped");
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    }
+    let ff = crate::Ffmpeg::probe();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let cfg = ConvertConfig {
+        gpu: false,
+        ..Default::default()
+    };
+    // This machine converts it…
+    let ok = d.join("ok.mp4");
+    convert(&src, &ok, &cfg, &ff, |_| {}, &cancel).unwrap();
+    assert!(ok.exists());
+    // …but not once the part can't be read back (its open handle still writes).
+    let out = d.join("ready.mp4");
+    let part = d.join("ready.mp4.part");
+    let lock_part = |_: &ConvertProgress| {
+        let _ = locked(&part);
+    };
+    let e = convert(&src, &out, &cfg, &ff, lock_part, &cancel).unwrap_err();
+    println!("{e}");
+    assert!(!out.exists() && !part.exists());
+    let _ = std::fs::remove_dir_all(&d);
+}

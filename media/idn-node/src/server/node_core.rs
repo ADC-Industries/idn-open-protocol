@@ -8,17 +8,20 @@ impl NodeCore {
     pub fn start(dir: &Path) -> io::Result<Arc<NodeCore>> {
         std::fs::create_dir_all(dir)?;
         let _ = idn_common::fsutil::private_dir(dir);
-        let mut settings = Settings::load(&dir.join(SETTINGS_FILE));
-        // The key first: a slot gets a copy of it.
-        KeyFile::load_or_create(&dir.join("device.key"))?;
-        // Remembered sites (§N.43): a folder from before moves into a slot.
-        if let Err(e) = sites::move_to_slots(dir, &mut settings) {
-            idn_common::log::log_or_stderr(&format!("idn-node: sites: moving into slots: {e}"));
+        // Temporary files a write left behind (the Node stopped mid-write): cleared.
+        idn_common::fsutil::remove_stale_temps_once(dir);
+        let settings = Settings::load(&dir.join(SETTINGS_FILE));
+        // Remembered sites (§N.43): the machine's own settings kept apart from the start.
+        if let Err(e) = sites::make_own_settings(dir, &settings) {
+            idn_common::log::log_or_stderr(&format!(
+                "idn-node: sites: the machine's own settings: {e}"
+            ));
         }
         let site_files = match &settings.site {
             Some(slot) => dir.join(sites::SITES_DIR).join(slot),
             None => dir.to_owned(),
         };
+        // (The key first: a slot gets a copy of it.)
         let device_key = KeyFile::load_or_create(&dir.join("device.key"))?;
         let device_open = Identity::from_key(device_key.clone())?;
         let link = LinkConfig::in_dir(dir)?;
@@ -26,7 +29,7 @@ impl NodeCore {
         // Typed events (§N.41): to the Site Manager as alerts carrying them, once a minute
         // at most per event and subject.
         let alerts: Arc<Mutex<VecDeque<Alert>>> = Arc::default();
-        let problem_events = idn_open_protocol::web::problems::Events::new();
+        let problem_events = idn_web::problems::Events::new();
         {
             let q = alerts.clone();
             problem_events.log.set_sink(move |l| {
@@ -49,6 +52,7 @@ impl NodeCore {
             settings: Mutex::new(settings),
             changing: Mutex::new(()),
             making_slot: Mutex::new(()),
+            records: sites::RecordCache::default(),
             device_key,
             device_open,
             link,
@@ -58,7 +62,7 @@ impl NodeCore {
             events,
             log: Mutex::new(VecDeque::new()),
             tokens: Mutex::new(Vec::new()),
-            data_panel: idn_open_protocol::web::HandOff::random(),
+            data_panel: idn_web::HandOff::random(),
             stop: AtomicBool::new(false),
             started: Instant::now(),
             sites: Mutex::new(Vec::new()),
@@ -68,6 +72,7 @@ impl NodeCore {
             service_changes: Default::default(),
             routes: Mutex::new(RouteTable::load(&site_files.join("routes.xml"))),
             clock: Mutex::new((None, (0, 0), None)),
+            clock_auto: Mutex::new((false, std::time::Instant::now())),
             offsets: Mutex::default(),
             node_services: Mutex::new(BTreeMap::new()),
             alerts: alerts.clone(),
@@ -90,10 +95,9 @@ impl NodeCore {
             status_json: Mutex::default(),
             remote_support: Mutex::default(),
             media: crate::media::Media::new(crate::media::media_dir(dir, false)),
-            pin_lock: idn_open_protocol::web::PinLock::default(),
+            pin_lock: idn_web::PinLock::default(),
             search_now: AtomicBool::new(false),
             crash_kept: AtomicBool::new(false),
-            update: Mutex::default(),
             update_available: Mutex::default(),
             service: AtomicBool::new(false),
             panel_running: AtomicBool::new(false),
@@ -101,6 +105,16 @@ impl NodeCore {
             me: std::sync::OnceLock::new(),
         });
         let _ = core.me.set(Arc::downgrade(&core));
+        // The library's folders and settings: changed over the site with an
+        // administrator's token for this Node (§N.26).
+        core.media.set_admin_check({
+            let weak = Arc::downgrade(&core);
+            idn_web::TokenCheck::builder(idn_library::server::ADMIN_ENGINE)
+                .membership(move || weak.upgrade()?.enrollment())
+                .build()
+        });
+        // A server set by hand with no slot: the site there, as setting it makes it.
+        core.take_server_without_slot();
         core.listen_for_links();
         core.log(&format!(
             "IDN Node {} ({}) starting; device {} ({}…)",
@@ -109,7 +123,7 @@ impl NodeCore {
             core.settings().name,
             &core.device_key.fingerprint()[..16]
         ));
-        core.rebuild_member(None);
+        core.rebuild_member();
         core.apply_library();
         core.restart_clock();
         let weak = Arc::downgrade(&core);
@@ -488,51 +502,57 @@ impl NodeCore {
         }
         let _one_at_a_time = self.changing.lock_ok();
         let before = self.settings();
-        if before.server.as_deref() == Some(site_here::OWN_SERVER) && before.sitemanager.on {
+        if sites::runs_own_site(&before) {
             return Err(
                 "this machine runs the site (its Site Manager): turn that off first".into(),
             );
         }
-        if let Some(e) = self.enrollment() {
-            let _ = e.tell_leaving();
-        }
-        // A site reached by the link (a token join): told over it.
-        let tell = self.on_leave.lock_ok().clone();
-        if let Some(tell) = tell
-            && before.site.is_some()
-        {
-            tell();
-        }
-        // The site's pushed settings go with it (its module files, its unattended remote
-        // support), however they came.
-        self.take_site_settings(serde_json::json!({}));
-        let trial = self.trial_site.lock_ok().take();
+        // Saved first, both files, then acted on: told the site and its settings handed
+        // back before a save that then failed, the machine was half out of its site, and
+        // `own.toml` unsaved kept `auto_site` on, to join again at the next start (code review
+        // 2026-12).
         let mut s = self.compose(&before, None);
         s.auto_site = false;
+        let own_before = self.own_settings();
+        let mut own = own_before.clone();
+        own.auto_site = false;
+        self.save_own(&own).map_err(|e| format!("saving: {e}"))?;
+        // Once saved, while its membership is still there: the site told it is left.
+        let tell_site = || {
+            if let Some(e) = self.enrollment() {
+                let _ = e.tell_leaving();
+            }
+            // A site reached by the link (a token join): told over it.
+            let tell = self.on_leave.lock_ok().clone();
+            if let Some(tell) = tell
+                && before.site.is_some()
+            {
+                tell();
+            }
+            // The site's pushed settings go with it (its module files, its unattended
+            // remote support), however they came.
+            self.take_site_settings(serde_json::json!({}));
+        };
+        // Then the membership, the slot (the site being asked too: the search is off),
+        // the routes, the library and the clock follow (`commit`).
+        let saved = self.commit(
+            &before,
+            s,
+            Commit {
+                drop: before.site.clone(),
+                saved: Some(&tell_site),
+                ..Default::default()
+            },
+        );
+        if let Err(e) = saved {
+            // (Still in the site: its own settings as they were, as far as can be.)
+            let _ = self.save_own(&own_before);
+            return Err(format!("saving: {e}"));
+        }
         // In no site by choice: not switched back into a remembered one while the Node
         // runs (§N.43.3; bug run 2026-12-02).
         self.pause_auto_switch();
-        {
-            let mut held = self.settings.lock_ok();
-            s.save(&self.dir.join(SETTINGS_FILE))
-                .map_err(|e| format!("saving: {e}"))?;
-            *held = s.clone();
-        }
-        let mut own = self.own_settings();
-        own.auto_site = false;
-        let _ = self.save_own(&own);
-        // Its member first (it writes into the slot), then the slot.
-        self.rebuild_member(None);
-        for slot in before.site.iter().chain(trial.and_then(|t| t.slot).iter()) {
-            self.drop_slot(slot);
-        }
-        *self.routes.lock_ok() = RouteTable::load(&self.site_file("routes.xml"));
-        self.apply_library();
-        if s.clock != before.clock || hosts_server(&s) != hosts_server(&before) {
-            self.restart_clock();
-        }
         self.log("site: left the site (its certificates and settings forgotten)");
-        let _ = self.events.send(self.identity().to_xml());
         Ok(())
     }
 
@@ -583,6 +603,12 @@ impl NodeCore {
             idn_open_protocol::log::log(&format!("the media folder {}: {e}", dir.display()));
         }
         self.media.set_dir(dir);
+    }
+
+    /// [`NodeCore::set_service`]: the one word on it, the link's updates included (handed
+    /// to the link as it starts).
+    pub fn runs_as_service(&self) -> bool {
+        self.service.load(Ordering::Relaxed)
     }
 
     /// Asks the site for its newest release for this machine (its carrier's product, its
@@ -642,11 +668,51 @@ impl NodeCore {
             .unwrap_or_else(|| idn_open_protocol::release::STABLE.to_owned())
     }
 
+    /// Where an update is: one being fetched (whichever way it was offered), else as
+    /// the files say once handed over.
     pub fn update_progress(&self) -> Option<crate::update::Progress> {
-        self.update
-            .lock_ok()
-            .clone()
-            .or_else(|| crate::update::from_files(&self.dir))
+        crate::update::fetching(&self.dir).or_else(|| crate::update::from_files(&self.dir))
+    }
+
+    /// An update offered by the Site Manager over the trust connection
+    /// (idn-site-manager.md §SM.9): a release of the application carrying this Node,
+    /// checked ([`crate::update::check_offer`]) on this machine's track, then fetched from
+    /// the Site Manager's panel and handed to the carrier (now or at the next start) as
+    /// one offered over the link is ([`crate::update::run_offer`]).
+    pub(super) fn take_update(self: &Arc<Self>, e: &Element) -> io::Result<()> {
+        use crate::update;
+        let refused = |err: io::Error| {
+            self.log(&format!(
+                "update {} offered by the Site Manager refused: {err}",
+                e.attr("version").unwrap_or("")
+            ));
+            err
+        };
+        let (manifest, package) =
+            update::check_offer(&self.dir, e, Some(&self.update_track())).map_err(refused)?;
+        let host = self
+            .settings()
+            .server
+            .ok_or_else(|| io::Error::other("update: not in a site"))?;
+        let piece = update::pieces_from_site_manager(&host, e, &manifest).map_err(refused)?;
+        let core = self.clone();
+        update::run_offer(
+            &self.dir,
+            self.service.load(Ordering::Relaxed),
+            update::Offer {
+                manifest,
+                package,
+                proof: update::proof_of(e),
+                now: e.attr("when") != Some("restart"),
+            },
+            update::OfferWay {
+                piece: Box::new(piece),
+                fetch: update::site_manager_fetch(),
+                // (The Node's status has it: `update_progress`.)
+                tell: Box::new(|_: &update::Progress| {}),
+                log: Box::new(move |l: &str| core.log(l)),
+            },
+        )
     }
 
     /// Looks for a Site Manager on the network now (with no site set and finding on; a
@@ -677,17 +743,9 @@ impl NodeCore {
     }
 
     /// Leaves the site (§N.42); as changing the site's address: while programs need
-    /// approval, only root or an elevated administrator.
+    /// approval, only root or an elevated administrator (the request table's
+    /// `AdminWhileApproving`).
     pub(super) fn req_site_leave(&self, rq: &Req<'_>) -> Element {
-        let cid = rq.cid;
-        if self.settings().approve_programs
-            && !self.clients.lock_ok().get(&cid).is_some_and(|c| c.admin)
-        {
-            return rq.error(
-                "denied",
-                "leaving the site is done from the panel, or as root / an elevated administrator",
-            );
-        }
         match self.leave_site() {
             Ok(()) => rq.ok(),
             Err(e) => rq.error("bad", &e),

@@ -38,6 +38,7 @@ impl Input {
             q: Mutex::new(VecDeque::new()),
             ready: Condvar::new(),
             cap: cfg.queue.max(1),
+            keep: cfg.keep_media,
             stats: Default::default(),
             hx_broken: AtomicBool::new(false),
             mc_rejected: Arc::default(),
@@ -56,11 +57,16 @@ impl Input {
             && let Some((port, sender)) = crate::local::find(&cfg.source)
         {
             let (q, st) = (queue.clone(), stop.clone());
+            // What it would ask an output over the network for (connect.rs).
             let want = crate::local::Want {
+                video: cfg.receive_video,
                 max_size: cfg.max_size,
                 // (A local sender's 16-bit planes come with an HDR or deep picture only.)
                 precise: cfg.precise || cfg.precise_hdr.is_some(),
                 picture_rate: cfg.picture_rate,
+                every: cfg.picture_every.filter(|n| (2..=600).contains(n)),
+                channels: cfg.audio_channels.clone(),
+                takes_420: cfg.accept_420,
                 #[cfg(feature = "gpu")]
                 gpu: cfg.gpu.is_some(),
             };

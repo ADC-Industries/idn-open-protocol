@@ -6,7 +6,7 @@
 //! it.
 
 use super::{ScreenRef, Service, typed};
-use idn_open_protocol::web::{self, Request, Response, Who, audit};
+use idn_web::{self as web, Request, Response, Who, audit};
 use serde_json::{Value, json};
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// The header a change must carry (no cross-site form can send it).
-pub const HEADER: &str = "X-IDN-Display";
+pub const HEADER: &str = idn_web::guard::DISPLAY.header;
 
 /// The network's front (tokens only: no password, so no login page).
 const LOGIN: web::ui::Login = web::ui::Login {
@@ -230,6 +230,10 @@ impl web::engine::Engine for Service {
                     .unwrap_or(480u32);
                 match this.thumbnail(&screen, width) {
                     Ok(j) => Response::ok("image/jpeg", j).with("Cache-Control", "no-store"),
+                    // Over the screen's thumbnail limit with none kept yet.
+                    Err(e) if e == super::THUMBNAIL_BUSY => {
+                        Response::json_err("503 Service Unavailable", &e).with("Retry-After", "1")
+                    }
                     Err(e) => Response::json_err("404 Not Found", &e),
                 }
             }

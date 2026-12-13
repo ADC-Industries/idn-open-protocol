@@ -3,7 +3,7 @@ name = "idn-android"
 description = "IDN display on Android: hardware-decoded IDN sources on a Surface, a one-screen display service for Android TV devices (spec/extensions/idn-display.md, Android)"
 license = "MIT OR Apache-2.0"
 authors = ["ADC Industries"]
-version = "0.4.10"
+version.workspace = true
 edition = "2024"
 # Never published to crates.io (nor the AAR to Maven): a release asset only.
 publish = false
@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 idn-open-protocol = { path = "../../core/idn-open-protocol" }
+idn-web = { path = "../../core/idn-web" }
 idn-link = { path = "../../core/idn-link" }
 idn-common = { path = "../../core/idn-common" }
 # The screen protocol, settings and figures, shared with the desktop display (§D.8).

@@ -155,11 +155,8 @@ fn time(
             while let Ok(block) = from_clock.recv() {
                 let _ = to_clock.try_send(vec![vec![0.0; bs()]; block.len()]);
                 let _ = o.send_audio(
-                    idn_open_protocol::api::AudioBlock {
-                        sample_rate: 48_000,
-                        channels: block,
-                    },
-                    None,
+                    idn_open_protocol::api::AudioBlock::new(48_000, block),
+                    idn_open_protocol::api::AudioOptions::default(),
                 );
             }
         });

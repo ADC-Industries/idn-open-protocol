@@ -5,8 +5,9 @@
 use idn_common::sync::LockOk as _;
 pub mod updates;
 
-use idn_open_protocol::trust::{Authority, OptionScope};
-use idn_open_protocol::web::{self, Logins, Request, Response, Sessions};
+use idn_open_protocol::trust::OptionScope;
+use idn_authority::Authority;
+use idn_web::{self as web, Logins, Request, Response, Sessions};
 use std::collections::VecDeque;
 use std::io;
 use std::net::TcpListener;
@@ -28,15 +29,25 @@ mod reach;
 mod saved;
 mod settings;
 mod site_api;
+pub mod site_lists;
 pub mod site_settings;
+mod site_state;
 mod status;
+#[cfg(test)]
+mod dts;
 mod sync;
 mod tokens;
 mod voice;
 /// The audiences of the Site Manager's own `/api/…` API for named keys and access tokens
 /// (§SM.3.5, §SM.11), and of Voice's sign-in with a site token (§SM.12); a site token
-/// checked, with its holder's role (`host::Handle::verify_token`).
-pub use tokens::{SITE_API, SiteToken, VOICE_APP};
+/// checked, with its holder's role (`host::Handle::verify_token`); the live login tokens
+/// listed and revoked one by one from the command line (§SM.3.5).
+pub use tokens::{
+    IssuedToken, KEEP_API_KEYS, KEEP_LOGIN_TOKENS, MAX_ISSUED, SITE_API, SiteToken, VOICE_APP,
+    chosen_tokens, is_token_id, keep_api_keys_asked, keep_login_tokens_asked,
+    live_tokens_stopped, mark_logins_off, restore_note, revoke_pending, revoke_tokens_stopped,
+    switch_off_api_keys, token_lines, utc_text,
+};
 
 mod commands;
 pub mod config;
@@ -124,7 +135,7 @@ fn machine_settings(
             // (which refused the whole message: bug run H).
             "clock_protocol" if v.is_empty() => {}
             "clock_protocol" if idn_open_protocol::ptp::Protocol::parse(&v).is_none() => {
-                return Err("clock_protocol: v2, v1 or both".into());
+                return Err("clock_protocol: auto, v2, v1 or both".into());
             }
             "audio_rate" if !v.is_empty() && idn_open_protocol::node::rate::parse(&v).is_none() => {
                 return Err("audio_rate: 44100, 48000 or 96000 (empty: the site's)".into());
@@ -204,7 +215,7 @@ pub fn backup_stopped(dir: &Path, passphrase: &str) -> io::Result<Vec<u8>> {
 pub const BACKUP_SKIP: &[&str] = &[
     "reports",
     "node-logs",
-    idn_open_protocol::trust::ALERTS,
+    idn_authority::ALERTS,
     users::AUDIT_FILE,
     "releases",
     // The site's MQTT broker's store (idn-site-manager.md §SM.6): held open while the panel runs (a copy then
@@ -220,6 +231,9 @@ pub const BACKUP_SKIP: &[&str] = &[
     // The link's large-file store (idn-link.md §L.9.2): transfers between machines, never
     // the site's state, and up to gigabytes (a backup past 512 MB is refused).
     "files",
+    // A password reset's choice for the administrator's tokens still to be acted on: for
+    // that one change, never one a restore brings back (bug run 2026-12b).
+    ADMIN_TOKENS_CHOICE,
 ];
 
 /// The panel's default port (idn-site-manager.md §SM.3.8).
@@ -240,6 +254,212 @@ pub fn env_site_password() -> Option<String> {
         return None;
     }
     Some(p)
+}
+
+/// Beside the site password while a reset from the command line says what happens to the
+/// administrator's tokens ([`set_password_choosing`]): `keep` or `remove`, and the hash it
+/// is for ([`choice_text`]).
+pub(crate) const ADMIN_TOKENS_CHOICE: &str = "admin-tokens.choice";
+
+/// The site password reset from the command line (`admin-password`), with what happens to
+/// the administrator's tokens and sessions: kept (`keep_tokens`), or withdrawn. The choice
+/// is written first, then the password; the Site Manager that sees the changed password
+/// (running: within 5 seconds, any way it runs; stopped: at its next start) does as it
+/// says, for that one change only ([`admin_tokens_kept`]). With the state in Postgres the
+/// two go into its database
+/// first as well ([`PASSWORD_NOTE`]), so a Site Manager whose folder isn't this one sees
+/// them too ([`take_password_note`]). A password put in place any other way has no
+/// choice beside it: the tokens are withdrawn, as before.
+pub fn set_password_choosing(dir: &Path, password: &str, keep_tokens: bool) -> io::Result<()> {
+    web::PasswordGate::check_password_rules(password).map_err(|_| {
+        idn_common::err::invalid_input(format!(
+            "the site password needs {} characters or more",
+            web::PasswordGate::MIN_PASSWORD
+        ))
+    })?;
+    let beside = password_beside(dir)?;
+    password_chosen(dir, beside.as_ref(), password, keep_tokens)
+}
+
+/// The database beside the Site Manager for a site password reset
+/// ([`tokens::store_beside`]). A Postgres schema without the Site Manager's tables yet
+/// (an installer's step before its first start) has none: the folder alone, whose files
+/// that first start sends to the database (idn-store.md §ST.6).
+fn password_beside(dir: &Path) -> io::Result<Option<idn_store::Store>> {
+    match tokens::store_beside(dir, "the site password") {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        r => r,
+    }
+}
+
+/// [`set_password_choosing`] once the password is checked, with the database opened beside
+/// the Site Manager `beside` when the state is in Postgres.
+fn password_chosen(
+    dir: &Path,
+    beside: Option<&idn_store::Store>,
+    password: &str,
+    keep_tokens: bool,
+) -> io::Result<()> {
+    // One hash for the database and the folder: the Site Manager that sees both takes
+    // them for one change.
+    let hash = web::hash_password(password)?;
+    if let Some(store) = beside {
+        store.set_note(PASSWORD_NOTE, &password_note(&hash, keep_tokens))?;
+    }
+    put_password(dir, &hash, keep_tokens)
+}
+
+/// The site password reset from the command line (`admin-password`, its advanced choice)
+/// keeping the administrator's tokens but `revoke`, chosen among their live ones
+/// ([`chosen_tokens`]): the password checked first, then the chosen ones marked to be
+/// revoked ([`revoke_pending`]: at the next start, or with the state in Postgres by the
+/// running Site Manager too), then the password set as [`set_password_choosing`] sets it
+/// with the tokens kept. Nothing is written when the password is refused or the mark
+/// can't be written.
+pub fn set_password_revoking(
+    dir: &Path,
+    password: &str,
+    revoke: &[IssuedToken],
+) -> io::Result<()> {
+    web::PasswordGate::check_password_rules(password).map_err(|_| {
+        idn_common::err::invalid_input(format!(
+            "the site password needs {} characters or more",
+            web::PasswordGate::MIN_PASSWORD
+        ))
+    })?;
+    let beside = password_beside(dir)?;
+    tokens::mark_pending(beside.as_ref(), dir, revoke)?;
+    password_chosen(dir, beside.as_ref(), password, true)
+}
+
+/// With the state in Postgres: the note of a site password reset from the command line
+/// ([`set_password_choosing`]), `{"hash": "<the hash>", "tokens": "keep" | "remove"}`.
+pub(crate) const PASSWORD_NOTE: &str = "admin-password";
+
+/// [`PASSWORD_NOTE`]'s text.
+fn password_note(hash: &str, keep_tokens: bool) -> String {
+    serde_json::json!({"hash": hash, "tokens": if keep_tokens { "keep" } else { "remove" }})
+        .to_string()
+}
+
+/// A [`PASSWORD_NOTE`] read: the hash, and whether the tokens are kept (only when it says
+/// `keep`: anything else withdraws them). `None`: not a note with a password's hash.
+fn read_password_note(text: &str) -> Option<(String, bool)> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let hash = v["hash"].as_str()?.trim();
+    if !hash.starts_with("$argon2") || hash.contains(['\n', '\r']) {
+        return None;
+    }
+    Some((hash.to_owned(), v["tokens"].as_str() == Some("keep")))
+}
+
+/// The choice, then the hash, in the folder `dir`, as the command line writes them there
+/// ([`set_password_choosing`]), each given the folder's owner ([`give_dir_owner`]). The
+/// choice names the hash it is for ([`choice_text`]): it holds for that one change only.
+/// The hash not written: the choice taken away again.
+fn put_password(dir: &Path, hash: &str, keep_tokens: bool) -> io::Result<()> {
+    let choice = dir.join(ADMIN_TOKENS_CHOICE);
+    let file = dir.join(PASSWORD_FILE);
+    idn_common::fsutil::write_private(&choice, choice_text(hash, keep_tokens).as_bytes())?;
+    let written = idn_common::fsutil::write_private(&file, hash.as_bytes())
+        .and_then(|()| give_dir_owner(dir, &file));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&choice);
+        return Err(e);
+    }
+    give_dir_owner(dir, &choice)?;
+    crate::files::changed(dir);
+    Ok(())
+}
+
+/// [`ADMIN_TOKENS_CHOICE`]'s text: `keep` or `remove`, then the SHA-256 of the password's
+/// hash it is for.
+fn choice_text(hash: &str, keep_tokens: bool) -> String {
+    format!(
+        "{} {}",
+        if keep_tokens { "keep" } else { "remove" },
+        idn_open_protocol::hash::sha256_hex(hash.trim().as_bytes())
+    )
+}
+
+/// A file the command line wrote into the Site Manager's folder `dir` given the folder's
+/// owner, when the command runs as root and the folder isn't root's (the service's own
+/// user, `DynamicUser`; a container's): else the service can't read it (bug run 2026-12b
+/// B3). Nothing otherwise, nor where there are no owners to give.
+pub(crate) fn give_dir_owner(dir: &Path, file: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let me = std::fs::metadata("/proc/self")
+            .map(|m| m.uid())
+            .unwrap_or(u32::MAX);
+        let top = std::fs::metadata(dir)?;
+        if me == 0 && top.uid() != 0 {
+            std::os::unix::fs::lchown(file, Some(top.uid()), Some(top.gid()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (dir, file);
+    Ok(())
+}
+
+/// With the state in Postgres (`store`): a site password reset from the command line
+/// ([`PASSWORD_NOTE`]) put into the Site Manager's folder `dir` as the command line puts it
+/// in its own (the choice, then the hash), so the change is followed as any other (at the
+/// start [`users::follow_site_password`], running `State::sessions_follow_password`);
+/// then the note taken. One whose hash is the folder's already (the command line wrote
+/// this folder too) is only taken; one that can't be read is taken and said, nothing
+/// changed. `Ok(true)`: the folder's password changed. Nothing with the built-in
+/// database.
+pub(crate) fn take_password_note(store: &idn_store::Store, dir: &Path) -> io::Result<bool> {
+    if !store.is_postgres() {
+        return Ok(false);
+    }
+    let Some((_, text)) = store
+        .notes(PASSWORD_NOTE)?
+        .into_iter()
+        .find(|(k, _)| k == PASSWORD_NOTE)
+    else {
+        return Ok(false);
+    };
+    let Some((hash, keep)) = read_password_note(&text) else {
+        store.take_note(PASSWORD_NOTE, &text)?;
+        return Err(idn_common::err::invalid_data(
+            "the site password reset from the command line can't be read: dropped, \
+             nothing changed",
+        ));
+    };
+    let changed = site_password_hash(dir).as_deref() != Some(hash.as_str());
+    if changed {
+        put_password(dir, &hash, keep)?;
+    }
+    store.take_note(PASSWORD_NOTE, &text)?;
+    Ok(changed)
+}
+
+/// Whether the site password's change just seen keeps the administrator's tokens
+/// ([`set_password_choosing`]): the choice beside it, taken away as it is read. Kept only
+/// when it says `keep` for the hash in the folder now ([`choice_text`]): a choice left
+/// from a reset that never wrote its password, or from before another change, keeps
+/// nothing. None there, or one that can't be read (said): not kept.
+pub(crate) fn admin_tokens_kept(dir: &Path) -> bool {
+    let path = dir.join(ADMIN_TOKENS_CHOICE);
+    let keep = match std::fs::read_to_string(&path) {
+        Ok(c) => site_password_hash(dir).is_some_and(|h| c.trim() == choice_text(&h, true)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => {
+            idn_open_protocol::log::log(&format!(
+                "site manager: {}: can't be read ({e}; written by another user, such as \
+                 root?): the administrator's tokens not kept",
+                path.display()
+            ));
+            false
+        }
+    };
+    if std::fs::remove_file(&path).is_ok() {
+        crate::files::changed(dir);
+    }
+    keep
 }
 
 /// Sets the site password (kept as an Argon2id hash in the authority's directory).
@@ -338,7 +558,7 @@ impl SiteManagerPanel {
         authority.keep_options_in(Arc::new(settings.clone()))?;
         let parts = SiteParts {
             journal: journal::Journal::open(&store)?,
-            updates: updates::Updates::new(dir, authority.clone(), Some(store)),
+            updates: updates::Updates::new(dir, authority.clone(), store),
             settings,
         };
         Self::start_on(authority, dir, ds_port, port, None, None, parts)
@@ -364,6 +584,17 @@ impl SiteManagerPanel {
             updates,
             settings,
         } = parts;
+        // Before the API answers: a key the list calls revoked is stopped (a backup or a
+        // store from between a revoke's two writes put back).
+        match tokens::mend_revoked_keys(&authority, dir) {
+            Ok(0) => {}
+            Ok(n) => idn_open_protocol::log::log(&format!(
+                "site manager: {n} revoked API key(s) were not stopped in the store: stopped now"
+            )),
+            Err(e) => idn_open_protocol::log::log(&format!(
+                "site manager: the revoked API keys could not be checked: {e}"
+            )),
+        }
         let (tls, fingerprint) = web::self_signed(dir, "IDN Site Manager")?;
         let l = TcpListener::bind(("0.0.0.0", port)).map_err(|e| {
             io::Error::new(e.kind(), format!("Site Manager panel port {port}: {e}"))
@@ -377,9 +608,10 @@ impl SiteManagerPanel {
             ds_port,
             sessions: Sessions::new(Duration::from_secs(12 * 3600)),
             password_seen: Mutex::new(std::fs::read(dir.join(PASSWORD_FILE)).ok()),
+            marks_said: Mutex::default(),
             logins: Arc::new(Logins::default()),
             log: Mutex::new(VecDeque::new()),
-            sources: Mutex::new(None),
+            sources: Arc::default(),
             updates,
             settings,
             watch: watch::Watch::start(ds_port, journal.clone()),
@@ -422,11 +654,15 @@ impl SiteManagerPanel {
         let s3 = state.clone();
         let gate: web::Gate = Arc::new(move |r: &web::Request| {
             s3.sessions_follow_password();
-            s3.sessions.user(r.cookie("idn_site")).is_some()
+            s3.sessions.user(r.cookie(idn_web::guard::SITE.session())).is_some()
         });
-        let served = web::serve_until(
+        let served = web::Server {
+            tls: Some(tls),
+            large: LARGE,
+            gate: Some(gate),
+        }
+        .start(
             l,
-            Some(tls),
             Arc::new(move |r| {
                 // The push channel: only from this page's own origin (no other site's page
                 // can open it with the session's cookie); then the shared front.
@@ -436,8 +672,6 @@ impl SiteManagerPanel {
                 s2.serve(r)
             }),
             stop.clone(),
-            LARGE,
-            Some(gate),
         )?;
         // A staged rollout's next step, as the first machine reports.
         {
@@ -478,6 +712,10 @@ impl SiteManagerPanel {
                         std::thread::sleep(Duration::from_secs(5));
                         let Some(s) = s4.upgrade() else { return };
                         s.watch.tick(&s.authority);
+                        // What the command line left while it runs (`admin-password`,
+                        // `revoke-token`): followed here, not only at a request to the
+                        // panel (bug run 2026-12b B2).
+                        s.follow_command_line();
                         // The network audio pools' unused channels let go (K.12), every 30 s.
                         rounds = rounds.wrapping_add(1);
                         // A scheduled backup when one is due (§N.42), once a minute.
@@ -497,12 +735,12 @@ impl SiteManagerPanel {
                             netaudio_pool::sweep_later(&s.authority, &s.dir, held);
                         }
                         // The site's machines on its MQTT broker (idn-site-manager.md §SM.6), where they changed
-                        // (the status made only while the broker listens, or the link
-                        // component takes them).
-                        if let Some(m) = &s.mqtt
-                            && m.publishes()
-                        {
-                            m.publish_machines(&s.status_for("", None));
+                        // (while the broker listens, or the link component takes them),
+                        // and the trust connection's `online` / `offline` events either
+                        // way: the only ones a machine on the LAN only gets (lab round 2026-12).
+                        // (The machine list as last made, not the whole status.)
+                        if let Some(m) = &s.mqtt {
+                            m.publish_machines(&serde_json::json!({ "machines": s.machines_json() }));
                         }
                     }
                 })?;
@@ -538,12 +776,15 @@ struct State {
     /// When the password file was last seen changed: the Node sets the site password in
     /// it too (its settings), and the sessions went on (deep bug run 2026-11-09).
     password_seen: Mutex<Option<Vec<u8>>>,
+    /// What went wrong at the last look at what the command line left
+    /// ([`State::follow_command_line`]), as said.
+    marks_said: Mutex<String>,
     /// Failed logins by address and by name (Voice's sign-ins count in them too).
     logins: Arc<Logins>,
     log: Mutex<VecDeque<String>>,
     /// The Discovery Server's source names, and when they were asked for (the routing
     /// matrix's transmitters not on a Node machine).
-    sources: Mutex<Option<(std::time::Instant, Vec<String>)>>,
+    sources: Arc<status::DsSources>,
     /// Releases and their rollout (idn-site-manager.md §SM.9): the site's one update
     /// manager, shared with the link.
     updates: Arc<updates::Updates>,
@@ -650,11 +891,78 @@ impl State {
         if *seen != now {
             *seen = now;
             drop(seen);
+            // A reset from the command line that keeps the administrator's tokens
+            // (`set_password_choosing`): nobody signed out, nothing withdrawn; the new
+            // hash remembered, so the next start doesn't take it for a change.
+            if admin_tokens_kept(&self.dir) {
+                users::remember_site_password(self.settings.store(), &self.dir);
+                return;
+            }
             self.sessions.end_all();
             // The site password is the built-in administrator's: their engine tokens end
             // too (idn-site-manager.md §SM.3.5), the first password set included (it was read at the start).
-            // (Not written: said in the log.)
-            let _ = self.withdraw_tokens(users::ADMIN);
+            // (Not written: said in the log.) Withdrawn, the hash is remembered as seen: the
+            // next start doesn't withdraw them again (`users::follow_site_password`).
+            if self.withdraw_tokens(users::ADMIN).is_ok() {
+                users::remember_site_password(self.settings.store(), &self.dir);
+            }
+        }
+    }
+
+    /// What the command line left for the running Site Manager (`admin-password`,
+    /// `revoke-token`), one look every 5 seconds: with the state in Postgres, a site
+    /// password reset's note put in the folder ([`take_password_note`]) and login tokens
+    /// revoked from their notes ([`tokens::apply_revoke_notes`]); then, either way, the
+    /// password file followed as any change ([`Self::sessions_follow_password`]: a reset
+    /// written straight into this folder has the same hash as its note, and is followed
+    /// all the same), and the folder's file of tokens to revoke acted on
+    /// ([`tokens::apply_pending_revokes`]). A file read and a look for another; in
+    /// Postgres one query of the notes. What went wrong said once until it changes.
+    fn follow_command_line(&self) {
+        let store = self.settings.store();
+        let mut wrong = Vec::new();
+        let notes = if store.is_postgres() {
+            match store.notes("") {
+                Ok(n) => n,
+                Err(e) => {
+                    wrong.push(format!("the command line's notes not read: {e}"));
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        if notes.iter().any(|(k, _)| k == PASSWORD_NOTE)
+            && let Err(e) = take_password_note(store, &self.dir)
+        {
+            wrong.push(e.to_string());
+        }
+        self.sessions_follow_password();
+        let say = |line: String| idn_open_protocol::log::log(&format!("site manager: {line}"));
+        if notes.iter().any(|(k, _)| k.starts_with(tokens::REVOKE_NOTE)) {
+            match tokens::apply_revoke_notes(&self.authority, store) {
+                Err(e) => wrong.push(format!(
+                    "login tokens chosen at the command line not all revoked (tried again): {e}"
+                )),
+                r => tokens::say_revoke_notes(r, &say),
+            }
+        }
+        match tokens::apply_pending_revokes(&self.authority, &self.dir) {
+            Ok(0) => {}
+            Ok(n) => say(format!(
+                "{n} login token(s) chosen at the command line revoked (every machine refuses them)"
+            )),
+            Err(e) => wrong.push(format!(
+                "login tokens chosen at the command line not revoked (tried again): {e}"
+            )),
+        }
+        let wrong = wrong.join("; ");
+        let mut said = self.marks_said.lock_ok();
+        if *said != wrong {
+            if !wrong.is_empty() {
+                say(wrong.clone());
+            }
+            *said = wrong;
         }
     }
 
@@ -778,5 +1086,63 @@ mod tests {
         ] {
             assert!(machine_settings(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// A site password reset's note (the state in Postgres) reads back as written; one
+    /// without a password's hash is none, and any choice but `keep` withdraws the tokens.
+    #[test]
+    fn a_password_notes_choice_keeps_only_when_it_says_keep() {
+        let h = web::hash_password("password-one").unwrap();
+        assert_eq!(read_password_note(&password_note(&h, true)), Some((h.clone(), true)));
+        assert_eq!(read_password_note(&password_note(&h, false)), Some((h.clone(), false)));
+        let odd = serde_json::json!({"hash": h, "tokens": "KEEP"}).to_string();
+        assert_eq!(read_password_note(&odd), Some((h.clone(), false)));
+        let none = serde_json::json!({"hash": h}).to_string();
+        assert_eq!(read_password_note(&none), Some((h.clone(), false)));
+        for bad in [
+            "",
+            "{not json",
+            r#"{"tokens":"keep"}"#,
+            r#"{"hash":"plain","tokens":"keep"}"#,
+            r#"{"hash":"$argon2id$x\nmore","tokens":"keep"}"#,
+        ] {
+            assert_eq!(read_password_note(bad), None, "{bad}");
+        }
+    }
+
+    /// With the built-in database a reset is the folder's alone, as before: no notes.
+    #[test]
+    fn with_the_built_in_database_a_reset_is_the_folders_alone() {
+        let d = idn_common::testing::TempDir::new("idn-sm-password-note-redb");
+        let store = idn_store::Store::open_redb(&d.join("site.redb")).unwrap();
+        password_chosen(&d, None, "password-two", false).unwrap();
+        let h = site_password_hash(&d).unwrap();
+        assert!(web::verify_password(&h, "password-two"));
+        assert_eq!(
+            std::fs::read_to_string(d.join(ADMIN_TOKENS_CHOICE)).unwrap(),
+            choice_text(&h, false)
+        );
+        assert!(!take_password_note(&store, &d).unwrap());
+        assert!(store.notes("").unwrap().is_empty());
+    }
+
+    /// A "keep" choice holds for the one password it was written with: left behind (its
+    /// password never written, or another change made since), it keeps nothing; read, it
+    /// goes (bug run 2026-12b).
+    #[test]
+    fn a_keep_choice_holds_for_its_own_password_only() {
+        let d = idn_common::testing::TempDir::new("idn-sm-choice-once");
+        password_chosen(&d, None, "password-one", true).unwrap();
+        assert!(admin_tokens_kept(&d), "kept for its own change");
+        assert!(!d.join(ADMIN_TOKENS_CHOICE).exists(), "taken as it is read");
+        assert!(!admin_tokens_kept(&d), "once");
+        // A choice left behind, then the password changed another way.
+        password_chosen(&d, None, "password-two", true).unwrap();
+        set_password(&d, "password-three").unwrap();
+        assert!(!admin_tokens_kept(&d), "not for another change");
+        // One without the hash it is for (as written before): keeps nothing.
+        std::fs::write(d.join(ADMIN_TOKENS_CHOICE), "keep").unwrap();
+        assert!(!admin_tokens_kept(&d));
+        assert!(BACKUP_SKIP.contains(&ADMIN_TOKENS_CHOICE), "never in a backup");
     }
 }

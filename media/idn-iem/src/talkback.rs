@@ -42,6 +42,7 @@
 //! events and calls the app's event callback.
 
 use crate::receiver::{Error, LockOk as _};
+use idn_voice_audio::reason::talk as talk_why;
 use idn_voice_client::{Client, Config as VoiceConfig, Event as VoiceEvent, Stats, Transport};
 use serde_json::{Value, json};
 use std::io;
@@ -644,6 +645,19 @@ impl Inner {
         }
     }
 
+    /// A refusal of the channel (said whether or not the app held the talk): a talk held
+    /// is let go with it, as in [`Self::talk_over`] (bug run 2026-12: still held, a later
+    /// join that may talk started a talk nobody pressed for).
+    fn refused(&self, st: &mut State, reason: String, out: &mut Vec<TalkbackEvent>) {
+        if st.asked {
+            st.asked = false;
+            self.client.talk_stop();
+        }
+        st.want = false;
+        st.error = Some(reason.clone());
+        out.push(TalkbackEvent::Refused { reason });
+    }
+
     /// One of the Voice session's events.
     fn on_event(&self, e: VoiceEvent) {
         let mut out = Vec::new();
@@ -669,8 +683,7 @@ impl Inner {
                 out.push(TalkbackEvent::Ready { channel, may_talk });
                 if !may_talk {
                     let reason = format!("this user may not talk in {}", self.channel);
-                    st.error = Some(reason.clone());
-                    out.push(TalkbackEvent::Refused { reason });
+                    self.refused(st, reason, out);
                 }
                 self.ask(st);
             }
@@ -680,8 +693,7 @@ impl Inner {
                 st.asked = false;
                 st.talking = false;
                 let reason = format!("out of {}: {why}", self.channel);
-                st.error = Some(reason.clone());
-                out.push(TalkbackEvent::Refused { reason });
+                self.refused(st, reason, out);
             }
             VoiceEvent::Talk { on: true, .. } => {
                 st.talking = true;
@@ -693,10 +705,16 @@ impl Inner {
             VoiceEvent::Talk { on: false, why } => match why.clone().as_deref() {
                 // This phone's newer talk took the place of the one before (its `on`
                 // follows): not an end the app sees.
-                Some("replaced") => {}
+                Some(talk_why::REPLACED) => {}
                 // Released (by the app), or a lost link or a gap in the sound: the client
                 // starts the talk again by itself.
-                None | Some("released" | "a new recording" | "link lost" | "no sound") => {
+                None
+                | Some(
+                    talk_why::RELEASED
+                    | talk_why::NEW_RECORDING
+                    | talk_why::LINK_LOST
+                    | talk_why::NO_SOUND,
+                ) => {
                     st.talking = false;
                     out.push(TalkbackEvent::Talking { on: false, why });
                 }
@@ -718,8 +736,7 @@ impl Inner {
             VoiceEvent::Error { what, .. } if what.as_deref() == Some("leave") => {}
             VoiceEvent::Error { what, error } if what.as_deref() == Some("join") => {
                 let reason = format!("{}: {error}", self.channel);
-                st.error = Some(reason.clone());
-                out.push(TalkbackEvent::Refused { reason });
+                self.refused(st, reason, out);
             }
             VoiceEvent::Error { error, .. } => {
                 st.error = Some(error.clone());
@@ -762,8 +779,7 @@ impl Inner {
             Err(reason) => {
                 st.channel_id = None;
                 st.joined = false;
-                st.error = Some(reason.clone());
-                out.push(TalkbackEvent::Refused { reason });
+                self.refused(st, reason, out);
                 return;
             }
             Ok(id) => id,
@@ -1270,6 +1286,61 @@ mod tests {
         );
         assert!(matches!(take(&events)[1], TalkbackEvent::Refused { .. }));
         assert!(matches!(inner.talk_start(), Err(Error::NotAllowed(_))));
+    }
+
+    /// A refusal of the channel lets a held talk go: a later join that may talk starts
+    /// none nobody pressed for (bug run 2026-12).
+    #[test]
+    fn a_refused_channel_lets_the_held_talk_go() {
+        let joined = |may_talk| VoiceEvent::Joined {
+            channel: 7,
+            may_talk,
+        };
+        // May not talk, then given the right: the next join asks nothing.
+        let (inner, calls, _) = stand_in(None);
+        inner.on_event(hello(false, &[]));
+        inner.talk_start().unwrap();
+        inner.on_event(joined(false));
+        assert!(!inner.status().held);
+        inner.on_event(VoiceEvent::Reconnecting {
+            attempt: 0,
+            why: "x".into(),
+        });
+        inner.on_event(hello(false, &[]));
+        inner.on_event(joined(true));
+        assert!(!take(&calls).contains(&Call::Talk(7)), "no talk asked");
+        // Out of the channel while talking, joined again: nothing asked.
+        inner.talk_start().unwrap();
+        assert_eq!(take(&calls), [Call::Talk(7)]);
+        inner.on_event(VoiceEvent::Left {
+            channel: 7,
+            why: "removed".into(),
+        });
+        assert!(!inner.status().held);
+        inner.on_event(joined(true));
+        assert!(take(&calls).is_empty());
+        // The join refused.
+        let (inner, calls, _) = stand_in(None);
+        inner.on_event(hello(false, &[]));
+        inner.talk_start().unwrap();
+        inner.on_event(VoiceEvent::Error {
+            what: Some("join".into()),
+            error: "wrong password".into(),
+        });
+        assert!(!inner.status().held);
+        inner.on_event(joined(true));
+        assert!(!take(&calls).contains(&Call::Talk(7)));
+        // No such channel at the hello.
+        let (inner, calls, _) = stand_in(None);
+        inner.talk_start().unwrap();
+        inner.on_event(VoiceEvent::Hello {
+            resumed: false,
+            hello: json!({"channels": []}),
+        });
+        assert!(!inner.status().held);
+        inner.on_event(hello(false, &[]));
+        inner.on_event(joined(true));
+        assert!(!take(&calls).contains(&Call::Talk(7)));
     }
 
     #[test]

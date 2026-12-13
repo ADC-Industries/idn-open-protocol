@@ -67,6 +67,14 @@ pub struct SwitcherState {
     pub late_frames: u64,
     /// The latest a frame started after its time, the worst over 10 s, ms.
     pub start_late_ms_worst_10s: f64,
+    /// What the frame clock follows: `site` (the site's time) or `own`.
+    pub clock_source: String,
+    /// The frame clock's setting in force: `auto` (the site's time while usable) or `own`
+    /// (set, or held there by `IDN_SWITCHER_CLOCK=own`).
+    pub clock: String,
+    /// The frame synchroniser's setting (the `clock` command's `frame_sync`).
+    #[serde(default = "yes")]
+    pub frame_sync: bool,
     pub clock_alive: bool,
     pub clock_restarts: u64,
     /// Streams and recordings.
@@ -124,14 +132,34 @@ pub struct Input {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
-    /// Its sound's sync offset, ms.
-    pub audio_offset_ms: i64,
+    /// Of its pictures, those passed over so far for the site's grid (a source faster
+    /// than the program, both on the site's time): every switcher of the site shows the
+    /// same ones.
+    #[serde(default)]
+    pub grid_skipped: u64,
+    /// Its frame synchroniser at work (an input on the site clock, at the program's
+    /// rate): how long after its last picture came (and its delay) the frame it is shown
+    /// in was due, ms; 0 while off.
+    #[serde(default)]
+    pub frame_sync_ms: f64,
+    /// Of its pictures, those its receiver left out so far as above the program's rate
+    /// (a source at twice it or more: every second picture of 60 a second on a 30
+    /// program), by their times, so every switcher of the site keeps the same ones. They
+    /// never reach the switcher: `fps` counts the others.
+    #[serde(default)]
+    pub thinned: u64,
+    /// Its delays, for lip sync.
+    pub delay: InputDelay,
     /// A PTZ camera's control, last preset and error; a VISCA camera's `reply` (`{state:
     /// ack | done | error | none, error: code, ms: its age}`) and `answering` (null for one
     /// moved over its own connection).
     pub camera: Option<Value>,
     pub ptz_capable: bool,
-    /// How its pictures are decoded: `cpu`, `gpu`, `gpu-reconstruct` or "".
+    /// How its pictures are decoded: SpeedHQ `cpu`, `gpu` (kept on the GPU) or
+    /// `gpu-reconstruct`; compressed video as its decoder says: `cpu` (software), the GPU's
+    /// decoder (`vaapi`, `nvdec`, `d3d11va`, `d3d12va`) keeping its pictures on the GPU, or
+    /// with ` (downloaded)` (`vaapi (downloaded)`) when they are copied to memory; "" before
+    /// the first picture.
     pub decode: String,
     /// The receiver's last error (30 s).
     pub error: Option<String>,
@@ -151,6 +179,42 @@ pub struct Input {
     /// A title's text in one line, for lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+}
+
+/// On when the state doesn't say (a state from before the field).
+fn yes() -> bool {
+    true
+}
+
+/// An input's delays (`input_delay`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct InputDelay {
+    /// Its pictures shown this much later, ms (0 to 2000); its own sound goes with them.
+    pub picture_ms: u32,
+    /// Its own sound this much later than its picture, ms (−500 to 2000; below zero its
+    /// picture waits instead).
+    pub sound_ms: i32,
+    /// The pictures it holds back now, and their memory in MiB (here and on the GPU, as
+    /// allocated).
+    pub held: u32,
+    pub held_mb: f64,
+    /// The most memory its held pictures may take, MiB (`IDN_SWITCHER_HELD_MB`, each
+    /// input's own).
+    #[serde(default)]
+    pub held_mb_most: f64,
+    /// How long its pictures are held as asked, ms: `picture_ms`, and `sound_ms` below
+    /// zero added.
+    #[serde(default)]
+    pub hold_ms: u32,
+    /// How long the picture shown last was really held, ms: `hold_ms`, or less while the
+    /// hold is cut short.
+    #[serde(default)]
+    pub reached_ms: u32,
+    /// While its hold is cut short (its oldest held pictures shown early), what cuts it:
+    /// `pictures` (the most held, 300) or `memory` (`held_mb_most`); else null. A problem
+    /// (`delay_short`) while it lasts.
+    #[serde(default)]
+    pub cut_short: Option<String>,
 }
 
 /// What an input is: exactly one of these.

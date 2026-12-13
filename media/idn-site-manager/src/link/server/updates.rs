@@ -1,11 +1,13 @@
 //! The link's way for updates (idn-site-manager.md §SM.9.3): the one update manager
 //! ([`crate::updates::Updates`]) decides what goes to which machine; a machine reached over
 //! the link is offered it here (the command `idn.update.offer`, held and claimed like any
-//! command, for a day; the offer kept in [`OFFERS`]), fetches the pieces over its link
-//! (`idn.update.piece`, answered here only for the release offered to that machine), and
-//! goes back by hand with `idn.update.rollback` (the machine's earlier release).
+//! command, for a day; the offer kept in the site's store, [`UPDATE_OFFERS`]), fetches
+//! the pieces over its link (`idn.update.piece`, answered here only for the release
+//! offered to that machine), and goes back by hand with `idn.update.rollback` (the
+//! machine's earlier release).
 
 use super::*;
+use crate::site_state::UPDATE_OFFERS;
 use idn_open_protocol::release::{self, Release};
 
 /// The longest piece a machine is sent over its link.
@@ -15,22 +17,70 @@ const OFFER_FOR_MS: i64 = 24 * 3600 * 1000;
 /// How long after its offer a machine may fetch the release's pieces: the offer's wait,
 /// and a day for the download.
 const PIECES_FOR_MS: i64 = OFFER_FOR_MS + 24 * 3600 * 1000;
-/// The file on the volume that keeps the release last offered to each machine
-/// (`{"<fingerprint>": {"product", "version", "until_ms"}}`): its pieces are served to
-/// that machine only, until then.
-const OFFERS: &str = "update-offers.json";
+/// The file a Site Manager from before 2026-12-09 kept the offers in on the volume
+/// (`{"<fingerprint>": {"product", "version", "until_ms"}}`), moved into the store
+/// ([`load_offers`]).
+const OFFERS_FILE: &str = "update-offers.json";
 
-/// The lock a Site Manager's offer changes take, one for each volume: Site Managers in one
-/// process (an application's tenants, idn-site-manager-tenants.md) never wait on each
-/// other's, and two can't share a volume (its database is opened by one only).
-fn offers_lock(data_dir: &std::path::Path) -> Arc<std::sync::Mutex<()>> {
-    static LOCKS: std::sync::Mutex<BTreeMap<std::path::PathBuf, Arc<std::sync::Mutex<()>>>> =
-        std::sync::Mutex::new(BTreeMap::new());
-    LOCKS
-        .lock_ok()
-        .entry(data_dir.to_owned())
-        .or_default()
-        .clone()
+/// The release last offered to a machine over the link: its pieces are served to that
+/// machine only, until `until_ms` (a row of [`UPDATE_OFFERS`], by its fingerprint).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct Offer {
+    product: String,
+    version: String,
+    until_ms: i64,
+}
+
+/// The offers kept in the site's store `store`, by machine, for the Site Manager's copy.
+/// The file a Site Manager from before kept on the volume `dir` is moved in first, one row
+/// a machine, in one transaction, then removed; while the store has offers, such a file is
+/// not read (said). Its old rule kept: a file that can't be read counts as no offers
+/// (it was read as none, and written over at the next offer); it is set aside
+/// (`update-offers.json.bad-…`) and said rather than written over unseen. A row that
+/// doesn't read is left out (as a damaged entry was: not offered).
+pub(super) fn load_offers(
+    store: &Store,
+    dir: &std::path::Path,
+) -> io::Result<BTreeMap<String, Offer>> {
+    store.write(|w| w.create_table(UPDATE_OFFERS))?;
+    let path = dir.join(OFFERS_FILE);
+    match idn_common::fsutil::load_json::<BTreeMap<String, Offer>>(&path) {
+        Ok(None) => {}
+        Err(e) => idn_open_protocol::log::log(&format!("site manager: the update offers: {e}")),
+        Ok(Some(file)) => {
+            let moved = store.write(|w| {
+                if !w.is_empty(UPDATE_OFFERS)? {
+                    return Ok(false);
+                }
+                for (fp, o) in &file {
+                    let b = serde_json::to_vec(o).map_err(err)?;
+                    w.insert(UPDATE_OFFERS, fp.as_str(), b.as_slice())?;
+                }
+                Ok(true)
+            })?;
+            if moved {
+                let _ = std::fs::remove_file(&path);
+                idn_open_protocol::log::log(&format!(
+                    "site manager: {OFFERS_FILE} moved into the site's store"
+                ));
+            } else {
+                idn_open_protocol::log::log(&format!(
+                    "site manager: {} is not read: the site's store keeps the offers now",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    store.read(|r| {
+        r.scan(UPDATE_OFFERS, .., false, |fp, b| {
+            if let Ok(o) = serde_json::from_slice::<Offer>(&b) {
+                out.insert(fp, o);
+            }
+            Ok(true)
+        })
+    })?;
+    Ok(out)
 }
 
 /// The carrier a machine's hello (or its `node/carrier` value) names: its releases'
@@ -78,7 +128,11 @@ impl SiteManager {
         let Ok(vals) = serde_json::from_slice::<Vec<idn_link::Value>>(payload) else {
             return;
         };
-        let Some(v) = vals.iter().rev().find(|v| v.name == "node/carrier") else {
+        let Some(v) = vals
+            .iter()
+            .rev()
+            .find(|v| v.name == crate::updates::CARRIER_VALUE)
+        else {
             return;
         };
         let carrier = carrier_of(&v.value);
@@ -128,11 +182,11 @@ impl SiteManager {
                 }
             ));
         }
-        let offers = self.offers().unwrap_or_default();
-        let o = &offers[fp];
-        let offered = o["product"].as_str() == Some(product)
-            && o["version"].as_str() == Some(version)
-            && o["until_ms"].as_i64().is_some_and(|u| wire::now_ms() < u);
+        // (The Site Manager's copy of the store's offers: no store read or parse for each
+        // piece, code review 2026-12.)
+        let offered = self.0.update_offers.lock_ok().get(fp).is_some_and(|o| {
+            o.product == product && o.version == version && wire::now_ms() < o.until_ms
+        });
         if offered {
             Ok(())
         } else {
@@ -140,92 +194,88 @@ impl SiteManager {
         }
     }
 
-    /// The releases offered, by machine ([`OFFERS`]); none when there is no file.
-    fn offers(&self) -> io::Result<serde_json::Value> {
-        match std::fs::read(self.0.cfg.data_dir.join(OFFERS)) {
-            Ok(b) => serde_json::from_slice(&b).map_err(idn_common::err::invalid_data),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(serde_json::json!({})),
-            Err(e) => Err(e),
-        }
-    }
-
     /// Machine `fp`'s offer set to `product`'s `version` (`None`: none, its pieces no
-    /// longer served); expired ones dropped.
-    fn set_offer(&self, fp: &str, offer: Option<(&str, &str)>) {
-        let changing = offers_lock(&self.0.cfg.data_dir);
-        let _changing = changing.lock_ok();
-        let mut all = match self.offers() {
-            Ok(v) if v.is_object() => v,
-            _ => serde_json::json!({}),
-        };
+    /// longer served); expired ones dropped. Kept in the site's store in one transaction,
+    /// and the copy the pieces are checked against changed with it, under its lock; a store
+    /// that can't be written leaves both as they were (said). Always off the runtime's
+    /// workers (every [`crate::updates::UpdateWay`] call is). The store's error returned
+    /// too: an offer sent though not kept here had every piece refused, and its send was
+    /// counted done (bug run 2026-12).
+    fn set_offer(&self, fp: &str, offer: Option<(&str, &str)>) -> io::Result<()> {
+        let mut all = self.0.update_offers.lock_ok();
         let now = wire::now_ms();
-        if let Some(m) = all.as_object_mut() {
-            m.retain(|_, o| o["until_ms"].as_i64().is_some_and(|u| now < u));
-            match offer {
-                Some((product, version)) => {
-                    m.insert(
-                        fp.to_owned(),
-                        serde_json::json!({
-                            "product": product, "version": version,
-                            "until_ms": now + PIECES_FOR_MS,
-                        }),
-                    );
+        let expired: Vec<String> = all
+            .iter()
+            .filter(|(_, o)| o.until_ms <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let new = offer.map(|(product, version)| Offer {
+            product: product.to_owned(),
+            version: version.to_owned(),
+            until_ms: now + PIECES_FOR_MS,
+        });
+        let kept = self.0.store.write(|w| {
+            for k in &expired {
+                w.remove(UPDATE_OFFERS, k.as_str())?;
+            }
+            match &new {
+                Some(o) => {
+                    let b = serde_json::to_vec(o).map_err(err)?;
+                    w.insert(UPDATE_OFFERS, fp, b.as_slice())?;
                 }
                 None => {
-                    m.remove(fp);
+                    w.remove(UPDATE_OFFERS, fp)?;
                 }
             }
-        }
-        if let Err(e) = idn_common::fsutil::write_atomic(
-            &self.0.cfg.data_dir.join(OFFERS),
-            &serde_json::to_vec_pretty(&all).unwrap_or_default(),
-        ) {
+            Ok(())
+        });
+        if let Err(e) = kept {
             idn_open_protocol::log::log(&format!("site manager: the update offers: {e}"));
+            return Err(e);
         }
+        for k in &expired {
+            all.remove(k);
+        }
+        match new {
+            Some(o) => {
+                all.insert(fp.to_owned(), o);
+            }
+            None => {
+                all.remove(fp);
+            }
+        }
+        Ok(())
     }
 
     /// Holds a command of the Site Manager's own for a machine (no response topic: its
-    /// answer goes to the audit).
-    fn hold_own(&self, m: &Machine, kind: &str, payload: Vec<u8>, for_ms: i64) {
+    /// answer goes to the audit): held here and now, so a withdraw or a newer offer after
+    /// this call finds it (held on a task, one could come first and miss it: bug run
+    /// 2026-12-08-2b-6); only its run is spawned. Always on the caller's thread, which is
+    /// never one of the runtime's workers: every [`crate::updates::UpdateWay`] call is made
+    /// off them (a thread of a rollout, the APIs' blocking work). The check this replaces
+    /// (`Handle::try_current`) took a `spawn_blocking` thread for a worker and held it on a
+    /// task after all (code review 2026-12).
+    fn hold_own(&self, m: &Machine, kind: &str, payload: Vec<u8>, for_ms: i64) -> io::Result<()> {
         let held = broker_side::Held::own(
             m,
             &Item::new(wire::OP_REQUEST, kind, payload),
             wire::now_ms() + for_ms,
         );
-        let me = self.clone();
-        let m_name = m.name.clone();
-        // Off the runtime (a thread of a rollout, the APIs' blocking work): held here and
-        // now, so a withdraw or a newer offer after this call finds it (held on a task, one
-        // could come first and miss it: bug run 2026-12-08-2b-6); only its run is spawned.
-        if tokio::runtime::Handle::try_current().is_err() {
-            match self.hold_command_pub(&held) {
-                Ok(()) => {
-                    self.0.rt.spawn(async move { me.run_held_pub(held).await });
-                }
-                Err(e) => idn_open_protocol::log::log(&format!(
-                    "site manager: an update command for {m_name} couldn't be held: {e}"
-                )),
+        match self.hold_command_pub(&held) {
+            Ok(()) => {
+                let me = self.clone();
+                self.0.rt.spawn(async move { me.run_held_pub(held).await });
+                Ok(())
             }
-            return;
+            // (Not held: said in the log and to the caller, not dropped without a word.)
+            Err(e) => {
+                idn_open_protocol::log::log(&format!(
+                    "site manager: an update command for {} couldn't be held: {e}",
+                    m.name
+                ));
+                Err(e)
+            }
         }
-        // (On its own runtime: a caller may be a thread of the panel's rollout.)
-        self.0.rt.spawn(async move {
-            let h = held.clone();
-            let m2 = me.clone();
-            match tokio::task::spawn_blocking(move || m2.hold_command_pub(&h)).await {
-                Ok(Ok(())) => me.run_held_pub(held).await,
-                // (Not held: said in the log, not dropped without a word.)
-                r => idn_open_protocol::log::log(&format!(
-                    "site manager: an update command for {} couldn't be held: {}",
-                    m_name,
-                    match r {
-                        Ok(Err(e)) => e.to_string(),
-                        Err(e) => e.to_string(),
-                        Ok(Ok(())) => String::new(),
-                    }
-                )),
-            }
-        });
     }
 
     /// What machine `m` said last of an install (`node/update`): (state, version).
@@ -233,7 +283,7 @@ impl SiteManager {
         if m.topic.is_empty() {
             return None;
         }
-        let at = format!("idn/{}/v/node/update", m.topic);
+        let at = format!("idn/{}/v/{}", m.topic, crate::updates::UPDATE_VALUE);
         self.0
             .broker
             .retained_under(std::slice::from_ref(&at))
@@ -258,14 +308,15 @@ impl SiteManager {
             "version": r.manifest.version,
         });
         self.cancel_updates_for(fp, by);
-        self.set_offer(fp, Some((&r.manifest.product, &r.manifest.version)));
+        self.set_offer(fp, Some((&r.manifest.product, &r.manifest.version)))
+            .map_err(|e| format!("the offer couldn't be kept: {e}"))?;
         self.hold_own(
             &m,
-            "idn.update.offer",
+            KIND_UPDATE_OFFER,
             serde_json::to_vec(&body).unwrap_or_default(),
             OFFER_FOR_MS,
-        );
-        Ok(())
+        )
+        .map_err(|e| format!("the offer couldn't be held: {e}"))
     }
 
     /// Holds `idn.update.rollback` for machine `fp` (the package it kept, handed to its
@@ -273,9 +324,10 @@ impl SiteManager {
     fn hold_rollback(&self, fp: &str, by: &str) -> Result<(), String> {
         let m = self.machine(fp).ok_or("no such machine")?;
         self.cancel_updates_for(fp, by);
-        self.set_offer(fp, None);
-        self.hold_own(&m, "idn.update.rollback", b"{}".to_vec(), 3600 * 1000);
-        Ok(())
+        self.set_offer(fp, None)
+            .map_err(|e| format!("the offer couldn't be withdrawn: {e}"))?;
+        self.hold_own(&m, KIND_UPDATE_ROLLBACK, b"{}".to_vec(), 3600 * 1000)
+            .map_err(|e| format!("the rollback couldn't be held: {e}"))
     }
 
     /// The site's one update manager (§SM.9: releases, offers, the rollout, pins,
@@ -314,6 +366,12 @@ impl crate::updates::UpdateWay for LinkWay {
             .collect()
     }
 
+    fn connected(&self, fp: &str) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|sm| sm.0.online.lock_ok().contains_key(fp))
+    }
+
     fn send(
         &self,
         fp: &str,
@@ -321,9 +379,20 @@ impl crate::updates::UpdateWay for LinkWay {
         _token: &str,
         when: &str,
         by: &str,
-    ) -> Result<(), String> {
-        let sm = self.0.upgrade().ok_or("the link isn't running")?;
-        sm.hold_offer(fp, r, when, by)
+    ) -> crate::updates::Tried<()> {
+        use crate::updates::Tried;
+        // Held here (taken by the Site Manager for the machine), or not held, with why:
+        // the machine's own answer comes later, into the audit.
+        let Some(sm) = self.0.upgrade() else {
+            return Tried::NoAnswer {
+                why: "the link isn't running".into(),
+                sent: false,
+            };
+        };
+        match sm.hold_offer(fp, r, when, by) {
+            Ok(()) => Tried::Taken(()),
+            Err(why) => Tried::Refused(why),
+        }
     }
 
     fn rollback(&self, fp: &str, by: &str) -> io::Result<()> {
@@ -338,7 +407,8 @@ impl crate::updates::UpdateWay for LinkWay {
     fn withdraw(&self, fp: &str, by: &str) {
         if let Some(sm) = self.0.upgrade() {
             sm.cancel_updates_for(fp, by);
-            sm.set_offer(fp, None);
+            // (A failure is in the log: a withdrawal has no one to tell.)
+            let _ = sm.set_offer(fp, None);
         }
     }
 }

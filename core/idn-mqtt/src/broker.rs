@@ -1,7 +1,7 @@
 //! The broker (the `broker` feature); the crate's own documentation says what it does.
 
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::web::{Logins, PasswordChecks};
+use idn_web::{Logins, PasswordChecks};
 mod v311;
 
 use bytes::{Bytes, BytesMut};
@@ -146,6 +146,21 @@ impl Msg {
         self.props.expires_ms.is_some_and(|e| now_ms() > e)
     }
 
+    /// The bytes it takes while it waits for a connection, as counted against
+    /// [`MAX_BEHIND`]: its topic, payload and properties, and [`MSG_OVERHEAD`] (its
+    /// payload alone let empty messages with long topics pile up without limit; bug run
+    /// 2026-12).
+    fn cost(&self) -> usize {
+        let p = &self.props;
+        MSG_OVERHEAD
+            + self.topic.len()
+            + self.payload.len()
+            + p.response_topic.as_ref().map_or(0, String::len)
+            + p.correlation.as_ref().map_or(0, Vec::len)
+            + p.content_type.as_ref().map_or(0, String::len)
+            + p.user.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+    }
+
     fn from_publish(p: &Publish) -> io::Result<Msg> {
         let topic = std::str::from_utf8(&p.topic)
             .map_err(|_| err("topic isn't text"))?
@@ -244,20 +259,23 @@ enum Out {
 struct Live {
     tx: mpsc::UnboundedSender<Out>,
     conn: u64,
-    /// Payload bytes handed to it and not yet written: past [`MAX_BEHIND`], it is
+    /// Bytes handed to it and not yet written ([`Msg::cost`]): past [`MAX_BEHIND`], it is
     /// disconnected (a client reading slower than its subscriptions arrive grew the broker
     /// without limit; bug round E, E8-3).
     queued: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-/// Payload bytes a connection may be behind before it is disconnected.
+/// Bytes a connection may be behind before it is disconnected.
 pub(crate) const MAX_BEHIND: usize = 32 << 20;
+/// What one message waiting for a connection costs beyond its topic, payload and
+/// properties (the message itself, its allocations, its place in the channel).
+const MSG_OVERHEAD: usize = 256;
 
 impl Live {
     /// Hands `m` to the connection, or tells it it is too far behind.
     fn deliver(&self, m: Msg) {
         use std::sync::atomic::Ordering;
-        let n = m.payload.len();
+        let n = m.cost();
         if self.queued.fetch_add(n, Ordering::Relaxed) + n > MAX_BEHIND {
             self.queued.fetch_sub(n, Ordering::Relaxed);
             let _ = self.tx.send(Out::Behind);
@@ -275,7 +293,13 @@ struct State {
     /// when). One sent again (DUP: its PUBACK was lost with the connection) is acked, not
     /// acted on twice — a command to a machine was run twice (deep bug run 2026-11-09).
     recent: HashMap<String, std::collections::VecDeque<(u16, u64, std::time::Instant)>>,
+    /// When `recent` was last swept of clients gone ([`RECENT_SWEEP`]).
+    swept: Option<std::time::Instant>,
 }
+
+/// Over 1024 clients in `State::recent`, those gone for good are let go at most this
+/// often (bug run 2026-12: on every QoS 1 message, the whole map under the state's lock).
+const RECENT_SWEEP: Duration = Duration::from_secs(60);
 
 impl State {
     /// Remembers a QoS 1 message as taken (after it was handed on and kept).
@@ -300,7 +324,8 @@ impl State {
         let hash = Self::hash_of(m);
         let keep = std::time::Duration::from_secs(600);
         // (Clients gone for good let go now and then.)
-        if self.recent.len() > 1024 {
+        if self.recent.len() > 1024 && self.swept.is_none_or(|t| t.elapsed() >= RECENT_SWEEP) {
+            self.swept = Some(std::time::Instant::now());
             self.recent
                 .retain(|_, q| q.back().is_some_and(|e| e.2.elapsed() <= keep));
         }
@@ -497,6 +522,10 @@ impl Broker {
 
 /// Messages kept for one session at most (the oldest go).
 const MAX_QUEUED: u64 = 10_000;
+/// Filters one session may hold: more are refused (Quota exceeded). Every publish matches
+/// every session's filters under the broker's lock, and one SUBSCRIBE could add a million
+/// (bug run 2026-12).
+const MAX_SUBS: usize = 1_000;
 /// The longest a session is kept after its client goes: 7 days (a 3.1.1 client's
 /// persistent session was kept for 136 years; MQTT 5's asked for were taken as given).
 pub const MAX_SESSION_EXPIRY: u32 = 7 * 24 * 3600;
@@ -581,6 +610,7 @@ impl Broker {
                 live: HashMap::new(),
                 sessions,
                 recent: HashMap::new(),
+                swept: None,
             }),
             hooks: tx,
             next_conn: 1.into(),
@@ -588,18 +618,23 @@ impl Broker {
             // No per-name limit: machine accounts are shared by many programs (one still
             // retrying an old password kept the updated ones out), and their passwords are
             // machine-made.
-            logins: Logins::new(idn_open_protocol::web::LoginLimits {
+            logins: Logins::new(idn_web::LoginLimits {
                 per_name: usize::MAX,
                 ..Default::default()
             }),
             held: Mutex::new(None),
         }));
-        // Sessions whose expiry passed are forgotten, with their queues.
-        let me = b.clone();
+        // Sessions whose expiry passed are forgotten, with their queues. Held weakly: a
+        // broker let go of (stopped, or a start that failed after this) closes its store
+        // and the task ends; it kept the file open for good (bug run 2026-12).
+        let me = Arc::downgrade(&b.0);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
-                let _ = me.expire();
+                let Some(inner) = me.upgrade() else {
+                    break;
+                };
+                let _ = Broker(inner).expire();
             }
         });
         Ok((b, rx))

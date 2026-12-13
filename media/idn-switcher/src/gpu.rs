@@ -26,6 +26,8 @@ pub(crate) const LAYERS: usize = 3;
 const MAX_PIXELS: usize = 3840 * 2160;
 const REGION_BYTES: usize = MAX_PIXELS * 3;
 const WORKGROUP: u32 = 8;
+/// The compositor's globals (`compose.wgsl`'s `Globals`): five vec4 of 4-byte values.
+pub(crate) const GLOBALS: u64 = 80;
 
 /// A picture placed in the program.
 #[derive(Clone)]
@@ -44,12 +46,7 @@ impl Layer {
         let rect = if (pic.width, pic.height) == (w, h) {
             (0, 0, w, h)
         } else {
-            let s = (w as f64 / pic.width.max(1) as f64).min(h as f64 / pic.height.max(1) as f64);
-            let (sw, sh) = (
-                ((pic.width as f64 * s).round() as usize).clamp(1, w),
-                ((pic.height as f64 * s).round() as usize).clamp(1, h),
-            );
-            (((w - sw) / 2) & !1, (h - sh) / 2, sw, sh)
+            crate::frame::fit_rect(pic.width, pic.height, w, h)
         };
         Layer {
             pic,
@@ -80,12 +77,13 @@ pub enum OutChroma {
     #[default]
     S422,
     /// Composed in 4:2:0 and written so: the program for outputs that take 4:2:0 (streams,
-    /// recordings), with no step down in their encoders. 4:2:0 pictures on the GPU or as
+    /// recordings, receivers that say they take 4:2:0), with no step down in their
+    /// encoders. 4:2:0 pictures on the GPU or as
     /// coefficients go into their regions with their chroma rows as they came.
     S420,
     /// Composed in 4:2:0, written as 4:2:2 with each chroma row twice: the one
-    /// up-conversion, made in the same pass, for outputs that need 4:2:2 (SpeedHQ
-    /// receivers), shared by all of them.
+    /// up-conversion, made in the same pass, for outputs that need 4:2:2 (a SpeedHQ
+    /// receiver that doesn't take 4:2:0: an NDI one), shared by all of them.
     S420As422,
 }
 
@@ -240,10 +238,8 @@ pub struct Gpu {
     /// The readback buffer the frame last read out is in, while it stays there (one
     /// memory: the buffer the shader wrote), for its output to share GPU to GPU (§E.27).
     last_out: Option<usize>,
-    /// Shrinks the program on the GPU for the multiview's tile ([`program_small`]), made
-    /// when first needed.
-    ///
-    /// [`program_small`]: Self::program_small
+    /// Shrinks the program on the GPU for the multiview's tile
+    /// ([`program_small_on_gpu`](Self::program_small_on_gpu)), made when first needed.
     shrink: Option<idn_open_protocol::gpu::PlaneShrink>,
     /// Receivers on this machine take the program GPU to GPU (set by the switcher each
     /// frame). On a GPU of its own memory the program's buffer holds the next frame by the
@@ -255,6 +251,13 @@ pub struct Gpu {
     /// each frame for a receiver taking it on the GPU, and for nobody once nothing took
     /// it). Its frames come out with their sizes and no samples.
     pub gpu_only: bool,
+    /// An HDR program's frame whose 16-bit pass runs isn't read back in 8 bits (set by the
+    /// switcher each frame, while nothing takes the 8-bit program's samples here: the
+    /// program goes out from the 16-bit picture, and the multiview is idle). Its frame
+    /// comes out with its sizes and no samples, as with `gpu_only`. A frame whose 16-bit
+    /// pass doesn't run (too large for it) is read as `gpu_only` says: the CPU makes it
+    /// HDR from those samples (code review: each 2160p frame was read back and dropped).
+    pub hdr_skips_8bit: bool,
     /// Only receivers reading this machine's shared memory want the program's samples
     /// (set by the switcher each frame): its frames come out with their sizes and no
     /// samples, and [`read_into`](Self::read_into) copies the read-back straight into
@@ -264,9 +267,14 @@ pub struct Gpu {
     /// The readback buffer a frame came out of still mapped (and its chroma), for
     /// `read_into`.
     mapped: std::cell::Cell<Option<(usize, Sampling)>>,
-    /// How this frame's chroma is made (§S.2a; set by the switcher each frame). An HDR
-    /// program is always 4:2:2.
+    /// How this frame's chroma is made (§S.2a; set by the switcher each frame). With an
+    /// HDR program the 8-bit pass is always 4:2:2 (its pictures go up 4:2:2 to be lifted);
+    /// the 16-bit pass's chroma is [`hdr_420`](Self::hdr_420)'s.
     pub out_chroma: OutChroma,
+    /// An HDR program's 16-bit pass writes 4:2:0 (P016: each chroma row the mean, rounded
+    /// up, of the two 4:2:2 rows it replaces, as for 8 bits), else 4:2:2 (P216). Set by the
+    /// switcher each frame: on while the program output takes 4:2:0 (§S.2a).
+    pub hdr_420: bool,
     /// The held regions were made for a 4:2:0 compositor (4:2:0 pictures kept so): when
     /// that changes, every picture goes up again.
     held_420: bool,
@@ -278,6 +286,9 @@ pub struct Gpu {
     /// A program passed through as it came (not composed), uploaded for receivers on this
     /// machine that take it on the GPU: once here instead of once in each of them.
     passed: Option<wgpu::Buffer>,
+    /// The picture last written into `passed`: the same one again (a still, a slide, a
+    /// paused file) isn't written again (each frame was, 4 MB at 1080p).
+    passed_from: std::sync::Weak<Frame>,
     /// Frames submitted and not yet read out, oldest first (at most two).
     in_flight: VecDeque<Pending>,
     size: (usize, usize),
@@ -286,6 +297,10 @@ pub struct Gpu {
     /// The last frame's time (ms): pictures written for upload, waiting for the GPU, the
     /// planes read out.
     pub timing: (f64, f64, f64),
+    /// The read of a frame left mapped for [`read_into`](Self::read_into) (ms; 0: none
+    /// since the last look), done after `timing` was taken: straight into shared memory,
+    /// it wasn't counted anywhere and the state said `read` 0 (lab).
+    late_read: std::cell::Cell<f64>,
     /// The GPU's first complaint since the last frame (wgpu's default panics: the frame
     /// clock stopped, and the program with it).
     errors: Arc<std::sync::Mutex<Option<String>>>,
@@ -319,17 +334,8 @@ pub fn read_small(
         .get(1)
         .is_some_and(|c| (c.height as usize) < h);
     let mut p = small.read_planes(hand).ok()?.into_iter();
-    let f = Frame {
-        width: w,
-        height: h,
-        y: p.next()?,
-        cb: p.next()?,
-        cr: p.next()?,
-        a: None,
-        sampling: if half { Sampling::S420 } else { Sampling::S422 },
-        coefs: None,
-        gpu: None,
-    };
+    let s = if half { Sampling::S420 } else { Sampling::S422 };
+    let f = Frame::from_planes(w, h, s, p.next()?, p.next()?, p.next()?);
     Some(f.into_422())
 }
 
@@ -367,8 +373,10 @@ impl Gpu {
         self.held = [vec![None; LAYERS], vec![None; LAYERS]];
     }
 
-    /// The HDR program last read back (P216, `width × height × 2` samples), once.
-    pub fn take_hdr(&mut self) -> Option<Vec<u16>> {
+    /// The HDR program last read back, once, and whether it is 4:2:0: P216 (`width ×
+    /// height × 2` samples) or P016 (`width × (height + ceil(height / 2))`, written so
+    /// while [`hdr_420`](Self::hdr_420) was on).
+    pub fn take_hdr(&mut self) -> Option<(Vec<u16>, bool)> {
         self.hdr.as_mut()?.last.take()
     }
 
@@ -399,17 +407,7 @@ impl Gpu {
 
     /// Makes the frame.
     pub fn compose(&mut self, s: &Scene) -> Result<Frame, String> {
-        let mut f = Frame {
-            width: 0,
-            height: 0,
-            y: Vec::new(),
-            cb: Vec::new(),
-            cr: Vec::new(),
-            a: None,
-            sampling: Sampling::S422,
-            coefs: None,
-            gpu: None,
-        };
+        let mut f = Frame::empty();
         self.compose_into(s, &mut f)?;
         Ok(f)
     }
@@ -422,6 +420,7 @@ impl Gpu {
         self.check()
     }
 
+    /// `Err` with what the GPU refused since the last check.
     fn check(&self) -> Result<(), String> {
         match self.errors.lock_ok().take() {
             Some(e) => Err(format!("GPU: {e}")),
@@ -472,7 +471,8 @@ impl Gpu {
         }
         let i = self.next;
         let (ys, cs) = Gpu::strides(w);
-        // The chroma this frame (§S.2a): an HDR program's always 4:2:2.
+        // The chroma this frame (§S.2a): an HDR program's 8-bit pass always 4:2:2 (its
+        // 16-bit pass's: `hdr_420`).
         let out_chroma = if self.hdr.is_some() {
             OutChroma::S422
         } else {
@@ -545,23 +545,16 @@ impl Gpu {
         self.raw_lift = luma.then(|| material.map(|m| m.pic.clone())).flatten();
         let mut offs = self.upload(&scene, s420)?.into_iter();
         put(0, &s.program, 1.0, 0.0, offs.next().expect("program"));
+        // Where a zoom's preview has grown to in the frame (none without one).
+        let zoom = match &s.transition {
+            Some((_, Kind::Zoom, t)) => crate::compose::zoom_rect(w, h, *t),
+            _ => (0, 0, 0, 0),
+        };
         let (kind, dir, soft, t) = match &s.transition {
             Some((l, kind, t)) => {
-                // A zoom's preview: placed where it has grown to (around the frame's
-                // centre), the shader showing it there over the program.
-                let zoomed;
-                let shown = if *kind == Kind::Zoom {
-                    let (zx, zy, zw, zh) = crate::compose::zoom_rect(l.rect.2, l.rect.3, *t);
-                    zoomed = Layer {
-                        pic: l.pic.clone(),
-                        rect: (l.rect.0 + zx, l.rect.1 + zy, zw.max(2), zh.max(1)),
-                        crop: l.crop,
-                    };
-                    &zoomed
-                } else {
-                    l
-                };
-                put(1, shown, 1.0, 0.0, offs.next().expect("preview"));
+                // (A zoom's preview stays the bus it is: the shader scales the whole bus
+                // picture, its bars too, into the zoom's rectangle, as the CPU does.)
+                put(1, l, 1.0, 0.0, offs.next().expect("preview"));
                 match kind {
                     Kind::Cut | Kind::Stinger(_) => (0.0, 0.0, 0.0, 0.0),
                     Kind::Mix => (1.0, 0.0, 0.0, *t),
@@ -572,9 +565,7 @@ impl Gpu {
                     Kind::Luma { .. } => (1.0, 0.0, 0.0, *t),
                     Kind::Fade => (3.0, 0.0, 0.0, *t),
                     // (Nothing grown yet: the program alone.)
-                    Kind::Zoom if crate::compose::zoom_rect(l.rect.2, l.rect.3, *t).2 < 2 => {
-                        (0.0, 0.0, 0.0, 0.0)
-                    }
+                    Kind::Zoom if zoom.2 < 2 || zoom.3 < 1 => (0.0, 0.0, 0.0, 0.0),
                     Kind::Zoom => (5.0, 0.0, 0.0, *t),
                     Kind::Wipe(d, soft) => {
                         let d = match d {
@@ -597,7 +588,7 @@ impl Gpu {
             }
             None => false,
         };
-        let mut globals = Vec::with_capacity(64);
+        let mut globals = Vec::with_capacity(GLOBALS as usize);
         let cw = Frame::chroma_width(w);
         for x in [w as u32, h as u32, cw as u32, out_chroma.code()] {
             globals.extend_from_slice(&x.to_le_bytes());
@@ -622,6 +613,9 @@ impl Gpu {
             0.0,
         ] {
             globals.extend_from_slice(&x.to_le_bytes());
+        }
+        for x in [zoom.0, zoom.1, zoom.2, zoom.3] {
+            globals.extend_from_slice(&(x as f32).to_le_bytes());
         }
         self.queue.write_buffer(&self.globals, 0, &globals);
         self.queue.write_buffer(&self.layers, 0, &table);
@@ -711,10 +705,15 @@ impl Gpu {
             );
         }
         // HDR (R.24): this frame's new pictures lifted into the HDR space, then the same
-        // composition there, as P216, to its own readback.
+        // composition there, as P216 or P016 (`hdr_420`), to its own readback.
+        let hdr_420 = self.hdr_420;
         let hdr_frame = if let Some(mut hp) = self.hdr.take_if(|h| h.fits) {
             hp.ensure_out(&self.device, w, h, self.unified);
             self.queue.write_buffer(&hp.layers, 0, &hp.table(&table));
+            // Its globals: the 8-bit pass's, the chroma written 4:2:0 (1) or 4:2:2 (0).
+            let mut g16 = globals.clone();
+            g16[12..16].copy_from_slice(&u32::from(hdr_420).to_le_bytes());
+            self.queue.write_buffer(&hp.globals, 0, &g16);
             let set = if self.unified { i } else { 0 };
             let pics16 = hp.pics[set].clone();
             hp.write_direct(&self.queue, &pics16);
@@ -730,7 +729,7 @@ impl Gpu {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: self.globals.as_entire_binding(),
+                        resource: hp.globals.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -767,7 +766,7 @@ impl Gpu {
         } else {
             false
         };
-        let read = !self.gpu_only;
+        let read = reads_8bit(self.gpu_only, hdr_frame, self.hdr_skips_8bit);
         let ring = read && self.ring_only && !(self.unified && self.share_program);
         // The readback buffer was read out and unmapped before its turn came again.
         if !self.unified && read {
@@ -797,7 +796,7 @@ impl Gpu {
         }
         if hdr_frame && let Some(hp) = self.hdr.as_mut() {
             hp.readback[i].map(wgpu::MapMode::Read);
-            hp.pending.push_back(i);
+            hp.pending.push_back((i, hdr_420));
         }
         if read {
             self.readback[i].map(wgpu::MapMode::Read);
@@ -824,15 +823,22 @@ impl Gpu {
             return Ok(false);
         };
         let t1 = std::time::Instant::now();
-        // Its HDR program, when it had one: read out as P216 (`take_hdr`).
+        // The HDR program's copy out of the GPU's memory (ms): counted as reading, not
+        // waiting (it was in neither, and an HDR program's state said `read` 0).
+        let mut hdr_read = 0.0;
+        // Its HDR program, when it had one: read out as P216, or P016 when written 4:2:0
+        // (`take_hdr`).
         if let Some(hp) = self.hdr.as_mut()
-            && hp.pending.front() == Some(&p.index)
+            && let Some(&(_, is_420)) = hp.pending.front().filter(|(i, _)| *i == p.index)
         {
             hp.pending.pop_front();
             let rb = &hp.readback[p.index];
             rb.wait(&self.device, Some(p.submission.clone()))?;
-            let n = p.size.0 * p.size.1 * 2;
-            let mut v = hp.last.take().unwrap_or_default();
+            let t_read = std::time::Instant::now();
+            let (w, h) = p.size;
+            // Y, then interleaved Cb and Cr: every row, or every other (P016).
+            let n = w * h + w * if is_420 { h.div_ceil(2) } else { h };
+            let mut v = hp.last.take().map(|l| l.0).unwrap_or_default();
             v.clear();
             v.reserve(n);
             {
@@ -855,7 +861,8 @@ impl Gpu {
             }
             rb.buffer.unmap();
             rb.ready.store(false, Ordering::Release);
-            hp.last = Some(v);
+            hp.last = Some((v, is_420));
+            hdr_read = t_read.elapsed().as_secs_f64() * 1000.0;
         }
         if !p.read {
             // On the GPU only: done there, its sizes here and no samples.
@@ -865,16 +872,13 @@ impl Gpu {
                     timeout: Some(std::time::Duration::from_secs(2)),
                 })
                 .map_err(|e| format!("GPU: {e}"))?;
-            (f.width, f.height, f.a) = (p.size.0, p.size.1, None);
-            f.sampling = p.sampling;
-            f.y.clear();
-            f.cb.clear();
-            f.cr.clear();
+            f.a = None;
+            f.clear_planes(p.size.0, p.size.1, p.sampling);
             self.last_out = (self.unified || p.shared).then_some(p.index);
             self.last_sampling = p.sampling;
             let t2 = std::time::Instant::now();
-            self.timing.1 = (t2 - t1).as_secs_f64() * 1000.0;
-            self.timing.2 = 0.0;
+            (self.timing.1, self.timing.2) =
+                wait_and_read((t2 - t1).as_secs_f64() * 1000.0, hdr_read, 0.0);
             return Ok(true);
         }
         self.release_read();
@@ -884,27 +888,23 @@ impl Gpu {
         let (w, h) = p.size;
         if p.ring {
             // Left mapped for `read_into`: its sizes here and no samples.
-            (f.width, f.height, f.a) = (w, h, None);
-            f.sampling = p.sampling;
-            f.y.clear();
-            f.cb.clear();
-            f.cr.clear();
+            f.a = None;
+            f.clear_planes(w, h, p.sampling);
             self.mapped.set(Some((p.index, p.sampling)));
             self.last_out = (self.unified || p.shared).then_some(p.index);
             self.last_sampling = p.sampling;
-            self.timing.1 = (t2 - t1).as_secs_f64() * 1000.0;
-            self.timing.2 = 0.0;
+            // (Its read is timed in `read_into`, after this: `take_late_read`.)
+            (self.timing.1, self.timing.2) =
+                wait_and_read((t2 - t1).as_secs_f64() * 1000.0, hdr_read, 0.0);
             return Ok(true);
         }
         let (ys, cs) = Gpu::strides(w);
         let cw = Frame::chroma_width(w);
         // (A 4:2:0 frame: half the chroma rows, Cr straight after them.)
         let ch = p.sampling.chroma_height(h);
-        (f.width, f.height, f.a, f.sampling) = (w, h, None, p.sampling);
+        f.a = None;
         // Sized, not cleared: at the same size nothing is filled before the copy.
-        f.y.resize(w * h, 0);
-        f.cb.resize(cw * ch, 0);
-        f.cr.resize(cw * ch, 0);
+        let [fy, fcb, fcr] = f.planes_sized(w, h, p.sampling);
         {
             let data = rb
                 .buffer
@@ -918,20 +918,20 @@ impl Gpu {
             // Rows are padded to whole invocations; read in one pass where they aren't.
             let (cb0, cr0) = (ys * h * 4, (ys * h + cs * ch) * 4);
             if yb == w {
-                copy_uncached(&mut f.y, &data[..w * h]);
-                copy_uncached(&mut f.cb, &data[cb0..cb0 + cw * ch]);
-                copy_uncached(&mut f.cr, &data[cr0..cr0 + cw * ch]);
+                copy_uncached(fy, &data[..w * h]);
+                copy_uncached(fcb, &data[cb0..cb0 + cw * ch]);
+                copy_uncached(fcr, &data[cr0..cr0 + cw * ch]);
             } else {
                 for r in 0..h {
-                    copy_uncached(&mut f.y[r * w..(r + 1) * w], &data[r * yb..r * yb + w]);
+                    copy_uncached(&mut fy[r * w..(r + 1) * w], &data[r * yb..r * yb + w]);
                 }
                 for r in 0..ch {
                     let c0 = cb0 + r * cb;
-                    copy_uncached(&mut f.cb[r * cw..(r + 1) * cw], &data[c0..c0 + cw]);
+                    copy_uncached(&mut fcb[r * cw..(r + 1) * cw], &data[c0..c0 + cw]);
                 }
                 for r in 0..ch {
                     let c1 = cr0 + r * cb;
-                    copy_uncached(&mut f.cr[r * cw..(r + 1) * cw], &data[c1..c1 + cw]);
+                    copy_uncached(&mut fcr[r * cw..(r + 1) * cw], &data[c1..c1 + cw]);
                 }
             }
         }
@@ -940,10 +940,25 @@ impl Gpu {
         self.last_out = (self.unified || p.shared).then_some(p.index);
         self.last_sampling = p.sampling;
         let ms = |a: std::time::Instant, b: std::time::Instant| (b - a).as_secs_f64() * 1000.0;
-        self.timing.1 = ms(t1, t2);
-        self.timing.2 = ms(t2, std::time::Instant::now());
+        (self.timing.1, self.timing.2) =
+            wait_and_read(ms(t1, t2), hdr_read, ms(t2, std::time::Instant::now()));
         Ok(true)
     }
+}
+
+/// A frame's wait and read (ms) as the state gives them (`gpu_ms`): `waited` from the
+/// start of its read-out until its 8-bit program was there, the HDR program's copy
+/// (`hdr_read`, inside `waited`) moved from waiting to reading, with the 8-bit program's
+/// own copy (`read`).
+fn wait_and_read(waited: f64, hdr_read: f64, read: f64) -> (f64, f64) {
+    ((waited - hdr_read).max(0.0), hdr_read + read)
+}
+
+/// Whether a frame's 8-bit program is read back: not while nothing wants its samples
+/// (`gpu_only`), nor for an HDR program's frame whose 16-bit pass ran (`hdr_frame`) while
+/// only that picture is taken (`hdr_skips_8bit`).
+fn reads_8bit(gpu_only: bool, hdr_frame: bool, hdr_skips_8bit: bool) -> bool {
+    !(gpu_only || (hdr_frame && hdr_skips_8bit))
 }
 
 #[cfg(test)]

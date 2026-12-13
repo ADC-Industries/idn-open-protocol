@@ -399,6 +399,35 @@ fn hdr_program(gpu: bool) {
                 "{name} red {k}: {got:?} vs {want:?}"
             );
         }
+        // §S.2a: colours only, so composed in 4:2:0, and the receiver takes 4:2:0: the HDR
+        // program comes 4:2:0 (16-bit SHQ0). One that needs 4:2:2 makes it 4:2:2 for both.
+        let comes_as = |input: &Input, want: Fourcc| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < end {
+                if let Some(InputEvent::Video(v)) = input.recv(Duration::from_millis(50))
+                    && v.picture.precise.is_some()
+                    && v.picture.fourcc == want
+                {
+                    return true;
+                }
+            }
+            false
+        };
+        assert!(
+            comes_as(&input, Fourcc::Shq0),
+            "{name}: 4:2:0 to a 4:2:0 receiver"
+        );
+        let needs_422 = Input::open(InputConfig {
+            precise: true,
+            accept_420: false,
+            ..InputConfig::new(&format!("127.0.0.1:{}", sw.program_output().port()))
+        })
+        .unwrap();
+        assert!(
+            comes_as(&needs_422, Fourcc::Shq2),
+            "{name}: 4:2:2 for one that needs it"
+        );
+        assert_eq!(sw.state()["chroma"]["program_out"], "4:2:2", "{name}");
     }
 }
 

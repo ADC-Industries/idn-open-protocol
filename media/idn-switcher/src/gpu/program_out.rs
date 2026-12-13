@@ -3,7 +3,6 @@
 use super::*;
 
 impl Gpu {
-    /// `Err` with what the GPU refused since the last check.
     /// This compositor's GPU, for an output to share pictures from it (§E.27).
     pub fn hand_in(&self) -> idn_open_protocol::gpu::GpuHandIn {
         idn_open_protocol::gpu::GpuHandIn {
@@ -54,18 +53,13 @@ impl Gpu {
         Some((buffer, self.program_planes_at(self.last_sampling)))
     }
 
-    /// The program as composed, shrunk on the GPU to `w` × `h` and read back: the
-    /// multiview's program tile, a small read instead of the whole picture's (at 2160p the
-    /// multiview had the program read back every frame, 6-8 ms of it, and a frame of over
-    /// 60 ms when it stopped, lab 381). `None` where it can't (the caller reads it all).
-    pub fn program_small(&mut self, w: usize, h: usize) -> Option<Frame> {
-        let (small, hand) = self.program_small_on_gpu(w, h)?;
-        read_small(&small, &hand, w, h)
-    }
-
-    /// As [`program_small`](Self::program_small), the shrink submitted only: the small
-    /// picture there and the device, for another thread to read back with [`read_small`]
-    /// (waited for on the frame clock, the read lengthened a 2160p frame to about 10 ms).
+    /// The program as composed, shrunk on the GPU to `w` × `h` for the multiview's program
+    /// tile: a small read instead of the whole picture's (at 2160p the multiview had the
+    /// program read back every frame, 6-8 ms of it, and a frame of over 60 ms when it
+    /// stopped, lab 381). Submitted only: the small picture there and the device, for
+    /// another thread to read back with [`read_small`] (waited for on the frame clock, the
+    /// read lengthened a 2160p frame to about 10 ms). `None` where it can't (the caller
+    /// reads it all).
     pub fn program_small_on_gpu(
         &mut self,
         w: usize,
@@ -129,6 +123,7 @@ impl Gpu {
         let Some((i, sampling)) = self.mapped.take() else {
             return false;
         };
+        let t0 = std::time::Instant::now();
         let (w, h) = self.size;
         let (ys, cs) = Gpu::strides(w);
         let cw = Frame::chroma_width(w);
@@ -159,7 +154,16 @@ impl Gpu {
         }
         rb.buffer.unmap();
         rb.ready.store(false, Ordering::Release);
+        self.late_read
+            .set(self.late_read.get() + t0.elapsed().as_secs_f64() * 1000.0);
         ok
+    }
+
+    /// The time (ms) [`read_into`](Self::read_into) took since the last look, then 0: a
+    /// read after the frame's [`timing`](Self::timing) was taken, for the frame clock to
+    /// add to its `read`.
+    pub fn take_late_read(&self) -> f64 {
+        self.late_read.take()
     }
 
     /// A frame left for [`read_into`](Self::read_into) and not taken: unmapped (its turn

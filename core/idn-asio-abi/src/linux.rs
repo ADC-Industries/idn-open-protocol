@@ -16,7 +16,7 @@ use idn_common::sync::LockOk as _;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -57,19 +57,19 @@ pub fn drivers_in(dir: &Path) -> Vec<DriverEntry> {
         if !sub.is_dir() {
             continue;
         }
-        let Some(library) = line(&sub.join("driver")) else {
+        let Some(library) = library_line(&sub.join("driver")) else {
             continue;
         };
         // A full path, as cwASIO lists it (a bare name would be looked for on the library
         // search path).
-        if !library.starts_with('/') {
+        if !library.as_os_str().as_bytes().starts_with(b"/") {
             continue;
         }
         let description = line(&sub.join("description")).unwrap_or_else(|| name.clone());
         out.push(DriverEntry {
             id: DriverId::Library {
                 name: name.clone(),
-                path: PathBuf::from(library),
+                path: library,
             },
             name,
             description,
@@ -82,16 +82,30 @@ pub fn drivers_in(dir: &Path) -> Vec<DriverEntry> {
 /// A list file's text as cwASIO reads it: at most 1023 bytes, cut at the first newline (a
 /// Windows line end or a trailing NUL cut too). None: missing, unreadable or empty.
 fn line(path: &Path) -> Option<String> {
+    line_bytes(path).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// The `driver` file's line as a path, its bytes as they are: a path that isn't UTF-8
+/// still names the library (made text, it named nothing, and registering again was
+/// refused as another library's; bug run 2026-12).
+fn library_line(path: &Path) -> Option<PathBuf> {
+    line_bytes(path).map(|b| PathBuf::from(std::ffi::OsString::from_vec(b)))
+}
+
+/// [`line`]'s bytes.
+fn line_bytes(path: &Path) -> Option<Vec<u8>> {
     let mut buf = Vec::with_capacity(1024);
     std::fs::File::open(path)
         .ok()?
         .take(1023)
         .read_to_end(&mut buf)
         .ok()?;
-    let end = buf.iter().position(|b| *b == b'\n').unwrap_or(buf.len());
-    let s = String::from_utf8_lossy(&buf[..end]);
-    let s = s.trim_end_matches(['\r', '\0']);
-    (!s.is_empty()).then(|| s.to_owned())
+    let mut end = buf.iter().position(|b| *b == b'\n').unwrap_or(buf.len());
+    while end > 0 && matches!(buf[end - 1], b'\r' | b'\0') {
+        end -= 1;
+    }
+    buf.truncate(end);
+    (!buf.is_empty()).then_some(buf)
 }
 
 /// Driver `name` listed in `dir` (cwASIO's `registerDriver`): its folder (mode 0775) and
@@ -121,8 +135,8 @@ pub fn register(
     }
     let sub = dir.join(name);
     let file = sub.join("driver");
-    if let Some(have) = line(&file)
-        && !same_library(Path::new(&have), library)
+    if let Some(have) = library_line(&file)
+        && !same_library(&have, library)
     {
         return Err(io::Error::from_raw_os_error(libc::EEXIST));
     }
@@ -168,10 +182,10 @@ pub fn register(
 pub fn unregister(dir: &Path, name: &str, library: &Path) -> io::Result<()> {
     check_name(name)?;
     let sub = dir.join(name);
-    let Some(have) = line(&sub.join("driver")) else {
+    let Some(have) = library_line(&sub.join("driver")) else {
         return Err(io::Error::from_raw_os_error(libc::ENODEV));
     };
-    if !same_library(Path::new(&have), library) {
+    if !same_library(&have, library) {
         return Err(io::Error::from_raw_os_error(libc::EACCES));
     }
     std::fs::remove_file(sub.join("driver"))?;
@@ -476,6 +490,28 @@ mod tests {
         assert!(!d.join("IDN").exists());
         assert!(drivers_in(&d).is_empty());
         assert_eq!(errno(unregister(&d, "IDN", lib)), Some(libc::ENODEV));
+    }
+
+    /// A library path that isn't UTF-8 is listed as it is, and registering it again is
+    /// fine (bug run 2026-12).
+    #[test]
+    fn a_path_that_isnt_utf8_is_kept_as_it_is() {
+        use std::ffi::OsStr;
+        let d = idn_common::testing::TempDir::new("cwasio-bytes");
+        let lib = Path::new(OsStr::from_bytes(b"/opt/caf\xe9/libidn_asio.so"));
+        register(&d, "IDN", lib, None).unwrap();
+        let all = drivers_in(&d);
+        assert_eq!(all.len(), 1);
+        assert_eq!(
+            all[0].id,
+            DriverId::Library {
+                name: "IDN".into(),
+                path: lib.into()
+            }
+        );
+        register(&d, "IDN", lib, None).unwrap();
+        unregister(&d, "IDN", lib).unwrap();
+        assert!(drivers_in(&d).is_empty());
     }
 
     #[test]

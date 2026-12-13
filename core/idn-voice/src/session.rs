@@ -8,6 +8,7 @@ use crate::model::UserSettings;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use idn_voice_audio::reason;
 use serde_json::{Value, json};
 use std::net::IpAddr;
 use std::time::Duration;
@@ -42,7 +43,7 @@ impl Stall {
     fn why(self) -> &'static str {
         match self {
             Stall::NotReading => "not reading",
-            Stall::Behind => "too far behind",
+            Stall::Behind => reason::bye::BEHIND,
         }
     }
 }
@@ -164,7 +165,7 @@ async fn write_out(
         // reason: a `bye` behind what it hasn't read would never reach it).
         if rx.len() > CONTROL_BEHIND {
             watched(
-                wr.json(&json!({"t": "bye", "why": "too far behind"})),
+                wr.json(&json!({"t": "bye", "why": reason::bye::BEHIND})),
                 rx,
                 Duration::ZERO,
             )
@@ -262,9 +263,17 @@ pub(crate) async fn run(
     let mut link_changes = hub.link_changes();
     link_changes.borrow_and_update();
     // A handset back with its token: its session as it was, its waiting sound sent first.
-    let have = have.map(|h| crate::hub::frames::parse_have(&h));
-    let resumed = match (&tag, resume.as_deref()) {
-        (Some(h), Some(t)) => hub.handset_resume(h, t, tx.clone(), have.as_ref()),
+    // (Making or resuming a session reads the store, a round trip on Postgres: off the
+    // runtime, which carries everyone's sound.)
+    let have = have.map(|h| idn_voice_audio::have::parse::<std::collections::HashMap<_, _>>(&h));
+    let resumed = match (tag.clone(), resume) {
+        (Some(h), Some(t)) => {
+            let (hub, tx) = (hub.clone(), tx.clone());
+            tokio::task::spawn_blocking(move || hub.handset_resume(&h, &t, tx, have.as_ref()))
+                .await
+                .ok()
+                .flatten()
+        }
         _ => None,
     };
     let (sid, frames, generation) = match resumed {
@@ -272,7 +281,13 @@ pub(crate) async fn run(
         None => {
             // (Refused: a handset revoked or enrolled again since its credential was
             // checked, or a guest past the site's limits.)
-            let (sid, frames) = match hub.connect(who, tx.clone()) {
+            let connected = {
+                let (hub, tx) = (hub.clone(), tx.clone());
+                tokio::task::spawn_blocking(move || hub.connect(who, tx))
+                    .await
+                    .unwrap_or_else(|_| Err("the session couldn't be made".into()))
+            };
+            let (sid, frames) = match connected {
                 Ok(c) => c,
                 Err(why) => {
                     let bye = json!({"t": "bye", "why": why});
@@ -282,15 +297,13 @@ pub(crate) async fn run(
                 }
             };
             // A guest into the audit: once a minute an address at most (each connection
-            // wrote a record, without end; wide run 2026-12-03), off the runtime's
-            // threads (the host writes it down).
+            // wrote a record, without end; wide run 2026-12-03). (The hub's host writes
+            // it down on a thread of its own.)
             if let Some(from) = guest_from
                 && hub.guest_audit_due(from)
             {
-                let (host, name) = (hub.host.clone(), name.clone());
-                tokio::task::spawn_blocking(move || {
-                    host.audit(&name, "voice.guest", json!({"address": from.to_string()}));
-                });
+                hub.host
+                    .audit(&name, "voice.guest", json!({"address": from.to_string()}));
             }
             // A handset afresh: an earlier session of it taken over (its channels
             // joined again), its driver's channels joined (§V.13).
@@ -301,7 +314,7 @@ pub(crate) async fn run(
         }
     };
     if let Some(h) = &handset {
-        hub.handset_seen(h);
+        seen(&hub, h);
     }
     if let Some(c) = feed {
         // A feed that can't join or talk (the channel full) ends its connection, so the
@@ -341,16 +354,9 @@ pub(crate) async fn run(
         tokio::spawn(async move {
             // At most `MAX_DATAGRAMS_PER_S` a second go on to the hub; the rest are dropped
             // here, counted, before anything is locked (datagrams have no flow control).
-            let mut window = std::time::Instant::now();
-            let mut in_window = 0u32;
+            let mut rate = PerSecond::new(crate::hub::MAX_DATAGRAMS_PER_S);
             while let Ok(d) = c.read_datagram().await {
-                let now = std::time::Instant::now();
-                if now.duration_since(window) >= std::time::Duration::from_secs(1) {
-                    window = now;
-                    in_window = 0;
-                }
-                in_window = in_window.saturating_add(1);
-                if in_window > crate::hub::MAX_DATAGRAMS_PER_S {
+                if !rate.allow() {
                     hub.datagram_dropped();
                     continue;
                 }
@@ -387,6 +393,9 @@ pub(crate) async fn run(
     };
     tokio::pin!(link_off);
     let mut bye = false;
+    // Sound on the stream, as datagrams: at most `MAX_STREAM_SOUND_PER_S` a second go on
+    // to the hub (each takes its lock); the rest are dropped here, counted.
+    let mut sound_rate = PerSecond::new(crate::hub::MAX_STREAM_SOUND_PER_S);
     loop {
         // (The writer ending, the server closed the session — a revoked handset, one that
         // connected again — or the connection went: this ends too.)
@@ -394,7 +403,7 @@ pub(crate) async fn run(
             m = tokio::time::timeout(idle, rd.recv()) => m,
             _ = &mut writer => break,
             _ = &mut link_off => {
-                let _ = tx.send(Out::Close("QUIC is off on this site".into()));
+                let _ = tx.send(Out::Close(reason::bye::QUIC_OFF.into()));
                 let _ = (&mut writer).await;
                 break;
             }
@@ -429,7 +438,11 @@ pub(crate) async fn run(
                 }
             }
             In::Sound(b) if b.first() == Some(&1) => {
-                hub.media_in_on(sid, Some(generation), &b[1..])
+                if sound_rate.allow() {
+                    hub.media_in_on(sid, Some(generation), &b[1..]);
+                } else {
+                    hub.stream_sound_dropped();
+                }
             }
             In::Close => break,
             _ => {}
@@ -437,7 +450,7 @@ pub(crate) async fn run(
     }
     hub.detach(sid, generation, bye);
     if let Some(h) = &handset {
-        hub.handset_seen(h);
+        seen(&hub, h);
     }
     let dropped = frames.dropped.load(std::sync::atomic::Ordering::Relaxed);
     if dropped > 0 {
@@ -452,10 +465,47 @@ pub(crate) async fn run(
     }
 }
 
+/// Handset `id` seen now, written down off the runtime (a store write: on Postgres, a
+/// round trip).
+fn seen(hub: &std::sync::Arc<crate::hub::Hub>, id: &str) {
+    let (hub, id) = (hub.clone(), id.to_owned());
+    tokio::task::spawn_blocking(move || hub.handset_seen(&id));
+}
+
+/// At most `limit` events in each second: a client's sound packets, counted before
+/// anything is locked.
+struct PerSecond {
+    limit: u32,
+    window: std::time::Instant,
+    n: u32,
+}
+
+impl PerSecond {
+    fn new(limit: u32) -> PerSecond {
+        PerSecond {
+            limit,
+            window: std::time::Instant::now(),
+            n: 0,
+        }
+    }
+
+    /// Whether one more is taken now.
+    fn allow(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        if now.duration_since(self.window) >= Duration::from_secs(1) {
+            self.window = now;
+            self.n = 0;
+        }
+        self.n = self.n.saturating_add(1);
+        self.n <= self.limit
+    }
+}
+
 /// The target a command names: `channel`, `user`, `all` or `call`.
 fn target(v: &Value) -> Option<Target> {
     if let Some(c) = v["channel"].as_u64() {
-        return Some(Target::Channel(c as u32));
+        // Past 32 bits no channel, not another one cut down (bug run 2026-12).
+        return u32::try_from(c).ok().map(Target::Channel);
     }
     if let Some(u) = v["user"].as_str() {
         return Some(Target::User(u.to_owned()));
@@ -470,6 +520,14 @@ pub(crate) fn err(what: &str, e: impl ToString) -> Value {
     json!({"t": "error", "what": what, "error": e.to_string()})
 }
 
+/// A `join` refused: the error names its channel, so a client that sent several joins
+/// knows which (§V.8).
+fn join_err(channel: u32, e: impl ToString) -> Value {
+    let mut v = err("join", e);
+    v["channel"] = json!(channel);
+    v
+}
+
 /// `client`: the client's own address (what a channel password's tries count against).
 async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<Value> {
     let hub = &voice.hub;
@@ -477,13 +535,14 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
     match t {
         "ping" => Some(json!({"t": "pong"})),
         "join" => {
-            let c = v["channel"].as_u64()? as u32;
+            // (Past 32 bits no channel, as for a talk: not another one cut down.)
+            let c = u32::try_from(v["channel"].as_u64()?).ok()?;
             let password = v["password"].as_str().map(str::to_owned);
             // A password: counted like a login, per client address and per channel
             // (§V.3), checked off the runtime, a few at once (E5-1). Only a wrong
             // password stays counted: a full or missing channel isn't a guess (bug run S).
             if password.is_some() {
-                use idn_open_protocol::web::LoginRefused;
+                use idn_web::LoginRefused;
                 let mut other: Option<String> = None;
                 let h = hub.clone();
                 let r = voice
@@ -510,17 +569,17 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
                     .await;
                 return match r {
                     Ok(()) => None,
-                    Err(LoginRefused::Wrong) => Some(err("join", "wrong password")),
-                    Err(LoginRefused::TooMany) => Some(err(
-                        "join",
+                    Err(LoginRefused::Wrong) => Some(join_err(c, "wrong password")),
+                    Err(LoginRefused::TooMany) => Some(join_err(
+                        c,
                         other.unwrap_or_else(|| "too many tries; wait a minute".into()),
                     )),
                 };
             }
-            hub.join(sid, c, None).err().map(|e| err("join", e))
+            hub.join(sid, c, None).err().map(|e| join_err(c, e))
         }
         "leave" => {
-            hub.leave(sid, v["channel"].as_u64()? as u32);
+            hub.leave(sid, u32::try_from(v["channel"].as_u64()?).ok()?);
             None
         }
         "talk" => {
@@ -556,9 +615,16 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             hub.hangup(sid, v["call"].as_u64()?);
             None
         }
+        // (The store, the site's users: off the runtime's threads.)
         "message" => {
             let to = target(v)?;
-            hub.message(sid, &to, v["text"].as_str().unwrap_or_default())
+            let (h, text) = (
+                hub.clone(),
+                v["text"].as_str().unwrap_or_default().to_owned(),
+            );
+            tokio::task::spawn_blocking(move || h.message(sid, &to, &text))
+                .await
+                .unwrap_or_else(|_| Err("the message couldn't be sent".into()))
                 .err()
                 .map(|e| err("message", e))
         }
@@ -595,9 +661,14 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
                 .err()
                 .map(|e| err("replay", e))
         }
+        // (A store write, the site's users: off the runtime's threads, as the store's reads.)
         "settings" => {
             let s: UserSettings = serde_json::from_value(v["settings"].clone()).ok()?;
-            Some(match hub.set_user_settings(sid, s.clone()) {
+            let (h, put) = (hub.clone(), s.clone());
+            let done = tokio::task::spawn_blocking(move || h.set_user_settings(sid, put))
+                .await
+                .unwrap_or_else(|_| Err("the settings couldn't be kept".into()));
+            Some(match done {
                 Ok(()) => json!({"t": "settings", "settings": s}),
                 Err(e) => err("settings", e),
             })
@@ -608,7 +679,13 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             if !hub.who(sid).is_some_and(|w| w.user) {
                 return Some(err("users", "sign in to see the site's people"));
             }
-            let mut names: Vec<String> = hub.host.users().into_iter().map(|u| u.name).collect();
+            let host = hub.host.clone();
+            let mut names: Vec<String> = tokio::task::spawn_blocking(move || host.users())
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|u| u.name)
+                .collect();
             names.sort();
             Some(json!({"t": "users", "all": names}))
         }
@@ -630,5 +707,30 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
                 .map(|e| err("sos_ack", e))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PerSecond;
+
+    /// A channel number past 32 bits is no target, not the channel it wraps onto.
+    #[test]
+    fn a_channel_past_32_bits_is_no_target() {
+        use super::{Target, target};
+        use serde_json::json;
+        assert_eq!(target(&json!({"channel": 5})), Some(Target::Channel(5)));
+        assert_eq!(target(&json!({"channel": (1u64 << 32) + 5})), None);
+        assert_eq!(target(&json!({"all": true})), Some(Target::All));
+    }
+
+    #[test]
+    fn per_second_takes_the_limit_and_drops_the_rest() {
+        let mut r = PerSecond::new(3);
+        let taken = (0..10).filter(|_| r.allow()).count();
+        assert_eq!(taken, 3);
+        // A new second takes as many again.
+        r.window -= std::time::Duration::from_secs(1);
+        assert!(r.allow());
     }
 }

@@ -16,6 +16,11 @@ pub const MAX_ITEMS: usize = 16;
 pub const MAX_FADE: f32 = 10.0;
 /// Scenes inside scenes, at most this deep.
 pub const MAX_DEPTH: usize = 4;
+/// A layer's rect (x, y, width, height, fractions of the canvas) is kept within these, as
+/// a title layer's is: a layer at most twice the canvas, not one whose picture can't be
+/// made (bug run 2026-12).
+pub const RECT_MIN: f32 = -1.0;
+pub const RECT_MAX: f32 = 2.0;
 
 /// How an item combines with what is beneath it (on luma; chroma mixes normally).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,7 +233,12 @@ impl Item {
                 .map_or(d.fade, |x| (x as f32).clamp(0.0, MAX_FADE)),
             global,
             source,
-            rect: (rect.0, rect.1, rect.2.max(0.0), rect.3.max(0.0)),
+            rect: (
+                rect.0.clamp(RECT_MIN, RECT_MAX),
+                rect.1.clamp(RECT_MIN, RECT_MAX),
+                rect.2.clamp(0.0, RECT_MAX),
+                rect.3.clamp(0.0, RECT_MAX),
+            ),
             crop,
             rotation: v["rotation"]
                 .as_f64()
@@ -345,11 +355,18 @@ pub fn apply_global(layer: &mut Item, def: &Item) {
 /// Checks that no scene in `defs` (scene id → items) contains itself, directly or through
 /// others, and that none nests more than [`MAX_DEPTH`] deep.
 pub fn check_nesting(defs: &std::collections::BTreeMap<u32, Vec<Item>>) -> Result<(), String> {
+    // Each scene's depth worked out once (`done`): walked again for every layer showing
+    // it, layers of the same scenes joined 8 deep took minutes under the scenes' lock (bug
+    // run 2026-12). A scene done holds no loop, so a path reaching it again makes none.
     fn depth(
         id: u32,
         defs: &std::collections::BTreeMap<u32, Vec<Item>>,
         path: &mut Vec<u32>,
+        done: &mut std::collections::BTreeMap<u32, usize>,
     ) -> Result<usize, String> {
+        if let Some(&d) = done.get(&id) {
+            return Ok(d);
+        }
         if path.contains(&id) {
             return Err(format!("scene {id} would contain itself"));
         }
@@ -359,14 +376,16 @@ pub fn check_nesting(defs: &std::collections::BTreeMap<u32, Vec<Item>>) -> Resul
             if let ItemSource::Input(src) = it.source
                 && defs.contains_key(&src)
             {
-                d = d.max(1 + depth(src, defs, path)?);
+                d = d.max(1 + depth(src, defs, path, done)?);
             }
         }
         path.pop();
+        done.insert(id, d);
         Ok(d)
     }
+    let mut done = std::collections::BTreeMap::new();
     for &id in defs.keys() {
-        if depth(id, defs, &mut Vec::new())? > MAX_DEPTH {
+        if depth(id, defs, &mut Vec::new(), &mut done)? > MAX_DEPTH {
             return Err(format!("scenes nest at most {MAX_DEPTH} deep"));
         }
     }
@@ -379,26 +398,31 @@ pub fn members(
     defs: &std::collections::BTreeMap<u32, Vec<Item>>,
     out: &mut std::collections::BTreeSet<u32>,
 ) {
+    // `seen`: each scene walked, at the least depth it was walked at. A scene shown by
+    // several layers is walked once (it was walked once a layer: fanout^depth; bug run
+    // 2026-12), again only when reached less deep (it may then reach further).
     fn walk(
         id: u32,
         defs: &std::collections::BTreeMap<u32, Vec<Item>>,
         out: &mut std::collections::BTreeSet<u32>,
         depth: usize,
+        seen: &mut std::collections::BTreeMap<u32, usize>,
     ) {
         if depth > MAX_DEPTH {
             return;
         }
         for it in defs.get(&id).into_iter().flatten().filter(|i| i.visible) {
             if let ItemSource::Input(src) = it.source {
-                if defs.contains_key(&src) {
-                    walk(src, defs, out, depth + 1);
-                } else {
+                if !defs.contains_key(&src) {
                     out.insert(src);
+                } else if seen.get(&src).is_none_or(|&d| depth + 1 < d) {
+                    seen.insert(src, depth + 1);
+                    walk(src, defs, out, depth + 1, seen);
                 }
             }
         }
     }
-    walk(id, defs, out, 0);
+    walk(id, defs, out, 0, &mut std::collections::BTreeMap::new());
 }
 
 /// The inputs a scene holds, shown or hidden, through the scenes inside it too (with the
@@ -431,9 +455,10 @@ pub fn holds(
 }
 
 /// The one input a scene passes through as it is (§S.12): a single visible layer over the
-/// whole canvas, upright, uncropped, opaque, in the normal blend, no border, showing an
-/// input (not a colour). The scene is then that input's own picture, fitted where it shows
-/// as an input's is (its shape kept), not one drawn from it.
+/// whole canvas, upright, uncropped, opaque, in the normal blend, no border, square
+/// corners, keyed by the input's alpha (not `key: none`), showing an input (not a colour).
+/// The scene is then that input's own picture, fitted where it shows as an input's is (its
+/// shape kept), not one drawn from it.
 pub fn pass_through(items: &[Item]) -> Option<u32> {
     let mut shown = items.iter().filter(|i| i.visible && i.opacity > 0.0);
     let it = shown.next()?;
@@ -447,6 +472,9 @@ pub fn pass_through(items: &[Item]) -> Option<u32> {
                 && it.opacity >= 1.0
                 && it.blend == Blend::Normal
                 && it.border == 0
+                // (Rounded corners and `key: none` are drawn: bug run 2026-12.)
+                && it.radius <= 0.0
+                && it.keyed
                 && it.rotation.rem_euclid(360.0) == 0.0 =>
         {
             Some(src)
@@ -726,6 +754,24 @@ fn draw(
         if wi == 0 || hi == 0 || xi >= c.width || yi >= c.height {
             return;
         }
+        // Only the part on the canvas is scaled (the crop cut to match, the same taps): a
+        // layer far past the right or bottom edge must not ask for a picture that can't
+        // be made (bug run 2026-12).
+        let (vw, vh) = (wi.min(c.width - xi), hi.min(c.height - yi));
+        let part = |a: f64, b: f64, v: usize, n: usize| {
+            if v == n {
+                b
+            } else {
+                a + (b - a) * (v as f64 / n as f64)
+            }
+        };
+        let crop64 = (
+            crop64.0,
+            crop64.1,
+            part(crop64.0, crop64.2, vw, wi),
+            part(crop64.1, crop64.3, vh, hi),
+        );
+        let (wi, hi) = (vw, vh);
         let whole = crop64 == (0.0, 0.0, 1.0, 1.0);
         let own;
         // (Its alpha ignored: the scaled copy without it.)
@@ -802,10 +848,8 @@ fn draw(
     let rounded = |px: f64, py: f64| corner(px, py, cx, cy, cos, sin, iw, ih, radius);
     let bands = crate::par::threads();
     let rows_per = h.div_ceil(bands).max(1);
-    let Frame {
-        y: cy_, cb, cr, a, ..
-    } = c;
-    let ca = a.as_mut().expect("a canvas has alpha");
+    let ([cy_, cb, cr], a) = c.planes_alpha_mut();
+    let ca = a.expect("a canvas has alpha");
     crate::par::scope(|s| {
         // Luma and the canvas alpha, together.
         for (k, (yb, ab)) in cy_
@@ -830,7 +874,7 @@ fn draw(
                         if kw == 0 {
                             continue;
                         }
-                        let v = bilinear(&src.y, sw, sh, fx, fy);
+                        let v = bilinear(src.y(), sw, sh, fx, fy);
                         yl[i] = lerp(yl[i], blend_y(yl[i], v, blend), kw);
                         al[i] = (al[i] as u32 + (((255 - al[i] as u32) * kw + 128) >> 8)) as u8;
                     }
@@ -840,7 +884,7 @@ fn draw(
         // Each chroma plane: a sample covers two pixels, its centre between them. A 4:2:0
         // canvas's sample is made for each of the two rows it serves, then averaged.
         let crows_per = cs.chroma_height(h).div_ceil(bands).max(1);
-        for (plane, sp) in [(cb, &src.cb), (cr, &src.cr)] {
+        for (plane, sp) in [(cb, src.cb()), (cr, src.cr())] {
             if cw == 0 {
                 break;
             }
@@ -896,7 +940,7 @@ mod tests {
 
     fn at(f: &Frame, x: usize, y: usize) -> (u8, u8) {
         (
-            f.y[y * f.width + x],
+            f.y()[y * f.width + x],
             f.a.as_ref().map_or(255, |a| a[y * f.width + x]),
         )
     }
@@ -912,7 +956,7 @@ mod tests {
     #[test]
     fn an_empty_scene_is_transparent_black() {
         let f = render(W, H, &[], &|_| None);
-        assert!(f.y.iter().all(|&v| v == 16));
+        assert!(f.y().iter().all(|&v| v == 16));
         assert!(f.a.as_ref().unwrap().iter().all(|&a| a == 0));
     }
 
@@ -986,9 +1030,10 @@ mod tests {
     fn an_input_picture_cropped_and_placed() {
         // Left half white, right half black; the right half cropped in, top left quarter.
         let mut p = Frame::solid(40, 20, Ycc::BLACK);
+        let py = p.y_mut();
         for r in 0..20 {
             for x in 0..20 {
-                p.y[r * 40 + x] = 235;
+                py[r * 40 + x] = 235;
             }
         }
         let p = Arc::new(p);
@@ -1089,6 +1134,53 @@ mod tests {
         assert!(check_nesting(&chain).unwrap_err().contains("deep"));
     }
 
+    /// A scene shown by many layers is walked once for its members, and again where it is
+    /// reached less deep than before (what it reaches then is still found).
+    #[test]
+    fn members_walk_a_shared_scene_once() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let on = |id| item(ItemSource::Input(id), (0.0, 0.0, 1.0, 1.0));
+        // Each scene: 15 layers of the next, and camera i - 39.
+        let defs: BTreeMap<u32, Vec<Item>> = (40..46)
+            .map(|i| {
+                let mut v = vec![on(i + 1); 15];
+                v.push(on(i - 39));
+                (i, v)
+            })
+            .collect();
+        let mut m = BTreeSet::new();
+        members(40, &defs, &mut m);
+        // Five scenes deep at most, as before.
+        assert_eq!(m, BTreeSet::from([1, 2, 3, 4, 5]));
+        // 55 is past the depth by way of 51, within it by way of 53.
+        let defs = BTreeMap::from([
+            (50, vec![on(51), on(53)]),
+            (51, vec![on(52)]),
+            (52, vec![on(53)]),
+            (53, vec![on(54)]),
+            (54, vec![on(55)]),
+            (55, vec![on(7)]),
+        ]);
+        let mut m = BTreeSet::new();
+        members(50, &defs, &mut m);
+        assert_eq!(m, BTreeSet::from([7]));
+    }
+
+    /// Scenes whose every layer shows the next, eight deep, are refused at once: each
+    /// scene's depth is worked out once (bug run 2026-12: 16^7 walks, minutes under the
+    /// scenes' lock).
+    #[test]
+    fn a_wide_deep_nesting_is_refused_at_once() {
+        use std::collections::BTreeMap;
+        let on = |id| item(ItemSource::Input(id), (0.0, 0.0, 1.0, 1.0));
+        let defs: BTreeMap<u32, Vec<Item>> = (30..38)
+            .map(|i| (i, if i < 37 { vec![on(i + 1); 16] } else { vec![] }))
+            .collect();
+        let t = std::time::Instant::now();
+        assert!(check_nesting(&defs).unwrap_err().contains("deep"));
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    }
+
     #[test]
     fn json_round_trips_and_rejects_nonsense() {
         let v = json!([{"source": 3, "rect": [0.1, 0.2, 0.3, 0.4], "rotation": 15,
@@ -1110,6 +1202,35 @@ mod tests {
         assert!(items_from_json(&json!([{"source": 1, "key": "luma"}])).is_err());
         assert!(items_from_json(&json!(vec![json!({"source": 1}); 17])).is_err());
         assert!(items_from_json(&json!(vec![json!({"source": 1}); 16])).is_ok());
+    }
+
+    /// A rect from the API (a saved scene, an import) is kept to −1–2, as a title layer's:
+    /// one a thousand canvases wide made the CPU renderer ask for terabytes.
+    #[test]
+    fn a_huge_rect_from_json_is_bounded() {
+        let it = Item::from_json(&json!({"source": 1, "rect": [-1e9, 5, 1000, 1e30]})).unwrap();
+        assert_eq!(it.rect, (RECT_MIN, RECT_MAX, RECT_MAX, RECT_MAX));
+        let it = Item::from_json(&json!({"source": 1, "rect": [0.5, -0.5, -3, 1.5]})).unwrap();
+        assert_eq!(it.rect, (0.5, -0.5, 0.0, 1.5));
+    }
+
+    /// The fast way scales only the part on the canvas: a layer a million canvases big
+    /// (past the JSON's bounds) covers it rather than aborting on its allocation, and a
+    /// picture past the right and bottom shows as the whole one scaled would.
+    #[test]
+    fn a_layer_far_past_the_edges_scales_only_what_shows() {
+        let huge = item(ItemSource::Colour(Ycc::WHITE), (0.0, 0.0, 1e6, 1e6));
+        let f = render(W, H, &[huge], &|_| None);
+        assert_eq!(at(&f, 0, 0), (235, 255));
+        assert_eq!(at(&f, W - 1, H - 1), (235, 255));
+        let p = Arc::new(crate::frame::varied(40, 20, 5, false));
+        let it = item(ItemSource::Input(1), (0.5, 0.5, 1.0, 1.0));
+        let f = render(W, H, &[it], &|_| Some(p.clone()));
+        let whole = p.scaled((0.0, 0.0, 1.0, 1.0), W, H);
+        for (x, y) in [(32, 18), (40, 20), (W - 1, H - 1)] {
+            assert_eq!(f.y()[y * W + x], whole.y()[(y - 18) * W + (x - 32)], "({x}, {y})");
+        }
+        assert_eq!(at(&f, 31, 17).1, 0, "nothing above or left of it");
     }
 
     #[test]
@@ -1168,6 +1289,17 @@ mod tests {
         assert_eq!(pass_through(&[half]), None);
         let colour = item(ItemSource::Colour(Ycc::WHITE), (0.0, 0.0, 1.0, 1.0));
         assert_eq!(pass_through(&[colour]), None);
+        // Rounded corners and `key: none` are drawn, not passed through.
+        let rounded = Item {
+            radius: 0.2,
+            ..full.clone()
+        };
+        assert_eq!(pass_through(&[rounded]), None);
+        let unkeyed = Item {
+            keyed: false,
+            ..full.clone()
+        };
+        assert_eq!(pass_through(&[unkeyed]), None);
     }
 
     /// §S.2a: a scene drawn on a 4:2:0 canvas is the 4:2:2 one averaged down: a picture,
@@ -1215,12 +1347,12 @@ mod tests {
         // All of them: luma and alpha exact, the chroma within a level.
         let got = render_as(W, H, &items, &pic, Sampling::S420);
         let want = render(W, H, &items, &pic).into_420();
-        assert_eq!((got.y == want.y, got.a == want.a), (true, true));
+        assert_eq!((got.y() == want.y(), got.a == want.a), (true, true));
         let d: Vec<u8> = got
-            .cb
+            .cb()
             .iter()
-            .chain(&got.cr)
-            .zip(want.cb.iter().chain(&want.cr))
+            .chain(got.cr())
+            .zip(want.cb().iter().chain(want.cr()))
             .map(|(g, w)| g.abs_diff(*w))
             .collect();
         // At most a quarter of the widest chroma step (224 levels) where coverage goes

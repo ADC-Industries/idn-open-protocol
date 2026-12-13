@@ -243,7 +243,7 @@ pub fn answer(dev: &mut Device, req: &[u8]) -> Answer {
         op::TX_AVAILABILITY => done(REFUSED, &[]),
         // The newer channel and flow pages (D6 §7.6): "not available", so a controller
         // falls back to the legacy forms. netaudio asks 0x2400 / 0x3400 on 0x2809 before
-        // every channel rename and gives up without a reply (§3.12a, lab 528(d)).
+        // every channel rename and gives up without a reply (§3.12a, a lab check).
         o if matches!(o >> 8, 0x24 | 0x26 | 0x34 | 0x36) => done(REFUSED, &[]),
         _ => Answer::default(),
     }

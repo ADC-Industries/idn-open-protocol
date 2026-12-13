@@ -19,26 +19,6 @@ struct P { yoff: u32, yrow: u32, sw: u32, sh: u32, cboff: u32, croff: u32, crow:
 @group(0) @binding(0) var<storage, read> src: array<u32>;
 @group(0) @binding(1) var<uniform> p: P;
 
-fn at(off: u32, row: u32, x: u32, y: u32) -> f32 {
-    let i = off + y * row + x;
-    return f32((src[i >> 2u] >> ((i & 3u) * 8u)) & 255u);
-}
-
-// Bilinear at (fx, fy) in a plane of w × h.
-fn sample(off: u32, row: u32, w: u32, h: u32, fx: f32, fy: f32) -> f32 {
-    let x = clamp(fx, 0.0, f32(w - 1u));
-    let y = clamp(fy, 0.0, f32(h - 1u));
-    let x0 = u32(floor(x));
-    let y0 = u32(floor(y));
-    let x1 = min(x0 + 1u, w - 1u);
-    let y1 = min(y0 + 1u, h - 1u);
-    let ax = x - f32(x0);
-    let ay = y - f32(y0);
-    let top = mix(at(off, row, x0, y0), at(off, row, x1, y0), ax);
-    let bot = mix(at(off, row, x0, y1), at(off, row, x1, y1), ax);
-    return mix(top, bot, ay) / 255.0;
-}
-
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let x = f32((i << 1u) & 2u);
@@ -50,7 +30,7 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 fn fs_y(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let fx = pos.x * f32(p.sw) / f32(p.dw) - 0.5;
     let fy = pos.y * f32(p.sh) / f32(p.dh) - 0.5;
-    return vec4<f32>(sample(p.yoff, p.yrow, p.sw, p.sh, fx, fy), 0.0, 0.0, 1.0);
+    return vec4<f32>(sample(p.yoff, p.yrow, p.sw, p.sh, fx, fy) / 255.0, 0.0, 0.0, 1.0);
 }
 
 @fragment
@@ -60,8 +40,8 @@ fn fs_c(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let fx = pos.x * f32(p.scw) / cw - 0.5;
     let fy = pos.y * f32(p.sch) / ch - 0.5;
     return vec4<f32>(
-        sample(p.cboff, p.crow, p.scw, p.sch, fx, fy),
-        sample(p.croff, p.crow, p.scw, p.sch, fx, fy),
+        sample(p.cboff, p.crow, p.scw, p.sch, fx, fy) / 255.0,
+        sample(p.croff, p.crow, p.scw, p.sch, fx, fy) / 255.0,
         0.0,
         1.0,
     );
@@ -107,7 +87,7 @@ impl VaWriter {
         let d = &hand.device;
         let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("into the encoder"),
-            source: wgpu::ShaderSource::Wgsl(DRAW_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(super::shader(DRAW_WGSL).into()),
         });
         let entry = |binding, ty, visibility| wgpu::BindGroupLayoutEntry {
             binding,
@@ -198,9 +178,8 @@ impl VaWriter {
         (dw, dh): (usize, usize),
     ) -> io::Result<()> {
         let (dw, dh) = (dw as u32, dh as u32);
-        let [y, cb, cr] = &pic.planes[..] else {
-            return Err(err("a picture without three planes"));
-        };
+        let mut words = super::sample_params(pic, (dw, dh))?.to_vec();
+        words.push(0);
         // SAFETY: FFmpeg calls on a live surface; the DRM mapping lives until the GPU's
         // work on it is waited for.
         unsafe {
@@ -255,21 +234,7 @@ impl VaWriter {
                 }
                 self.cache.insert(surface, (ty, tc));
             }
-            let words = [
-                y.offset as u32,
-                y.row_bytes,
-                y.width,
-                y.height,
-                cb.offset as u32,
-                cr.offset as u32,
-                cb.row_bytes,
-                cb.width,
-                cb.height,
-                dw,
-                dh,
-                0,
-            ];
-            let bytes: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let bytes = super::param_bytes(&words);
             self.hand.queue.write_buffer(&self.params, 0, &bytes);
             let group = self
                 .hand
@@ -313,13 +278,7 @@ impl VaWriter {
                 pass.draw(0..3, 0..1);
             }
             let sub = self.hand.queue.submit([enc.finish()]);
-            self.hand
-                .device
-                .poll(wgpu::PollType::Wait {
-                    submission_index: Some(sub),
-                    timeout: Some(std::time::Duration::from_secs(2)),
-                })
-                .map_err(err)?;
+            super::wait(&self.hand, sub)?;
             drop(m);
         }
         Ok(())

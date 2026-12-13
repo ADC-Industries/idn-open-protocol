@@ -14,7 +14,8 @@ pub struct MediaFrame {
     pub planes: Arc<Vec<Plane>>,
     pub frame_rate: (u32, u32),
     /// Planar float audio for this frame (may be empty).
-    pub audio: Vec<Vec<f32>>,
+    /// Shared: a block handed on (a tap, a receiver's queue) costs no copy.
+    pub audio: Vec<crate::samples::Samples>,
     pub sample_rate: u32,
     pub timecode: i64,
     pub timestamp: i64,
@@ -151,9 +152,13 @@ pub struct SenderStatus {
     pub sent: (u64, u64, u64, u64),
     /// Metadata messages and bytes sent since the sender started.
     pub metadata_sent: (u64, u64),
-    /// Each receiver: name, current encode quality, frames skipped and audio messages
-    /// dropped for it.
+    /// Each receiver: name, current encode quality (its own: rate control and `adapt/1`),
+    /// frames skipped and audio messages dropped for it.
     pub per_receiver: Vec<(String, u8, u64, u64)>,
+    /// For each receiver in [`per_receiver`](Self::per_receiver), in the same order: the
+    /// quality the multicast stream it takes is encoded at (§6.4), which is what it gets;
+    /// `None` when it isn't on the multicast stream.
+    pub per_receiver_group_q: Vec<Option<u8>>,
     /// Receivers on this machine taking the pictures from the ring (§E.26).
     pub machine_readers: usize,
     /// Of those, the ones taking them GPU to GPU (§E.27).

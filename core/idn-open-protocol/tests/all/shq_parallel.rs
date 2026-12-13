@@ -1,5 +1,7 @@
-//! The threaded decode paths must give exactly the serial result. Kept in its own test
-//! binary because `force_workers` is process-wide.
+//! The threaded decode paths must give exactly the serial result. `force_workers` is
+//! process-wide and this file is linked into the one test program with the others
+//! (`main.rs`): nextest runs it in a process of its own; under plain `cargo test` another
+//! test's decodes take the forced count too while it runs.
 
 use idn_open_protocol::shq::{Limits, VideoParams, decode_with_ac_mask, force_workers};
 use serde_json::Value;

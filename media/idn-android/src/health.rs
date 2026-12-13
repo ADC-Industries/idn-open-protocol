@@ -1,6 +1,6 @@
 //! The device's health as the site sees a machine's (idn-node.md §N.47.1): CPU, memory,
-//! uptime and the temperatures Android's thermal zones give, named as the Node names its
-//! own (`health/...`, idn-node's `link/health.rs`; the test below holds them to it).
+//! uptime and the temperatures Android's thermal zones give, named from the one list in
+//! `idn_open_protocol::node::report::health` that the Node uses too.
 
 use serde_json::{Value, json};
 use std::path::Path;
@@ -8,30 +8,9 @@ use std::path::Path;
 /// One reading: its name and value.
 pub type Reading = (String, Value);
 
-/// The CPU in use over the interval, in percent (the Node's name).
-pub const CPU_PERCENT: &str = "health/cpu/percent";
-/// Memory available, in bytes (the Node's name).
-pub const MEMORY_AVAILABLE: &str = "health/memory/available_bytes";
-/// Memory in all, in bytes (the Node's name).
-pub const MEMORY_TOTAL: &str = "health/memory/total_bytes";
-/// Seconds since the device started (the Node's name).
-pub const UPTIME: &str = "health/uptime_s";
-
-/// A temperature's name, as the Node names its sensors': `health/temperature/<label>_c`,
-/// the label lower case with anything but letters and digits as `_`.
-pub fn temperature_name(label: &str) -> String {
-    let label: String = label
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("health/temperature/{label}_c")
-}
+pub use idn_open_protocol::node::report::health::{
+    CPU_PERCENT, MEMORY_AVAILABLE, MEMORY_TOTAL, UPTIME, temperature as temperature_name,
+};
 
 /// The readings now. `cpu` holds the last `/proc/stat` totals between calls (for the
 /// percentage over the interval).

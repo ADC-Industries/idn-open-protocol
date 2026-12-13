@@ -10,9 +10,9 @@
 
 use crate::users::{Role, Users};
 use axum::http::HeaderMap;
-use idn_open_protocol::trust::Authority;
-use idn_open_protocol::web::{Logins, TrustedProxies};
+use idn_authority::Authority;
 use idn_voice::{Host, LoginRefused, User, Voice, VoiceConfig};
+use idn_web::{Logins, TrustedProxies};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
@@ -128,7 +128,7 @@ impl Host for SiteHost {
         if let Some((role, name)) = self.caller(h) {
             // A person's access token signs in only as one for Voice ([`Host::site_token`],
             // re-checked while the session lasts), never as one for the API.
-            let person_token = idn_open_protocol::web::bearer(h)
+            let person_token = idn_web::bearer(h)
                 .is_some_and(|t| t.starts_with(idn_open_protocol::trust::token::PREFIX))
                 && !name.starts_with("key:");
             if person_token {
@@ -138,7 +138,7 @@ impl Host for SiteHost {
         }
         // The Site Manager API's session.
         let state = self.0.sessions.as_ref()?.upgrade()?;
-        let id = idn_open_protocol::web::cookie(h, "idn_site")?;
+        let id = idn_web::cookie(h, idn_web::guard::SITE.session())?;
         let name = state.sessions.user(Some(id))?;
         let role = self.0.users.role(&name)?;
         Some(user(&name, role))
@@ -431,22 +431,20 @@ fn start_inner(parts: Parts) -> std::io::Result<Running> {
     // backup carries it), its SHA-256 what handsets pin.
     let https = crate::config::voice_https(parts.api_port)?;
     let tls = match https {
-        Some(_) => {
-            match idn_open_protocol::web::self_signed(&cfg.dir, "IDN Site Manager (Voice)") {
-                Ok((tls, fp)) => {
-                    if let Some(fp) = idn_voice::model::fingerprint_text(&fp) {
-                        cfg.cert_sha256 = Some(fp);
-                    }
-                    Some(tls)
+        Some(_) => match idn_web::self_signed(&cfg.dir, "IDN Site Manager (Voice)") {
+            Ok((tls, fp)) => {
+                if let Some(fp) = idn_voice::model::fingerprint_text(&fp) {
+                    cfg.cert_sha256 = Some(fp);
                 }
-                Err(e) => {
-                    idn_open_protocol::log::log(&format!(
-                        "site manager: Voice HTTPS off (its certificate: {e})"
-                    ));
-                    None
-                }
+                Some(tls)
             }
-        }
+            Err(e) => {
+                idn_open_protocol::log::log(&format!(
+                    "site manager: Voice HTTPS off (its certificate: {e})"
+                ));
+                None
+            }
+        },
         None => None,
     };
     // Voice's tables beside the Site Manager's.
@@ -637,7 +635,7 @@ mod tests {
         use idn_open_protocol::trust::token::Scope;
         let dir = idn_common::testing::TempDir::new("idn-sm-voice-token");
         let a =
-            idn_open_protocol::trust::Authority::open(idn_open_protocol::trust::AuthorityConfig {
+            idn_authority::Authority::open(idn_authority::AuthorityConfig {
                 state_dir: dir.join("authority"),
                 passphrase: Some("voice".into()),
             })
@@ -804,7 +802,7 @@ mod tests {
         let rt = runtime();
         let _g = rt.enter();
         let a =
-            idn_open_protocol::trust::Authority::open(idn_open_protocol::trust::AuthorityConfig {
+            idn_authority::Authority::open(idn_authority::AuthorityConfig {
                 state_dir: dir.join("authority"),
                 passphrase: Some("voice".into()),
             })
@@ -935,7 +933,7 @@ mod tests {
         use idn_open_protocol::trust::token::Scope;
         let dir = idn_common::testing::TempDir::new("idn-sm-voice-token-ok");
         let a =
-            idn_open_protocol::trust::Authority::open(idn_open_protocol::trust::AuthorityConfig {
+            idn_authority::Authority::open(idn_authority::AuthorityConfig {
                 state_dir: dir.join("authority"),
                 passphrase: Some("voice".into()),
             })

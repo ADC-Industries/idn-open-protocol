@@ -241,7 +241,7 @@ impl Engine {
     /// cursor read a full page).
     pub(super) fn run_once(&self, q: &Query, latest: &mut HashMap<String, Json>) -> bool {
         let zone = &self.cfg.zone;
-        let cursor_file = self.dir.join(format!("cursor-{}.json", safe(&q.name)));
+        let cursor_file = self.dir.join(cursor_file(&q.name));
         // One run of a cursor at a time: after a reload the old engine's run may still be
         // going (it stops between runs), and both read the same cursor and sent the same
         // rows (deep bug run 2026-11-09). This one tries again at its next turn.
@@ -288,7 +288,22 @@ impl Engine {
         // (Cut by the query's page or by the most rows taken at all.)
         let full = q.page_rows.is_some_and(|p| rows >= p) || rows >= MAX_ROWS;
         let mut warnings = table.warnings.clone();
-        let mut items = group(objects(&table), &q.group_by, &q.lines);
+        let mut page = objects(&table);
+        // A cursor page cut by the query's own limit may end in the middle of a group: the
+        // group holding the last row waits for the next run, with every row from its
+        // first on, so the cursor stops before all of its rows. (The last group to first
+        // appear was held instead: with groups interleaved the one cut was sent, and the
+        // cursor passed the held one's rows for good; bug run 2026-12.)
+        if q.kind == Kind::Cursor && full && !q.group_by.is_empty() {
+            let cut = page.last().map(|r| key_of(r, &q.group_by));
+            match page.iter().position(|r| Some(key_of(r, &q.group_by)) == cut) {
+                Some(first) if first > 0 => page.truncate(first),
+                _ => warnings.push(format!(
+                    "one group runs through a page of {rows} rows; sent as it is"
+                )),
+            }
+        }
+        let items = group(page, &q.group_by, &q.lines);
         let mut sent_ok = true;
         match q.kind {
             Kind::Snapshot => {
@@ -359,29 +374,13 @@ impl Engine {
                 }
             }
             Kind::Cursor => {
-                // A page cut by the query's own limit may end in the middle of a group:
-                // that group waits for the next run (the cursor stops before it).
-                if full && !q.group_by.is_empty() && items.len() > 1 {
-                    items.pop();
-                } else if full && !q.group_by.is_empty() {
-                    warnings.push(format!(
-                        "one group fills a page of {rows} rows; sent as it is"
-                    ));
-                }
-                // After the last chunk, the cursor is the furthest of all the rows sent:
-                // groups come in the order they first appear, so the last item's last
-                // line wasn't the last row when groups were interleaved, and the rows
-                // after it were sent again as a group of their own (deep bug run
-                // 2026-11-09).
-                let furthest = furthest_cursor(&items, q);
+                // (A group the page cut was held back above.)
+                // After each chunk, a cursor no row still to come is at or before; after
+                // the last, the furthest of all the rows sent ([`chunk_cursors`]).
                 let parts = chunks(items, q.max_items(), q.max_bytes());
+                let saves = chunk_cursors(&parts, q);
                 let n = parts.len();
-                for (i, p) in parts.into_iter().enumerate() {
-                    let next = if i + 1 == n {
-                        furthest.clone().or_else(|| last_cursor(&p, q))
-                    } else {
-                        last_cursor(&p, q)
-                    };
+                for (i, (p, next)) in parts.into_iter().zip(saves).enumerate() {
                     if !self.emit(
                         q,
                         envelope(q, zone, observed, "delta", p, i + 1, n, None, &warnings),

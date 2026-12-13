@@ -87,6 +87,17 @@ pub(super) async fn write_packet(
         }
     } else {
         p.write(&mut b, Some(MAX_PACKET)).map_err(err)?;
+        // A DISCONNECT without properties comes out of the library as a length of 1 with
+        // two bytes after it (the reason, then an empty property length the length
+        // doesn't count): the stray byte is cut, so the packet is as its length says (bug
+        // run 2026-12, found by a test reading the broker's DISCONNECT).
+        if matches!(p, Packet::Disconnect(d) if d.properties.is_none())
+            && b.len() == 4
+            && b[1] == 1
+            && b[3] == 0
+        {
+            b.truncate(3);
+        }
     }
     tokio::time::timeout(WRITE_TIMEOUT, async {
         wr.write_all(&b).await?;

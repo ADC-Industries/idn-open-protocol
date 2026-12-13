@@ -29,19 +29,6 @@ use std::time::Duration;
 /// A package's pieces over the link.
 pub const PIECE: usize = 1 << 20;
 
-/// Whether this process runs as the system's service: a fact of the process, not of one
-/// Node in it.
-static SERVICE: AtomicBool = AtomicBool::new(false);
-
-/// Whether this Node runs as the system's service (the helper stops and starts it so).
-pub fn set_service(on: bool) {
-    SERVICE.store(on, Ordering::Relaxed);
-}
-
-fn service() -> bool {
-    SERVICE.load(Ordering::Relaxed)
-}
-
 fn bad(m: impl std::fmt::Display) -> String {
     format!("update: {m}")
 }
@@ -56,15 +43,19 @@ pub fn report(node: &LinkClient, state: &Path, p: &up::Progress) {
     if said.get(state) == Some(p) {
         return;
     }
-    said.insert(state.to_owned(), p.clone());
-    let _ = node.send_values(&[Value {
-        name: "node/update".into(),
+    let sent = node.send_values(&[Value {
+        name: idn_mqtt::topic::NODE_UPDATE.into(),
         value: json!({
             "state": p.state, "version": p.version, "error": p.error, "progress": p.progress,
         }),
         time_ms: 0,
         quality: "good".into(),
     }]);
+    // Taken as said once queued, as the carrier's product is: one not queued is said again
+    // at the next look (bug run 2026-12: taken as said before, it never was).
+    if sent.is_ok() {
+        said.insert(state.to_owned(), p.clone());
+    }
 }
 
 fn progress(state: &str, version: &str, error: &str, pc: u8) -> up::Progress {
@@ -77,9 +68,11 @@ fn progress(state: &str, version: &str, error: &str, pc: u8) -> up::Progress {
 }
 
 /// The command `idn.update.offer` `{"manifest", "signature" (base64), "when": "now" |
-/// "restart"}`: checked here, then fetched and installed on a thread of its own. The
-/// answer says it was taken (or why not); how it goes follows as `node/update`.
-pub fn offer(node: &LinkClient, state: &Path, body: &Json) -> Result<Json, String> {
+/// "restart"}` for the Node at `state` (`service`: it runs as the system's service):
+/// checked here, then fetched over the link and handed over as an offer over the trust
+/// connection is ([`crate::update::run_offer`]). The answer says it was taken (or why
+/// not); how it goes follows as `node/update`.
+pub fn offer(node: &LinkClient, state: &Path, body: &Json, service: bool) -> Result<Json, String> {
     // Refused here: said as `node/update` too, not only in the command's answer.
     let refuse = |why: String| -> Result<Json, String> {
         let v = body["version"].as_str().unwrap_or("");
@@ -93,49 +86,59 @@ pub fn offer(node: &LinkClient, state: &Path, body: &Json) -> Result<Json, Strin
         "manifest": body["manifest"].as_str().unwrap_or(""),
         "signature": body["signature"].as_str().unwrap_or(""),
     });
-    // (The machine's track is the Site Manager's to check on the link: the Node knows
-    // none of its own here.)
+    // (The machine's track is the Site Manager's to check on the link: the track is a
+    // site option the trust connection brings, which a machine joined over the link
+    // doesn't have.)
     let (m, p) = match crate::update::check_new(state, &proof, None) {
         Ok(v) => v,
         Err(e) => return refuse(e.to_string()),
     };
-    // One at a time, whichever path (this one, the trust connection's) asked; refused
-    // while the carrier installs one.
-    // (Not said as `node/update`: that value is the install under way's, and a
-    // `failed` there would hide it.)
-    let busy = up::take_busy(state).map_err(|e| e.to_string())?;
-    let when = body["when"].as_str().unwrap_or("now").to_owned();
-    let (node, state) = (node.clone(), state.to_owned());
     let version = m.version.clone();
-    std::thread::Builder::new()
-        .name("idn-update".into())
-        .spawn(move || {
-            let _busy = busy;
-            report(&node, &state, &progress("downloading", &m.version, "", 0));
-            let r = fetch(&node, &state, &m, &p).and_then(|pkg| {
-                if when == "restart" {
-                    up::stage(&state, &m.version, &pkg, &proof)
-                        .map(|_| "staged")
-                        .map_err(|e| e.to_string())
-                } else {
-                    crate::update::install(&state, &m, &pkg, &proof, service(), false)
-                        .map(|_| "installing")
-                        .map_err(|e| e.to_string())
-                }
-            });
-            // (As the files say once handed over: a hosting program's install is done at
-            // once.)
-            match r {
-                Ok(s) => {
-                    let p = up::from_files(&state)
-                        .filter(|p| p.version == m.version)
-                        .unwrap_or_else(|| progress(s, &m.version, "", 100));
-                    report(&node, &state, &p)
-                }
-                Err(e) => report(&node, &state, &progress("failed", &m.version, &e, 0)),
+    let piece = {
+        let node = node.clone();
+        let ask = json!({
+            "product": m.product, "version": m.version, "platform": p.platform,
+        });
+        move |offset: u64, len: usize| -> io::Result<Vec<u8>> {
+            let mut ask = ask.clone();
+            ask["offset"] = offset.into();
+            ask["len"] = len.into();
+            match node.request(
+                idn_link::update::PIECE,
+                serde_json::to_vec(&ask).unwrap_or_default(),
+                Duration::from_secs(60),
+            )? {
+                (true, b) => Ok(b),
+                (false, b) => Err(idn_common::err::other(format_args!(
+                    "the Site Manager: {}",
+                    String::from_utf8_lossy(&b)
+                ))),
             }
-        })
-        .map_err(|e| e.to_string())?;
+        }
+    };
+    let tell = {
+        let (node, state) = (node.clone(), state.to_owned());
+        move |p: &up::Progress| report(&node, &state, p)
+    };
+    // (A refusal as one is under way already isn't said as `node/update`: that value is
+    // the install under way's, and a `failed` there would hide it.)
+    crate::update::run_offer(
+        state,
+        service,
+        crate::update::Offer {
+            manifest: m,
+            package: p,
+            proof,
+            now: body["when"].as_str() != Some("restart"),
+        },
+        crate::update::OfferWay {
+            piece: Box::new(piece),
+            fetch: fetch_options(),
+            tell: Box::new(tell),
+            log: Box::new(|l: &str| idn_open_protocol::log::log(l)),
+        },
+    )
+    .map_err(|e| e.to_string())?;
     Ok(json!({ "accepted": version, "platform": release::platform() }))
 }
 
@@ -151,44 +154,14 @@ fn fetch_options() -> up::FetchOptions {
     }
 }
 
-/// The package from the Site Manager, in pieces over the link (`idn.update.piece`);
-/// checked ([`up::fetch_package`]).
-fn fetch(
-    node: &LinkClient,
-    state: &Path,
-    m: &release::Manifest,
-    p: &release::Package,
-) -> Result<PathBuf, String> {
-    let piece = |offset: u64, len: usize| -> io::Result<Vec<u8>> {
-        let ask = json!({
-            "product": m.product, "version": m.version, "platform": p.platform,
-            "offset": offset, "len": len,
-        });
-        match node.request(
-            "idn.update.piece",
-            serde_json::to_vec(&ask).unwrap_or_default(),
-            Duration::from_secs(60),
-        )? {
-            (true, b) => Ok(b),
-            (false, b) => Err(idn_common::err::other(format_args!(
-                "the Site Manager: {}",
-                String::from_utf8_lossy(&b)
-            ))),
-        }
-    };
-    up::fetch_package(state, &m.product, &m.version, p, &fetch_options(), piece, |pc| {
-        report(node, state, &progress("downloading", &m.version, "", pc))
-    })
-    .map_err(|e| e.to_string())
-}
-
 /// The command `idn.update.rollback`: the release installed before the current one, handed
-/// to the carrier again.
-pub fn rollback(state: &Path) -> Result<Json, String> {
+/// to the carrier again (`service`: the Node runs as the system's service).
+pub fn rollback(state: &Path, service: bool) -> Result<Json, String> {
     // Not while one downloads or installs, on either path.
     let _busy = up::take_busy(state)
         .map_err(|e| bad(format!("roll back once the update under way is done ({e})")))?;
-    crate::update::rollback(state, service()).map_err(|e| e.to_string())?;
+    crate::update::forget_fetching(state);
+    crate::update::rollback(state, service).map_err(|e| e.to_string())?;
     Ok(json!({ "rolling_back": true }))
 }
 
@@ -205,7 +178,7 @@ fn report_carrier(node: &LinkClient, state: &Path) {
         return;
     }
     let sent = node.send_values(&[Value {
-        name: "node/carrier".into(),
+        name: idn_mqtt::topic::NODE_CARRIER.into(),
         value: json!({ "product": product }),
         time_ms: 0,
         quality: "good".into(),

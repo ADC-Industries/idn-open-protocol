@@ -1,0 +1,427 @@
+//! The link's connections (idn-link.md §L.4, §L.6): the loop that keeps one up, one
+//! connection from its hello to its end, the outbox sent in batches, the Site Manager's
+//! streams served, and pings.
+
+use super::upgrade::{quic_recheck_wait, quic_retry_max};
+use super::*;
+
+/// Items sent together on one stream, in order.
+const BATCH: usize = 64;
+const BATCH_BYTES: usize = 4 << 20;
+/// How long the Site Manager has to answer a batch, the hello, a ping.
+const BATCH_WAIT: Duration = Duration::from_secs(120);
+const HELLO_WAIT: Duration = Duration::from_secs(10);
+const PING_WAIT: Duration = Duration::from_secs(15);
+
+impl LinkClient {
+    /// Keeps a link to the active site up until the link client stops.
+    pub(super) async fn run(self) {
+        // 1 s doubling to 30 s while it keeps failing; each wait up to a quarter shorter at
+        // random, so the machines a restarted Site Manager dropped don't all come back in
+        // the same instant.
+        let mut backoff =
+            Backoff::new(Duration::from_secs(1), Duration::from_secs(30)).jitter(0.25);
+        // A QUIC link a WebSocket link moved to, how it was reached, and for which site
+        // (its certificates too: a re-join by token gives a new one).
+        let mut next: Option<(Link, &'static str, LinkSite)> = None;
+        while !self.0.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let site = self.0.site.now.lock_ok().clone();
+            let Some(site) = site else {
+                let _ = tokio::time::timeout(Duration::from_secs(5), self.0.kick.notified()).await;
+                continue;
+            };
+            let creds = match self.creds(&site) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.set_error(format!("the site's certificates: {e}"));
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(30), self.0.kick.notified()).await;
+                    continue;
+                }
+            };
+            // The QUIC link a WebSocket link just moved to, or a new connection.
+            let (link, via) = match next.take() {
+                Some((l, via, was)) if was.same_link(&site) && !self.stopped() => {
+                    (Ok(l), Some(via))
+                }
+                Some((l, _, _)) => {
+                    l.close("the site changed");
+                    continue;
+                }
+                None => {
+                    let tls =
+                        crate::tls::client_config(&creds).unwrap_or_else(|_| unreachable_cfg());
+                    // Every address in turn can take minutes (a dead one costs 2 s for
+                    // QUIC, 10 s for a WebSocket): a site change or a stop cuts it short.
+                    let r = tokio::select! {
+                        r = connect_any_at(&site.urls, tls) => r,
+                        _ = self.0.kick.notified() => continue,
+                    };
+                    let r = r.map(|(l, u)| {
+                        *self.0.site.url_now.lock_ok() = Some(u);
+                        l
+                    });
+                    (r, None)
+                }
+            };
+            match link {
+                Ok(link) => {
+                    let began = std::time::Instant::now();
+                    self.0.status.lock_ok().quic_via = via;
+                    let (why, moved) = self.session(link, &site, &creds, via).await;
+                    if let Some((l, via)) = moved {
+                        next = Some((l, via, site.clone()));
+                        backoff.reset();
+                        continue;
+                    }
+                    // Ended by a site change (or a stop): not a failure; the next site's
+                    // link starts at once.
+                    // (Its error, cleared by the change, stays so.)
+                    if self.stopped() || !self.still_site(&site) {
+                        let mut st = self.0.status.lock_ok();
+                        st.connected = false;
+                        st.transport = None;
+                        st.quic_via = None;
+                        drop(st);
+                        backoff.reset();
+                        continue;
+                    }
+                    let lasted = began.elapsed();
+                    if via.is_some() {
+                        // The QUIC link moved to ended: back on the WebSocket, QUIC is
+                        // tried again later.
+                        self.0
+                            .upgrade
+                            .retry
+                            .lock_ok()
+                            .ended(lasted, std::time::Instant::now());
+                        self.0.status.lock_ok().quic_error = Some(format!(
+                            "the QUIC link ended after {} s: {why}",
+                            lasted.as_secs()
+                        ));
+                    }
+                    self.0.status.lock_ok().quic_via = None;
+                    // A session that ended at once (the Site Manager couldn't store what
+                    // was sent, a store error here) waits before the next, growing: it
+                    // was connected again at once, over and over (deep bug run 2026-11-09).
+                    if lasted < Duration::from_secs(10) {
+                        self.set_error(why);
+                        // (Not cut short by new items: each would start it again; a site
+                        // change or a stop does.)
+                        let _ = tokio::time::timeout(backoff.next(), self.0.kick.notified()).await;
+                    } else {
+                        // One that worked a while and then closed (a tunnel closes idle
+                        // WebSockets, and restarts its edges): reopened at once, quietly;
+                        // if the Site Manager is gone, the next connection says so.
+                        let mut st = self.0.status.lock_ok();
+                        st.connected = false;
+                        st.transport = None;
+                        drop(st);
+                        backoff.reset();
+                    }
+                }
+                Err(e) => {
+                    self.set_error(e);
+                    let _ = tokio::time::timeout(backoff.next(), self.0.kick.notified()).await;
+                }
+            }
+        }
+    }
+
+    fn creds(&self, site: &LinkSite) -> io::Result<Arc<DeviceCreds>> {
+        crate::tls::creds(
+            self.0.sites.key().clone(),
+            site.cert.clone(),
+            site.ca.clone(),
+            Some(&site.crl),
+        )
+    }
+
+    /// One connection, until it ends; returns why, and the QUIC link it moved to (and
+    /// how it was reached) if it did. `via`: how this one was reached, if it is a QUIC
+    /// link a WebSocket link moved to.
+    async fn session(
+        &self,
+        link: Link,
+        site: &LinkSite,
+        creds: &Arc<DeviceCreds>,
+        via: Option<&'static str>,
+    ) -> (String, Option<(Link, &'static str)>) {
+        let on_ws = link.transport == "websocket";
+        // Hello: the Site Manager answers with the settings; and, for the
+        // machine's status there, how QUIC went (idn-link.md §L.4.4). The machine's own
+        // name, which its record takes (a token's name is only the enrolment's label).
+        let hello = serde_json::json!({
+            // (Its name now: a rename since the link started is the record's too.)
+            "name": self.name_now(),
+            "version": self.0.cfg.version,
+            // For the Site Manager's clock check (idn-link.md §L.6.3).
+            "time_ms": wire::now_ms(),
+            "quic_via": via,
+            "quic_error": self.0.status.lock_ok().quic_error.clone().filter(|_| on_ws),
+            // The application carrying IDN here: the Site Manager offers its releases only
+            // (idn-site-manager.md §SM.9; a change while linked follows as `node/carrier`).
+            "carrier": self.0.cfg.carrier.as_ref().and_then(|f| f()),
+        });
+        let it = Item::new(wire::OP_HELLO, "idn.hello", hello.to_string().into_bytes());
+        let r = ask(&link, &it, HELLO_WAIT).await;
+        // The active site changed while this one connected (a switch, a join, a leave):
+        // its settings and its outbox aren't this site's any more.
+        if !self.still_site(site) {
+            link.close("the active site changed");
+            return ("the active site changed".to_owned(), None);
+        }
+        match r {
+            Ok((wire::ST_OK, cfg)) => self.apply_config(&cfg, creds, site, true),
+            Ok((_, why)) => {
+                link.close("refused");
+                return (format!("refused: {}", String::from_utf8_lossy(&why)), None);
+            }
+            Err(e) => {
+                link.close("hello failed");
+                return (format!("hello: {e}"), None);
+            }
+        }
+        {
+            let mut st = self.0.status.lock_ok();
+            st.connected = true;
+            st.transport = Some(link.transport);
+            st.address = Some(link.remote.clone());
+            st.last_error = None;
+        }
+        idn_open_protocol::log::log(&format!(
+            "link: connected ({:?}, {})",
+            link.transport, link.remote
+        ));
+        {
+            // A stop meanwhile (it sets its flag before it takes the link): this one closed
+            // here rather than left up until the process ends.
+            let mut slot = self.0.link.lock_ok();
+            if self.stopped() {
+                drop(slot);
+                link.close(STOP_REASON);
+                return (STOP_REASON.to_owned(), None);
+            }
+            // (`refresh_site` closes only a stored link: one stored after it ran is
+            // checked here.)
+            if !self.still_site(site) {
+                drop(slot);
+                link.close("the active site changed");
+                return ("the active site changed".to_owned(), None);
+            }
+            *slot = Some(link.clone());
+        }
+        // Files offered to this machine while it was away are fetched now, not at the
+        // worker's next retry.
+        self.0.files.wake();
+        let quic_url = site.urls.iter().find(|u| u.starts_with("idn://")).cloned();
+        // This link's offer is still to come.
+        self.0.upgrade.offer.send_replace(None);
+        let creds2 = creds.clone();
+        let (why, moved) = tokio::select! {
+            e = self.drain(&link) => (format!("sending: {e}"), None),
+            e = self.serve(&link, creds, site) => (format!("receiving: {e}"), None),
+            e = ping(&link, &self.0.upgrade.ping_s) => (format!("ping: {e}"), None),
+            m = self.upgrade(&link, creds), if on_ws => ("moved to QUIC".to_owned(), Some(m)),
+            _ = async {
+                // On the WebSocket, QUIC again now and then: when it answers, this link
+                // ends and the next one is QUIC.
+                let Some(u) = quic_url.filter(|_| on_ws) else {
+                    return std::future::pending().await;
+                };
+                let max = quic_retry_max();
+                for n in 0u32.. {
+                    tokio::time::sleep(quic_recheck_wait(n, max)).await;
+                    let Ok(cfg) = crate::tls::client_config(&creds2) else { continue };
+                    if let Ok(Ok(l)) = tokio::time::timeout(QUIC_FIRST, transport::connect_quic(&u[6..], cfg)).await {
+                        l.close("probe");
+                        return;
+                    }
+                }
+            } => ("QUIC reachable again".to_owned(), None),
+            _ = link.closed() => ("the link ended".to_owned(), None),
+        };
+        link.close(&why);
+        *self.0.link.lock_ok() = None;
+        (why, moved)
+    }
+
+    /// Sends the outbox in order, a batch at a time (up to [`BATCH`] items or
+    /// [`BATCH_BYTES`] on one stream; the Site Manager stores them in that order and
+    /// answers for each), and forgets each item once stored. Returns only on a failure.
+    async fn drain(&self, link: &Link) -> io::Error {
+        loop {
+            // Another site's items still in the outbox: tried again here, and nothing
+            // sent while they are (the link starts again, at its usual pace).
+            if self
+                .0
+                .site
+                .outbox_foreign
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let me = self.clone();
+                let ours = tokio::task::spawn_blocking(move || me.outbox_is_ours())
+                    .await
+                    .unwrap_or(false);
+                if !ours {
+                    return err("the outbox holds another site's items that can't be deleted");
+                }
+            }
+            // The next batch, within the byte budget (at least one item, however large),
+            // read off the runtime's threads: a slow disk held up the pings and the
+            // serving, and 64 whole items of up to 16 MiB each were read to keep 4 MiB of
+            // them (code review 2026-12).
+            let me = self.clone();
+            let peeked = tokio::task::spawn_blocking(move || {
+                me.0.outbox.peek_within(0, BATCH, BATCH_BYTES)
+            })
+            .await
+            .unwrap_or_else(|e| Err(err(e)));
+            let batch = match peeked {
+                Ok(b) => b,
+                Err(e) => return e,
+            };
+            if batch.is_empty() {
+                self.0.wake.notified().await;
+                continue;
+            }
+            let batch = &batch[..];
+            // Held until the answer is handled: a move to QUIC waits for it.
+            let _sending = self.0.upgrade.sending.lock().await;
+            let statuses = match send_batch(link, batch).await {
+                Ok(s) => s,
+                Err(e) => return e,
+            };
+            // The items the Site Manager has (or refused for good) forgotten in one commit,
+            // off the runtime's threads; up to the first it couldn't store now.
+            let mut done = Vec::with_capacity(batch.len());
+            let mut failed = None;
+            for ((seq, it), st) in batch.iter().zip(statuses) {
+                match st {
+                    wire::ST_OK => {}
+                    // (A file offered that the Site Manager has whole already: the copy
+                    // kept for it goes.)
+                    wire::ST_DUPLICATE => self.0.files.offer_settled(it),
+                    // The Site Manager couldn't store it now: the rest again later.
+                    wire::ST_ERROR => {
+                        failed = Some(err(format!("the Site Manager couldn't store {}", it.kind)));
+                        break;
+                    }
+                    // Refused for good: logged and dropped, so one bad item can't stop
+                    // the queue.
+                    _ => {
+                        idn_open_protocol::log::log(&format!(
+                            "link: {} {} refused by the Site Manager ({st}); dropped",
+                            it.kind,
+                            it.id_hex()
+                        ));
+                        // A file offered: the copy kept for it goes too.
+                        self.0.files.offer_settled(it);
+                    }
+                }
+                done.push(*seq);
+            }
+            let me = self.clone();
+            let removed = tokio::task::spawn_blocking(move || me.0.outbox.remove_all(&done))
+                .await
+                .unwrap_or_else(|e| Err(idn_common::err::other(e)));
+            if let Err(e) = removed {
+                return e;
+            }
+            if let Some(e) = failed {
+                return e;
+            }
+        }
+    }
+
+    /// Streams the Site Manager opens: requests for the program, settings, pings.
+    async fn serve(&self, link: &Link, creds: &Arc<DeviceCreds>, site: &LinkSite) -> io::Error {
+        loop {
+            let (mut s, mut r) = match link.accept().await {
+                Ok(x) => x,
+                Err(e) => return e,
+            };
+            let me = self.clone();
+            let creds = creds.clone();
+            let site = site.clone();
+            tokio::spawn(async move {
+                let Ok(Ok(it)) =
+                    tokio::time::timeout(Duration::from_secs(30), wire::read_item(&mut r)).await
+                else {
+                    return;
+                };
+                // A live stream (idn-link.md §L.9.3): answered, then bytes both ways.
+                if it.op == wire::OP_STREAM {
+                    me.0.streams.accepted(it, s, r).await;
+                    return;
+                }
+                // A fetch of a file this machine offered (idn-link.md §L.9.2).
+                if it.op == wire::OP_FETCH {
+                    me.0.files.serve(s, r, &it).await;
+                    return;
+                }
+                let (st, p) = match it.op {
+                    wire::OP_PING => (wire::ST_OK, Vec::new()),
+                    wire::OP_CONFIG => {
+                        me.apply_config(&it.payload, &creds, &site, false);
+                        (wire::ST_OK, Vec::new())
+                    }
+                    wire::OP_LINK if it.kind == punch::OFFER => me.offered(&it.payload),
+                    wire::OP_REQUEST => me.command(it).await,
+                    wire::OP_MESSAGE if it.kind == crate::files::OFFER => {
+                        me.0.files.offered(&it.payload)
+                    }
+                    wire::OP_MESSAGE if it.kind == crate::files::TAKEN => {
+                        me.0.files.taken(&it.payload)
+                    }
+                    wire::OP_MESSAGE => me.downlink(&it).await,
+                    _ => (wire::ST_UNKNOWN, Vec::new()),
+                };
+                let _ = wire::write_answer(&mut s, st, &p).await;
+            });
+        }
+    }
+}
+
+/// A configuration that fails every handshake (certificates that don't load end in a
+/// connection error, not a panic).
+fn unreachable_cfg() -> rustls::ClientConfig {
+    rustls::ClientConfig::builder_with_provider(idn_open_protocol::secure::crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth()
+}
+
+/// A batch on one stream, then the end of the stream; the answer is a status per item.
+async fn send_batch(link: &Link, batch: &[(u64, Item)]) -> io::Result<Vec<u8>> {
+    use tokio::io::AsyncWriteExt;
+    let (mut s, mut r) = link.open().await?;
+    for (_, it) in batch {
+        wire::write_item(&mut s, it).await?;
+    }
+    s.shutdown().await?;
+    let (st, statuses) = tokio::time::timeout(BATCH_WAIT, wire::read_answer(&mut r))
+        .await
+        .map_err(|_| err("no answer"))??;
+    if st != wire::ST_OK || statuses.len() != batch.len() {
+        return Err(err(format!(
+            "the Site Manager answered a batch with {st} ({})",
+            String::from_utf8_lossy(&statuses)
+        )));
+    }
+    Ok(statuses)
+}
+
+/// Pings every `every` seconds while connected: a WebSocket through a tunnel must not
+/// look idle (Cloudflare closes one after about 100 s).
+async fn ping(link: &Link, every: &std::sync::atomic::AtomicU64) -> io::Error {
+    loop {
+        let s = every.load(std::sync::atomic::Ordering::Relaxed).max(1);
+        tokio::time::sleep(Duration::from_secs(s)).await;
+        let it = Item::new(wire::OP_PING, "idn.ping", Vec::new());
+        if let Err(e) = ask(link, &it, PING_WAIT).await {
+            return e;
+        }
+    }
+}

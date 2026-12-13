@@ -53,7 +53,7 @@ fn groups_and_matrix_mixes() {
         vec![vec![0.0; BLOCK], sine(500.0, 0.5, b * BLOCK)]
     });
     assert!(
-        (level(&out[bus_out(group_out(0))], 0.5) + 6.0).abs() < 0.2,
+        (level(&out[group_out(0)], 0.5) + 6.0).abs() < 0.2,
         "the group's own output"
     );
     assert!(
@@ -61,7 +61,7 @@ fn groups_and_matrix_mixes() {
         "the group into main"
     );
     assert!(
-        (level(&out[bus_out(matrix_out(0))], 0.5) + 9.0).abs() < 0.2,
+        (level(&out[matrix_out(0)], 0.5) + 9.0).abs() < 0.2,
         "matrix: −6 −3"
     );
     let mut s = d.settings().clone();
@@ -72,7 +72,7 @@ fn groups_and_matrix_mixes() {
     });
     assert!(peak(&out[0]) < 1e-6, "not to main");
     assert_eq!(
-        d.settings().output_labels()[bus_out(group_out(0))],
+        d.settings().output_labels()[group_out(0)],
         "Group 1 L",
         "after the first 20"
     );
@@ -147,7 +147,7 @@ fn mute_groups_talkback_and_listen() {
     s.aux[0].listen = true;
     d.set(s, false);
     let out = run(&mut d, 5, input);
-    assert!((level(&out[bus_out(MONITOR)], 0.5) + 6.0).abs() < 0.2);
+    assert!((level(&out[MONITOR], 0.5) + 6.0).abs() < 0.2);
 }
 
 #[test]
@@ -266,7 +266,7 @@ fn parked_and_hidden_channels_send_nothing() {
 }
 
 /// Lab 477(c): a soloed channel hidden from the desk leaves the headphones on the main
-/// mix, not on silence; lab 477(a): a pan out of range is held to the edge in the
+/// mix, not on silence; a lab check: a pan out of range is held to the edge in the
 /// setting too.
 #[test]
 fn a_hidden_solo_leaves_the_monitor_and_a_pan_is_held() {
@@ -278,7 +278,7 @@ fn a_hidden_solo_leaves_the_monitor_and_a_pan_is_held() {
     let input = |b: usize| vec![sine(500.0, 0.5, b * BLOCK), sine(700.0, 0.25, b * BLOCK)];
     let out = run(&mut d, 20, input);
     assert!(
-        peak(&out[bus_out(MONITOR)]) > 0.1,
+        peak(&out[MONITOR]) > 0.1,
         "the solo on the headphones"
     );
     let mut s = d.settings().clone();
@@ -293,9 +293,9 @@ fn a_hidden_solo_leaves_the_monitor_and_a_pan_is_held() {
         peak(&out[0])
     );
     assert!(
-        (peak(&out[bus_out(MONITOR)]) - peak(&out[0])).abs() < 0.02,
+        (peak(&out[MONITOR]) - peak(&out[0])).abs() < 0.02,
         "the headphones carry the main mix: {} against {}",
-        peak(&out[bus_out(MONITOR)]),
+        peak(&out[MONITOR]),
         peak(&out[0])
     );
 
@@ -327,8 +327,8 @@ fn a_matrix_takes_an_fx_return() {
     let input = |b: usize| vec![sine(500.0, 0.5, b * BLOCK)];
     let out = run(&mut d, 50, input);
     let (fx, matrix) = (
-        level(&out[bus_out(fx_out(0))], 0.5),
-        level(&out[bus_out(matrix_out(0))], 0.5),
+        level(&out[fx_out(0)], 0.5),
+        level(&out[matrix_out(0)], 0.5),
     );
     assert!(fx > -20.0, "FX 1 has the channel: {fx}");
     assert!(
@@ -353,7 +353,7 @@ fn fx_returns_dim_and_mono() {
     let input = |b: usize| vec![sine(500.0, 0.5, b * BLOCK)];
     let out = run(&mut d, 50, input);
     assert!(
-        (level(&out[bus_out(fx_out(0))], 0.5) + 6.0).abs() < 0.2,
+        (level(&out[fx_out(0)], 0.5) + 6.0).abs() < 0.2,
         "FX 1's own output"
     );
     assert!(
@@ -374,7 +374,7 @@ fn fx_returns_dim_and_mono() {
     d.set(s, false);
     let out = run(&mut d, 5, input);
     assert!((level(&out[0], 0.5) + 26.0).abs() < 0.2, "dimmed");
-    assert_eq!(d.settings().output_labels()[bus_out(fx_out(0))], "Reverb L");
+    assert_eq!(d.settings().output_labels()[fx_out(0)], "Reverb L");
 }
 
 #[test]
@@ -437,43 +437,27 @@ fn dca_groups_move_and_mute_their_members() {
     assert!(l.abs() < 0.1, "channel 2 (not in it) alone: {l}");
 }
 
-/// 16 aux, 8 matrix, 8 FX: the outside numbering keeps the 52 channels
-/// of 8 aux, 4 matrix and 4 FX where they were and puts the added buses after them; every
-/// channel has one number.
+/// 16 aux, 8 matrix, 8 FX and the stream bus: the output patch's `bus:J` is bus channel
+/// J in the processing's order (the numbers of before 2026-11-08 no longer kept: code
+/// review); a new desk patches every bus but the stream.
 #[test]
-fn added_buses_keep_the_old_numbers() {
-    let mut seen = [false; OUTPUTS];
-    for i in 0..OUTPUTS {
-        let j = bus_out(i);
-        assert!(!seen[j], "{j} twice");
-        seen[j] = true;
-        assert_eq!(bus_in(j), Some(i));
-    }
-    // As before: main 0, aux 1 at 2, aux 8 at 16, headphones 18, group 1 at 20, matrix 1 at
-    // 36, FX 1 at 44.
-    assert_eq!(bus_out(0), 0);
-    assert_eq!(bus_out(2), 2);
-    assert_eq!(bus_out(2 + 2 * 7), 16);
-    assert_eq!(bus_out(MONITOR), 18);
-    assert_eq!(bus_out(group_out(0)), 20);
-    assert_eq!(bus_out(matrix_out(0)), 36);
-    assert_eq!(bus_out(fx_out(0)), 44);
-    assert_eq!(bus_out(fx_out(3) + 1), 51);
-    // Added: aux 9 at 52, matrix 5 at 68, FX 5 at 76; the last at 83.
-    assert_eq!(bus_out(2 + 2 * 8), 52);
-    assert_eq!(bus_out(matrix_out(4)), 68);
-    assert_eq!(bus_out(fx_out(4)), 76);
-    // The stream bus (2026-11-18): the last two, 84 and 85.
-    assert_eq!(bus_out(STREAM), 84);
-    assert_eq!(bus_out(STREAM + 1), 85);
-    assert_eq!(OUTPUTS, 86);
-    assert_eq!(bus_in(OUTPUTS), None);
-    // The labels by those numbers.
+fn bus_channels_are_numbered_in_order() {
     let s = Settings::new(4);
     let l = s.output_labels();
-    assert_eq!(l[36], format!("{} L", s.matrix[0].name));
-    assert!(l[52].starts_with(&s.aux[8].name), "{}", l[52]);
-    assert_eq!(l[84], "Stream L");
+    assert_eq!(l.len(), OUTPUTS);
+    assert_eq!(OUTPUTS, 86);
+    assert!(l[2].starts_with(&s.aux[0].name), "{}", l[2]);
+    assert_eq!(l[MONITOR], format!("{} L", s.monitor.name));
+    assert_eq!(l[group_out(0)], format!("{} L", s.groups[0].name));
+    assert_eq!(l[matrix_out(0)], format!("{} L", s.matrix[0].name));
+    assert_eq!(l[fx_out(0)], format!("{} L", s.fx[0].name));
+    assert_eq!(l[STREAM], "Stream L");
+    assert_eq!(s.outputs[MONITOR], format!("bus:{MONITOR}"));
+    assert_eq!(s.outputs[matrix_out(0) - 1], format!("bus:{}", matrix_out(0) - 1));
+    assert!(s.outputs[matrix_out(0)].is_empty());
+    assert_eq!(matrix_out(0), 52, "as many patched by default as before");
+    assert_eq!(Tap::parse("bus:85"), Tap::Bus(85));
+    assert_eq!(Tap::parse(&format!("bus:{OUTPUTS}")), Tap::None);
 }
 
 /// A matrix mix saved with its sources' names in another layout (a desk of fewer aux) has
@@ -506,8 +490,8 @@ fn matrix_sources_come_back_by_name() {
 #[test]
 fn the_stream_bus_is_its_own_mix() {
     let mut d = Desk::new(4);
-    let (sl, sr) = (bus_out(STREAM), bus_out(STREAM + 1));
-    // (A new desk patches the first 52 outputs; these two by hand.)
+    let (sl, sr) = (STREAM, STREAM + 1);
+    // (A new desk patches every bus but these two: by hand.)
     let mut s = d.settings().clone();
     s.outputs[sl] = format!("bus:{sl}");
     s.outputs[sr] = format!("bus:{sr}");

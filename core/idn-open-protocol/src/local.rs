@@ -8,7 +8,7 @@
 
 use crate::input::{AudioHeader, Command, ConnectionState, InputEvent, VideoHeader};
 use crate::sender::{MediaFrame, Sender};
-use crate::shq::{Format, Fourcc, Picture, Plane};
+use crate::shq::{Format, Picture, Plane};
 use idn_common::sync::LockOk as _;
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -78,11 +78,11 @@ pub(crate) fn unregister(port: u16) {
 }
 
 /// The output of this process at `source` (`127.0.0.1:PORT`, `localhost:PORT`,
-/// `[::1]:PORT`: a loopback name, [`crate::web::is_loopback_name`]), if there is one.
+/// `[::1]:PORT`: a loopback name, [`crate::access::is_loopback_name`]), if there is one.
 pub(crate) fn find(source: &str) -> Option<(u16, Weak<Sender>)> {
-    let (host, port) = crate::web::split_host(source);
+    let (host, port) = idn_common::net::split_host(source);
     let port = port?;
-    if !crate::web::is_loopback_name(host) {
+    if !crate::access::is_loopback_name(host) {
         return None;
     }
     let outputs = OUTPUTS.lock_ok();
@@ -90,19 +90,15 @@ pub(crate) fn find(source: &str) -> Option<(u16, Weak<Sender>)> {
     w.upgrade().is_some().then(|| (port, w.clone()))
 }
 
-fn fourcc_bytes(f: Fourcc) -> [u8; 4] {
-    match f {
-        Fourcc::Shq0 => *b"SHQ0",
-        Fourcc::Shq2 => *b"SHQ2",
-        Fourcc::Shq4 => *b"SHQ4",
-        Fourcc::Shq7 => *b"SHQ7",
-        Fourcc::Shq9 => *b"SHQ9",
-    }
-}
-
-/// What the input asked for, as [`InputConfig`](crate::input::InputConfig) has it.
-#[derive(Clone, Copy, Debug)]
+/// What the input asked for, as [`InputConfig`](crate::input::InputConfig) has it: what
+/// it would ask an output over the network for (`ndi_enabled_streams`, §1.5, §E.16,
+/// §E.21), applied here.
+#[derive(Clone, Debug)]
 pub(crate) struct Want {
+    /// It takes pictures ([`InputConfig::receive_video`]).
+    ///
+    /// [`InputConfig::receive_video`]: crate::input::InputConfig::receive_video
+    pub video: bool,
     /// The largest picture it needs ([`Input::set_max_size`] changes it).
     ///
     /// [`Input::set_max_size`]: crate::input::Input::set_max_size
@@ -113,6 +109,20 @@ pub(crate) struct Want {
     ///
     /// [`InputConfig::picture_rate`]: crate::input::InputConfig::picture_rate
     pub picture_rate: Option<(u32, u32)>,
+    /// One picture in this many ([`InputConfig::picture_every`], `x_idn_every`).
+    ///
+    /// [`InputConfig::picture_every`]: crate::input::InputConfig::picture_every
+    pub every: Option<u32>,
+    /// The source channels it takes, in its order ([`Input::set_audio_channels`]
+    /// changes them; `channels/1`, §E.21). `None`: all.
+    ///
+    /// [`Input::set_audio_channels`]: crate::input::Input::set_audio_channels
+    pub channels: Option<Vec<u16>>,
+    /// It takes 4:2:0 pictures ([`InputConfig::accept_420`], §E.16.4): off, the output
+    /// counts it as a receiver that needs 4:2:2.
+    ///
+    /// [`InputConfig::accept_420`]: crate::input::InputConfig::accept_420
+    pub takes_420: bool,
     /// It takes pictures on the GPU (§E.27; its application gave it a GPU).
     #[cfg(feature = "gpu")]
     pub gpu: bool,
@@ -170,8 +180,8 @@ fn shrink(planes: &[Plane], w: usize, h: usize, k: usize) -> Option<(Vec<Plane>,
 }
 
 /// An output's frame as the input's events: its picture (unless `picture` is false),
-/// then its sound.
-fn events(m: &MediaFrame, want: Want, picture: bool) -> Vec<InputEvent> {
+/// then its sound (the channels `want` asks for).
+fn events(m: &MediaFrame, want: &Want, picture: bool) -> Vec<InputEvent> {
     let mut ev = Vec::with_capacity(2);
     let received = Instant::now();
     #[allow(unused_mut)]
@@ -190,7 +200,7 @@ fn events(m: &MediaFrame, want: Want, picture: bool) -> Vec<InputEvent> {
         ev.push(InputEvent::Video(crate::input::VideoIn {
             color,
             header: VideoHeader {
-                fourcc: fourcc_bytes(m.fourcc),
+                fourcc: m.fourcc.bytes(),
                 width: m.width as u32,
                 height: m.height as u32,
                 frame_rate_n: m.frame_rate.0,
@@ -227,6 +237,7 @@ fn events(m: &MediaFrame, want: Want, picture: bool) -> Vec<InputEvent> {
             via: "local",
             received,
             decode_cpu: Duration::ZERO,
+            decoder: "",
             gpu: Some(g.clone()),
             present_at: None,
             present_site_us: None,
@@ -276,7 +287,7 @@ fn events(m: &MediaFrame, want: Want, picture: bool) -> Vec<InputEvent> {
         ev.push(InputEvent::Video(crate::input::VideoIn {
             color,
             header: VideoHeader {
-                fourcc: fourcc_bytes(m.fourcc),
+                fourcc: m.fourcc.bytes(),
                 width: width as u32,
                 height: height as u32,
                 frame_rate_n: m.frame_rate.0,
@@ -305,32 +316,53 @@ fn events(m: &MediaFrame, want: Want, picture: bool) -> Vec<InputEvent> {
             via: "local",
             received,
             decode_cpu: Duration::ZERO,
+            decoder: "",
             #[cfg(feature = "gpu")]
             gpu: None,
             present_at: None,
             present_site_us: None,
         }));
     }
-    let samples = m.audio.first().map_or(0, Vec::len);
+    // The channels asked for, said in the block's metadata as an output says them to a
+    // receiver over the network (`channels/1`, §E.21.2): none the source has, no block.
+    let (channels, metadata): (Vec<Vec<f32>>, _) = match want.channels.as_deref() {
+        Some(list) => {
+            let (picked, meta) = crate::sender::channels_picked(&m.audio, list);
+            (
+                picked.into_iter().map(<[f32]>::to_vec).collect(),
+                Some(meta),
+            )
+        }
+        None => (m.audio.iter().map(|c| c.to_vec()).collect(), None),
+    };
+    let samples = channels.first().map_or(0, Vec::len);
     if samples > 0 {
-        ev.push(InputEvent::Audio(crate::input::AudioIn {
-            header: AudioHeader {
+        ev.push(InputEvent::Audio(crate::input::AudioIn::new(
+            AudioHeader {
                 fourcc: AudioHeader::FOWT,
                 samples: samples as u32,
-                channels: m.audio.len() as u32,
+                channels: channels.len() as u32,
                 sample_rate: m.sample_rate,
                 timecode: m.timecode,
                 timestamp: m.timestamp,
-                metadata: None,
+                metadata,
             },
-            channels: m.audio.clone(),
-            via: "local",
+            channels,
+            "local",
             received,
-            present_at: None,
-            present_site_us: None,
-        }));
+        )));
     }
     ev
+}
+
+/// Taps `s` for an input that takes pictures: on the GPU too for one given a GPU (§E.27).
+fn tap_pictures(s: &Sender, f: crate::sender::FrameTap, want: &Want) -> u64 {
+    #[cfg(feature = "gpu")]
+    if want.gpu {
+        return s.tap_gpu(f);
+    }
+    let _ = want;
+    s.tap(f)
 }
 
 /// Takes output `port`'s frames until `stop`, handing each to `push` (on this thread),
@@ -346,18 +378,21 @@ pub(crate) fn run(
 ) {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let waiting = Arc::new(Waiting::default());
-    #[cfg(feature = "gpu")]
-    let gpu = want.gpu;
     let tap = sender.upgrade().map(|s| {
         let waiting = waiting.clone();
         let f: crate::sender::FrameTap =
             Arc::new(move |m: &Arc<MediaFrame>| waiting.push(m.clone()));
-        // An input given a GPU takes the output's pictures there too (§E.27).
-        #[cfg(feature = "gpu")]
-        if gpu {
-            return s.tap_gpu(f);
+        if !want.video {
+            // Sound only: the output's pictures need not be brought back from its GPU
+            // for this input.
+            return s.tap_while(Arc::new(|| false), f);
         }
-        s.tap(f)
+        let id = tap_pictures(&s, f, &want);
+        // As a receiver over the network that didn't say `x_idn_420` (§E.16.4).
+        if !want.takes_420 {
+            s.tap_needs_422(id);
+        }
+        id
     });
     let Some(tap) = tap else {
         return push(InputEvent::State(ConnectionState::Lost(
@@ -376,27 +411,36 @@ pub(crate) fn run(
                 .is_none_or(|w| !w.ptr_eq(&sender))
     };
     let mut thin = want.picture_rate.and_then(crate::thin::Thin::new);
+    // Pictures the output had for this input, for `every`.
+    let mut offered = 0u64;
     while !stop.load(Ordering::Relaxed) {
-        // Of the input's asks only its size matters here.
+        // Of the input's asks only its size and its channels matter here.
         while let Ok(c) = cmds.try_recv() {
-            if let Command::MaxSize(size) = c {
-                want.max_size = size;
+            match c {
+                Command::MaxSize(size) => want.max_size = size,
+                Command::AudioChannels(list) => want.channels = list,
+                _ => {}
             }
         }
         match waiting.pop(Duration::from_millis(50)) {
             Some(m) => {
-                let mut picture = true;
-                if m.width > 0
-                    && !m.planes.is_empty()
-                    && let Some(t) = &mut thin
-                {
-                    t.arrived(m.timecode);
-                    picture = t.keep();
-                    if !picture {
-                        stat(Counted::Thinned);
+                let mut picture = want.video;
+                if picture && m.width > 0 && !m.planes.is_empty() {
+                    // One picture in N, as an output sends them over the network
+                    // (`x_idn_every`, §E.16.2): the others never reach the input.
+                    if let Some(n) = want.every {
+                        offered += 1;
+                        picture = (offered - 1).is_multiple_of(u64::from(n));
+                    }
+                    if picture && let Some(t) = &mut thin {
+                        t.arrived(m.timecode);
+                        picture = t.keep(m.timecode);
+                        if !picture {
+                            stat(Counted::Thinned);
+                        }
                     }
                 }
-                for e in events(&m, want, picture) {
+                for e in events(&m, &want, picture) {
                     stat(if matches!(e, InputEvent::Video(_)) {
                         Counted::Video
                     } else {
@@ -423,12 +467,12 @@ pub(crate) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shq::Fourcc;
 
     #[test]
     fn behind_the_oldest_picture_goes_and_its_sound_stays() {
         let frame = |n: i64| {
             Arc::new(MediaFrame {
-                captions: Vec::new(),
                 fourcc: Fourcc::Shq2,
                 width: 16,
                 height: 8,
@@ -438,18 +482,11 @@ mod tests {
                     data: vec![0; 128],
                 }]),
                 frame_rate: (30, 1),
-                audio: vec![vec![n as f32; 4]],
+                audio: crate::samples::Samples::share(vec![vec![n as f32; 4]]),
                 sample_rate: 48_000,
                 timecode: n,
                 timestamp: n,
-                metadata: None,
-                interlaced: false,
-                hx_video: None,
-                hx_audio: None,
-                content_id: None,
-                precise: None,
-                #[cfg(feature = "gpu")]
-                gpu: None,
+                ..Default::default()
             })
         };
         let w = Waiting::default();

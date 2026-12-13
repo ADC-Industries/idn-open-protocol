@@ -1,0 +1,37 @@
+[package]
+name = "idn-web"
+description = "The small web server behind IDN's panels and engine APIs: requests, sessions, logins, site tokens, the push channel and a small HTTP client"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version.workspace = true
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+# Above the protocol library (until 2026-12-09 its `web` module, code review 2026-12 section
+# 5): a media-only program (a receiver, the Android library's player) builds without it.
+[dependencies]
+idn-common = { path = "../idn-common" }
+idn-open-protocol = { path = "../idn-open-protocol" }
+idn-pin = { path = "../idn-pin" }
+argon2 = "0.6"
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+axum = { version = "0.8", default-features = false, features = ["json"], optional = true }
+# The APIs' push channel (`GET /api/v1/events`, a WebSocket on the connection's own thread).
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+# The web's certificate authorities, for the HTTP client (`httpc`).
+webpki-roots = { version = "1", optional = true }
+
+[features]
+# A small HTTP(S) client (`httpc`): data feeds read from web addresses (the switcher's,
+# IDN Data's), the Node's updates fetched from the Site Manager.
+http-client = ["dep:webpki-roots"]
+# The axum servers' shared answers (`axum`): the one JSON error format and the layer that
+# puts the framework's own refusals in it (Voice, the Node's local API, the Site
+# Manager's link API).
+axum = ["dep:axum"]

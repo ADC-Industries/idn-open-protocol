@@ -1,5 +1,5 @@
 //! `idn session`: the `idn-session` program next to `idn` (the IDN Node's per-user helper,
-//! [`idn_open_protocol::node::session::Agent`]; spec/extensions/idn-node.md §N.12.2),
+//! [`idn_node_support::session::Agent`]; spec/extensions/idn-node.md §N.12.2),
 //! run with the same arguments, so a terminal gets the same helper as the log-in does
 //! (off Windows that includes the desktop worker for remote support). Only
 //! `--autostart` and `--no-autostart` are handled here: they write this user's

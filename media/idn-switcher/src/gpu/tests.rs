@@ -21,13 +21,14 @@ fn gpu(w: usize, h: usize) -> Option<Gpu> {
 fn pattern(w: usize, h: usize, seed: u8) -> Frame {
     let mut f = Frame::black(w, h);
     let cw = Frame::chroma_width(w);
+    let [y, cb, cr] = f.planes_mut();
     for r in 0..h {
         for x in 0..w {
-            f.y[r * w + x] = (16 + (x * 7 + r * 3 + seed as usize * 31) % 220) as u8;
+            y[r * w + x] = (16 + (x * 7 + r * 3 + seed as usize * 31) % 220) as u8;
         }
         for c in 0..cw {
-            f.cb[r * cw + c] = (16 + (c * 5 + r + seed as usize * 17) % 224) as u8;
-            f.cr[r * cw + c] = (16 + (c * 3 + r * 2 + seed as usize * 13) % 224) as u8;
+            cb[r * cw + c] = (16 + (c * 5 + r + seed as usize * 17) % 224) as u8;
+            cr[r * cw + c] = (16 + (c * 3 + r * 2 + seed as usize * 13) % 224) as u8;
         }
     }
     f
@@ -42,7 +43,36 @@ fn max_diff(a: &Frame, b: &Frame) -> u8 {
             .max()
             .unwrap_or(0)
     };
-    d(&a.y, &b.y).max(d(&a.cb, &b.cb)).max(d(&a.cr, &b.cr))
+    d(a.y(), b.y())
+        .max(d(a.cb(), b.cb()))
+        .max(d(a.cr(), b.cr()))
+}
+
+/// The 8-bit program is read back while something wants it; an HDR frame whose 16-bit
+/// pass ran skips it only while asked to; a frame without that pass (too large
+/// for it) is read as before, to be made HDR on the CPU.
+#[test]
+fn the_8_bit_read_is_skipped_only_for_hdr_frames_when_asked() {
+    // (gpu_only, hdr_frame, hdr_skips_8bit) → read
+    assert!(reads_8bit(false, false, false));
+    assert!(reads_8bit(false, false, true));
+    assert!(reads_8bit(false, true, false));
+    assert!(!reads_8bit(false, true, true));
+    for (hdr_frame, skips) in [(false, false), (false, true), (true, false), (true, true)] {
+        assert!(!reads_8bit(true, hdr_frame, skips));
+    }
+}
+
+/// `gpu_ms`: the HDR program's copy counts as reading, not waiting, beside the 8-bit
+/// program's own (an HDR program, or one read only for this machine's shared memory,
+/// said `read` 0, lab); never a negative wait.
+#[test]
+fn the_hdr_copy_counts_as_reading() {
+    // (waited, hdr_read, read) → (wait, read)
+    assert_eq!(wait_and_read(5.0, 0.0, 1.5), (5.0, 1.5));
+    assert_eq!(wait_and_read(5.0, 2.0, 0.0), (3.0, 2.0));
+    assert_eq!(wait_and_read(5.0, 2.0, 1.0), (3.0, 3.0));
+    assert_eq!(wait_and_read(1.0, 2.0, 0.0), (0.0, 2.0));
 }
 
 /// Luma wipes (§S.14) and a stinger's clip over the bus: the GPU's picture is the
@@ -56,9 +86,10 @@ fn luma_wipes_and_stingers_as_on_the_cpu() {
     let b = Arc::new(pattern(w, h, 2));
     // A pattern of every level, across and down.
     let mut pat = pattern(w, h, 4);
+    let py = pat.y_mut();
     for r in 0..h {
         for x in 0..w {
-            pat.y[r * w + x] = (16 + (x + r) * 219 / (w + h - 2)) as u8;
+            py[r * w + x] = (16 + (x + r) * 219 / (w + h - 2)) as u8;
         }
     }
     let pat = Arc::new(pat);
@@ -189,7 +220,76 @@ fn the_gpu_makes_what_the_cpu_makes() {
     let d = max_diff(&gpu, &cpu);
     assert!(d <= 1, "scaled: off by {d}");
     // Black bars where the 4:3 picture doesn't reach.
-    assert_eq!(gpu.y[540 * w2 + 10], 16);
+    assert_eq!(gpu.y()[540 * w2 + 10], 16);
+}
+
+/// A zoom whose preview is not the program's shape (4:3 in 16:9), without and with alpha,
+/// and a stinger's clip of another shape without alpha: the GPU makes what the CPU makes,
+/// the preview's bars zoomed with it (they popped in at the end on the GPU) and the clip's
+/// bars black over the bus (code review 2026-12).
+#[test]
+fn a_zoom_and_a_stinger_of_another_shape_as_on_the_cpu() {
+    let _one = crate::GPU_TESTS.lock_ok();
+    let (w, h) = (1280, 720);
+    let Some(mut g) = gpu(w, h) else { return };
+    let a = Arc::new(pattern(w, h, 1));
+    let opaque = Arc::new(pattern(480, 360, 2));
+    let mut keyed = pattern(480, 360, 3);
+    keyed.a = Some(
+        (0..480 * 360)
+            .map(|i| ((i % 480) * 255 / 480) as u8)
+            .collect(),
+    );
+    let keyed = Arc::new(keyed);
+    // (Scaled twice, into its bus and into the zoom: within two steps.)
+    for (pic, name) in [(&opaque, "opaque"), (&keyed, "with alpha")] {
+        for t in [0.3, 0.6, 0.9] {
+            let scene = Scene {
+                width: w,
+                height: h,
+                program: Layer::fitted(a.clone(), w, h),
+                transition: Some((Layer::fitted(pic.clone(), w, h), Kind::Zoom, t)),
+                ftb: 0.0,
+                pattern: None,
+                stinger: None,
+            };
+            let gpu = g.compose(&scene).unwrap();
+            let cpu = compose::transition(&a, &pic.fitted(w, h), Kind::Zoom, t);
+            let d = max_diff(&gpu, &cpu);
+            assert!(d <= 2, "zoom {name} at {t}: off by {d}");
+        }
+    }
+    // Near the end the opaque preview's left bar is black on both, not the program.
+    let scene = Scene {
+        width: w,
+        height: h,
+        program: Layer::fitted(a.clone(), w, h),
+        transition: Some((Layer::fitted(opaque.clone(), w, h), Kind::Zoom, 0.9)),
+        ftb: 0.0,
+        pattern: None,
+        stinger: None,
+    };
+    assert_eq!(
+        g.compose(&scene).unwrap().y()[360 * w + 100],
+        16,
+        "the bar zoomed"
+    );
+    // A stinger's clip of another shape without alpha: its bars cover the bus in black.
+    let scene = Scene {
+        width: w,
+        height: h,
+        program: Layer::fitted(a.clone(), w, h),
+        transition: None,
+        ftb: 0.0,
+        pattern: None,
+        stinger: Some(Layer::fitted(opaque.clone(), w, h)),
+    };
+    let gpu = g.compose(&scene).unwrap();
+    let mut cpu = (*a).clone();
+    compose::key(&mut cpu, &opaque.fitted(w, h), 1.0);
+    let d = max_diff(&gpu, &cpu);
+    assert!(d <= 1, "the stinger's clip: off by {d}");
+    assert_eq!(gpu.y()[360 * w + 10], 16, "its bar black");
 }
 
 /// Inputs that came as coefficients (perf queue 2b), 4:2:2 and 4:2:0 (NDI's pictures
@@ -230,9 +330,9 @@ fn coefficient_inputs_come_out_as_the_cpu_decodes() {
             data,
         };
         let planes = vec![
-            plane(w, h, src.y.clone()),
-            plane(cw, ch, chroma(&src.cb)),
-            plane(cw, ch, chroma(&src.cr)),
+            plane(w, h, src.y().to_vec()),
+            plane(cw, ch, chroma(src.cb())),
+            plane(cw, ch, chroma(src.cr())),
         ];
         let payload = encode(
             &EncodeInput {
@@ -299,9 +399,9 @@ fn two_coefficient_pictures_in_one_frame() {
             data,
         };
         let planes = vec![
-            plane(w, src.y.clone()),
-            plane(cw, src.cb.clone()),
-            plane(cw, src.cr.clone()),
+            plane(w, src.y().to_vec()),
+            plane(cw, src.cb().to_vec()),
+            plane(cw, src.cr().to_vec()),
         ];
         let payload = encode(
             &EncodeInput {
@@ -377,7 +477,7 @@ fn pipelined_frames_come_one_behind() {
 }
 
 /// A compositor made again on the first one's device (the frame clock started again after
-/// a panic, lab 452(b)) composes a picture kept on that device, made for the first one:
+/// a panic, a lab check) composes a picture kept on that device, made for the first one:
 /// a compositor on a device of its own can't (its bind group refers to a buffer its
 /// device doesn't have).
 #[test]
@@ -400,7 +500,7 @@ fn a_compositor_made_again_takes_the_first_ones_gpu_pictures() {
         mapped_at_creation: true,
     });
     let mut bytes = vec![0u8; size as usize];
-    for (p, src) in planes.iter().zip([&want.y, &want.cb, &want.cr]) {
+    for (p, src) in planes.iter().zip([want.y(), want.cb(), want.cr()]) {
         let pw = p.width as usize;
         for r in 0..p.height as usize {
             let at = p.offset as usize + r * p.row_bytes as usize;
@@ -485,7 +585,7 @@ fn composes_in_420_as_the_cpu_averages_down() {
                 g.out_chroma = OutChroma::S420;
                 let gpu = g.compose(&scene).unwrap();
                 assert_eq!(gpu.sampling, Sampling::S420, "{kind:?}");
-                assert_eq!(gpu.cb.len(), Frame::chroma_width(w) * h.div_ceil(2));
+                assert_eq!(gpu.cb().len(), Frame::chroma_width(w) * h.div_ceil(2));
                 let want = cpu.clone().into_420();
                 let d = max_diff(&gpu, &want);
                 assert!(d <= allowed, "4:2:0 {w}x{h} {kind:?} at {t}: off by {d}");
@@ -542,9 +642,9 @@ fn a_420_picture_passes_through_a_420_program() {
             data,
         };
         let planes = vec![
-            plane(w, h, src.y.clone()),
-            plane(cw, ch, half(&src.cb)),
-            plane(cw, ch, half(&src.cr)),
+            plane(w, h, src.y().to_vec()),
+            plane(cw, ch, half(src.cb())),
+            plane(cw, ch, half(src.cr())),
         ];
         let payload = encode(
             &EncodeInput {
@@ -743,12 +843,13 @@ fn the_gpu_makes_the_hdr_program_the_cpu_makes() {
         for transfer in [Transfer::Pq, Transfer::Hlg] {
             g.set_hdr(transfer);
             g.compose(&scene).unwrap();
-            let Some(gpu) = g.take_hdr() else {
+            let Some((gpu, is_420)) = g.take_hdr() else {
                 // (Its 16-bit pictures more than this GPU's buffers take: made on the CPU.)
                 eprintln!("{w}x{h} {transfer:?}: no HDR program on this GPU: not tested");
                 continue;
             };
-            let cpu = ToHdr::new(transfer, 203.0).picture(&a.y, &a.cb, &a.cr, w, h, 4);
+            assert!(!is_420, "P216 unless asked for 4:2:0");
+            let cpu = ToHdr::new(transfer, 203.0).picture(a.y(), a.cb(), a.cr(), w, h, 4);
             assert_eq!(gpu.len(), cpu.len(), "{w}x{h} {transfer:?}: P216's size");
             let worst = |r: std::ops::Range<usize>| {
                 gpu[r.clone()]
@@ -762,5 +863,65 @@ fn the_gpu_makes_the_hdr_program_the_cpu_makes() {
             assert!(y <= HDR_Y_STEPS, "{w}x{h} {transfer:?}: Y off by {y}");
             assert!(c <= HDR_C_STEPS, "{w}x{h} {transfer:?}: Cb Cr off by {c}");
         }
+    }
+}
+
+/// The HDR program written 4:2:0 (P016, §S.2a) is the P216 one with each pair of chroma
+/// rows averaged, rounded up, to the bit (as idn-ffmpeg's P010 writer takes P216 down):
+/// a still picture and a mix under way, PQ and HLG, an odd height too. The 8-bit pass
+/// stays 4:2:2 meanwhile (its pictures go up 4:2:2 to be lifted).
+#[test]
+fn the_hdr_program_in_420_is_p216_averaged_down() {
+    use crate::frame::varied;
+    use idn_open_protocol::color::Transfer;
+    let _one = crate::GPU_TESTS.lock_ok();
+    for (w, h) in [(1280, 720), (640, 361)] {
+        let Some(mut g) = gpu(w, h) else { return };
+        let a = Arc::new(varied(w, h, 5, false));
+        let b = Arc::new(pattern(w, h, 2));
+        let scenes = [None, Some(0.4)].map(|t| Scene {
+            width: w,
+            height: h,
+            program: Layer::fitted(a.clone(), w, h),
+            transition: t.map(|t| (Layer::fitted(b.clone(), w, h), Kind::Mix, t)),
+            ftb: 0.0,
+            pattern: None,
+            stinger: None,
+        });
+        for transfer in [Transfer::Pq, Transfer::Hlg] {
+            g.set_hdr(transfer);
+            // (The 8-bit pass asked for 4:2:0: an HDR program's stays 4:2:2.)
+            g.out_chroma = OutChroma::S420;
+            for scene in &scenes {
+                g.hdr_420 = false;
+                let eight = g.compose(scene).unwrap();
+                assert_eq!(eight.sampling, Sampling::S422, "the 8-bit pass");
+                let Some((p216, false)) = g.take_hdr() else {
+                    eprintln!("{w}x{h} {transfer:?}: no HDR program on this GPU: not tested");
+                    return;
+                };
+                g.hdr_420 = true;
+                g.compose(scene).unwrap();
+                let (p016, is_420) = g.take_hdr().expect("the HDR program again");
+                assert!(is_420, "written 4:2:0");
+                let n = w * h;
+                let ch = h.div_ceil(2);
+                assert_eq!(p016.len(), n + w * ch, "{w}x{h} {transfer:?}: P016's size");
+                assert_eq!(&p016[..n], &p216[..n], "{w}x{h} {transfer:?}: luma");
+                let c = &p216[n..];
+                for r in 0..ch {
+                    let (r0, r1) = (2 * r * w, (2 * r + 1).min(h - 1) * w);
+                    for i in 0..w {
+                        let want = (c[r0 + i] as u32 + c[r1 + i] as u32).div_ceil(2) as u16;
+                        assert_eq!(
+                            p016[n + r * w + i],
+                            want,
+                            "{w}x{h} {transfer:?}: chroma row {r}, sample {i}"
+                        );
+                    }
+                }
+            }
+        }
+        g.out_chroma = OutChroma::S422;
     }
 }

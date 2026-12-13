@@ -12,7 +12,9 @@
 //! starves nor overruns its buffer, without clicks or audible pitch change.
 //!
 //! ```no_run
-//! use idn_open_protocol::api::{Output, OutputConfig, Publisher, PublisherConfig};
+//! use idn_open_protocol::api::{
+//!     AudioOptions, Output, OutputConfig, Publisher, PublisherConfig,
+//! };
 //! use idn_audio::{Capture, CaptureConfig};
 //! use std::sync::Arc;
 //!
@@ -20,7 +22,12 @@
 //! let out = Arc::new(Output::new(&p, OutputConfig::new("Mixer")).unwrap());
 //! let o = out.clone();
 //! let capture = Capture::start(&CaptureConfig::default(), move |block, timecode| {
-//!     let _ = o.send_audio(block, Some(timecode));
+//!     // The capture's own block: taken to be sent (its channels made anew for the next).
+//!     let opts = AudioOptions {
+//!         timecode: Some(timecode),
+//!         ..AudioOptions::default()
+//!     };
+//!     let _ = o.send_audio(std::mem::take(block), opts);
 //! })
 //! .unwrap();
 //! ```
@@ -297,10 +304,29 @@ fn find_device(name: Option<&str>, input: bool) -> io::Result<cpal::Device> {
         None => Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
-                "no {dir} device named {name:?} ({} {dir} devices here: see the device list)",
-                all.len()
+                "no {dir} device named {name:?} ({} {dir} devices here: see the device list){}",
+                all.len(),
+                missing_plugin(name)
             ),
         )),
+    }
+}
+
+/// What is missing when the sound server's ALSA device `name` isn't there (Linux: the
+/// virtual devices are reached through it): the package that brings it, for the error.
+/// Empty for any other name.
+fn missing_plugin(name: &str) -> &'static str {
+    if !cfg!(target_os = "linux") {
+        return "";
+    }
+    match name {
+        "pipewire" => {
+            "; PipeWire's ALSA device is missing: install the pipewire-alsa package (PipeWire's ALSA plugin)"
+        }
+        "pulse" => {
+            "; PulseAudio's ALSA device is missing: install the ALSA PulseAudio plugin (libasound2-plugins, alsa-plugins-pulseaudio or pulseaudio-alsa, by distribution)"
+        }
+        _ => "",
     }
 }
 
@@ -329,6 +355,45 @@ fn fixed_buffer(supported: &cpal::SupportedBufferSize, want: u32) -> Option<u32>
     }
 }
 
+/// The rate and channel count to open `device` with (`input`: for capture): `rate` and
+/// `channels` where the device offers them together in its default sample format, else
+/// the count asked at its default rate (its channels matter more than a converter), else
+/// the rate asked with its default count, else its default. A card run at the rate its sound is wanted at passes it through,
+/// with no converter and its delay (code review). Windows' shared engine runs at the
+/// device's mix format whatever is asked (it converts on its own, and the low-latency
+/// mode needs that format): the rate asked is not taken there.
+fn pick_format(
+    device: &cpal::Device,
+    input: bool,
+    default: &cpal::SupportedStreamConfig,
+    rate: Option<u32>,
+    channels: Option<u16>,
+) -> (u32, u16) {
+    let (d_rate, d_ch) = (default.sample_rate(), default.channels().max(1));
+    let rate = rate.filter(|_| !cfg!(windows)).unwrap_or(d_rate);
+    let ch = channels.unwrap_or(d_ch).max(1);
+    if (rate, ch) == (d_rate, d_ch) {
+        return (d_rate, d_ch);
+    }
+    let ranges: Vec<cpal::SupportedStreamConfigRange> = if input {
+        device.supported_input_configs().ok().map(Iterator::collect)
+    } else {
+        device.supported_output_configs().ok().map(Iterator::collect)
+    }
+    .unwrap_or_default();
+    let offers = |r: u32, c: u16| {
+        ranges.iter().any(|x| {
+            x.channels() == c
+                && (x.min_sample_rate()..=x.max_sample_rate()).contains(&r)
+                && x.sample_format() == default.sample_format()
+        })
+    };
+    [(rate, ch), (d_rate, ch), (rate, d_ch)]
+        .into_iter()
+        .find(|&(r, c)| offers(r, c))
+        .unwrap_or((d_rate, d_ch))
+}
+
 /// Of processes (pid, parent) of one program, the first whose parent isn't one of them
 /// (the top of its tree); the first of all if each has one among them (a cycle of reused
 /// ids).
@@ -353,5 +418,15 @@ mod tree_tests {
         assert_eq!(super::top_of_tree(&[]), None);
         // Ids reused in a cycle: the first.
         assert_eq!(super::top_of_tree(&[(1, 2), (2, 1)]), Some(1));
+    }
+
+    /// The sound server's ALSA device missing names the package that brings it (Linux);
+    /// any other device, nothing.
+    #[test]
+    fn a_missing_sound_server_device_names_its_package() {
+        let linux = cfg!(target_os = "linux");
+        assert_eq!(super::missing_plugin("pipewire").contains("pipewire-alsa"), linux);
+        assert_eq!(super::missing_plugin("pulse").contains("libasound2-plugins"), linux);
+        assert_eq!(super::missing_plugin("Focusrite USB"), "");
     }
 }

@@ -90,17 +90,28 @@ impl Enrollment {
             }
         };
         let tracked = (|| {
+            let sock = net.try_clone()?;
+            // Checked holding the sessions: a revocation list installed, or the
+            // credentials lost, while this ran is seen here, or its sweep finds this
+            // session listed (bug run 2026-12: checked first, it could be listed after the
+            // sweep, and went on). (The peer told with the lock let go.)
+            let mut s = self.sessions.lock_ok();
             let Some(c) = self.creds() else {
+                drop(s);
                 refused("this device has no site credentials any more");
                 return Err(err("no device credentials any more"));
             };
-            let info = c.anchor.verify(peer_cert).inspect_err(|_| {
-                refused(
-                    "your site certificate is no longer accepted (revoked by the site authority)",
-                )
-            })?;
-            let sock = net.try_clone()?;
-            let mut s = self.sessions.lock_ok();
+            let info = match c.anchor.verify(peer_cert) {
+                Ok(info) => info,
+                Err(e) => {
+                    drop(s);
+                    refused(
+                        "your site certificate is no longer accepted (revoked by the site \
+                         authority)",
+                    );
+                    return Err(e);
+                }
+            };
             // Forget sessions that have ended.
             s.retain(|(_, t)| session_alive(t));
             s.push((info.serial, sock));

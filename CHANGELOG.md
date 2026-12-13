@@ -33,6 +33,300 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [v0.4.26-Beta61-PraisingPanda] — 2026-12-12 (pre-release)
+
+Crates 0.4.26. Built on v0.4.10-Beta51: the site clock (modules sample-locked to the
+site's time, sound lanes passing through untouched when both ends follow it, per-input
+picture and sound delays in the switcher), the switcher's frame synchroniser, the Site
+Manager's delivery (LAN and link as fallbacks of each other), tags and events, a
+workspace-wide code review, and two bug-fix runs. Lab-run on Linux; the Windows zip is
+not lab-checked.
+
+Known issue: a sound lane on 10 ms blocks that passes through (both ends on the site
+clock) may, about once in ten minutes, set itself right by about 2 ms more than a change
+of its own level called for, and take two or three 1 ms corrections over the next half
+minute to settle. It keeps passing through; lanes on 6 ms blocks are not affected.
+
+### Changed (breaking)
+
+- **Crates split out of `idn-open-protocol`** (no behaviour change; import paths change):
+  `idn_open_protocol::web` → `idn_web` (the features `http-client` and `axum` move to
+  `idn-web`), `::library` → `idn_library`, `::doctor` → `idn_doctor`,
+  `::trust::{Authority, AuthorityConfig, AuthorityEvent, EnrolledDevice, JoinRequest,
+  KeyRequest, NodeReport, NodeTraffic, AlertEntry, ALERTS}` → `idn_authority`,
+  `::node::bridges` and `::node::session` → `idn_node_support`. `release` is the crate
+  `idn-release-file`, re-exported at the old path; `KeyGrant` / `KeyStatus` stay in
+  `trust`. A Discovery Server with an authority is started with
+  `authority.discovery_server(port)`, without one `DiscoveryServer::start(port)`.
+  `RouterSet::apply` takes `&[(String, String)]` (router, source).
+- **Admin code and admin certificate removed:** `Authority::admin_code`,
+  `idn_admin_claim`, `EnrollmentConfig.admin_code`, the Node's `admin_code` setting, the
+  CLI's `--admin-code`, `urn:idn:role:admin`, `CertInfo.admin`, and the `admin` flag on
+  `channel::Peer`, `DirEntry`, `EnrolledDevice`, the Site Manager's machine list and the
+  Node's site list (`RememberedSite.role`) are gone, as are `idn_admin` requests over the
+  trust connection. Changing the media library's folders or settings on another machine
+  takes a site token for engine `node` with `control` (`Library::set_admin_token`,
+  `LibraryServer::set_admin_check`). `devices.tsv` keeps its fourth column (always 0).
+- **Sound blocks are shared, not copied:** `AudioBlock.channels`, `MediaFrame.audio` and
+  `TappedFrame.audio` are `Vec<Samples>` (read-only, shared buffers), not
+  `Vec<Vec<f32>>`. Build blocks with `AudioBlock::new(rate, channels)`;
+  `AudioBlock::shared` and `SamplePool` send one block to several outputs with no copy
+  and no allocation per block. A received `AudioIn` gives its buffers back to the input
+  when dropped: move channels out with `take_channels()`, pass them on with
+  `share_channels()`; `AudioIn::new` for blocks built by hand.
+- **One `Output::send_audio(block, AudioOptions { timecode, timestamp, coded,
+  paced_by_site })`** replaces `send_audio`, `send_audio_at`, `send_audio_coded` and
+  `send_audio_coded_at`. `VideoFrame`'s pixels are one enum (`Pixels::{Rgba, P216,
+  P016}`); the constructors `rgba` / `bgra` / `p216` / `p016` are unchanged.
+- **Library:** `token::verify` takes the site's options whole (it checks a user's
+  not-before and a token's own revocation mark). `idn_ffmpeg`'s `Muxer::finish` returns
+  a `Result`: a file that could not be finished is an error. `idn_link::lf` gains
+  `final_answer` / `is_final_answer`.
+- **Joining a site (wire change):** a joining device signs a key proof (`sig` on
+  `<idn_nonce>` and on `<idn_code_confirm>`), checked before anyone is asked, and only
+  one commitment is taken per join. Devices on earlier builds can't join a site on this
+  one, nor the other way round: update every machine together.
+- **Switcher lip sync:** the command `audio_offset` is replaced by `input_delay {id,
+  picture_ms?, sound_ms?}` (picture 0–2000 ms, its own sound going with it; sound −500
+  to 2000 ms, below zero the picture waits instead); state `inputs[].audio_offset_ms`
+  is replaced by `inputs[].delay {picture_ms, sound_ms, held, held_mb, held_mb_most,
+  hold_ms, reached_ms, cut_short}`. Library: `input_audio_offset` →
+  `input_delays(id, picture_ms, sound_ms)` and `input_delays_now`. `audio {delay_ms}`
+  (0–2000) now holds only sound that comes without pictures (a desk's mix, a card, routed
+  sound), the same whichever input shows. Saved numbers load as sound delays. What a
+  delay holds back now counts in the sound's timestamps, so recordings and receivers
+  that play by timestamps keep it (they undid it before).
+- **Site Manager events:** one outage of a machine is one `offline` and one `online`
+  event: the link's for a machine with a link record, the trust connection's for the
+  rest (a machine reached both ways logged each change twice). The roll-up's
+  "isn't reporting" is no longer an event of its own; it stays in the status's
+  `attention` list. The end of a roll-up problem names the machine and how long it lasted.
+  `device_online` / `device_offline` are unchanged. `GET /api/events` takes `after` and
+  `limit` only: any other parameter is refused with 400, naming it.
+- **Site Manager API:** `GET /api/modules` lists the scopes in the order they apply
+  (site, tags, machines), then by name. A remote address may hold at most
+  `IDN_LINK_PER_ADDRESS` machine links at once (default 128, 0 for no limit; IPv6
+  counted per `/IDN_LINK_IPV6_BLOCK`, default 64; loopback not counted), counted from
+  the WebSocket upgrade: one more is answered 429 "too many links from this address".
+  A body route without a key is 401 (was 415/422); bad input 400 and a refusal 403 where
+  they were 500.
+- **Update offers:** a machine that gives no answer on the LAN within 10 s is sent the
+  release over its link when that is connected. `POST /api/updates` answers `{machines,
+  via: {name: "lan" | "link"}, held, unanswered, refused}` (`held`: gone to the link
+  while it doesn't reach the machine, delivered when it connects; `unanswered`: sent
+  with no answer, not refused; settled by the machine's next report); a rollout job's `sent` entries
+  carry `via` and may be `state: "unanswered"` (`ok: false`). Audit: `update.offer`
+  before anything is sent, then `update.delivery` per machine. A tag offer reaches
+  machines on the LAN only too.
+- **Remote access:** the start settings' DDNS updater and tunnel (`IDN_DDNS…`,
+  `IDN_TUNNEL…`) are copied into the saved settings once, at the first start that has
+  either while no remote access is saved (tokens into the private tokens file). From
+  then on the API owns them: `GET /api/remote-access` shows them, a saved `null` is off,
+  and the environment is no longer read for them.
+- **Restore:** switches off the backup's named API keys (`revoked_by: "restore"`) and
+  every person's login tokens unless kept (`--keep-api-keys` / `"keep_api_keys": true`,
+  `--keep-login-tokens` / `"keep_login_tokens": true`, or the terminal's prompt). The
+  link key, machines and paired devices are untouched. A restore leaves
+  `restore-pending.renew` in the state folder until the next start has renewed; a site
+  CA missing beside its machine list stops the start instead of making a new one.
+- **Backups:** scheduled files are `site-backup-HOST-SITEID-YYYYMMDD-HHMMSS.idnsite`
+  (`-2`, `-3`… for a second one within the same second); only that exact pattern is
+  pruned. Snapshot folders are mode 0700.
+- **Desk:** `bus:J` numbers the buses in processing order (saved routes using the old
+  numbers point at other buses). A switcher output the desk brings in by itself goes on
+  no channel: the channels on its two inputs not yet placed are parked, and a pair whose
+  channel is on the desk already is not taken (it went to main at 0 dB, and with the
+  switcher taking the desk's mix the sound fed back). The same for a route from a
+  switcher output that is there already (kept from before, or made in the matrix); such
+  an output is not given a second pair of inputs.
+- **MQTT:** the retained `idn/site/dead-letters` is `{"open": n, "dropped": total}`;
+  dead letters are kept 30 days from the last refusal and 1 000 per machine
+  (`IDN_DEAD_MAX_DAYS`, `IDN_DEAD_MAX_PER_MACHINE`). A session holds at most 1 000 topic
+  filters; a message over the client's Maximum Packet Size is dropped; a 3.1.1 QoS 1
+  publish the broker couldn't keep closes the connection unacknowledged.
+- **Programs:** `idn audio speaker` no longer takes `--app` (use `idn audio send --app`);
+  on Linux `idn audio mic` with no `--device` always makes its own microphone. Programs
+  may not send `audit.*` messages.
+- **Site Manager command line:** `admin-password` keeps the administrator's tokens unless
+  asked (`--remove-tokens`, `--revoke-tokens ID,…`, `--keep-tokens`); a password changed
+  in the panel or the API withdraws them as before. A bad flag on `admin-password`,
+  `backup`, `restore` or `restore-snapshot` prints the usage.
+
+### Added
+
+- **Site clock, automatic protocol:** `clock-protocol=auto` (the default): the machine
+  running the Site Manager, or one with network audio on, bridges to equipment whose
+  leader speaks PTP v1 (AES67 off), and goes back to v2 after `IDN_CLOCK_AUTO_BACK_S`
+  (300, 4–86400) without one. `<clock>` adds `speaks="v2|both"` and the grandmaster's
+  priority1. `ClockInfo::rate_ppm()`; `idn-node status` prints the clock map's rate
+  ("rate +12.3 ppm") and the panel's status carries `clock.rate_ppm`.
+- **Modules on the site's time:** the switcher's frame clock (`clock {follow: auto |
+  own}`, state `clock`, `clock_source`; `IDN_SWITCHER_CLOCK=own`), captured sound fitted
+  to site time, captured pictures stamped at their moment of capture
+  (`api::timestamp_at`, `timestamp_ago`), the media player, HLS ingest and screen share
+  paced by `audio::pace::SiteRate` (status `paced_by`), output timecodes from site time
+  when the caller gives none, stream ingest following the sender's clock. Pictures (and
+  sound sent with them) carry the site clock's tag; a sender paced by it says
+  `<x_idn_clock gm paced="site"/>` (`AudioOptions::paced_by_site`), and a lane by time on
+  a site-paced consumer passes such a source through after two steady seconds.
+  Timestamps don't step when the site clock goes.
+- **Lane reports:** `LaneStats::lock_state()` ("locked", "correcting N ppm", "no sound"
+  after 2 s without a block: `LaneStats::source_stopped`) and `LaneStats::cost`; in the
+  desk's state (`lanes[].lock`, `lanes[].cost`, feeds and cards), per route in the
+  Node's and the Site Manager's status (`routes[].lock`, `routes[].cost`, attribute
+  `lock_stopped="1"`), a screen's `stats.sound.cost`, and every routable receiver
+  (switcher, OBS, the ASIO driver, the network audio bridge, the plugins host).
+  `LaneConfig::extra_ms`: a delay held on top of the level an adapting lane needs.
+  `Mixer::fill_planar_at` and `audio::block_due` for a consumer that knows when its
+  block is due.
+- **Switcher frame synchroniser:** an input on the site clock at the program's rate has
+  each picture placed by its site time on the frame grid and shown a fixed whole number
+  of frames later, so none is shown twice or passed over. On by default; `clock
+  {frame_sync: false}` turns it off (kept in `clock.json`); state `frame_sync` and
+  `inputs[].frame_sync_ms`. Such inputs' pictures may show up to about a frame and a
+  half later than before.
+- **Switcher, more:** a source faster than the program is picked by the site's grid
+  (`inputs[].grid_skipped`; `IDN_SWITCHER_GRID_PICK=off`), one at twice the rate or more
+  thinned by the pictures' own times (`inputs[].thinned`); delayed pictures' memory capped
+  (`IDN_SWITCHER_HELD_MB`, 2048 MiB, GPU included; a `delay_short` problem while a hold
+  is cut short); `audio.lane` and `audio.routed_lanes` (`{from, by_time, lock}`);
+  `inputs[].decode` names the decoder (`cpu`, `gpu`, `gpu-reconstruct`, `vaapi`,
+  `vaapi (downloaded)`, `nvdec`, `d3d11va`, `d3d12va`); `stream_add` (and `go_live`, a
+  saved destination's `body`) refuses an unknown field, naming the right one. A
+  switcher started before its Node finds it within 5 s.
+- **4:2:0 to receivers:** `InputConfig::accept_420` (on by default) tells a sender this
+  receiver takes 4:2:0 (`x_idn_420`): pictures from an IDN switcher composing in 4:2:0
+  can arrive as SHQ0. `idn recv --no-420`. An HDR program in 4:2:0 goes out at high
+  precision (`VideoFrame::p016`).
+- **Display:** a screen on the site's grandmaster plays sound by time (status `sound
+  {by_time, latency_ms, late_ms, lock}`); a wall's pictures on directly driven screens
+  are shown at the refresh nearest their moment (status `pictures {by_time, refresh_ms,
+  early, on_time, late, skipped, mean_ms, worst_ms}`; `IDN_DISPLAY_BY_TIME=0` turns it
+  off).
+- **Site Manager:** any machine of the machine list can be tagged, one on the LAN only
+  too (kept by fingerprint until its link record is made; a fingerprint that is no
+  machine of the site is 404); the machine list carries `tags`. Settings a machine
+  hasn't taken are owed and sent again every `IDN_SETTINGS_RETRY_S` (15) while it is
+  reached either way; the audit's `module.put` carries `via` (`{fingerprint: "link" |
+  "lan" | "pending" | "refused"}`). A trust connection with no report for
+  `IDN_NODE_SILENT_S` (75) no longer counts as reaching the machine (the machine list
+  leaves its `trust` out). `update.delivery` audit entries carry `via`, `result`
+  (`sent`, `held for the link`, `unanswered`, `refused`), `why`, and later `settled`.
+  `GET /api/machines/{fp}/to` and `DELETE
+  /api/machines/{fp}/to/{id}` list and drop what waits to go down to a machine
+  (`IDN_DOWNLINK_TRIES`, 10). Per-machine inbox limits (`IDN_INBOX_MAX_ITEMS`,
+  `IDN_INBOX_MAX_MB`; past them `inbox_full` dead letters). Login tokens revoked one by
+  one with the Site Manager stopped (`tokens [--user NAME]`, `revoke-token ID…`; on
+  Postgres a running Site Manager follows them within 5 s; `IDN_TOKENS_PER_USER`, 200).
+  The file store's room from an index in memory (`IDN_FILE_INDEX_WATCH`,
+  `IDN_FILE_INDEX_STILL_MS`, `_REWALK_S`, `_NAMES`, `_CHANGED`).
+- **Site link:** sources on a remote end whose campus has no Discovery Server (mDNS
+  only) are offered to the main site and served when asked for.
+- **Gateway:** `StreamSettings::cut_stops` (site option `gateway.cut_stops`, default on):
+  a stop of the output where sound had been coming is cut out of a recording or stream,
+  and a forward jump of the clock never leaves a hole.
+- **Receivers writing files:** `InputConfig::keep_media` never drops sound or compressed
+  frames from the queue (only decoded pictures count against it). `idn recv --out` uses
+  it and fills sound lost on the way (half a block to 5 s) with silence, said in its
+  summary. `SenderReport::shq_encodes` (`x-idn-shq-encodes`): a sender's SpeedHQ
+  encodes so far; `idn send` and `idn recv` print "encodes N", and `idn recv` prints
+  "encode – (multicast)" for a multicast receiver. `VideoIn::decoder` and
+  `VideoDecoder::decoding()` say what decoded a picture. A multicast receiver's report
+  carries `group_q`.
+- **Audio capture:** a device that delivers faster than its rate (no clock, such as
+  ALSA's `null`) is paced to its rate and reported (the device's health `Failing`, the
+  desk's and the switcher's card `error`, `CaptureStats::problem`). Linux desktop sound
+  is recorded through a `parec` child, started again if it ends.
+- **Environment switches:** `IDN_CLOCK_AUTO_BACK_S`, `IDN_DEAD_MAX_DAYS`,
+  `IDN_DEAD_MAX_PER_MACHINE`, `IDN_DISPLAY_BY_TIME`, `IDN_DOWNLINK_TRIES`,
+  `IDN_FILE_INDEX_*`, `IDN_INBOX_MAX_ITEMS`, `IDN_INBOX_MAX_MB`, `IDN_INPUT_OPEN_RETRY_S`
+  (display, OBS plugin, 30), `IDN_LINK_IPV6_BLOCK`, `IDN_LINK_PER_ADDRESS`,
+  `IDN_MACHINE_NUMBERS` (1024), `IDN_NODE_SILENT_S`, `IDN_OSC_PUSH_MS` (desk, 50),
+  `IDN_SETTINGS_RETRY_S`, `IDN_SWITCHER_CLOCK`, `IDN_SWITCHER_GRID_PICK`,
+  `IDN_SWITCHER_HELD_MB`, `IDN_TEMP_LEFTOVER_S` (3600: a program clears its own
+  leftover `.tmp` files at start), `IDN_TOKENS_KEPT_DAYS` (30), `IDN_TOKENS_PER_USER`,
+  `IDN_UPDATE_SENDS` (16).
+- **napi `index.d.ts`:** held to the engine's types by tests; `LinkRecord` gains
+  `fingerprint`, `name`, `revoked`, `online.rtt_ms`, `left` is optional; `Machine.tags`;
+  `waitingDown(fp)`, `dropDown(fp, id)`.
+
+### Changed
+
+- **Mixer lanes:** an adapting lane by time counts a device block, a resampler chunk and
+  the filter's delay in its need, so its first settling is one step that holds; the
+  level's own change is neither a jump nor drift; a second's move beyond any correction
+  is not learned as drift; drift is measured while passing through, small changes of
+  the level taken out of it. Passing through ends for drift at the third correction the
+  same way within 5 minutes of the last (it was the second, whichever way). The second
+  a lane's level changed in is not judged while passing through (half of a 2 to 4 ms
+  change was taken for the clocks').
+- **Switcher:** the program-sound delay on routed sound is held on top of the buffer the
+  lane adapted to, so the sound is later by the full value asked (it added only the
+  difference before). The CPU's HDR copy runs on the shared worker pool and counts in
+  the frame's parts.
+- **Recordings:** when a recording's sound stops while its pictures go on, the second
+  before the silence starts is filled with silence (it was dropped, putting the sound
+  ahead of the pictures for the rest of the file).
+- **Secure QUIC and the site link:** a sender's address is proven with a QUIC Retry
+  before it takes one of the address's places; the site link does the same for
+  unproven addresses once half its handshake places are taken.
+- **WebRTC:** only a STUN request with a valid MESSAGE-INTEGRITY routes to its session;
+  viewing and listening sessions share one UDP media port. A remote screen viewer who
+  joins starts at the next keyframe.
+- **OMT receiver:** a quiet video connection stays; a source gone is noticed by TCP
+  keepalive (about 25 s).
+- **RTMP inputs** listen in rounds of 60 s, so a pusher that hung while connecting no
+  longer blocks the input.
+- **Same-machine receivers:** a receiver that can take the rings is not joined until
+  they were offered and answered, sound-only ones too; multicast receivers' figures are
+  what the stream really sent, and a picture is encoded once for the group.
+- **Screen capture** sends packed RGB opaque (SHQ2) whatever the pixel format says.
+- **Other behaviour changes:** display thumbnails one a second per screen (503 until
+  one is kept); IDN Data uploads keep 2 GB free and drop partial uploads after 24 h;
+  library uploads end after 15 min without a byte; an output endpoint may not be named
+  "IEM"; a stinger's input is taken by id or label, an unknown one an error; Voice's
+  session cookie is `Secure` over HTTPS and HTTPS connections idle out after 60 s; an
+  all-call reaches only the channels it started in; a failed multicast join falls back
+  to unicast.
+
+### Fixed
+
+- **Switcher:** a program recording or stream started through the service got nothing; GPU zoom and stinger bars as on the CPU; the multiview's mix tile; track
+  sound carried, not dropped; virtual shots' small picture; a disconnected input's held
+  pictures; moving filters redraw the picture shown; a shortened delay in force at once;
+  every receiver of a thinned source keeps the same pictures; a late Node, and the
+  Node's stand-in clock taken for the site's; HDR copy counted; a scene layer's rect
+  bounded.
+- **Desk and sound:** a lost output card opened again in place; cards opened at the
+  desk's rate and block; VST3 process context, state and failures; a plugin crash
+  blamed on the one plugin; a receiver's first connection no longer waits for the disk
+  (up to 1.6 s of lost sound); a lane's target change read as −200 ppm of drift; a
+  stopped source's lane read "locked"; the network outputs and the switcher's monitor
+  stamped by the block's due time; carried sound's timestamp up to a second late.
+- **Site Manager:** the store moved into Postgres before anything writes; revoked API
+  keys stopped at every start; only the machine's final answer drops a file offer; a
+  refused downlink item is a dead letter at once; rollouts kept across restarts; a
+  backup's copy of the store in one commit (it took about 40 s); a link-only start
+  switches off login tokens after a restore; a stored rename kept for a machine that
+  stops reporting; a punch refusal names both addresses and says the link stays.
+- **Trust and link:** a denied join no longer ends an enrolled machine's membership; a
+  revocation list from the link closes sessions; a Node switching sites closes the old
+  site's sessions; notices and pairing requests counted per device; a typed code tried
+  once; the key memory has one writer and keeps at most 512 names.
+- **Node:** route state text capped; a full SQL link page holds back its last group; a
+  one-time link ended only while it is still one; `idn-node join` takes its options in
+  any order and offers the name set before the join; the MQTT port message suggests a
+  free port.
+- **Core, media I/O and apps:** a conversion not finished leaves nothing in place; split
+  recordings keep picture and sound; HDR never skips the tone map on GPU encode; input
+  open retried with back-off; a stopped captions draft taken down; the Wayland
+  screen-capture session closed; router names compared in any case; a QUIC-only Voice
+  client keeps trying QUIC; an IEM OK counts only as the answer to its own SUBSCRIBE;
+  Voice channel numbers past 32 bits are no channel; the MQTT 5 DISCONNECT's stray byte.
+- **Fewer copies and allocations** on the media paths: shared picture planes in the
+  switcher, one frame copy per send in the gateway, pooled sound buffers on the sending
+  and receiving sides, no allocation on the desk's audio thread, OSC pushes batched.
+
 ## [v0.4.10-Beta51] — 2026-12-09 (pre-release)
 
 Crates 0.4.10. Built on v0.4.9-Beta50: the Android display library, HDR tone mapping on

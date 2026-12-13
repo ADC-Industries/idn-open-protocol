@@ -82,7 +82,7 @@ impl OneTimeCode {
 }
 
 /// Failed code tries by address, an IPv6 address by its /64 (one host may take a new one
-/// in it for each try; [`crate::web::limits::address_key`]): their times (Unix seconds),
+/// in it for each try; [`crate::access::limits::address_key`]): their times (Unix seconds),
 /// the last window's. Its limits are [`ADDRESS_FAILS`] in [`ADDRESS_WINDOW`] unless set
 /// ([`with_limits`](Self::with_limits)). A try is either noted when it failed
 /// ([`note`](Self::note)), or counted before it is checked and taken back when it was
@@ -131,7 +131,7 @@ impl AddressFails {
     /// seconds).
     pub fn limited(&mut self, addr: Option<IpAddr>, now: u64) -> Option<u64> {
         let window = self.window;
-        let addr = crate::web::limits::address_key(addr?);
+        let addr = crate::access::limits::address_key(addr?);
         let f = self.fails.get_mut(&addr)?;
         f.retain(|t| now < t + window);
         if f.is_empty() {
@@ -149,7 +149,7 @@ impl AddressFails {
 
     /// A failed try from `addr` at `now` (Unix seconds).
     pub fn note(&mut self, addr: Option<IpAddr>, now: u64) {
-        let Some(addr) = addr.map(crate::web::limits::address_key) else {
+        let Some(addr) = addr.map(crate::access::limits::address_key) else {
             return;
         };
         let window = self.window;
@@ -183,7 +183,7 @@ impl AddressFails {
         }
         self.note(Some(addr), now);
         Ok(Reserved {
-            addr: crate::web::limits::address_key(addr),
+            addr: crate::access::limits::address_key(addr),
             at: now,
         })
     }

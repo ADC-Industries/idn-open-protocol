@@ -29,6 +29,9 @@ fn an_independent_vertical_mix() {
     );
     assert!(sw.add_mix("Odd", 361, 640).is_err());
     let v = sw.add_mix("Vertical", 360, 640).unwrap();
+    // Not another output's name: two sources of one name.
+    assert!(sw.add_mix("Vertical", 360, 640).is_err(), "another mix's");
+    assert!(sw.add_mix("MixTest (Monitor)", 360, 640).is_err(), "the monitor's");
     let got = Arc::new(Mutex::new((0usize, 0usize, 0u8)));
     let g = got.clone();
     let _tap = sw
@@ -107,9 +110,10 @@ fn a_virtual_shot_crops_and_moves() {
     // The wide camera: dark on the left half, bright on the right.
     let cam = sw.add_input("Wide", Source::Feed).unwrap();
     let mut f = Frame::solid(W, H, Ycc(40, 128, 128));
+    let luma = f.y_mut();
     for y in 0..H {
         for x in W / 2..W {
-            f.y[y * W + x] = 200;
+            luma[y * W + x] = 200;
         }
     }
     sw.feed(cam, Arc::new(f)).unwrap();
@@ -319,9 +323,10 @@ fn virtual_shot_on_a_mix(gpu: bool) {
     // The wide camera: dark on the left half, bright on the right.
     let cam = sw.add_input("Wide", Source::Feed).unwrap();
     let mut f = Frame::solid(W, H, Ycc(40, 128, 128));
+    let luma = f.y_mut();
     for y in 0..H {
         for x in W / 2..W {
-            f.y[y * W + x] = 200;
+            luma[y * W + x] = 200;
         }
     }
     let f = Arc::new(f);

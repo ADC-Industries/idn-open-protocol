@@ -8,6 +8,7 @@
 
 use crate::site_settings::Scope;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// A way a machine reaches the Site Manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +17,16 @@ pub(crate) enum Way {
     Trust,
     /// The link.
     Link,
+}
+
+impl Way {
+    /// Its name as the API and the audit say it (`via`): `lan` or `link`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Way::Trust => "lan",
+            Way::Link => "link",
+        }
+    }
 }
 
 /// What goes to a machine, for choosing its way ([`Reach::way_for`]).
@@ -67,13 +78,25 @@ impl Reach {
 
     /// The way `purpose` takes to it now (see [`Purpose`]); `None`: not reached.
     pub(crate) fn way_for(&self, purpose: Purpose) -> Option<Way> {
+        self.ways_for(purpose).first().copied()
+    }
+
+    /// The ways `purpose` may take to it now, in the order they are tried ([`deliver`]:
+    /// the first that answers decides, one that doesn't answer passes it to the next;
+    /// a lab check). An update is held for the link of a machine the link knows but
+    /// doesn't reach now only when no other way reaches it: held there after the LAN gave
+    /// no answer, a machine that took it on the LAN (its answer lost) would be offered it
+    /// twice.
+    pub(crate) fn ways_for(&self, purpose: Purpose) -> Vec<Way> {
         let order = match purpose {
             Purpose::Settings => [Way::Link, Way::Trust],
             Purpose::Update | Purpose::Command | Purpose::Logs => [Way::Trust, Way::Link],
         };
-        // (An update may wait for a machine the link knows but doesn't reach now.)
-        let reached = |w: Way| self.on(w) || (purpose == Purpose::Update && w == Way::Link && self.held);
-        order.into_iter().find(|w| reached(*w))
+        let mut ways: Vec<Way> = order.into_iter().filter(|w| self.on(*w)).collect();
+        if ways.is_empty() && purpose == Purpose::Update && self.held {
+            ways.push(Way::Link);
+        }
+        ways
     }
 
     /// Whether a settings scope applies to it (the site: every machine; a tag; itself),
@@ -116,7 +139,7 @@ pub(crate) struct LinkSeen {
 /// connection when their Node does (`node_online`), and the link's machines (`link`: its
 /// records, connected now or not).
 pub(crate) fn presence(
-    devices: &[idn_open_protocol::trust::EnrolledDevice],
+    devices: &[idn_authority::EnrolledDevice],
     node_online: impl Fn(&str) -> bool,
     link: &[LinkSeen],
 ) -> Vec<Reach> {
@@ -180,16 +203,91 @@ pub(crate) fn presence_of(trust: &[TrustSeen], link: &[LinkSeen]) -> Vec<Reach> 
     out
 }
 
+/// How long a Node's trust connection may go without a report and still count as reaching
+/// it, by default, seconds (`IDN_NODE_SILENT_S`): a Node reports at least every 30 s, so
+/// two reports missed and some.
+pub const NODE_SILENT_DEFAULT_S: u64 = 75;
+
+/// How long a Node's trust connection may go without a report and still count as reaching
+/// it: `IDN_NODE_SILENT_S` (at least 10), else [`NODE_SILENT_DEFAULT_S`].
+pub(crate) fn node_silent_limit() -> Duration {
+    let secs = idn_common::switches::value("IDN_NODE_SILENT_S")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s >= 10)
+        .unwrap_or(NODE_SILENT_DEFAULT_S);
+    Duration::from_secs(secs)
+}
+
+/// Whether machine `fp`'s Node reports on its trust connection now: a session open and a
+/// report on it within [`node_silent_limit`]. A session that has said nothing for longer
+/// doesn't count: a LAN cut one way or both kept its session listed for minutes (TCP holds
+/// it while what was sent on it waits to be acknowledged), and every offer and setting
+/// waited out its time there first, again and again (a lab check: 198 s since its last
+/// report).
+pub(crate) fn node_reporting(a: &idn_authority::Authority, fp: &str) -> bool {
+    a.node_report_age(fp).is_some_and(|age| age <= node_silent_limit())
+}
+
+/// How one try on one way went ([`deliver`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tried<T> {
+    /// The machine took it (with its answer).
+    Taken(T),
+    /// The machine answered no (why): the other way would be told the same.
+    Refused(String),
+    /// No answer that way (why): not reached on it (`sent` false), or sent and no answer
+    /// in time (`sent` true: it may have taken it, its answer lost).
+    NoAnswer { why: String, sent: bool },
+}
+
+/// A way's error as a try: no answer. None in time means it went out (the machine may
+/// have it); not connected, or a connection that failed, means it is tried the other way
+/// as one that never arrived.
+pub fn no_answer<T>(e: &std::io::Error) -> Tried<T> {
+    Tried::NoAnswer {
+        why: e.to_string(),
+        sent: e.kind() == std::io::ErrorKind::TimedOut,
+    }
+}
+
+/// Delivers by `ways` in order (a machine's [`Reach::ways_for`]), `on` trying one: the
+/// first way that answers (taken or refused) decides, and is returned with how it went; one
+/// that doesn't answer passes it to the next (a link that doesn't answer before it is
+/// declared dead, a LAN cut off: a lab check). No way answered: `None`, and no
+/// answer with every way's why, `sent` if it went out on any (then it may have been taken,
+/// its answer lost: unanswered, not refused).
+pub fn deliver<W: Clone, T>(
+    ways: &[W],
+    mut on: impl FnMut(&W) -> Tried<T>,
+) -> (Option<W>, Tried<T>) {
+    let mut why: Vec<String> = Vec::new();
+    let mut sent = false;
+    for w in ways {
+        match on(w) {
+            Tried::NoAnswer { why: y, sent: s } => {
+                why.push(y);
+                sent |= s;
+            }
+            answered => return (Some(w.clone()), answered),
+        }
+    }
+    let why = if why.is_empty() {
+        "not reached either way now".to_owned()
+    } else {
+        why.join("; ")
+    };
+    (None, Tried::NoAnswer { why, sent })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn device(fp: &str, online: bool, revoked: bool) -> idn_open_protocol::trust::EnrolledDevice {
-        idn_open_protocol::trust::EnrolledDevice {
+    fn device(fp: &str, online: bool, revoked: bool) -> idn_authority::EnrolledDevice {
+        idn_authority::EnrolledDevice {
             fingerprint: fp.into(),
             name: format!("dev-{fp}"),
             kind: "output".into(),
-            admin: false,
             revoked,
             online,
             relay: false,
@@ -254,5 +352,76 @@ mod tests {
         assert!(both.in_scope(&scope("machine:both")) && !both.in_scope(&scope("machine:lan")));
         assert!(!lan.in_scope(&scope("tag:plant=PD")));
         assert!(!lan.in_scope(&scope("output:Program")), "an output isn't a machine");
+    }
+
+    /// The ways in order, each tried until one answers (a lab check): no answer on
+    /// one passes it to the next; a take or a refusal decides; none answering says whether
+    /// it went out.
+    #[test]
+    fn delivered_the_other_way_when_one_doesnt_answer() {
+        let both = Reach {
+            fingerprint: "m".into(),
+            trust: true,
+            link: true,
+            held: true,
+            ..Default::default()
+        };
+        assert_eq!(both.ways_for(Purpose::Settings), [Way::Link, Way::Trust]);
+        assert_eq!(both.ways_for(Purpose::Update), [Way::Trust, Way::Link]);
+        // A link record not connected: an update waits there only when nothing else
+        // reaches the machine.
+        let lan_held = Reach {
+            link: false,
+            ..both.clone()
+        };
+        assert_eq!(lan_held.ways_for(Purpose::Update), [Way::Trust]);
+        let held = Reach {
+            trust: false,
+            link: false,
+            ..both.clone()
+        };
+        assert_eq!(held.ways_for(Purpose::Update), [Way::Link]);
+        assert!(held.ways_for(Purpose::Settings).is_empty());
+
+        let mut tried = Vec::new();
+        let (way, t) = deliver(&both.ways_for(Purpose::Settings), |w| {
+            tried.push(*w);
+            match w {
+                Way::Link => Tried::NoAnswer {
+                    why: "no answer in time".into(),
+                    sent: true,
+                },
+                Way::Trust => Tried::Taken(7),
+            }
+        });
+        assert_eq!((way, t), (Some(Way::Trust), Tried::Taken(7)));
+        assert_eq!(tried, [Way::Link, Way::Trust]);
+        // A refusal decides: the other way isn't tried.
+        let (way, t) = deliver(&[Way::Trust, Way::Link], |w| match w {
+            Way::Trust => Tried::<()>::Refused("installed already".into()),
+            Way::Link => unreachable!("tried after a refusal"),
+        });
+        assert_eq!(way, Some(Way::Trust));
+        assert_eq!(t, Tried::Refused("installed already".into()));
+        // No way answered: whether it went out on one is said.
+        let (way, t) = deliver(&[Way::Trust, Way::Link], |w| Tried::<()>::NoAnswer {
+            why: format!("{w:?}"),
+            sent: *w == Way::Trust,
+        });
+        assert_eq!(way, None);
+        assert_eq!(
+            t,
+            Tried::NoAnswer {
+                why: "Trust; Link".into(),
+                sent: true
+            }
+        );
+        let (way, t) = deliver::<Way, ()>(&[], |_| unreachable!("no way to try"));
+        assert!(way.is_none() && matches!(t, Tried::NoAnswer { sent: false, .. }));
+        // An error's kind: none in time went out, not connected didn't.
+        let timed = std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer");
+        assert!(matches!(no_answer::<()>(&timed), Tried::NoAnswer { sent: true, .. }));
+        let gone = std::io::Error::new(std::io::ErrorKind::NotConnected, "not online");
+        assert!(matches!(no_answer::<()>(&gone), Tried::NoAnswer { sent: false, .. }));
     }
 }

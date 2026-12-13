@@ -246,7 +246,8 @@ uses nothing Linux-only (no desktop audio, no `/proc`, no Linux socket options).
  "app": "Fleet Driver", "version": "2.4.0",
  "transport": "auto", "link_connect_ms": 3000, "link_retry_s": 60,
  "link_keepalive_ms": 5000, "ws_connect_ms": 10000, "retry_overlap_ms": 3000,
- "hold_mic_s": 30, "fec_loss_pct": 10, "listen": true, "allow_plain": false}
+ "hold_mic_s": 30, "hold_cmd_s": 30, "hold_message_s": 600, "hold_sos_s": 3600,
+ "hold_cmds": 100, "fec_loss_pct": 10, "listen": true, "allow_plain": false}
 ```
 
 The enrolment or provisioning answer's fields keep their names: pass it with the
@@ -256,7 +257,10 @@ in the clear: such addresses are left out (never dialled) unless `allow_plain` (
 false) is set, for a site that allows plain handsets on a network the app trusts;
 loopback ones (`localhost`, `127.0.0.0/8`, `::1`) are always taken.
 Fingerprints: 64 hex digits, colons optional. `hold_mic_s` (0–300, default 30): how much
-of a talk is held while the link is down (below). `fec_loss_pct` (0–50, default 10): the
+of a talk is held while the link is down (below). `hold_cmd_s` (1–3600, default 30),
+`hold_message_s` (1–86400, default 600), `hold_sos_s` (1–86400, default 3600, not below
+the other two) and `hold_cmds` (1–10000, default 100): how long and how many other
+commands wait to be sent (below). `fec_loss_pct` (0–50, default 10): the
 loss the microphone's Opus plans its in-band FEC for; each packet then carries a coarse
 copy of the one before, so a frame the server dropped for a slow listener is rebuilt
 from the next (out of the same 24 kbit/s). Opus adds FEC only from about 10 %; 0 turns
@@ -327,6 +331,11 @@ A truck drives into a dead zone while its driver talks. Nothing of the talk is l
   move to QUIC. One sent in the second before a silent drop may arrive twice (an SOS
   twice is one alert: the server merges presses within `sos_merge_s`; a text message
   may show twice).
+- **But not for ever**: a command not yet sent after `hold_cmd_s` (30 s; a message
+  `hold_message_s`, 600 s; an SOS `hold_sos_s`, 3600 s) is dropped, not sent late (an
+  "answer" a minute late is worse than none). Past `hold_cmds` (100) waiting, the oldest
+  goes, an SOS only when no other is left. Joins and leaves are never dropped. Each one
+  dropped comes as an `error` event (`what`: its `t`; `error` starting "not sent").
 
 ## Transports and trust
 

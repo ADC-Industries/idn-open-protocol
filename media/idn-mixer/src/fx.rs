@@ -459,6 +459,26 @@ impl FxState {
         }
     }
 
+    /// Whether a change to `e` replaces the unit playing (no unit counts as kind none): a
+    /// unit to make, or one to free.
+    pub fn needs(&self, e: &Effect) -> bool {
+        self.unit.as_ref().map_or(EffectKind::None, FxUnit::kind) != e.kind
+    }
+
+    /// As [`FxState::prepare`], with a unit made ahead for `e` with the desk's lock let go
+    /// (code review): swapped in when it is the kind needed, `made` then holding the unit
+    /// it replaced, for the caller to free with the lock let go. Without one (or of
+    /// another kind), as [`FxState::prepare`].
+    pub fn prepare_with(&mut self, e: &Effect, rate: f32, made: Option<&mut MadeFx>) {
+        match made {
+            Some(m) if self.needs(e) && m.kind() == e.kind => {
+                std::mem::swap(&mut self.unit, &mut m.0);
+                self.quiet = 0;
+            }
+            _ => self.prepare(e, rate),
+        }
+    }
+
     pub fn run(&mut self, e: &Effect, rate: f32, left: &mut [f32], right: &mut [f32]) {
         if self.unit.as_ref().map(FxUnit::kind) != Some(e.kind) {
             self.unit = FxUnit::new(e.kind, rate);
@@ -476,9 +496,84 @@ impl FxState {
     }
 }
 
+/// An FX bus's unit made ahead of a settings change, off the desk's lock (a reverb's
+/// buffers allocated there, not under it); after the change, the unit it replaced.
+pub struct MadeFx(Option<FxUnit>);
+
+impl MadeFx {
+    /// The unit for `e`'s kind (nothing for none).
+    pub fn new(e: &Effect, rate: f32) -> MadeFx {
+        MadeFx(FxUnit::new(e.kind, rate))
+    }
+
+    /// Its kind (`None` when it holds no unit).
+    pub fn kind(&self) -> EffectKind {
+        self.0.as_ref().map_or(EffectKind::None, FxUnit::kind)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A unit made ahead is swapped in for a change of kind (the old one handed back),
+    /// left alone when the kind stays, and one of another kind isn't used (code review).
+    #[test]
+    fn a_unit_made_ahead_is_swapped_in_and_the_old_handed_back() {
+        let rate = 48_000.0;
+        let reverb = Effect {
+            kind: EffectKind::Reverb,
+            ..Default::default()
+        };
+        let delay = Effect {
+            kind: EffectKind::Delay,
+            ..Default::default()
+        };
+        let mut st = FxState::default();
+        assert!(st.needs(&reverb));
+        let mut made = MadeFx::new(&reverb, rate);
+        st.prepare_with(&reverb, rate, Some(&mut made));
+        assert!(!st.needs(&reverb));
+        assert_eq!(made.kind(), EffectKind::None, "nothing played before");
+        // The same kind again: nothing to do, the one given stays the caller's.
+        let mut again = MadeFx::new(&reverb, rate);
+        st.prepare_with(&reverb, rate, Some(&mut again));
+        assert_eq!(again.kind(), EffectKind::Reverb);
+        // A delay now: swapped in, the reverb handed back.
+        let mut made = MadeFx::new(&delay, rate);
+        st.prepare_with(&delay, rate, Some(&mut made));
+        assert!(!st.needs(&delay));
+        assert_eq!(made.kind(), EffectKind::Reverb);
+        // One of the wrong kind: made here as before, the one given left as it was.
+        let mut wrong = MadeFx::new(&delay, rate);
+        st.prepare_with(&reverb, rate, Some(&mut wrong));
+        assert!(!st.needs(&reverb));
+        assert_eq!(wrong.kind(), EffectKind::Delay);
+        // Without one: as `prepare`.
+        st.prepare_with(&delay, rate, None);
+        assert!(!st.needs(&delay));
+    }
+
+    /// A unit made ahead plays as one made in place: the same sound, sample for sample.
+    #[test]
+    fn a_unit_made_ahead_sounds_the_same() {
+        let rate = 48_000.0;
+        let e = Effect {
+            kind: EffectKind::Reverb,
+            ..Default::default()
+        };
+        let (mut here, mut ahead) = (FxState::default(), FxState::default());
+        here.prepare(&e, rate);
+        let mut made = MadeFx::new(&e, rate);
+        ahead.prepare_with(&e, rate, Some(&mut made));
+        let (mut l1, mut r1) = impulse(96);
+        let (mut l2, mut r2) = impulse(96);
+        for _ in 0..20 {
+            here.run(&e, rate, &mut l1, &mut r1);
+            ahead.run(&e, rate, &mut l2, &mut r2);
+            assert_eq!((&l1, &r1), (&l2, &r2));
+        }
+    }
 
     fn impulse(n: usize) -> (Vec<f32>, Vec<f32>) {
         let mut l = vec![0.0; n];

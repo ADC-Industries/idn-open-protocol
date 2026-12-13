@@ -9,8 +9,15 @@ impl NodeCore {
     }
 
     /// Asks the site found at `server` to join, without keeping its address: kept once it
-    /// approves and this machine joins ([`NodeCore::follow_trial_site`]).
+    /// approves and this machine joins ([`NodeCore::follow_trial_site`]). Not once a site
+    /// or a server is set, or the search is off (a change made while the network was
+    /// looked at: its trial and slot stayed behind; code review 2026-12).
     pub fn try_site(&self, server: String, name: String) {
+        let _one_at_a_time = self.changing.lock_ok();
+        let now = self.settings();
+        if now.server.is_some() || now.site.is_some() || !now.auto_site {
+            return;
+        }
         // Its own slot (§N.43), kept as the site's if it approves.
         let slot = match self.new_slot() {
             Ok(slot) => {
@@ -36,7 +43,7 @@ impl NodeCore {
         if let Some(slot) = old.and_then(|t| t.slot) {
             self.drop_slot(&slot);
         }
-        self.rebuild_member(None);
+        self.rebuild_member();
     }
 
     /// Each round of the site loop: a trial site that approved this machine (it joined) is
@@ -45,30 +52,55 @@ impl NodeCore {
     pub fn follow_trial_site(&self) {
         let Some(t) = self.trial_site() else { return };
         if self.settings().server.is_some() {
-            *self.trial_site.lock_ok() = None;
+            // A server set meanwhile: the site being asked isn't any more; its slot goes
+            // unless it is the active site's (it stayed listed as a site not joined).
+            let _one_at_a_time = self.changing.lock_ok();
+            let s = self.settings();
+            if let Some(t) = self.trial_site.lock_ok().take()
+                && let Some(slot) = t.slot
+                && s.site.as_deref() != Some(slot.as_str())
+            {
+                self.let_go_unjoined(Some(&slot));
+            }
             return;
         }
         let state = self.enrollment().map(|e| e.state());
         match state {
             Some(TrustState::Enrolled { .. }) => {
-                *self.trial_site.lock_ok() = None;
-                self.log(&format!(
-                    "site: {} approved this machine; its address {} kept",
-                    t.name, t.server
-                ));
-                // Kept as it is: the membership already runs on it (restarting it would
-                // drop the connection the site just approved).
                 let _one_at_a_time = self.changing.lock_ok();
-                let mut held = self.settings.lock_ok();
-                if held.server.is_none() {
-                    let mut s = held.clone();
-                    s.server = Some(t.server);
-                    // Its slot is the active site's from now (§N.43).
-                    s.site = t.slot;
-                    match s.save(&self.dir.join(SETTINGS_FILE)) {
-                        Ok(()) => *held = s,
-                        Err(e) => self.log(&format!("site: keeping its address: {e}")),
-                    }
+                let now = self.settings();
+                // (Still the same site being asked, and no server set meanwhile.)
+                let same = self
+                    .trial_site
+                    .lock_ok()
+                    .as_ref()
+                    .is_some_and(|x| x.slot == t.slot && x.server == t.server);
+                if !same || now.server.is_some() {
+                    return;
+                }
+                let mut s = now.clone();
+                s.server = Some(t.server.clone());
+                // Its slot is the active site's from now (§N.43).
+                s.site = t.slot.clone();
+                // Kept as it is: the membership already runs on it (restarting it would
+                // drop the connection the site just approved). The site being asked ends
+                // only once saved: a save that failed left the machine enrolled in no
+                // site, with nothing to try again (code review 2026-12); it is tried
+                // again at the next round.
+                let kept = self.commit(
+                    &now,
+                    s,
+                    Commit {
+                        member_runs: true,
+                        ..Default::default()
+                    },
+                );
+                match kept {
+                    Ok(()) => self.log(&format!(
+                        "site: {} approved this machine; its address {} kept",
+                        t.name, t.server
+                    )),
+                    Err(e) => self.log(&format!("site: keeping its address: {e}")),
                 }
             }
             Some(TrustState::Denied) | Some(TrustState::Revoked) => {
@@ -110,6 +142,6 @@ impl NodeCore {
             "site: not joining {} at {}: {why}; looking for a site again",
             t.name, t.server
         ));
-        self.rebuild_member(None);
+        self.rebuild_member();
     }
 }

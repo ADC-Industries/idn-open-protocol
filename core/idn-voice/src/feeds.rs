@@ -144,8 +144,12 @@ impl Feeds {
     }
 
     /// The programs the channels ask for: started, stopped, started again when changed.
-    pub fn sync(&self, channels: &[Channel]) {
-        let want: HashMap<(u32, Key), (Vec<String>, String)> = channels
+    /// The channels are read (`channels`) under the programs' lock: two changes at once
+    /// are applied in the order they read the list, the newest last (read before it, an
+    /// older list could be applied after a newer one; bug run 2026-12).
+    pub fn sync(&self, channels: impl FnOnce() -> Vec<Channel>) {
+        let mut m = self.progs.lock_ok();
+        let want: HashMap<(u32, Key), (Vec<String>, String)> = channels()
             .iter()
             .flat_map(|c| {
                 wanted(c)
@@ -153,7 +157,6 @@ impl Feeds {
                     .map(move |(k, a, n)| ((c.id, k), (a, n)))
             })
             .collect();
-        let mut m = self.progs.lock_ok();
         // (A program no longer wanted, or changed, is stopped as its keeper drops.)
         m.retain(|key, p| want.get(key).is_some_and(|(a, _)| *a == p.args));
         for (key, (args, name)) in want {
@@ -198,3 +201,21 @@ impl Drop for Feeds {
 
 /// How long a feed stopped may take to say goodbye once its input is closed.
 const FEED_GOODBYE: Duration = Duration::from_millis(2500);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The channels are read under the programs' lock, so an older list can't be applied
+    /// after a newer one (bug run 2026-12).
+    #[test]
+    fn the_channels_are_read_under_the_programs_lock() {
+        let f = Feeds::new(Arc::new(VoiceConfig::new(std::env::temp_dir())));
+        let mut held = false;
+        f.sync(|| {
+            held = f.progs.try_lock().is_err();
+            Vec::new()
+        });
+        assert!(held);
+    }
+}

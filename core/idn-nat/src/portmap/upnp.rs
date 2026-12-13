@@ -180,8 +180,17 @@ async fn on_device(
 }
 
 /// Renews a mapping on the service that made it: the same outside port, the outside
-/// address asked again.
+/// address asked again. Not when this host's LAN address changed since: a renewal kept
+/// forwarding to the old one (a SOAP request isn't bound to it, so nothing else noticed;
+/// bug run 2026-12), and a fresh ask maps the new one.
 pub(super) async fn renew(s: &Service, want: &Want, h: &Mapping) -> io::Result<Mapping> {
+    let now = super::internal_ip(want, s.device)?;
+    if now != *h.internal.ip() {
+        return Err(io::Error::other(format!(
+            "this host's LAN address is now {now}, not {}",
+            h.internal.ip()
+        )));
+    }
     let (port, lease) = add_mapping(s, want, h.internal, h.external.port(), false).await?;
     let ip = external_ip(s).await?;
     Ok(Mapping {
@@ -843,5 +852,74 @@ mod tests {
         assert_eq!(hp("http://192.168.1.1?q"), ("192.168.1.1".to_owned(), "/?q".to_owned()));
         assert!(host_and_path("https://192.168.1.1/").is_none());
         assert_eq!(short_type(SERVICES[0]), "WANIPConnection:2");
+    }
+
+    /// A renewal after this host's LAN address changed fails (so a fresh ask maps the new
+    /// address) instead of renewing the forward to the old one, which a router that
+    /// doesn't check the caller accepts (a stand-in that accepts everything, on loopback).
+    #[tokio::test]
+    async fn a_renewal_after_the_lan_address_changed_fails() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = l.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.ends_with(b"</s:Envelope>\r\n") {
+                    if s.readable().await.is_err() {
+                        break;
+                    }
+                    match s.try_read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(_) => break,
+                    }
+                }
+                let body = "<s:Envelope><s:Body><NewExternalIPAddress>203.0.113.7\
+                            </NewExternalIPAddress></s:Body></s:Envelope>";
+                let a = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.writable().await;
+                let _ = s.try_write(a.as_bytes());
+            }
+        });
+        let s = Service {
+            device: Ipv4Addr::LOCALHOST,
+            service_type: SERVICES[1],
+            control: format!("http://127.0.0.1:{port}/ctl"),
+        };
+        let held = Mapping {
+            via: Via::Upnp,
+            external: "203.0.113.7:29206".parse().unwrap(),
+            internal: "192.168.1.10:29206".parse().unwrap(),
+            lease: Duration::from_secs(7200),
+            detail: Detail::Upnp(s.clone()),
+        };
+        // The stand-in renews a forward to the address the mapping was made for.
+        let same = Want {
+            local_ip: Some(Ipv4Addr::new(192, 168, 1, 10)),
+            port: 29206,
+            ..Want::default()
+        };
+        let m = renew(&s, &same, &held).await.unwrap();
+        assert_eq!(m.internal, held.internal);
+        let before = asked.load(Ordering::SeqCst);
+        assert!(before > 0);
+        // The host is now at another address: refused before the router is asked.
+        let moved = Want {
+            local_ip: Some(Ipv4Addr::new(192, 168, 1, 23)),
+            ..same
+        };
+        let e = renew(&s, &moved, &held).await.unwrap_err().to_string();
+        assert!(e.contains("192.168.1.23"), "{e}");
+        assert_eq!(asked.load(Ordering::SeqCst), before);
     }
 }

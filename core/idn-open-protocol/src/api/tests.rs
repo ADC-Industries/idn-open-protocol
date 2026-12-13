@@ -2,6 +2,7 @@
 
 use super::output_start::check_name;
 use super::*;
+use std::time::Duration;
 
 #[test]
 fn a_frame_that_panics_is_dropped_and_the_output_keeps_running() {
@@ -35,8 +36,12 @@ fn a_frame_that_panics_is_dropped_and_the_output_keeps_running() {
 #[test]
 fn bgra_frames_are_rgba_frames_but_for_the_byte_order() {
     let f = VideoFrame::bgra(4, 2, vec![1u8; 4 * 2 * 4].into(), AlphaMode::Opaque);
-    assert!(f.bgr && f.stride == 16 && f.p216.is_none());
-    assert!(!VideoFrame::rgba(4, 2, vec![1u8; 32].into(), AlphaMode::Opaque).bgr);
+    let Pixels::Rgba { stride, bgr, .. } = f.pixels else {
+        panic!("BGRA is packed 8-bit");
+    };
+    assert!(bgr && stride == 16);
+    let f = VideoFrame::rgba(4, 2, vec![1u8; 32].into(), AlphaMode::Opaque);
+    assert!(matches!(f.pixels, Pixels::Rgba { bgr: false, .. }));
     // Padded rows (a screen's), checked as RGBA's are.
     let publisher = Publisher::new(PublisherConfig {
         mdns: Some(false),
@@ -44,16 +49,51 @@ fn bgra_frames_are_rgba_frames_but_for_the_byte_order() {
     })
     .unwrap();
     let out = Output::new(&publisher, OutputConfig::new("Bgra")).unwrap();
-    let padded = VideoFrame {
-        stride: 24,
-        ..VideoFrame::bgra(4, 2, vec![7u8; 24 + 16].into(), AlphaMode::Opaque)
+    let bgra = |data: Vec<u8>| {
+        let pixels = Pixels::Rgba {
+            data: data.into(),
+            stride: 24,
+            alpha: AlphaMode::Opaque,
+            bgr: true,
+        };
+        VideoFrame::new(4, 2, pixels)
     };
-    out.send(padded).unwrap();
-    let short = VideoFrame {
-        stride: 24,
-        ..VideoFrame::bgra(4, 2, vec![7u8; 32].into(), AlphaMode::Opaque)
-    };
-    assert!(out.send(short).is_err());
+    out.send(bgra(vec![7u8; 24 + 16])).unwrap();
+    assert!(out.send(bgra(vec![7u8; 32])).is_err());
+}
+
+/// A P016 frame (16-bit 4:2:0): half the chroma rows (rounded up), checked for its own
+/// length, and taken apart into Y and 4:2:0 Cb, Cr planes.
+#[test]
+fn p016_frames_have_half_the_chroma_rows() {
+    let (w, h) = (4usize, 3usize);
+    // Y 0..12, then two chroma rows of (Cb, Cr) pairs: 100+k for Cb, 200+k for Cr.
+    let mut d: Vec<u16> = (0..(w * h) as u16).collect();
+    for k in 0..(w / 2 * 2) as u16 {
+        d.extend([100 + k, 200 + k]);
+    }
+    let planes = super::frames::planes16(&d, w, h, h.div_ceil(2));
+    assert_eq!(
+        planes
+            .iter()
+            .map(|p| (p.width, p.height))
+            .collect::<Vec<_>>(),
+        [(4, 3), (2, 2), (2, 2)]
+    );
+    assert_eq!(planes[1].data, [100, 101, 102, 103]);
+    assert_eq!(planes[2].data, [200, 201, 202, 203]);
+    let f = VideoFrame::p016(w, h, d.clone().into());
+    assert!(matches!(f.pixels, Pixels::P016(_)));
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("P016")).unwrap();
+    out.send(f).unwrap();
+    assert!(out.send(VideoFrame::p016(w, h, d[..19].into())).is_err());
+    // A P216 frame of the same size needs every chroma row: 24 samples.
+    assert!(out.send(VideoFrame::p216(w, h, d.clone().into())).is_err());
 }
 
 #[test]
@@ -77,26 +117,113 @@ fn output_names_must_fit_one_label() {
 
 #[test]
 fn timecodes_follow_the_real_rate_not_the_label() {
-    let epoch = Instant::now();
-    // 30.000 fps sent under a 29.97 label, with ±2 ms of hand-over jitter.
-    let label = 333_667;
-    let mut expected = None;
-    let (mut worst, mut worst_step) = (0i64, 0i64);
-    let mut prev: Option<i64> = None;
-    for n in 0..3000i64 {
-        let jitter = [0, 20_000, -20_000, 7_000][(n % 4) as usize];
-        let real = n * 333_333 + jitter;
-        let at = epoch + std::time::Duration::from_nanos((real.max(0) * 100) as u64);
-        let tc = clock_tc(epoch, at, expected, label / 2, label / 8);
-        expected = Some(tc + label);
-        worst = worst.max((tc - n * 333_333).abs());
-        if let Some(p) = prev {
-            worst_step = worst_step.max((tc - p - 333_333).abs());
+    // On a clock started at 0, and on one started at site time (100 ns since 1970): the
+    // same timecodes, shifted.
+    for start in [0, 17_650_000_000_000_000i64] {
+        // 30.000 fps sent under a 29.97 label, with ±2 ms of hand-over jitter.
+        let label = 333_667;
+        let mut expected = None;
+        let (mut worst, mut worst_step) = (0i64, 0i64);
+        let mut prev: Option<i64> = None;
+        for n in 0..3000i64 {
+            let jitter = [0, 20_000, -20_000, 7_000][(n % 4) as usize];
+            let real = start + (n * 333_333 + jitter).max(0);
+            let tc = clock_tc(real, expected, label / 2, label / 8);
+            expected = Some(tc + label);
+            worst = worst.max((tc - start - n * 333_333).abs());
+            if let Some(p) = prev {
+                worst_step = worst_step.max((tc - p - 333_333).abs());
+            }
+            prev = Some(tc);
         }
-        prev = Some(tc);
+        assert!(worst < 50_000, "within 5 ms of the clock: {worst}");
+        assert!(worst_step < 10_000, "no jumps: {worst_step}");
     }
-    assert!(worst < 50_000, "within 5 ms of the clock: {worst}");
-    assert!(worst_step < 10_000, "no jumps: {worst_step}");
+}
+
+/// A clock's time at a moment `age` before it was read: its start plus the time since,
+/// never before its start, also at site time (no overflow near 1.7 × 10¹⁷).
+#[test]
+fn an_output_clock_reads_its_start_plus_the_time_since() {
+    use super::clock::tc_at;
+    use std::time::Duration as D;
+    let start = 17_650_000_000_000_000i64;
+    assert_eq!(tc_at(start, D::ZERO, D::ZERO), start);
+    assert_eq!(tc_at(start, D::from_secs(2), D::ZERO), start + 20_000_000);
+    assert_eq!(
+        tc_at(start, D::from_secs(2), D::from_millis(40)),
+        start + 19_600_000
+    );
+    // A moment before the start reads the start.
+    assert_eq!(tc_at(start, D::from_millis(10), D::from_secs(1)), start);
+    // A year on, still exact.
+    let year = D::from_secs(365 * 86_400);
+    assert_eq!(tc_at(start, year, D::ZERO), start + 315_360_000_000_000);
+    assert_eq!(tc_at(i64::MAX - 5, year, D::ZERO), i64::MAX, "saturates");
+}
+
+/// Outputs started while the site clock is usable read site time, so two of them started
+/// apart read the same at one moment; when the site clock goes or comes, a running
+/// clock keeps counting instead of jumping to the other clock.
+#[test]
+fn output_clocks_read_site_time_and_never_jump_when_it_comes_or_goes() {
+    // A site an hour ahead of this machine's system clock (as the grandmaster of a
+    // network that keeps its own time may be).
+    let hour = 36_000_000_000i64;
+    let site = |gm: &str| {
+        let sys = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after 1970")
+            .as_nanos() as crate::ptp::Ns;
+        crate::node::clock::set_here(crate::node::clock::ClockInfo {
+            state: "master".into(),
+            locked: true,
+            grandmaster: gm.into(),
+            offset_ns: 0.0,
+            delay_ns: 0.0,
+            mapping: Some(crate::ptp::Mapping {
+                mono_ns: crate::ptp::mono_ns(),
+                site_ns: sys
+                    + (crate::ptp::UTC_OFFSET_S as crate::ptp::Ns * 1_000_000_000)
+                    + hour as crate::ptp::Ns * 100,
+                rate: 1.0,
+            }),
+        });
+    };
+    let close = |a: i64, b: i64, within: i64| (a - b).abs() < within;
+    site("00-1d-00-00-00-00-5e-21");
+    let first = OutputClock::new();
+    std::thread::sleep(Duration::from_millis(30));
+    let second = OutputClock::new();
+    let now = Instant::now();
+    let (a, b) = (first.at(now), second.at(now));
+    assert!(close(a, b, 10_000), "one time at one moment: {a} {b}");
+    let stamp = now_100ns();
+    assert!(close(a, stamp, 100_000), "site time: {a} {stamp}");
+    // A moment 20 ms ago (after its start, 30 ms ago): 20 ms earlier.
+    let back = first.at(now - Duration::from_millis(20));
+    assert!(close(a - back, 200_000, 10_000), "{a} {back}");
+    // The site clock lost: the clocks keep counting (no hour back).
+    let before = first.now();
+    crate::node::clock::clear_here();
+    let after = first.now();
+    assert!(
+        after >= before && after - before < 100_000,
+        "{before} {after}"
+    );
+    // One started without it reads the system's clock; the site clock coming back
+    // (an hour ahead) doesn't move it.
+    let own = OutputClock::new();
+    let sys = now_100ns();
+    assert!(close(own.now(), sys, 100_000), "the system's clock");
+    let before = own.now();
+    site("00-1d-00-00-00-00-5e-21");
+    let after = own.now();
+    assert!(
+        after >= before && after - before < 100_000,
+        "{before} {after}"
+    );
+    crate::node::clock::clear_here();
 }
 
 #[test]
@@ -115,10 +242,7 @@ fn audio_timecodes_count_samples_exactly() {
 
 #[test]
 fn audio_blocks_receivers_would_reject_are_refused() {
-    let block = |c: usize, n: usize| AudioBlock {
-        sample_rate: 48_000,
-        channels: vec![vec![0.0; n]; c],
-    };
+    let block = |c: usize, n: usize| AudioBlock::new(48_000, vec![vec![0.0; n]; c]);
     let total = crate::media::MAX_AUDIO_TOTAL;
     assert!(
         check_audio(&block(256, total / 256 + 1)).is_err(),
@@ -127,4 +251,163 @@ fn audio_blocks_receivers_would_reject_are_refused() {
     assert!(check_audio(&block(128, total / 128 + 1)).is_err());
     assert!(check_audio(&block(128, total / 128)).is_ok());
     assert!(check_audio(&block(2, 48_000)).is_ok());
+}
+
+/// A block sent is not copied on its way (shared sound buffers): what
+/// two outputs' taps get of one block is the sender's own buffer, and a pool's buffer
+/// comes back once the outputs have let go of it.
+#[test]
+fn a_sound_block_is_shared_not_copied() {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let a = Output::new(&publisher, OutputConfig::new("Shared A")).unwrap();
+    let b = Output::new(&publisher, OutputConfig::new("Shared B")).unwrap();
+    let got = Arc::new(Mutex::new(Vec::<Samples>::new()));
+    let tap = |o: &Output| {
+        let got = got.clone();
+        o.tap(move |f| got.lock_ok().extend(f.audio.iter().cloned()))
+    };
+    let (ta, tb) = (tap(&a), tap(&b));
+    let pool = SamplePool::new(4);
+    let mut v = pool.take(480);
+    v.fill(0.5);
+    let at = v.as_ptr();
+    let block = AudioBlock::shared(48_000, vec![pool.share(v)]);
+    let mine = block.channels[0].clone();
+    a.send_audio(block.clone(), AudioOptions::default())
+        .unwrap();
+    b.send_audio(block, AudioOptions::default()).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while got.lock_ok().len() < 2 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    {
+        let got = got.lock_ok();
+        assert_eq!(got.len(), 2, "both taps got the block");
+        for s in got.iter() {
+            assert!(Samples::same(s, &mine), "the sender's buffer, not a copy");
+            assert_eq!(s.as_ptr(), at);
+        }
+    }
+    // Let go of everywhere: the buffer is the pool's again.
+    got.lock_ok().clear();
+    drop((ta, tb, mine, a, b));
+    let end = Instant::now() + Duration::from_secs(5);
+    while pool.spare() == 0 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(pool.spare(), 1);
+    let again = pool.take(480);
+    assert_eq!(again.as_ptr(), at);
+}
+
+/// Monitoring says the layout pictures went out in: SHQ0 for a P016 frame, a
+/// `send_planes` frame's own (it said SHQ2 or SHQ7 from the output's alpha, whatever went).
+#[test]
+fn the_codec_monitored_is_the_layout_sent() {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let out = Output::new(&publisher, OutputConfig::new("Codec")).unwrap();
+    assert_eq!(
+        codec_property(&out.shared),
+        "shq2",
+        "before the first picture"
+    );
+    let (w, h) = (16usize, 8usize);
+    out.send(VideoFrame::p016(w, h, vec![128 << 8; w * h * 3 / 2].into()))
+        .unwrap();
+    let end = Instant::now() + std::time::Duration::from_secs(5);
+    while codec_property(&out.shared) != "shq0" {
+        assert!(Instant::now() < end, "a P016 picture shown as SHQ0");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let plane = |pw: usize, ph: usize| Plane {
+        width: pw,
+        height: ph,
+        data: vec![128; pw * ph],
+    };
+    out.send_planes(PlanarFrame {
+        layout: Fourcc::Shq4,
+        width: w,
+        height: h,
+        planes: Arc::new(vec![plane(w, h), plane(w, h), plane(w, h)]),
+        timestamp: None,
+        timecode: None,
+        audio: None,
+        coded: None,
+    })
+    .unwrap();
+    assert_eq!(codec_property(&out.shared), "shq4");
+}
+
+#[test]
+fn frames_carry_the_site_clocks_tag_while_it_is_usable() {
+    crate::node::clock::set_test("00-1d-00-00-00-00-5e-11");
+    let tag = clock_tag().expect("site clock usable");
+    assert_eq!(tag, crate::ext::clock_metadata("00-1d-00-00-00-00-5e-11"));
+    assert_eq!(
+        crate::ext::parse_clock_metadata(Some(&tag)).as_deref(),
+        Some("00-1d-00-00-00-00-5e-11")
+    );
+    assert_eq!(
+        clock_tag(),
+        Some(tag),
+        "the same text while the grandmaster stays"
+    );
+    // Another grandmaster: its own tag.
+    crate::node::clock::set_test("00-1d-00-00-00-00-5e-12");
+    assert_eq!(
+        clock_tag(),
+        Some(crate::ext::clock_metadata("00-1d-00-00-00-00-5e-12"))
+    );
+    // Not usable: no tag (timestamps are the system's clock then).
+    crate::node::clock::clear_here();
+    assert_eq!(clock_tag(), None);
+}
+
+#[test]
+fn capture_moments_are_stamped_on_the_clock_frames_are_stamped_with() {
+    // Site time: the mapping at the moment, less TAI − UTC, in 100 ns.
+    let map = crate::ptp::Mapping {
+        mono_ns: 5_000_000_000,
+        site_ns: 1_700_000_000_000_000_000,
+        rate: 1.0,
+    };
+    let utc = (1_700_000_000_000_000_000i128 - 37_000_000_000) / 100;
+    let now = 5_000_000_000;
+    let at = |mono| super::clock::stamp_at(mono, now, Some(map), || panic!("not asked"));
+    assert_eq!(at(now) as i128, utc, "now: as frames sent now are stamped");
+    assert_eq!(at(now - 40_000_000) as i128, utc - 400_000, "40 ms ago");
+    // The system's clock without a usable site clock, less the age.
+    let sys = 17_000_000_000_000_000;
+    assert_eq!(super::clock::stamp_at(now, now, None, || sys), sys);
+    assert_eq!(
+        super::clock::stamp_at(now - 40_000_000, now, None, || sys),
+        sys - 400_000
+    );
+    // A moment still to come is now: never a stamp in the future.
+    assert_eq!(at(now + 1_000_000_000) as i128, utc);
+    assert_eq!(super::clock::stamp_at(now + 9, now, None, || sys), sys);
+}
+
+/// The distance between site time and the system's clock runs out at 500 ppm once the
+/// site clock is gone, towards zero from either side, and never past it.
+#[test]
+fn a_lost_site_clocks_distance_runs_out_slowly() {
+    use super::clock::slewed;
+    // 200 ms apart (100 ns units): all of it at first, half after 200 s, none after 400 s.
+    assert_eq!(slewed(2_000_000, 0), 2_000_000);
+    assert_eq!(slewed(2_000_000, 200_000_000_000), 1_000_000);
+    assert_eq!(slewed(2_000_000, 400_000_000_000), 0);
+    assert_eq!(slewed(2_000_000, 900_000_000_000), 0);
+    assert_eq!(slewed(-2_000_000, 200_000_000_000), -1_000_000);
+    assert_eq!(slewed(-2_000_000, 900_000_000_000), 0);
+    assert_eq!(slewed(0, 5), 0);
+    assert_eq!(slewed(2_000_000, -5), 2_000_000);
 }

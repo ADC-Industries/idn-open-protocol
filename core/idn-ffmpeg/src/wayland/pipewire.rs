@@ -51,6 +51,49 @@ pub(super) struct SpaBuffer {
     pub(super) datas: *mut SpaData,
 }
 
+/// One of a buffer's metadata (`spa_meta`): its type, its size, where it is.
+#[repr(C)]
+pub(super) struct SpaMeta {
+    pub(super) kind: u32,
+    pub(super) size: u32,
+    pub(super) data: *mut c_void,
+}
+
+/// A buffer's header (`spa_meta_header`, [`pod::META_HEADER`]).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct SpaMetaHeader {
+    pub(super) flags: u32,
+    pub(super) offset: u32,
+    /// The picture's time, ns (the desktop's capture time, on the monotonic clock).
+    pub(super) pts: i64,
+    pub(super) dts_offset: i64,
+    pub(super) seq: u64,
+}
+
+/// The time the producer put in `b`'s header ([`SpaMetaHeader::pts`]), when it has one
+/// and filled it in (above 0).
+///
+/// # Safety
+/// `b` is a buffer PipeWire handed this stream and still its: its metas as it gives them.
+pub(super) unsafe fn header_pts(b: &SpaBuffer) -> Option<i64> {
+    if b.metas.is_null() || b.n_metas == 0 {
+        return None;
+    }
+    // SAFETY: the buffer's `n_metas` metas, as the caller promises.
+    let metas =
+        unsafe { std::slice::from_raw_parts(b.metas as *const SpaMeta, b.n_metas as usize) };
+    let m = metas.iter().find(|m| {
+        m.kind == pod::META_HEADER
+            && !m.data.is_null()
+            && m.size as usize >= std::mem::size_of::<SpaMetaHeader>()
+    })?;
+    // SAFETY: a header of at least its size, as the meta says (read unaligned: the
+    // producer's memory).
+    let h = unsafe { std::ptr::read_unaligned(m.data as *const SpaMetaHeader) };
+    (h.pts > 0).then_some(h.pts)
+}
+
 #[repr(C)]
 pub(super) struct SpaData {
     pub(super) kind: u32,

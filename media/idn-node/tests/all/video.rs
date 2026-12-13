@@ -5,7 +5,7 @@
 use crate::common;
 use common::start;
 
-use idn_common::testing::TempDir;
+use idn_common::testing::{TempDir, wait_for};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::node::video::{self, Decoding, Encoding, VideoSettings};
 use idn_open_protocol::xml::Element;
@@ -18,10 +18,6 @@ fn sock(name: &str) -> String {
         .filter(|d| !d.is_empty())
         .unwrap_or_else(|| "/tmp".into());
     format!("{dir}/ivideo-{}-{name}.sock", std::process::id())
-}
-
-fn wait_for(secs: u64, what: &str, pred: impl Fn() -> bool) {
-    idn_common::testing::wait_for(what, Duration::from_secs(secs), pred);
 }
 
 #[test]
@@ -51,7 +47,7 @@ fn machine_video_settings_reach_programs_and_their_own_settings_win() {
         ("video.decoding", "gpu"),
     ])
     .unwrap();
-    wait_for(5, "the settings", || {
+    wait_for("the settings", Duration::from_secs(5), || {
         video::machine().threads == Some(threads)
     });
     let heard = video::machine();
@@ -63,7 +59,9 @@ fn machine_video_settings_reach_programs_and_their_own_settings_win() {
     // The program's own number wins over the machine's, and 0 hands it back.
     idn_open_protocol::set_worker_threads(5);
     set(&[("video.threads", "4")]).unwrap();
-    wait_for(5, "threads 4", || video::machine().threads == Some(4));
+    wait_for("threads 4", Duration::from_secs(5), || {
+        video::machine().threads == Some(4)
+    });
     assert_eq!(idn_open_protocol::worker_threads(), 5);
     idn_open_protocol::set_worker_threads(0);
     assert_eq!(idn_open_protocol::worker_threads(), 4);
@@ -75,7 +73,9 @@ fn machine_video_settings_reach_programs_and_their_own_settings_win() {
 
     // An empty value goes back to the default.
     set(&[("video.decoding", "")]).unwrap();
-    wait_for(5, "decoding unset", || video::machine().decoding.is_none());
+    wait_for("decoding unset", Duration::from_secs(5), || {
+        video::machine().decoding.is_none()
+    });
 
     // The settings outlive the Node: a restart gives them to a program connecting anew,
     // and the status shows them.

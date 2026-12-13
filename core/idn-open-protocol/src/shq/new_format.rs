@@ -51,7 +51,13 @@ pub(super) fn decode_new(
                     ac: None,
                     hi: None,
                 };
-                decode_new_row(&mut BitReader::new(chunk), &mut row, &mut ctx, 0, cols)?;
+                let r = decode_new_row(&mut BitReader::new(chunk), &mut row, &mut ctx, 0, cols);
+                if r.is_err() {
+                    // The rows streamed so far fenced before the canvas goes back to the
+                    // pool, as the stores require (bug run 2026-12).
+                    stream_done();
+                    return r;
+                }
                 for (s, (d, _)) in scratch.iter().zip(band.planes.iter_mut()) {
                     stream_into(&mut d[i * s.len()..(i + 1) * s.len()], s);
                 }

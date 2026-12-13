@@ -37,6 +37,7 @@ mod queue;
 mod receivers;
 pub use config::{MediaFrame, SendTotals, SenderConfig, SenderStatus};
 use dispatch::*;
+pub(crate) use frames::channels_picked;
 pub(crate) use queue::audio_part;
 use receivers::*;
 
@@ -62,73 +63,139 @@ fn metadata_arrived() {
     METADATA_ARRIVED.1.notify_all();
 }
 
-/// Encoded-payload cache key: (content id, new format, short DC, picture size, Q, field
-/// id, and for a region update the content id it updates, §E.15). Receivers asking for
-/// the same size (the proxy, or `adapt/1` sizes) share it.
-type CacheKey = (u64, bool, bool, (usize, usize), u8, u32, Option<u64>);
+/// Encoded-payload cache key. Receivers asking for the same size (the proxy, or `adapt/1`
+/// sizes) share an encode.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct CacheKey {
+    /// The frame's content id.
+    content: u64,
+    new_format: bool,
+    short_dc: bool,
+    /// The coded picture size.
+    size: (usize, usize),
+    quality: u8,
+    field_id: u32,
+    /// For a region update (§E.15): the content id it updates.
+    base: Option<u64>,
+    /// Coded from the frame's 16-bit planes: a proxy receiver and a full one of a small
+    /// 16-bit source ask the same size, but not the same payload.
+    precise: bool,
+}
+
+/// What an output makes once for all its receivers, in parts that each keep their own
+/// locks: the SpeedHQ payloads, the scaled pictures, the sound as sent, this machine's
+/// rings (§E.26), and the application's GPU with the SpeedHQ encoder there (§E.27).
+///
+/// Lock order (held → may take), as the code does it:
+/// - `MachineRings`: `rings` → `numbers` (the last ring user going clears the numbers).
+///   `rings` is held while a picture or a sound block is copied into its ring, and while
+///   the application's `fill` writes a picture there ([`Sender::send_filled`]).
+/// - `GpuShq`: `encoder` → `hand`, and `encoder` → `missed`. `encoder` is held through
+///   every encode on the GPU and through the warm-up (pipelines made, a first encode):
+///   nothing on the application's frame path takes it (`GpuShq::made` reads a flag).
+/// - Every other lock is a leaf: nothing is taken while it is held, and no part's lock is
+///   held while another part's is taken. A value made once for many receivers (a payload,
+///   a scaled picture, a sound block) is made outside its part's lock: others asking for
+///   the same one wait on its `OnceLock`, not on a mutex, and the making may take the
+///   other parts' locks (a payload's picture scaled first, or encoded on the GPU).
+#[derive(Default)]
+pub struct EncodeCache {
+    /// SpeedHQ payloads, each encoded once however many receivers take it.
+    shq: ShqCache,
+    /// Pictures scaled to the sizes receivers asked for.
+    scaled: ScaledPictures,
+    /// A frame's sound as receivers take it, and sound that came as AAC.
+    sound: SoundCache,
+    /// Receivers on this machine (`machine/1`, §E.26): the rings their pictures and sound
+    /// go through.
+    machine: MachineRings,
+    /// The application's GPU and the SpeedHQ encoder there (`gpu/1`, §E.27); shared with
+    /// the threads that warm the encoder up.
+    #[cfg(feature = "gpu")]
+    gpu: Arc<GpuShq>,
+    /// The output's hardware encoders, when it has an encoder (`codec/1`, §E.18.3).
+    codec: std::sync::OnceLock<Arc<CodecHub>>,
+}
 
 /// Encoded payloads by `CacheKey`, shared by all receivers of one sender. Small: only
 /// recent content is worth keeping. An entry exists from the moment its encode starts,
 /// so receivers asking for the same picture at once wait for that one encode instead of
 /// each encoding it (encode CPU grew with every stage display watching the output).
 #[derive(Default)]
-pub struct EncodeCache {
+struct ShqCache {
     entries: Mutex<Vec<(CacheKey, Encoded)>>,
-    /// The output's hardware encoders, when it has an encoder (`codec/1`, §E.18.3).
-    codec: std::sync::OnceLock<Arc<CodecHub>>,
-    /// Sound that came as AAC, by content id (the latest few), for inputs that take it.
-    coded_audio: Mutex<VecDeque<(u64, Arc<crate::codec::CodedAudio>)>>,
-    /// Pictures scaled for receivers that asked for a size, shared between receivers of
-    /// the same size: the last few frames by identity (address plus a weak reference,
-    /// which rules out a reused address) and size. Scaling 1080p down costs about 5 ms,
-    /// and was done once per receiver.
-    scaled: Mutex<VecDeque<ScaledEntry>>,
+    /// SpeedHQ pictures encoded (each picture once, however many receivers): stays
+    /// still while only receivers on this machine watch (§E.26).
+    encodes: std::sync::atomic::AtomicU64,
+}
+
+/// Pictures scaled for receivers that asked for a size, shared between receivers of the
+/// same size, by frame and size.
+#[derive(Default)]
+struct ScaledPictures {
+    /// Scaled from the samples; shared with the encoders (`CodecHub`) too. Scaling 1080p
+    /// down costs about 5 ms, and was done once per receiver.
+    planes: Arc<Scaled>,
+    /// Pictures on the GPU shrunk there (the proxy), and the pass that shrinks them (by
+    /// its device's key).
+    #[cfg(feature = "gpu")]
+    gpu: PerFrame<(usize, usize), Option<crate::gpu::GpuPicture>, 8>,
+    #[cfg(feature = "gpu")]
+    shrink: Mutex<Option<(Option<u64>, Arc<crate::gpu::PlaneShrink>)>>,
+}
+
+/// Sound made once for every receiver that takes it the same way.
+#[derive(Default)]
+struct SoundCache {
     /// A frame's sound as sent, shared between receivers asking for it the same way (float
     /// or 16-bit, scrambled or not, the same channels): encoded once a block, not once per
-    /// receiver.
-    audio: Mutex<VecDeque<AudioEntry>>,
-    /// Receivers on this machine (`machine/1`, §E.26): the ring of shared memory their
-    /// pictures go through, and the last pictures put in it (once however many read
-    /// them), with their numbers.
-    machine: Mutex<MachineRing>,
+    /// receiver (`None`: nothing to send). More kept than pictures: sound comes in many
+    /// small blocks.
+    sent: PerFrame<AudioKey, Option<Vec<u8>>, 32>,
+    /// Sound that came as AAC, by content id (the latest few), for inputs that take it.
+    coded: Mutex<VecDeque<(u64, Arc<crate::codec::CodedAudio>)>>,
+}
+
+/// This machine's rings (`machine/1`, §E.26): the shared memory that pictures and sound
+/// go through to receivers on this machine, and the frames' numbers as sent.
+#[derive(Default)]
+struct MachineRings {
+    /// The rings, and the last pictures put in them (once however many read them).
+    rings: Mutex<MachineRing>,
     /// While a receiver on this machine may use the rings: frames numbered as sent, so a
     /// receiver's thread that is behind never puts an older one in after a newer one
     /// (its pictures went backwards for the others).
-    machine_live: std::sync::atomic::AtomicBool,
+    live: std::sync::atomic::AtomicBool,
     numbers: Mutex<(u64, VecDeque<Numbered>)>,
-    /// SpeedHQ pictures encoded (each picture once, however many receivers): stays
-    /// still while only receivers on this machine watch (§E.26).
-    shq_encodes: std::sync::atomic::AtomicU64,
-    /// The application's GPU, when it gave it ([`Sender::use_gpu`], `gpu/1`, §E.27).
-    #[cfg(feature = "gpu")]
-    gpu: Mutex<Option<crate::gpu::GpuHandIn>>,
-    /// SpeedHQ encoded there, from pictures there (made when first wanted; `Err`: this GPU
-    /// can't, not tried again).
-    #[cfg(feature = "gpu")]
-    gpu_shq: Mutex<Option<Result<crate::shq::gpu_encode::GpuShqEncoder, ()>>>,
-    /// When the GPU last couldn't encode a picture: pictures come with their samples
-    /// again for a while (`Sender::samples_wanted`).
-    #[cfg(feature = "gpu")]
-    gpu_shq_missed: Mutex<Option<Instant>>,
+}
+
+/// The application's GPU ([`Sender::use_gpu`], `gpu/1`, §E.27), and SpeedHQ encoded there
+/// from the pictures there.
+#[cfg(feature = "gpu")]
+#[derive(Default)]
+struct GpuShq {
+    /// The application's GPU, when it gave it.
+    hand: Mutex<Option<crate::gpu::GpuHandIn>>,
+    /// The encoder (made when first wanted; `Err`: this GPU can't, not tried again).
+    encoder: Mutex<Option<Result<crate::shq::gpu_encode::GpuShqEncoder, ()>>>,
+    /// The encoder was made and works (`encoder` is `Some(Ok)`), readable without its
+    /// lock.
+    ok: std::sync::atomic::AtomicBool,
+    /// When the GPU last couldn't encode or shrink a picture: pictures come with their
+    /// samples again for a while (`Sender::samples_wanted`).
+    missed: Mutex<Option<Instant>>,
     /// The GPU has encoded a picture (and the log said so): it counts as encoding from
     /// then, not from when it was made.
-    #[cfg(feature = "gpu")]
-    gpu_shq_said: std::sync::atomic::AtomicBool,
-    /// Picture sizes the GPU's encoder was warmed for (see `warm_gpu_shq_size`).
-    #[cfg(feature = "gpu")]
-    gpu_shq_warmed: Mutex<Vec<(usize, usize, Fourcc)>>,
-    /// Pictures on the GPU shrunk there for receivers that asked for a size (the proxy),
-    /// as `scaled` keeps them, and the pass that shrinks them (by its device's key).
-    #[cfg(feature = "gpu")]
-    gpu_scaled: Mutex<VecDeque<GpuScaledEntry>>,
-    #[cfg(feature = "gpu")]
-    gpu_shrink: Mutex<Option<(Option<u64>, Arc<crate::gpu::PlaneShrink>)>>,
+    said: std::sync::atomic::AtomicBool,
+    /// Picture sizes the encoder was warmed for (see `GpuShq::warm_size`).
+    warmed: Mutex<Vec<(usize, usize, Fourcc)>>,
 }
 
 /// A frame as sent (a weak reference and its address, which rule out a reused address)
 /// and its number.
 type Numbered = (std::sync::Weak<MediaFrame>, usize, u64);
 
+/// The rings of `MachineRings` and what was put in them, under one lock.
 #[derive(Default)]
 struct MachineRing {
     /// The control page (the heads and the doorbell), kept while the rings change.
@@ -164,12 +231,12 @@ struct MachineRing {
 
 /// A receiver on this machine that may use the output's rings (§E.26), for as long as it
 /// is held (dropped when it refuses them or goes): the rings go with the last.
-struct RingUse<'a>(&'a EncodeCache);
+struct RingUse<'a>(&'a MachineRings);
 
 /// A receiver reading the rings, counted as taking the samples or the GPU's pictures
 /// (§E.27), for as long as it is held.
 struct Take<'a> {
-    cache: &'a EncodeCache,
+    machine: &'a MachineRings,
     gpu: bool,
 }
 
@@ -188,29 +255,32 @@ enum InRing {
 /// the channels it asked for.
 type AudioKey = (bool, bool, Option<Vec<u16>>);
 
-/// A frame's sound encoded for one [`AudioKey`]: the frame by identity (as
-/// [`ScaledEntry`]), then the bytes once made (`None`: nothing to send).
-type AudioEntry = (
-    std::sync::Weak<MediaFrame>,
-    usize,
-    AudioKey,
-    Arc<std::sync::OnceLock<Option<Vec<u8>>>>,
-);
+/// Values made from a frame once per key however many receivers ask (its sound as a
+/// receiver takes it, its picture scaled to a size), for the last `CAP` frames and keys.
+/// A frame is known by its address and a weak reference to it, which rules out an
+/// address reused by a newer frame.
+struct PerFrame<K, V, const CAP: usize> {
+    entries: Mutex<VecDeque<PerFrameEntry<K, V>>>,
+}
 
-type ScaledEntry = (
-    std::sync::Weak<MediaFrame>,
-    usize,
-    (usize, usize),
-    Arc<std::sync::OnceLock<Arc<Vec<Plane>>>>,
-);
+/// Pictures scaled to a size, by frame and size (`ScaledPictures::planes_for`).
+type Scaled = PerFrame<(usize, usize), Arc<Vec<Plane>>, 16>;
 
-#[cfg(feature = "gpu")]
-type GpuScaledEntry = (
-    std::sync::Weak<MediaFrame>,
-    usize,
-    (usize, usize),
-    Arc<std::sync::OnceLock<Option<crate::gpu::GpuPicture>>>,
-);
+/// One frame and key, and its value once made.
+struct PerFrameEntry<K, V> {
+    frame: std::sync::Weak<MediaFrame>,
+    addr: usize,
+    key: K,
+    value: Arc<std::sync::OnceLock<V>>,
+}
+
+impl<K, V, const CAP: usize> Default for PerFrame<K, V, CAP> {
+    fn default() -> Self {
+        PerFrame {
+            entries: Mutex::new(VecDeque::new()),
+        }
+    }
+}
 
 /// A gateway's view of the frames a sender sends (R.12).
 pub type FrameTap = Arc<dyn Fn(&Arc<MediaFrame>) + Send + Sync>;
@@ -251,6 +321,9 @@ struct CodecHub {
     slots: Mutex<Vec<Arc<EncSlot>>>,
     /// Pictures that came already compressed, by content id (the latest few).
     coded: Mutex<VecDeque<(u64, Arc<crate::codec::CodedPicture>)>>,
+    /// The output's scaled pictures (`ScaledPictures::planes_for`): an encoder and a SpeedHQ
+    /// receiver that want the same smaller size share one.
+    scaled: Arc<Scaled>,
     /// Access units sent as they came, and encoded here.
     passed: std::sync::atomic::AtomicU64,
     encoded: std::sync::atomic::AtomicU64,
@@ -284,6 +357,26 @@ struct McOffer {
     mode: crate::mcast::Mode,
     /// The group key state, when encrypted.
     group: Option<Arc<crate::mcast::Group>>,
+    /// What the stream has put on the wire, which its receivers are credited with.
+    sent: Arc<McSent>,
+    /// The SpeedHQ quality the stream's pictures are encoded at (the output's, fixed for
+    /// the stream's life): what a receiver on it gets, whatever its own `q` says.
+    quality: u8,
+}
+
+/// What the multicast stream has put on the wire since it started (§6.4), by stream: the
+/// full picture, the proxy, the sound (as `start_multicast` numbers them). Nothing is made
+/// for a receiver on the stream: each is credited from these with what went out while it
+/// was on it (`group_share`).
+#[derive(Default)]
+struct McSent([McStreamSent; 3]);
+
+/// One multicast stream's messages, the frames that had any, and their bytes, as sent.
+#[derive(Default)]
+struct McStreamSent {
+    messages: std::sync::atomic::AtomicU64,
+    frames: std::sync::atomic::AtomicU64,
+    bytes: std::sync::atomic::AtomicU64,
 }
 
 /// A session that arrived over the IDN link (§E.11).
@@ -380,17 +473,22 @@ struct Wants {
     plain: bool,
 }
 
+/// The path a receiver's media take.
 enum Path {
+    /// On the control connection (§1.6).
     Inline,
     /// secure/1 media over QUIC with real TLS (§E.8.4).
     Squic(crate::squic::SquicSender),
     /// The IDN link's media streams (§E.11.5).
     Link(crate::link::LinkMedia),
-    /// Messages for the QUIC driver thread: (is_video, frame bytes).
+    /// QUIC (chapter 2): each frame's messages to the QUIC driver thread.
     Quic {
         tx: SyncSender<QuicFrame>,
         failed: Arc<Mutex<Option<String>>>,
         stop: Arc<AtomicBool>,
+        /// The driver skipped a picture later ones were based on: the next must be whole
+        /// (changed regions, §E.15.3).
+        broken: Arc<AtomicBool>,
     },
     Udp {
         sock: UdpSocket,
@@ -406,22 +504,11 @@ enum Path {
     Multicast,
 }
 
-pub(crate) fn fourcc_bytes(f: Fourcc) -> [u8; 4] {
-    match f {
-        Fourcc::Shq0 => *b"SHQ0",
-        Fourcc::Shq2 => *b"SHQ2",
-        Fourcc::Shq4 => *b"SHQ4",
-        Fourcc::Shq7 => *b"SHQ7",
-        Fourcc::Shq9 => *b"SHQ9",
-    }
-}
-
 /// Per-frame metadata travels in the video extension header, which receivers limit to
 /// 4096 bytes (§2.4; ours treat more as a broken stream): larger metadata is left off
 /// that frame, and logged once. Send long data with `send_metadata` instead.
 const MAX_FRAME_METADATA: usize = 4096 - 56 - 64;
 
-/// A running sender: listens for receivers and fans frames out to them.
 /// What a sender knows about one connected receiver.
 #[derive(Default)]
 pub struct ClientShared {
@@ -431,8 +518,13 @@ pub struct ClientShared {
     pub ext: Mutex<crate::ext::Active>,
     /// Frames skipped because this receiver was behind (§E.5 `v_skipped`).
     pub skipped: std::sync::atomic::AtomicU64,
-    /// The quality its pictures are encoded at now (rate control, `adapt/1`).
+    /// The quality its pictures are encoded at now (rate control, `adapt/1`): its own,
+    /// also while it is on the multicast stream (which doesn't follow it; see
+    /// [`group_quality`](Self::group_quality)).
     pub quality: std::sync::atomic::AtomicU8,
+    /// While it takes the multicast stream (§6.4): the quality the stream's pictures are
+    /// encoded at, which is what it gets; 0 while it isn't on the stream.
+    pub group_quality: std::sync::atomic::AtomicU8,
     /// Audio messages dropped because this receiver was far behind.
     pub audio_dropped: std::sync::atomic::AtomicU64,
     /// The receiver's latest `x_idn_stats` report (§E.5).
@@ -480,6 +572,13 @@ pub struct ClientShared {
     plain_ndi: AtomicBool,
     /// Its `ndi_version` declared an SDK of 4.2 or later: it takes HEVC (§7.1.3).
     hevc_ok: AtomicBool,
+    /// It takes 4:2:0 pictures as they are (`x_idn_420="1"` in `ndi_enabled_streams`,
+    /// §E.16.4): a 4:2:0 source need not make 4:2:2 for it.
+    takes_420: AtomicBool,
+    /// It asked for pictures (`ndi_enabled_streams`), known before its first frame: for
+    /// [`Sender::receivers_needing_422`] only. (`video` is set with its first frame, and
+    /// set sooner it starved a same-machine receiver's ring of samples.)
+    asked_video: AtomicBool,
 }
 
 struct ClientSlot {
@@ -505,6 +604,7 @@ struct FrameQueue {
 /// The receiving end of a [`FrameQueue`]: marks it closed when the receiver's thread ends.
 struct FrameRx(Arc<FrameQueue>);
 
+/// A running sender: listens for receivers and fans frames out to them.
 pub struct Sender {
     port: u16,
     /// Its listener's thread, joined when it is dropped: the listener let go at once, so
@@ -518,13 +618,17 @@ pub struct Sender {
     mc_group: Option<Arc<crate::mcast::Group>>,
     /// The hardware encoders, if any (§E.18.3).
     codec_hub: Option<Arc<CodecHub>>,
-    /// The encode cache shared by the receivers (also holds sound that came as AAC).
+    /// What the output makes once for all its receivers (payloads, scaled pictures, sound,
+    /// this machine's rings, the GPU's encoder), shared with their sessions.
     cache: Arc<EncodeCache>,
     /// Gateways watching what this sender sends (R.12), by id.
     taps: Mutex<Vec<(u64, FrameTap)>>,
     /// Taps that say when they want pictures ([`tap_while`](Self::tap_while)): the
     /// others always do.
     tap_wanted: Mutex<std::collections::HashMap<u64, Arc<dyn Fn() -> bool + Send + Sync>>>,
+    /// Taps that take pictures but not 4:2:0 ones (this process's inputs with
+    /// `accept_420` off, §E.16.4): [`Self::receivers_needing_422`] counts them.
+    taps_422: Mutex<std::collections::HashSet<u64>>,
     /// Buffers of pictures copied for taps on the GPU ([`gpu_copy`](Self::gpu_copy)).
     #[cfg(feature = "gpu")]
     gpu_copies: crate::gpu::BufferPool,
@@ -556,7 +660,6 @@ pub struct Sender {
     link: Option<crate::link::LinkServer>,
 }
 
-/// Senders write timecode 0 in control and metadata frames (§1.2).
 /// The source's combined tally and its echo. NDI's `ndi_tally_echo` is the OR of every
 /// receiver's tally, sent to every connected receiver when it changes, a receiver that
 /// sets none included, and to one that connects while something is on (§1.4, measured
@@ -608,10 +711,12 @@ type IdentifyQueue = Arc<Mutex<VecDeque<(usize, String, crate::ext::Identify)>>>
 type IdentifyOut = SyncSender<(Vec<Arc<Mutex<TcpStream>>>, String)>;
 
 /// One frame's messages for the QUIC driver, and whether its video is an HX keyframe
-/// (`None`: not HX).
+/// (`None`: not HX), and under changed regions whether it is a whole picture (`false`: an
+/// update against the one before, §E.15.3; `None`: no regions).
 struct QuicFrame {
     msgs: Vec<(bool, Vec<u8>)>,
     hx_key: Option<bool>,
+    regions_whole: Option<bool>,
 }
 
 #[cfg(test)]

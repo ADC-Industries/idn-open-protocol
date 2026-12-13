@@ -52,5 +52,5 @@ pub use frame::{Frame, Ycc};
 
 /// GPU tests one at a time: devices made and used by several test threads at once crashed
 /// the test process now and then (SIGSEGV, RADV, 1 run in 10–30).
-#[cfg(test)]
+#[cfg(all(test, feature = "gpu"))]
 pub(crate) static GPU_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());

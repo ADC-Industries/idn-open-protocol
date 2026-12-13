@@ -73,7 +73,6 @@ struct CodeBody {
     url: Option<String>,
 }
 
-/// A new enrolment code's answer: the code, its link and QR code.
 /// A request's `url` (an address of this server to put in the answer), if it can be one.
 fn wanted_url(want: Option<String>) -> Option<String> {
     want.map(|u| u.trim().trim_end_matches('/').to_owned())
@@ -84,6 +83,7 @@ fn wanted_url(want: Option<String>) -> Option<String> {
         })
 }
 
+/// A new enrolment code's answer: the code, its link and QR code.
 fn code_answer(
     v: &Voice,
     headers: &HeaderMap,
@@ -177,7 +177,7 @@ async fn enrol(
     let set = v.hub.settings();
     // Counted by the client's address (behind the Site Manager's tunnel every app has the
     // tunnel's), as logins are.
-    let from = idn_open_protocol::web::client_ip(&headers, ip, |p| v.hub.host.trusted_proxy(p));
+    let from = idn_web::client_ip(&headers, ip, |p| v.hub.host.trusted_proxy(p));
     let tried =
         v.hub
             .enrols
@@ -195,7 +195,7 @@ async fn enrol(
             v.hub.host.audit(
                 &format!("handset {}", h.name),
                 "voice.handset.enrol",
-                json!({"handset": h.id, "name": h.name, "device": h.device, "address": ip.to_string()}),
+                json!({"handset": h.id, "name": h.name, "device": h.device, "address": from.to_string()}),
             );
             credential_answer(&v, &headers, https, None, &h, &cred)
         }

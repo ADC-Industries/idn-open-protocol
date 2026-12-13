@@ -10,47 +10,144 @@
 
 use crate::filter::{Chain, GpuStep};
 use crate::frame::Frame;
-use idn_common::sync::LockOk as _;
+use idn_common::sync::{CondvarOk as _, LockOk as _};
 use idn_open_protocol::shq::Plane;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(2);
 const GROUP: u32 = 64;
 
-/// The process's filter runner, once the compositor has a GPU ([`install`]).
-static RUNNER: OnceLock<Mutex<FilterGpu>> = OnceLock::new();
-/// Set after the GPU failed once: the CPU filters from then on.
-static FAILED: AtomicBool = AtomicBool::new(false);
+/// Runners a switcher has at most (each with its own buffers, sized to the largest
+/// picture it filtered): as many inputs are filtered at once, others wait for one.
+const RUNNERS: usize = 4;
 
-/// Makes `f` the filter runner (the compositor's device), unless
-/// `IDN_SWITCHER_FILTERS_CPU` is set.
-pub fn install(f: FilterGpu) {
-    if !idn_common::switches::on("IDN_SWITCHER_FILTERS_CPU") {
-        let _ = RUNNER.set(Mutex::new(f));
+/// One switcher's filter runners, once its compositor has a GPU ([`install`]), and whether
+/// that failed (the CPU filters from then on). Each switcher has its own: one made after
+/// another in the process filters on its own device (they were the process's: the first
+/// switcher's device was used and kept).
+///
+/// [`install`]: Self::install
+#[derive(Default)]
+pub struct GpuFilters {
+    runners: Mutex<Runners>,
+    /// A runner given back (or the runners installed or removed).
+    back: Condvar,
+    failed: AtomicBool,
+}
+
+/// The runners: one input's filters each at a time. There was one, its lock held through
+/// the GPU work and the read-back, so every input's filters waited on each other's (bug
+/// run 2026-12).
+#[derive(Default)]
+struct Runners {
+    /// Counted up at each install and remove: a runner of an earlier one isn't given back.
+    era: u64,
+    /// The installed runner, the one more are made from (`None`: none installed).
+    model: Option<FilterGpu>,
+    /// Runners not in use, and how many there are of this era (in use too).
+    idle: Vec<FilterGpu>,
+    made: usize,
+}
+
+/// A runner taken from the pool, given back when dropped (one a panic left is counted
+/// out instead, so no one waits for it).
+struct Taken<'a> {
+    pool: &'a GpuFilters,
+    era: u64,
+    runner: Option<FilterGpu>,
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        let Some(f) = self.runner.take() else {
+            return;
+        };
+        let mut r = self.pool.runners.lock_ok();
+        if r.era == self.era {
+            if std::thread::panicking() {
+                r.made -= 1;
+            } else {
+                r.idle.push(f);
+            }
+        }
+        drop(r);
+        self.pool.back.notify_one();
     }
 }
 
-/// `f` through `chain` on the GPU, if it runs there; `None`: on the CPU instead (no GPU,
-/// a step only the CPU has, or the GPU failed — logged once).
-pub fn apply(chain: &Chain, f: &Frame) -> Option<Frame> {
-    if FAILED.load(Ordering::Relaxed) {
-        return None;
+impl GpuFilters {
+    /// Makes `f` the filter runner (the compositor's device; a compositor made again
+    /// after a restart replaces it), unless `IDN_SWITCHER_FILTERS_CPU` is set.
+    pub fn install(&self, f: FilterGpu) {
+        if !idn_common::switches::on("IDN_SWITCHER_FILTERS_CPU") {
+            self.set(Some(f));
+        }
     }
-    let runner = RUNNER.get()?;
-    let steps = chain.gpu_steps()?;
-    if !worth_it(&steps, f) {
-        return None;
+
+    /// No runner (the compositor's GPU failed): filters on the CPU.
+    pub fn remove(&self) {
+        self.set(None);
     }
-    match runner.lock_ok().run(&steps, f) {
-        Ok(out) => Some(out),
-        Err(e) => {
-            FAILED.store(true, Ordering::Relaxed);
-            idn_open_protocol::log::log(&format!(
-                "switcher: input filters on the CPU from now on ({e})"
-            ));
-            None
+
+    fn set(&self, f: Option<FilterGpu>) {
+        let mut r = self.runners.lock_ok();
+        r.era += 1;
+        r.model = f;
+        r.idle.clear();
+        r.made = 0;
+        drop(r);
+        self.back.notify_all();
+    }
+
+    /// A runner of the one installed: an idle one, a new one while there are fewer than
+    /// [`RUNNERS`], else the first given back. `None`: none installed.
+    fn take(&self) -> Option<Taken<'_>> {
+        let mut r = self.runners.lock_ok();
+        loop {
+            let pool = &mut *r;
+            let model = pool.model.as_ref()?;
+            let runner = match pool.idle.pop() {
+                Some(f) => Some(f),
+                None if pool.made < RUNNERS => {
+                    pool.made += 1;
+                    Some(model.sibling())
+                }
+                None => None,
+            };
+            if let Some(f) = runner {
+                return Some(Taken {
+                    pool: self,
+                    era: pool.era,
+                    runner: Some(f),
+                });
+            }
+            r = self.back.wait_ok(r);
+        }
+    }
+
+    /// `f` through `chain` on the GPU, if it runs there; `None`: on the CPU instead (no
+    /// GPU, a step only the CPU has, or the GPU failed — logged once).
+    pub fn apply(&self, chain: &Chain, f: &Frame) -> Option<Frame> {
+        if self.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let steps = chain.gpu_steps()?;
+        if !worth_it(&steps, f) {
+            return None;
+        }
+        let mut taken = self.take()?;
+        let runner = taken.runner.as_mut().expect("taken with one");
+        match runner.run(&steps, f) {
+            Ok(out) => Some(out),
+            Err(e) => {
+                self.failed.store(true, Ordering::Relaxed);
+                idn_open_protocol::log::log(&format!(
+                    "switcher: input filters on the CPU from now on ({e})"
+                ));
+                None
+            }
         }
     }
 }
@@ -68,7 +165,7 @@ fn worth_it(_steps: &[GpuStep], f: &Frame) -> bool {
 pub struct FilterGpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    recon: crate::idct::Recon,
+    recon: Arc<crate::idct::Recon>,
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     /// Two picture buffers (a step reads one, writes the other), the read-back copy and
@@ -81,8 +178,9 @@ pub struct FilterGpu {
         u64,
         u64,
     )>,
-    /// Tables up, by the address of the chain's table (a chain keeps its tables).
-    tables: Vec<(Arc<Vec<u32>>, wgpu::Buffer)>,
+    /// Tables up, by the address of the chain's table (a chain keeps its tables); one
+    /// list for a runner and the others made from it, each table up once.
+    tables: Arc<Mutex<Vec<(Arc<Vec<u32>>, wgpu::Buffer)>>>,
     /// Each step's parameters (a uniform buffer a step, kept).
     params: Vec<wgpu::Buffer>,
     words: Vec<u32>,
@@ -136,7 +234,7 @@ impl FilterGpu {
             compilation_options: Default::default(),
             cache: None,
         });
-        let recon = crate::idct::Recon::new(&device, precision);
+        let recon = Arc::new(crate::idct::Recon::new(&device, precision));
         FilterGpu {
             device,
             queue,
@@ -144,15 +242,32 @@ impl FilterGpu {
             pipeline,
             layout,
             bufs: None,
-            tables: Vec::new(),
+            tables: Arc::default(),
             params: Vec::new(),
             words: Vec::new(),
             errors,
         }
     }
 
-    fn table(&mut self, t: &Arc<Vec<u32>>) -> wgpu::Buffer {
-        if let Some((_, b)) = self.tables.iter().find(|(k, _)| Arc::ptr_eq(k, t)) {
+    /// Another runner on this one's device and pipelines, with buffers of its own.
+    fn sibling(&self) -> FilterGpu {
+        FilterGpu {
+            device: self.device.clone(),
+            queue: self.queue.clone(),
+            recon: self.recon.clone(),
+            pipeline: self.pipeline.clone(),
+            layout: self.layout.clone(),
+            bufs: None,
+            tables: self.tables.clone(),
+            params: Vec::new(),
+            words: Vec::new(),
+            errors: self.errors.clone(),
+        }
+    }
+
+    fn table(&self, t: &Arc<Vec<u32>>) -> wgpu::Buffer {
+        let mut tables = self.tables.lock_ok();
+        if let Some((_, b)) = tables.iter().find(|(k, _)| Arc::ptr_eq(k, t)) {
             return b.clone();
         }
         let b = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -163,8 +278,8 @@ impl FilterGpu {
         });
         self.queue.write_buffer(&b, 0, bytemuck::cast_slice(t));
         // The tables of chains no longer used go (a LUT's is 4 MB).
-        self.tables.retain(|(k, _)| Arc::strong_count(k) > 1);
-        self.tables.push((t.clone(), b.clone()));
+        tables.retain(|(k, _)| Arc::strong_count(k) > 1);
+        tables.push((t.clone(), b.clone()));
         b
     }
 
@@ -229,7 +344,7 @@ impl FilterGpu {
                 self.recon.record(&self.device, &mut enc, coefs, a, &jobs);
             }
             None => {
-                for (k, data) in [Some(&f.y), Some(&f.cb), Some(&f.cr), f.a.as_ref()]
+                for (k, data) in [Some(f.y()), Some(f.cb()), Some(f.cr()), f.a.as_deref()]
                     .into_iter()
                     .enumerate()
                 {
@@ -237,7 +352,7 @@ impl FilterGpu {
                         // Writes go in whole words: an odd-sized plane padded.
                         Some(d) if d.len() % 4 == 0 => self.queue.write_buffer(a, off[k] as u64, d),
                         Some(d) => {
-                            let mut v = d.clone();
+                            let mut v = d.to_vec();
                             v.resize(round4(v.len()), 0);
                             self.queue.write_buffer(a, off[k] as u64, &v);
                         }
@@ -371,17 +486,10 @@ impl FilterGpu {
                 idn_open_protocol::mem::copy_uncached(&mut v, &data[off[k]..off[k] + n]);
                 v
             };
-            Frame {
-                width: w,
-                height: h,
-                y: plane(0, w * h),
-                cb: plane(1, cw * h),
-                cr: plane(2, cw * h),
-                a: had_alpha.then(|| plane(3, w * h)),
-                sampling: crate::frame::Sampling::S422,
-                coefs: None,
-                gpu: None,
-            }
+            let (y, cb, cr) = (plane(0, w * h), plane(1, cw * h), plane(2, cw * h));
+            let mut f = Frame::from_planes(w, h, crate::frame::Sampling::S422, y, cb, cr);
+            f.a = had_alpha.then(|| plane(3, w * h));
+            f
         };
         back.unmap();
         Ok(out)
@@ -408,17 +516,12 @@ mod tests {
             (lo + s % (hi - lo + 1)) as u8
         };
         let cw = Frame::chroma_width(w);
-        Frame {
-            width: w,
-            height: h,
-            y: (0..w * h).map(|_| next(16, 235)).collect(),
-            cb: (0..cw * h).map(|_| next(16, 240)).collect(),
-            cr: (0..cw * h).map(|_| next(16, 240)).collect(),
-            a: alpha.then(|| (0..w * h).map(|_| next(0, 255)).collect()),
-            sampling: crate::frame::Sampling::S422,
-            coefs: None,
-            gpu: None,
-        }
+        let y = (0..w * h).map(|_| next(16, 235)).collect();
+        let cb = (0..cw * h).map(|_| next(16, 240)).collect();
+        let cr = (0..cw * h).map(|_| next(16, 240)).collect();
+        let mut f = Frame::from_planes(w, h, crate::frame::Sampling::S422, y, cb, cr);
+        f.a = alpha.then(|| (0..w * h).map(|_| next(0, 255)).collect());
+        f
     }
 
     /// A 17-point LUT that bends every colour (not the identity).
@@ -473,9 +576,9 @@ mod tests {
                 let pic = picture(w, h, alpha);
                 let want = c.apply(&pic, 0.0);
                 let got = fg.run(&steps, &pic).unwrap();
-                assert!(got.y == want.y, "{v} {w}x{h}: luma");
+                assert!(got.y() == want.y(), "{v} {w}x{h}: luma");
                 assert!(
-                    got.cb == want.cb && got.cr == want.cr,
+                    got.cb() == want.cb() && got.cr() == want.cr(),
                     "{v} {w}x{h}: chroma"
                 );
                 assert_eq!(got.a, want.a, "{v} {w}x{h}: alpha");
@@ -490,17 +593,17 @@ mod tests {
             Plane {
                 width: 96,
                 height: 32,
-                data: src.y.clone(),
+                data: src.y().to_vec(),
             },
             Plane {
                 width: 48,
                 height: 32,
-                data: src.cb.clone(),
+                data: src.cb().to_vec(),
             },
             Plane {
                 width: 48,
                 height: 32,
-                data: src.cr.clone(),
+                data: src.cr().to_vec(),
             },
         ];
         let payload = encode(
@@ -523,15 +626,9 @@ mod tests {
             field_id: 0,
         };
         let coefs = decode_coefficients(&vp, &payload, &Limits::default()).unwrap();
-        let cam = Frame {
-            y: Vec::new(),
-            cb: Vec::new(),
-            cr: Vec::new(),
-            a: None,
-            coefs: Some(Arc::new(coefs)),
-            gpu: None,
-            ..src
-        };
+        let s422 = crate::frame::Sampling::S422;
+        let mut cam = Frame::from_planes(96, 32, s422, Vec::new(), Vec::new(), Vec::new());
+        cam.coefs = Some(Arc::new(coefs));
         let exact = gpu.precision() == crate::idct::Precision::F64;
         for v in [
             json!([{"type": "lut", "file": lut}]),
@@ -541,9 +638,13 @@ mod tests {
             let want = c.apply(&cam, 0.0);
             let got = fg.run(&c.gpu_steps().unwrap(), &cam).unwrap();
             let off = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x != y).count();
-            let n = off(&got.y, &want.y) + off(&got.cb, &want.cb) + off(&got.cr, &want.cr);
+            let n = off(got.y(), want.y()) + off(got.cb(), want.cb()) + off(got.cr(), want.cr());
             assert!(
-                if exact { n == 0 } else { n * 100 < got.y.len() },
+                if exact {
+                    n == 0
+                } else {
+                    n * 100 < got.y().len()
+                },
                 "{v}: {n} samples differ"
             );
         }
@@ -561,5 +662,26 @@ mod tests {
         assert!(worth_it(&light.gpu_steps().unwrap(), &cam));
         let lut = chain(json!([{"type": "lut", "file": cube(&dir)}]));
         assert!(!worth_it(&lut.gpu_steps().unwrap(), &planes));
+        // Inputs filtered at once, each on a runner of its own (at most `RUNNERS`): each
+        // picture as one runner alone gives it, every runner given back.
+        if idn_common::switches::on("IDN_SWITCHER_FILTERS_CPU") {
+            return;
+        }
+        let pool = GpuFilters::default();
+        pool.install(gpu.filter_gpu());
+        let alone = fg.run(&lut.gpu_steps().unwrap(), &cam).unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..2 * RUNNERS {
+                s.spawn(|| {
+                    for _ in 0..3 {
+                        assert!(pool.apply(&lut, &cam) == Some(alone.clone()));
+                    }
+                });
+            }
+        });
+        let r = pool.runners.lock_ok();
+        assert!((1..=RUNNERS).contains(&r.made) && r.idle.len() == r.made);
+        // One table up for them all.
+        assert_eq!(r.model.as_ref().unwrap().tables.lock_ok().len(), 1);
     }
 }

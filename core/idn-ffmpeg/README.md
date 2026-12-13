@@ -21,10 +21,11 @@ It also has the gateways (R.12): `gateway` streams an output to RTMP(S)
 and SRT and records it to MP4 or MKV (one shared encode, reconnects per destination),
 and `player` plays a video file as an output (decoded for everyone, H.264/HEVC passed
 through to `codec/1` inputs when the file allows). The player decodes automatically
-(the GPU first, software if the GPU's download proves slow, remembered per machine),
-or as chosen (`PlayerConfig::decoder`, `idn-codec play --decoder gpu|software`): with
-the GPU chosen, pictures are downloaded and converted on helper threads, a few at once,
-while the next ones decode. `player::ListPlayer` plays a list of videos, sound files and
+with the network decoders' measured choice (the GPU first, measured against software;
+the way decided is remembered per machine, kept, and measured again only when it falls
+behind), or as chosen (`PlayerConfig::decoder`, `idn-codec play --decoder
+gpu|software`): with the GPU, pictures are downloaded and converted on helper threads, a
+few at once, while the next ones decode (the network decoders' pool). `player::ListPlayer` plays a list of videos, sound files and
 pictures one after another on one output (a switcher's list input), by hand or in turn,
 looping or not.
 

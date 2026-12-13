@@ -113,8 +113,10 @@ idn-audio recv --routable "Stage monitors" --identify-led ACT --identify-blink-m
 
 ## Library
 
-`Capture::start(&CaptureConfig, sink)` calls `sink(AudioBlock)` for each block (on the
-audio thread; `Output::send_audio` is safe there). `Playback::start(&PlaybackConfig)`
+`Capture::start(&CaptureConfig, sink)` calls `sink(&mut AudioBlock, timecode)` for each
+block (on the audio thread; `Output::send_audio` is safe there). The block is the
+capture's own, refilled for the next: a sink that only reads it allocates nothing; to send
+it, take it (`std::mem::take(block)`). `Playback::start(&PlaybackConfig)`
 then `push(sample_rate, &channels)` for each `AudioIn`; `Playback::lane()` (or
 `Playback::lanes()` from another thread) adds a source with its own buffer and servo,
 pushed with a channel map. `devices()` lists the sound cards. See the crate docs.
@@ -159,7 +161,10 @@ Licensing: MIT OR Apache-2.0; `cpal` is Apache-2.0, `rubato` MIT.
 ## This computer's sound, and IDN as a microphone (Windows)
 
 - `idn audio send --name Desktop --loopback`: what a playback device plays (default the
-  system's), as an IDN source.
+  system's), as an IDN source. On Linux it is the desktop's default output (no
+  `--device`): its monitor (`@DEFAULT_MONITOR@`), recorded by the sound server's `parec`
+  (the PulseAudio utilities; PipeWire's PulseAudio interface serves it too) in a child
+  process that ends with the capture. Without `parec` the capture says so.
 - `idn audio send --app spotify`: one program's sound only, with its child processes
   (Windows 10 2004 and later; a browser plays from a child). Named after the program
   unless `--name`. When the program exits the command ends with status 3, so a supervisor

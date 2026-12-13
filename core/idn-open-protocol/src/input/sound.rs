@@ -38,8 +38,8 @@ impl Worker {
                         Ok(channels) => {
                             self.stat(|s| s.audio += 1);
                             let ts = ah.timestamp;
-                            let ev = InputEvent::Audio(AudioIn {
-                                header: AudioHeader {
+                            let ev = InputEvent::Audio(AudioIn::new(
+                                AudioHeader {
                                     samples: channels[0].len() as u32,
                                     channels: channels.len() as u32,
                                     ..ah
@@ -47,9 +47,7 @@ impl Worker {
                                 channels,
                                 via,
                                 received,
-                                present_at: None,
-                                present_site_us: None,
-                            });
+                            ));
                             self.present(ev, false, ts, None, 0, received);
                         }
                         Err(e) => {
@@ -80,22 +78,21 @@ impl Worker {
             return;
         }
         let decoded = if ah.fourcc == crate::media::FOURCC_IDF3 {
-            crate::media::idf3_decode(&ah, &f.payload)
+            crate::media::idf3_decode_in(&ah, &f.payload, Some(&self.sound_pool))
         } else {
-            fowt_decode(&ah, &f.payload)
+            crate::media::fowt_decode_in(&ah, &f.payload, Some(&self.sound_pool))
         };
         match decoded {
             Ok(channels) => {
                 self.stat(|s| s.audio += 1);
                 let ts = ah.timestamp;
-                let ev = InputEvent::Audio(AudioIn {
-                    header: ah,
+                let ev = InputEvent::Audio(AudioIn::pooled(
+                    ah,
                     channels,
                     via,
                     received,
-                    present_at: None,
-                    present_site_us: None,
-                });
+                    &self.sound_pool,
+                ));
                 self.present(ev, false, ts, None, 0, received);
             }
             Err(e) => {

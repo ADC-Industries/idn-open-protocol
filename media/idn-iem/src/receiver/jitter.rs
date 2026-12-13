@@ -49,6 +49,34 @@ impl Frame {
     }
 }
 
+/// An AUDIO packet made ready for the buffer before its lock is taken: its Opus frames
+/// moved out of the packet, so nothing is copied while the buffer is held (the audio
+/// thread takes the same lock for every frame it plays; code review).
+#[derive(Debug, Clone)]
+pub(crate) struct Part {
+    pub seq: u32,
+    pub time: u64,
+    pub flags: u8,
+    pub frame_samples: u16,
+    pub part: u8,
+    pub parts: u8,
+    pub entries: Vec<(u16, Vec<u8>)>,
+}
+
+impl From<Audio> for Part {
+    fn from(a: Audio) -> Part {
+        Part {
+            seq: a.seq,
+            time: a.time,
+            flags: a.flags,
+            frame_samples: a.frame_samples,
+            part: a.part,
+            parts: a.parts,
+            entries: a.entries.into_iter().map(|x| (x.id, x.data)).collect(),
+        }
+    }
+}
+
 /// What to play next.
 #[derive(Debug)]
 pub(crate) enum Pop {
@@ -122,9 +150,11 @@ pub(crate) struct Jitter {
 }
 
 impl Jitter {
-    /// `start_ms` to start with (and the target), adapting within `min_ms`..`max_ms`.
+    /// `start_ms` to start with (and the target), adapting within `min_ms`..`max_ms`;
+    /// `max_ms` at most what it keeps (`MAX_SLOTS` frames): a target past that would
+    /// never start (bug run 2026-12).
     pub fn new(frame_ms: f32, start_ms: f32, min_ms: f32, max_ms: f32) -> Jitter {
-        let max_ms = max_ms.max(frame_ms * 2.0);
+        let max_ms = max_ms.min(MAX_SLOTS as f32 * frame_ms).max(frame_ms * 2.0);
         let min_ms = min_ms.clamp(frame_ms, max_ms);
         let start = start_ms.clamp(min_ms, max_ms);
         Jitter {
@@ -185,8 +215,9 @@ impl Jitter {
         SeqExtend::extend(seq, self.last_ext)
     }
 
-    /// An AUDIO packet in.
-    pub fn insert(&mut self, a: &Audio) {
+    /// An AUDIO packet in. A packet not kept (seen before, or late) is given back, to be
+    /// let go by the caller once the buffer's lock is (no freeing under it).
+    pub fn insert(&mut self, a: Part) -> Option<Part> {
         let mut e = self.ext(a.seq);
         if let Some(n) = self.newest
             && (e > n + 400 || e + 400 < n)
@@ -198,7 +229,7 @@ impl Jitter {
         }
         if self.play.is_some_and(|p| e < p) {
             self.counters.late += 1;
-            return;
+            return Some(a);
         }
         let slot = self.slots.entry(e).or_insert_with(|| Frame {
             seq: a.seq,
@@ -212,20 +243,25 @@ impl Jitter {
         let bit = 1u64 << (a.part % 64);
         if slot.seen & bit != 0 {
             self.counters.duplicates += 1;
-            return;
+            return Some(a);
         }
         slot.seen |= bit;
         if a.part == 0 {
             slot.time = a.time;
         }
-        slot.entries
-            .extend(a.entries.iter().map(|x| (x.id, x.data.clone())));
+        // The packet's frames moved in (its list taken whole for a frame's first packet).
+        if slot.entries.is_empty() {
+            slot.entries = a.entries;
+        } else {
+            slot.entries.extend(a.entries);
+        }
         self.counters.packets += 1;
         self.last_ext = Some(self.last_ext.map_or(e, |l| l.max(e)));
         self.newest = Some(self.newest.map_or(e, |n| n.max(e)));
         while self.slots.len() > MAX_SLOTS {
             self.slots.pop_first();
         }
+        None
     }
 
     fn note_loss(&mut self, x: f32) {
@@ -339,8 +375,8 @@ mod tests {
     use super::*;
     use crate::wire::Entry;
 
-    fn pkt(seq: u32) -> Audio {
-        Audio {
+    fn pkt(seq: u32) -> Part {
+        Part::from(Audio {
             flow: 1,
             layout: 1,
             seq,
@@ -353,7 +389,37 @@ mod tests {
                 id: 1,
                 data: vec![seq as u8],
             }],
-        }
+        })
+    }
+
+    /// A packet's frames are moved in, not copied; one not kept (seen
+    /// before, late) is given back to be let go outside the lock; a frame's second
+    /// packet adds to its first's.
+    #[test]
+    fn packets_are_moved_in_and_the_unkept_given_back() {
+        let mut j = Jitter::new(5.0, 5.0, 5.0, 80.0);
+        let mut a = pkt(3);
+        a.parts = 2;
+        assert!(j.insert(a.clone()).is_none());
+        let again = j.insert(a.clone()).expect("a duplicate is given back");
+        assert_eq!(again.seq, 3);
+        assert_eq!(j.counters.duplicates, 1);
+        a.part = 1;
+        a.entries = vec![(2, vec![9])];
+        assert!(j.insert(a).is_none());
+        let Pop::Play(f) = j.pop() else {
+            panic!("frame 3 plays");
+        };
+        assert_eq!(f.entries, vec![(1, vec![3]), (2, vec![9])]);
+        let b = pkt(4);
+        let ptr = b.entries[0].1.as_ptr();
+        assert!(j.insert(b).is_none());
+        let Pop::Play(f) = j.pop() else {
+            panic!("frame 4 plays");
+        };
+        assert_eq!(f.entries[0].1.as_ptr(), ptr, "moved, not copied");
+        assert!(j.insert(pkt(2)).is_some(), "late: given back");
+        assert_eq!(j.counters.late, 1);
     }
 
     fn seq_of(p: &Pop) -> Option<u32> {
@@ -368,15 +434,15 @@ mod tests {
     #[test]
     fn order_loss_and_underrun() {
         let mut j = Jitter::new(5.0, 15.0, 10.0, 80.0);
-        j.insert(&pkt(10));
+        j.insert(pkt(10));
         assert!(matches!(j.pop(), Pop::Silence), "below the target");
-        j.insert(&pkt(12));
-        j.insert(&pkt(11));
-        j.insert(&pkt(11));
+        j.insert(pkt(12));
+        j.insert(pkt(11));
+        j.insert(pkt(11));
         assert_eq!(j.counters.duplicates, 1);
         assert_eq!(seq_of(&j.pop()), Some(10));
         assert_eq!(seq_of(&j.pop()), Some(11));
-        j.insert(&pkt(14));
+        j.insert(pkt(14));
         assert_eq!(seq_of(&j.pop()), Some(12));
         assert!(matches!(j.pop(), Pop::Lost));
         assert_eq!(seq_of(&j.pop()), Some(14));
@@ -384,10 +450,10 @@ mod tests {
         assert!(matches!(j.pop(), Pop::Stall));
         assert_eq!(j.target_ms(), target + 5.0, "an underrun widens the target");
         // The late frame isn't lost: play waited for it.
-        j.insert(&pkt(15));
+        j.insert(pkt(15));
         assert_eq!(seq_of(&j.pop()), Some(15));
         // A frame after its turn: dropped.
-        j.insert(&pkt(13));
+        j.insert(pkt(13));
         assert_eq!(j.counters.late, 1);
         assert_eq!(j.counters.lost, 1);
         assert_eq!(j.counters.underruns, 1);
@@ -401,13 +467,13 @@ mod tests {
         let mut j = Jitter::new(5.0, 30.0, 10.0, 80.0);
         let mut seq = 0u32;
         for _ in 0..5 {
-            j.insert(&pkt(seq));
+            j.insert(pkt(seq));
             seq += 1;
         }
         let mut drops = 0;
         for k in 0..1500 {
             for _ in 0..if k == 10 { 6 } else { 1 } {
-                j.insert(&pkt(seq));
+                j.insert(pkt(seq));
                 seq += 1;
             }
             if matches!(j.pop(), Pop::Splice(..)) {
@@ -429,11 +495,11 @@ mod tests {
         assert_eq!(j.counters.restarts, 1);
         // The seq wraps without a fuss.
         let mut j = Jitter::new(5.0, 10.0, 10.0, 80.0);
-        j.insert(&pkt(u32::MAX - 1));
-        j.insert(&pkt(u32::MAX));
+        j.insert(pkt(u32::MAX - 1));
+        j.insert(pkt(u32::MAX));
         let mut got = vec![seq_of(&j.pop())];
         for s in [0, 1] {
-            j.insert(&pkt(s));
+            j.insert(pkt(s));
             got.push(seq_of(&j.pop()));
         }
         got.push(seq_of(&j.pop()));
@@ -446,15 +512,27 @@ mod tests {
     fn far_too_much_jumps_back() {
         let mut j = Jitter::new(5.0, 15.0, 10.0, 50.0);
         for s in 0..40 {
-            j.insert(&pkt(s));
+            j.insert(pkt(s));
         }
         assert_eq!(seq_of(&j.pop()), Some(37));
         assert_eq!(j.counters.skips, 37);
         for s in 40..=80 {
-            j.insert(&pkt(s));
+            j.insert(pkt(s));
         }
         assert_eq!(seq_of(&j.pop()), Some(78));
         assert_eq!(j.counters.skips, 77);
+    }
+
+    /// A target past what the buffer keeps (5 s) is held to it: playing starts (bug run
+    /// 2026-12).
+    #[test]
+    fn a_target_past_what_it_keeps_still_starts() {
+        let mut j = Jitter::new(5.0, 6000.0, 10.0, 8000.0);
+        assert_eq!(j.target_ms(), 5000.0);
+        for s in 0..1300 {
+            j.insert(pkt(s));
+        }
+        assert_eq!(seq_of(&j.pop()), Some(300));
     }
 
     /// A frame of two packets, one lost: played (its channel concealed), the loss seen.
@@ -464,10 +542,10 @@ mod tests {
         for s in 0..1500u32 {
             let mut a = pkt(s);
             a.parts = 2;
-            j.insert(&a);
+            j.insert(a.clone());
             if s % 2 == 0 {
                 a.part = 1;
-                j.insert(&a);
+                j.insert(a.clone());
             }
             assert!(matches!(j.pop(), Pop::Play(_) | Pop::Splice(..)));
         }

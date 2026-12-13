@@ -14,6 +14,7 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
         std::thread::sleep(Duration::from_millis(250));
         let mut changed = false;
         let feeds: Vec<(u32, String)> = sh
+            .titling
             .title_data
             .lock_ok()
             .iter()
@@ -97,7 +98,7 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
             }) else {
                 continue;
             };
-            let mut data = sh.title_data.lock_ok();
+            let mut data = sh.titling.title_data.lock_ok();
             if let Some(d) = data.get_mut(&id).filter(|d| d.source.feed == name)
                 && (d.rows != m.rows || d.error != m.error)
             {
@@ -108,14 +109,18 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
                 changed = true;
             }
         }
+        // (Seconds turned into time without a panic: a source given through the library
+        // isn't clamped as the API's is, and a negative or NaN one ended this thread; bug
+        // run 2026-12.)
+        let secs = |s: f32| Duration::try_from_secs_f32(s).unwrap_or(Duration::MAX);
         let due: Vec<(u32, crate::data::Source)> = sh
+            .titling
             .title_data
             .lock_ok()
             .iter()
             .filter(|(_, d)| {
                 d.source.feed.is_empty()
-                    && d.read_at
-                        .is_none_or(|t| t.elapsed() >= Duration::from_secs_f32(d.source.every))
+                    && d.read_at.is_none_or(|t| t.elapsed() >= secs(d.source.every))
             })
             .map(|(id, d)| (*id, d.source.clone()))
             .collect();
@@ -126,7 +131,7 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
             // (Checked again here: a source restored from a saved setup or show is held to
             // the same rules as one set now.)
             let read = src.read(&sh.cfg.data_access);
-            let mut data = sh.title_data.lock_ok();
+            let mut data = sh.titling.title_data.lock_ok();
             // Unless the title's source changed while it was being read.
             let Some(d) = data.get_mut(&id).filter(|d| d.source == src) else {
                 continue;
@@ -145,8 +150,8 @@ pub(super) fn data_tick(sh: &Arc<Shared>) {
                 }
             }
         }
-        for d in sh.title_data.lock_ok().values_mut() {
-            let every = Duration::from_secs_f32(d.source.advance);
+        for d in sh.titling.title_data.lock_ok().values_mut() {
+            let every = secs(d.source.advance);
             if d.advancing
                 && d.source.advance > 0.0
                 && d.rows.len() > 1
@@ -208,30 +213,66 @@ pub(super) fn title_value(sh: &Shared, now: &crate::clock::LocalTime, key: &str)
         ),
         k => {
             let name = k.strip_prefix("timer:")?;
-            let timers = sh.timers.lock_ok();
+            let timers = sh.titling.timers.lock_ok();
             crate::clock::duration_text(timers.get(name)?.value(now).0)
         }
     })
 }
 
-/// Draws a title on its input: its pictures read first (once, with the picture loader),
-/// its placeholders filled in now.
+/// Draws a title on its input ([`render_title`]) and shows it, unless by then it is no
+/// longer the input's title: one replaced while it was drawn is left to the new one's
+/// drawing, not drawn over it (bug run 2026-12).
 pub(super) fn draw_title(
     sh: &Shared,
     slot: &Slot,
     title: &crate::title::Title,
 ) -> Result<(), String> {
+    let drawn = render_title(sh, slot, title)?;
+    show_title(sh, slot, drawn, |titles| titles.get(&slot.id) == Some(title));
+    Ok(())
+}
+
+/// A title drawn and not shown yet: its picture and its texts.
+pub(super) type DrawnTitle = (Arc<Frame>, Vec<String>);
+
+/// Shows a drawn title on its input if `still` says so, looking at (and changing) the
+/// titles with their lock held only for that. Titles are shown one at a time, under
+/// `title_texts` (no lock is held while one is drawn), so an older drawing can't land over
+/// a newer title's. Whether it was shown.
+pub(super) fn show_title(
+    sh: &Shared,
+    slot: &Slot,
+    (frame, texts): DrawnTitle,
+    still: impl FnOnce(&mut BTreeMap<u32, crate::title::Title>) -> bool,
+) -> bool {
+    let mut shown = sh.titling.title_texts.lock_ok();
+    let still = still(&mut sh.titling.titles.lock_ok());
+    if still {
+        store(slot, frame, None);
+        shown.insert(slot.id, texts);
+    }
+    still
+}
+
+/// Draws a title for its input: its pictures read first (once, with the picture loader),
+/// its placeholders filled in now. Shown with [`show_title`].
+pub(super) fn render_title(
+    sh: &Shared,
+    slot: &Slot,
+    title: &crate::title::Title,
+) -> Result<DrawnTitle, String> {
     for file in title.pictures() {
-        if sh.title_pictures.lock_ok().contains_key(file) {
+        if sh.titling.title_pictures.lock_ok().contains_key(file) {
             continue;
         }
         // As RGBA from the decoder where the program reads them so; else through the
         // picture loader's 4:2:2, turned into RGBA once here (not at every drawing).
-        let rgba = sh.title_loader.lock_ok().clone();
+        let rgba = sh.titling.title_loader.lock_ok().clone();
         let p = match rgba {
             Some(load) => load(file).map_err(|e| format!("{file}: {e}"))?,
             None => {
                 let loader = sh
+                    .media
                     .loader
                     .lock_ok()
                     .clone()
@@ -240,14 +281,15 @@ pub(super) fn draw_title(
                 crate::title::Picture::from_frame(&f)
             }
         };
-        sh.title_pictures
+        sh.titling
+            .title_pictures
             .lock_ok()
             .insert(file.to_owned(), Arc::new(p));
     }
     let now = crate::clock::local_now();
     let row = data_row(sh, slot.id);
     let value = |k: &str| row_value(&row, k).or_else(|| title_value(sh, &now, k));
-    let pictures = sh.title_pictures.lock_ok().clone();
+    let pictures = sh.titling.title_pictures.lock_ok().clone();
     let picture = |p: &str| pictures.get(p).cloned();
     let texts = title.texts(&|k| {
         row_value(&row, k)
@@ -255,7 +297,7 @@ pub(super) fn draw_title(
             .or_else(|| title_value(sh, &now, k))
     });
     let frame = {
-        let mut fonts = sh.fonts.lock_ok();
+        let mut fonts = sh.titling.fonts.lock_ok();
         let fonts = fonts.get_or_insert_with(crate::title::Fonts::new);
         crate::title::render_with(
             title,
@@ -268,22 +310,27 @@ pub(super) fn draw_title(
             },
         )
     };
-    store(slot, Arc::new(frame), None);
-    sh.title_texts.lock_ok().insert(slot.id, texts);
-    Ok(())
+    Ok((Arc::new(frame), texts))
 }
+
+/// A moving title that couldn't be drawn (a picture that can't be read) is tried again
+/// this long after, not at every tick (its texts never shown, it was read again four
+/// times a second; bug run 2026-12).
+const TITLE_RETRY: Duration = Duration::from_secs(5);
 
 /// Timers reaching their end (their trigger events), and titles showing a clock or a
 /// timer drawn again when what they show changes. Its own thread, four times a second.
 pub(super) fn titles_tick(sh: &Arc<Shared>) {
     let mut shown: BTreeMap<String, u64> = BTreeMap::new();
+    // Titles that couldn't be drawn, and when (each kept for `TITLE_RETRY`).
+    let mut failed: BTreeMap<u32, Instant> = BTreeMap::new();
     while !sh.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
         let now = crate::clock::local_now();
         let mut events = Vec::new();
         let mut changed = false;
         {
-            let mut timers = sh.timers.lock_ok();
+            let mut timers = sh.titling.timers.lock_ok();
             shown.retain(|n, _| timers.contains_key(n));
             for (name, t) in timers.iter_mut() {
                 let (secs, at_end) = t.value(&now);
@@ -310,25 +357,32 @@ pub(super) fn titles_tick(sh: &Arc<Shared>) {
         }
         // Titles whose texts now read differently (a clock, a timer, their data).
         let moving: Vec<(u32, crate::title::Title)> = sh
+            .titling
             .titles
             .lock_ok()
             .iter()
             .filter(|(_, t)| t.is_moving() || t.data.is_some())
             .map(|(id, t)| (*id, t.clone()))
             .collect();
+        failed.retain(|_, at| at.elapsed() < TITLE_RETRY);
         for (id, title) in moving {
+            if failed.contains_key(&id) {
+                continue;
+            }
             let row = data_row(sh, id);
             let texts = title.texts(&|k| {
                 row_value(&row, k)
                     .or_else(|| title.fields.get(k).cloned())
                     .or_else(|| title_value(sh, &now, k))
             });
-            if sh.title_texts.lock_ok().get(&id) == Some(&texts) {
+            if sh.titling.title_texts.lock_ok().get(&id) == Some(&texts) {
                 continue;
             }
             let slot = sh.inputs.lock_ok().get(&id).cloned();
-            if let Some(slot) = slot {
-                let _ = draw_title(sh, &slot, &title);
+            if let Some(slot) = slot
+                && draw_title(sh, &slot, &title).is_err()
+            {
+                failed.insert(id, Instant::now());
             }
         }
         if !events.is_empty() {
@@ -338,7 +392,7 @@ pub(super) fn titles_tick(sh: &Arc<Shared>) {
             // Only the timers' seconds moved: counted on their own (`timer_ticks`), which
             // moves the public version but not the state version of real changes.
             let _s = sh.state.lock_ok();
-            sh.timer_ticks.fetch_add(1, Ordering::Relaxed);
+            sh.titling.timer_ticks.fetch_add(1, Ordering::Relaxed);
             sh.changed.notify_all();
         }
     }
@@ -367,6 +421,41 @@ pub fn parse_feeds(xml: &str) -> Option<BTreeMap<String, [u16; 2]>> {
     )
 }
 
+/// A desk's feed the Node didn't route (it was restarting, it refused) is tried again
+/// this long after.
+pub(super) const FEED_ROUTE_RETRY: Duration = Duration::from_secs(5);
+/// Feeds not routed are logged at most once in this long.
+const FEED_ROUTE_LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// When the desks' feeds are routed: on news from a desk, when this switcher's outputs
+/// change (a mix made after the desk spoke), and while one failed, every
+/// [`FEED_ROUTE_RETRY`] (bug run 2026-12: one that failed once, or a mix made later, was
+/// never routed).
+#[derive(Default)]
+pub(super) struct FeedsDue {
+    /// The outputs as last routed: their names and first channels.
+    outputs: Vec<(String, usize)>,
+    /// When to try again after a failure.
+    retry_at: Option<Instant>,
+}
+
+impl FeedsDue {
+    /// Whether to route now, with `heard` news from a desk and these `outputs`.
+    pub(super) fn due(&mut self, heard: bool, outputs: &[(String, usize)], now: Instant) -> bool {
+        let due = heard || self.outputs != outputs || self.retry_at.is_some_and(|t| now >= t);
+        if due {
+            self.outputs = outputs.to_vec();
+            self.retry_at = None;
+        }
+        due
+    }
+
+    /// A route failed: tried again after [`FEED_ROUTE_RETRY`].
+    pub(super) fn failed(&mut self, now: Instant) {
+        self.retry_at.get_or_insert(now + FEED_ROUTE_RETRY);
+    }
+}
+
 /// Listens to the desks on the network (sources announcing `desk/1`) and routes this
 /// switcher's receiver from the channels each desk feeds its outputs with (§S.26): the
 /// program's pair, each mix slot's. Only this machine's receiver changes. A feed a desk
@@ -374,30 +463,69 @@ pub fn parse_feeds(xml: &str) -> Option<BTreeMap<String, [u16; 2]>> {
 pub(super) fn watch_desks(sh: &Arc<Shared>) {
     use idn_open_protocol::input::{Input, InputConfig, InputEvent};
     use idn_open_protocol::node::routing::RouteChange;
-    let node = sh.cfg.node.clone();
-    let browser =
-        match idn_open_protocol::discovery::shared(idn_open_protocol::discovery::BrowserConfig {
+    // The Node, the site's encryption and its Discovery Server: as at the start, or
+    // from a Node reached later (below).
+    let mut node = sh.routing.node.lock_ok().clone();
+    let mut secure = sh.cfg.secure.clone();
+    let mut discovery = sh.cfg.discovery_server.clone();
+    let open_browser = |discovery: &Option<String>| {
+        let b = idn_open_protocol::discovery::shared(idn_open_protocol::discovery::BrowserConfig {
             interface: None,
-            discovery_server: sh.cfg.discovery_server.clone(),
-        }) {
-            Ok(b) => b,
-            Err(e) => {
-                idn_open_protocol::log::log(&format!("switcher: desks' feeds: {e}"));
-                return;
-            }
-        };
-    idn_open_protocol::log::log(&match &sh.cfg.discovery_server {
-        Some(sv) => format!("switcher: desks and data feeds from the Discovery Server {sv}"),
-        None => "switcher: desks and data feeds from mDNS".into(),
-    });
+            discovery_server: discovery.clone(),
+        });
+        if b.is_ok() {
+            idn_open_protocol::log::log(&match discovery {
+                Some(sv) => {
+                    format!("switcher: desks and data feeds from the Discovery Server {sv}")
+                }
+                None => "switcher: desks and data feeds from mDNS".into(),
+            });
+        }
+        b
+    };
+    let mut browser = match open_browser(&discovery) {
+        Ok(b) => b,
+        Err(e) => {
+            idn_open_protocol::log::log(&format!("switcher: desks' feeds: {e}"));
+            return;
+        }
+    };
     // What each desk last said, by desk.
     let mut said: BTreeMap<String, BTreeMap<String, [u16; 2]>> = BTreeMap::new();
+    let mut due = FeedsDue::default();
+    let mut refused = idn_open_protocol::log::Throttle::new(FEED_ROUTE_LOG_EVERY);
     let mut look = Instant::now();
     while !sh.stop.load(Ordering::Relaxed) {
+        // The Node reached after the start (`Switcher::attach_node`): the feeds routed
+        // through it from now on; without the site's encryption at the start, the desks
+        // found and opened again with its encryption and Discovery Server (an enrolled
+        // site lists its desks there, not on mDNS).
+        if node.is_none()
+            && let Some(n) = sh.routing.node.lock_ok().clone()
+        {
+            if secure.is_none() {
+                let sc = n.secure_config();
+                discovery = discovery.or_else(|| {
+                    sc.site
+                        .as_ref()
+                        .and_then(|e| e.node_machine())
+                        .and_then(|m| m.discovery_server)
+                });
+                secure = Some(sc);
+                match open_browser(&discovery) {
+                    Ok(b) => browser = b,
+                    Err(e) => idn_open_protocol::log::log(&format!("switcher: desks' feeds: {e}")),
+                }
+                sh.routing.desks.lock_ok().clear();
+                said.clear();
+            }
+            node = Some(n);
+            look = Instant::now();
+        }
         if Instant::now() >= look {
             look = Instant::now() + Duration::from_secs(2);
             let all = browser.sources();
-            *sh.listed.lock_ok() = Some(
+            *sh.sources.listed.lock_ok() = Some(
                 all.iter()
                     .map(|s| {
                         let at = s.socket_addr().map(|a| a.to_string()).unwrap_or_default();
@@ -405,12 +533,12 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
                     })
                     .collect(),
             );
-            *sh.text_sources.lock_ok() = all
+            *sh.sources.text_sources.lock_ok() = all
                 .iter()
                 .filter(|s| s.offers("text"))
                 .map(|s| s.name.clone())
                 .collect();
-            *sh.other_sources.lock_ok() = all
+            *sh.sources.other_sources.lock_ok() = all
                 .iter()
                 .filter(|s| !s.offers("text"))
                 .map(|s| s.name.clone())
@@ -420,7 +548,7 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
                 .filter(|s| s.offers("desk"))
                 .map(|s| s.name)
                 .collect();
-            let mut desks = sh.desks.lock_ok();
+            let mut desks = sh.routing.desks.lock_ok();
             desks.retain(|n, _| here.contains(n));
             for name in here {
                 if desks.contains_key(&name) {
@@ -428,8 +556,8 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
                 }
                 let cfg = InputConfig {
                     receiver_name: sh.cfg.name.clone(),
-                    secure: sh.cfg.secure.clone(),
-                    discovery_server: sh.cfg.discovery_server.clone(),
+                    secure: secure.clone(),
+                    discovery_server: discovery.clone(),
                     receive_video: false,
                     audio_channels: Some(Vec::new()),
                     kind: Some(idn_open_protocol::node::routing::ReceiverKind::Switcher),
@@ -444,6 +572,7 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
             }
         }
         let desks: Vec<(String, Arc<Input>)> = sh
+            .routing
             .desks
             .lock_ok()
             .iter()
@@ -459,7 +588,7 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
             if let Some(InputEvent::Metadata { xml, .. }) = input.recv(wait)
                 && let Some(f) = parse_feeds(&xml)
             {
-                if let Some(d) = sh.desks.lock_ok().get_mut(name) {
+                if let Some(d) = sh.routing.desks.lock_ok().get_mut(name) {
                     d.1 = Some(Instant::now());
                 }
                 if said.get(name) != Some(&f) {
@@ -469,21 +598,24 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
             }
         }
         // The feeds are routed by the Node (none: the desks' scenes still work).
-        let Some(node) = node.as_ref().filter(|_| heard) else {
+        let Some(node) = node.as_ref() else {
             continue;
         };
         // This switcher's outputs that take a feed, and where on the receiver.
-        let mut outputs = vec![(sh.program_out.name().to_owned(), 0usize)];
+        let mut outputs = vec![(sh.outs.program_out.name().to_owned(), 0usize)];
         {
             let s = sh.state.lock_ok();
-            let outs = sh.mix_outs.lock_ok();
+            let outs = sh.outs.mix_outs.lock_ok();
             for (id, m) in &s.mixes {
                 if let Some(o) = outs.get(id) {
                     outputs.push((o.name().to_owned(), 2 + 2 * m.slot));
                 }
             }
         }
-        let mut applied = sh.feeds.lock_ok().clone();
+        if !due.due(heard, &outputs, Instant::now()) {
+            continue;
+        }
+        let mut applied = sh.routing.feeds.lock_ok().clone();
         for (out, first) in outputs {
             let want = said.iter().find_map(|(desk, f)| {
                 f.get(&out).map(|&ch| Feed {
@@ -509,11 +641,22 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
                     to: want.as_ref().map(|f| (f.desk.clone(), f.ch[k])),
                 })
                 .collect();
-            let ok = changes.iter().all(|c| {
-                node.request(c.to_element())
-                    .is_ok_and(|r| r.name != "error")
+            // Both channels again when tried again (one may have been routed).
+            let tried = changes.iter().try_for_each(|c| match node.request(c.to_element()) {
+                Ok(r) if r.name == "error" => Err(r.attr("text").unwrap_or("refused").to_owned()),
+                Ok(_) => Ok(()),
+                Err(e) => Err(e.to_string()),
             });
-            if ok {
+            if let Err(e) = tried {
+                due.failed(Instant::now());
+                refused.log(
+                    &format!(
+                        "switcher: {out}: the desk's feed not routed: {e} (tried again in {} s)",
+                        FEED_ROUTE_RETRY.as_secs()
+                    ),
+                    "feeds not routed",
+                );
+            } else {
                 idn_open_protocol::log::log(&format!(
                     "switcher: {out}: sound {}",
                     want.as_ref().map_or("as the stream's".into(), |f| format!(
@@ -529,9 +672,9 @@ pub(super) fn watch_desks(sh: &Arc<Shared>) {
                 };
             }
         }
-        let changed = *sh.feeds.lock_ok() != applied;
+        let changed = *sh.routing.feeds.lock_ok() != applied;
         if changed {
-            *sh.feeds.lock_ok() = applied;
+            *sh.routing.feeds.lock_ok() = applied;
             let mut s = sh.state.lock_ok();
             bump(&mut s, &sh.changed);
         }

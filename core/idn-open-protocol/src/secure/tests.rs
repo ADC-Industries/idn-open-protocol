@@ -126,9 +126,16 @@ fn sticky_store_persists() {
     let path = dir.join("sticky.txt");
     let s = StickyStore::with_file(path.clone());
     s.remember("0123456789abcdef", "HOST (CAM 1)");
+    // (Written behind the call: waited for.)
+    s.flush();
     assert!(StickyStore::with_file(path.clone()).contains("0123456789abcdef", "HOST (CAM 1)"));
     s.forget_all();
     assert!(!StickyStore::with_file(path).contains("0123456789abcdef", "HOST (CAM 1)"));
+}
+
+/// A deadline for the whole exchange far off (only the frames' start timed).
+fn far() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(60)
 }
 
 #[test]
@@ -137,7 +144,7 @@ fn read_until_clears_its_timeout_on_every_exit() {
     let ms = std::time::Duration::from_millis;
     // Nothing arrives: no match, and the socket is left without a read timeout.
     assert!(
-        read_until(&mut a, "ndi_version", ms(100))
+        read_until(&mut a, "ndi_version", ms(100), far())
             .unwrap()
             .1
             .is_none()
@@ -145,17 +152,55 @@ fn read_until_clears_its_timeout_on_every_exit() {
     assert_eq!(a.read_timeout().unwrap(), None);
     // Other frames, then the deadline.
     write_text(&mut b, "<ndi_identify name=\"X\"/>").unwrap();
-    let (got, hit) = read_until(&mut a, "ndi_version", ms(200)).unwrap();
+    let (got, hit) = read_until(&mut a, "ndi_version", ms(200), far()).unwrap();
     assert_eq!((got.len(), hit.is_none()), (1, true));
     assert_eq!(a.read_timeout().unwrap(), None);
     // The match.
     write_text(&mut b, "<ndi_version text=\"3\"/>").unwrap();
     assert!(
-        read_until(&mut a, "ndi_version", ms(500))
+        read_until(&mut a, "ndi_version", ms(500), far())
             .unwrap()
             .1
             .is_some()
     );
+    assert_eq!(a.read_timeout().unwrap(), None);
+}
+
+/// A frame trickled in a byte at a time, each well within the wait for the next byte:
+/// given up at the whole exchange's deadline, not read for as long as the peer trickles
+/// (bug run 2026-12: a 1 MiB frame at a byte every 4 s held a sender's session for weeks).
+#[test]
+fn a_trickled_frame_is_given_up_at_the_deadline() {
+    let (mut a, mut b) = pair();
+    // A control frame announcing a 1000-byte payload: its header here already, then a
+    // byte every 20 ms (20 s for the whole of it), until the reader is done.
+    let text = "x".repeat(1000);
+    let whole = crate::frame::Frame::text(crate::frame::kind::CONTROL, 0, &text).encode();
+    b.write_all(&whole[..crate::frame::HEADER_LEN]).unwrap();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d = done.clone();
+    let writer = std::thread::spawn(move || {
+        for byte in &whole[crate::frame::HEADER_LEN..] {
+            if d.load(std::sync::atomic::Ordering::Relaxed) || b.write_all(&[*byte]).is_err() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        b
+    });
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let r = read_until(
+        &mut a,
+        "ndi_version",
+        std::time::Duration::from_secs(5),
+        end,
+    );
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _b = writer.join().unwrap();
+    let Err(e) = r else {
+        panic!("a frame trickled past the deadline was read");
+    };
+    assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
     assert_eq!(a.read_timeout().unwrap(), None);
 }
 
@@ -173,7 +218,8 @@ fn a_deadline_in_the_middle_of_a_frame_loses_nothing() {
     });
     // The 200 ms deadline passes while the first frame is half here: it is still read
     // whole, and the connection stays in step for the next one.
-    let (got, hit) = read_until(&mut a, "two", std::time::Duration::from_millis(200)).unwrap();
+    let (got, hit) =
+        read_until(&mut a, "two", std::time::Duration::from_millis(200), far()).unwrap();
     assert!(hit.is_none());
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].text_payload().unwrap(), "<one/>");
@@ -257,6 +303,47 @@ fn bytes_after_close_notify_end_the_session() {
     let (clean_eof, got) = srv.join().unwrap();
     assert!(clean_eof, "the plaintext end is closed (not left waiting)");
     assert_eq!(got, b"hello");
+    drop(c);
+}
+
+/// Data the client sends with its last handshake flight (in one read on the server)
+/// reaches the server's plaintext side at once, not only once the client sends again (bug
+/// run 2026-12: a device's first messages to the authority sat in rustls).
+#[test]
+fn data_sent_with_the_last_handshake_flight_is_not_held() {
+    let k = SiteKey::from_passphrase("site one").unwrap();
+    let (mut c, s) = pair();
+    let ks = k.clone();
+    let srv = std::thread::spawn(move || {
+        let mut p = accept_tls(&ks, s).unwrap();
+        p.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut got = [0u8; 5];
+        p.read_exact(&mut got).map(|_| got)
+    });
+    let name = ServerName::try_from("idn-site").unwrap();
+    let mut conn =
+        rustls::ClientConnection::new(Arc::new(k.client_config().unwrap()), name).unwrap();
+    // The handshake driven by hand, so the client's last flight isn't sent on its own.
+    while conn.is_handshaking() {
+        while conn.wants_write() {
+            conn.write_tls(&mut c).unwrap();
+        }
+        conn.read_tls(&mut c).unwrap();
+        conn.process_new_packets().unwrap();
+    }
+    conn.writer().write_all(b"hello").unwrap();
+    let mut out = Vec::new();
+    while conn.wants_write() {
+        conn.write_tls(&mut out).unwrap();
+    }
+    // Its last flight and the data in one write, then nothing more.
+    c.write_all(&out).unwrap();
+    let got = srv.join().unwrap();
+    assert_eq!(
+        &got.expect("the data, with nothing more from the client"),
+        b"hello"
+    );
     drop(c);
 }
 

@@ -265,6 +265,9 @@ impl Upload {
     }
 }
 
+/// Bytes of one job's words (`Job` in `gpu_idct.wgsl`).
+const JOB_BYTES: u64 = 48;
+
 /// The reconstruction pipeline for one precision.
 pub struct Recon {
     pub precision: Precision,
@@ -297,7 +300,17 @@ impl Recon {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("idct"),
             entries: &[
-                entry(0, wgpu::BufferBindingType::Uniform),
+                // Each job at its own offset in one buffer ([`Recon::record`]).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(JOB_BYTES),
+                    },
+                    count: None,
+                },
                 entry(1, wgpu::BufferBindingType::Storage { read_only: true }),
                 entry(2, wgpu::BufferBindingType::Storage { read_only: true }),
                 entry(3, wgpu::BufferBindingType::Storage { read_only: false }),
@@ -355,10 +368,22 @@ impl Recon {
         pics: &wgpu::Buffer,
         jobs: &[PlaneJob],
     ) {
-        for j in jobs {
-            // A workgroup a block, on a grid at most 65,535 wide.
+        if jobs.is_empty() {
+            return;
+        }
+        // One uniform buffer and one bind group for all the jobs, each job at its own
+        // aligned offset (one of each was made for every plane of every picture, every
+        // frame; bug run 2026-12).
+        let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
+        let stride = JOB_BYTES.next_multiple_of(align);
+        let mut u = vec![0u8; stride as usize * jobs.len()];
+        // A workgroup a block, on a grid at most 65,535 wide.
+        let grid = |j: &PlaneJob| {
             let n = j.bw * j.bh;
             let gx = n.clamp(1, 65_535);
+            (gx, n.div_ceil(gx))
+        };
+        for (j, at) in jobs.iter().zip(u.chunks_exact_mut(stride as usize)) {
             let words = [
                 j.width,
                 j.height,
@@ -367,53 +392,57 @@ impl Recon {
                 j.blocks,
                 j.values,
                 j.dst,
-                gx,
+                grid(j).0,
                 j.rows.max(1),
                 j.out_height,
                 j.stride,
                 0,
             ];
-            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            let job = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("idct job"),
-                size: bytes.len() as u64,
-                usage: wgpu::BufferUsages::UNIFORM,
-                mapped_at_creation: true,
-            });
-            job.slice(..)
-                .get_mapped_range_mut()
-                .expect("mapped at creation")
-                .copy_from_slice(&bytes);
-            job.unmap();
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("idct"),
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: job.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: self.basis.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: coefs.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: pics.as_entire_binding(),
-                    },
-                ],
-            });
+            for (k, w) in words.iter().enumerate() {
+                at[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        use wgpu::util::DeviceExt;
+        let job = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("idct jobs"),
+            contents: &u,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("idct"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &job,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(JOB_BYTES),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.basis.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: coefs.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: pics.as_entire_binding(),
+                },
+            ],
+        });
+        for (k, j) in jobs.iter().enumerate() {
+            let (gx, gy) = grid(j);
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("idct"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(gx, n.div_ceil(gx), 1);
+            pass.set_bind_group(0, &bind, &[(k as u64 * stride) as u32]);
+            pass.dispatch_workgroups(gx, gy, 1);
         }
     }
 }

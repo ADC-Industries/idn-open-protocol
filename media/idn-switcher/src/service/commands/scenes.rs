@@ -106,6 +106,33 @@ impl Service {
         Ok(json!({}))
     }
 
+    /// What the frame clock follows and the frame synchroniser: {"follow":
+    /// "auto"|"own", "frame_sync": true|false}, one at least; kept for the next start.
+    pub(super) fn cmd_clock(&self, c: &Call<'_>) -> Result<Value, String> {
+        let own = match (c.v["follow"].as_str(), c.v["follow"].is_null()) {
+            (Some("auto"), _) => Some(false),
+            (Some("own"), _) => Some(true),
+            (None, true) => None,
+            _ => return Err("follow: auto or own".into()),
+        };
+        let sync = match &c.v["frame_sync"] {
+            Value::Null => None,
+            Value::Bool(b) => Some(*b),
+            _ => return Err("frame_sync: true or false".into()),
+        };
+        if own.is_none() && sync.is_none() {
+            return Err("follow: auto or own; frame_sync: true or false".into());
+        }
+        if let Some(own) = own {
+            c.sw.set_frame_clock(own)?;
+        }
+        if let Some(on) = sync {
+            c.sw.set_frame_sync(on)?;
+        }
+        self.save_clock();
+        Ok(json!({}))
+    }
+
     /// The compositor's chroma (§S.2a): {"setting": "auto"|"422"|"420", "graphics_422",
     /// "hold_s"}, each optional; kept for the next start.
     pub(super) fn cmd_compositor_chroma(&self, c: &Call<'_>) -> Result<Value, String> {

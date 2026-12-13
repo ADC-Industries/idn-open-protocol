@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 /// flows bind inside them.
 const RX_PORTS: std::ops::RangeInclusive<u16> = 14336..=14591;
 
-/// A line about subscribing, stamped with the wall-clock time in ms (lab 530(b): to time
+/// A line about subscribing, stamped with the wall-clock time in ms (a lab check: to time
 /// each step against a capture).
 fn log(line: &str) {
     let ms = idn_common::epoch::millis();
@@ -39,6 +39,52 @@ fn retry_after(misses: u32) -> Duration {
     } else {
         Duration::from_secs(1u64 << misses.saturating_sub(1))
     }
+}
+
+/// Each looked-up channel, by (device, channel): when, what was found, and how many misses
+/// in a row.
+type Resolved = BTreeMap<(String, String), (Instant, Option<ChanInfo>, u32)>;
+
+/// A plan's slots: each resolved receive channel's flow and slot.
+type PlanSlots = BTreeMap<usize, (u16, usize)>;
+
+/// A lookup held back for the longest wait (as after a 4th miss): what it found is used, or
+/// it is looked up again, only then.
+fn hold_lookup(resolved: &mut Resolved, key: &(String, String), now: Instant) {
+    if let Some(e) = resolved.get_mut(key) {
+        e.0 = now;
+        e.2 = e.2.max(4);
+    }
+}
+
+/// The receive channels (1-based, in order) the plan puts in flow `number`.
+fn rxs_in(slots: &PlanSlots, number: u16) -> Vec<usize> {
+    slots
+        .iter()
+        .filter(|(_, (n, _))| *n == number)
+        .map(|(rx, _)| *rx)
+        .collect()
+}
+
+/// Flow `number`'s `len` slots, each with the receive channels the plan puts there; and the
+/// channels the plan puts past the last slot.
+fn flow_slots(slots: &PlanSlots, number: u16, len: usize) -> (Vec<Vec<usize>>, Vec<usize>) {
+    let mut map = vec![Vec::new(); len];
+    let mut past = Vec::new();
+    for (&rx, &(n, s)) in slots {
+        if n == number {
+            match map.get_mut(s) {
+                Some(m) => m.push(rx),
+                None => past.push(rx),
+            }
+        }
+    }
+    (map, past)
+}
+
+/// A latency in ns as frames at `rate`.
+fn frames(ns: u32, rate: u32) -> u64 {
+    u64::from(ns) * u64::from(rate) / 1_000_000_000
 }
 
 /// A socket for a unicast receive flow: a port in the advertised ranges, else any.
@@ -101,10 +147,9 @@ impl Subscriber {
     pub fn run(self, wake: Receiver<()>) {
         let mut flows: BTreeMap<u16, Flow> = BTreeMap::new();
         // Each looked-up channel: when, what was found, and how many misses in a row (a miss
-        // is tried again after 1, 2, 4 s, then every 9 s: lab 529(c), a first miss held a new
+        // is tried again after 1, 2, 4 s, then every 9 s: a lab check, a first miss held a new
         // subscription 9 s).
-        let mut resolved: BTreeMap<(String, String), (Instant, Option<ChanInfo>, u32)> =
-            BTreeMap::new();
+        let mut resolved: Resolved = BTreeMap::new();
         let mut pass_every = Duration::from_secs(2);
         let mut failed: BTreeMap<usize, u16> = BTreeMap::new();
         // What each channel was subscribed to when its failure was kept: a new
@@ -207,7 +252,8 @@ impl Subscriber {
                     resolved.insert(key, (now, info, misses));
                 }
             }
-            // Each receive channel's (device, channel), for a failed set-up's own retries.
+            // Each receive channel's (device, channel), for a failed set-up's or join's own
+            // retries.
             let key_of: BTreeMap<usize, (String, String)> = keys
                 .iter()
                 .map(|(rx, d, c)| (*rx, (d.clone(), c.clone())))
@@ -242,10 +288,7 @@ impl Subscriber {
                             );
                             // Looked up again every 9 s (its rate may change: bug
                             // run J3-1, it stayed "formats don't match" for good).
-                            if let Some(e) = resolved.get_mut(&(device.clone(), channel.clone())) {
-                                e.0 = now;
-                                e.2 = e.2.max(4);
-                            }
+                            hold_lookup(&mut resolved, &(device.clone(), channel.clone()), now);
                             info = None;
                         }
                         // Cleared only once a lookup says the rates agree: while one waits
@@ -265,257 +308,26 @@ impl Subscriber {
                 .collect();
             let current: Vec<Flow> = flows.values().cloned().collect();
             let p = receiver::plan(&wants, &current, dev.rx.len(), dev.active_latency_ns);
+            let mut pass = Pass {
+                sub: &self,
+                dev: &dev,
+                me: &me,
+                now,
+                plan: &p,
+                key_of: &key_of,
+                flows: &mut flows,
+                resolved: &mut resolved,
+                failed: &mut failed,
+                seq: &mut seq,
+            };
             for a in &p.actions {
-                match a {
-                    Action::Stop { number } => {
-                        log(&format!("flow {number}: stopped (nothing takes it)"));
-                        if let Some(f) = flows.remove(number) {
-                            self.engine.rx.lock_ok().remove(number);
-                            if let Kind::Unicast {
-                                flowctl,
-                                handle: Some(h),
-                            } = f.kind
-                            {
-                                seq = seq.wrapping_add(1);
-                                let _ = ask(
-                                    self.ip,
-                                    flowctl,
-                                    &flowctl::stop_request(seq, h),
-                                    flowctl::op::STOP,
-                                );
-                            }
-                        }
-                    }
-                    Action::Setup {
-                        number,
-                        device,
-                        flowctl,
-                        slots,
-                        bits,
-                        fpp,
-                        latency_ns,
-                    } => {
-                        let Ok(sock) = rx_socket(self.ip) else {
-                            continue;
-                        };
-                        let port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
-                        seq = seq.wrapping_add(1);
-                        let req = flowctl::setup_request(
-                            seq,
-                            &Setup {
-                                device: me.clone(),
-                                flow_name: flowctl::flow_name(
-                                    usize::from(*number),
-                                    dev.identity.process_id,
-                                ),
-                                rate: dev.format.rate,
-                                bits: u32::from(*bits),
-                                channels: slots.clone(),
-                                fpp: *fpp,
-                                port,
-                                ip: self.ip,
-                            },
-                        );
-                        let rxs: Vec<usize> = p
-                            .slots
-                            .iter()
-                            .filter(|(_, (n, _))| n == number)
-                            .map(|(rx, _)| *rx)
-                            .collect();
-                        let began = Instant::now();
-                        let answer = ask(self.ip, *flowctl, &req, flowctl::op::SETUP);
-                        log(&format!(
-                            "flow {number} from {device} ({} channel(s), port {port}): {} in {} ms",
-                            slots.len(),
-                            match &answer {
-                                Some((1, _)) => "set up".to_owned(),
-                                Some((code, _)) => format!("refused ({code:#06x})"),
-                                None => "no answer".to_owned(),
-                            },
-                            began.elapsed().as_millis()
-                        ));
-                        match answer {
-                            Some((1, body)) if body.len() >= 6 => {
-                                let handle: flowctl::Handle =
-                                    body[..6].try_into().unwrap_or_default();
-                                let latency = u64::from(*latency_ns) * u64::from(dev.format.rate)
-                                    / 1_000_000_000;
-                                let mut map = vec![Vec::new(); slots.len()];
-                                for (rx, (n, s)) in &p.slots {
-                                    if n == number && *s < map.len() {
-                                        map[*s].push(*rx);
-                                    }
-                                }
-                                // Only the transmitter's packets (bug run N1-1).
-                                let mut run =
-                                    RxRun::new(sock, map, usize::from(*bits / 8), latency, false);
-                                run.source = Some(flowctl.ip());
-                                self.engine.rx.lock_ok().insert(*number, run);
-                                flows.insert(
-                                    *number,
-                                    Flow {
-                                        number: *number,
-                                        device: device.clone(),
-                                        kind: Kind::Unicast {
-                                            flowctl: *flowctl,
-                                            handle: Some(handle),
-                                        },
-                                        slots: slots.clone(),
-                                        bits: *bits,
-                                        fpp: *fpp,
-                                        latency_ns: *latency_ns,
-                                        created: now,
-                                        last_packet: None,
-                                    },
-                                );
-                                for rx in rxs {
-                                    failed.remove(&rx);
-                                }
-                            }
-                            other => {
-                                let code = other.map_or(0, |(r, _)| r);
-                                for rx in &rxs {
-                                    failed.insert(*rx, code);
-                                }
-                                // The failed set-up's own channels wait to be tried again,
-                                // not the device's others (bug run L3-1: those in a working
-                                // flow lost their info, and the flow was stopped).
-                                for rx in &rxs {
-                                    if let Some(e) =
-                                        key_of.get(rx).and_then(|k| resolved.get_mut(k))
-                                    {
-                                        e.0 = now;
-                                        e.2 = e.2.max(4);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Action::Join {
-                        number,
-                        device,
-                        bundle,
-                        slots,
-                    } => {
-                        // A join that can't be made: its channels wait before the next try
-                        // (bug run M2-4: 600 ms and a log line every pass).
-                        let mut wait = |p: &receiver::Plan| {
-                            for (rx, (n, _)) in &p.slots {
-                                if n == number
-                                    && let Some(e) =
-                                        key_of.get(rx).and_then(|k| resolved.get_mut(k))
-                                {
-                                    e.0 = now;
-                                    e.2 = e.2.max(4);
-                                }
-                            }
-                        };
-                        let Some(b) = mdns::resolve(
-                            self.ip,
-                            &format!("{bundle}@{device}"),
-                            "_netaudio-bund",
-                            Duration::from_millis(600),
-                        )
-                        .and_then(|r| BundleInfo::from_txt(&r.txt)) else {
-                            log(&format!(
-                                "flow {number}: multicast flow {bundle}@{device} not found"
-                            ));
-                            wait(&p);
-                            continue;
-                        };
-                        // The flow at another rate (its own TXT says, where the channel's
-                        // didn't): not joined, "formats don't match" (bug run J3-5).
-                        if b.rate.is_some_and(|r| r != dev.format.rate) {
-                            for (rx, (n, _)) in &p.slots {
-                                if n == number {
-                                    failed.insert(*rx, receiver::FORMAT_MULTICAST);
-                                }
-                            }
-                            wait(&p);
-                            continue;
-                        }
-                        log(&format!(
-                            "flow {number}: joining multicast flow {bundle}@{device} at {}:{}",
-                            b.group, b.port
-                        ));
-                        let Ok(sock) = group_socket(self.ip, b.group, b.port) else {
-                            wait(&p);
-                            continue;
-                        };
-                        let latency = u64::from(flowctl::flow_latency_ns(
-                            b.latency_ns,
-                            dev.active_latency_ns,
-                        )) * u64::from(dev.format.rate)
-                            / 1_000_000_000;
-                        // Sized as the flow's own TXT says (bug run K2-1: the channel's
-                        // `nchan` is min(8, its device's channels), a 2-channel flow of a
-                        // 64-channel device was read as 8 channels, garbled); a position
-                        // past it fails.
-                        let _ = slots;
-                        let mut map = vec![Vec::new(); b.nchan];
-                        for (rx, (n, s)) in &p.slots {
-                            if n == number {
-                                match map.get_mut(*s) {
-                                    Some(m) => {
-                                        m.push(*rx);
-                                        if failed.get(rx) == Some(&receiver::BUNDLE_POSITION) {
-                                            failed.remove(rx);
-                                        }
-                                    }
-                                    None => {
-                                        failed.insert(*rx, receiver::BUNDLE_POSITION);
-                                        // Looked up again after the wait (its TXT may be
-                                        // stale; bug run L3-8: failed for good).
-                                        if let Some(e) =
-                                            key_of.get(rx).and_then(|k| resolved.get_mut(k))
-                                        {
-                                            e.0 = now;
-                                            e.2 = e.2.max(4);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        self.engine.rx.lock_ok().insert(
-                            *number,
-                            RxRun::new(sock, map, usize::from(b.bits / 8), latency, true),
-                        );
-                        flows.insert(
-                            *number,
-                            Flow {
-                                number: *number,
-                                device: device.clone(),
-                                kind: Kind::Multicast {
-                                    group: b.group,
-                                    port: b.port,
-                                    bundle: *bundle,
-                                },
-                                slots: vec![0; b.nchan],
-                                bits: b.bits,
-                                fpp: b.fpp,
-                                // What it plays at, as a set-up flow's (bug run N5-12: the
-                                // transmitter's shown).
-                                latency_ns: flowctl::flow_latency_ns(
-                                    b.latency_ns,
-                                    dev.active_latency_ns,
-                                ),
-                                created: now,
-                                last_packet: None,
-                            },
-                        );
-                    }
-                }
+                pass.carry_out(a);
             }
             // Statuses (§7.2), a notification for those that moved; the receive flow page.
             let mut moved = Vec::new();
             let mut rx_flows = Vec::new();
             for f in flows.values() {
-                let mut slots: Vec<Vec<usize>> = vec![Vec::new(); f.slots.len().max(1)];
-                for (rx, (n, s)) in &p.slots {
-                    if *n == f.number && *s < slots.len() {
-                        slots[*s].push(*rx);
-                    }
-                }
+                let (slots, _) = flow_slots(&p.slots, f.number, f.slots.len().max(1));
                 // Channels that came to share a slot since the flow began (§7.3).
                 if let Some(run) = self.engine.rx.lock_ok().get_mut(&f.number) {
                     run.slots = slots.clone();
@@ -589,7 +401,7 @@ impl Subscriber {
             }
             // Passes each second while a recent miss is to be tried again soon, and each
             // 250 ms while a new flow waits for its first packet (its channels then show
-            // receiving at once, not at the next 2 s pass: lab 530(b)).
+            // receiving at once, not at the next 2 s pass: a lab check).
             pass_every = if flows.values().any(|f| {
                 f.last_packet.is_none()
                     && Instant::now().duration_since(f.created) < Duration::from_secs(5)
@@ -601,5 +413,320 @@ impl Subscriber {
                 Duration::from_secs(2)
             };
         }
+    }
+}
+
+/// One pass's plan being carried out: what it reads (the subscriber's address and engine,
+/// the device as the pass found it, its own name, the pass's time, the plan, each receive
+/// channel's lookup key) and the receive side's state it changes (the flows, the lookups,
+/// the failures, the flow-control sequence number).
+struct Pass<'a> {
+    sub: &'a Subscriber,
+    dev: &'a Device,
+    me: &'a str,
+    now: Instant,
+    plan: &'a receiver::Plan,
+    key_of: &'a BTreeMap<usize, (String, String)>,
+    flows: &'a mut BTreeMap<u16, Flow>,
+    resolved: &'a mut Resolved,
+    failed: &'a mut BTreeMap<usize, u16>,
+    seq: &'a mut u16,
+}
+
+impl Pass<'_> {
+    /// Carries out one of the plan's actions.
+    fn carry_out(&mut self, a: &Action) {
+        match a {
+            Action::Stop { number } => self.stop(*number),
+            Action::Setup {
+                number,
+                device,
+                flowctl,
+                slots,
+                bits,
+                fpp,
+                latency_ns,
+            } => self.setup(*number, device, *flowctl, slots, *bits, *fpp, *latency_ns),
+            // The flow is sized as its own TXT says, not by the plan's `slots` (see `join`).
+            Action::Join {
+                number,
+                device,
+                bundle,
+                slots: _,
+            } => self.join(*number, device, *bundle),
+        }
+    }
+
+    /// The channels' lookups held back for the longest wait (a failed set-up's or join's
+    /// channels are tried again then, not every pass).
+    fn hold(&mut self, rxs: &[usize]) {
+        for rx in rxs {
+            if let Some(key) = self.key_of.get(rx) {
+                hold_lookup(self.resolved, key, self.now);
+            }
+        }
+    }
+
+    /// Flow `number` stopped: dropped, and a unicast one's transmitter told.
+    fn stop(&mut self, number: u16) {
+        log(&format!("flow {number}: stopped (nothing takes it)"));
+        let Some(f) = self.flows.remove(&number) else {
+            return;
+        };
+        self.sub.engine.rx.lock_ok().remove(&number);
+        if let Kind::Unicast {
+            flowctl,
+            handle: Some(h),
+        } = f.kind
+        {
+            *self.seq = self.seq.wrapping_add(1);
+            let _ = ask(
+                self.sub.ip,
+                flowctl,
+                &flowctl::stop_request(*self.seq, h),
+                flowctl::op::STOP,
+            );
+        }
+    }
+
+    /// A unicast flow `number` asked of the transmitter at `flowctl`; on its yes, received;
+    /// otherwise its channels failed with the answer's code (0: none) and held back.
+    #[allow(clippy::too_many_arguments)]
+    fn setup(
+        &mut self,
+        number: u16,
+        device: &str,
+        flowctl: SocketAddr,
+        slots: &[u16],
+        bits: u16,
+        fpp: u16,
+        latency_ns: u32,
+    ) {
+        let ip = self.sub.ip;
+        let Ok(sock) = rx_socket(ip) else {
+            return;
+        };
+        let port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
+        *self.seq = self.seq.wrapping_add(1);
+        let req = flowctl::setup_request(
+            *self.seq,
+            &Setup {
+                device: self.me.to_owned(),
+                flow_name: flowctl::flow_name(usize::from(number), self.dev.identity.process_id),
+                rate: self.dev.format.rate,
+                bits: u32::from(bits),
+                channels: slots.to_vec(),
+                fpp,
+                port,
+                ip,
+            },
+        );
+        let rxs = rxs_in(&self.plan.slots, number);
+        let began = Instant::now();
+        let answer = ask(ip, flowctl, &req, flowctl::op::SETUP);
+        log(&format!(
+            "flow {number} from {device} ({} channel(s), port {port}): {} in {} ms",
+            slots.len(),
+            match &answer {
+                Some((1, _)) => "set up".to_owned(),
+                Some((code, _)) => format!("refused ({code:#06x})"),
+                None => "no answer".to_owned(),
+            },
+            began.elapsed().as_millis()
+        ));
+        match answer {
+            Some((1, body)) if body.len() >= 6 => {
+                let handle: flowctl::Handle = body[..6].try_into().unwrap_or_default();
+                let latency = frames(latency_ns, self.dev.format.rate);
+                let (map, _) = flow_slots(&self.plan.slots, number, slots.len());
+                // Only the transmitter's packets (bug run N1-1).
+                let mut run = RxRun::new(sock, map, usize::from(bits / 8), latency, false);
+                run.source = Some(flowctl.ip());
+                self.sub.engine.rx.lock_ok().insert(number, run);
+                self.flows.insert(
+                    number,
+                    Flow {
+                        number,
+                        device: device.to_owned(),
+                        kind: Kind::Unicast {
+                            flowctl,
+                            handle: Some(handle),
+                        },
+                        slots: slots.to_vec(),
+                        bits,
+                        fpp,
+                        latency_ns,
+                        created: self.now,
+                        last_packet: None,
+                    },
+                );
+                for rx in rxs {
+                    self.failed.remove(&rx);
+                }
+            }
+            other => {
+                let code = other.map_or(0, |(r, _)| r);
+                for rx in &rxs {
+                    self.failed.insert(*rx, code);
+                }
+                // The failed set-up's own channels wait to be tried again, not the
+                // device's others (bug run L3-1: those in a working flow lost their info,
+                // and the flow was stopped).
+                self.hold(&rxs);
+            }
+        }
+    }
+
+    /// Multicast flow `bundle` of `device` joined as our flow `number`, sized as its own
+    /// TXT says.
+    fn join(&mut self, number: u16, device: &str, bundle: u16) {
+        let ip = self.sub.ip;
+        let rate = self.dev.format.rate;
+        // A join that can't be made: its channels wait before the next try (bug run M2-4:
+        // 600 ms and a log line every pass).
+        let rxs = rxs_in(&self.plan.slots, number);
+        let Some((b, transmitter)) = mdns::resolve(
+            ip,
+            &format!("{bundle}@{device}"),
+            "_netaudio-bund",
+            Duration::from_millis(600),
+        )
+        .and_then(|r| Some((BundleInfo::from_txt(&r.txt)?, r.addr.ip()))) else {
+            log(&format!(
+                "flow {number}: multicast flow {bundle}@{device} not found"
+            ));
+            self.hold(&rxs);
+            return;
+        };
+        // The flow at another rate (its own TXT says, where the channel's didn't): not
+        // joined, "formats don't match" (bug run J3-5).
+        if b.rate.is_some_and(|r| r != rate) {
+            for rx in &rxs {
+                self.failed.insert(*rx, receiver::FORMAT_MULTICAST);
+            }
+            self.hold(&rxs);
+            return;
+        }
+        log(&format!(
+            "flow {number}: joining multicast flow {bundle}@{device} at {}:{}",
+            b.group, b.port
+        ));
+        let Ok(sock) = group_socket(ip, b.group, b.port) else {
+            self.hold(&rxs);
+            return;
+        };
+        // What it plays at, as a set-up flow's (bug run N5-12: the transmitter's shown).
+        let latency_ns = flowctl::flow_latency_ns(b.latency_ns, self.dev.active_latency_ns);
+        let latency = frames(latency_ns, rate);
+        // Sized as the flow's own TXT says (bug run K2-1: the channel's `nchan` is min(8,
+        // its device's channels), a 2-channel flow of a 64-channel device was read as 8
+        // channels, garbled); a position past it fails.
+        let (map, past) = flow_slots(&self.plan.slots, number, b.nchan);
+        for rx in map.iter().flatten() {
+            if self.failed.get(rx) == Some(&receiver::BUNDLE_POSITION) {
+                self.failed.remove(rx);
+            }
+        }
+        for rx in &past {
+            self.failed.insert(*rx, receiver::BUNDLE_POSITION);
+        }
+        // Looked up again after the wait (its TXT may be stale; bug run L3-8: failed for
+        // good).
+        self.hold(&past);
+        // Only the transmitter's packets, as a unicast flow's (bug run N1-1): any host
+        // sending to the group and port was played.
+        let mut run = RxRun::new(sock, map, usize::from(b.bits / 8), latency, true);
+        run.source = Some(transmitter);
+        self.sub.engine.rx.lock_ok().insert(number, run);
+        self.flows.insert(
+            number,
+            Flow {
+                number,
+                device: device.to_owned(),
+                kind: Kind::Multicast {
+                    group: b.group,
+                    port: b.port,
+                    bundle,
+                },
+                slots: vec![0; b.nchan],
+                bits: b.bits,
+                fpp: b.fpp,
+                latency_ns,
+                created: self.now,
+                last_packet: None,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_after_backs_off_to_the_resolve_period() {
+        assert_eq!(retry_after(0), Duration::from_secs(1));
+        assert_eq!(retry_after(1), Duration::from_secs(1));
+        assert_eq!(retry_after(2), Duration::from_secs(2));
+        assert_eq!(retry_after(3), Duration::from_secs(4));
+        assert_eq!(retry_after(4), RESOLVE_EVERY);
+        assert_eq!(retry_after(40), RESOLVE_EVERY);
+    }
+
+    #[test]
+    fn hold_lookup_waits_the_longest_and_keeps_more_misses() {
+        let then = Instant::now();
+        let now = then + Duration::from_secs(5);
+        let a = ("tx".to_owned(), "01".to_owned());
+        let b = ("tx".to_owned(), "02".to_owned());
+        let mut resolved: Resolved = BTreeMap::new();
+        resolved.insert(a.clone(), (then, None, 1));
+        resolved.insert(b.clone(), (then, None, 7));
+        hold_lookup(&mut resolved, &a, now);
+        hold_lookup(&mut resolved, &b, now);
+        // Not looked up: nothing added.
+        hold_lookup(&mut resolved, &("tx".to_owned(), "03".to_owned()), now);
+        assert_eq!(resolved[&a], (now, None, 4));
+        assert_eq!(resolved[&b], (now, None, 7));
+        assert_eq!(resolved.len(), 2);
+    }
+
+    #[test]
+    fn rxs_in_lists_a_flows_channels_in_order() {
+        let slots: PlanSlots = [(3, (1, 0)), (1, (2, 0)), (2, (1, 1)), (5, (1, 0))].into();
+        assert_eq!(rxs_in(&slots, 1), vec![2, 3, 5]);
+        assert_eq!(rxs_in(&slots, 2), vec![1]);
+        assert!(rxs_in(&slots, 9).is_empty());
+    }
+
+    #[test]
+    fn flow_slots_places_shared_slots_and_sets_aside_those_past_the_end() {
+        // Channels 1 and 4 share slot 0 (§7.3); channel 6 is past a 2-slot flow; channel 2
+        // is in another flow.
+        let slots: PlanSlots = [
+            (1, (7, 0)),
+            (2, (8, 0)),
+            (3, (7, 1)),
+            (4, (7, 0)),
+            (6, (7, 2)),
+        ]
+        .into();
+        let (map, past) = flow_slots(&slots, 7, 2);
+        assert_eq!(map, vec![vec![1, 4], vec![3]]);
+        assert_eq!(past, vec![6]);
+        let (map, past) = flow_slots(&slots, 7, 4);
+        assert_eq!(map, vec![vec![1, 4], vec![3], vec![6], vec![]]);
+        assert!(past.is_empty());
+        let (map, past) = flow_slots(&slots, 9, 1);
+        assert_eq!(map, vec![Vec::<usize>::new()]);
+        assert!(past.is_empty());
+    }
+
+    #[test]
+    fn frames_at_the_rate() {
+        assert_eq!(frames(1_000_000, 48_000), 48);
+        assert_eq!(frames(40_000_000, 96_000), 3840);
+        assert_eq!(frames(1_000_000, 44_100), 44);
+        assert_eq!(frames(u32::MAX, 96_000), 412_316);
     }
 }

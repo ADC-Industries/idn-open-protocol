@@ -449,7 +449,10 @@ fn real_plugin_windows() {
 /// formats, with `IDN_AUDIO_PLUGINS` a folder holding `IDN.clap` and `IDN.vst3` and `IDN_NODE`
 /// a running Node's endpoint (the plugin host inherits it): found, their "Number", a send
 /// passing its track, state, and a send's sound routed into a return through the Node.
+// (Ignored as the other tests that need a setting: it passed in every run having checked
+// nothing; bug run 2026-12.)
 #[test]
+#[ignore = "needs IDN_AUDIO_PLUGINS and IDN_NODE"]
 fn idn_audio_plugins_plugins() {
     let (Some(dir), Some(endpoint)) = (
         idn_common::switches::value("IDN_AUDIO_PLUGINS").map(std::ffi::OsString::from),

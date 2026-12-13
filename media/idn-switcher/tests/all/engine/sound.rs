@@ -120,7 +120,7 @@ fn a_scene_carries_its_inputs_sound() {
 
 /// An input's sound sync offset is kept per input, capped at 500 ms, and shown in the state.
 #[test]
-fn per_input_sound_sync_offset() {
+fn per_input_sound_delay() {
     let sw = Switcher::start(SwitcherConfig {
         name: "OffsetTest".into(),
         width: W,
@@ -143,15 +143,15 @@ fn per_input_sound_sync_offset() {
             .unwrap()
             .iter()
             .find(|i| i["id"].as_u64() == Some(id as u64))
-            .unwrap()["audio_offset_ms"]
+            .unwrap()["delay"]["sound_ms"]
             .as_u64()
     };
     assert_eq!(off(a), Some(0));
-    sw.input_audio_offset(a, 80).unwrap();
-    sw.input_audio_offset(b, 9_000).unwrap();
+    sw.input_delays(a, 0, 80).unwrap();
+    sw.input_delays(b, 0, 9_000).unwrap();
     assert_eq!(off(a), Some(80));
-    assert_eq!(off(b), Some(500), "capped at 500 ms");
-    assert!(sw.input_audio_offset(999, 10).is_err());
+    assert_eq!(off(b), Some(2000), "capped at 2000 ms");
+    assert!(sw.input_delays(999, 0, 10).is_err());
     // Following program with offsets set: the frame clock re-makes the lane, no trouble.
     sw.program(scene_of(&sw, b)).unwrap();
     std::thread::sleep(Duration::from_millis(200));
@@ -179,10 +179,10 @@ fn tone(publisher: &Publisher, name: &str, amp: f32) -> (Arc<Output>, Arc<Atomic
                 planes: Arc::new(f.into_planes()),
                 timestamp: None,
                 timecode: None,
-                audio: Some(idn_open_protocol::api::AudioBlock {
-                    sample_rate: 48_000,
-                    channels: vec![wave.clone(), wave],
-                }),
+                audio: Some(idn_open_protocol::api::AudioBlock::new(
+                    48_000,
+                    vec![wave.clone(), wave],
+                )),
                 coded: None,
             });
             n += 1;

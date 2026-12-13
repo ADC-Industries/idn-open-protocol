@@ -103,12 +103,16 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     Arc::new(t)
 }
 
-fn server_config(creds: &Creds) -> io::Result<quinn::ServerConfig> {
+fn server_crypto(creds: &Creds) -> io::Result<Arc<dyn quinn::crypto::ServerConfig>> {
     let mut tls = creds.server_config(MEDIA_ALPN)?;
     tls.max_early_data_size = 0;
     let crypto =
         quinn::crypto::rustls::QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
-    let mut c = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    Ok(Arc::new(crypto))
+}
+
+fn server_config(creds: &Creds) -> io::Result<quinn::ServerConfig> {
+    let mut c = quinn::ServerConfig::with_crypto(server_crypto(creds)?);
     c.transport_config(transport_config());
     Ok(c)
 }
@@ -176,6 +180,9 @@ fn unhex16(s: &str) -> Option<[u8; 16]> {
 /// session gets a fresh token from [`SquicServer::new_session`].
 pub struct SquicServer {
     endpoint: quinn::Endpoint,
+    /// The config in use: [`SquicServer::set_creds`] changes its credentials only, so its
+    /// Retry token key stays for the server's life.
+    config: Mutex<quinn::ServerConfig>,
     port: u16,
     ids: (u32, u32),
     token: Arc<Mutex<Tokens>>,
@@ -207,7 +214,7 @@ impl SquicServer {
             let _g = runtime().enter();
             quinn::Endpoint::new(
                 quinn::EndpointConfig::default(),
-                Some(cfg),
+                Some(cfg.clone()),
                 sock,
                 Arc::new(quinn::TokioRuntime),
             )?
@@ -227,6 +234,13 @@ impl SquicServer {
             while let Some(incoming) = ep.accept().await {
                 if SIMULATE_BLOCKED.load(Ordering::Relaxed) {
                     incoming.ignore();
+                    continue;
+                }
+                // An address is proven (a QUIC Retry answered) before it takes a place:
+                // made-up first packets claiming an address hold none of its places. The
+                // sender's quinn follows the Retry by itself (bug run 2026-12).
+                if !incoming.remote_address_validated() {
+                    let _ = incoming.retry();
                     continue;
                 }
                 // As the plain QUIC receiver's: so many at once, in all and from one
@@ -257,6 +271,7 @@ impl SquicServer {
         });
         Ok(SquicServer {
             endpoint,
+            config: Mutex::new(cfg),
             port,
             ids,
             token,
@@ -268,9 +283,14 @@ impl SquicServer {
     }
 
     /// Switches the credentials for new connections (the next session may use the other
-    /// kind: passphrase or device certificate).
+    /// kind: passphrase or device certificate). The Retry token key stays: a sender that
+    /// got its Retry just before still gets in (a new config made a new key, and its
+    /// token no longer checked; bug run 2026-12).
     pub fn set_creds(&self, creds: &Creds) -> io::Result<()> {
-        self.endpoint.set_server_config(Some(server_config(creds)?));
+        let crypto = server_crypto(creds)?;
+        let mut c = self.config.lock_ok();
+        c.crypto = crypto;
+        self.endpoint.set_server_config(Some(c.clone()));
         Ok(())
     }
 
@@ -360,7 +380,8 @@ async fn read_stream(
         if rs.read_exact(&mut len).await.is_err() {
             return;
         }
-        if head[..16] != token.lock_ok().current {
+        // (In constant time too, as at the start; bug run 2026-12.)
+        if !crate::trust::proto::same(&head[..16], &token.lock_ok().current) {
             let _ = rs.stop(1u32.into());
             return;
         }
@@ -677,6 +698,119 @@ mod tests {
         tx2.send(true, video.encode());
         wait_for(&got, 3);
         assert_eq!(got.lock_ok().len(), 3);
+    }
+
+    /// First packets from an address that never answers the Retry (as with a forged
+    /// source address) take none of the address's places: a real sender still connects.
+    #[test]
+    fn unproven_addresses_hold_no_place() {
+        use std::net::UdpSocket;
+        let key = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("forged").unwrap());
+        let (sink, got) = collecting_sink();
+        let server = SquicServer::start(&key, 0, Limits::default(), sink).unwrap();
+        let offer = server.new_session();
+        // More one-way relays than an address has places: each passes a QUIC client's
+        // packets to the server from its own port of 127.0.0.1 and drops every answer.
+        let end = std::time::Instant::now() + Duration::from_secs(4);
+        let forgers: Vec<_> = (0..MAX_PER_ADDRESS + 2)
+            .map(|_| {
+                let front = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let back = UdpSocket::bind("127.0.0.1:0").unwrap();
+                back.connect(("127.0.0.1", server.port())).unwrap();
+                front.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+                let port = front.local_addr().unwrap().port();
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 65536];
+                    while std::time::Instant::now() < end {
+                        if let Ok((n, _)) = front.recv_from(&mut buf) {
+                            let _ = back.send(&buf[..n]);
+                        }
+                    }
+                });
+                let (key, o) = (key.clone(), Offer { port, ..offer });
+                std::thread::spawn(move || {
+                    let ip = Ipv4Addr::LOCALHOST.into();
+                    assert!(connect(&key, ip, &o, Duration::from_secs(2)).is_err());
+                })
+            })
+            .collect();
+        // Their first packets are in.
+        std::thread::sleep(Duration::from_millis(300));
+        let tx = connect(&key, Ipv4Addr::LOCALHOST.into(), &offer, CONNECT_TIMEOUT)
+            .expect("a real sender connects");
+        let video = Frame {
+            kind: kind::VIDEO,
+            scrambled: true,
+            version: 0,
+            ext: vec![1; 20],
+            payload: vec![7; 1000],
+        };
+        tx.send(true, video.encode());
+        wait_for(&got, 1);
+        assert_eq!(got.lock_ok().len(), 1);
+        for f in forgers {
+            f.join().unwrap();
+        }
+    }
+
+    /// Credentials set again between a sender's Retry and its answer (a new session) leave
+    /// the Retry token good: a new config made a new token key, and the sender was refused
+    /// (bug run 2026-12).
+    #[test]
+    fn a_retry_given_before_set_creds_still_checks() {
+        use std::net::UdpSocket;
+        let key = Creds::Passphrase(crate::secure::SiteKey::from_passphrase("retry").unwrap());
+        let (sink, got) = collecting_sink();
+        let server = Arc::new(SquicServer::start(&key, 0, Limits::default(), sink).unwrap());
+        let offer = server.new_session();
+        // A relay to the server that sets the credentials again before it passes on the
+        // server's first answer (the Retry).
+        let front = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let back = UdpSocket::bind("127.0.0.1:0").unwrap();
+        back.connect(("127.0.0.1", server.port())).unwrap();
+        for s in [&front, &back] {
+            s.set_read_timeout(Some(Duration::from_millis(2))).unwrap();
+        }
+        let relay_port = front.local_addr().unwrap().port();
+        let (srv, k) = (server.clone(), key.clone());
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        let relay = std::thread::spawn(move || {
+            let (mut client, mut set) = (None, false);
+            let mut buf = vec![0u8; 65536];
+            while std::time::Instant::now() < end {
+                while let Ok((n, from)) = front.recv_from(&mut buf) {
+                    client = Some(from);
+                    let _ = back.send(&buf[..n]);
+                }
+                while let Ok(n) = back.recv(&mut buf) {
+                    if !set {
+                        srv.set_creds(&k).unwrap();
+                        set = true;
+                    }
+                    if let Some(to) = client {
+                        let _ = front.send_to(&buf[..n], to);
+                    }
+                }
+            }
+            set
+        });
+        let o = Offer {
+            port: relay_port,
+            ..offer
+        };
+        let tx = connect(&key, Ipv4Addr::LOCALHOST.into(), &o, CONNECT_TIMEOUT)
+            .expect("the Retry's token still checks");
+        let video = Frame {
+            kind: kind::VIDEO,
+            scrambled: true,
+            version: 0,
+            ext: vec![1; 20],
+            payload: vec![7; 1000],
+        };
+        tx.send(true, video.encode());
+        wait_for(&got, 1);
+        assert_eq!(got.lock_ok().len(), 1);
+        assert!(relay.join().unwrap(), "the credentials were set again");
     }
 
     #[test]

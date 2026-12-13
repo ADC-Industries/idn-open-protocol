@@ -171,7 +171,9 @@ pub unsafe extern "C" fn idn_iem_connect(
     }
 }
 
-/// Ends the session and frees the handle, waiting for the library's threads.
+/// Ends the session and frees the handle, waiting for the library's threads (not the push
+/// channel's, which may be in a connect to a desk gone away: it ends by itself, and no
+/// event callback comes after this returns).
 ///
 /// Not to be called while any other call on the same handle is under way on another
 /// thread (`idn_iem_render` included: stop the audio output first), nor from inside an

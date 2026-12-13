@@ -251,10 +251,8 @@ fn all_paths() {
 fn receiver_survives_source_restart() {
     for (port, transport) in [(port(16301), "quic"), (port(16302), "udp")] {
         let name = format!("REBOOT{port}");
-        let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
-            .unwrap()
-            .trim()
-            .to_uppercase();
+        // (Not /proc: the tests run on Windows too.)
+        let host = idn_open_protocol::discovery::hostname();
         let start_sender = |secs: &str| {
             idn("send")
                 .args([
@@ -312,14 +310,14 @@ fn receiver_survives_source_restart() {
 /// The setup checker finds a local sender and measures its stream.
 #[test]
 fn doctor_checks_a_local_source() {
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .unwrap()
-        .trim()
-        .to_uppercase();
+    // (Not /proc: the tests run on Windows too.)
+    let host = idn_open_protocol::discovery::hostname();
+    // A name of its own (the debug and release runs at once).
+    let name = format!("DOCTOR{}", port(16303));
     let mut snd = idn("send")
         .args([
             "--name",
-            "DOCTORTEST",
+            &name,
             "--size",
             "320x180",
             "--fps",
@@ -333,21 +331,21 @@ fn doctor_checks_a_local_source() {
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(800));
     let o = idn("doctor")
-        .args(["--seconds", "3", "--test", &format!("{host} (DOCTORTEST)")])
+        .args(["--seconds", "3", "--test", &format!("{host} ({name})")])
         .output()
         .unwrap();
     let _ = snd.kill();
     let _ = snd.wait();
     let s = String::from_utf8_lossy(&o.stdout);
     println!("{s}");
-    assert!(s.contains(&format!("✔ {host} (DOCTORTEST) at")), "{s}");
+    assert!(s.contains(&format!("✔ {host} ({name}) at")), "{s}");
     assert!(
         s.contains("frames/s") && s.contains("video via quic"),
         "{s}"
     );
     // (Its exit status counts every source found, and other tests' sources come and go
     // on this machine meanwhile: only this one's lines are judged.)
-    assert!(!s.contains(&format!("✖ {host} (DOCTORTEST)")), "{s}");
+    assert!(!s.contains(&format!("✖ {host} ({name})")), "{s}");
 }
 
 /// A receiver whose QUIC port is unreachable (blocked by a firewall) still gets media:

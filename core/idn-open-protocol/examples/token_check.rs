@@ -6,7 +6,7 @@
 //! `ok sub=… machine=…` or `refused: <why>`.
 
 use idn_open_protocol::node::Node;
-use idn_open_protocol::web::TokenCheck;
+use idn_web::TokenCheck;
 
 fn main() {
     let mut engine = "app:test".to_owned();
@@ -28,8 +28,9 @@ fn main() {
         eprintln!("token_check: no IDN Node: {e}");
         std::process::exit(1)
     });
-    let check = TokenCheck::from_enrollment(&engine, node.enrollment().clone());
-    let check = if any { check } else { check.pinned() };
+    let e = node.enrollment().clone();
+    let check = TokenCheck::builder(&engine).membership(move || Some(e.clone()));
+    let check = if any { check } else { check.pinned() }.build();
     if !check.available() {
         eprintln!("token_check: this machine is in no site");
         std::process::exit(1);

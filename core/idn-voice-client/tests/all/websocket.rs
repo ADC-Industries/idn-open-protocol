@@ -263,7 +263,7 @@ fn a_link_gone_silent_is_noticed_by_an_unanswered_ping_and_resumed() {
     assert_eq!(c.transport(), Some(Transport::WebSocket));
 }
 
-/// Out of a dead zone in seconds (lab 597(e)): a try begun in it (its bytes lost) would
+/// Out of a dead zone in seconds (a lab check): a try begun in it (its bytes lost) would
 /// wait out `ws_connect_ms` (10 s) after the network is back; another starts every
 /// `retry_overlap_ms` (3 s) meanwhile, and the first to connect is taken.
 #[test]
@@ -537,4 +537,60 @@ fn a_latency_change_during_a_talk_applies_from_the_next_talk() {
     assert_eq!(a.stats().mic_dropped, 0, "{:?}", a.stats());
     let loud = rms.iter().filter(|&&r| r > 0.1).count();
     assert!(loud >= 40, "{loud} loud blocks");
+}
+
+/// `close` called from inside the event callback, a talk just started and let go: the
+/// `bye` still goes, so the server ends the session at once (the other member sees it
+/// leave) rather than holding it for a resume (bug run 2026-12).
+#[test]
+fn a_close_from_the_callback_still_signs_off() {
+    use crate::common::Events;
+    use idn_voice_client::{Client, Config};
+    use std::sync::{Arc, OnceLock, Weak};
+    let srv = Server::start();
+    let crew = srv.channel("Crew");
+    let (a, ae) = client(&srv.provision("Truck 1"), json!({"urls": [srv.url()]}));
+    let answer = srv.provision("Truck 2");
+    let cfg = json!({
+        "credential": answer["credential"],
+        "app": "voice-client tests", "version": "1",
+        "urls": [srv.url()],
+    });
+    let be = Events::default();
+    let me: Arc<OnceLock<Weak<Client>>> = Arc::default();
+    let (sink, me2) = (be.sink(), me.clone());
+    let b = Arc::new(
+        Client::connect(Config::from_json(&cfg.to_string()).unwrap(), move |e| {
+            let close = matches!(&e, Event::Message(m) if m["text"] == "close now");
+            sink(e);
+            if close && let Some(c) = me2.get().and_then(Weak::upgrade) {
+                c.talk_start(crew);
+                c.talk_stop();
+                c.close();
+            }
+        })
+        .unwrap(),
+    );
+    let _ = me.set(Arc::downgrade(&b));
+    ae.hello(0);
+    be.hello(0);
+    a.join(crew, None);
+    b.join(crew, None);
+    let members = |m: &serde_json::Value| -> Vec<String> {
+        m["members"]
+            .as_array()
+            .map(|l| l.iter().filter_map(|n| n.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default()
+    };
+    ae.wait("both members", 0, S5, |e| {
+        matches!(e, Event::Other(m) if m["t"] == "members"
+            && members(m).iter().any(|n| n == "Handset Truck 2"))
+    });
+    let n = ae.all().len();
+    a.message(Target::Channel(crew), "close now");
+    ae.wait("Truck 2 gone", n, S5, |e| {
+        matches!(e, Event::Other(m) if m["t"] == "members"
+            && !members(m).iter().any(|n| n == "Handset Truck 2"))
+    });
+    a.close();
 }

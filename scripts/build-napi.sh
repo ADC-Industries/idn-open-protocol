@@ -46,24 +46,20 @@ for a in "$@"; do
   esac
 done
 [ ${#VARIANTS[@]} -eq 0 ] && VARIANTS=(x64-musl x64-gnu)
-VER="$(sed -n 's/^version = "\(.*\)"/\1/p' "$CRATE/Cargo.toml" | head -1)"
-# package.json is copied as it is: its version must be the crate's (the tarball is named
-# from the crate's), else a bump that missed it ships a package saying the old one.
+VER="$("$(dirname "$0")/workspace-version.sh")"
+# package.json is copied as it is: its version must be the workspace's (the tarball is
+# named from it), else a bump that missed it ships a package saying the old one.
 PKG_VER="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "$CRATE/package.json" | head -1)"
 if [ "$PKG_VER" != "$VER" ]; then
-  echo "build-napi: package.json says version ${PKG_VER:-(none)}, Cargo.toml $VER: make them the same" >&2
+  echo "build-napi: package.json says version ${PKG_VER:-(none)}, the workspace $VER: make them the same" >&2
   exit 1
 fi
 BUILD="${IDN_BUILD:-napi}"
 
-# (IDN_HEAVY_LOCK_HELD=1: run by scripts/package.sh, which holds it already.)
-if [ "${IDN_HEAVY_LOCK_HELD:-}" != 1 ]; then
-  exec 9>/tmp/heavy-build.lock
-  if ! flock -n 9; then
-    echo "build-napi: waiting for another heavy build (/tmp/heavy-build.lock)" >&2
-    flock 9
-  fi
-fi
+# (scripts/lock.sh; IDN_HEAVY_LOCK_HELD=1: run by scripts/package.sh, which holds it.)
+# shellcheck source=lock.sh
+source "$IMPL/scripts/lock.sh"
+heavy_lock build-napi
 
 mkdir -p "$OUT"
 

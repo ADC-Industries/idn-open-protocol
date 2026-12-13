@@ -18,12 +18,13 @@ pub(crate) struct Look {
 /// A fresh start's level set right: cut or silence added where the sound is quiet,
 /// so it isn't heard; after 5 s without a quiet moment, at the front, crossfaded.
 /// By time only while passing through: the drift left is set right this way, as
-/// there's no ratio to trim. Gives the ms cut.
+/// there's no ratio to trim. Gives the ms cut; what passing through set right is added
+/// to `through_fixed_ms`, for the stats once the ring is let go.
 pub(crate) fn relevel_step(
     shared: &Shared,
     inner: &mut Inner,
     ring: &mut Ring,
-    stats: &Mutex<LaneStats>,
+    through_fixed_ms: &mut f64,
     look: Look,
 ) -> f64 {
     let Look {
@@ -43,6 +44,9 @@ pub(crate) fn relevel_step(
         relevel,
         quiet_looked,
         fade_left,
+        watch,
+        late_sum,
+        late_n,
         ..
     } = inner;
     let (_, _, rate) = rate.as_mut().expect("set above");
@@ -83,11 +87,19 @@ pub(crate) fn relevel_step(
                 dropped += off;
             }
             if rate.is_through() {
-                stats.lock_ok().through_fixed_ms += off.abs();
+                *through_fixed_ms += off.abs();
             }
             *relevel = None;
             // The step in the lateness isn't drift.
             *prev_late = None;
+            watch.thru = None;
+            // (The lateness measured so far this second is from before it: left in the
+            // second's mean, a part of what was just set right read as still there. A
+            // lane 1.8 ms off, padded by 1 ms, read 1.3 the next second with nothing to
+            // explain it: a fix against the clocks, 1.3 ms the wrong way, and the next
+            // after it; lab round 2026-12.)
+            *late_sum = 0.0;
+            *late_n = 0;
             shared.fill_sum.store(0, Ordering::Relaxed);
             shared.fill_n.store(0, Ordering::Relaxed);
             *servo_at = Some(now);
@@ -144,6 +156,7 @@ pub(crate) fn servo_second(
         servo_at,
         margin_ms,
         timed,
+        paced,
         late_sum,
         late_n,
         drift_ppm,
@@ -167,6 +180,17 @@ pub(crate) fn servo_second(
         }
         let due = servo_at.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(1));
         if due && n > 0 {
+            // (The level held, before the offset is judged: its changes aren't drift.)
+            // (By time, the second it changed much in is not judged: its mean is of
+            // both levels, and the change was cut in two bites with the servo pulling
+            // in between. The next second's is of the new level alone. Small changes
+            // are judged as ever: a level that moves a little every second, with a
+            // device's uneven blocks, must not stop the servo.)
+            if watch.level(hold) && *timed {
+                *late_sum = 0.0;
+                *late_n = 0;
+                *prev_late = None;
+            }
             shared.fill_sum.store(0, Ordering::Relaxed);
             shared.fill_n.store(0, Ordering::Relaxed);
             // By time: the lateness is the alignment itself, measured cleanly once a
@@ -178,10 +202,17 @@ pub(crate) fn servo_second(
                 if *late_n > 0 {
                     let late = *late_sum / *late_n as f64 / 1e6;
                     stats.lock_ok().late_ms = late;
-                    if late.abs() > 5.0 && !recovering {
+                    let jumped = late.abs() > 5.0 && !recovering;
+                    // (The level's own change, set right the same way: not a jump of
+                    // the clock, and nothing against passing through.)
+                    let own = jumped && watch.own_step(late);
+                    if !jumped {
+                        watch.stepped = 0.0;
+                    }
+                    if jumped {
                         // A jump (the grandmaster changed, a step): one crossfaded cut,
                         // or silence put in before what plays next.
-                        {
+                        if !own {
                             let mut st = stats.lock_ok();
                             st.jumps += 1;
                             st.last_jump_ms = late;
@@ -192,6 +223,9 @@ pub(crate) fn servo_second(
                             let cut = n.min(ring.len());
                             let cut = cut_front(&mut ring, cut, rw, fade);
                             ring.cut += cut as u64;
+                            // (The stats after the ring is let go: a device callback
+                            // never waits behind a status reader, bug run 2026-12.)
+                            drop(ring);
                             let gone = cut as f64 / per_ms;
                             stats.lock_ok().dropped_ms += gone;
                         } else {
@@ -204,25 +238,55 @@ pub(crate) fn servo_second(
                         *hold_until = Some(now + Duration::from_secs(2));
                         *prev_late = None;
                         // The clock may be another now: filtered until it's steady.
-                        watch.leave(rate, "jump");
+                        if !own {
+                            watch.leave(rate, "jump");
+                        }
                     } else if let Some((t, prev)) = *prev_late {
                         let dt = now.duration_since(t).as_secs_f64().max(0.1);
                         let residual = -(late - prev) / dt * 1000.0;
-                        *drift_ppm += 0.6 * (*applied_ppm + residual - *drift_ppm);
+                        // (A second's move beyond what any correction may be is a step
+                        // of the source's sound against its stamps, not a clock's drift:
+                        // the proportional part pulls it in. Learned as drift, a 2 ms
+                        // step put the drift at the limit, and the correction swung to
+                        // ±1000 ppm, lab round 2026-12. Passing through there is no
+                        // correction to learn for: what is filtered next starts from
+                        // none, as the calm that let it through measured.)
+                        if rate.is_through() {
+                            *drift_ppm = 0.0;
+                        } else if residual.abs() <= cfg.max_correction_ppm.max(200.0) {
+                            *drift_ppm += 0.6 * (*applied_ppm + residual - *drift_ppm);
+                        }
                     }
                     *prev_late = Some((now, late));
                     let limit = cfg.max_correction_ppm;
                     *drift_ppm = drift_ppm.clamp(-limit, limit);
-                    if rate.is_through() {
+                    // (Not on what was just set right at once.)
+                    // (Nor by a second the level changed in: `Watch::level`.)
+                    if rate.is_through() && !jumped && !watch.changed {
                         watch.hold(rate, late, now, relevel);
+                        // (The drift as it is now, each calm time: the state's figure
+                        // stayed the one it was let through with.)
+                        if let Some(d) = watch.through_drift(late, now, relevel.is_some()) {
+                            stats.lock_ok().calm_drift_ppm = d;
+                        }
                     }
                     if rate.is_through() {
                         *applied_ppm = 0.0;
                     } else {
+                        // (A cut or a pad asked for while passing through and not made
+                        // before that ended: by time the servo pulls the offset in. Left
+                        // waiting, nothing ever took it, and the lane was never steady
+                        // again.)
+                        *relevel = None;
                         *applied_ppm = (*drift_ppm - 100.0 * late).clamp(-limit, limit);
                         rate.set_relative(1.0 + *applied_ppm * 1e-6);
                         let steady = shared.through && !recovering && relevel.is_none();
-                        if let Some(d) = watch.watch(rate, steady, *applied_ppm, late, now, true) {
+                        // The source paced by the site clock and the consumer too: one
+                        // clock, said by both, passed through once steady (still proven).
+                        let trusted = *paced && shared.site_paced.load(Ordering::Relaxed);
+                        if let Some(d) =
+                            watch.watch(rate, steady, *applied_ppm, late, now, true, trusted)
+                        {
                             stats.lock_ok().calm_drift_ppm = d;
                         }
                     }
@@ -261,17 +325,23 @@ pub(crate) fn servo_second(
                     if lead.abs() > noise && relevel.is_none() && !cfg.keep_start_level {
                         *relevel = Some((lead, now));
                     }
+                } else if rate.is_through() && watch.changed {
+                    // (Not judged by a second the level changed in: `Watch::level`.)
                 } else if rate.is_through() {
                     watch.hold(rate, lead, now, relevel);
                     if !rate.is_through() {
                         servo.resync();
+                    } else if let Some(d) = watch.through_drift(lead, now, relevel.is_some()) {
+                        stats.lock_ok().calm_drift_ppm = d;
                     }
                 } else if relevel.is_none() {
                     let dt = servo_at.map_or(1.0, |t| now.duration_since(t).as_secs_f64());
                     let rel = servo.update(lead, dt);
                     rate.set_relative(rel);
                     let steady = shared.through && !*starting;
-                    if let Some(d) = watch.watch(rate, steady, servo.ppm(), lead, now, false) {
+                    if let Some(d) =
+                        watch.watch(rate, steady, servo.ppm(), lead, now, false, false)
+                    {
                         stats.lock_ok().calm_drift_ppm = d;
                     }
                 } else {

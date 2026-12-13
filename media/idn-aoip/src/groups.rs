@@ -5,6 +5,43 @@ use idn_common::sync::LockOk as _;
 use idn_aoip_device::server::Server;
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
+
+/// What the groups' thread is asked, in order: flow `n`'s group checked and held
+/// ([`claim`]), or let go (the flow deleted).
+pub enum Ask {
+    Claim(u16),
+    Release(u16),
+}
+
+/// The thread that checks and holds the multicast flows' groups, one ask at a time: a
+/// check waits for answers (2.4 s, longer when the group is taken), which on the main
+/// loop held up every other flow's start meanwhile (bug run 2026-12). It ends when the
+/// sender is dropped.
+pub fn spawn(
+    server: Arc<Server>,
+    ip: Ipv4Addr,
+    start_tx: impl Fn(usize) + Send + 'static,
+) -> std::io::Result<Sender<Ask>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("idn-aoip-groups".into())
+        .spawn(move || {
+            let mut held: BTreeMap<u16, Ipv4Addr> = BTreeMap::new();
+            for ask in rx {
+                match ask {
+                    Ask::Claim(n) => claim(&server, ip, n, &mut held, &start_tx),
+                    Ask::Release(n) => {
+                        if let Some(g) = held.remove(&n) {
+                            server.release(g);
+                        }
+                    }
+                }
+            }
+        })?;
+    Ok(tx)
+}
 
 /// Flow `n`'s group checked on the interface `ip` (moved while another device holds it),
 /// held, the flow marked held (announced from then on) and started (`start_tx`).

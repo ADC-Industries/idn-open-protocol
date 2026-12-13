@@ -3,6 +3,22 @@
 
 use super::*;
 
+/// How long the metadata thread waits, in all, for writers busy with a frame.
+const METADATA_WAIT: Duration = Duration::from_millis(20);
+
+/// Writes one metadata message to a receiver and counts it.
+fn write_metadata(s: &mut TcpStream, frame: &[u8], totals: &SendTotals) {
+    if s.write_all(frame).is_ok() {
+        totals.metadata_frames.fetch_add(1, Ordering::Relaxed);
+        totals
+            .metadata_bytes
+            .fetch_add(frame.len() as u64, Ordering::Relaxed);
+    } else {
+        // (Cut mid-message: shut, as in `send_text`; F5-5.)
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    }
+}
+
 impl Sender {
     /// Whether IDN receivers can connect over the link (`link/1`, §E.11): the UDP port
     /// with this sender's port number is listened on.
@@ -39,16 +55,35 @@ impl Sender {
                             .filter(|c| !c.shared.no_text.load(Ordering::Relaxed))
                             .filter_map(|c| c.shared.writer.lock_ok().clone())
                             .collect();
+                        // A writer busy with a frame is tried again after the others,
+                        // for a moment only: one receiver that stopped reading holds
+                        // its writer for the write timeout, and must not hold the
+                        // message (and the queue behind it) from every other receiver.
+                        // It misses the message instead.
+                        let mut busy = Vec::new();
                         for w in writers {
-                            let mut w = w.lock_ok();
-                            if w.write_all(&frame).is_ok() {
-                                totals.metadata_frames.fetch_add(1, Ordering::Relaxed);
-                                totals
-                                    .metadata_bytes
-                                    .fetch_add(frame.len() as u64, Ordering::Relaxed);
-                            } else {
-                                // (Cut mid-message: shut, as in `send_text`; F5-5.)
-                                let _ = w.shutdown(std::net::Shutdown::Both);
+                            let written = match w.try_lock_ok() {
+                                Some(mut s) => {
+                                    write_metadata(&mut s, &frame, &totals);
+                                    true
+                                }
+                                None => false,
+                            };
+                            if !written {
+                                busy.push(w);
+                            }
+                        }
+                        let until = Instant::now() + METADATA_WAIT;
+                        for w in busy {
+                            loop {
+                                if let Some(mut s) = w.try_lock_ok() {
+                                    write_metadata(&mut s, &frame, &totals);
+                                    break;
+                                }
+                                if Instant::now() >= until {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(1));
                             }
                         }
                     }
@@ -150,11 +185,7 @@ impl Sender {
     /// take AAC get it as it is (§E.19.2). Needs a `content_id`.
     pub fn send_coded_audio(&self, f: MediaFrame, coded: crate::codec::CodedAudio) {
         if let Some(id) = f.content_id {
-            let mut c = self.cache.coded_audio.lock_ok();
-            c.push_back((id, Arc::new(coded)));
-            while c.len() > 64 {
-                c.pop_front();
-            }
+            self.cache.sound.keep_coded(id, coded);
         }
         self.send(f);
     }
@@ -180,7 +211,7 @@ impl Sender {
     /// `f`'s picture written into the picture ring by `fill`, while the rings are offered.
     pub(super) fn ring_filled(&self, f: &Arc<MediaFrame>, fill: &mut crate::machine::PlaneFill) {
         if self.on_this_machine() && !f.planes.is_empty() {
-            let _ = self.cache.machine_picture_by(f, Some(fill));
+            let _ = self.cache.machine.picture_by(f, Some(fill));
         }
     }
 
@@ -192,7 +223,7 @@ impl Sender {
             f.metadata = Some(crate::ext::with_color_info(f.metadata.as_deref(), ci));
         }
         let f = Arc::new(f);
-        self.cache.number(&f);
+        self.cache.machine.number(&f);
         f
     }
 
@@ -200,8 +231,8 @@ impl Sender {
     pub(super) fn dispatch(&self, f: Arc<MediaFrame>) {
         // The GPU's encoder warmed for this size ahead of a receiver (once a size).
         #[cfg(feature = "gpu")]
-        if f.width > 0 && self.cache.gpu.lock_ok().is_some() {
-            self.cache.warm_gpu_shq_size(&f);
+        if f.width > 0 && self.cache.gpu.hand.lock_ok().is_some() {
+            self.cache.gpu.warm_size(&f);
         }
         // A picture on the GPU only: to the taps there and the receivers taking it there.
         let missing = f.samples_missing();
@@ -237,6 +268,11 @@ impl Sender {
         if let Some(h) = &self.codec_hub {
             h.push(&f);
         }
+        // The sound of a picture a receiver's queue drops is numbered as its frame, for the
+        // rings (§E.26).
+        let kept = |frame: &Arc<MediaFrame>, sound: &Arc<MediaFrame>| {
+            self.cache.machine.number_like(frame, sound)
+        };
         self.clients
             .lock_ok()
             // Receivers of a shared encoder get its frames instead (§E.18.3); a session
@@ -247,7 +283,7 @@ impl Sender {
                     return false;
                 }
                 c.shared.coded.load(Ordering::Relaxed)
-                    || match c.tx.push(f.clone()) {
+                    || match c.tx.push_keeping(f.clone(), &kept) {
                         None => false,
                         Some(dropped) => {
                             c.shared.skipped.fetch_add(dropped, Ordering::Relaxed);

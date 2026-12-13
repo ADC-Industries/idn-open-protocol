@@ -56,7 +56,9 @@ pub enum Event {
     /// `sos` (dispatch), `sos_sent` (this handset's reached the server) or `sos_ack`: the
     /// server's message, whole.
     Sos(Value),
-    /// A command refused (`what`: the command) or a connection's error.
+    /// A command refused (`what`: the command), a command dropped unsent by the
+    /// configuration's limits (`hold_cmd_s`, `hold_message_s`, `hold_sos_s`, `hold_cmds`;
+    /// `what`: its `t`, `error` starting "not sent"), or a connection's error.
     Error { what: Option<String>, error: String },
     /// The session ended for good: `bye` from the server (revoked, taken over by another
     /// connection of this handset), or the credential refused. The library stops; a new

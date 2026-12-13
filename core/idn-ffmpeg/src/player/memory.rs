@@ -1,4 +1,4 @@
-//! What a file needed remembered (its decoder, GPU downloads) for the next time it plays.
+//! What a file needed remembered (its decoder) for the next time it plays.
 
 use super::*;
 
@@ -97,62 +97,6 @@ impl std::str::FromStr for Remembered {
             "software" => Ok(Remembered(true)),
             "hardware" => Ok(Remembered(false)),
             _ => Err(()),
-        }
-    }
-}
-
-impl Downloads {
-    pub(super) fn start(rotation: u16, range: ff::AVColorRange) -> Self {
-        let (jobs, rx) = std::sync::mpsc::channel::<(u64, Frame, i64, Option<CodedPicture>)>();
-        let (tx, done) = std::sync::mpsc::channel();
-        let rx = std::sync::Arc::new(Mutex::new(rx));
-        for i in 0..crate::download_depth() {
-            let (rx, tx) = (rx.clone(), tx.clone());
-            let _ = std::thread::Builder::new()
-                .name(format!("player-download-{i}"))
-                .spawn(move || {
-                    let Ok(sw) = Frame::new() else { return };
-                    let (mut scaler, mut scaled) = (None, None);
-                    loop {
-                        let job = rx.lock_ok().recv();
-                        let Ok((generation, frame, t, coded)) = job else {
-                            return;
-                        };
-                        let t0 = Instant::now();
-                        // A picture that goes out 4:2:0 (above 1080p) is made straight
-                        // from the mapped surface with streaming loads: FFmpeg's
-                        // download copies plainly from memory the CPU doesn't cache, and
-                        // took the GPU's 2160p60 10-bit decode to 48 ms a picture (the
-                        // receive side's fix, perf queue 1).
-                        let mapped = frame.mapped().filter(|m| {
-                            let f = m.as_ref();
-                            sends_420(&f) && f.direct_420()
-                        });
-                        let r = match mapped {
-                            Some(m) => {
-                                let f = m.as_ref();
-                                f.default_range(range);
-                                to_planar_from(f, &mut scaler, &mut scaled, coded, true)
-                            }
-                            None => frame.downloaded(&sw).and_then(|f| {
-                                f.default_range(range);
-                                to_planar(f, &mut scaler, &mut scaled, coded)
-                            }),
-                        }
-                        .map(|pf| rotated(pf, rotation));
-                        drop(frame); // the surface goes back to the decoder
-                        let secs = t0.elapsed().as_secs_f64();
-                        if tx.send((generation, t, r, secs)).is_err() {
-                            return;
-                        }
-                    }
-                });
-        }
-        Downloads {
-            jobs,
-            done,
-            pending: Default::default(),
-            generation: 0,
         }
     }
 }

@@ -14,6 +14,8 @@ impl Console {
             .lock_ok()
             .clone()
             .ok_or("no IDN Node: no routing")?;
+        // (Its turn, from the copy to the write: see `switchers_turn`.)
+        let _turn = self.shared.switchers_turn.lock_ok();
         let mut saved = self.shared.switchers.lock_ok().clone();
         let cur = saved.outputs.get(name).and_then(|k| k.inputs);
         if on && cur.is_none() {
@@ -75,6 +77,8 @@ impl Console {
                 self.patch_output(r + 1, &format!("bus:{}", j + 1))?;
             }
         }
+        // (Its turn: the watcher's copy, written back meanwhile, lost it.)
+        let _turn = self.shared.switchers_turn.lock_ok();
         {
             let mut sw = self.shared.switchers.lock_ok();
             match bus {
@@ -91,6 +95,7 @@ impl Console {
     /// Switchers' outputs as desk inputs by themselves (§M.17): on or off (those already
     /// in stay).
     pub fn switcher_inputs(&self, on: bool) {
+        let _turn = self.shared.switchers_turn.lock_ok();
         self.shared.switchers.lock_ok().on = on;
         save_switchers(&self.shared);
         self.changed();
@@ -124,18 +129,26 @@ impl Console {
                 "the desk has {inputs} inputs; this feed reaches {last}"
             ));
         }
-        let map: Vec<(usize, u16)> = (0..channels.len())
-            .map(|i| (i, (first - 1 + i) as u16))
-            .collect();
         let mut feeds = self.shared.feeds.lock_ok();
-        let lane = feeds.entry(name.to_owned()).or_insert_with(|| {
-            self.shared.input.lane(&LaneConfig {
-                latency_ms: self.shared.cfg.latency_ms,
-                max_correction_ppm: 1000.0,
-                ..Default::default()
-            })
-        });
-        lane.push(sample_rate, channels, &map);
+        // (The feed's name and its map made only when new or changed: nothing allocated
+        // per block.)
+        let (lane, map) = match feeds.get_mut(name) {
+            Some(f) => f,
+            None => feeds.entry(name.to_owned()).or_insert_with(|| {
+                let lane = self.shared.input.lane(&LaneConfig {
+                    latency_ms: self.shared.cfg.latency_ms,
+                    max_correction_ppm: 1000.0,
+                    ..Default::default()
+                });
+                (lane, Vec::new())
+            }),
+        };
+        let at = (first - 1) as u16;
+        if map.len() != channels.len() || map.first().is_some_and(|m| m.1 != at) {
+            map.clear();
+            map.extend((0..channels.len()).map(|i| (i, (first - 1 + i) as u16)));
+        }
+        lane.push(sample_rate, channels, map.as_slice());
         Ok(())
     }
 

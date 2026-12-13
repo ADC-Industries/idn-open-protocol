@@ -34,9 +34,9 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
         ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, ES_WANTRETURN, GWLP_USERDATA, GetClientRect,
-        GetMessageW, GetWindowLongPtrW, MSG, MoveWindow, PostMessageW, RegisterClassW, SW_SHOW,
-        SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
-        WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CREATE, WM_SIZE, WNDCLASSW, WS_CHILD,
+        GetMessageW, GetWindowLongPtrW, MSG, MoveWindow, PostMessageW, RegisterClassW, SW_HIDE,
+        SW_SHOW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
+        WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_SIZE, WNDCLASSW, WS_CHILD,
         WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_VSCROLL,
     };
 
@@ -158,6 +158,9 @@ mod imp {
             std::mem::forget(state);
             *hwnd_out.lock_ok() = Some(hwnd as usize);
             ShowWindow(hwnd, SW_SHOW);
+            // What `show` queued before the window existed (it had no window to post to;
+            // bug run 2026-12).
+            PostMessageW(hwnd, WM_CHAT_INCOMING, 0, 0);
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
@@ -196,6 +199,15 @@ mod imp {
                     if !state.is_null() {
                         drain(&*state);
                     }
+                    // Up again if the operator closed it.
+                    ShowWindow(hwnd, SW_SHOW);
+                    0
+                }
+                // Closed by the operator: hidden, not destroyed, so the next message brings
+                // it up again (destroyed, every later message went nowhere; bug run
+                // 2026-12).
+                WM_CLOSE => {
+                    ShowWindow(hwnd, SW_HIDE);
                     0
                 }
                 WM_COMMAND => {

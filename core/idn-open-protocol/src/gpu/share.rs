@@ -73,7 +73,7 @@ pub(super) mod vk_share {
         })
     }
 
-    pub(super) fn extension_enabled(device: &wgpu::Device) -> bool {
+    pub(in crate::gpu) fn extension_enabled(device: &wgpu::Device) -> bool {
         // SAFETY: only the list of enabled extensions is read.
         unsafe { device.as_hal::<Vulkan>() }
             .is_some_and(|h| h.enabled_device_extensions().contains(&EXTENSION))

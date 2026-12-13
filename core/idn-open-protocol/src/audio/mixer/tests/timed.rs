@@ -94,6 +94,8 @@ fn an_old_source_by_time_plays_adapting() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
 fn a_small_target_by_time_settles() {
+    // (A lane playing in real time: one such test at a time; bug run 2026-12.)
+    let _turn = REAL_TIME.lock_ok();
     // Lab item 129: by site time at a 10 ms target, 2 ms blocks up to 1 ms late, a
     // device taking 128 frames: about 100 underruns a second before. Now a few at
     // the start at most, then none.
@@ -149,14 +151,16 @@ fn a_small_target_by_time_settles() {
 }
 /// A lane on the device's own clock (exactly 48 kHz both sides) for `secs`, by site time
 /// if `timed` (else held by its fill, as a program and the desk on one machine are),
-/// samples passing through from 2 s on (settled) if `force`, else when it decides to: when
-/// it started passing through, the blocks after that were exactly the input, the
-/// underruns after 2 s, and its stats at the end.
+/// samples passing through from 2 s on (settled) if `force`, else when it decides to;
+/// `paced`: the source and the consumer both say they are paced by the site clock. When
+/// it started passing through (from the start), the blocks after that were exactly the
+/// input, the underruns after 2 s, and its stats at the end.
 fn on_the_device_clock(
     force: bool,
     timed: bool,
+    paced: bool,
     secs: u64,
-) -> (Option<Instant>, u32, u64, LaneStats) {
+) -> (Option<Duration>, u32, u64, LaneStats) {
     let _turn = REAL_TIME.lock_ok();
     let map = Mapping {
         mono_ns: 0,
@@ -165,6 +169,9 @@ fn on_the_device_clock(
     };
     let (mut shared, mut inner, cfg, stats) = rig(20);
     shared.through = true;
+    // (As `Lane::push_timed_paced` and `Mixer::set_site_paced` set them.)
+    inner.paced = paced && timed;
+    shared.site_paced.store(paced, Ordering::Relaxed);
     let start = Instant::now();
     let t0 = crate::ptp::mono_ns() as Ns;
     let (mut pushed, mut pulled, mut next_push, mut next_pull) = (0u64, 0u64, start, start);
@@ -213,7 +220,12 @@ fn on_the_device_clock(
     }
     let late = shared.underruns.load(Ordering::Relaxed) - at_2s.unwrap();
     let st = stats.lock_ok().clone();
-    (through_at, exact, late, st)
+    (
+        through_at.map(|t| t.duration_since(start)),
+        exact,
+        late,
+        st,
+    )
 }
 
 /// Passing through on the device's clock: the samples themselves, played on without
@@ -222,7 +234,7 @@ fn on_the_device_clock(
 #[test]
 fn passing_through_plays_the_samples_themselves() {
     for timed in [true, false] {
-        let (through_at, exact, late, st) = on_the_device_clock(true, timed, 9);
+        let (through_at, exact, late, st) = on_the_device_clock(true, timed, false, 9);
         assert!(through_at.is_some());
         assert!(
             st.through,
@@ -244,7 +256,7 @@ fn passing_through_plays_the_samples_themselves() {
 #[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
 fn a_lane_on_the_device_clock_passes_through() {
     for timed in [true, false] {
-        let (through_at, exact, late, st) = on_the_device_clock(false, timed, 20);
+        let (through_at, exact, late, st) = on_the_device_clock(false, timed, false, 20);
         assert!(
             through_at.is_some(),
             "timed {timed}: never passed through: drift {} ppm, late {} ms, fill {} \
@@ -263,12 +275,121 @@ fn a_lane_on_the_device_clock_passes_through() {
         assert_eq!(late, 0, "timed {timed}: underruns after 2 s");
     }
 }
+
+/// The same with the source and the consumer both paced by the site clock (F2,
+/// idn-clock.md §C.4): passing through once it plays steadily, without the calm's
+/// seconds of measuring, and still passing through at the end (proven as ever).
+#[test]
+#[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
+fn a_site_paced_lane_passes_through_at_once() {
+    let (paced_at, exact, late, st) = on_the_device_clock(false, true, true, 10);
+    let paced_at = paced_at.unwrap_or_else(|| {
+        panic!(
+            "never passed through: late {} ms, correction {} ppm, ended {:?}",
+            st.late_ms, st.correction_ppm, st.through_ended
+        )
+    });
+    assert!(st.through, "left passing through ({})", st.through_ended);
+    assert!(exact > 100, "{exact} blocks exactly the input");
+    assert_eq!(late, 0, "underruns after 2 s");
+    // Not paced: the calm's 3 s (in tests) of measuring first, so at least a second later.
+    let (calm_at, ..) = on_the_device_clock(false, true, false, 10);
+    if let Some(calm_at) = calm_at {
+        assert!(
+            paced_at + Duration::from_secs(1) <= calm_at,
+            "paced: through at {paced_at:?}; not paced: at {calm_at:?}"
+        );
+    }
+}
+
+/// Trusted (the source and the consumer paced by the site clock), the samples pass
+/// through at the second steady reading within a millisecond; passing through is proven
+/// as ever (a second fix within 5 minutes ends it), and after that end only the measured
+/// calm decides, at its doubled length. Not trusted, or at another rate, the calm as
+/// before.
+#[test]
+fn trusted_passing_through_starts_at_once_and_is_still_proven() {
+    let s = {
+        let t0 = Instant::now();
+        move |secs: u64| t0 + Duration::from_secs(secs)
+    };
+    let same_rate = || {
+        let mut r = Rate::new(48000, 48000, 2, 96, 0.003).unwrap();
+        r.allow_through(true);
+        r
+    };
+    // Not trusted: two steady readings are not the calm.
+    let (mut rate, mut w) = (same_rate(), Watch::new());
+    for n in 0..2 {
+        assert_eq!(w.watch(&mut rate, true, 0.0, 0.2, s(n), true, false), None);
+    }
+    assert!(!rate.is_through());
+    // Trusted: not on one reading, nor more than a millisecond off; then at once.
+    let (mut rate, mut w) = (same_rate(), Watch::new());
+    w.watch(&mut rate, true, 0.0, 1.5, s(0), true, true);
+    assert!(!rate.is_through(), "one reading");
+    w.watch(&mut rate, true, 0.0, 1.2, s(1), true, true);
+    assert!(!rate.is_through(), "over a millisecond off");
+    w.watch(&mut rate, true, 0.0, 0.4, s(2), true, true);
+    assert!(rate.is_through(), "steady and within a millisecond: through");
+    assert!(w.timed && w.calm.is_none() && w.fix.is_none());
+    // Proven as ever: the third fix the same way, each within 5 minutes of the last,
+    // ends it, for drift. One the other way (a source's sound wandering about its
+    // stamps) starts the count again.
+    let mut relevel: Relevel = None;
+    w.hold(&mut rate, 1.5, s(10), &mut relevel);
+    assert!(relevel.is_some() && rate.is_through(), "the first fix");
+    relevel = None;
+    w.hold(&mut rate, -1.5, s(20), &mut relevel);
+    assert!(relevel.is_some() && rate.is_through(), "one the other way");
+    relevel = None;
+    w.hold(&mut rate, -1.5, s(30), &mut relevel);
+    assert!(relevel.is_some() && rate.is_through(), "a second the same way");
+    relevel = None;
+    w.hold(&mut rate, 1.2, s(40), &mut relevel);
+    assert!(relevel.is_some() && rate.is_through(), "the other way again");
+    relevel = None;
+    w.hold(&mut rate, 1.2, s(100), &mut relevel);
+    assert!(relevel.is_some() && rate.is_through(), "a second that way");
+    relevel = None;
+    w.hold(&mut rate, 1.2, s(450), &mut relevel);
+    assert!(rate.is_through(), "over 5 minutes after the last: the first again");
+    relevel = None;
+    w.hold(&mut rate, 1.2, s(500), &mut relevel);
+    assert!(relevel.is_some() && rate.is_through());
+    relevel = None;
+    w.hold(&mut rate, 1.2, s(550), &mut relevel);
+    assert!(!rate.is_through(), "the third the same way");
+    assert_eq!(w.ended, "drift");
+    assert!(w.doubted);
+    // From then on the calm decides, at its doubled length, trusted or not.
+    let calm = w.calm_for.as_secs();
+    for n in 21..21 + calm {
+        assert_eq!(w.watch(&mut rate, true, 0.0, 0.25, s(n), true, true), None);
+        assert!(!rate.is_through(), "trusted again {} s after the drift", n - 20);
+    }
+    let drift = w.watch(&mut rate, true, 0.0, 0.25, s(21 + calm), true, true);
+    assert!(drift.is_some_and(|d| d.abs() < 1e-6), "{drift:?}");
+    assert!(rate.is_through(), "the calm measured: through");
+    // At another rate nothing passes through: the calm goes on measuring the drift.
+    let mut other = Rate::new(44100, 48000, 2, 96, 0.003).unwrap();
+    other.allow_through(true);
+    let mut w = Watch::new();
+    let mut measured = None;
+    for n in 0..=w.calm_for.as_secs() {
+        measured = w.watch(&mut other, true, 0.0, 0.25, s(n), true, true);
+    }
+    assert!(measured.is_some_and(|d| d.abs() < 1e-6), "{measured:?}");
+    assert!(!other.is_through());
+}
 /// A lower latency by site time (idn-routing.md §A.12): the surplus is
 /// cut within a second or two, not slewed off at 1000 ppm (60 ms to 2 took a minute),
 /// and the margin underruns added to the old latency is gone.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
 fn a_lower_latency_by_time_is_cut_at_once() {
+    // (A lane playing in real time: one such test at a time; bug run 2026-12.)
+    let _turn = REAL_TIME.lock_ok();
     let mixer = Mixer::new(48000, 2, "test");
     let lane = mixer.lane(&LaneConfig {
         latency_ms: 60,
@@ -349,6 +470,8 @@ fn a_lower_latency_by_time_is_cut_at_once() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
 fn two_lanes_by_time_play_the_same_sample() {
+    // (Lanes playing in real time: one such test at a time; bug run 2026-12.)
+    let _turn = REAL_TIME.lock_ok();
     // idn-clock.md §C.6 test 3: the same 2 ms blocks, site-timed, 0-3 ms late, into
     // two devices whose clocks run 200 ppm fast and 300 ppm slow. Played by time with
     // the same latency, they play the same source sample within 1 ms. The signal is
@@ -513,4 +636,326 @@ fn a_timed_start_fades_in_whole() {
             "a step in the start at {k} ms: {rise:?}"
         );
     }
+}
+
+/// Two desks on one machine and one site clock (lab round 2026-12): the sender's blocks
+/// of 128 frames and the consumer's pulls both start up to 4 ms late now and then (a
+/// thread's turn), catching up after. `by_due`: the blocks stamped, and the pulls
+/// counted, by the moment they were due ([`Mixer::fill_planar_at`]); else by the moment
+/// they happened, as before. The lane's stats at the end, and its jumps.
+fn late_threads(by_due: bool, secs: u64) -> LaneStats {
+    let _turn = REAL_TIME.lock_ok();
+    let map = Mapping {
+        mono_ns: 0,
+        site_ns: 0,
+        rate: 1.0,
+    };
+    let (mut shared, mut inner, cfg, stats) = rig(20);
+    shared.through = true;
+    inner.paced = true;
+    shared.site_paced.store(true, Ordering::Relaxed);
+    let start = Instant::now();
+    let m0 = crate::ptp::mono_ns();
+    let block_ns = 128u64 * 1_000_000_000 / 48_000;
+    let (mut pushed, mut pulled) = (0u64, 0u64);
+    let mut out = [0f32; 256];
+    // A late start: every 37th block of the sender 0 to 4 ms late, every 41st pull too
+    // (different each time), the blocks after it at once until caught up.
+    let late = |k: u64, every: u64| {
+        if k.is_multiple_of(every) {
+            Duration::from_micros((k / every * 7919 % 41) * 100)
+        } else {
+            Duration::ZERO
+        }
+    };
+    while start.elapsed() < Duration::from_secs(secs) {
+        let now = Instant::now();
+        let pull_due = start + Duration::from_nanos(pulled * block_ns);
+        if now >= pull_due + late(pulled, 41) {
+            let due = m0 + (pulled * block_ns) as i64;
+            shared.block.store(128, Ordering::Relaxed);
+            shared.fill(&mut out);
+            // (After `fill`, which counts the call's own moment.)
+            if by_due {
+                shared.cb_mono.store(due, Ordering::Relaxed);
+            }
+            pulled += 1;
+        }
+        let push_due = start + Duration::from_nanos(pushed * block_ns);
+        if now >= push_due + late(pushed, 37) {
+            let ch = vec![0.25f32; 128];
+            let stamp = if by_due {
+                m0 + (pushed * block_ns) as i64
+            } else {
+                crate::ptp::mono_ns()
+            };
+            push_inner(
+                &shared,
+                &mut inner,
+                &PushCfg::of(&cfg),
+                &stats,
+                48000,
+                &[ch.clone(), ch],
+                None,
+                Some((stamp as Ns, map)),
+            );
+            pushed += 1;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    stats.lock_ok().clone()
+}
+
+/// By the moments the blocks were due, late starts of either thread move nothing: the
+/// lane passes through and stays so, without a jump.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
+fn late_starts_of_the_threads_are_not_drift() {
+    let st = late_threads(true, 25);
+    assert!(
+        st.through,
+        "left passing through ({}): late {} ms, {} jumps, correction {} ppm",
+        st.through_ended, st.late_ms, st.jumps, st.correction_ppm
+    );
+    assert_eq!(st.through_ended, "", "passing through ended once");
+    assert_eq!(st.jumps, 0);
+}
+
+/// (For the record of what the lab saw: by the moments they happened.)
+#[test]
+#[ignore = "experiment"]
+fn late_starts_by_the_moment_they_happened() {
+    let st = late_threads(false, 25);
+    eprintln!(
+        "through {} ended {:?} late {} ms jumps {} correction {} ppm calm {} ppm",
+        st.through, st.through_ended, st.late_ms, st.jumps, st.correction_ppm, st.calm_drift_ppm
+    );
+}
+
+/// Passing through, the drift is still measured (lab round 2026-12: the state's figure
+/// stayed the one the lane was let through with): each calm time of readings gives the
+/// offset's slope, and a cut or a pad waiting to be made starts the stretch again.
+#[test]
+fn the_drift_is_measured_while_passing_through() {
+    let t0 = Instant::now();
+    let s = |secs: u64| t0 + Duration::from_secs(secs);
+    let mut w = Watch::new();
+    let mut got = None;
+    // The offset rising 0.02 ms a second: the sound coming 20 ppm slow.
+    for n in 0..10u64 {
+        got = w.through_drift(n as f64 * 0.02, s(n), false);
+        if got.is_some() {
+            break;
+        }
+    }
+    let d = got.expect("a figure within the calm time");
+    assert!((d + 20.0).abs() < 0.5, "{d}");
+    assert!(w.thru.is_none(), "the next stretch starts afresh");
+    // Set right in between: no figure from readings across the step.
+    assert!(w.through_drift(0.1, s(20), false).is_none());
+    assert!(w.through_drift(1.2, s(21), true).is_none());
+    assert!(w.thru.is_none());
+}
+
+/// A level that moves a little every second (a device's 10 ms blocks) doesn't keep the
+/// drift from being measured while passing through (lab round 2026-12: the stretch
+/// started again at every change and never ended); the changes are taken out of the line.
+#[test]
+fn the_drift_is_measured_through_small_changes_of_the_level() {
+    let t0 = Instant::now();
+    let s = |secs: u64| t0 + Duration::from_secs(secs);
+    let mut w = Watch::new();
+    w.level(40.0);
+    let mut got = None;
+    for n in 0..10u64 {
+        // The level 0.3 ms down on odd seconds: the offset is up by as much.
+        let down = if n % 2 == 1 { 0.3 } else { 0.0 };
+        w.level(40.0 - down);
+        got = w.through_drift(n as f64 * 0.02 + down, s(n), false);
+        if got.is_some() {
+            break;
+        }
+    }
+    let d = got.expect("a figure within the calm time");
+    assert!((d + 20.0).abs() < 0.5, "{d}");
+    // A big change starts the stretch again.
+    assert!(w.through_drift(0.0, s(20), false).is_none());
+    w.level(20.0);
+    assert!(w.thru.is_none());
+}
+
+/// The second a lane's level changed in by half a millisecond or more is marked: its
+/// mean offset is of both levels, and a lane passing through is not judged by it (lab
+/// round lab round 2026-12: the half the change didn't explain was a fix against the clocks, and
+/// the rest a second later another). The next second is judged, the change explaining
+/// its offset whole.
+#[test]
+fn the_second_the_level_changed_in_is_marked() {
+    let t0 = Instant::now();
+    let s = |secs: u64| t0 + Duration::from_secs(secs);
+    let mut w = Watch::new();
+    w.level(40.0);
+    assert!(!w.changed, "the first look");
+    w.level(43.6);
+    assert!(w.changed, "up 3.6 ms");
+    w.level(43.6);
+    assert!(!w.changed, "the second after");
+    w.level(43.4);
+    assert!(!w.changed, "a little: judged as ever");
+    // The second after: 3.4 ms early in all by the level's changes, as measured about. Set right, and
+    // no fix against the clocks.
+    let mut rate = Rate::new(48000, 48000, 2, 96, 0.003).unwrap();
+    rate.allow_through(true);
+    rate.set_through(true);
+    let mut relevel: Relevel = None;
+    w.hold(&mut rate, -3.7, s(3), &mut relevel);
+    assert!(relevel.is_some() && rate.is_through());
+    assert!(w.fix.is_none() && w.fixes == 0, "the level's own");
+}
+
+/// The level a lane holds brought down 1 ms every 5 s (an adapting target walking down
+/// from its start guess) is not drift (lab round 2026-12: it read as a steady −200 ppm;
+/// no lane passed through while it lasted, and one passing through was ended with "the
+/// clocks drifted" and never trusted again).
+#[test]
+fn a_target_walking_down_is_not_drift() {
+    let s = {
+        let t0 = Instant::now();
+        move |secs: u64| t0 + Duration::from_secs(secs)
+    };
+    let same_rate = || {
+        let mut r = Rate::new(48000, 48000, 2, 96, 0.003).unwrap();
+        r.allow_through(true);
+        r
+    };
+    // Passing through: each step leaves the lane a millisecond over; set right by a cut
+    // each time, for minutes, and still passing through, still trusted.
+    let (mut rate, mut w) = (same_rate(), Watch::new());
+    w.level(60.0);
+    w.watch(&mut rate, true, 0.0, 0.1, s(0), true, true);
+    w.watch(&mut rate, true, 0.0, 0.1, s(1), true, true);
+    assert!(rate.is_through());
+    let mut level = 60.0;
+    for n in 2..120u64 {
+        let stepped = n % 5 == 0;
+        if stepped {
+            level -= 1.0;
+        }
+        w.level(level);
+        let mut relevel: Relevel = None;
+        // (Set right at once each time: the offset is the step's, then none.)
+        w.hold(&mut rate, if stepped { 1.05 } else { 0.05 }, s(n), &mut relevel);
+        assert_eq!(relevel.is_some(), stepped, "second {n}");
+        assert!(rate.is_through(), "ended ({}) at second {n}", w.ended);
+    }
+    assert!(!w.doubted && w.fix.is_none());
+    // An offset the level doesn't explain is a fix as ever, and the third ends it.
+    let mut relevel: Relevel = None;
+    w.hold(&mut rate, 1.5, s(200), &mut relevel);
+    assert!(relevel.is_some() && w.fix.is_some() && rate.is_through());
+    relevel = None;
+    w.hold(&mut rate, 1.5, s(210), &mut relevel);
+    assert!(relevel.is_some() && rate.is_through());
+    relevel = None;
+    w.hold(&mut rate, 1.5, s(220), &mut relevel);
+    assert_eq!(w.ended, "drift");
+
+    // Filtering (not trusted): the lane follows the level down by resampling, −200 ppm,
+    // its offset steady about zero. The calm measures no drift, and it passes through.
+    let (mut rate, mut w) = (same_rate(), Watch::new());
+    let mut level = 60.0;
+    w.level(level);
+    let mut measured = None;
+    for n in 0..=w.calm_for.as_secs() * 10 {
+        // (A tenth of a second a reading here, so the 3 s calm of tests has its points.)
+        let at = s(0) + Duration::from_millis(n * 100);
+        if n % 50 == 0 && n > 0 {
+            level -= 1.0;
+        }
+        w.level(level);
+        // The offset: a millisecond up at each step, bled off at 200 ppm (0.02 ms a
+        // reading) until the next.
+        let since = (n % 50) as f64;
+        let off = if n >= 50 { 1.0 - since * 0.02 } else { 0.0 };
+        measured = w.watch(&mut rate, true, if n >= 50 { -200.0 } else { 0.0 }, off, at, true, false);
+        if measured.is_some() {
+            break;
+        }
+    }
+    let drift = measured.expect("the calm measured");
+    assert!(drift.abs() < 10.0, "{drift} ppm read as drift");
+}
+
+/// An adapting lane by time settling from a start guess of 60 ms (a tunnel's), 33 ms
+/// blocks up to 4 ms late (lab round 2026-12): the first settling went to a target a
+/// late block couldn't meet (no device block in it, nor what the resampler holds back),
+/// cut its 50 ms in two bites counted as jumps of the clock, underran within seconds
+/// and took the guess back with 50 ms of silence. Now one cut, the lane's own, to a
+/// target that holds.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
+fn a_first_settling_by_time_is_one_cut_and_holds() {
+    let _turn = REAL_TIME.lock_ok();
+    let map = Mapping {
+        mono_ns: 0,
+        site_ns: 0,
+        rate: 1.0,
+    };
+    let (shared, mut inner, mut cfg, stats) = rig(60);
+    cfg.adaptive = true;
+    cfg.min_ms = 2;
+    inner.auto_ms = 60.0;
+    let start = Instant::now();
+    let m0 = crate::ptp::mono_ns();
+    let block_ns = 1600u64 * 1_000_000_000 / 48_000;
+    let pull_ns = 128u64 * 1_000_000_000 / 48_000;
+    let (mut pushed, mut pulled) = (0u64, 0u64);
+    let mut out = [0f32; 256];
+    let (mut settled, mut under_then) = (None, 0);
+    while start.elapsed() < Duration::from_secs(8) {
+        let now = Instant::now();
+        if now >= start + Duration::from_nanos(pulled * pull_ns) {
+            shared.block.store(128, Ordering::Relaxed);
+            shared.fill(&mut out);
+            pulled += 1;
+        }
+        // (All of the lateness within a third of a second: the tests' window is 1 s.)
+        let late = Duration::from_micros(pushed * 7919 % 11 * 400);
+        if now >= start + Duration::from_nanos(pushed * block_ns) + late {
+            let ch = vec![0.25f32; 1600];
+            push_inner(
+                &shared,
+                &mut inner,
+                &PushCfg::of(&cfg),
+                &stats,
+                48000,
+                &[ch.clone(), ch],
+                None,
+                Some(((m0 + (pushed * block_ns) as i64) as Ns, map)),
+            );
+            pushed += 1;
+            if settled.is_none() && inner.auto_ms < 30.0 {
+                settled = Some((now, inner.auto_ms));
+                under_then = shared.underruns.load(Ordering::Relaxed);
+            }
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    let (at, _) = settled.expect("it settled");
+    assert!(at.duration_since(start) < Duration::from_secs(4));
+    let to = inner.auto_ms;
+    // The arrivals' 4 ms with a fifth more, a device block (2.7 ms), the resampler's
+    // chunk (2 ms) and its filter's delay (1.4 ms).
+    assert!((9.0..14.0).contains(&to), "settled at {to} ms");
+    let st = stats.lock_ok().clone();
+    assert!(st.by_time && st.adaptive);
+    assert_eq!(st.jumps, 0, "counted as a jump of {} ms", st.last_jump_ms);
+    assert_eq!(
+        shared.underruns.load(Ordering::Relaxed),
+        under_then,
+        "underruns after settling at {to} ms (target {} ms now)",
+        st.target_ms
+    );
+    assert!((45.0..56.0).contains(&st.dropped_ms), "cut {} ms", st.dropped_ms);
+    assert!(st.late_ms.abs() < 3.0, "{} ms late", st.late_ms);
 }

@@ -13,18 +13,36 @@ impl Desk {
     /// sample arrives or a setting changes (an idle desk took ~5% of a core). A channel's
     /// fade-in waits for its sound, as it does parked.
     pub fn process(&mut self, input: &[Vec<f32>], out: &mut [Vec<f32>]) {
+        self.process_fetched(input, out, None);
+    }
+
+    /// [`Desk::process`] with the last block's plugin results waited for already, with
+    /// the desk let go ([`Desk::plugin_ask`], code review): the same sound, sample for
+    /// sample. Results from another host or for another block (the plugins changed
+    /// meanwhile) aren't used: the block asks the host itself, as [`Desk::process`].
+    pub fn process_fetched(
+        &mut self,
+        input: &[Vec<f32>],
+        out: &mut [Vec<f32>],
+        fetched: Option<Fetched>,
+    ) {
         // A round-trip test (§M.28.2): its input listened to, its output after the block.
         let testing = self.round_trip_active();
         if testing {
             self.round_trip_listen(input);
         }
-        self.process_inner(input, out);
+        self.process_inner(input, out, fetched);
         if testing {
             self.round_trip_send(out);
         }
     }
 
-    fn process_inner(&mut self, input: &[Vec<f32>], out: &mut [Vec<f32>]) {
+    fn process_inner(
+        &mut self,
+        input: &[Vec<f32>],
+        out: &mut [Vec<f32>],
+        fetched: Option<Fetched>,
+    ) {
         let quiet_in = input.iter().all(|c| c.iter().all(|&v| v == 0.0));
         let settings = Arc::as_ptr(&self.settings) as usize;
         let still =
@@ -35,7 +53,7 @@ impl Desk {
             }
             return;
         }
-        self.process_block(input, out);
+        self.process_block(input, out, fetched);
         let quiet_out = out.iter().all(|o| o.iter().all(|&v| v == 0.0));
         if still && quiet_out {
             self.quiet_blocks = self.quiet_blocks.saturating_add(1);
@@ -47,7 +65,12 @@ impl Desk {
 
     // A channel's state is in parallel lists (settings, strips, signals, meters).
     #[allow(clippy::needless_range_loop)]
-    fn process_block(&mut self, input: &[Vec<f32>], out: &mut [Vec<f32>]) {
+    fn process_block(
+        &mut self,
+        input: &[Vec<f32>],
+        out: &mut [Vec<f32>],
+        fetched: Option<Fetched>,
+    ) {
         let secs = self.block as f32 / rate();
         // (A clone of the settings' Arc, so that the stages below can take `self`.)
         let settings = self.settings.clone();
@@ -63,14 +86,21 @@ impl Desk {
         // parked put silence on the headphones for good (deep bug run 2026-11-09).
         self.solo_heard = false;
         let ramp = self.ramp.max(1) as f32;
+        // (The short ramp, for the levels a change moved during a recall's fade.)
+        let quick = self.quick.max(1) as f32;
         // Last block's plugin results, if they came in time (else that block goes on dry,
         // counted late). At most one block is outstanding: if the last didn't come back,
         // this one isn't sent (the host is behind).
         let seq = self.seq;
         self.seq += 1;
         let plugins = self.plugins.clone().filter(|_| !self.chains.is_empty());
+        // (Waited for already with the desk let go, when they are this host's for that
+        // block: code review.)
         let results = match (&plugins, self.sent) {
-            (Some(p), true) => p.take(seq - 1, plugin_wait(self.block)),
+            (Some(p), true) => match fetched {
+                Some(f) if f.host == host_key(p) && f.seq == seq - 1 => f.results,
+                _ => p.take(seq - 1, plugin_wait(self.block)),
+            },
             _ => None,
         };
         let got = results.is_some();
@@ -104,6 +134,12 @@ impl Desk {
         let mut active = std::mem::take(&mut self.active_buf);
         active.clear();
         active.extend((0..n).map(|i| self.active(i)));
+        // The output patch, read with each new settings (`set_normalised`); here only if
+        // the outputs changed since (before the banks: what it taps keeps them running).
+        let key = self.settings_gen;
+        if self.patch.0 != key || self.patch.1.len() != self.outputs {
+            self.patch = (key, patch_of(s, self.outputs));
+        }
         // Banks of four at rest (§M.24): their channels skip their processing this block.
         self.rest_banks(input, &active);
         let mut run = std::mem::take(&mut self.run_buf);
@@ -111,14 +147,16 @@ impl Desk {
         run.extend((0..n).map(|i| active[i] && !self.resting[i]));
         // Noise suppression adds two frames (20 ms): while any channel runs it, the others'
         // input delay grows by as much, so every channel stays in line.
-        let any_denoise = (0..n).any(|i| active[i] && s.channels[lead(s, i)].denoise);
+        let any_denoise = (0..n).any(|i| active[i] && s.channels[s.lead_of(i)].denoise);
         self.channel_inputs(input, &active, &run, any_denoise);
         // Inserts before the processing (§M.28): those channels' processing runs on what
-        // their inserts give back, after them; the rest now.
-        let mut pre_ins = std::mem::take(&mut self.pre_ins_buf);
+        // their inserts give back, after them; the rest now. (Last block's choice kept:
+        // what the chains give back now went in as it chose.)
+        let was = std::mem::take(&mut self.pre_ins_buf);
+        let mut pre_ins = std::mem::take(&mut self.pre_ins_spare);
         pre_ins.clear();
         pre_ins.extend((0..n).map(|i| {
-            let l = lead(s, i);
+            let l = s.lead_of(i);
             run[i]
                 && s.channels[l].insert_point == InsertPoint::Pre
                 && self.chains.contains_key(&channel_chain(l))
@@ -136,7 +174,7 @@ impl Desk {
         // The channels' inserts: this block's signal out, the last's results in.
         for i in 0..n {
             let c = &s.channels[i];
-            if i % 2 == 1 && s.channels[i - 1].link {
+            if s.lead_of(i) != i {
                 continue;
             }
             let count = if c.link && i + 1 < n { 2 } else { 1 };
@@ -150,7 +188,7 @@ impl Desk {
             .max()
             .unwrap_or(0);
         for i in 0..n {
-            let l = lead(s, i);
+            let l = s.lead_of(i);
             if !chain_tier {
                 self.pre[i].copy_from_slice(&self.at[i]);
                 continue;
@@ -167,17 +205,28 @@ impl Desk {
             self.delay[i].run(&mut self.pre[i], (longest - latency.unwrap_or(0)) as usize);
         }
         // The inserts-first channels' processing, on what came back (their input, sent to
-        // the chain, stays in `at` for the next block's dry path).
-        if any_pre {
-            for i in (0..n).filter(|&i| pre_ins[i]) {
+        // the chain, stays in `at` for the next block's dry path). By the insert point the
+        // last block went in with: the block after a switch to before was processed already
+        // (it ran twice), and the one after a switch back wasn't (it went out without any;
+        // bug run 2026-12).
+        let mut after = std::mem::take(&mut self.post_ins_buf);
+        after.clear();
+        after.extend((0..n).map(|i| {
+            let went_pre = if was.len() == n { was[i] } else { pre_ins[i] };
+            chain_tier && run[i] && went_pre
+        }));
+        if after.iter().any(|&a| a) {
+            for i in (0..n).filter(|&i| after[i]) {
                 std::mem::swap(&mut self.at[i], &mut self.pre[i]);
             }
-            self.channel_dynamics(&run, &pre_ins, false);
-            for i in (0..n).filter(|&i| pre_ins[i]) {
+            self.channel_dynamics(&run, &after, false);
+            for i in (0..n).filter(|&i| after[i]) {
                 std::mem::swap(&mut self.at[i], &mut self.pre[i]);
             }
         }
+        self.post_ins_buf = after;
         self.pre_ins_buf = pre_ins;
+        self.pre_ins_spare = was;
         std::mem::swap(&mut self.at, &mut self.prev);
         Desk::automate(
             s,
@@ -188,9 +237,38 @@ impl Desk {
             &run,
             secs,
         );
-        self.channel_mix(&run, chain_tier, ramp);
+        // A group, aux bus or matrix mix nothing feeds is skipped (its sum is silence): what
+        // feeds them, before the channels are mixed. A send ramping out still feeds its bus
+        // (it went out without its processing; bug run 2026-12).
+        // (One pass over the channels for every bus: each bus looking over every channel
+        // and its gains was 32 × 32 scans a block, a fixed cost 1500 times a second at 32
+        // samples.)
+        let (mut group_fed, mut aux_fed, mut fx_fed) = ([false; GROUPS], [false; AUX], [false; FX]);
+        let mut stream_fed = false;
+        for i in 0..n {
+            let gains = &self.strips[i].gains;
+            if !(run[i] || !self.resting[i] && gains.iter().any(|g| *g != 0.0)) {
+                continue;
+            }
+            let c = &s.channels[s.lead_of(i)];
+            let ramping = |j: usize| (j..j + 2).any(|x| gains.get(x).is_some_and(|g| *g != 0.0));
+            for (k, (f, on)) in group_fed.iter_mut().zip(&c.groups).enumerate() {
+                *f |= *on || ramping(MONITOR + 2 * k);
+            }
+            for (k, (f, sd)) in aux_fed.iter_mut().zip(&c.sends).enumerate() {
+                *f |= sd.on || ramping(2 + 2 * k);
+            }
+            for (k, (f, sd)) in fx_fed.iter_mut().zip(&c.fx_sends).enumerate() {
+                *f |= sd.on || ramping(MONITOR + 2 * GROUPS + 2 * k);
+            }
+            stream_fed |= c.stream.on || ramping(MONITOR + 2 * GROUPS + 2 * FX);
+        }
+        self.channel_mix(&run, chain_tier, ramp, quick);
         if self.ramp > 1 {
             self.ramp -= 1;
+        }
+        if self.quick > 1 {
+            self.quick -= 1;
         }
         // Talkback: the talkback channel (after its processing, before its fader and
         // mute) to the chosen aux buses and the main bus, faded in and out over a block.
@@ -201,9 +279,10 @@ impl Desk {
         } else {
             0.0
         };
+        let talk_ramp = if self.talk_taken { quick } else { ramp };
         if let Some(src) = src.filter(|_| target > 0.0 || self.talk > 0.0) {
             // (Over the desk's ramp, as the faders.)
-            let step = (target - self.talk) / (self.block as f32 * ramp);
+            let step = (target - self.talk) / (self.block as f32 * talk_ramp);
             let dests = (0..AUX)
                 .filter(|&k| tb.aux.get(k).copied().unwrap_or(false))
                 .map(|k| 2 + 2 * k)
@@ -218,35 +297,14 @@ impl Desk {
                 }
             }
         }
-        self.talk = if ramp > 1.0 {
-            self.talk + (target - self.talk) / ramp
+        self.talk = if talk_ramp > 1.0 {
+            self.talk + (target - self.talk) / talk_ramp
         } else {
             target
         };
         // The groups: EQ, dynamics, their inserts, fader; then into the main bus. While
         // the groups have plugins, the channels' own main and aux sums wait for them.
         // A group, aux bus or matrix mix nothing feeds is skipped (its sum is silence).
-        // (One pass over the channels for every bus: each bus looking over every channel
-        // and its gains was 32 × 32 scans a block, a fixed cost 1500 times a second at 32
-        // samples.)
-        let (mut group_fed, mut aux_fed, mut fx_fed) = ([false; GROUPS], [false; AUX], [false; FX]);
-        let mut stream_fed = false;
-        for i in 0..n {
-            if !(run[i] || !self.resting[i] && self.strips[i].gains.iter().any(|g| *g != 0.0)) {
-                continue;
-            }
-            let c = &s.channels[lead(s, i)];
-            for (f, on) in group_fed.iter_mut().zip(&c.groups) {
-                *f |= *on;
-            }
-            for (f, sd) in aux_fed.iter_mut().zip(&c.sends) {
-                *f |= sd.on;
-            }
-            for (f, sd) in fx_fed.iter_mut().zip(&c.fx_sends) {
-                *f |= sd.on;
-            }
-            stream_fed |= c.stream.on;
-        }
         for (k, f) in aux_fed.iter_mut().enumerate() {
             *f |= self.talk > 0.0 && tb.aux.get(k).copied().unwrap_or(false);
         }
@@ -278,13 +336,7 @@ impl Desk {
                 &self.buses[fx_out(k)..fx_out(k) + 2],
             );
         }
-        let groups: [usize; GROUPS + FX] = std::array::from_fn(|i| {
-            if i < GROUPS {
-                1 + AUX + i
-            } else {
-                1 + AUX + GROUPS + MATRIX + (i - GROUPS)
-            }
-        });
+        let groups = stage_strips().0;
         let lag = run_stage(
             &mut self.group_stage,
             &groups,
@@ -311,7 +363,7 @@ impl Desk {
                     .map(|(k, (f, st))| (f, st, fx_out(k))),
             );
         for (g, st, o) in returns {
-            bus_fader(g, st, o, &mut self.buses, ramp);
+            bus_fader(g, st, o, &mut self.buses, ramp, quick);
             if g.to_main {
                 let (main, rest) = self.buses.split_at_mut(2);
                 for side in 0..2 {
@@ -340,8 +392,7 @@ impl Desk {
         }
         out_chains.add(&self.chains, STREAM_CHAIN, &self.buses[STREAM..STREAM + 2]);
         // (The stream bus in the main and aux stage: its chain, and its lag alike.)
-        let mains: [usize; AUX + 2] =
-            std::array::from_fn(|i| if i <= AUX { i } else { STREAM_STRIP });
+        let mains = stage_strips().1;
         let lag = run_stage(
             &mut self.bus_stage,
             &mains,
@@ -354,7 +405,7 @@ impl Desk {
         self.lag_groups
             .run(&mut self.buses[group_out(0)..group_out(GROUPS)], lag);
         self.lag_fx.run(&mut self.buses[fx_out(0)..fx_out(FX)], lag);
-        bus_fader(&s.main, &mut self.main, 0, &mut self.buses, ramp);
+        bus_fader(&s.main, &mut self.main, 0, &mut self.buses, ramp, quick);
         // Dim and mono, after the main fader, ramped as the fader is (F7-7).
         // (The dim's amount; talkback's own dim of the main while it is on, §M.28.)
         let (dim, mono) = (
@@ -367,6 +418,7 @@ impl Desk {
             if s.main.mono { 1.0 } else { 0.0 },
         );
         if dim != 1.0 || mono != 0.0 || self.main.dim != 1.0 || self.main.mono != 0.0 {
+            let ramp = if self.main.taken { quick } else { ramp };
             let (l, r) = self.buses.split_at_mut(1);
             let n = l[0].len().max(1) as f32;
             // (As `bus_fader`: over the blocks the desk's ramp has left.)
@@ -388,9 +440,16 @@ impl Desk {
             self.main.mono = if reached { mono } else { m };
         }
         for (k, b) in s.aux.iter().enumerate() {
-            bus_fader(b, &mut self.aux[k], 2 + 2 * k, &mut self.buses, ramp);
+            bus_fader(b, &mut self.aux[k], 2 + 2 * k, &mut self.buses, ramp, quick);
         }
-        bus_fader(&s.stream, &mut self.stream, STREAM, &mut self.buses, ramp);
+        bus_fader(
+            &s.stream,
+            &mut self.stream,
+            STREAM,
+            &mut self.buses,
+            ramp,
+            quick,
+        );
         // The matrix mixes: their sources at their levels, then EQ and dynamics.
         for (k, m) in s.matrix.iter().enumerate() {
             let o = matrix_out(k);
@@ -400,7 +459,10 @@ impl Desk {
             let (before, rest) = self.buses.split_at_mut(o);
             let (dst, after) = rest.split_at_mut(2);
             // Each source's level and on/off ramped as faders are (F7-7).
+            let ramp = if self.matrix[k].taken { quick } else { ramp };
             let gains = &mut self.matrix[k].src_gain;
+            // (A source ramping out still feeds it: bug run 2026-12.)
+            let fed = m.sources.iter().any(|f| f.on) || gains.iter().any(|g| *g != 0.0);
             for (j, from) in m.sources.iter().enumerate().take(MATRIX_SOURCES) {
                 let target = if from.on { db(from.level) } else { 0.0 };
                 let g0 = gains[j];
@@ -424,7 +486,7 @@ impl Desk {
                 }
                 gains[j] = if ramp > 1.0 { g0 + step * n } else { target };
             }
-            if m.sources.iter().any(|f| f.on) {
+            if fed {
                 bus_dynamics(m, &mut self.matrix[k], o, &mut self.buses);
             }
             out_chains.add(&self.chains, MATRIX_CHAIN + k as u32, &self.buses[o..o + 2]);
@@ -470,13 +532,7 @@ impl Desk {
             &self.buses[MONITOR..MONITOR + 2],
         );
         // The last stage's inserts; the other buses wait for them.
-        let last: [usize; MATRIX + 1] = std::array::from_fn(|i| {
-            if i < MATRIX {
-                1 + AUX + GROUPS + i
-            } else {
-                BUS_STRIPS - 1
-            }
-        });
+        let last = stage_strips().2;
         let lag = run_stage(
             &mut self.out_stage,
             &last,
@@ -494,7 +550,14 @@ impl Desk {
         self.lag_rest_stream
             .run(&mut self.buses[STREAM..STREAM + 2], lag);
         for (k, m) in s.matrix.iter().enumerate() {
-            bus_fader(m, &mut self.matrix[k], matrix_out(k), &mut self.buses, ramp);
+            bus_fader(
+                m,
+                &mut self.matrix[k],
+                matrix_out(k),
+                &mut self.buses,
+                ramp,
+                quick,
+            );
         }
         bus_fader(
             &s.monitor,
@@ -502,6 +565,7 @@ impl Desk {
             MONITOR,
             &mut self.buses,
             ramp,
+            quick,
         );
         for (j, b) in self.buses.iter().enumerate() {
             self.meters.outputs[j].take(b, secs);
@@ -543,18 +607,12 @@ impl Desk {
         } else {
             self.sent = false;
         }
-        self.outgoing = out_chains.buf;
-        // The output patch, read with each new settings (`set_normalised`); here only if
-        // the outputs changed since.
-        let key = self.settings_gen;
-        if self.patch.0 != key || self.patch.1.len() != self.outputs {
-            self.patch = (
-                key,
-                (0..self.outputs)
-                    .map(|o| Tap::parse(s.outputs.get(o).map_or("", String::as_str)))
-                    .collect(),
-            );
+        // The results' buffers back to the host they came from, to be filled again: not
+        // freed here, on the clock thread with the desk's lock held (bug run 2026-12).
+        if got && let Some(p) = &plugins {
+            p.recycle(results);
         }
+        self.outgoing = out_chains.buf;
         for (o, dst) in out.iter_mut().enumerate().take(self.outputs) {
             dst.resize(self.block, 0.0);
             let tap = self.patch.1[o];
@@ -609,7 +667,7 @@ impl Desk {
         let s = &self.settings;
         let n = s.channels.len();
         let secs = self.block as f32 / rate();
-        let ramp = self.ramp.max(1) as f32;
+        let (ramp, quick) = (self.ramp.max(1) as f32, self.quick.max(1) as f32);
         for i in 0..n {
             // At rest in its bank (§M.24): silence through, its strip as it was; muted, its
             // input still metered (cheaply: its source, trimmed).
@@ -624,7 +682,7 @@ impl Desk {
                 self.meters.channel_out[i] = Meter::default();
                 if self.rested_muted[i] {
                     let own = &s.channels[i];
-                    let trim = db(s.channels[lead(s, i)].trim);
+                    let trim = db(s.channels[s.lead_of(i)].trim);
                     let src = if self.on_b[i] {
                         own.input_b
                     } else {
@@ -663,11 +721,22 @@ impl Desk {
                 self.meters.channel_in[i] = Meter::default();
                 self.meters.channel_gr[i] = (0.0, 0.0, 0.0, 0.0);
                 self.on_b[i] = false;
-                self.strips[i].fade_in = channel_fade();
+                let st = &mut self.strips[i];
+                st.fade_in = channel_fade();
+                // Its delay lines start silent when it comes back, and what its suppressor
+                // still holds is waited out, as a strip waking afresh (they played the
+                // sound from when it was parked, at full level; bug run 2026-12). Nothing
+                // made or freed.
+                st.delay.restart();
+                st.nr_dry.restart();
+                if st.nr_on && st.denoise.is_some() {
+                    st.nr_gain = 0.0;
+                    st.nr_wait = denoise_wait();
+                }
                 continue;
             }
             // A linked pair's second channel uses the first's settings.
-            let c = &s.channels[lead(s, i)];
+            let c = &s.channels[s.lead_of(i)];
             let st = &mut self.strips[i];
             let x = &mut self.at[i];
             let own = &s.channels[i];
@@ -713,6 +782,7 @@ impl Desk {
                     *v *= trim;
                 }
             } else {
+                let ramp = if st.taken { quick } else { ramp };
                 let steps = (x.len() as f32 * ramp).max(ramp_samples() as f32);
                 let step = (trim - from) / steps;
                 let mut g = from;
@@ -731,15 +801,7 @@ impl Desk {
             // The suppression switched once the channel has faded out.
             if st.nr_on != c.denoise && st.nr_gain <= 0.0 {
                 st.nr_on = c.denoise;
-                st.nr_wait = if st.nr_on {
-                    // What the suppressor still holds from before (its whole delay at
-                    // this rate: bug run J2-1, at 44.1 and 96 kHz that is more than the
-                    // network's 30 ms) and a frame more.
-                    idn_dsp::denoise::latency(rate_hz())
-                        + idn_dsp::denoise::FRAME * rate_hz() as usize / 48_000
-                } else {
-                    0
-                };
+                st.nr_wait = if st.nr_on { denoise_wait() } else { 0 };
             }
             let line_up = if any_denoise && !st.nr_on {
                 // The suppression's delay at the desk's rate (§N.40: converted to and from
@@ -803,7 +865,7 @@ impl Desk {
         let n = s.channels.len();
         // Each channel's power this block (a pair's two sides together, on its first).
         let block_pow = |i: usize| -> f32 {
-            let l = lead(s, i);
+            let l = s.lead_of(i);
             let mut p: f32 = pre[i].iter().map(|v| v * v).sum::<f32>() / pre[i].len().max(1) as f32;
             if s.channels[l].link && l == i && i + 1 < n {
                 p = (p + pre[i + 1].iter().map(|v| v * v).sum::<f32>()
@@ -817,7 +879,7 @@ impl Desk {
         let mut gain = std::mem::take(&mut st.gain_scratch);
         gain.clear();
         gain.resize(n, 0.0);
-        for i in (0..n).filter(|&i| lead(s, i) == i) {
+        for i in (0..n).filter(|&i| s.lead_of(i) == i) {
             let p = if active[i] { block_pow(i) } else { 0.0 };
             st.share_pow[i] = a_share * st.share_pow[i] + (1.0 - a_share) * p;
             st.key_pow[i] = a_key * st.key_pow[i] + (1.0 - a_key) * p;
@@ -828,7 +890,7 @@ impl Desk {
             // (Walked twice, not collected: no allocation on the clock each block, deep
             // bug run 2026-11-09.)
             let members = || {
-                (0..n).filter(|&i| lead(s, i) == i).filter(|&i| {
+                (0..n).filter(|&i| s.lead_of(i) == i).filter(|&i| {
                     let c = &s.channels[i];
                     c.automix && active[i] && !c.mute && c.fader > -144.0
                 })
@@ -850,7 +912,7 @@ impl Desk {
             }
             let key = (0..n)
                 .filter(|&i| d.keys.get(i).copied().unwrap_or(false))
-                .map(|i| st.key_pow[lead(s, i)])
+                .map(|i| st.key_pow[s.lead_of(i)])
                 .fold(0.0f32, f32::max);
             let over = 10.0 * key.max(1e-12).log10() > d.threshold;
             if over {
@@ -870,13 +932,13 @@ impl Desk {
             } / 1000.0;
             st.duck_db[k] += (target - st.duck_db[k]) * (1.0 - (-secs / tau).exp());
             for i in (0..n).filter(|&i| d.targets.get(i).copied().unwrap_or(false)) {
-                let l = lead(s, i);
+                let l = s.lead_of(i);
                 // A channel two duckers hold: the deeper one.
                 gain[l] = gain[l].min(st.duck_db[k] + gain[l].max(0.0));
             }
         }
         // Audio follows video: up while its input is on air, down (or off) when not.
-        for i in (0..n).filter(|&i| lead(s, i) == i) {
+        for i in (0..n).filter(|&i| s.lead_of(i) == i) {
             let c = &s.channels[i];
             let want = match (on_air, s.afv.on && !c.follows.is_empty()) {
                 (Some(on), true) if !on.contains(&c.follows) => {
@@ -903,7 +965,7 @@ impl Desk {
         }
         for (i, (g, m)) in st.gain_db.iter_mut().zip(meter.iter_mut()).enumerate() {
             // A pair's second side as its first.
-            *g = gain[lead(s, i)].max(-144.0);
+            *g = gain[s.lead_of(i)].max(-144.0);
             *m = *g;
         }
         st.gain_scratch = gain;

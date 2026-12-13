@@ -32,10 +32,17 @@ impl PacketHeader {
         })
     }
 
+    /// The 7 header bytes: sequence (u16 LE), flags, stream id (u32 LE).
+    pub fn bytes(&self) -> [u8; HEADER] {
+        let mut b = [0u8; HEADER];
+        b[..2].copy_from_slice(&self.seq.to_le_bytes());
+        b[2] = self.flags;
+        b[3..].copy_from_slice(&self.id.to_le_bytes());
+        b
+    }
+
     pub fn write(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.seq.to_le_bytes());
-        out.push(self.flags);
-        out.extend_from_slice(&self.id.to_le_bytes());
+        out.extend_from_slice(&self.bytes());
     }
 }
 
@@ -76,64 +83,243 @@ pub fn packetize(msg: &[u8], id: u32, seq: &mut u16) -> Vec<Vec<u8>> {
 }
 
 /// [`packetize`] with data packets of at most `data_packet` bytes (header included):
-/// smaller for encrypted multicast, whose sealing adds bytes (§E.17.3).
+/// smaller for encrypted multicast, whose sealing adds bytes (§E.17.3). Each packet is a
+/// `Vec` of its own; the sender sends a message without copying it (`Packets`).
 pub fn packetize_sized(msg: &[u8], id: u32, seq: &mut u16, data_packet: usize) -> Vec<Vec<u8>> {
-    debug_assert_eq!(*seq as u64 % 16, 0);
-    let max_data = data_packet - HEADER;
-    let groups = msg.len().div_ceil(max_data * GROUP_DATA as usize).max(1);
-    let n = groups * GROUP_DATA as usize;
-    let mut out = Vec::with_capacity(groups * 16);
-    let mut pos = 0;
-    for g in 0..groups {
-        let mut group: Vec<Vec<u8>> = Vec::with_capacity(16);
-        for i in 0..GROUP_DATA as usize {
-            let k = g * GROUP_DATA as usize + i;
-            // Nearly equal sizes: the first `msg.len() % n` packets get one extra byte.
-            let len = msg.len() / n + usize::from(k < msg.len() % n);
-            let mut flags = 0;
-            if k == 0 {
-                flags |= FLAG_FIRST;
+    let mut packets = Packets::default();
+    packets.cut(msg, id, seq, data_packet);
+    packets.joined(msg)
+}
+
+/// One message cut into UDP packets as [`packetize`] cuts it, without copying the message
+/// (§6.3.3): a data packet goes out as its 7-byte header followed by its slice of the
+/// message (two pieces of one datagram), a parity packet from a buffer of its own. A
+/// sender session keeps one and reuses it from message to message, so a frame costs no
+/// allocation or copy per packet.
+#[derive(Default)]
+pub(crate) struct Packets {
+    /// Every packet of the last message cut, in send order.
+    list: Vec<Packet>,
+    /// The parity packets of the last message cut, back to back.
+    parity: Vec<u8>,
+}
+
+#[derive(Clone, Copy)]
+enum Packet {
+    /// The header, then `len` bytes of the message from `at`.
+    Data {
+        head: [u8; HEADER],
+        at: usize,
+        len: usize,
+    },
+    /// `len` bytes of `Packets::parity` from `at` (header, XOR body and length sum).
+    Parity { at: usize, len: usize },
+}
+
+impl Packets {
+    /// Cuts `msg` and sends its packets to `to` (see [`send_batch`](super::send_batch) for
+    /// the batching and the errors). `seq` is advanced past the packets, as by
+    /// [`packetize`].
+    pub(crate) fn send_message(
+        &mut self,
+        sock: &std::net::UdpSocket,
+        to: std::net::SocketAddr,
+        msg: &[u8],
+        id: u32,
+        seq: &mut u16,
+    ) -> std::io::Result<()> {
+        self.cut(msg, id, seq, NDI_DATA_PACKET);
+        self.send(sock, to, msg)
+    }
+
+    /// Cuts `msg` into a multiple of 15 data packets of at most `data_packet` bytes
+    /// (header included) and nearly equal size, each group of 15 followed by its parity
+    /// (§6.3.3). `seq` must start at a group boundary; it is advanced past the packets.
+    fn cut(&mut self, msg: &[u8], id: u32, seq: &mut u16, data_packet: usize) {
+        debug_assert_eq!(*seq as u64 % 16, 0);
+        self.list.clear();
+        self.parity.clear();
+        let max_data = data_packet - HEADER;
+        let groups = msg.len().div_ceil(max_data * GROUP_DATA as usize).max(1);
+        let n = groups * GROUP_DATA as usize;
+        let mut pos = 0;
+        for g in 0..groups {
+            let first = self.list.len();
+            let mut longest = 0usize;
+            let mut flags_xor = 0u8;
+            let mut sum = 0u32;
+            for i in 0..GROUP_DATA as usize {
+                let k = g * GROUP_DATA as usize + i;
+                // Nearly equal sizes: the first `msg.len() % n` packets get one extra byte.
+                let len = msg.len() / n + usize::from(k < msg.len() % n);
+                let mut flags = 0;
+                if k == 0 {
+                    flags |= FLAG_FIRST;
+                }
+                if k == n - 1 {
+                    flags |= FLAG_LAST;
+                }
+                let head = PacketHeader {
+                    seq: *seq,
+                    flags,
+                    id,
+                }
+                .bytes();
+                self.list.push(Packet::Data { head, at: pos, len });
+                pos += len;
+                *seq = seq.wrapping_add(1);
+                longest = longest.max(len);
+                flags_xor ^= flags;
+                sum += len as u32;
             }
-            if k == n - 1 {
-                flags |= FLAG_LAST;
-            }
-            let mut p = Vec::with_capacity(HEADER + len);
-            PacketHeader {
+            // Parity = own 7-byte header | XOR of the 15 whole data packets (headers
+            // included), each zero-padded to the longest, M bytes | u32 sum of data
+            // lengths (§6.3.3).
+            let at = self.parity.len();
+            let m = HEADER + longest;
+            let head = PacketHeader {
                 seq: *seq,
-                flags,
+                flags: flags_xor,
                 id,
             }
-            .write(&mut p);
-            p.extend_from_slice(&msg[pos..pos + len]);
-            pos += len;
+            .bytes();
+            self.parity.extend_from_slice(&head);
+            self.parity.resize(at + HEADER + m, 0);
+            let body = &mut self.parity[at + HEADER..];
+            for p in &self.list[first..] {
+                if let Packet::Data { head, at, len } = *p {
+                    xor_into(&mut body[..HEADER], &head);
+                    xor_into(&mut body[HEADER..HEADER + len], &msg[at..at + len]);
+                }
+            }
+            self.parity.extend_from_slice(&sum.to_le_bytes());
+            self.list.push(Packet::Parity {
+                at,
+                len: HEADER + m + 4,
+            });
             *seq = seq.wrapping_add(1);
-            group.push(p);
         }
-        // Parity = own 7-byte header | XOR of the 15 whole data packets (headers included),
-        // each zero-padded to the longest, M bytes | u32 sum of data lengths (§6.3.3).
-        let m = group.iter().map(Vec::len).max().unwrap();
-        let flags = group.iter().fold(0, |a, p| a ^ p[2]);
-        let mut parity = Vec::with_capacity(HEADER + m + 4);
-        PacketHeader {
-            seq: *seq,
-            flags,
-            id,
+        debug_assert_eq!(pos, msg.len());
+    }
+
+    /// One packet as the two pieces of its datagram: a data packet's header and its slice
+    /// of `msg`, or a whole parity packet and nothing.
+    fn pieces<'a>(&'a self, msg: &'a [u8], p: &'a Packet) -> [&'a [u8]; 2] {
+        match p {
+            Packet::Data { head, at, len } => [&head[..], &msg[*at..*at + *len]],
+            Packet::Parity { at, len } => [&self.parity[*at..*at + *len], &msg[..0]],
         }
-        .write(&mut parity);
-        parity.resize(HEADER + m, 0);
-        for p in &group {
-            for (x, b) in parity[HEADER..].iter_mut().zip(p) {
-                *x ^= b;
+    }
+
+    /// The packets as whole datagrams, each a `Vec` of its own.
+    fn joined(&self, msg: &[u8]) -> Vec<Vec<u8>> {
+        self.list
+            .iter()
+            .map(|p| self.pieces(msg, p).concat())
+            .collect()
+    }
+
+    /// Sends the packets of the last [`cut`](Self::cut), which was of this same `msg`.
+    /// On Linux in batches of up to 64 per system call (`sendmmsg`), each datagram from
+    /// its two pieces; elsewhere one by one. Errors as [`send_batch`](super::send_batch).
+    fn send(
+        &self,
+        sock: &std::net::UdpSocket,
+        to: std::net::SocketAddr,
+        msg: &[u8],
+    ) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let addr = socket2::SockAddr::from(to);
+            let mut first_err = None;
+            for chunk in self.list.chunks(64) {
+                // Two iovecs a packet, in packet order; not moved once the headers below
+                // point into it.
+                let mut iov: Vec<libc::iovec> = chunk
+                    .iter()
+                    .flat_map(|p| self.pieces(msg, p))
+                    .map(|s| libc::iovec {
+                        iov_base: s.as_ptr() as *mut libc::c_void,
+                        iov_len: s.len(),
+                    })
+                    .collect();
+                let mut msgs: Vec<libc::mmsghdr> = iov
+                    .chunks_exact_mut(2)
+                    .map(|v| {
+                        // SAFETY: a zeroed msghdr is valid; the fields set below point
+                        // into `addr` and `iov`, which outlive the call.
+                        let mut h: libc::mmsghdr = unsafe { std::mem::zeroed() };
+                        h.msg_hdr.msg_name = addr.as_ptr() as *mut libc::c_void;
+                        h.msg_hdr.msg_namelen = addr.len();
+                        h.msg_hdr.msg_iov = v.as_mut_ptr();
+                        h.msg_hdr.msg_iovlen = 2;
+                        h
+                    })
+                    .collect();
+                let mut done = 0;
+                while done < msgs.len() {
+                    // SAFETY: `msgs[done..]` are valid headers (see above); the pieces
+                    // they point to (`msg`, `self`) are borrowed for the whole call.
+                    let n = unsafe {
+                        libc::sendmmsg(
+                            sock.as_raw_fd(),
+                            msgs[done..].as_mut_ptr(),
+                            (msgs.len() - done) as libc::c_uint,
+                            0,
+                        )
+                    };
+                    if n < 0 {
+                        let e = std::io::Error::last_os_error();
+                        if e.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        // This packet is lost (FEC or the next frame covers it): go on.
+                        first_err.get_or_insert(e);
+                        done += 1;
+                    } else {
+                        done += n as usize;
+                    }
+                }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
             }
         }
-        let sum: u32 = group.iter().map(|p| (p.len() - HEADER) as u32).sum();
-        parity.extend_from_slice(&sum.to_le_bytes());
-        *seq = seq.wrapping_add(1);
-        out.extend(group);
-        out.push(parity);
+        #[cfg(not(target_os = "linux"))]
+        {
+            // No gathering send here: each data packet is put together in one reused
+            // buffer (no allocation per packet).
+            let mut one = Vec::with_capacity(MAX_PACKET);
+            let mut first_err = None;
+            for p in &self.list {
+                let [a, b] = self.pieces(msg, p);
+                let d: &[u8] = if b.is_empty() {
+                    a
+                } else {
+                    one.clear();
+                    one.extend_from_slice(a);
+                    one.extend_from_slice(b);
+                    &one
+                };
+                if let Err(e) = sock.send_to(d, to) {
+                    first_err.get_or_insert(e);
+                }
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        }
     }
-    debug_assert_eq!(pos, msg.len());
-    out
+}
+
+/// `dst[i] ^= src[i]` over the shorter of the two.
+fn xor_into(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d ^= s;
+    }
 }
 
 #[derive(Default)]
@@ -146,24 +332,23 @@ impl Group {
     /// Rebuilds the single missing data packet, if exactly one is missing and parity is
     /// present (§6.3.3).
     fn recover(&mut self) -> Option<usize> {
-        let missing: Vec<usize> = (0..GROUP_DATA as usize)
-            .filter(|&i| self.data[i].is_none())
-            .collect();
+        // Everything checked before anything is allocated or copied: while a packet is
+        // missing this runs for every datagram (bug run 2026-12).
         let parity = self.parity.as_ref()?;
+        let mut missing = (0..GROUP_DATA as usize).filter(|&i| self.data[i].is_none());
+        let (Some(slot), None) = (missing.next(), missing.next()) else {
+            return None;
+        };
         // Parity layout: header (7) | XOR body (M) | sum (4) (§6.3.3).
-        if missing.len() != 1 || parity.len() < 2 * HEADER + 4 {
+        if parity.len() < 2 * HEADER + 4 {
             return None;
         }
         let m = parity.len() - HEADER - 4;
         let sum = u32::from_le_bytes(parity[HEADER + m..].try_into().unwrap()) as u64;
-        let mut x = parity[HEADER..HEADER + m].to_vec();
         let mut others = 0u64;
         for p in self.data.iter().flatten() {
             if p.len() > m {
                 return None;
-            }
-            for (a, b) in x.iter_mut().zip(p) {
-                *a ^= b;
             }
             others += (p.len() - HEADER) as u64;
         }
@@ -171,9 +356,15 @@ impl Group {
         if HEADER + len > m {
             return None;
         }
-        x.truncate(HEADER + len);
-        self.data[missing[0]] = Some(x);
-        Some(missing[0])
+        // (Only the bytes kept: the XOR body's first HEADER + len.)
+        let mut x = parity[HEADER..2 * HEADER + len].to_vec();
+        for p in self.data.iter().flatten() {
+            for (a, b) in x.iter_mut().zip(p) {
+                *a ^= b;
+            }
+        }
+        self.data[slot] = Some(x);
+        Some(slot)
     }
 }
 
@@ -244,15 +435,7 @@ impl UdpReassembler {
         let Some(_) = self.next else {
             return seq as u64 + (1 << 16);
         };
-        let base = self.top[0];
-        let cand = (base & !0xffff) | seq as u64;
-        if cand + 0x8000 < base {
-            cand + 0x10000
-        } else if cand > base + 0x8000 && cand >= 0x10000 {
-            cand - 0x10000
-        } else {
-            cand
-        }
+        super::unwrap_seq(self.top[0], seq as u64, 1 << 16)
     }
 
     /// Feeds one datagram; complete frames are appended to `out`. Packets for other ids
@@ -466,6 +649,135 @@ mod tests {
         assert_eq!(idn_common::hex::hex(&mask), "4e4449ae2c20a9");
         assert!(is_probe(&probe(5), &[5]));
         assert!(!is_probe(&probe(5), &[6]));
+    }
+
+    /// The packetiser as it was before [`Packets`] (one `Vec` per packet, the message
+    /// copied into them): the reference the packets sent are compared with.
+    fn packetize_reference(msg: &[u8], id: u32, seq: &mut u16, data_packet: usize) -> Vec<Vec<u8>> {
+        let max_data = data_packet - HEADER;
+        let groups = msg.len().div_ceil(max_data * GROUP_DATA as usize).max(1);
+        let n = groups * GROUP_DATA as usize;
+        let mut out = Vec::with_capacity(groups * 16);
+        let mut pos = 0;
+        for g in 0..groups {
+            let mut group: Vec<Vec<u8>> = Vec::with_capacity(16);
+            for i in 0..GROUP_DATA as usize {
+                let k = g * GROUP_DATA as usize + i;
+                let len = msg.len() / n + usize::from(k < msg.len() % n);
+                let mut flags = 0;
+                if k == 0 {
+                    flags |= FLAG_FIRST;
+                }
+                if k == n - 1 {
+                    flags |= FLAG_LAST;
+                }
+                let mut p = Vec::with_capacity(HEADER + len);
+                PacketHeader {
+                    seq: *seq,
+                    flags,
+                    id,
+                }
+                .write(&mut p);
+                p.extend_from_slice(&msg[pos..pos + len]);
+                pos += len;
+                *seq = seq.wrapping_add(1);
+                group.push(p);
+            }
+            let m = group.iter().map(Vec::len).max().unwrap();
+            let flags = group.iter().fold(0, |a, p| a ^ p[2]);
+            let mut parity = Vec::with_capacity(HEADER + m + 4);
+            PacketHeader {
+                seq: *seq,
+                flags,
+                id,
+            }
+            .write(&mut parity);
+            parity.resize(HEADER + m, 0);
+            for p in &group {
+                for (x, b) in parity[HEADER..].iter_mut().zip(p) {
+                    *x ^= b;
+                }
+            }
+            let sum: u32 = group.iter().map(|p| (p.len() - HEADER) as u32).sum();
+            parity.extend_from_slice(&sum.to_le_bytes());
+            *seq = seq.wrapping_add(1);
+            out.extend(group);
+            out.push(parity);
+        }
+        assert_eq!(pos, msg.len());
+        out
+    }
+
+    /// A message of `n` bytes that differ (so a slice taken from the wrong place shows).
+    fn message(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i * 7 + i / 251) as u8).collect()
+    }
+
+    /// The packets cut without copying are byte for byte the reference's, for small,
+    /// uneven, group-sized and large messages, both packet sizes, and sequence numbers
+    /// that wrap; the same `Packets` reused from message to message.
+    #[test]
+    fn packets_are_byte_for_byte_the_reference() {
+        let max = (NDI_DATA_PACKET - HEADER) * GROUP_DATA as usize;
+        let sizes = [
+            0,
+            1,
+            14,
+            15,
+            16,
+            259,
+            5000,
+            max - 1,
+            max,
+            max + 1,
+            3 * max + 17,
+            1_078_000,
+        ];
+        let mut packets = Packets::default();
+        for data_packet in [NDI_DATA_PACKET, NDI_DATA_PACKET - 61] {
+            for start in [0u16, 32, u16::MAX - 47] {
+                let (mut a, mut b) = (start, start);
+                for &n in &sizes {
+                    let msg = message(n);
+                    let mut c = a;
+                    let want = packetize_reference(&msg, 0x0102_0304, &mut a, data_packet);
+                    packets.cut(&msg, 0x0102_0304, &mut b, data_packet);
+                    assert_eq!(packets.joined(&msg), want, "{n} bytes, {data_packet}");
+                    assert_eq!(a, b, "sequence after {n} bytes");
+                    assert_eq!(
+                        packetize_sized(&msg, 0x0102_0304, &mut c, data_packet),
+                        want
+                    );
+                    assert_eq!(c, a);
+                }
+            }
+        }
+    }
+
+    /// What reaches the socket (two pieces per data packet on Linux) is the reference's
+    /// datagrams, in order: 80 packets, more than one `sendmmsg` batch.
+    #[test]
+    fn packets_sent_are_the_reference_datagrams() {
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let _ = socket2::SockRef::from(&rx).set_recv_buffer_size(4 << 20);
+        rx.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let msg = message(4 * (NDI_DATA_PACKET - HEADER) * GROUP_DATA as usize + 1000);
+        let mut seq: u16 = 16;
+        let mut reference_seq = seq;
+        let want = packetize_reference(&msg, 7, &mut reference_seq, NDI_DATA_PACKET);
+        assert_eq!(want.len(), 80);
+        let mut packets = Packets::default();
+        packets
+            .send_message(&tx, rx.local_addr().unwrap(), &msg, 7, &mut seq)
+            .unwrap();
+        let mut buf = [0u8; MAX_PACKET];
+        for (i, w) in want.iter().enumerate() {
+            let n = rx.recv(&mut buf).unwrap();
+            assert_eq!(&buf[..n], &w[..], "packet {i}");
+        }
+        assert_eq!(seq, reference_seq);
     }
 
     #[test]

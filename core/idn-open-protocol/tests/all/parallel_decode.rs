@@ -55,17 +55,22 @@ fn pictures_arrive_in_order_and_all_of_them() {
     // Sending for 5 s, then the pictures still decoding taken in, until none has come for
     // 2 s (a loaded machine was still decoding at 6 s: they counted as lost).
     let mut last_got = Instant::now();
+    // Each switch made once, whenever the loop gets there: a pass longer than a 100 ms
+    // window on a loaded machine skipped it unnoticed (bug run 2026-12).
+    let (mut switched_off, mut switched_on) = (false, false);
     while start.elapsed() < Duration::from_secs(6)
         || (last_got.elapsed() < Duration::from_secs(2)
             && start.elapsed() < Duration::from_secs(15))
     {
         let t = start.elapsed();
         // Off for a while in the middle, to switch with pictures decoding on the side.
-        if t > Duration::from_millis(2500) && t < Duration::from_millis(2600) {
+        if !switched_off && t > Duration::from_millis(2500) {
             input.set_parallel_decode(false);
+            switched_off = true;
         }
-        if t > Duration::from_millis(3500) && t < Duration::from_millis(3600) {
+        if !switched_on && t > Duration::from_millis(3500) {
             input.set_parallel_decode(true);
+            switched_on = true;
         }
         if connected && Instant::now() >= next_send && t < Duration::from_secs(5) {
             let f = VideoFrame::rgba(w, h, frames[sent % frames.len()].clone(), AlphaMode::Opaque);
@@ -98,6 +103,7 @@ fn pictures_arrive_in_order_and_all_of_them() {
             }
         }
     }
+    assert!(switched_off && switched_on, "switched off and on again");
     let st = input.stats();
     println!("sent {sent}, got {got}");
     assert!(sent > 150, "sent {sent}");

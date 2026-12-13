@@ -118,9 +118,9 @@ enum P {
 
 fn plane(f: &Frame, p: P) -> &[u8] {
     match p {
-        P::Y => &f.y,
-        P::Cb => &f.cb,
-        P::Cr => &f.cr,
+        P::Y => f.y(),
+        P::Cb => f.cb(),
+        P::Cr => f.cr(),
     }
 }
 
@@ -159,25 +159,26 @@ fn each_row(out: &mut Frame, op: &RowOp<'_>, same: &SameRows<'_>) {
     } else {
         1
     };
+    // (Its own planes: copied first if it shares them, as a copy of a picture does.)
+    let [y, cb, cr] = out.planes_mut();
     crate::par::scope(|sc| {
-        for (p, data, pw, rows) in [
-            (P::Y, &mut out.y, w, h),
-            (P::Cb, &mut out.cb, cw, ch),
-            (P::Cr, &mut out.cr, cw, ch),
-        ] {
+        for (p, data, pw, rows) in [(P::Y, y, w, h), (P::Cb, cb, cw, ch), (P::Cr, cr, cw, ch)] {
             if pw == 0 || rows == 0 {
                 continue;
             }
             let per = rows.div_ceil(bands).max(1);
             for (i, band) in data.chunks_mut(per * pw).enumerate() {
                 sc.spawn(move || {
+                    // `pair`'s second row, made once a band (a row each before).
+                    let mut second = Vec::new();
                     for (r, line) in band.chunks_mut(pw).enumerate() {
                         let j = i * per + r;
                         if p == P::Y {
                             op(p, j, line);
                         } else {
                             let (k0, k1) = s.rows_of(j, h);
-                            pair(line, (k0, k1), same, &|k: usize, l: &mut [u8]| op(p, k, l));
+                            let run = |k: usize, l: &mut [u8]| op(p, k, l);
+                            pair(line, &mut second, (k0, k1), same, &run);
                         }
                     }
                 });
@@ -188,9 +189,10 @@ fn each_row(out: &mut Frame, op: &RowOp<'_>, same: &SameRows<'_>) {
 
 /// One chroma row made by `run` for picture rows `k0` and `k1` (the same row for 4:2:2),
 /// each from the row as it was, the two averaged rounded up; once when they are one row or
-/// `same` says they come out alike.
+/// `same` says they come out alike. `second`: room for the second row.
 fn pair(
     line: &mut [u8],
+    second: &mut Vec<u8>,
     (k0, k1): (usize, usize),
     same: &SameRows<'_>,
     run: &dyn Fn(usize, &mut [u8]),
@@ -198,10 +200,11 @@ fn pair(
     if k0 == k1 || same(k0, k1) {
         return run(k0, line);
     }
-    let mut second = line.to_vec();
+    second.clear();
+    second.extend_from_slice(line);
     run(k0, line);
-    run(k1, &mut second);
-    for (a, &b) in line.iter_mut().zip(&second) {
+    run(k1, second.as_mut_slice());
+    for (a, &b) in line.iter_mut().zip(second.iter()) {
         *a = mean_up(*a, b);
     }
 }
@@ -378,16 +381,7 @@ fn wipe(a: &Frame, b: &Frame, dir: Direction, soft: f32, t: f32) -> Frame {
     let mut out = a.clone();
     out.a = None;
     // The new picture's weight (0..=256) at a position s (0..1 along the wipe).
-    let weight = move |s: f32| -> u32 {
-        let m = if soft > 0.0 {
-            ((t * (1.0 + soft) - s) / soft).clamp(0.0, 1.0)
-        } else if s < t {
-            1.0
-        } else {
-            0.0
-        };
-        (m * 256.0).round() as u32
-    };
+    let weight = move |s: f32| wipe_weight(s, t, soft);
     // Chroma samples sit between two luma columns.
     let x_of = |p: P, i: usize| {
         let xscale = if p == P::Y { 1.0 } else { 2.0 };
@@ -636,12 +630,12 @@ mod tests {
         assert_eq!(zoom_rect(w, h, 1.0), (0, 0, w, h));
         let (x, y, zw, zh) = zoom_rect(w, h, 0.5);
         assert_eq!((x, y, zw, zh), (16, 9, 32, 18));
-        let at = |f: &Frame, px: usize, py: usize| f.y[py * w + px];
+        let at = |f: &Frame, px: usize, py: usize| f.y()[py * w + px];
         let mid = transition(&a, &b, Kind::Zoom, 0.5);
         assert_eq!(at(&mid, w / 2, h / 2), 200, "the preview in the middle");
         assert_eq!(at(&mid, 2, 2), 40, "the program at the edge");
         assert_eq!(at(&transition(&a, &b, Kind::Zoom, 0.05), 2, 2), 40);
-        assert_eq!(transition(&a, &b, Kind::Zoom, 1.0).y, b.y);
+        assert_eq!(transition(&a, &b, Kind::Zoom, 1.0).y(), b.y());
         assert_eq!(Kind::parse("zoom", 0.0), Some(Kind::Zoom));
         assert_eq!(Kind::Zoom.name(), "zoom");
     }
@@ -659,35 +653,35 @@ mod tests {
         assert_eq!(transition(&a, &b, Kind::Cut, 0.5), a);
         assert_eq!(transition(&a, &b, Kind::Cut, 1.0), b);
         let m = transition(&a, &b, Kind::Mix, 0.5);
-        assert!(m.y.iter().all(|&v| v == 130));
-        assert!(m.cb.iter().all(|&v| v == 130) && m.cr.iter().all(|&v| v == 120));
+        assert!(m.y().iter().all(|&v| v == 130));
+        assert!(m.cb().iter().all(|&v| v == 130) && m.cr().iter().all(|&v| v == 120));
     }
 
     #[test]
     fn a_wipe_from_the_left_covers_its_share() {
         let (a, b) = pair();
         let w = transition(&a, &b, Kind::Wipe(Direction::Left, 0.0), 0.25);
-        let row = &w.y[360 * 1280..361 * 1280];
+        let row = &w.y()[360 * 1280..361 * 1280];
         assert!(row[..318].iter().all(|&v| v == 200), "left quarter new");
         assert!(row[322..].iter().all(|&v| v == 60), "the rest old");
         // A soft edge ramps instead.
         let s = transition(&a, &b, Kind::Wipe(Direction::Left, 0.1), 0.5);
-        let r = &s.y[360 * 1280..361 * 1280];
+        let r = &s.y()[360 * 1280..361 * 1280];
         assert!(r[..400].iter().all(|&v| v == 200) && r[900..].iter().all(|&v| v == 60));
         assert!(r[600] > 60 && r[600] < 200, "{}", r[600]);
         // Circle: the centre first.
         let c = transition(&a, &b, Kind::Wipe(Direction::Circle, 0.0), 0.3);
-        assert_eq!(c.y[360 * 1280 + 640], 200);
-        assert_eq!(c.y[5 * 1280 + 5], 60);
+        assert_eq!(c.y()[360 * 1280 + 640], 200);
+        assert_eq!(c.y()[5 * 1280 + 5], 60);
     }
 
     #[test]
     fn a_fade_dips_through_black() {
         let (a, b) = pair();
         let q = transition(&a, &b, Kind::Fade, 0.25);
-        assert_eq!(q.y[0], 38); // half way from 60 to 16
-        assert_eq!(transition(&a, &b, Kind::Fade, 0.5).y[0], 16);
-        assert_eq!(transition(&a, &b, Kind::Fade, 0.75).y[0], 108); // half way 16 → 200
+        assert_eq!(q.y()[0], 38); // half way from 60 to 16
+        assert_eq!(transition(&a, &b, Kind::Fade, 0.5).y()[0], 16);
+        assert_eq!(transition(&a, &b, Kind::Fade, 0.75).y()[0], 108); // half way 16 → 200
         assert_eq!(transition(&a, &b, Kind::Fade, 1.0), b);
     }
 
@@ -700,14 +694,14 @@ mod tests {
         a[300 * 1280..301 * 1280].fill(128); // a line half covered
         lower.a = Some(a);
         key(&mut dst, &lower, 1.0);
-        assert_eq!(dst.y[100 * 1280 + 10], 60, "transparent leaves");
-        assert_eq!(dst.y[650 * 1280 + 10], 235, "opaque replaces");
-        assert_eq!(dst.y[300 * 1280 + 10], 148, "half blends");
-        assert_eq!(dst.cb[650 * 640 + 10], 128);
+        assert_eq!(dst.y()[100 * 1280 + 10], 60, "transparent leaves");
+        assert_eq!(dst.y()[650 * 1280 + 10], 235, "opaque replaces");
+        assert_eq!(dst.y()[300 * 1280 + 10], 148, "half blends");
+        assert_eq!(dst.cb()[650 * 640 + 10], 128);
         // An overlay half faded in.
         let (mut d2, _) = pair();
         key(&mut d2, &lower, 0.5);
-        assert_eq!(d2.y[650 * 1280 + 10], 148);
+        assert_eq!(d2.y()[650 * 1280 + 10], 148);
     }
 
     #[test]
@@ -715,11 +709,11 @@ mod tests {
         let (mut dst, b) = pair();
         let small = b.scaled((0.0, 0.0, 1.0, 1.0), 320, 180);
         pip(&mut dst, &small, 900, 40, 4, Ycc::WHITE, 1.0);
-        assert_eq!(dst.y[100 * 1280 + 1000], 200, "inside: the picture");
-        assert_eq!(dst.y[38 * 1280 + 1000], 235, "the border above it");
-        assert_eq!(dst.y[100 * 1280 + 898], 235, "and left of it");
-        assert_eq!(dst.y[400 * 1280 + 1000], 60, "below: the program");
-        assert_eq!(dst.y[100 * 1280 + 800], 60);
+        assert_eq!(dst.y()[100 * 1280 + 1000], 200, "inside: the picture");
+        assert_eq!(dst.y()[38 * 1280 + 1000], 235, "the border above it");
+        assert_eq!(dst.y()[100 * 1280 + 898], 235, "and left of it");
+        assert_eq!(dst.y()[400 * 1280 + 1000], 60, "below: the program");
+        assert_eq!(dst.y()[100 * 1280 + 800], 60);
     }
 
     #[test]
@@ -741,19 +735,20 @@ mod luma_tests {
         let a = Frame::solid(w, h, Ycc::BLACK);
         let b = Frame::solid(w, h, Ycc::WHITE);
         let mut ramp = Frame::solid(w, h, Ycc::BLACK);
+        let ry = ramp.y_mut();
         for r in 0..h {
             for x in 0..w {
-                ramp.y[r * w + x] = (16 + x * 219 / (w - 1)) as u8;
+                ry[r * w + x] = (16 + x * 219 / (w - 1)) as u8;
             }
         }
         let out = luma(&a, &b, &ramp, 0.0, false, 0.5);
-        assert_eq!(out.y[3 * w + 5], 235, "left: the new picture");
-        assert_eq!(out.y[3 * w + 60], 16, "right: still the old");
+        assert_eq!(out.y()[3 * w + 5], 235, "left: the new picture");
+        assert_eq!(out.y()[3 * w + 60], 16, "right: still the old");
         let inv = luma(&a, &b, &ramp, 0.0, true, 0.5);
-        assert_eq!(inv.y[3 * w + 5], 16, "inverted: the other way");
-        assert_eq!(inv.y[3 * w + 60], 235);
+        assert_eq!(inv.y()[3 * w + 5], 16, "inverted: the other way");
+        assert_eq!(inv.y()[3 * w + 60], 235);
         assert_eq!(
-            luma(&a, &b, &ramp, 0.1, false, 1.0).y[0],
+            luma(&a, &b, &ramp, 0.1, false, 1.0).y()[0],
             235,
             "done: the new picture"
         );
@@ -828,7 +823,7 @@ mod luma_tests {
         let mut src = varied(30, 15, 2, false);
         let scw = Frame::chroma_width(30);
         for r in (1..15).step_by(2) {
-            src.cr[r * scw..(r + 1) * scw]
+            src.cr_mut()[r * scw..(r + 1) * scw]
                 .iter_mut()
                 .for_each(|v| *v = v.wrapping_add(7));
         }

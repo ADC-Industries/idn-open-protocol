@@ -158,13 +158,14 @@ static GPU_BROKE: AtomicBool = AtomicBool::new(false);
 impl DirectStream {
     /// Reads the output `connector` (`None`: the only one, else the first) every
     /// `period`, as [`ScreenStream::start`] does: the newest picture to `sink`, or the
-    /// last again. `cursor`: the pointer drawn in.
+    /// last again (a new one with the moment the desktop captured it, a repeat with
+    /// `None`). `cursor`: the pointer drawn in.
     pub fn start(
         connector: Option<String>,
         period: Duration,
         cursor: bool,
         gpu: Option<ShareDevice>,
-        sink: impl FnMut(usize, usize, Shot) + Send + 'static,
+        sink: impl FnMut(usize, usize, Shot, Option<i64>) + Send + 'static,
     ) -> io::Result<DirectStream> {
         let stop = Arc::new(AtomicBool::new(false));
         let ended: Arc<Mutex<Option<String>>> = Arc::default();
@@ -276,6 +277,7 @@ impl Direct {
             stopped: false,
             frame: FrameState::Idle,
             transform: 0,
+            presented: None,
         };
         let outs: Vec<(u32, u32)> = globals.contents().with_list(|l| {
             l.iter()
@@ -631,6 +633,7 @@ impl Direct {
         f.capture();
         self.frame = Some(f);
         self.st.frame = FrameState::Waiting;
+        self.st.presented = None;
     }
 
     /// Waits for the desktop's events until `deadline` (or one came).
@@ -741,9 +744,11 @@ impl Direct {
         period: Duration,
         stop: &AtomicBool,
         count: &AtomicU64,
-        mut sink: impl FnMut(usize, usize, Shot),
+        mut sink: impl FnMut(usize, usize, Shot, Option<i64>),
     ) -> io::Result<()> {
         let mut last: Option<(usize, usize, Shot)> = None;
+        // When `last` was captured (monotonic ns), until it is handed on once.
+        let mut fresh: Option<i64> = None;
         let mut spare: Option<Arc<[u8]>> = None;
         let mut next = Instant::now();
         // GPU buffers the desktop failed to fill in a row: at 3, memory from then on.
@@ -762,12 +767,17 @@ impl Direct {
             }
             match std::mem::replace(&mut self.st.frame, FrameState::Idle) {
                 FrameState::Ready => {
+                    // Captured when the desktop says (its presentation time), else now:
+                    // before the picture is read and converted.
+                    let now = idn_open_protocol::ptp::mono_ns();
+                    let taken = captured(self.st.presented.take(), now);
                     gpu_fails = 0;
                     if let Some(f) = self.frame.take() {
                         f.destroy();
                     }
                     match self.take(&mut spare) {
                         Ok(p) => {
+                            fresh = Some(taken);
                             if let Some((_, _, Shot::Memory { data: old, .. })) = last.replace(p) {
                                 spare = Some(old);
                             }
@@ -845,7 +855,8 @@ impl Direct {
                     next = Instant::now() + period;
                 }
                 if let Some((w, h, shot)) = &last {
-                    sink(*w, *h, shot.clone());
+                    let taken = fresh.take().map(idn_open_protocol::api::timestamp_at);
+                    sink(*w, *h, shot.clone(), taken);
                     count.fetch_add(1, Ordering::Relaxed);
                 }
                 // The next picture asked for once this one is handed on.

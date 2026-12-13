@@ -247,7 +247,11 @@ impl Channel {
                 break;
             }
             let (used, port) = (conn.clone(), conn.port());
+            // (Under way: the connection isn't idle while the answer is awaited, however
+            // long the caller allows; bug run 2026-12.)
+            let busy = self.transfer(to, &used);
             let r = request_on(conn, &req, left);
+            drop(busy);
             if r.is_ok() {
                 self.touch(to, &used);
             }
@@ -338,6 +342,8 @@ impl Channel {
             for conn in std::mem::take(&mut conns) {
                 tried.push(conn.id());
                 let used = conn.clone();
+                // (Under way: the connection isn't idle.)
+                let busy = self.transfer(from, &used);
                 let r = crate::quic::runtime().block_on(fetch_into(
                     conn,
                     id,
@@ -346,6 +352,7 @@ impl Channel {
                     &mut *progress,
                     self.stall,
                 ));
+                drop(busy);
                 if r.is_ok() {
                     self.touch(from, &used);
                 }

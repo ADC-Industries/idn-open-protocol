@@ -62,8 +62,6 @@ pub struct EnrollmentConfig {
     /// The site passphrase: if set, the device joins without anyone approving it (and can
     /// still be revoked on its own). Also enables `secure/1` with devices outside the site.
     pub passphrase: Option<String>,
-    /// The authority's one-time admin code, to become an administrator.
-    pub admin_code: Option<String>,
 }
 
 /// A site audio transmitter as its authority lists it (§E.12.12).
@@ -86,8 +84,6 @@ pub struct DirEntry {
     pub name: String,
     /// `output`, `input` or `app`.
     pub kind: String,
-    /// It holds the administrator role.
-    pub admin: bool,
     /// Where its channel endpoint listens.
     pub address: SocketAddr,
     /// It also listens on TCP, with the same port number (§E.12.8).
@@ -102,7 +98,6 @@ impl DirEntry {
             fingerprint: e.attr("fp")?.to_owned(),
             name: e.attr("name").unwrap_or("").to_owned(),
             kind: e.attr("kind").unwrap_or("app").to_owned(),
-            admin: e.attr("admin") == Some("true"),
             address: SocketAddr::new(ip, port),
             tcp: matches!(e.attr("tcp"), Some("1" | "true")),
         })
@@ -265,7 +260,6 @@ type PairingAnswers = std::collections::BTreeMap<u64, Result<(String, u64, u64),
 ///     name: "BOOTH-PC (Presentation)".into(),
 ///     role: DeviceRole::App,
 ///     passphrase: Some("St Mark's AV team".into()), // joins by itself
-///     admin_code: None,
 /// })?;
 /// while let Some(state) = me.recv(Duration::from_secs(1)) {
 ///     if let TrustState::Pending { code } = &state {
@@ -312,15 +306,7 @@ pub struct Enrollment {
     /// site's options give way to the new site's whatever their version (bug run
     /// 2026-11-25: a previous site's higher version kept its options in force).
     options_ca: Mutex<String>,
-    /// The admin code given was refused: not sent again at the next connections (bug run
-    /// 2026-11-25: a mistyped code went out at each reconnect and used up the site's
-    /// tries).
-    admin_code_refused: AtomicBool,
     options_cv: Condvar,
-    /// Replies to this device's administration requests, in order.
-    /// Answers to remote-admin requests (numbered: `req`), and the next number.
-    admin_replies: (Mutex<VecDeque<crate::xml::Element>>, Condvar),
-    admin_next: std::sync::atomic::AtomicU64,
     /// Pairings relayed for clients (idn-node.md §N.42.3): the next ticket, and each
     /// ticket's answer once it came.
     key_answers: Mutex<(
@@ -359,6 +345,8 @@ pub struct Enrollment {
     /// The code the join on the wire carries (`None`: a join without one). Another typed
     /// while it waits: that join gives way to one with it.
     code_in_use: Mutex<Option<String>>,
+    /// The join under way answered a code challenge: the typed code was tried.
+    code_tried: AtomicBool,
     /// The site's join mode as its authority said at the last hello (`None`: not known
     /// yet, or an authority from before join modes).
     site_mode: Mutex<Option<super::JoinMode>>,
@@ -447,7 +435,11 @@ impl Drop for Enrollment {
 /// Sleeps `d` unless the enrollment goes away meanwhile.
 /// Sleeps `d` unless the enrollment goes away (false) or is kicked (returns early).
 fn pause(weak: &std::sync::Weak<Enrollment>, d: Duration) -> bool {
-    let end = Instant::now() + d;
+    // (A wait no clock can add is a year's.)
+    let now = Instant::now();
+    let end = now
+        .checked_add(d)
+        .unwrap_or(now + Duration::from_secs(365 * 24 * 3600));
     while Instant::now() < end {
         match weak.upgrade() {
             Some(e) if !e.stop.load(Ordering::Relaxed) => {
@@ -493,8 +485,8 @@ pub fn install_issued(
             "the certificate is not for this device",
         ));
     }
-    super::pki::write_private(&state_dir.join("ca.crt"), ca_der)?;
-    super::pki::write_private(&state_dir.join("device.crt"), cert_der)?;
+    idn_common::fsutil::write_private(&state_dir.join("ca.crt"), ca_der)?;
+    idn_common::fsutil::write_private(&state_dir.join("device.crt"), cert_der)?;
     Ok(())
 }
 

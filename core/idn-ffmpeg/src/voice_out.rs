@@ -18,7 +18,9 @@
 //! in and goes out with a short fade. The talkers are summed at unity and the sum goes
 //! through idn-voice-audio's soft [`Limiter`]: never above −1 dBFS, never hard-clipped.
 
-use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, Publisher, PublisherConfig};
+use idn_open_protocol::api::{
+    AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig,
+};
 use idn_voice_audio::{AudioFrame, Limiter, Talker, TalkerPolicy};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -404,13 +406,7 @@ fn serve(ws: &mut Socket, out: &Output, stop: &AtomicBool) -> io::Result<()> {
                 t.talker.mix_into(&mut [&mut l[..], &mut r[..]], 1.0);
             }
             limiter.run(&mut l, &mut r);
-            let _ = out.send_audio(
-                AudioBlock {
-                    sample_rate: 48_000,
-                    channels: vec![l, r],
-                },
-                None,
-            );
+            let _ = out.send_audio(AudioBlock::new(48_000, vec![l, r]), AudioOptions::default());
             // Talkers gone quiet for a while: forgotten (their decoders with them).
             talkers.retain(|_, t| t.last.elapsed() < FORGET || !t.talker.idle());
         }

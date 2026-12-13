@@ -8,6 +8,8 @@
 //!   `gone` (no longer listed on the network for 10 s), `renamed` (listed again under
 //!   another name at the same address), `format_mismatch` (its size or frame rate isn't
 //!   the program's).
+//! - Delays: `delay_short` (an input's picture delay cut short by the most held, §S.28:
+//!   `by` `pictures` or `memory`, the hold asked for and reached), the same with `over`.
 //! - PTZ: `camera_unreachable`, and the same with `over` once it answers.
 //! - Sound: `desk_link_lost` (a desk whose feed is taken stopped answering), `desk_link`
 //!   (back).
@@ -37,8 +39,6 @@ pub type Ev = (&'static str, &'static str, String, Value);
 pub fn stream_reason(error: &str) -> Option<&'static str> {
     let e = error.to_ascii_lowercase();
     const AUTH: &[&str] = &[
-        "401",
-        "403",
         "unauthorized",
         "unauthorised",
         "forbidden",
@@ -56,7 +56,16 @@ pub fn stream_reason(error: &str) -> Option<&'static str> {
         "wrong passphrase",
         "expired",
     ];
-    AUTH.iter().any(|k| e.contains(k)).then_some("auth_expired")
+    // The HTTP codes only as numbers of their own: not inside a port, a size or a file's
+    // name (Sunday_1403.mp4 was typed a refused key; bug run 2026-12).
+    let word = |b: Option<char>| b.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let code = |c: &str| {
+        e.match_indices(c).any(|(i, _)| {
+            !word(e[..i].chars().next_back()) && !word(e[i + c.len()..].chars().next())
+        })
+    };
+    (AUTH.iter().any(|k| e.contains(k)) || ["401", "403"].into_iter().any(code))
+        .then_some("auth_expired")
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -113,6 +122,28 @@ fn format_mismatch(i: &Value, st: &Value) -> Option<Value> {
     })
 }
 
+/// An input whose picture delay is cut short by the most held (§S.28): its text, and its
+/// fields (the hold asked for and reached, ms; what cuts it; its held memory and the most).
+fn delay_short(i: &Value) -> (String, Value) {
+    let d = &i["delay"];
+    let name = label(i);
+    let by = d["cut_short"].as_str().unwrap_or("");
+    let text = format!(
+        "{name}: its picture delay is cut short, {} ms of {} ms (the most an input may hold: {})",
+        d["reached_ms"].as_u64().unwrap_or(0),
+        d["hold_ms"].as_u64().unwrap_or(0),
+        match by {
+            "pictures" => "300 pictures".to_owned(),
+            _ => format!("{} MiB", d["held_mb_most"].as_f64().unwrap_or(0.0)),
+        }
+    );
+    let f = json!({"input": i["id"], "label": name, "by": by,
+                   "hold_ms": d["hold_ms"], "reached_ms": d["reached_ms"],
+                   "held": d["held"], "held_mb": d["held_mb"],
+                   "held_mb_most": d["held_mb_most"]});
+    (text, f)
+}
+
 /// The events from one state to the next (inputs, cameras, the desks' feeds).
 pub fn transitions(before: &Value, now: &Value) -> Vec<Ev> {
     let mut out: Vec<Ev> = Vec::new();
@@ -123,7 +154,7 @@ pub fn transitions(before: &Value, now: &Value) -> Vec<Ev> {
         let lost_now = i["lost"].as_str();
         let lost_before = was.and_then(|w| w["lost"].as_str());
         if let (Some(why), None) = (lost_now, lost_before) {
-            let cause = idn_open_protocol::web::problems::loss_cause(why);
+            let cause = idn_web::problems::loss_cause(why);
             out.push((
                 "lost",
                 "warning",
@@ -179,6 +210,41 @@ pub fn transitions(before: &Value, now: &Value) -> Vec<Ev> {
                     f["program"]["fps"].as_f64().unwrap_or(0.0)
                 ),
                 f,
+            ));
+        }
+    }
+    // Inputs' picture delays cut short by the most held (§S.28), both ways.
+    let shorts = |st: &Value| -> BTreeMap<u64, Value> {
+        st["inputs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|i| i["delay"]["cut_short"].is_string())
+            .filter_map(|i| Some((i["id"].as_u64()?, i.clone())))
+            .collect()
+    };
+    let (sb, sn) = (shorts(before), shorts(now));
+    for (id, i) in &sn {
+        if !sb.contains_key(id) {
+            let (text, f) = delay_short(i);
+            out.push(("delay_short", "warning", text, f));
+        }
+    }
+    // (Not for an input removed meanwhile.)
+    let still: BTreeSet<u64> = now["inputs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i["id"].as_u64())
+        .collect();
+    for (id, i) in &sb {
+        if !sn.contains_key(id) && still.contains(id) {
+            let name = label(i);
+            out.push((
+                "delay_short",
+                "ok",
+                format!("{name}: its picture delay is held in full again"),
+                json!({"input": id, "label": name, "over": true}),
             ));
         }
     }
@@ -250,7 +316,7 @@ pub fn transitions(before: &Value, now: &Value) -> Vec<Ev> {
 /// What is wrong now in a state (the inputs, cameras and feeds; the service adds the
 /// streams', the engine's load and the sources gone).
 pub fn problems(st: &Value) -> Vec<Value> {
-    use idn_open_protocol::web::problems::problem;
+    use idn_web::problems::problem;
     let mut out = Vec::new();
     for (id, i) in network_inputs(st) {
         let name = label(i);
@@ -260,7 +326,7 @@ pub fn problems(st: &Value) -> Vec<Value> {
                 "warning",
                 &format!("{name} lost: {why}"),
                 json!({"input": id, "reason": why,
-                       "cause": idn_open_protocol::web::problems::loss_cause(why),
+                       "cause": idn_web::problems::loss_cause(why),
                        "attempts": i["attempts"]}),
             ));
         }
@@ -276,6 +342,10 @@ pub fn problems(st: &Value) -> Vec<Value> {
         }
     }
     for i in st["inputs"].as_array().into_iter().flatten() {
+        if i["delay"]["cut_short"].is_string() {
+            let (text, f) = delay_short(i);
+            out.push(problem("delay_short", "warning", &text, f));
+        }
         if let Some(e) = camera_error(i) {
             out.push(problem(
                 "camera_unreachable",
@@ -325,7 +395,7 @@ impl Watcher {
         listed: Option<&[(String, String)]>,
         now: Instant,
     ) -> Vec<Ev> {
-        use idn_open_protocol::web::problems::problem;
+        use idn_web::problems::problem;
         let mut out = Vec::new();
         let Some(listed) = listed.filter(|l| !l.is_empty()) else {
             return out;
@@ -537,8 +607,43 @@ mod tests {
         let e = transitions(&silent(true), &silent(false));
         assert_eq!(names(&e), ["camera_unreachable"]);
         assert!(e[0].2.contains("no reply"));
-        assert_eq!(names(&transitions(&silent(false), &silent(true))), ["camera_unreachable"]);
+        assert_eq!(
+            names(&transitions(&silent(false), &silent(true))),
+            ["camera_unreachable"]
+        );
         assert!(problems(&silent(true)).is_empty());
+    }
+
+    /// An input's picture delay cut short by the most held: a problem while it lasts, an
+    /// event as it starts and as it ends (not again in between), with the hold asked for
+    /// and reached.
+    #[test]
+    fn a_delay_cut_short_is_a_problem() {
+        let st = |cut: Option<&str>, reached: u64| {
+            json!({"inputs": [{"id": 4, "label": "Wide", "source": {"colour": "#000000"},
+                "delay": {"picture_ms": 2000, "sound_ms": 0, "held": 75, "held_mb": 2040.0,
+                          "held_mb_most": 2048.0, "hold_ms": 2000, "reached_ms": reached,
+                          "cut_short": cut}}], "feeds": []})
+        };
+        let (full, short) = (st(None, 2000), st(Some("memory"), 1250));
+        let e = transitions(&full, &short);
+        assert_eq!(names(&e), ["delay_short"]);
+        assert_eq!((e[0].1, e[0].3["by"].as_str()), ("warning", Some("memory")));
+        let f = &e[0].3;
+        assert_eq!(
+            (f["reached_ms"].as_u64(), f["hold_ms"].as_u64()),
+            (Some(1250), Some(2000))
+        );
+        assert!(e[0].2.contains("1250 ms of 2000 ms"), "{}", e[0].2);
+        assert!(transitions(&short, &st(Some("memory"), 1240)).is_empty());
+        let p = problems(&short);
+        assert_eq!((p.len(), p[0]["problem"].as_str()), (1, Some("delay_short")));
+        assert!(problems(&full).is_empty());
+        let e = transitions(&short, &full);
+        assert_eq!((names(&e), e[0].1), (vec!["delay_short"], "ok"));
+        assert_eq!(e[0].3["over"], true);
+        // Removed while cut short: nothing said of it.
+        assert!(transitions(&short, &json!({"inputs": [], "feeds": []})).is_empty());
     }
 
     /// A stream refused by its platform is `auth_expired`; other errors aren't.
@@ -558,6 +663,10 @@ mod tests {
         );
         assert_eq!(stream_reason("Connection timed out"), None);
         assert_eq!(stream_reason("Broken pipe"), None);
+        // The codes only as numbers of their own (bug run 2026-12).
+        assert_eq!(stream_reason("HTTP/1.1 401"), Some("auth_expired"));
+        assert_eq!(stream_reason("Permission denied: /rec/Sunday_1403.mp4"), None);
+        assert_eq!(stream_reason("rtmp://host:14031/live: Connection refused"), None);
     }
 
     /// Late frames growing make the switcher overloaded, an encoder skipping too; ten

@@ -17,15 +17,6 @@ pub(super) fn retune(f: &mut [Filter; EQ_BANDS], bands: &[Band; EQ_BANDS]) {
     }
 }
 
-/// The channel whose settings channel `i` uses: a linked pair's first.
-pub(super) fn lead(s: &Settings, i: usize) -> usize {
-    if i % 2 == 1 && s.channels[i - 1].link {
-        i - 1
-    } else {
-        i
-    }
-}
-
 /// A shelf or peak: a band with a gain (0 dB passes the sound unchanged).
 pub(super) fn has_gain(s: Shape) -> bool {
     matches!(
@@ -168,8 +159,17 @@ pub(super) fn bus_dynamics(bus: &Bus, st: &mut BusState, l: usize, buses: &mut [
 }
 
 /// A bus's mute and fader on its two channels, ramped straight to the target over the
-/// blocks the desk's ramp has left (`ramp`: about 2 ms for a change, 0.2 s for a snapshot).
-pub(super) fn bus_fader(bus: &Bus, st: &mut BusState, l: usize, buses: &mut [Vec<f32>], ramp: f32) {
+/// blocks the desk's ramp has left (`ramp`: about 2 ms for a change, 0.2 s for a snapshot;
+/// `quick`, the short one, for a bus a change moved during a recall's fade).
+pub(super) fn bus_fader(
+    bus: &Bus,
+    st: &mut BusState,
+    l: usize,
+    buses: &mut [Vec<f32>],
+    ramp: f32,
+    quick: f32,
+) {
+    let ramp = if st.taken { quick } else { ramp };
     let target = if bus.mute { 0.0 } else { db(bus.fader) };
     let (left, right) = buses.split_at_mut(l + 1);
     let block = left[l].len();
@@ -204,6 +204,66 @@ pub(super) fn ramp_samples() -> usize {
     (super::rate_hz() / 500) as usize
 }
 
+/// The bus strips of the three bus stages (§M.11), in their order: the groups and FX
+/// returns; the main, aux and stream buses; the matrix mixes and the headphones.
+pub(super) fn stage_strips() -> ([usize; GROUPS + FX], [usize; AUX + 2], [usize; MATRIX + 1]) {
+    let groups = std::array::from_fn(|i| {
+        if i < GROUPS {
+            1 + AUX + i
+        } else {
+            1 + AUX + GROUPS + MATRIX + (i - GROUPS)
+        }
+    });
+    let mains = std::array::from_fn(|i| if i <= AUX { i } else { STREAM_STRIP });
+    let last = std::array::from_fn(|i| {
+        if i < MATRIX {
+            1 + AUX + GROUPS + i
+        } else {
+            BUS_STRIPS - 1
+        }
+    });
+    (groups, mains, last)
+}
+
+/// The longest chain among a stage's `strips`, if any has one.
+pub(super) fn stage_longest(strips: &[usize], chains: &BTreeMap<u32, u32>) -> Option<u32> {
+    strips
+        .iter()
+        .filter_map(|&k| chains.get(&bus_strip(k).0))
+        .max()
+        .copied()
+}
+
+/// A stage's buffers and delay lines for `strips` strips of `block` samples, and room in
+/// them for its line-up of up to `most` samples, as [`run_stage`] takes them: made where
+/// the chains are set, not on the clock thread (code review). Nothing kept is changed.
+pub(super) fn stage_room(stage: &mut Stage, strips: usize, block: usize, most: usize) {
+    let slots = 2 * strips;
+    if stage.prev.len() != slots || stage.prev.first().is_some_and(|p| p.len() != block) {
+        stage.prev = vec![vec![0.0; block]; slots];
+    }
+    if stage.dry.len() != slots {
+        stage.dry.resize(slots, Delay::default());
+        stage.delay.resize(slots, Delay::default());
+    }
+    for d in stage.dry.iter_mut().chain(&mut stage.delay) {
+        d.reserve(most);
+    }
+}
+
+/// A stage none of whose buses has plugins now (it isn't run): its last block silenced
+/// and its delay lines set to start afresh, so that when plugins come back its first
+/// blocks are silence, not the sound from when it last ran (bug run 2026-12). Nothing
+/// made or freed.
+pub(super) fn stage_rest(stage: &mut Stage) {
+    for p in &mut stage.prev {
+        p.fill(0.0);
+    }
+    for d in stage.dry.iter_mut().chain(&mut stage.delay) {
+        d.restart();
+    }
+}
+
 /// One bus stage (§M.11) on `strips` (bus strip numbers): each one's chain result in place
 /// of its signal, or its signal delayed to line up. Gives the stage's latency in samples
 /// (0 while none of its buses has plugins: nothing is delayed).
@@ -216,12 +276,7 @@ pub(super) fn run_stage<'r>(
     buses: &mut [Vec<f32>],
     bus_late: &mut [u64],
 ) -> usize {
-    let longest = strips
-        .iter()
-        .filter_map(|&k| chains.get(&bus_strip(k).0))
-        .max()
-        .copied();
-    let Some(longest) = longest else {
+    let Some(longest) = stage_longest(strips, chains) else {
         return 0;
     };
     let slots = 2 * strips.len();

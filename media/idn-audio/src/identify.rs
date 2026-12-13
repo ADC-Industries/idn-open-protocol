@@ -285,6 +285,7 @@ impl Led {
                 .unwrap_or_else(|| "1".into());
             let path = self.dir.join("brightness");
             let mut lit = false;
+            let mut failed = false;
             while self
                 .blink
                 .lock_ok()
@@ -300,6 +301,7 @@ impl Led {
                     }
                     if let Err(e) = std::fs::write(&path, if lit { on.as_str() } else { "0" }) {
                         println!("--identify-led: {}: {e}", path.display());
+                        failed = true;
                         break;
                     }
                 }
@@ -308,7 +310,9 @@ impl Led {
             self.restore();
             let mut b = self.blink.lock_ok();
             // A request just as it ended: blinks on (a stop clears `until`, so not then).
-            if b.until.is_some_and(|u| Instant::now() < u) {
+            // Not after a failed write: it would fail again at once, round and round (bug
+            // run 2026-12: no root, or no such LED).
+            if !failed && b.until.is_some_and(|u| Instant::now() < u) {
                 continue;
             }
             *b = Blink::default();
@@ -485,6 +489,32 @@ mod tests {
             let _ = std::fs::remove_file(p);
         }
         assert_eq!(lock_file_name("ACT"), "idn-identify-led-ACT.lock");
+    }
+
+    /// An LED that can't be written (no root, no such LED): the blink ends at the first
+    /// failed write, not tried again and again until the request's time is up.
+    #[test]
+    fn an_led_that_cant_be_written_stops_the_blink() {
+        let name = format!("idn-test-nowrite-{}", std::process::id());
+        let led = Led {
+            name: name.clone(),
+            dir: std::env::temp_dir().join(format!("{name}-missing")),
+            half: Duration::from_millis(50),
+            blink: Mutex::default(),
+            saved: Mutex::default(),
+        };
+        *led.blink.lock_ok() = Blink {
+            until: Some(Instant::now() + Duration::from_secs(3)),
+            running: true,
+        };
+        let t0 = Instant::now();
+        led.run();
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        let b = led.blink.lock_ok();
+        assert!(b.until.is_none() && !b.running);
+        if let Some(p) = lock_path(&name) {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     #[test]

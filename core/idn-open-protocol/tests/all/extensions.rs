@@ -88,7 +88,10 @@ fn stats_flow_both_ways_between_idn_peers() {
     // Who listens, and as what (§A.16).
     let l = out.listeners();
     assert_eq!(l.len(), 1, "{l:?}");
-    assert_eq!((l[0].kind.as_str(), l[0].transport.as_str()), ("sound_card", "link"));
+    assert_eq!(
+        (l[0].kind.as_str(), l[0].transport.as_str()),
+        ("sound_card", "link")
+    );
     stop.store(true, Ordering::Relaxed);
     f.join().unwrap();
 }
@@ -122,9 +125,8 @@ fn identify_reaches_the_other_side_both_ways() {
         ..InputConfig::new(&format!("127.0.0.1:{port}"))
     })
     .unwrap();
-    let ready = || {
-        out.receivers() == 1 && input.stats().extensions.iter().any(|e| e == "identify/1")
-    };
+    let ready =
+        || out.receivers() == 1 && input.stats().extensions.iter().any(|e| e == "identify/1");
     let end = Instant::now() + Duration::from_secs(5);
     while !ready() && Instant::now() < end {
         input.recv(Duration::from_millis(50));
@@ -201,9 +203,8 @@ fn identify_needs_both_sides_to_opt_in() {
         })
         .unwrap();
         // Connected, with the other extensions negotiated.
-        let ready = || {
-            out.receivers() == 1 && input.stats().extensions.iter().any(|e| e == "stats/1")
-        };
+        let ready =
+            || out.receivers() == 1 && input.stats().extensions.iter().any(|e| e == "stats/1");
         let end = Instant::now() + Duration::from_secs(5);
         while !ready() && Instant::now() < end {
             input.recv(Duration::from_millis(50));
@@ -378,10 +379,10 @@ fn lossless_audio_on_request_only() {
             while !stop.load(Ordering::Relaxed) {
                 let mut f =
                     VideoFrame::rgba(160, 90, vec![9u8; 160 * 90 * 4].into(), AlphaMode::Opaque);
-                f.audio = Some(AudioBlock {
-                    sample_rate: 48000,
-                    channels: vec![samples.clone(), vec![0.0; 1600]],
-                });
+                f.audio = Some(AudioBlock::new(
+                    48000,
+                    vec![samples.clone(), vec![0.0; 1600]],
+                ));
                 let _ = out.send(f);
                 std::thread::sleep(Duration::from_millis(40));
             }
@@ -570,6 +571,152 @@ fn fast_retry_runs_during_discovery_and_resume_is_sent() {
             .any(|m| m == r#"<x_idn_resume instance="aaaaaaaaaaaaaaaa"/>"#),
         "{got:?}"
     );
+}
+
+/// Receivers say they take 4:2:0 pictures (`x_idn_420`, §E.16.4) unless their program
+/// turned it off: the output counts the ones that need 4:2:2, and a 4:2:0 picture (SHQ0)
+/// reaches one that takes it as 4:2:0. One that takes no pictures has no say.
+#[test]
+fn receivers_say_whether_they_take_420() {
+    use idn_open_protocol::api::PlanarFrame;
+    use idn_open_protocol::shq::{Fourcc, Plane};
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let port = free_port();
+    let out = Output::new(
+        &publisher,
+        OutputConfig {
+            port,
+            ..OutputConfig::new("Shq0")
+        },
+    )
+    .unwrap();
+    let (w, h) = (64usize, 36usize);
+    let plane = |pw: usize, ph: usize, v: u8| Plane {
+        width: pw,
+        height: ph,
+        data: vec![v; pw * ph],
+    };
+    let planes = Arc::new(vec![
+        plane(w, h, 120),
+        plane(w / 2, h / 2, 90),
+        plane(w / 2, h / 2, 160),
+    ]);
+    let send = || {
+        let _ = out.send_planes(PlanarFrame {
+            layout: Fourcc::Shq0,
+            width: w,
+            height: h,
+            planes: planes.clone(),
+            timestamp: None,
+            timecode: None,
+            audio: None,
+            coded: None,
+        });
+    };
+    let open_with = |accept_420: bool, receive_video: bool| {
+        Input::open(InputConfig {
+            accept_420,
+            receive_video,
+            ..InputConfig::new(&format!("127.0.0.1:{port}"))
+        })
+        .unwrap()
+    };
+    let open = |accept_420: bool| open_with(accept_420, true);
+    let wait = |what: &str, ok: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !ok() {
+            assert!(Instant::now() < end, "{what}");
+            send();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let takes = open(true);
+    wait("the receiver that takes 4:2:0", &|| out.receivers() == 1);
+    assert_eq!(out.receivers_needing_422(), 0);
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut got = None;
+    while Instant::now() < end && got.is_none() {
+        send();
+        if let Some(InputEvent::Video(v)) = takes.recv(Duration::from_millis(40)) {
+            got = Some(v);
+        }
+    }
+    let v = got.expect("a picture");
+    assert_eq!(v.picture.fourcc, Fourcc::Shq0);
+    assert_eq!(
+        (v.picture.planes[1].width, v.picture.planes[1].height),
+        (w / 2, h / 2)
+    );
+    let needs = open(false);
+    wait("the receiver that needs 4:2:2", &|| out.receivers() == 2);
+    assert_eq!(out.receivers_needing_422(), 1);
+    // A sound-only receiver that doesn't take 4:2:0 isn't one that needs 4:2:2.
+    let deaf = open_with(false, false);
+    wait("the receiver of sound only", &|| out.receivers() == 3);
+    assert_eq!(out.receivers_needing_422(), 1);
+    drop((takes, needs, deaf));
+}
+
+/// A P016 HDR picture (16-bit 4:2:0) goes out as high-precision SHQ0: the receiver gets
+/// 4:2:0 16-bit planes with the values sent.
+#[test]
+fn p016_hdr_source_goes_out_420_at_high_precision() {
+    let publisher = Publisher::new(PublisherConfig {
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let port = free_port();
+    let info = idn_open_protocol::ext::ColorInfo {
+        primaries: "bt_2020".into(),
+        transfer: "bt_2100_pq".into(),
+        matrix: "bt_2020".into(),
+        bits: 10,
+        ..Default::default()
+    };
+    let out = Output::new(
+        &publisher,
+        OutputConfig {
+            port,
+            color_info: Some(info),
+            ..OutputConfig::new("HDR 420")
+        },
+    )
+    .unwrap();
+    let (w, h) = (128usize, 32usize);
+    let mut d = vec![0u16; w * h + w * h / 2];
+    for (i, v) in d[..w * h].iter_mut().enumerate() {
+        *v = ((800 + (i % w) / 16) as u16) << 5;
+    }
+    d[w * h..].fill(128 << 8);
+    let d: Arc<[u16]> = d.into();
+    let input = Input::open(InputConfig {
+        precise: true,
+        ..InputConfig::new(&format!("127.0.0.1:{port}"))
+    })
+    .unwrap();
+    let end = Instant::now() + Duration::from_secs(4);
+    let mut got = None;
+    while Instant::now() < end && got.is_none() {
+        let _ = out.send(VideoFrame::p016(w, h, d.clone()));
+        if let Some(InputEvent::Video(v)) = input.recv(Duration::from_millis(40))
+            && v.color.bits == 10
+        {
+            got = Some(v);
+        }
+    }
+    let v = got.expect("precise 4:2:0 video");
+    assert_eq!(v.picture.fourcc, idn_open_protocol::shq::Fourcc::Shq0);
+    assert!(v.picture.high_precision);
+    let p = v.picture.precise.as_ref().expect("precise planes");
+    assert_eq!((p[1].width, p[1].height), (w / 2, h / 2));
+    for x in 0..w {
+        assert_eq!(p[0].data[x], ((800 + x / 16) as u16) << 5, "x={x}");
+    }
 }
 
 /// color/1 high precision and HDR (§E.7, §3.9.5, §3.10.4): a P216 source with PQ

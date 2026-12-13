@@ -21,7 +21,7 @@ mod instance;
 mod sockets;
 
 use instance::{run, versions};
-use sockets::{Io, Packet, site_at, socket, wanted};
+use sockets::{Io, Packet, site_at, socket, v1_from_another, v1_leader_sync, wanted};
 pub use sockets::{recv_timed, timestamps_on};
 
 use idn_common::sync::LockOk as _;
@@ -148,6 +148,9 @@ pub struct Status {
     /// A bridge (`both`) next to a v1 leader that won't follow the v2 grandmaster: its v1
     /// port left passive, the v1 equipment on its own time (idn-clock.md §C.7; bug run H).
     pub two_domains: bool,
+    /// The grandmaster's priority1 (this clock's own while it leads): 128 or less is
+    /// real equipment or a bridge relaying one, above it an IDN machine on its own time.
+    pub grandmaster_priority1: u8,
 }
 
 /// A clock identity as the standard prints it, `aa-bb-…`.
@@ -177,22 +180,29 @@ pub enum Protocol {
     /// or leads both where neither has a better leader. For the machine running idn-aoip,
     /// so the site's other Nodes stay on v2.
     Both,
+    /// Chosen by the IDN Node as it runs (idn-clock.md §C.8): v2, and both (a bridge) on
+    /// the machine that should join the two while a v1 leader is heard that the site's v2
+    /// clock doesn't follow. A clock started with it speaks v2: the choosing is the
+    /// Node's, which starts it again as the bridge ([`Clock::v1_leader_heard`]).
+    Auto,
 }
 
 impl Protocol {
-    /// From a setting: `v2`, `v1` or `both` (also `2`, `1`, `v1+v2`; any case).
+    /// From a setting: `auto`, `v2`, `v1` or `both` (also `2`, `1`, `v1+v2`; any case).
     pub fn parse(v: &str) -> Option<Protocol> {
         match v.trim().to_ascii_lowercase().as_str() {
             "v2" | "2" => Some(Protocol::V2),
             "v1" | "1" => Some(Protocol::V1),
             "both" | "v1+v2" | "v1v2" => Some(Protocol::Both),
+            "auto" | "automatic" => Some(Protocol::Auto),
             _ => None,
         }
     }
 
-    /// `v2`, `v1` or `both`.
+    /// `auto`, `v2`, `v1` or `both`.
     pub fn name(self) -> &'static str {
         match self {
+            Protocol::Auto => "auto",
             Protocol::V2 => "v2",
             Protocol::V1 => "v1",
             Protocol::Both => "both",
@@ -307,6 +317,11 @@ fn mapping(clock: &Site) -> Mapping {
 
 /// A running clock; stops when dropped.
 pub struct Clock {
+    /// When a v1 leader's Sync was last heard ([`mono_ns`]; 0: never).
+    v1_heard: Arc<std::sync::atomic::AtomicI64>,
+    /// When any v1 message of another clock's was last heard (a leader's, or a follower
+    /// asking this clock's v1 port for its delay).
+    v1_any: Arc<std::sync::atomic::AtomicI64>,
     status: Arc<Mutex<Status>>,
     clock: Site,
     stop: Arc<AtomicBool>,
@@ -317,6 +332,10 @@ impl Clock {
     /// Opens the sockets and starts. As master, site time starts from the system's UTC
     /// time as TAI.
     pub fn start(mut cfg: ClockConfig) -> io::Result<Clock> {
+        // (Automatic is the Node's to settle: a clock speaks v2 until told otherwise.)
+        if cfg.protocol == Protocol::Auto {
+            cfg.protocol = Protocol::V2;
+        }
         // v1 identifies a port by a 6-byte UUID, and statime matches a Delay_Resp to us by
         // that UUID padded with zeros: our identity's last two bytes must be 0, or no
         // answer would ever be ours.
@@ -367,12 +386,17 @@ impl Clock {
             delay_ns: 0.0,
             mapping: mapping(&clock),
             two_domains: false,
+            grandmaster_priority1: cfg.priority1,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<Packet>();
         // Made before its threads: an error starting one drops it, which stops and joins
         // those already started (they ran on, holding the ports: bug run H).
+        let v1_heard = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let v1_any = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let mut this = Clock {
+            v1_heard: v1_heard.clone(),
+            v1_any: v1_any.clone(),
             status: status.clone(),
             clock: clock.clone(),
             stop: stop.clone(),
@@ -380,6 +404,7 @@ impl Clock {
         };
         // One receiving thread per socket, so an event's arrival is timed as it comes.
         for (sock, is_event) in [(event.try_clone()?, true), (general.try_clone()?, false)] {
+            let (v1_heard, v1_any) = (v1_heard.clone(), v1_any.clone());
             let (tx, stop, clock, me, protocol) = (
                 tx.clone(),
                 stop.clone(),
@@ -397,6 +422,14 @@ impl Clock {
                             match recv_timed(&sock, &mut buf) {
                                 Ok((n, mono)) => {
                                     let at = site_at(&clock, mono);
+                                    // (Whatever this clock speaks: what tells the Node a
+                                    // v1 leader is there, and still there.)
+                                    if v1_leader_sync(&buf[..n], &me) {
+                                        v1_heard.store(mono.max(1), Ordering::Relaxed);
+                                    }
+                                    if v1_from_another(&buf[..n], &me) {
+                                        v1_any.store(mono.max(1), Ordering::Relaxed);
+                                    }
                                     if wanted(protocol, &buf[..n], &me) {
                                         let _ = tx.send(Packet {
                                             data: buf[..n].to_vec(),
@@ -436,6 +469,27 @@ impl Clock {
         let mut s = self.status.lock_ok().clone();
         s.mapping = mapping(&self.clock);
         s
+    }
+
+    /// How long ago a v1 leader's Sync was last heard (another clock's, on this clock's
+    /// group: v1's default subdomain shares v2's); `None`: never. Heard whatever this
+    /// clock speaks, so a Node on v2 learns that Dante-compatible equipment keeps time
+    /// here with v1 (idn-clock.md §C.8).
+    pub fn v1_leader_heard(&self) -> Option<Duration> {
+        match self.v1_heard.load(Ordering::Relaxed) {
+            0 => None,
+            at => Some(Duration::from_nanos((mono_ns() - at).max(0) as u64)),
+        }
+    }
+
+    /// How long ago any v1 message of another clock's was last heard: a leader's, or a
+    /// follower's (equipment following this clock's v1 port asks it for its delay);
+    /// `None`: never. While this goes on, v1 equipment is here.
+    pub fn v1_heard(&self) -> Option<Duration> {
+        match self.v1_any.load(Ordering::Relaxed) {
+            0 => None,
+            at => Some(Duration::from_nanos((mono_ns() - at).max(0) as u64)),
+        }
     }
 
     /// Site time now, when the clock is usable (master, or a locked slave).

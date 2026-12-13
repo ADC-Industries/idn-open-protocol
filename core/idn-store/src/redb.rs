@@ -46,17 +46,30 @@ fn open_w<'t, K: KeyCodec + ?Sized, V: Codec + ?Sized>(
     w.open_table(def(t)).map_err(db_err)
 }
 
+/// The tables a write transaction has been seen to hold, so a table's reads in it list the
+/// file's tables once, not at every read (bug run 2026-12). Only grows: the store removes
+/// no table.
+pub(super) type Made = std::sync::Mutex<std::collections::HashSet<&'static str>>;
+
 /// A table in a write transaction for a read; `None`: never made (read as empty, and not
 /// made by the read, as on Postgres).
 fn open_w_existing<'t, K: KeyCodec + ?Sized, V: Codec + ?Sized>(
     w: &'t WriteTransaction,
+    made: &Made,
     t: Table<K, V>,
 ) -> io::Result<Option<::redb::Table<'t, K::Redb, V::Redb>>> {
-    let made = w
-        .list_tables()
-        .map_err(db_err)?
-        .any(|h| h.name() == t.name());
-    if made { open_w(w, t).map(Some) } else { Ok(None) }
+    use idn_common::sync::LockOk as _;
+    if !made.lock_ok().contains(t.name()) {
+        let listed = w
+            .list_tables()
+            .map_err(db_err)?
+            .any(|h| h.name() == t.name());
+        if !listed {
+            return Ok(None);
+        }
+        made.lock_ok().insert(t.name());
+    }
+    open_w(w, t).map(Some)
 }
 
 fn get_in<K, V, T>(tb: &T, k: &K) -> io::Result<Option<V::Owned>>
@@ -120,10 +133,11 @@ pub(super) fn get_r<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
 
 pub(super) fn get_w<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
     w: &WriteTransaction,
+    made: &Made,
     t: Table<K, V>,
     k: &K,
 ) -> io::Result<Option<V::Owned>> {
-    match open_w_existing(w, t)? {
+    match open_w_existing(w, made, t)? {
         Some(tb) => get_in::<K, V, _>(&tb, k),
         None => Ok(None),
     }
@@ -145,13 +159,14 @@ pub(super) fn page_r<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
 
 pub(super) fn page_w<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
     w: &WriteTransaction,
+    made: &Made,
     t: Table<K, V>,
     lo: Bound<&K>,
     hi: Bound<&K>,
     rev: bool,
     limit: usize,
 ) -> io::Result<Vec<Row<K, V>>> {
-    match open_w_existing(w, t)? {
+    match open_w_existing(w, made, t)? {
         Some(tb) => page_in::<K, V, _>(&tb, lo, hi, rev, limit),
         None => Ok(Vec::new()),
     }
@@ -169,9 +184,10 @@ pub(super) fn len_r<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
 
 pub(super) fn len_w<K: KeyCodec + ?Sized, V: Codec + ?Sized>(
     w: &WriteTransaction,
+    made: &Made,
     t: Table<K, V>,
 ) -> io::Result<u64> {
-    match open_w_existing(w, t)? {
+    match open_w_existing(w, made, t)? {
         Some(tb) => tb.len().map_err(db_err),
         None => Ok(0),
     }

@@ -158,13 +158,53 @@ impl Video {
     }
 }
 
-fn open(window: &NativeWindow, which: Codec, size: (u32, u32)) -> io::Result<Open> {
+/// A decoder for `which` and the format it is configured with, at `size`.
+fn decoder(which: Codec, size: (u32, u32)) -> io::Result<(MediaCodec, MediaFormat)> {
     let codec = MediaCodec::from_decoder_type(mime(which))
         .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no decoder for it"))?;
     let mut f = MediaFormat::new();
     f.set_str("mime", mime(which));
     f.set_i32("width", size.0 as i32);
     f.set_i32("height", size.1 as i32);
+    Ok((codec, f))
+}
+
+/// `bytes` copied into the decoder's next free input buffer and queued (presentation
+/// time `us`, `flags`), waiting up to `wait` for one. `Ok(false)`: none was free.
+fn queue(
+    codec: &MediaCodec,
+    bytes: &[u8],
+    us: u64,
+    flags: u32,
+    wait: Duration,
+) -> io::Result<bool> {
+    match codec.dequeue_input_buffer(wait).map_err(io::Error::other)? {
+        DequeuedInputBufferResult::Buffer(mut b) => {
+            let buf = b.buffer_mut();
+            if buf.len() < bytes.len() {
+                return Err(io::Error::other(
+                    "an access unit larger than the decoder's buffer",
+                ));
+            }
+            // SAFETY: `buf` holds at least `bytes.len()` bytes (checked above).
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    buf.as_mut_ptr() as *mut u8,
+                    bytes.len(),
+                );
+            }
+            codec
+                .queue_input_buffer(b, 0, bytes.len(), us, flags)
+                .map_err(io::Error::other)?;
+            Ok(true)
+        }
+        DequeuedInputBufferResult::TryAgainLater => Ok(false),
+    }
+}
+
+fn open(window: &NativeWindow, which: Codec, size: (u32, u32)) -> io::Result<Open> {
+    let (codec, mut f) = decoder(which, size)?;
     // Real time, and pictures out as soon as decoded.
     f.set_i32("priority", 0);
     f.set_i32("low-latency", 1);
@@ -231,51 +271,35 @@ impl Inner {
                     continue;
                 }
                 self.open = None;
-                self.open = Some(open(&window, w.codec, w.size).inspect_err(|_| {
-                    self.waiting.pop_front();
-                    self.errors += 1;
-                })?);
+                let (codec, size) = (w.codec, w.size);
+                match open(&window, codec, size) {
+                    Ok(o) => self.open = Some(o),
+                    Err(e) => {
+                        self.waiting.pop_front();
+                        self.errors += 1;
+                        return Err(e);
+                    }
+                }
                 self.out_size = None;
             }
             let o = self.open.as_mut().expect("open");
-            match o.codec.dequeue_input_buffer(Duration::ZERO) {
-                Ok(DequeuedInputBufferResult::Buffer(mut b)) => {
-                    let w = self.waiting.pop_front().expect("front");
-                    let buf = b.buffer_mut();
-                    if buf.len() < w.data.len() {
-                        self.errors += 1;
-                        self.open = None;
-                        self.need_key = true;
-                        return Err(io::Error::other(
-                            "an access unit larger than the decoder's buffer",
-                        ));
-                    }
-                    // SAFETY: `buf` holds at least `data.len()` bytes (checked above).
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            w.data.as_ptr(),
-                            buf.as_mut_ptr() as *mut u8,
-                            w.data.len(),
-                        );
-                    }
-                    if let Err(e) = o.codec.queue_input_buffer(b, 0, w.data.len(), w.us, 0) {
-                        self.errors += 1;
-                        self.open = None;
-                        self.need_key = true;
-                        return Err(io::Error::other(e));
-                    }
-                    o.pending.push_back((w.us, w.at));
+            let (us, at) = (w.us, w.at);
+            match queue(&o.codec, &w.data, us, 0, Duration::ZERO) {
+                Ok(true) => {
+                    self.waiting.pop_front();
+                    o.pending.push_back((us, at));
                     while o.pending.len() > MAX_PENDING {
                         o.pending.pop_front();
                     }
                 }
                 // Full: the rest waits for its pictures to come out.
-                Ok(DequeuedInputBufferResult::TryAgainLater) => break,
+                Ok(false) => break,
                 Err(e) => {
+                    self.waiting.pop_front();
                     self.errors += 1;
                     self.open = None;
                     self.need_key = true;
-                    return Err(io::Error::other(e));
+                    return Err(e);
                 }
             }
         }
@@ -438,12 +462,7 @@ type Planes420 = (usize, usize, Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// Decodes one keyframe to 4:2:0 planes.
 fn decode_once(which: Codec, size: (u32, u32), data: &[u8]) -> io::Result<Planes420> {
-    let codec = MediaCodec::from_decoder_type(mime(which))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no decoder for it"))?;
-    let mut f = MediaFormat::new();
-    f.set_str("mime", mime(which));
-    f.set_i32("width", size.0 as i32);
-    f.set_i32("height", size.1 as i32);
+    let (codec, mut f) = decoder(which, size)?;
     f.set_i32("color-format", 0x7F42_0888);
     codec
         .configure(&f, None, MediaCodecDirection::Decoder)
@@ -451,32 +470,8 @@ fn decode_once(which: Codec, size: (u32, u32), data: &[u8]) -> io::Result<Planes
     codec.start().map_err(io::Error::other)?;
     let r = (|| {
         for (bytes, flags) in [(data, 0), (&[][..], END_OF_STREAM)] {
-            match codec
-                .dequeue_input_buffer(Duration::from_millis(500))
-                .map_err(io::Error::other)?
-            {
-                DequeuedInputBufferResult::Buffer(mut b) => {
-                    let buf = b.buffer_mut();
-                    if buf.len() < bytes.len() {
-                        return Err(io::Error::other(
-                            "keyframe larger than the decoder's buffer",
-                        ));
-                    }
-                    // SAFETY: `buf` holds at least `bytes.len()` bytes (checked above).
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            bytes.as_ptr(),
-                            buf.as_mut_ptr() as *mut u8,
-                            bytes.len(),
-                        );
-                    }
-                    codec
-                        .queue_input_buffer(b, 0, bytes.len(), 0, flags)
-                        .map_err(io::Error::other)?;
-                }
-                DequeuedInputBufferResult::TryAgainLater => {
-                    return Err(io::Error::other("the decoder took no input"));
-                }
+            if !queue(&codec, bytes, 0, flags, Duration::from_millis(500))? {
+                return Err(io::Error::other("the decoder took no input"));
             }
         }
         let end = std::time::Instant::now() + Duration::from_secs(2);
@@ -578,6 +573,9 @@ pub struct Audio {
 const AUDIO_QUEUE: usize = 1024;
 /// A stream the device wouldn't open at a rate is tried again after this long.
 const REOPEN_AFTER: Duration = Duration::from_secs(3);
+/// A stream whose write failed (its device went) is opened again after this long: soon,
+/// but not once per block while the device is gone.
+const REOPEN_AFTER_FAILED: Duration = Duration::from_millis(500);
 /// Unsynced sound buffered in the output at most before blocks are dropped to catch up.
 const MAX_BUFFERED_S: f64 = 0.15;
 /// How long a write may wait for room in the stream.
@@ -659,8 +657,9 @@ fn open_stream(rate: u32) -> Option<AudioStream> {
 fn audio_thread(rx: Receiver<Block>, generation: Arc<AtomicU64>) {
     let mut stream: Option<(AudioStream, u32, u64)> = None;
     let mut buf: Vec<f32> = Vec::new();
-    // The rate the device last refused, and when to try it again.
-    let mut refused: Option<(u32, std::time::Instant)> = None;
+    // The rate the device last refused or failed at, when, and the wait before the next
+    // try at it.
+    let mut refused: Option<(u32, std::time::Instant, Duration)> = None;
     loop {
         // A stop with nothing coming after: the stream stops within the wait.
         let b = match rx.recv_timeout(Duration::from_millis(200)) {
@@ -687,7 +686,7 @@ fn audio_thread(rx: Receiver<Block>, generation: Arc<AtomicU64>) {
             if let Some((s, _, _)) = stream.take() {
                 let _ = s.request_stop();
             }
-            if refused.is_some_and(|(r, at)| r == b.rate && at.elapsed() < REOPEN_AFTER) {
+            if refused.is_some_and(|(r, at, wait)| r == b.rate && at.elapsed() < wait) {
                 continue;
             }
             stream = open_stream(b.rate).map(|s| (s, b.rate, b.generation));
@@ -696,7 +695,7 @@ fn audio_thread(rx: Receiver<Block>, generation: Arc<AtomicU64>) {
                     "android: the sound output won't open at {} Hz stereo: no sound",
                     b.rate
                 ));
-                refused = Some((b.rate, std::time::Instant::now()));
+                refused = Some((b.rate, std::time::Instant::now(), REOPEN_AFTER));
             } else {
                 refused = None;
             }
@@ -744,14 +743,31 @@ fn audio_thread(rx: Receiver<Block>, generation: Arc<AtomicU64>) {
         }
         // All of it, as the stream takes it (a short write leaves the rest to write).
         let mut at = 0;
+        let mut failed = None;
         while at < buf.len() {
             let n = ((buf.len() - at) / 2) as i32;
             // SAFETY: `buf[at..]` holds `n` interleaved stereo float frames, the stream's
             // format (checked when opened).
             match unsafe { s.write(buf[at..].as_ptr() as *const _, n, WRITE_WAIT_NS) } {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(w) => at += 2 * w as usize,
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
             }
+        }
+        // A write that failed: the stream is dead (its device went: HDMI unplugged, the
+        // TV switched off). Dropped, so a later block opens a new one on the device there
+        // is now; it was written to for ever, no sound until the feed was set again.
+        if let Some(e) = failed
+            && let Some((s, _, _)) = stream.take()
+        {
+            idn_open_protocol::log::log(&format!(
+                "android: the sound output failed ({e:?}): opening it again"
+            ));
+            let _ = s.request_stop();
+            refused = Some((rate, std::time::Instant::now(), REOPEN_AFTER_FAILED));
         }
     }
     if let Some((s, _, _)) = stream {

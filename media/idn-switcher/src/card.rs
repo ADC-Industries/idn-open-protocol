@@ -97,8 +97,11 @@ impl CardIn {
                         *status.lock_ok() = match &cap {
                             Some(cap) => {
                                 let s = cap.stats();
+                                // (A standing problem as its error: a device with no
+                                // clock, faster than its rate and paced here.)
                                 json!({"device": s.device, "channels": s.device_channels,
-                                    "correction_ppm": s.correction_ppm, "errors": s.errors, "resyncs": s.resyncs})
+                                    "correction_ppm": s.correction_ppm, "errors": s.errors, "resyncs": s.resyncs,
+                                    "error": s.problem})
                             }
                             None => json!({"error": "lost: opening it again"}),
                         };
@@ -154,7 +157,13 @@ impl CardOut {
             std::thread::Builder::new()
                 .name("idn-switcher-monitor".into())
                 .spawn(move || {
-                    let cfg = PlaybackConfig { device: dev, latency_ms, max_correction_ppm: 1000.0, device_buffer: None };
+                    let cfg = PlaybackConfig {
+                        device: dev,
+                        latency_ms,
+                        max_correction_ppm: 1000.0,
+                        device_buffer: None,
+                        ..Default::default()
+                    };
                     let p = match Playback::start(&cfg) {
                         Ok(p) => p,
                         Err(e) => {

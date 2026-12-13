@@ -37,6 +37,16 @@ use rgba::*;
 pub use stream::{ScreenStream, ShareDevice, Shot};
 pub use direct::{DirectInfo, DirectStream, direct_available};
 
+/// The moment (monotonic ns) a desktop's picture was captured: the time the desktop gave
+/// it (`pts`: PipeWire's buffer header, the capture protocol's presentation time; ns on
+/// the monotonic clock, as desktops stamp them) when that is a plausible time before it
+/// came here (`arrived`, monotonic ns: [`crate::capture::plausible_age`]), else when it
+/// came.
+pub(super) fn captured(pts: Option<i64>, arrived: i64) -> i64 {
+    pts.and_then(|p| crate::capture::plausible_age(p, arrived))
+        .map_or(arrived, |age| arrived - age)
+}
+
 /// SPA's packed RGB video formats (`spa_video_format`).
 pub mod spa_format {
     pub use super::pod::{BGRA, BGRX, RGBA, RGBX};
@@ -178,6 +188,21 @@ mod tests {
             panic!("in memory")
         };
         assert_eq!((&*data, stride, bgr), (&[2, 3, 4, 255, 6, 7, 8, 255][..], 4, false));
+    }
+
+    /// A desktop's picture is stamped when the desktop captured it, when it says so
+    /// plausibly; else when it came.
+    #[test]
+    fn desktop_pictures_are_stamped_when_captured() {
+        let came = 90_000_000_000;
+        assert_eq!(captured(Some(came - 12_000_000), came), came - 12_000_000);
+        assert_eq!(captured(Some(came), came), came);
+        assert_eq!(captured(None, came), came, "no header");
+        assert_eq!(captured(Some(0), came), came, "a header left empty");
+        assert_eq!(captured(Some(came - 2_000_000_000), came), came, "another clock");
+        assert_eq!(captured(Some(came + 1_000_000), came), came, "not in the future");
+        // The buffers' header asked for: a whole number of 8-byte words.
+        assert_eq!(pod::meta_header().len() % 8, 0);
     }
 
     /// to_rgba at 2160p (cargo test --release -p idn-ffmpeg --lib to_rgba_speed -- --ignored --nocapture).

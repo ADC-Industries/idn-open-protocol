@@ -88,9 +88,6 @@ impl Enrollment {
                     .unwrap_or_default(),
             ),
             options_cv: Condvar::new(),
-            admin_code_refused: AtomicBool::new(false),
-            admin_replies: Default::default(),
-            admin_next: Default::default(),
             key_answers: Mutex::new((1, Default::default())),
             pairing_codes: Default::default(),
             key_code_wrong: Default::default(),
@@ -104,6 +101,7 @@ impl Enrollment {
             confirmation: Default::default(),
             typed_code: Mutex::new(None),
             code_in_use: Mutex::new(None),
+            code_tried: AtomicBool::new(false),
             site_mode: Mutex::new(None),
             lan: Default::default(),
         });
@@ -117,17 +115,23 @@ impl Enrollment {
                     .spawn(move || run(weak, server))?;
             }
             None if e.creds().is_some() => e.set(TrustState::Enrolled { connected: false }),
+            None if *e.state.lock_ok() == TrustState::Revoked => {}
             None => e.set(TrustState::Error("no site certificate in its folder".into())),
         }
         Ok(e)
     }
 
     /// The revocation list in its folder (`crl.der`) read again: a membership held from
-    /// its files gets newer ones from the link.
+    /// its files gets newer ones from the link. A newer one counts as one from the trust
+    /// connection does: live sessions with peers it revokes are closed, and this device's
+    /// own serial in it ends the membership ([`TrustState::Revoked`]); it was only kept
+    /// for later handshakes (bug run 2026-12).
     pub fn reload_crl(&self) {
         let Some(c) = self.creds() else { return };
-        if let Ok(crl) = std::fs::read(self.path("crl.der")) {
-            let _ = c.anchor.accept_crl(&crl);
+        if let Ok(der) = std::fs::read(self.path("crl.der"))
+            && let Ok(Some(crl)) = c.anchor.accept_crl(&der)
+        {
+            self.crl_taken(&c, &crl);
         }
     }
 
@@ -177,21 +181,39 @@ impl Enrollment {
     /// One join. The site's answer uses the typed code up (each try costs one of its
     /// five); a connection lost before one keeps it for the next try (it was
     /// taken at the start, a join cut short under load left the device waiting for
-    /// approval with the code gone).
+    /// approval with the code gone). Not once a code challenge was answered: the code was
+    /// tried then, and an authority that ended each join there had it tried against four
+    /// new guesses every few seconds, without end, a right guess joining the device to its
+    /// site with nobody asked (bug run 2026-12). The person types the code again.
     fn join_once(&self, server: SocketAddr) -> io::Result<JoinOutcome> {
+        self.code_tried.store(false, Ordering::Relaxed);
         let r = self.join(server);
         let used = self.code_in_use.lock_ok().take();
-        if r.as_ref()
-            .is_ok_and(|o| !matches!(o, JoinOutcome::NoAuthority))
+        let tried = self.code_tried.swap(false, Ordering::Relaxed);
+        if tried
+            || r.as_ref()
+                .is_ok_and(|o| !matches!(o, JoinOutcome::NoAuthority))
         {
             let mut t = self.typed_code.lock_ok();
             if *t == used {
                 *t = None;
             }
         }
-        r
+        match r {
+            Err(e) if tried && !e.get_ref().is_some_and(|i| i.is::<CodeTyped>()) => {
+                Err(io::Error::new(
+                    e.kind(),
+                    format!("the join ended while the site checked the code ({e}): type the code again"),
+                ))
+            }
+            r => r,
+        }
     }
 }
+
+/// The longest a device waits before it joins again because the authority said "too many
+/// wrong codes", whatever the wait the authority names.
+const CODE_LIMITED_MOST: Duration = Duration::from_secs(24 * 3600);
 
 /// How often a denied or revoked device asks again (so that clearing it on the authority
 /// takes effect without restarting it: within 15 s).
@@ -283,11 +305,14 @@ fn run(weak: std::sync::Weak<Enrollment>, server: SocketAddr) {
                     REFUSED_RETRY
                 }
                 Ok(JoinOutcome::CodeLimited(secs)) => {
+                    // (The authority's number, not yet trusted: one past what a clock
+                    // can add stopped this thread for good; bug run 2026-12.)
+                    let secs = secs.clamp(1, CODE_LIMITED_MOST.as_secs());
                     e.set(TrustState::Error(format!(
                         "too many wrong join codes from this computer: wait {} minutes",
                         secs.div_ceil(60)
                     )));
-                    Duration::from_secs(secs.max(1))
+                    Duration::from_secs(secs)
                 }
                 // Another code typed: the join with it at once.
                 Err(x) if x.get_ref().is_some_and(|i| i.is::<CodeTyped>()) => Duration::ZERO,

@@ -4,178 +4,10 @@ use super::*;
 use idn_open_protocol::node::report;
 
 impl NodeCore {
-    /// The status element (§N.4.2): what the panel and `idn-node status` show.
+    /// The status element (§N.4.2): what the panel and `idn-node status` show, made
+    /// from the status's typed parts (the panel's JSON is made from the same).
     pub fn status(&self) -> Element {
-        let s = self.settings();
-        let panel = self.panel_running();
-        let panel_port = if panel { s.panel_port } else { 0 };
-        let lan_panel = panel && s.lan_password.is_some();
-        let id = self.identity();
-        let pairs = self.pairs_status();
-        let mut e = Element::new("status")
-            .with_attr("node", env!("CARGO_PKG_VERSION"))
-            .with_attr("name", &s.name)
-            .with_attr("host", &idn_open_protocol::discovery::hostname())
-            .with_attr("fp", &self.fingerprint())
-            .with_attr("server", s.server.as_deref().unwrap_or(""))
-            .with_attr(
-                "trial_server",
-                self.trial_site().map(|t| t.server).as_deref().unwrap_or(""),
-            )
-            .with_attr(
-                "trial_name",
-                self.trial_site().map(|t| t.name).as_deref().unwrap_or(""),
-            )
-            .with_attr("interface", s.interface.as_deref().unwrap_or(""))
-            .with_attr("require", if s.require { "true" } else { "false" })
-            .with_attr(
-                "passphrase_set",
-                if s.psk.is_some() { "true" } else { "false" },
-            )
-            // No panel served: port 0 and no LAN panel (bug run: a hosted Node without
-            // one reported the settings' ports).
-            .with_attr("panel_port", &panel_port.to_string())
-            .with_attr("build", &idn_open_protocol::build_line())
-            .with_attr("lan_panel", if lan_panel { "true" } else { "false" })
-            .with_attr("lan_port", &s.lan_port.to_string())
-            .with_attr("auto_site", if s.auto_site { "true" } else { "false" })
-            .with_attr("keep_awake", if s.keep_awake { "true" } else { "false" })
-            // The machine's own rate (empty: the site's) and, as a child, the one in use.
-            .with_attr(
-                "audio_rate",
-                &s.audio_rate.map(|r| r.to_string()).unwrap_or_default(),
-            )
-            .with_child({
-                let (hz, from) = self.audio_rate();
-                idn_open_protocol::node::rate::element(hz, from)
-            })
-            .with_attr("uptime_s", &self.uptime().as_secs().to_string())
-            .with_attr(
-                "approve_programs",
-                if s.approve_programs { "true" } else { "false" },
-            )
-            .with_attr(
-                "link_requests",
-                if s.link_requests { "true" } else { "false" },
-            )
-            .with_child(s.video.to_element())
-            .with_child(s.audio.to_element())
-            .with_child(s.capture.to_element())
-            .with_child(s.sitelink.to_element())
-            .with_child(s.aes67.to_element())
-            .with_child(s.listen.to_element())
-            .with_child(s.data.to_element())
-            .with_child(s.omt.to_element())
-            .with_child(s.captions.to_element())
-            .with_child(s.netaudio.to_element())
-            .with_child(s.routers.to_element())
-            .with_child(s.sitemanager.to_element())
-            .with_child(s.apps.to_element())
-            .with_child(self.media.element())
-            .with_child(panel_element(&s, self.site_locked()))
-            .with_child(self.update_element())
-            .with_child(s.services_off.element_with(&s.services_now))
-            .with_child(self.clock_element())
-            .with_child(self.audio_apps_element())
-            .with_child(self.displays_element())
-            .with_child(self.encoders_element())
-            .with_child(pairs);
-        // The Node's own routers (§N.29): `<router_state name state full_name port/>`
-        // running, `<router_state name state error retry_at/>` failed.
-        for r in self.routers_now() {
-            let re = Element::new("router_state").with_attr("name", &r.name);
-            e = e.with_child(match &r.state {
-                RouterNowState::Running { full_name, port } => re
-                    .with_attr("state", "running")
-                    .with_attr("full_name", full_name)
-                    .with_attr("port", &port.to_string()),
-                RouterNowState::Failed { error, retry_at } => re
-                    .with_attr("state", "failed")
-                    .with_attr("error", error)
-                    .with_attr("retry_at", &retry_at.to_string()),
-            });
-        }
-        for r in &s.programs {
-            e = e.with_child(
-                Element::new("program_rule")
-                    .with_attr("path", &r.path)
-                    .with_attr("allow", if r.allow { "true" } else { "false" })
-                    .with_attr("app", &r.app),
-            );
-        }
-        for site in self.sites_found() {
-            e = e.with_child(
-                Element::new("site")
-                    .with_attr("name", &site.name)
-                    .with_attr("server", &site.server())
-                    .with_attr("ca", &site.ca),
-            );
-        }
-        // The remembered sites (§N.43).
-        e = e.with_child(self.sites_element());
-        // The link to the active site (§N.43.1, §N.44), while it runs for one:
-        // `<site_link slot state="connected|connecting" transport error/>`.
-        if let Some(l) = self.link_now() {
-            e = e.with_child(
-                Element::new("site_link")
-                    .with_attr("slot", &l.slot)
-                    .with_attr(
-                        "state",
-                        if l.connected {
-                            "connected"
-                        } else {
-                            "connecting"
-                        },
-                    )
-                    .with_attr("transport", l.transport.unwrap_or(""))
-                    .with_attr("error", l.error.as_deref().unwrap_or("")),
-            );
-        }
-        // (`code_left` and `join_mode`: a typed code's answer, §N.11.8; `site_devices`,
-        // §N.42.)
-        for k in [
-            "state",
-            "connected",
-            "code",
-            "error",
-            "key_id",
-            "code_left",
-            "join_mode",
-            "site_devices",
-        ] {
-            if let Some(v) = id.attr(k) {
-                e = e.with_attr(k, v);
-            }
-        }
-        if let Some(en) = self.enrollment() {
-            e = e.with_attr("options_version", &en.options().version.to_string());
-        }
-        for c in self.clients() {
-            let mut ce = Element::new("client")
-                .with_attr("app", &c.app)
-                .with_attr("pid", &c.pid.to_string())
-                .with_attr("user", &c.user)
-                .with_attr("exe", &c.exe)
-                .with_attr("approval", self.approval(&c.exe).name())
-                .with_attr(
-                    "since",
-                    &c.since
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs())
-                        .to_string(),
-                );
-            for (h, r) in &c.regs {
-                ce = ce.with_child(reg_element(Some(h), r));
-            }
-            e = e.with_child(ce);
-        }
-        for a in self.audio_elements() {
-            e = e.with_child(a);
-        }
-        for x in self.service_elements() {
-            e = e.with_child(x);
-        }
-        e
+        self.status_parts().element()
     }
 
     /// The report for the Site Manager (§N.11.2).
@@ -184,7 +16,7 @@ impl NodeCore {
         // The Site Manager offers the panel on the network (its fallback link) only when
         // there is one.
         let lan_panel = self.panel_running() && s.lan_password.is_some();
-        let id = self.identity();
+        let trust = self.trust_now();
         // The parts every reporter shares (idn_open_protocol::node::report), then the
         // Node's own.
         let head = report::Head {
@@ -196,7 +28,7 @@ impl NodeCore {
             name: s.name.clone(),
             // Its host name: the default device names its services carry (bug run I4-9).
             host: idn_open_protocol::discovery::hostname(),
-            state: id.attr("state").unwrap_or("").to_owned(),
+            state: trust.state,
             lan_port: s.lan_port,
             ..Default::default()
         };
@@ -358,6 +190,21 @@ impl NodeCore {
                 if let Some(v) = reg.and_then(|(_, r)| r.via.get(&route.ch)) {
                     re = re.with_attr("via", v);
                 }
+                // Whether its lane is locked to the source (playing routes, as the
+                // program said).
+                if let Some(l) = reg
+                    .and_then(|(_, r)| r.lock.get(&route.ch))
+                    .filter(|_| state == "ok")
+                {
+                    re = idn_open_protocol::node::routing::with_lock(re, l);
+                }
+                // And what its lane costs (the same for each route of a transmitter).
+                if let Some(c) = reg
+                    .and_then(|(_, r)| r.cost.get(&route.ch))
+                    .filter(|_| state == "ok")
+                {
+                    re = idn_open_protocol::node::routing::with_cost(re, c);
+                }
                 rx = rx.with_child(re);
             }
             out.push(rx);
@@ -372,6 +219,14 @@ impl NodeCore {
     /// `running`, `restarting`, `starting` or `no_session` (no session agent,
     /// `idn-session` or `idn session`, runs one).
     pub fn service_elements(&self) -> Vec<Element> {
+        self.services_now()
+            .iter()
+            .map(ServiceNow::element)
+            .collect()
+    }
+
+    /// Every service with how it is doing, typed ([`NodeCore::service_elements`]).
+    pub(crate) fn services_now(&self) -> Vec<ServiceNow> {
         let node = self.node_services.lock_ok().clone();
         // The session's runner (the newest when there are several, e.g. two log-ins).
         let session: Option<(String, BTreeMap<String, BridgeState>)> = self
@@ -384,29 +239,21 @@ impl NodeCore {
             .services()
             .into_iter()
             .map(|sv| {
-                let mut e = Element::new("service")
-                    .with_attr("id", &sv.id)
-                    .with_attr("kind", sv.kind)
-                    .with_attr("title", &sv.title)
-                    .with_attr("runs", sv.runs.name())
-                    .with_attr("on", if sv.on { "true" } else { "false" })
-                    .with_attr("auto", if sv.auto { "true" } else { "false" });
                 let st = match sv.runs {
                     Runs::Node => node.get(&sv.id),
                     Runs::Session => session.as_ref().and_then(|(_, m)| m.get(&sv.id)),
                 };
-                if let Some(why) = sv.unsupported {
-                    e = e.with_attr("line", why);
-                }
+                // Why it can't run here, else (below) the last line its runner said.
+                let mut line = sv.unsupported.map(str::to_owned);
+                let (mut restarts, mut for_s) = (None, None);
                 let state = match (sv.on, &sv.args, sv.runs, &session, st) {
                     (false, ..) => "off",
                     _ if sv.unsupported.is_some() => "unsupported",
                     (_, None, ..) => "unset",
                     (_, _, _, _, Some(st)) => {
-                        e = e
-                            .with_attr("restarts", &st.restarts.to_string())
-                            .with_attr("for_s", &st.for_s.to_string())
-                            .with_attr("line", &st.line);
+                        restarts = Some(st.restarts);
+                        for_s = Some(st.for_s);
+                        line = Some(st.line.clone());
                         if st.up {
                             "running"
                         } else if st.gave_up {
@@ -418,12 +265,23 @@ impl NodeCore {
                     (_, _, Runs::Session, None, None) => "no_session",
                     _ => "starting",
                 };
-                if sv.runs == Runs::Session
-                    && let Some((user, _)) = &session
-                {
-                    e = e.with_attr("by", user);
+                let by = match (&session, sv.runs) {
+                    (Some((user, _)), Runs::Session) => Some(user.clone()),
+                    _ => None,
+                };
+                ServiceNow {
+                    id: sv.id,
+                    kind: sv.kind,
+                    title: sv.title,
+                    runs: sv.runs,
+                    on: sv.on,
+                    auto: sv.auto,
+                    state,
+                    restarts,
+                    for_s,
+                    line,
+                    by,
                 }
-                e.with_attr("state", state)
             })
             .collect()
     }
@@ -467,53 +325,23 @@ impl NodeCore {
             .with_child(self.update_element())
             .with_child(s.services_off.element_with(&s.services_now))
             .with_child(self.pairs.element(pairs_on, false));
-        match &m.enrollment {
-            Some(en) => {
-                let st = en.state();
-                e = e.with_attr("state", state_name(&st));
-                match &st {
-                    TrustState::Enrolled { connected } => {
-                        e = e.with_attr("connected", if *connected { "true" } else { "false" });
-                        // The site's devices (§N.42, the Launcher's count): its authority
-                        // says it with the directory, asked for once.
-                        en.watch_directory();
-                        if let Some(n) = en.site_devices() {
-                            e = e.with_attr("site_devices", &n.to_string());
-                        }
-                    }
-                    TrustState::Pending { code } | TrustState::ConfirmCode { code } => {
-                        e = e.with_attr("code", code)
-                    }
-                    TrustState::Error(x) => e = e.with_attr("error", x),
-                    TrustState::WrongCode { left } => {
-                        e = e.with_attr("code_left", &left.to_string())
-                    }
-                    _ => {}
-                }
-                // How the site takes machines (§E.10.10), as its authority said.
-                if let Some(m) = en.site_join_mode() {
-                    e = e.with_attr("join_mode", m.as_str());
-                }
-                if let Some(c) = en.creds() {
-                    e = e
-                        .with_attr("cert", &b64(&c.cert_der))
-                        .with_attr("ca", &b64(&c.anchor.ca_der));
-                    let crl = c.anchor.crl.read_ok().der.clone();
-                    if !crl.is_empty() {
-                        e = e.with_attr("crl", &b64(&crl));
-                    }
-                    // The machine's certificate for its HTTPS ports (extensions §E.10.11),
-                    // for its programs' network ports.
-                    if let Some(l) = en.lan_cert() {
-                        e = e.with_attr("lan_cert", &b64(&l.der));
-                    }
-                }
+        // The membership's state (the status says the same, in its own order), then the
+        // certificates.
+        e = super::status_parts::trust_of(&m).identity_attrs(e);
+        if let Some(en) = &m.enrollment
+            && let Some(c) = en.creds()
+        {
+            e = e
+                .with_attr("cert", &b64(&c.cert_der))
+                .with_attr("ca", &b64(&c.anchor.ca_der));
+            let crl = c.anchor.crl.read_ok().der.clone();
+            if !crl.is_empty() {
+                e = e.with_attr("crl", &b64(&crl));
             }
-            None => {
-                e = match &m.error {
-                    Some(x) => e.with_attr("state", "error").with_attr("error", x),
-                    None => e.with_attr("state", "none"),
-                };
+            // The machine's certificate for its HTTPS ports (extensions §E.10.11),
+            // for its programs' network ports.
+            if let Some(l) = en.lan_cert() {
+                e = e.with_attr("lan_cert", &b64(&l.der));
             }
         }
         if let Some(k) = &m.site {

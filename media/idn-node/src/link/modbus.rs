@@ -186,6 +186,11 @@ pub async fn read_point(c: &mut Client, p: &Point) -> Answer<serde_json::Value> 
                     return Err("short answer".to_owned());
                 }
                 let v = p.decode(&r);
+                // NaN or infinity (a float32 sensor failed): a bad reading, not a "good"
+                // null (bug run 2026-12).
+                if !v.is_finite() {
+                    return Err("not a number".to_owned());
+                }
                 Ok(
                     if p.scale.is_none() && p.offset.is_none() && p.ty != Type::F32 {
                         // Unscaled integers stay integers.
@@ -265,6 +270,8 @@ async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<Atom
         }
         let now = Instant::now();
         let mut send = Vec::new();
+        // The points in `send`, forgotten if it isn't taken.
+        let mut sent = Vec::new();
         let c = client.as_mut().expect("connected above");
         let mut failed = false;
         for (i, p) in dev.points.iter().enumerate() {
@@ -285,6 +292,7 @@ async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<Atom
                     };
                     if fresh {
                         last[i] = Some((v.clone(), Instant::now()));
+                        sent.push(i);
                         send.push(Value {
                             name: name(p),
                             value: v,
@@ -298,6 +306,7 @@ async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<Atom
                     if last[i].as_ref().is_none_or(|(v, _)| !v.is_null()) {
                         idn_open_protocol::log::log(&format!("modbus {}: {why}", name(p)));
                         last[i] = Some((serde_json::Value::Null, Instant::now()));
+                        sent.push(i);
                         send.push(Value {
                             name: name(p),
                             value: serde_json::Value::Null,
@@ -314,7 +323,14 @@ async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<Atom
         }
         if !send.is_empty() {
             let n = node.clone();
-            let _ = tokio::task::spawn_blocking(move || n.send_values(&send)).await;
+            let r = tokio::task::spawn_blocking(move || n.send_values(&send)).await;
+            // Not taken (the outbox full, the link stopping): forgotten, so sent again next
+            // time, not only once changed or 10 minutes on (bug run 2026-12).
+            if !matches!(r, Ok(Ok(_))) {
+                for i in sent {
+                    last[i] = None;
+                }
+            }
         }
         // No answer (a gateway up, the device behind it silent): its points go bad once,
         // as when it can't be reached, and it is tried again after a moment (bug run B:
@@ -625,5 +641,19 @@ mod tests {
             .unwrap_err();
         assert!(e.to_string().contains("isn't writable"), "{e}");
         assert_eq!(s.regs.lock_ok()[&10], 800);
+    }
+
+    /// A float32 register reading NaN (a failed sensor) is a bad reading, not a "good"
+    /// null (bug run 2026-12).
+    #[tokio::test]
+    async fn a_float_that_is_not_a_number_reads_bad() {
+        let s = Arc::new(sim::Sim::default());
+        s.regs.lock_ok().insert(10, 0x7FC0);
+        s.regs.lock_ok().insert(11, 0x0000);
+        let addr = sim::start(s.clone());
+        let mut c = Client::connect(&addr, 1).await.unwrap();
+        let p = point(Type::F32, Order::Big, None);
+        let r = read_point(&mut c, &p).await.unwrap();
+        assert_eq!(r, Err("not a number".to_owned()));
     }
 }

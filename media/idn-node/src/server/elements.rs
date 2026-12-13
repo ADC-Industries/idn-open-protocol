@@ -1,5 +1,5 @@
-//! Small pieces of requests and replies: a registration's element, the edits a request
-//! carries, the panel, links and directory elements, and a few helpers.
+//! Small pieces of requests and replies: a registration's element, a receiver's latency,
+//! the panel, links and directory elements, and a few helpers.
 
 use super::*;
 
@@ -20,26 +20,6 @@ pub(super) fn reg_element(handle: Option<&str>, r: &Reg) -> Element {
         e = e.with_attr("status", s);
     }
     e
-}
-
-/// The `audio.*` attributes of a request, as [`Change::audio`] edits.
-pub(super) fn audio_edits(m: &Element) -> Vec<(String, String)> {
-    prefixed(m, "audio.")
-}
-
-/// The `capture.*` attributes, as [`Change::capture`] edits.
-pub(super) fn capture_edits(m: &Element) -> Vec<(String, String)> {
-    prefixed(m, "capture.")
-}
-
-/// The `sitelink.*` attributes, as [`Change::sitelink`] edits.
-pub(super) fn sitelink_edits(m: &Element) -> Vec<(String, String)> {
-    prefixed(m, "sitelink.")
-}
-
-/// The `aes67.*` attributes, as [`Change::aes67`] edits.
-pub(super) fn aes67_edits(m: &Element) -> Vec<(String, String)> {
-    prefixed(m, "aes67.")
 }
 
 /// The latency of a `<receiver_latency receiver ms>` (idn-routing.md §A.12): `ms` empty
@@ -76,11 +56,6 @@ pub(super) fn panel_element(s: &Settings, locked: bool) -> Element {
         .with_attr("locked", b(locked))
 }
 
-/// The `listen.*` attributes, as [`Change::listen`] edits.
-pub(super) fn listen_edits(m: &Element) -> Vec<(String, String)> {
-    prefixed(m, "listen.")
-}
-
 /// `<links><link name addr up speed_mbps/>…</links>`: the machine's network links (N5,
 /// idn-site-manager.md §SM.7.2).
 pub(super) fn links_element() -> Element {
@@ -99,86 +74,14 @@ pub(super) fn links_element() -> Element {
     e
 }
 
-/// The `data.*` attributes, as [`Change::data`] edits.
-pub(super) fn data_edits(m: &Element) -> Vec<(String, String)> {
-    prefixed(m, "data.")
-}
-
-/// The `omt.*` attributes, as [`Change::omt`] edits.
-pub(super) fn omt_edits(m: &Element) -> Vec<(String, String)> {
-    prefixed(m, "omt.")
-}
-
-/// The `captions.*` attributes, as [`Change::captions`] edits.
-pub(super) fn captions_edits(m: &Element) -> Vec<(String, String)> {
-    prefixed(m, "captions.")
-}
-
-/// The `netaudio.*` attributes, as [`Change::netaudio`] edits.
-pub(super) fn netaudio_edits(m: &Element) -> Vec<(String, String)> {
-    prefixed(m, "netaudio.")
-}
-
-/// The `routers.*` attributes, as [`Change::routers`] edits.
-pub(super) fn routers_edits(m: &Element) -> Vec<(String, String)> {
-    prefixed(m, "routers.")
-}
-
-/// The `sitemanager.*` attributes, as [`Change::sitemanager`] edits.
-pub(super) fn sitemanager_edits(m: &Element) -> Vec<(String, String)> {
-    prefixed(m, "sitemanager.")
-}
-
-/// The `sites.*` attributes, as [`Change::sites`] edits (§N.43).
-pub(super) fn sites_edits(m: &Element) -> Vec<(String, String)> {
-    prefixed(m, "sites.")
-}
-
-/// The `apps.*` attributes, as [`Change::apps`] edits.
-pub(super) fn apps_edits(m: &Element) -> Vec<(String, String)> {
-    prefixed(m, "apps.")
-}
-
-/// `service_on="ID"` or `service_off="ID"`, as [`Change::service`].
-pub(super) fn service_switch(m: &Element) -> Option<(String, bool)> {
-    m.attr("service_on")
-        .map(|id| (id.to_owned(), true))
-        .or_else(|| m.attr("service_off").map(|id| (id.to_owned(), false)))
-}
-
-/// `service_run="ID"` / `service_stop="ID"`: a service on or off for now only, its start
-/// by itself as it was (§N.14.4).
-pub(super) fn service_now_switch(m: &Element) -> Option<(String, bool)> {
-    m.attr("service_run")
-        .map(|id| (id.to_owned(), true))
-        .or_else(|| m.attr("service_stop").map(|id| (id.to_owned(), false)))
-}
-
-fn prefixed(m: &Element, prefix: &str) -> Vec<(String, String)> {
-    m.attrs
-        .iter()
-        .filter_map(|(k, v)| Some((k.strip_prefix(prefix)?.to_owned(), v.clone())))
-        .collect()
-}
-
-/// The `video.*` attributes of a request, as [`Change::video`] edits.
-pub(super) fn video_edits(m: &Element) -> Vec<(String, String)> {
-    m.attrs
-        .iter()
-        .filter_map(|(k, v)| Some((k.strip_prefix("video.")?.to_owned(), v.clone())))
-        .collect()
-}
-
 /// Whether this machine hosts the site's server (and so its Site Manager): the server
 /// setting names this machine.
 pub(super) fn hosts_server(s: &Settings) -> bool {
     let Some(server) = s.server.as_deref() else {
         return false;
     };
-    let host = idn_open_protocol::web::split_host(server)
-        .0
-        .to_ascii_lowercase();
-    idn_open_protocol::web::is_loopback_name(&host)
+    let host = idn_web::split_host(server).0.to_ascii_lowercase();
+    idn_web::is_loopback_name(&host)
         || s.interface.as_deref() == Some(host.as_str())
         || host == idn_open_protocol::discovery::hostname().to_ascii_lowercase()
         || host.split('.').next()
@@ -218,7 +121,6 @@ pub(super) fn directory_element(e: &Enrollment, id: &str) -> Element {
             .with_attr("fp", &x.fingerprint)
             .with_attr("name", &x.name)
             .with_attr("kind", &x.kind)
-            .with_attr("admin", if x.admin { "true" } else { "false" })
             .with_attr("address", &x.address.ip().to_string())
             .with_attr("port", &x.address.port().to_string());
         if x.tcp {

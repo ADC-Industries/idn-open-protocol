@@ -140,8 +140,7 @@ impl Machine {
         e
     }
 
-    /// The report's `machine` element read; `None` when it has none (a sender older
-    /// than it).
+    /// The report's `machine` element read; `None` when it has none.
     pub fn read(report: &Element) -> Option<Machine> {
         let m = report.child("machine")?;
         let s = |k: &str| m.attr(k).unwrap_or("").to_owned();
@@ -173,6 +172,63 @@ pub struct HealthValue {
     pub value: serde_json::Value,
     /// When it was read, ms since 1970.
     pub time_ms: i64,
+}
+
+/// The health value names (idn-node.md §N.47.1), one list for every sender (the Node,
+/// Android) and reader.
+pub mod health {
+    /// The CPU in use over the interval, in percent.
+    pub const CPU_PERCENT: &str = "health/cpu/percent";
+    /// Memory available, in bytes.
+    pub const MEMORY_AVAILABLE: &str = "health/memory/available_bytes";
+    /// Memory in all, in bytes.
+    pub const MEMORY_TOTAL: &str = "health/memory/total_bytes";
+    /// Swap in use, in bytes.
+    pub const SWAP_USED: &str = "health/swap/used_bytes";
+    /// Seconds since the machine started.
+    pub const UPTIME: &str = "health/uptime_s";
+    /// When the machine started, ms since 1970.
+    pub const BOOT_MS: &str = "health/boot_ms";
+    /// The sender's own memory, in bytes.
+    pub const SELF_MEMORY: &str = "health/self/memory_bytes";
+    /// The sender's own CPU, in percent of one core.
+    pub const SELF_CPU_PERCENT: &str = "health/self/cpu_percent";
+
+    /// A sensor or zone label as a name part: lower case, anything but letters and digits
+    /// as `_`.
+    pub fn label(label: &str) -> String {
+        label
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+
+    /// A temperature: `health/temperature/<label>_c` (label as [`label`] makes it).
+    pub fn temperature(sensor: &str) -> String {
+        format!("health/temperature/{}_c", label(sensor))
+    }
+
+    /// A volume's free bytes: `health/disk/<volume>/free_bytes`.
+    pub fn disk_free(volume: &str) -> String {
+        format!("health/disk/{volume}/free_bytes")
+    }
+
+    /// A volume's size: `health/disk/<volume>/total_bytes`.
+    pub fn disk_total(volume: &str) -> String {
+        format!("health/disk/{volume}/total_bytes")
+    }
+
+    /// Whether a watched process runs: `health/process/<level>/running` (`level` already
+    /// made safe as a topic level).
+    pub fn process_running(level: &str) -> String {
+        format!("health/process/{level}/running")
+    }
 }
 
 /// The report's `health` element (`<health><value name value time_ms/>…</health>`,
@@ -242,12 +298,12 @@ mod tests {
         };
         let health = [
             HealthValue {
-                name: "health/cpu/percent".into(),
+                name: health::CPU_PERCENT.into(),
                 value: serde_json::json!(12.5),
                 time_ms: 2000,
             },
             HealthValue {
-                name: "health/temperature/cpu_c".into(),
+                name: health::temperature("CPU"),
                 value: serde_json::json!(55),
                 time_ms: 2000,
             },

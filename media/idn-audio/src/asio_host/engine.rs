@@ -332,6 +332,16 @@ impl State {
                     }
                     Err(_) => a.rate = o.rate,
                 }
+                // Took the call but kept its rate: the stream would run at another rate
+                // than it was made for (bug run 2026-12).
+                if a.rate != o.rate {
+                    let msg = format!(
+                        "the ASIO driver stays at {} Hz, not {} Hz (an external clock?)",
+                        a.rate, o.rate
+                    );
+                    self.active = None;
+                    return Err(err(ErrorKind::UnsupportedConfig, msg));
+                }
             }
             a.asked_frames = o.frames;
             a.frames.store(

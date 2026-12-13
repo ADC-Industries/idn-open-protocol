@@ -7,7 +7,7 @@ use crate::supervisor::BridgeState;
 use idn_common::sync::LockOk as _;
 use idn_common::sync::RwLockOk as _;
 use idn_open_protocol::link::{Identity, LinkConfig};
-use idn_open_protocol::node::bridges::{
+use idn_node_support::bridges::{
     Aes67Bridges, AppsSetting, AudioBridges, CaptionsSetting, CaptureBridges, DataSetting,
     ListenSetting, NetAudioSetting, OmtBridges, RoutersSetting, Runs, ServicesNow, ServicesOff,
     SiteLinkSetting, SiteManagerSetting,
@@ -18,7 +18,8 @@ use idn_open_protocol::node::routing::{
 use idn_open_protocol::node::video::VideoSettings;
 use idn_open_protocol::node::{MAJOR, is_certificate_verify_input, wire};
 use idn_open_protocol::secure::SiteKey;
-use idn_open_protocol::trust::pki::{KeyFile, write_private};
+use idn_common::fsutil::write_private;
+use idn_open_protocol::trust::pki::KeyFile;
 use idn_open_protocol::trust::proto::{b64, unb64};
 use idn_open_protocol::trust::{DeviceRole, Enrollment, EnrollmentConfig, TrustState};
 use idn_open_protocol::xml::Element;
@@ -49,6 +50,7 @@ mod trial;
 
 mod links;
 
+mod approval;
 mod crash_reports;
 mod pairing;
 pub mod problems;
@@ -59,6 +61,8 @@ mod site_clock;
 mod site_here;
 mod sites;
 mod status_of;
+mod status_parts;
+pub(crate) use status_parts::{AudioAppsNow, ServiceNow, SitesNow, StatusParts};
 
 mod config;
 mod elements;
@@ -69,8 +73,12 @@ pub use config::{
 };
 use config::installed_with_node;
 use elements::*;
-use setting::{Prepared, apply_to};
-pub use sites::{LinkConn, RememberedSite, SiteRole, SiteVia};
+use setting::{Commit, Prepared, apply_to};
+/// The settings' table (code review 2026-12): `idn-node set`'s names and the panel's
+/// body as a change.
+pub use setting::table::cli_setting;
+pub(crate) use setting::table::change_from_panel;
+pub use sites::{LinkConn, RememberedSite, SiteVia};
 
 /// The default panel port (§N.6).
 pub const PANEL_PORT: u16 = idn_common::ports::NODE_LOOPBACK_API;
@@ -81,18 +89,27 @@ pub(crate) static MACHINE_RATE: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(idn_open_protocol::node::rate::DEFAULT);
 
 /// The status's numbers that move at every read with nothing having happened: the site
-/// clock's `offset_ns`, `delay_ns` and `jitter_ns`, the Node's `uptime_s`, the machine's
-/// `cpu_percent`, `gpu_percent` and `mem_free`, each service's `for_s`. Left out when
-/// telling whether the site report or the panel's status changed (they still go in both).
+/// clock's `offset_ns`, `delay_ns`, `jitter_ns` and `rate_ppm` (the panel's, from its
+/// `<map>`), the Node's `uptime_s`, the machine's `cpu_percent`, `gpu_percent` and
+/// `mem_free`, each service's `for_s`, a route's lane
+/// lock (`lock`, `lock_ms`, `lock_ppm`, `lock_ended`: its drift moves all the time) and
+/// cost (`cost`). Left out when telling whether the site report or the panel's status
+/// changed (they still go in both).
 pub(crate) const RUNNING_NUMBERS: &[&str] = &[
     "offset_ns",
     "delay_ns",
     "jitter_ns",
+    "rate_ppm",
     "uptime_s",
     "cpu_percent",
     "gpu_percent",
     "mem_free",
     "for_s",
+    "lock",
+    "lock_ms",
+    "lock_ppm",
+    "lock_ended",
+    "cost",
 ];
 
 /// A program's outgoing messages, waiting for its connection's writer, by size: past
@@ -199,6 +216,10 @@ pub struct Reg {
     pub origin: Option<idn_open_protocol::node::routing::AudioOrigin>,
     /// A receiver's routed channels: the transport their sound comes by (§A.16).
     pub via: BTreeMap<u16, String>,
+    /// A receiver's playing channels: their lane's lock, as the program reports it.
+    pub lock: BTreeMap<u16, idn_open_protocol::audio::LaneLock>,
+    /// A receiver's playing channels: their lane's cost, as the program reports it.
+    pub cost: BTreeMap<u16, idn_open_protocol::audio::LaneCost>,
 }
 
 /// An alert for the Site Manager (idn-site-manager.md §SM.7.1), with the typed event it carries (§N.41).
@@ -275,6 +296,9 @@ pub struct NodeCore {
     /// record are swept: a sweep between them deleted the new slot. Taken after
     /// `changing` when both are.
     making_slot: Mutex<()>,
+    /// The remembered sites' records as last read (§N.43.1), read again once their files
+    /// change.
+    records: sites::RecordCache,
     device_key: KeyFile,
     device_open: Arc<Identity>,
     link: LinkConfig,
@@ -286,7 +310,7 @@ pub struct NodeCore {
     /// Panel tokens: (token, issued, full: may change who uses the Node; F6-1).
     tokens: Mutex<Vec<(String, Instant, bool)>>,
     /// Opens IDN Data's panel from this one: its key goes to IDN Data in its environment.
-    data_panel: idn_open_protocol::web::HandOff,
+    data_panel: idn_web::HandOff,
     stop: AtomicBool,
     started: Instant,
     /// Site Managers found on the LAN while no server is set (§N.11.4).
@@ -299,28 +323,29 @@ pub struct NodeCore {
     /// When programs were last told a matrix watches the levels (§A.15).
     levels_told: Mutex<Option<Instant>>,
     /// Relayed pairings asked by programs here (§N.42.3): ticket → the program that asked
-    /// (its file, and its connection)
-    /// (only it is answered; the newest 64 kept).
-    key_tickets: Mutex<BTreeMap<u64, (String, u64)>>,
-    /// Goes up with every change to whether services run (a restart's "on again" is
-    /// skipped when another change came in meanwhile).
-    service_changes: std::sync::atomic::AtomicU64,
+    /// (its file, its account, and its connection: only it is answered). The newest 64
+    /// kept.
+    key_tickets: Mutex<BTreeMap<u64, (String, Option<idn_open_protocol::diag::Owner>, u64)>>,
+    /// Goes up with every change made to whether a service runs, by service (a restart's
+    /// "on again" is skipped when that service was switched meanwhile).
+    service_changes: Mutex<BTreeMap<String, u64>>,
     /// The site clock while it runs, its ports, and why it doesn't when it can't.
     clock: Mutex<ClockSlot>,
+    /// With the clock's protocol automatic (idn-clock.md §C.8): whether it runs as a
+    /// bridge (v1 and v2) now, and since when it has run as it does.
+    clock_auto: Mutex<(bool, std::time::Instant)>,
     /// The clock's offset sampled once a second while it is locked, the last minute's:
     /// its jitter (N5, idn-site-manager.md §SM.7.2).
     offsets: Mutex<std::collections::VecDeque<(std::time::Instant, f64)>>,
     /// The services the Node service runs itself (the site link, AES67), by id.
     node_services: Mutex<BTreeMap<String, BridgeState>>,
     /// Wrong simple-mode PINs in a row, and since when they are refused (§N.20).
-    pin_lock: idn_open_protocol::web::PinLock,
+    pin_lock: idn_web::PinLock,
     /// Look for a Site Manager now, not at the next half minute (§N.22).
     search_now: AtomicBool,
     /// A crash report kept since the site loop last looked: it looks at the folder now,
     /// not at its next minute.
     crash_kept: AtomicBool,
-    /// An update being fetched (idn-site-manager.md §SM.9); after that, the files say where it is.
-    update: Mutex<Option<crate::update::Progress>>,
     /// The site's newest release for this machine as last asked (`check_updates`,
     /// idn-node.md §N.42): its version (empty: none) and when the answer came.
     update_available: Mutex<Option<(String, u64)>>,
@@ -335,7 +360,7 @@ pub struct NodeCore {
     alerts: Arc<Mutex<VecDeque<Alert>>>,
     /// Typed failure events (§N.41): this Node's own and its programs', for its push
     /// channel; its own and the programs' go on to the Site Manager rate-limited.
-    pub(crate) problem_events: Arc<idn_open_protocol::web::problems::Events>,
+    pub(crate) problem_events: Arc<idn_web::problems::Events>,
     /// What the Node's own watch found wrong last (§N.41), by problem name.
     problems_now: Mutex<BTreeMap<String, serde_json::Value>>,
     /// The media folder and the files to and from other machines (§N.25).

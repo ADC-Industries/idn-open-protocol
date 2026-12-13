@@ -47,7 +47,7 @@ use idn_open_protocol::trust::{
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -190,6 +190,10 @@ pub fn picture_record(keyframe: bool, pts_ms: i64, data: &[u8]) -> Vec<u8> {
     buf
 }
 
+/// How long a disconnected desktop worker's sessions wait for the next worker (the
+/// service launches it after the old one exits, on a desktop switch) before they end.
+pub const WORKER_RETURN_WAIT: Duration = Duration::from_secs(15);
+
 /// How long the person at the machine has to allow a screen session (§N.48.3); no answer
 /// in that time refuses it.
 pub const ASK_WAIT: Duration = idn_input::ask::ASK_WAIT;
@@ -271,10 +275,17 @@ pub struct Remote {
     /// Sessions between their start's arrival and their entry in `sessions` (a question
     /// on screen, the capture opening): a start sent again meanwhile is refused.
     starting: Mutex<std::collections::HashSet<String>>,
+    /// Sessions stopped while still starting: their start ends refused (it went on and
+    /// opened the session for a viewer already gone; bug run 2026-12). Taken after
+    /// `starting` when both are held.
+    cancelled: Mutex<std::collections::HashSet<String>>,
     /// The in-session helper, when one is connected (idn-node.md §N.48.2): it does the capture and
     /// input the service (session 0) can't. `None` means the Node does it directly
     /// (Linux, tests, or before the helper connects).
     worker: Mutex<Option<Arc<crate::link::worker::WorkerConn>>>,
+    /// How many workers have attached: a disconnected worker's sessions end only if none
+    /// attached since ([`Remote::detach_worker`]).
+    worker_attaches: AtomicU64,
     /// The desktop worker the service launched last, and its secret (Windows).
     launches: Arc<crate::link::worker::Launches>,
     /// The Node runs in the person's own desktop session (not as the service): with no
@@ -365,7 +376,9 @@ impl Remote {
             held: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             starting: Mutex::new(std::collections::HashSet::new()),
+            cancelled: Mutex::new(std::collections::HashSet::new()),
             worker: Mutex::new(None),
+            worker_attaches: AtomicU64::new(0),
             launches: Arc::default(),
             interactive: AtomicBool::new(false),
             banners: Mutex::new(HashMap::new()),
@@ -416,6 +429,7 @@ impl Remote {
                 return false;
             }
             *w = Some(conn.clone());
+            self.worker_attaches.fetch_add(1, Ordering::Relaxed);
         }
         for (session, h) in self.sessions.lock_ok().iter() {
             if let Some(p) = h.params {
@@ -426,15 +440,31 @@ impl Remote {
         true
     }
 
-    /// The worker disconnected: stop the sessions it was serving (capture goes with it),
-    /// but only if this is still the current worker (a newer one may have replaced it).
-    pub fn detach_worker(&self, conn: &Arc<crate::link::worker::WorkerConn>) {
+    /// The worker disconnected (if this is still the current worker: a newer one may have
+    /// replaced it): the sessions it was serving wait [`WORKER_RETURN_WAIT`] for the next
+    /// one, and end unless one connected by then. On a desktop switch the old helper
+    /// exits before the service launches the new one, so ending them at once left the new
+    /// helper nothing to resume (bug run 2026-12).
+    pub fn detach_worker(self: &Arc<Self>, conn: &Arc<crate::link::worker::WorkerConn>) {
         let mut w = self.worker.lock_ok();
         if w.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn)) {
             *w = None;
+            let at = self.worker_attaches.load(Ordering::Relaxed);
             drop(w);
-            self.stop_all();
             idn_open_protocol::log::log("remote: the desktop worker disconnected");
+            let me = Arc::downgrade(self);
+            crate::link::client::runtime().spawn(async move {
+                tokio::time::sleep(WORKER_RETURN_WAIT).await;
+                let Some(me) = me.upgrade() else {
+                    return;
+                };
+                // Under the worker's lock: a helper attaching meanwhile either came first
+                // (and resumed them) or finds them ended.
+                let w = me.worker.lock_ok();
+                if w.is_none() && me.worker_attaches.load(Ordering::Relaxed) == at {
+                    me.stop_all();
+                }
+            });
         }
     }
 
@@ -659,13 +689,18 @@ impl Remote {
                 ));
             }
         }
-        struct Starting<'a>(&'a Mutex<std::collections::HashSet<String>>, String);
+        struct Starting<'a>(&'a Remote, String);
         impl Drop for Starting<'_> {
             fn drop(&mut self) {
-                self.0.lock_ok().remove(&self.1);
+                let mut starting = self.0.starting.lock_ok();
+                starting.remove(&self.1);
+                self.0.cancelled.lock_ok().remove(&self.1);
             }
         }
-        let _starting = Starting(&self.starting, session.clone());
+        let _starting = Starting(self, session.clone());
+        // Stopped meanwhile (bug run 2026-12).
+        let stopped_early = || self.cancelled.lock_ok().contains(&session);
+        let early = "stopped before it started";
         let user = if b.user.is_empty() {
             "someone".to_owned()
         } else {
@@ -690,6 +725,10 @@ impl Remote {
                 return Err(e);
             }
             notify = true;
+        }
+        if stopped_early() {
+            self.refused(&via, &session, &user, b.control, early);
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, early));
         }
         let fps = b.fps.unwrap_or(15).clamp(1, 60);
         let bitrate = b.bitrate.unwrap_or(4_000_000);
@@ -740,6 +779,16 @@ impl Remote {
                 size
             }
         };
+        // Stopped while the capture opened: it is closed again.
+        if stopped_early() {
+            stop.store(true, Ordering::Relaxed);
+            if let Some(w) = self.worker() {
+                w.stop_capture(&session);
+            }
+            self.banners.lock_ok().remove(&session);
+            self.refused(&via, &session, &user, b.control, early);
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, early));
+        }
         let me = self.clone();
         let controlling = b.control;
         let writer_stop = stop.clone();
@@ -859,6 +908,15 @@ impl Remote {
         if let Some(h) = self.sessions.lock_ok().get_mut(&b.session) {
             h.end();
         }
+        // Still starting (its question on screen, its capture opening): its start ends
+        // refused, the question taken off the screen (bug run 2026-12).
+        let starting = {
+            let starting = self.starting.lock_ok();
+            starting.contains(&b.session) && self.cancelled.lock_ok().insert(b.session.clone())
+        };
+        if starting && let Some(w) = self.worker() {
+            w.cancel_ask(&b.session);
+        }
         // The worker stops capturing.
         if let Some(w) = self.worker() {
             w.stop_capture(&b.session);
@@ -894,7 +952,24 @@ impl Remote {
         // Only for a session this machine is showing (its banner on, its start audited).
         // A new viewer's first input often follows a join; ask for a keyframe so a late
         // decoder can start. (Harmless if one is already due.)
+        let worker = self.worker();
         match self.sessions.lock_ok().get(&b.session) {
+            // Ended (its pump still closing; a worker session's capture already let go):
+            // nothing is injected for it any more, by the helper or the Node (bug run 2026-12).
+            Some(h) if h.stop.load(Ordering::Relaxed) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "no such screen session",
+                ));
+            }
+            // A worker's session waiting for the next worker ([`Remote::detach_worker`]):
+            // nothing is injected from the Node meanwhile.
+            Some(h) if h.params.is_some() && worker.is_none() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "the desktop helper is reconnecting",
+                ));
+            }
             Some(h) if h.controlling => h.want_key.store(true, Ordering::Relaxed),
             Some(_) => {
                 return Err(io::Error::new(
@@ -911,7 +986,7 @@ impl Remote {
         }
         // The helper injects on the interactive desktop when one is connected; otherwise
         // the Node does (Linux, tests).
-        if let Some(worker) = self.worker() {
+        if let Some(worker) = worker {
             let events = serde_json::to_value(&b.events).unwrap_or_default();
             let clip = worker.input(&b.session, &events).await;
             return clipboard_answer(clip);
@@ -921,7 +996,12 @@ impl Remote {
         let mut held = self.held.lock_ok();
         // Checked again under the locks: a session that ended since the check above has
         // already let go of its keys, and nothing may be pressed for it afterwards.
-        if !self.sessions.lock_ok().contains_key(&b.session) {
+        let live = self
+            .sessions
+            .lock_ok()
+            .get(&b.session)
+            .is_some_and(|h| !h.stop.load(Ordering::Relaxed));
+        if !live {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "no such screen session",
@@ -1118,8 +1198,170 @@ fn monitors_json() -> Vec<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::clipboard_answer;
+    use super::*;
+    use crate::link::worker::{CaptureParams, WorkerConn};
     use idn_open_protocol::trust::MAX_REMOTE_TEXT;
+
+    /// A desktop switch: the old helper leaves before the service launches the new one.
+    /// The worker's session waits for it (no input meanwhile), and its capture is asked of
+    /// the new helper.
+    #[test]
+    fn a_worker_session_is_resumed_on_the_helper_that_connects_after_the_old_one_left() {
+        let d = idn_common::testing::TempDir::new("remote-worker");
+        let node = LinkClient::start(crate::link::client::LinkConfig {
+            state_dir: d.to_path_buf(),
+            name: "remote".into(),
+            version: "test".into(),
+            sites: None,
+            settings: None,
+            carrier: None,
+        })
+        .unwrap();
+        let r = Remote::new(node.clone(), true, Arc::new(LogStation::default()));
+        let (old, _old_rx) = WorkerConn::for_tests();
+        assert!(r.attach_worker(old.clone(), false));
+        let (tx, _frames) = tokio::sync::mpsc::channel(4);
+        let p = CaptureParams {
+            monitor: None,
+            fps: 15,
+            bitrate: 1_000_000,
+            pointer: true,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        r.sessions.lock_ok().insert(
+            "s1".into(),
+            SessionHandle {
+                stop: stop.clone(),
+                want_key: Arc::new(AtomicBool::new(false)),
+                user: "op".into(),
+                controlling: true,
+                notify: true,
+                frame_tx: Some(tx),
+                params: Some(p),
+            },
+        );
+        r.detach_worker(&old);
+        assert!(!stop.load(Ordering::Relaxed), "not ended at once");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let e = rt
+            .block_on(r.input(br#"{"session":"s1","events":[]}"#))
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotConnected, "{e}");
+        let (new, mut rx) = WorkerConn::for_tests();
+        assert!(r.attach_worker(new, true));
+        let sent = WorkerConn::sent(&mut rx);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["op"], "start");
+        assert_eq!(sent[0]["session"], "s1");
+        assert_eq!(sent[0]["user"], "op");
+        node.stop();
+    }
+
+    /// A worker session stopped while its helper is away (its pump still closing) takes no
+    /// more input: none reaches the Node's own injector (bug run 2026-12).
+    #[test]
+    fn an_ended_session_takes_no_input_from_the_node() {
+        let d = idn_common::testing::TempDir::new("remote-ended-input");
+        let node = LinkClient::start(crate::link::client::LinkConfig {
+            state_dir: d.to_path_buf(),
+            name: "remote".into(),
+            version: "test".into(),
+            sites: None,
+            settings: None,
+            carrier: None,
+        })
+        .unwrap();
+        let r = Remote::new(node.clone(), true, Arc::new(LogStation::default()));
+        let (old, _old_rx) = WorkerConn::for_tests();
+        assert!(r.attach_worker(old.clone(), false));
+        let (tx, _frames) = tokio::sync::mpsc::channel(4);
+        r.sessions.lock_ok().insert(
+            "s1".into(),
+            SessionHandle {
+                stop: Arc::new(AtomicBool::new(false)),
+                want_key: Arc::new(AtomicBool::new(false)),
+                user: "op".into(),
+                controlling: true,
+                notify: true,
+                frame_tx: Some(tx),
+                params: Some(CaptureParams {
+                    monitor: None,
+                    fps: 15,
+                    bitrate: 1_000_000,
+                    pointer: true,
+                }),
+            },
+        );
+        r.detach_worker(&old);
+        r.stop(br#"{"session":"s1"}"#).unwrap();
+        // (Still listed until its pump closes.)
+        assert!(r.sessions.lock_ok().contains_key("s1"));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let e = rt
+            .block_on(r.input(br#"{"session":"s1","events":[]}"#))
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        node.stop();
+    }
+
+    /// A stop that comes while the person at the machine is asked ends the start refused,
+    /// the question taken off the screen (it went on, and opened the session for a viewer
+    /// already gone; bug run 2026-12).
+    #[test]
+    fn a_stop_while_the_person_is_asked_ends_the_start() {
+        let d = idn_common::testing::TempDir::new("remote-stop-asking");
+        let node = LinkClient::start(crate::link::client::LinkConfig {
+            state_dir: d.to_path_buf(),
+            name: "remote".into(),
+            version: "test".into(),
+            sites: None,
+            settings: None,
+            carrier: None,
+        })
+        .unwrap();
+        let r = Remote::new(node.clone(), true, Arc::new(LogStation::default()));
+        let (w, mut rx) = WorkerConn::for_tests();
+        assert!(r.attach_worker(w, false));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let start = r.handle_request(
+            "remote.screen.start",
+            br#"{"session":"s1","user":"op"}"#,
+            Uplink::Link(node.clone()),
+        );
+        let stop = async {
+            // (The question on screen by then.)
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            r.handle_request(
+                "remote.screen.stop",
+                br#"{"session":"s1"}"#,
+                Uplink::Link(node.clone()),
+            )
+            .await
+        };
+        let (started, stopped) = rt.block_on(async {
+            tokio::join!(tokio::time::timeout(Duration::from_secs(5), start), stop)
+        });
+        let (status, why) = started.expect("the start ended at the stop").unwrap();
+        assert_eq!(status, wire::ST_REFUSED);
+        assert!(String::from_utf8_lossy(&why).contains("stopped"));
+        assert_eq!(stopped.unwrap().0, wire::ST_OK);
+        assert!(r.sessions.lock_ok().is_empty());
+        let ops: Vec<String> = WorkerConn::sent(&mut rx)
+            .iter()
+            .map(|v| v["op"].as_str().unwrap_or("").to_owned())
+            .collect();
+        assert!(ops.iter().any(|o| o == "ask") && ops.iter().any(|o| o == "ask_end"), "{ops:?}");
+        node.stop();
+    }
 
     /// The station's clipboard goes up only within the cap; over it, an error, never an
     /// answer the trust connection can't carry.

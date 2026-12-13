@@ -151,8 +151,8 @@ fn read_table(path: &Path, file: &str) -> io::Result<toml::Table> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(toml::Table::new()),
         Err(e) => return Err(e),
     };
-    let text =
-        String::from_utf8(bytes).map_err(|_| invalid(format!("{file} isn't UTF-8: {FIX_FIRST}")))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| invalid(format!("{file} isn't UTF-8: {FIX_FIRST}")))?;
     toml::from_str(&text)
         .map_err(|e| invalid(format!("{}: {FIX_FIRST}", unreadable(file, &text, &e))))
 }
@@ -286,7 +286,7 @@ fn put(
     doc.extend(t);
     let text = toml::to_string(&doc).map_err(|e| invalid(e.to_string()))?;
     // (Private: it holds the site's passphrase key and the password hashes.)
-    idn_open_protocol::trust::pki::write_private(&path, text.as_bytes())?;
+    idn_common::fsutil::write_private(&path, text.as_bytes())?;
     shown(doc)
 }
 
@@ -388,7 +388,7 @@ pub fn set_enabled(state: &Path, name: &str, on: bool) -> io::Result<usize> {
     let text = toml::to_string(&t).map_err(|e| invalid(e.to_string()))?;
     let _: crate::link::modules::Settings =
         toml::from_str(&text).map_err(|e| invalid(format!("not valid: {e}")))?;
-    idn_open_protocol::trust::pki::write_private(&path, text.as_bytes())?;
+    idn_common::fsutil::write_private(&path, text.as_bytes())?;
     Ok(n)
 }
 
@@ -406,7 +406,7 @@ pub fn remove(state: &Path, name: &str) -> io::Result<bool> {
             return Ok(false);
         }
         let text = toml::to_string(&doc).map_err(|e| invalid(e.to_string()))?;
-        idn_open_protocol::trust::pki::write_private(&path, text.as_bytes())?;
+        idn_common::fsutil::write_private(&path, text.as_bytes())?;
         return Ok(true);
     }
     match std::fs::remove_file(path) {
@@ -613,7 +613,7 @@ pub fn set_secret(state: &Path, name: &str, value: Option<&str>) -> io::Result<(
         }
     }
     let text = toml::to_string(&s).map_err(|e| invalid(e.to_string()))?;
-    idn_open_protocol::trust::pki::write_private(&secrets_path(state), text.as_bytes())?;
+    idn_common::fsutil::write_private(&secrets_path(state), text.as_bytes())?;
     if value.is_none() {
         idn_common::fsutil::remove_set_asides(&secrets_path(state));
     }
@@ -715,7 +715,10 @@ mod tests {
         )
         .unwrap();
         let s = crate::link::modules::load(&d).settings;
-        assert!(!s.modbus[0].enabled && !s.health.unwrap().enabled, "off by default");
+        assert!(
+            !s.modbus[0].enabled && !s.health.unwrap().enabled,
+            "off by default"
+        );
         assert_eq!(set_enabled(&d, "plc", true).unwrap(), 2);
         let s = crate::link::modules::load(&d).settings;
         assert!(s.modbus[0].enabled && s.health.unwrap().enabled);
@@ -756,7 +759,10 @@ mod tests {
         // A wrong file in a backup writes nothing.
         let bad = json!({"idn_settings": 1, "files": {"node": "name = \"z\"", "m": "[[modbus]]\nname = 1"}});
         assert!(restore(&e, &bad, false, None).is_err());
-        assert_eq!(crate::link::modules::load(&e).settings.name.as_deref(), Some("a"));
+        assert_eq!(
+            crate::link::modules::load(&e).settings.name.as_deref(),
+            Some("a")
+        );
         // Secrets: names only, removable.
         assert_eq!(secret_names(&d), ["batch"]);
         set_secret(&d, "batch", None).unwrap();
@@ -886,9 +892,16 @@ mod tests {
         .unwrap();
         let doc = read_document(&path);
         assert_eq!(doc["health"]["processes"][0].as_str(), Some("b.exe"));
-        assert_eq!(doc["keep_awake"].as_bool(), Some(false), "the Node's part kept");
+        assert_eq!(
+            doc["keep_awake"].as_bool(),
+            Some(false),
+            "the Node's part kept"
+        );
         assert_eq!(doc["psk"].as_str(), Some(psk.as_str()));
-        assert!(doc.get("future").is_none(), "a whole write writes the rest as given");
+        assert!(
+            doc.get("future").is_none(),
+            "a whole write writes the rest as given"
+        );
         // One Node table: the rest of the document kept.
         set_node(&d, &json!({"video": {"threads": 6}}), None).unwrap();
         let doc = read_document(&path);
@@ -898,7 +911,10 @@ mod tests {
         assert!(set_node(&d, &json!({"video": {"threads": 0}}), None).is_err());
         // Modules on and off, and the modules' part removed: the Node's part stays.
         assert_eq!(set_enabled(&d, "node", true).unwrap(), 1);
-        assert_eq!(read_document(&path)["video"]["threads"].as_integer(), Some(6));
+        assert_eq!(
+            read_document(&path)["video"]["threads"].as_integer(),
+            Some(6)
+        );
         assert!(remove(&d, "node").unwrap());
         let doc = read_document(&path);
         assert!(doc.get("health").is_none());
@@ -937,12 +953,21 @@ mod tests {
         .unwrap();
         let answers = [
             text,
-            write(&d, "node", &json!({"health": {"processes": ["b.exe"]}}), None).unwrap(),
+            write(
+                &d,
+                "node",
+                &json!({"health": {"processes": ["b.exe"]}}),
+                None,
+            )
+            .unwrap(),
             set_node(&d, &json!({"keep_awake": false}), None).unwrap(),
         ];
         for a in answers {
             assert!(!a.contains(&psk) && !a.contains("$argon2"), "{a}");
-            assert!(!a.contains("lan_password") && !a.contains("panel_pin"), "{a}");
+            assert!(
+                !a.contains("lan_password") && !a.contains("panel_pin"),
+                "{a}"
+            );
             assert!(a.contains("BOOTH"), "{a}");
         }
         // Kept in the file all the same.
@@ -973,9 +998,20 @@ mod tests {
         let b = backup(&d);
         assert!(!b.to_string().contains(&psk), "{b}");
         assert!(b["files"].get("node").is_none());
-        assert!(b["left_out"]["node"].as_str().unwrap().contains("node.toml"));
+        assert!(
+            b["left_out"]["node"]
+                .as_str()
+                .unwrap()
+                .contains("node.toml")
+        );
         let refused = [
-            write(&d, "node", &json!({"health": {"processes": ["b.exe"]}}), None).unwrap_err(),
+            write(
+                &d,
+                "node",
+                &json!({"health": {"processes": ["b.exe"]}}),
+                None,
+            )
+            .unwrap_err(),
             write_text(&d, "node", "[health]\nprocesses = []\n", None).unwrap_err(),
             set_node(&d, &json!({"keep_awake": false}), None).unwrap_err(),
             remove(&d, "node").unwrap_err(),
@@ -985,11 +1021,19 @@ mod tests {
             let e = e.to_string();
             assert!(e.contains("fix the file") && !e.contains(&psk), "{e}");
         }
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad, "left as it was");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            bad,
+            "left as it was"
+        );
         // The modules' warnings say where only, too.
         let l = crate::link::modules::load(&d);
         assert!(!l.warnings.is_empty());
-        assert!(l.warnings.iter().all(|w| !w.contains(&psk)), "{:?}", l.warnings);
+        assert!(
+            l.warnings.iter().all(|w| !w.contains(&psk)),
+            "{:?}",
+            l.warnings
+        );
         // Module files are still written.
         write_text(&d, "m", "[health]\nprocesses = []\n", None).unwrap();
     }
@@ -1009,10 +1053,21 @@ mod tests {
         std::fs::write(d.join("own.toml"), "name = \"BOOTH\"\nkeep_awake = true\n").unwrap();
         let b = backup(&d);
         let t: toml::Table = toml::from_str(b["files"]["node"].as_str().unwrap()).unwrap();
-        assert_eq!(t["keep_awake"].as_bool(), Some(true), "the machine's own value");
-        assert!(t.get("video").is_none(), "a pushed table isn't the machine's");
+        assert_eq!(
+            t["keep_awake"].as_bool(),
+            Some(true),
+            "the machine's own value"
+        );
+        assert!(
+            t.get("video").is_none(),
+            "a pushed table isn't the machine's"
+        );
         assert_eq!(t["name"].as_str(), Some("BOOTH"));
-        assert_eq!(t["health"]["processes"][0].as_str(), Some("a.exe"), "the modules' part");
+        assert_eq!(
+            t["health"]["processes"][0].as_str(),
+            Some("a.exe"),
+            "the modules' part"
+        );
         assert!(t.get("site").is_none() && t.get("server").is_none());
         assert!(b["left_out"].as_object().unwrap().is_empty());
         // An own.toml that doesn't read: the Node's part left out and said.
@@ -1050,8 +1105,7 @@ mod tests {
         assert!(restart_needed(&node2, &node2, "NODE2", "NODE2").is_empty());
         assert!(restart_needed(&none, &none, "NODE2", "NODE2").is_empty());
         // Set to the same with spaces round it: the same name.
-        let spaced: crate::link::modules::Settings =
-            toml::from_str("name = \" NODE2 \"").unwrap();
+        let spaced: crate::link::modules::Settings = toml::from_str("name = \" NODE2 \"").unwrap();
         assert!(restart_needed(&none, &spaced, "NODE2", "NODE2").is_empty());
         // Really another.
         assert_eq!(

@@ -4,7 +4,7 @@
 
 use crate::Host;
 use crate::model::{Access, Channel, Handset, InstantFrom, Latency, Settings, UserSettings};
-use crate::record::Recorder;
+use crate::record::{self, Recorder};
 use crate::store::{self, Store, Transmission};
 use idn_common::sync::LockOk as _;
 use serde_json::{Value, json};
@@ -16,12 +16,16 @@ use std::time::{Duration, Instant};
 
 mod calls;
 mod channels;
+mod drivers;
+mod enrol;
 pub mod frames;
 mod handsets;
 mod messages;
 mod presence;
 mod publish;
 mod sessions;
+mod signin;
+mod sos;
 mod talk;
 mod tick;
 pub use frames::{Budget, FRAME_QUEUE_MAX, FrameQueue};
@@ -78,9 +82,14 @@ pub struct Who {
     /// every few seconds instead of the site's user list and password stamps; the
     /// session ends once it no longer holds.
     pub site_token: Option<SiteToken>,
+    /// The site program's key it signed in with (its Bearer, with [`Who::api`]): asked
+    /// about again every few seconds ([`crate::Host::is_program`]); the session ends once
+    /// the key no longer holds (changed or withdrawn).
+    pub program_key: Option<SiteToken>,
 }
 
-/// A site token a session signed in with: never shown (its `Debug` hides it).
+/// A site token, or the program's key, a session signed in with: never shown (its
+/// `Debug` hides it).
 #[derive(Clone, PartialEq, Eq)]
 pub struct SiteToken(pub String);
 
@@ -138,10 +147,10 @@ pub enum Program {
     Out,
 }
 
-/// What a session's connection is sent.
 /// The largest sound packet taken, bytes.
 pub const MAX_PACKET: usize = 4000;
 
+/// What a session's connection is sent.
 #[derive(Debug)]
 pub enum Out {
     Json(Value),
@@ -161,11 +170,6 @@ pub enum Target {
     Call(u64),
 }
 
-struct Recording {
-    t: Transmission,
-    rec: Recorder,
-}
-
 struct Talk {
     target: Target,
     started: Instant,
@@ -173,7 +177,11 @@ struct Talk {
     until: Option<Instant>,
     /// Its last sound packet (the site's `talk_silence_s`).
     heard: Option<Instant>,
-    recordings: Vec<Recording>,
+    /// Its transmissions being recorded (each recorded channel it reaches, or one for a
+    /// person or a call), indexed when it ends.
+    recordings: Vec<Transmission>,
+    /// Their files, written by the hub's [`record::Writer`] (none: nothing recorded).
+    rec: Option<Recorder>,
     /// The client's number for this talk (`talk`'s `n`; 0: none given): its datagrams
     /// carry it, and only those of the talk in progress are taken (§V.14).
     n: u32,
@@ -186,6 +194,10 @@ struct Talk {
     /// fallback, or stream packets from before the switch arriving late): taken off the
     /// next datagram's gap, as they filled it.
     up_streamed: u32,
+    /// An all-call's channels: those it started in (whose floors, recordings and talker
+    /// lists it has), less those left or with the talk right taken since. A channel joined
+    /// during it isn't reached (bug run 2026-12). Empty for any other talk.
+    reach: BTreeSet<u32>,
 }
 
 struct Session {
@@ -212,15 +224,42 @@ struct Session {
     /// `datagram` (its channel's, else the site's) comes to it as datagrams there, not
     /// through `frames` (§V.14).
     datagram: Option<quinn::Connection>,
-    /// Its last messages' times: thirty a minute at most (each kept on disk; E5-3).
-    sent: std::collections::VecDeque<Instant>,
-    /// Its last talk starts' times: [`TALK_STARTS_PER_MINUTE`] at most (each ends the last
-    /// talk and makes its recordings under the hub's lock, which carries everyone's sound).
-    talks: std::collections::VecDeque<Instant>,
-    /// Its last calls' times: [`CALLS_PER_MINUTE`] at most (each rings the callee and
-    /// writes the audit).
-    calls: std::collections::VecDeque<Instant>,
+    /// Its last messages: [`MESSAGES_PER_MINUTE`] at most (each kept on disk; E5-3).
+    sent: RateWindow,
+    /// Its last talk starts: [`TALK_STARTS_PER_MINUTE`] at most (each ends the last talk
+    /// and queues its recordings under the hub's lock, which carries everyone's sound).
+    talks: RateWindow,
+    /// Its last calls: [`CALLS_PER_MINUTE`] at most (each rings the callee and writes the
+    /// audit).
+    calls: RateWindow,
 }
+
+/// The times of a session's last events of one kind (messages, talk starts, calls), to
+/// hold it to a number a minute.
+#[derive(Default)]
+struct RateWindow(std::collections::VecDeque<Instant>);
+
+impl RateWindow {
+    /// Whether one more is allowed now, `limit` in the last minute at most (`None`: no
+    /// limit, a channel's program); if so, it is counted.
+    fn allow(&mut self, limit: Option<usize>) -> bool {
+        while self
+            .0
+            .front()
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(60))
+        {
+            self.0.pop_front();
+        }
+        if limit.is_some_and(|l| self.0.len() >= l) {
+            return false;
+        }
+        self.0.push_back(Instant::now());
+        true
+    }
+}
+
+/// Messages a session may send in a minute (§V.2).
+pub(crate) const MESSAGES_PER_MINUTE: usize = 30;
 
 /// Talk starts a session may make in a minute: far more than anyone presses a talk key,
 /// few enough that a client flipping it can't hold up everyone's sound.
@@ -256,8 +295,12 @@ struct State {
     /// Channels whose member list changed since the last tick: sent then, once (a list to
     /// each member at each join made 200 joining cost 40,000 lists, profile round 8).
     members_dirty: BTreeSet<u32>,
+    /// Who is on changed since the last tick: the presence list sent then, once (a list
+    /// of everyone to everyone at each connect and drop, under the lock all sound takes,
+    /// made a site's handsets coming back after a restart cost N lists of N each).
+    presence_dirty: bool,
     /// SOS alerts not yet acknowledged, by number (§V.13).
-    alerts: BTreeMap<u64, handsets::Alert>,
+    alerts: BTreeMap<u64, sos::Alert>,
     next_alert: u64,
     /// Sound frames dropped for WebSocket listeners too far behind, since the start.
     frames_dropped: u64,
@@ -268,6 +311,17 @@ struct State {
     link_offer_id: u64,
 }
 
+impl State {
+    /// The calls session `sid` is in.
+    fn calls_of(&self, sid: Sid) -> Vec<u64> {
+        self.calls
+            .iter()
+            .filter(|(_, c)| c.a == sid || c.b == Some(sid))
+            .map(|(k, _)| *k)
+            .collect()
+    }
+}
+
 pub struct Hub {
     st: Mutex<State>,
     /// Handsets (§V.13) by id, as stored. Taken before `st` when both are (a session of
@@ -276,15 +330,25 @@ pub struct Hub {
     /// The site's byte budget for queued sound (`frame_budget_mb`).
     pub budget: Arc<Budget>,
     /// Wrong enrolment codes (§V.13.1): by address (IPv6 by /64) and site-wide.
-    pub(crate) enrols: Mutex<handsets::EnrolTries>,
+    pub(crate) enrols: Mutex<enrol::EnrolTries>,
     pub store: Store,
-    /// Held while a message is given its number, written, handed to its listeners and put
-    /// on the site's broker, so what a client and the broker see is in the order the
-    /// numbers were given. The store's write waits (on Postgres, a round trip), which is
-    /// the whole point: `st` is let go before this is taken, so only other messages wait
-    /// with it and not the rest of Voice. `st` may be taken again under it (to read who
-    /// hears the message, after the write); nothing takes this one under `st` or `hs`.
+    /// The one thread writing every recording's file (§V.7), made with the hub.
+    recorder: record::Writer,
+    /// Held while a message is given its number, handed to the store, to its listeners
+    /// and to the site's broker, so what a client and the broker see is in the order the
+    /// numbers were given. (The store's write itself doesn't wait here: the store hands it
+    /// to its writer thread and returns at once.) `st` is let go before this is taken, and
+    /// may be taken again under it (to read who hears the message); nothing takes this one
+    /// under `st` or `hs`.
     messages: Mutex<()>,
+    /// Held by a channel or settings change from its store write through the running
+    /// hub's update, so two at once leave the store and the hub agreeing (bug run
+    /// 2026-12). Taken before `hs` and `st`, never under them.
+    admin: Mutex<()>,
+    /// Held by the API's channel and settings changes from reading the record to writing
+    /// it: each writes the whole record, and two at once lost one's change (bug run
+    /// 2026-12). Taken before `admin`, `hs` and `st`, never under them.
+    pub(crate) edits: Mutex<()>,
     pub dir: PathBuf,
     pub host: Arc<dyn Host>,
     /// When the signed-in sessions were last checked against the site's users.
@@ -306,12 +370,21 @@ pub struct Hub {
     /// session's rate, no talk or another talk's number, late or repeated), since the
     /// start (§V.14). Counted without `st`.
     datagrams_dropped: AtomicU64,
+    /// Sound packets on sessions' streams (WebSocket or link) past
+    /// [`MAX_STREAM_SOUND_PER_S`], since the start. Counted without `st`.
+    stream_sound_dropped: AtomicU64,
 }
 
 /// Sound datagrams a session's link connection may send a second (§V.14); the rest are
 /// dropped (and counted) before anything is locked. Twice the `datagram` mode's 10 ms
 /// frames (100 a second): room for a burst after a stall, not for a flood.
 pub const MAX_DATAGRAMS_PER_S: u32 = 200;
+
+/// Sound packets a session's stream (its WebSocket, or its stream on the link) may carry a
+/// second (§V.8); the rest are dropped (and counted) before anything is locked, as each
+/// takes the hub's lock. A handset's backlog after a dead zone goes at 4× real time, 400
+/// a second in 10 ms frames: room for that and a burst, not for a flood.
+pub const MAX_STREAM_SOUND_PER_S: u32 = 500;
 
 /// Milliseconds since 1970.
 pub(crate) fn now_ms() -> i64 {
@@ -333,7 +406,6 @@ fn frame(kind: u8, talker: Sid, channel: u32, seq: u32, data: &[u8]) -> Vec<u8> 
     b
 }
 
-/// Whether `who` has the dispatch permission under `settings`.
 /// Whether any sound may come as datagrams: the site's latency mode or a channel's is
 /// `datagram` (§V.8).
 fn uses_datagrams<'a>(
@@ -343,6 +415,7 @@ fn uses_datagrams<'a>(
     settings.latency == Latency::Datagram || channels.any(|c| c.latency == Some(Latency::Datagram))
 }
 
+/// Whether `who` has the dispatch permission under `settings`.
 fn is_dispatch(who: &Who, settings: &Settings) -> bool {
     who.admin || listed(who, &settings.dispatch).is_some()
 }
@@ -417,6 +490,7 @@ impl Hub {
             .into_iter()
             .map(|h| (h.id.clone(), h))
             .collect();
+        let recorder = record::Writer::start(&dir)?;
         Ok(Arc::new(Hub {
             st: Mutex::new(State {
                 channels,
@@ -430,7 +504,10 @@ impl Hub {
             budget: Arc::new(Budget::new(settings_budget)),
             enrols: Mutex::default(),
             store,
+            recorder,
             messages: Mutex::default(),
+            admin: Mutex::default(),
+            edits: Mutex::default(),
             dir,
             host: QueuedHost::wrap(host),
             users_checked: Mutex::new(Instant::now()),
@@ -439,6 +516,7 @@ impl Hub {
             link_changed,
             datagrams_used,
             datagrams_dropped: AtomicU64::new(0),
+            stream_sound_dropped: AtomicU64::new(0),
         }))
     }
 
@@ -450,6 +528,16 @@ impl Hub {
     /// Sound datagrams not taken since the start.
     pub fn datagrams_dropped(&self) -> u64 {
         self.datagrams_dropped.load(Ordering::Relaxed)
+    }
+
+    /// A client's sound packet on its stream past its rate: counted (no lock).
+    pub(crate) fn stream_sound_dropped(&self) {
+        self.stream_sound_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Sound packets on sessions' streams dropped past their rate since the start.
+    pub fn stream_sounds_dropped(&self) -> u64 {
+        self.stream_sound_dropped.load(Ordering::Relaxed)
     }
 
     pub fn settings(&self) -> Settings {

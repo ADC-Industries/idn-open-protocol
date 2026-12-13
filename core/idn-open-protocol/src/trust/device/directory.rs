@@ -71,12 +71,20 @@ impl Enrollment {
     /// authority last said; asked for again when older than 5 s (the answer arrives a
     /// moment later). Empty until then, or outside a site.
     pub fn site_transmitters(&self) -> Vec<SiteTx> {
-        let mut g = self.site_txs.lock_ok();
-        if g.1.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
-            g.1 = Some(Instant::now());
+        // Asked after the lock is let go: the write may wait, and the session's reader
+        // takes this lock when the answer comes (bug run 2026-12).
+        let (ask, txs) = {
+            let mut g = self.site_txs.lock_ok();
+            let ask = g.1.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+            if ask {
+                g.1 = Some(Instant::now());
+            }
+            (ask, g.0.clone())
+        };
+        if ask {
             self.trust_send("<idn_site_transmitters/>");
         }
-        g.0.clone()
+        txs
     }
 
     /// The endpoint announced, as `name` (`idn_endpoint` to the authority, `endpoint` to

@@ -66,6 +66,10 @@ pub struct SiteMqtt {
     running: Mutex<Option<Running>>,
     /// The machines as last published (topic → JSON), to publish only what changed.
     said: Mutex<BTreeMap<String, String>>,
+    /// The machines' reports the broker kept from before this start read back into `said`
+    /// (at the first publish): a machine removed or renamed while the Site Manager was
+    /// down has its old report cleared too (bug run 2026-12: it stayed for good).
+    read_back: std::sync::atomic::AtomicBool,
     online: Mutex<BTreeMap<String, bool>>,
     /// The topic level each machine has, by fingerprint and the name it had: a machine
     /// keeps its level while the Site Manager runs, so another one joining never takes
@@ -114,6 +118,7 @@ impl SiteMqtt {
             broker,
             running: Mutex::new(None),
             said: Mutex::new(BTreeMap::new()),
+            read_back: std::sync::atomic::AtomicBool::new(false),
             online: Mutex::new(BTreeMap::new()),
             levels: Mutex::new(BTreeMap::new()),
             link: Mutex::new(None),
@@ -276,7 +281,7 @@ impl SiteMqtt {
             ev["time_ms"] = idn_mqtt::now_ms().into();
         }
         let _ = self.broker.publish(&Msg::new(
-            "idn/site/events",
+            crate::journal::EVENTS_TOPIC,
             serde_json::to_vec(&ev).unwrap_or_default(),
             1,
             false,
@@ -284,17 +289,21 @@ impl SiteMqtt {
     }
 
     /// The site's machines from the API's status (its `machines`): published where they
-    /// changed, and an event for each machine that came, went or left.
+    /// changed (while [`publishes`](Self::publishes)), and an event for each machine that
+    /// came or went on the trust connection, or left. The trust connection's `online` /
+    /// `offline` are the only ones a machine with no link record gets (the roll-up's
+    /// `offline` is no event of its own: lab round 2026-12), so they are told whether or not
+    /// the machines are published; `left` only with them (it is told of a topic that was).
     pub fn publish_machines(&self, status: &Value) {
-        if !self.publishes() {
-            return;
-        }
+        let publishing = self.publishes();
         let link = self.link.lock_ok().clone();
         let empty = Vec::new();
         let machines = status["machines"].as_array().unwrap_or(&empty);
         let mut list = Vec::new();
         let mut now: BTreeMap<String, String> = BTreeMap::new();
         let mut online_now: BTreeMap<String, bool> = BTreeMap::new();
+        // The machines with a record on the link: their online and offline are the link's.
+        let mut linked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         // By fingerprint, never in the order the site enrolled them: two machines whose
         // names give the same level are told apart by which comes first here, so the same
         // machines give the same topics however the site's list is ordered. One machine
@@ -345,6 +354,9 @@ impl SiteMqtt {
             let trust = m["connections"]
                 .as_array()
                 .map_or(online, |c| c.iter().any(|x| x == "trust"));
+            if !m["link"].is_null() {
+                linked.insert(topic.clone());
+            }
             online_now.insert(topic, trust);
         }
         let on_site: std::collections::BTreeSet<String> = list
@@ -357,9 +369,29 @@ impl SiteMqtt {
             let _ = self.broker.publish(&Msg::new(topic, payload, 1, retain));
         };
         let mut said = self.said.lock_ok();
+        // (Not published: `said` is left as it is, so all is published once it is.)
+        if publishing
+            && !self
+                .read_back
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            for m in self.broker.retained_matching("idn/+/report") {
+                let level = m
+                    .topic
+                    .strip_prefix("idn/")
+                    .and_then(|t| t.strip_suffix("/report"))
+                    .filter(|l| !l.is_empty() && *l != "site");
+                if let Some(level) = level
+                    && !m.payload.is_empty()
+                {
+                    said.entry(level.to_owned())
+                        .or_insert_with(|| String::from_utf8_lossy(&m.payload).into_owned());
+                }
+            }
+        }
         let mut was_online = self.online.lock_ok();
         let list_text = serde_json::to_vec(&list).unwrap_or_default();
-        if said.get("") != Some(&String::from_utf8_lossy(&list_text).into_owned()) {
+        if publishing && said.get("") != Some(&String::from_utf8_lossy(&list_text).into_owned()) {
             publish("idn/site/machines", list_text.clone(), true);
             said.insert(
                 String::new(),
@@ -381,7 +413,7 @@ impl SiteMqtt {
             ev
         };
         for (topic, text) in &now {
-            if said.get(topic) != Some(text) {
+            if publishing && said.get(topic) != Some(text) {
                 publish(
                     &format!("idn/{topic}/report"),
                     text.clone().into_bytes(),
@@ -390,33 +422,56 @@ impl SiteMqtt {
                 said.insert(topic.clone(), text.clone());
             }
             let on = online_now[topic];
-            if let Some(&before) = was_online.get(topic)
-                && before != on
+            if let Some(what) = trust_event(was_online.get(topic).copied(), on, linked.contains(topic))
             {
-                events.push(event(if on { "online" } else { "offline" }, topic, text));
+                events.push(event(what, topic, text));
             }
         }
         // Machines gone from the site: their retained topic cleared.
         let gone: Vec<String> = said
             .keys()
-            .filter(|k| !k.is_empty() && !now.contains_key(*k))
+            .filter(|k| publishing && !k.is_empty() && !now.contains_key(*k))
             .cloned()
             .collect();
         for topic in gone {
             publish(&format!("idn/{topic}/report"), Vec::new(), true);
             if let Some(text) = said.remove(&topic) {
-                events.push(event("left", &topic, &text));
+                // Renamed (its fingerprint still here, under another topic): it hasn't
+                // left the site (bug run 2026-12).
+                let m: Value = serde_json::from_str(&text).unwrap_or_default();
+                if !on_site.contains(fp_of(&m)) {
+                    events.push(event("left", &topic, &text));
+                }
             }
         }
         *was_online = online_now;
         drop((said, was_online));
         for ev in events {
+            // The log's line too, as the link logs its own (the roll-up's `offline` was it).
+            if ev["transport"] == "trust" {
+                idn_open_protocol::log::log(&format!(
+                    "site manager: {} is {} on the LAN",
+                    ev["name"].as_str().unwrap_or_else(|| fp_of(&ev)),
+                    ev["event"].as_str().unwrap_or("")
+                ));
+            }
             self.event(ev);
         }
     }
 
     pub fn broker(&self) -> &Broker {
         &self.broker
+    }
+}
+
+/// The trust connection's event for a machine whose trust connection was `before` (none:
+/// not seen yet) and is `now`: `online` or `offline` when it changed. None for a machine
+/// with a record on the link (`linked`): the link's journal tells its online and offline,
+/// and a Node connected both ways logged each change twice (lab 2026-12-12).
+fn trust_event(before: Option<bool>, now: bool, linked: bool) -> Option<&'static str> {
+    match before {
+        Some(b) if b != now && !linked => Some(if now { "online" } else { "offline" }),
+        _ => None,
     }
 }
 
@@ -546,6 +601,67 @@ mod tests {
         assert!(events.iter().any(|e| e["event"] == "offline"), "{events:?}");
     }
 
+    /// The machines' reports retained on `m`'s broker now, by topic.
+    fn reports(m: &SiteMqtt) -> Vec<String> {
+        let mut t: Vec<String> = m
+            .broker()
+            .retained_matching("idn/+/report")
+            .into_iter()
+            .filter(|x| !x.payload.is_empty())
+            .map(|x| x.topic)
+            .collect();
+        t.sort();
+        t
+    }
+
+    /// A machine removed while the Site Manager was down: its retained report is cleared
+    /// at the next start too, not left showing it for good (bug run 2026-12).
+    #[test]
+    fn a_report_kept_from_before_a_start_goes_with_its_machine() {
+        use std::sync::Arc;
+        let dir = idn_common::testing::TempDir::new("idn-site-mqtt-restart");
+        let m = SiteMqtt::new(&dir).unwrap();
+        m.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
+        let machine = |name: &str, fp: &str| {
+            json!({"name": name, "fingerprint": fp, "kind": "node", "online": true,
+                "revoked": false})
+        };
+        let lobby = machine("Lobby", "cd34");
+        m.publish_machines(&json!({ "machines": [machine("Booth", "ab12"), lobby] }));
+        assert_eq!(reports(&m), ["idn/booth/report", "idn/lobby/report"]);
+        // Started again on the same broker (its store kept), Booth removed meanwhile.
+        let again = SiteMqtt::with_broker(&dir, Some(m.broker().clone())).unwrap();
+        again.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
+        again.publish_machines(&json!({ "machines": [lobby] }));
+        assert_eq!(reports(&again), ["idn/lobby/report"]);
+    }
+
+    /// A machine renamed is not told as having left: only its old topic is cleared (bug
+    /// run 2026-12).
+    #[test]
+    fn a_renamed_machine_has_not_left() {
+        use std::sync::Arc;
+        let dir = idn_common::testing::TempDir::new("idn-site-mqtt-rename");
+        let m = SiteMqtt::new(&dir).unwrap();
+        let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+        let journal = crate::journal::Journal::open(&store).unwrap();
+        m.set_journal(journal.clone());
+        m.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
+        let booth = |name: &str| {
+            json!({"machines": [{"name": name, "fingerprint": "ab12", "kind": "node",
+                "online": true, "revoked": false}]})
+        };
+        m.publish_machines(&booth("Booth"));
+        m.publish_machines(&booth("Booth 2"));
+        assert_eq!(reports(&m), ["idn/booth-2/report"]);
+        let events = journal.after(0, 100).unwrap();
+        assert!(!events.iter().any(|e| e["event"] == "left"), "{events:?}");
+        // Gone from the site for real: it has.
+        m.publish_machines(&json!({ "machines": [] }));
+        let events = journal.after(0, 100).unwrap();
+        assert!(events.iter().any(|e| e["event"] == "left"), "{events:?}");
+    }
+
     /// The broker on loopback: a program connects without a login, gets the machines
     /// (retained) and the events; `idn/site/…` is the Site Manager's alone; other topics
     /// pass between clients.
@@ -612,6 +728,74 @@ mod tests {
         assert!(m.settings()["listening"].is_null());
     }
 
+    /// The trust connection tells a change once, and only for a machine the link doesn't
+    /// tell it for (lab 2026-12-12: a Node on both logged "offline" and "online" twice).
+    #[test]
+    fn the_trust_connection_tells_only_what_the_link_does_not() {
+        assert_eq!(trust_event(None, true, false), None, "first seen: no change");
+        assert_eq!(trust_event(Some(true), true, false), None);
+        assert_eq!(trust_event(Some(true), false, false), Some("offline"));
+        assert_eq!(trust_event(Some(false), true, false), Some("online"));
+        assert_eq!(trust_event(Some(true), false, true), None, "the link's to tell");
+        assert_eq!(trust_event(Some(false), true, true), None, "the link's to tell");
+    }
+
+    /// A machine with a record on the link: its online and offline come from the link's
+    /// journal only, none from here.
+    #[test]
+    fn a_linked_machine_gets_no_trust_events() {
+        let dir = idn_common::testing::TempDir::new("idn-site-mqtt-linked");
+        let m = SiteMqtt::new(&dir).unwrap();
+        use std::sync::Arc;
+        let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+        let journal = crate::journal::Journal::open(&store).unwrap();
+        m.set_journal(journal.clone());
+        m.set_link(Arc::new(|_fp: &str| -> Option<String> { None }));
+        let machine = |online: bool| {
+            json!({"machines": [{"name": "Lobby", "fingerprint": "ab12", "kind": "node",
+                "online": online, "revoked": false, "link": {"topic": "lobby"}}]})
+        };
+        m.publish_machines(&machine(true));
+        m.publish_machines(&machine(false));
+        m.publish_machines(&machine(true));
+        let events = journal.after(0, 100).unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["event"] == "offline" || e["event"] == "online"),
+            "{events:?}"
+        );
+    }
+
+    /// With nothing published (no broker listening, no link component) the trust
+    /// connection's `offline` and `online` are still told, once each: a machine on the LAN
+    /// only has no others (lab round 2026-12).
+    #[test]
+    fn trust_events_without_publishing() {
+        let dir = idn_common::testing::TempDir::new("idn-site-mqtt-unpublished");
+        let m = SiteMqtt::new(&dir).unwrap();
+        let store = idn_store::Store::open_redb(&dir.join("site.redb")).unwrap();
+        let journal = crate::journal::Journal::open(&store).unwrap();
+        m.set_journal(journal.clone());
+        assert!(!m.publishes());
+        let machine = |online: bool| {
+            json!({"machines": [{"name": "Lobby", "fingerprint": "ab12", "kind": "node",
+                "online": online, "revoked": false}]})
+        };
+        m.publish_machines(&machine(true));
+        m.publish_machines(&machine(false));
+        m.publish_machines(&machine(true));
+        let events: Vec<String> = journal
+            .after(0, 100)
+            .unwrap()
+            .iter()
+            .map(|e| e["event"].as_str().unwrap_or("").to_owned())
+            .collect();
+        assert_eq!(events, ["offline", "online"]);
+        assert!(reports(&m).is_empty(), "nothing published");
+        assert!(m.said.lock_ok().is_empty());
+    }
+
     /// A machine that goes away and comes back: "offline", then "online" (lab 395-B).
     #[test]
     fn events_for_a_machine_going_and_coming_back() {
@@ -630,7 +814,7 @@ mod tests {
         let got = rt.block_on(async {
             let (c, mut el) =
                 AsyncClient::new(MqttOptions::new("ev", "127.0.0.1", addr.port()), 20);
-            c.subscribe("idn/site/events", QoS::AtLeastOnce)
+            c.subscribe(crate::journal::EVENTS_TOPIC, QoS::AtLeastOnce)
                 .await
                 .unwrap();
             let mut got = Vec::new();

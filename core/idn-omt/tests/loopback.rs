@@ -154,3 +154,132 @@ fn previews_alpha_and_colour() {
         "{previews} previews, {wholes} whole"
     );
 }
+
+/// A source with no sound: the receiver's audio connection stays, quiet, past the 10 s
+/// read wait (it was ended and made again every 11 s).
+#[test]
+fn a_quiet_audio_connection_stays() {
+    let tx = Sender::start(SenderConfig {
+        announce: false,
+        ..SenderConfig::new("Quiet test")
+    })
+    .unwrap();
+    let rx = Receiver::start(&format!("127.0.0.1:{}", tx.port()), true).unwrap();
+    let (w, h) = (640usize, 360usize);
+    let plane = |v: u8, pw: usize| idn_open_protocol::shq::Plane {
+        width: pw,
+        height: h,
+        data: vec![v; pw * h],
+    };
+    let planes = [plane(120, w), plane(128, w / 2), plane(128, w / 2)];
+    let mut both_since: Option<Instant> = None;
+    let mut k = 0i64;
+    let end = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < end
+        && both_since.is_none_or(|t| t.elapsed() < Duration::from_secs(13))
+    {
+        let mut uyvy = to_uyvy(idn_open_protocol::shq::Fourcc::Shq2, &planes, None, w, h);
+        tx.send_video(&mut uyvy, w, h, (10, 1), false, false, k * 1_000_000)
+            .unwrap();
+        k += 1;
+        while let Some(e) = rx.recv(Duration::from_millis(20)) {
+            if let Event::Disconnected(e) = e {
+                panic!("disconnected: {e}");
+            }
+        }
+        let n = tx.connections();
+        match both_since {
+            None if n == 2 => both_since = Some(Instant::now()),
+            Some(t) => assert_eq!(n, 2, "a connection dropped {:?} in", t.elapsed()),
+            None => {}
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert!(
+        both_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(13)),
+        "both connections up for 13 s"
+    );
+}
+
+/// A receiver dropped lets go of both its connections at once: the quiet audio one too (it
+/// stayed until its 10 s read wait ended).
+#[test]
+fn a_dropped_receiver_closes_both_connections() {
+    let tx = Sender::start(SenderConfig {
+        announce: false,
+        ..SenderConfig::new("Drop test")
+    })
+    .unwrap();
+    let rx = Receiver::start(&format!("127.0.0.1:{}", tx.port()), true).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while tx.connections() < 2 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(tx.connections(), 2, "both connections up");
+    // Past the tally the source sends each one first: both quiet.
+    std::thread::sleep(Duration::from_millis(500));
+    let dropped = Instant::now();
+    drop(rx);
+    while tx.connections() > 0 && dropped.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        dropped.elapsed() < Duration::from_secs(3),
+        "{} connections still up {:?} after the drop",
+        tx.connections(),
+        dropped.elapsed()
+    );
+}
+
+/// A live source sending no pictures and no metadata: the receiver's video connection
+/// stays, quiet, past the 10 s read wait (OMT has no keepalive message; it was ended and
+/// made again every 11 s).
+#[test]
+fn a_quiet_video_connection_stays() {
+    let tx = Sender::start(SenderConfig {
+        announce: false,
+        ..SenderConfig::new("Quiet video test")
+    })
+    .unwrap();
+    let rx = Receiver::start(&format!("127.0.0.1:{}", tx.port()), false).unwrap();
+    let mut up_since: Option<Instant> = None;
+    let end = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < end && up_since.is_none_or(|t| t.elapsed() < Duration::from_secs(13)) {
+        while let Some(e) = rx.recv(Duration::from_millis(100)) {
+            if let Event::Disconnected(e) = e {
+                panic!("disconnected: {e}");
+            }
+        }
+        let n = tx.connections();
+        match up_since {
+            None if n == 1 => up_since = Some(Instant::now()),
+            Some(t) => assert_eq!(n, 1, "the connection dropped {:?} in", t.elapsed()),
+            None => {}
+        }
+    }
+    assert!(
+        up_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(13)),
+        "the video connection up for 13 s"
+    );
+}
+
+/// A frame that stops midway (its header half sent, then nothing) still ends the
+/// connection at the read wait: only quiet between frames is no failure.
+#[test]
+fn a_frame_cut_off_midway_ends_the_connection() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let rx = Receiver::start(&l.local_addr().unwrap().to_string(), false).unwrap();
+    let (mut s, _) = l.accept().unwrap();
+    let f = idn_omt::wire::Frame::metadata("<x/>", 0).encode(None);
+    std::io::Write::write_all(&mut s, &f[..8]).unwrap();
+    let started = Instant::now();
+    let end = started + Duration::from_secs(20);
+    let mut gone = false;
+    while Instant::now() < end && !gone {
+        if let Some(e) = rx.recv(Duration::from_millis(100)) {
+            gone = matches!(e, Event::Disconnected(_));
+        }
+    }
+    assert!(gone, "still connected after {:?}", started.elapsed());
+    drop(s);
+}

@@ -7,11 +7,11 @@
 //!
 //! Modes (expected beep timecode − flash timecode at the receiver):
 //! - `attached` (default): each frame carries its own 1600 samples. Expected 0.
-//! - `audio-none`: video without audio; audio with `send_audio(block, None)` in 10 ms
-//!   blocks, both paced in real time from one start instant. Expected 0 within about
-//!   ±10 ms (both on the output's clock).
-//! - `audio-tc`: as `audio-none`, but video sets `VideoFrame::timecode` and audio passes
-//!   `Some(tc)`, both media time. Expected exactly 0.
+//! - `audio-none`: video without audio; audio with `send_audio(block, AudioOptions::default())`
+//!   in 10 ms blocks, both paced in real time from one start instant. Expected 0 within
+//!   about ±10 ms (both on the output's clock).
+//! - `audio-tc`: as `audio-none`, but video sets `VideoFrame::timecode` and audio
+//!   `AudioOptions::timecode`, both media time. Expected exactly 0.
 //! - `replace`: attached audio and media-time video timecodes, but frames go in bursts of
 //!   three (every 100 ms), so the middle one of each burst is normally replaced before
 //!   sending and its audio is carried into the next. The beep starts at a middle frame
@@ -20,6 +20,7 @@
 //!   read 0. Audio timecodes should also be contiguous: each block's timecode plus its
 //!   length equals the next block's, to within 1 (100 ns, from integer rounding). The number of frames replaced is printed at the end.
 
+use idn_open_protocol::api::AudioOptions;
 use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, Publisher, PublisherConfig, VideoFrame,
 };
@@ -37,10 +38,11 @@ fn samples(from: i64, n: i64, beep_frames: &[i64]) -> Vec<Vec<f32>> {
         .map(|s| {
             let on = beep_frames
                 .iter()
-                .any(|&f| (f * PER_FRAME..f * PER_FRAME + RATE / 10).contains(&s));
-            if on {
-                // 1 kHz, −12 dBFS, phase 0 at the beep's first sample.
-                let t = (s % PER_FRAME) as f64 / RATE as f64;
+                .find(|&&f| (f * PER_FRAME..f * PER_FRAME + RATE / 10).contains(&s));
+            if let Some(&f) = on {
+                // 1 kHz, −12 dBFS, phase 0 at the beep's first sample (from the beep's
+                // start, not each frame's: a jump at every frame; bug run 2026-12).
+                let t = (s - f * PER_FRAME) as f64 / RATE as f64;
                 (0.25 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()) as f32
             } else {
                 0.0
@@ -124,12 +126,15 @@ fn main() {
                 {
                     std::thread::sleep(d);
                 }
-                let b = AudioBlock {
-                    sample_rate: RATE as u32,
-                    channels: samples(s, block, &beep),
-                };
-                out.send_audio(b, own_tc.then(|| media_tc_sample(s)))
-                    .expect("audio");
+                let b = AudioBlock::new(RATE as u32, samples(s, block, &beep));
+                out.send_audio(
+                    b,
+                    AudioOptions {
+                        timecode: own_tc.then(|| media_tc_sample(s)),
+                        ..Default::default()
+                    },
+                )
+                .expect("audio");
                 s += block;
             }
         })
@@ -137,10 +142,10 @@ fn main() {
     let frame = |n: i64| {
         let mut f = VideoFrame::rgba(w, h, picture(n), AlphaMode::Opaque);
         if !separate_audio {
-            f.audio = Some(AudioBlock {
-                sample_rate: RATE as u32,
-                channels: samples(n * PER_FRAME, PER_FRAME, &beep),
-            });
+            f.audio = Some(AudioBlock::new(
+                RATE as u32,
+                samples(n * PER_FRAME, PER_FRAME, &beep),
+            ));
         }
         if mode == "audio-tc" || mode == "replace" {
             f.timecode = Some(media_tc_frame(n));

@@ -10,7 +10,9 @@ use crate::desk::{
 use crate::dsp::to_db;
 use crate::plugins::{self, Plugins};
 use idn_common::sync::LockOk as _;
-use idn_open_protocol::api::{AudioBlock, Output, OutputConfig, Publisher, PublisherConfig};
+use idn_open_protocol::api::{
+    AudioBlock, AudioOptions, Output, OutputConfig, Publisher, PublisherConfig,
+};
 use idn_open_protocol::audio::{Lane, LaneConfig, Mixer};
 use idn_open_protocol::node::Node;
 use idn_open_protocol::node::routing::{
@@ -50,6 +52,7 @@ mod iem_api;
 mod iem_link;
 mod recording;
 mod snapshots;
+mod startup;
 mod switcher_link;
 pub mod typed;
 mod x32_link;
@@ -113,7 +116,7 @@ pub struct ConsoleConfig {
     pub iem: crate::iem::IemConfig,
     /// What checks site-signed tokens (an embedder's own, or tests'); `None`: the Node's
     /// site membership, with a Node.
-    pub token_check: Option<Arc<idn_open_protocol::web::TokenCheck>>,
+    pub token_check: Option<Arc<idn_web::TokenCheck>>,
 }
 
 impl Default for ConsoleConfig {
@@ -165,8 +168,9 @@ struct Shared {
     lanes: Arc<Mutex<BTreeMap<String, Lane>>>,
     /// The input mixer the lanes feed; kept so in-process feeds can add lanes of their own.
     input: Arc<Mixer>,
-    /// Host-fed input lanes by name ([`Console::feed`]), apart from the routed ones.
-    feeds: Mutex<BTreeMap<String, Lane>>,
+    /// Host-fed input lanes by name ([`Console::feed`]), apart from the routed ones, each
+    /// with its channels' map to desk inputs as last fed (made again only when it changes).
+    feeds: Mutex<BTreeMap<String, (Lane, Vec<(usize, u16)>)>>,
     /// When each transmitter's sound last arrived: a backup input's failover goes by it
     /// (a stopped transmitter keeps its route and lane).
     heard: Arc<Mutex<BTreeMap<String, Instant>>>,
@@ -179,21 +183,25 @@ struct Shared {
     late: AtomicU64,
     block_us: AtomicU64,
     /// How late blocks started, the worst over the last 10 s (µs): the one just ended and
-    /// the one running, as (worst, since).
-    start_late: Mutex<(u64, u64, Instant)>,
+    /// the one running, in atomics (the clock thread takes no lock for it; code review).
+    start_late: WorstLate,
     /// The clock's thread runs real-time (the system allowing it, and the desk keeping up).
     realtime: AtomicBool,
     /// The clock's blocks (marked each one) and its restarts after a panic: the status's
     /// `clock_alive` and `clock_restarts`.
     clock_beat: idn_common::heartbeat::Heartbeat,
     plugins: Plugins,
-    /// The sound card the outputs play on, directly.
-    card_out: Mutex<Option<Arc<idn_audio::Lane>>>,
+    /// The sound card the outputs play on, directly (set by the cards' thread as the
+    /// card opens).
+    card_out: crate::card::CardOutLane,
     /// The card the desk's clock follows (roadmap R.26), when it has one.
     card_time: Mutex<Option<crate::card::CardTime>>,
     /// What the desk's clock follows now, and the followed reference's (card's or
     /// device's) rate against its label (ppm).
     clock_source: Mutex<(&'static str, f64)>,
+    /// The desk's clock follows site time: its blocks are cut by the site clock, and the
+    /// outputs' clock marks say so (`paced="site"`, idn-clock.md §C.3).
+    paced_by_site: AtomicBool,
     /// Each routed transmitter's frames as they arrive: the clock of a device the desk
     /// follows (its `clock_device`).
     arrivals: Arc<idn_open_protocol::audio::pace::Arrivals>,
@@ -208,6 +216,10 @@ struct Shared {
     /// Switchers' outputs brought in as desk inputs (§M.17), and those on the network now.
     switchers: Mutex<crate::switchers::Saved>,
     switchers_here: Mutex<std::collections::BTreeSet<String>>,
+    /// Changes of `switchers` take turns here, each held from its copy to its write (the
+    /// Node asked meanwhile): the watcher's and a panel's wrote whole copies over each
+    /// other, one's change lost (bug run 2026-12). Taken before `editing` and `desk`.
+    switchers_turn: Mutex<()>,
     /// The snapshot last saved or recalled.
     snapshot: Mutex<Option<String>>,
     /// The panel and API refuse changes (§M.11); the control surface still works.
@@ -248,10 +260,10 @@ struct Shared {
     /// looks at it every tick for each phone without taking the desk.
     iem_meter_hz: std::sync::atomic::AtomicU32,
     /// Every change, who made it and from where (§M.25).
-    audit: Arc<idn_open_protocol::web::audit::Audit>,
+    audit: Arc<idn_web::audit::Audit>,
     /// Typed failure events (§M.27): the push channels', the Site Manager's log through
     /// the Node; and the watch that finds them.
-    events: Arc<idn_open_protocol::web::problems::Events>,
+    events: Arc<idn_web::problems::Events>,
     watcher: Mutex<problems::Watcher>,
     /// The sources on the network as last listed (with a Node): a lost source's cause.
     listed: Mutex<Option<std::collections::BTreeSet<String>>>,
@@ -320,14 +332,14 @@ pub struct Console {
     /// lost it); `shutdown::install` is the application's choice.
     _on_stop: idn_open_protocol::shutdown::Registration,
     /// Every change, who made it and from where (`audit.jsonl` in its folder; §M.25).
-    audit: Arc<idn_open_protocol::web::audit::Audit>,
+    audit: Arc<idn_web::audit::Audit>,
     /// Site-signed tokens for the desk on this machine, checked with its Node's site
     /// membership (idn-site-manager.md §SM.3.5); none without a Node.
-    tokens: Option<Arc<idn_open_protocol::web::TokenCheck>>,
+    tokens: Option<Arc<idn_web::TokenCheck>>,
     /// The IEM flow's threads (§M.26).
     iem_threads: Vec<std::thread::JoinHandle<()>>,
     /// HTTP's per-control sequence numbers (the API front's, `engine/front.rs`).
-    http_seq: Mutex<idn_open_protocol::web::events::Sequencer>,
+    http_seq: Mutex<idn_web::events::Sequencer>,
 }
 
 /// A merge patch (RFC 7386: `patch`'s members replace `target`'s, objects recursively,
@@ -620,397 +632,46 @@ fn patched<T: serde::Serialize + serde::de::DeserializeOwned>(
 
 impl Console {
     /// Starts: the output is on the network at once; inputs arrive as routes are made.
+    /// In steps (`engine/startup.rs`); the threads start in a fixed order (the clock, the
+    /// plugins' watch, audio follows video, switchers' outputs, the X32, the IEM flow's).
     pub fn start(cfg: ConsoleConfig) -> io::Result<Console> {
         let n = cfg.channels.clamp(1, 64);
         let inputs = cfg.inputs.clamp(1, 256);
         let outputs = cfg.outputs.clamp(1, 256);
-        // The desk as it was when it last ran (a restart lost everything
-        // but the snapshots), and its block size from it unless asked for one.
-        // (Unreadable or not this build's: set aside and said, not saved over by the
-        // fresh desk a second later, bug round 2026-11-09.)
-        let saved = cfg.state_dir.as_ref().and_then(|d| {
-            idn_common::fsutil::load_saved(&d.join(DESK_FILE), |b| {
-                serde_json::from_slice::<Settings>(b).ok()
-            })
-            .unwrap_or_else(|why| {
-                idn_open_protocol::log::log(&format!("mixer: the desk: {why}"));
-                None
-            })
-        });
-        // (Each checked on its own: an embedder's bad one doesn't throw the saved one away.)
-        let valid = |b: &usize| crate::desk::BLOCKS.contains(b);
-        let block = cfg
-            .block
-            .filter(valid)
-            .or(saved.as_ref().map(|s| s.block).filter(valid))
-            .unwrap_or_else(crate::desk::default_block);
-        // The rate, before anything is made for it: asked for, else the desk's own, else
-        // the machine's (from the command, else the Node), else 48 kHz (§N.40).
-        let valid_rate = |r: &u32| idn_open_protocol::node::rate::valid(*r);
-        let rate = cfg
-            .rate
-            .filter(valid_rate)
-            .or(saved.as_ref().and_then(|s| s.rate).filter(valid_rate))
-            .or(cfg.machine_rate.filter(valid_rate))
-            .or(cfg
-                .node
-                .as_ref()
-                .map(|n| idn_open_protocol::node::rate::ask(n)))
-            .unwrap_or(idn_open_protocol::node::rate::DEFAULT);
-        crate::desk::set_rate(rate);
-        // The suppression's delay at this rate measured now, not on the clock thread the
-        // first time a channel turns it on (bug run J2-4).
-        let _ = idn_dsp::denoise::latency(rate);
-        let mut desk = Desk::with_block(n, inputs, outputs, block);
-        if let Some(mut saved) = saved {
-            // The block it runs, also when the start asked for another.
-            saved.block = block;
-            desk.set(saved, false);
-        } else {
-            let mut s = desk.settings().clone();
-            s.block = block;
-            desk.set(s, false);
-        }
-        // The X32 asked for at the start (`--x32`), kept as the desk's setting.
-        if let Some(a) = &cfg.x32 {
-            let mut s = desk.settings().clone();
-            s.x32.address = a.trim().to_owned();
-            desk.set(s, false);
-        }
+        let (desk, block) = startup::desk_as_saved(&cfg, n, inputs, outputs);
         let publisher = Publisher::new(PublisherConfig {
             mdns: cfg.mdns,
             secure: cfg.secure.clone(),
             discovery_server: cfg.discovery_server.clone(),
             ..Default::default()
         })?;
-        let out = Output::new(
-            &publisher,
-            OutputConfig {
-                audio_labels: (0..outputs)
-                    .map(|o| desk.settings().output_label(o))
-                    .collect(),
-                // Switchers find the desk by it, for its feeds (§M.18).
-                roles: vec![crate::switchers::DESK_ROLE.into()],
-                // The desk asks its receivers to identify (§M.30).
-                identify: true,
-                ..OutputConfig::new(&cfg.name)
-            },
-        )?;
-        // Made what the desk's settings are made on loading (one that wasn't showed
-        // "changed" right after its recall).
-        let snapshots: BTreeMap<String, Settings> = cfg
-            .state_dir
-            .as_ref()
-            .map(|d| load_snapshots(&d.join(SNAPSHOTS_FILE)))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(k, s)| (k, s.normalised(n, outputs)))
-            .collect();
+        let out = startup::desk_output(&publisher, &cfg, &desk, outputs)?;
+        let snapshots = startup::snapshots(&cfg, n, outputs);
         let input = Mixer::new(rate_hz(), inputs as u16, &cfg.name);
-        let audit = idn_open_protocol::web::audit::Audit::for_engine(cfg.state_dir.as_deref());
-        let tokens = cfg.token_check.clone().or_else(|| {
-            cfg.node.as_ref().map(|n| {
-                idn_open_protocol::web::TokenCheck::from_enrollment("desk", n.enrollment().clone())
-            })
-        });
-        // The IEM multicast copy's interface (idn-iem.md §I.5): asked for, else the
-        // Node's, else towards the site, else the default route's.
-        let iem_if = {
-            let st = cfg
-                .iem
-                .interface
-                .is_none()
-                .then(|| cfg.node.as_ref()?.status().ok())
-                .flatten();
-            let attr = |k: &str| st.as_ref().and_then(|e| e.attr(k)).map(str::to_owned);
-            crate::iem::multicast_interface(
-                cfg.iem.interface,
-                attr("interface").as_deref(),
-                attr("server").as_deref(),
-            )
-        };
-        let (iem, iem_ends) =
-            iem_link::Hub::new(cfg.iem.clone(), iem_if, tokens.clone(), publisher.clone());
+        let audit = idn_web::audit::Audit::for_engine(cfg.state_dir.as_deref());
+        let tokens = startup::token_check(&cfg);
+        let (iem, iem_ends) = iem_link::Hub::new(
+            cfg.iem.clone(),
+            startup::iem_interface(&cfg),
+            tokens.clone(),
+            publisher.clone(),
+        );
         // Typed failure events (§M.27): to the Site Manager's log through the Node.
-        let events = idn_open_protocol::web::problems::Events::new();
+        let events = idn_web::problems::Events::new();
         if let Some(n) = &cfg.node {
             events.log.to_node(n.clone());
         }
-        let iem_meter_hz = desk.settings().iem_meter_hz;
-        let shared = Arc::new(Shared {
-            desk: Mutex::new(desk),
-            editing: Mutex::new(()),
-            version: idn_common::sync::Version::at(1),
-            snapshots: Mutex::new(snapshots),
-            snapshot_order: Mutex::new(load_state(
-                cfg.state_dir.as_deref(),
-                SNAPSHOT_ORDER_FILE,
-                |b| serde_json::from_slice(b).ok(),
-            )),
-            out,
-            stop: AtomicBool::new(false),
-            late: AtomicU64::new(0),
-            start_late: Mutex::new((0, 0, Instant::now())),
-            realtime: AtomicBool::new(false),
-            clock_beat: idn_common::heartbeat::Heartbeat::new(),
-            block_us: AtomicU64::new(0),
-            lanes: Arc::default(),
-            input: input.clone(),
-            feeds: Mutex::new(BTreeMap::new()),
-            heard: Arc::default(),
-            talkers: Arc::default(),
-            plugins: Plugins::new(
-                cfg.plugin_host
-                    .clone()
-                    .unwrap_or_else(idn_plugin_host::default_host_program),
-            )
-            .with_block(block),
-            syncing: Mutex::new(()),
-            card_out: Mutex::new(None),
-            card_time: Mutex::new(None),
-            clock_source: Mutex::new(("own", 0.0)),
-            arrivals: Arc::default(),
-            net_audio: Mutex::new(None),
-            out_dropped: AtomicU64::new(0),
-            receiver: Mutex::new(None),
-            switchers: Mutex::new(load_state(cfg.state_dir.as_deref(), SWITCHERS_FILE, |b| {
-                serde_json::from_slice(b).ok()
-            })),
-            switchers_here: Mutex::new(Default::default()),
-            // The snapshot loaded when it last ran.
-            snapshot: Mutex::new(
-                cfg.state_dir
-                    .as_ref()
-                    .and_then(|d| std::fs::read_to_string(d.join(SNAPSHOT_FILE)).ok())
-                    .map(|n| n.trim().to_owned())
-                    .filter(|n| !n.is_empty()),
-            ),
-            locked: AtomicBool::new(false),
-            presets: Mutex::new(load_state(cfg.state_dir.as_deref(), PRESETS_FILE, |b| {
-                serde_json::from_slice(b).ok()
-            })),
-            input_names: Mutex::new(Vec::new()),
-            input_sources: Mutex::new(Vec::new()),
-            #[cfg(test)]
-            test_routes: Mutex::new(None),
-            site_origins: Mutex::new((None, std::collections::HashMap::new())),
-            ring_subs: Mutex::new((None, Vec::new())),
-            afv: Mutex::default(),
-            recorder: Mutex::new(None),
-            recording_busy: std::sync::atomic::AtomicUsize::new(0),
-            restart_wanted: AtomicBool::new(false),
-            round_trip_last: Mutex::new(None),
-            soundcheck: Mutex::new(None),
-            live: Mutex::new(Vec::new()),
-            x32: Mutex::default(),
-            iem,
-            iem_meter_hz: std::sync::atomic::AtomicU32::new(iem_meter_hz),
-            audit: audit.clone(),
-            events,
-            watcher: Mutex::default(),
-            listed: Mutex::new(None),
-            slow_blocks: AtomicU64::new(0),
-            cards_status: Mutex::new(None),
-            origin: Mutex::new(Vec::new()),
-            endpoints: endpoints::Endpoints::new(publisher.clone()),
-            cfg,
-        });
-        let mut cards =
-            (shared.cfg.card_in.is_some() || shared.cfg.card_out.is_some()).then(|| {
-                let block = shared.desk.lock_ok().block();
-                Cards::start(
-                    shared.cfg.card_in.clone(),
-                    shared.cfg.card_out.clone(),
-                    input.clone(),
-                    shared.cfg.latency_ms,
-                    block,
-                )
-            });
-        *shared.card_out.lock_ok() = cards.as_mut().and_then(|c| c.out.take());
-        *shared.card_time.lock_ok() = cards.as_ref().and_then(|c| c.time.clone());
-        *shared.cards_status.lock_ok() = cards.as_ref().map(Cards::status_cell);
+        let shared = startup::shared(
+            cfg, desk, block, out, snapshots, &input, iem, &audit, events, &publisher,
+        );
+        let cards = startup::cards(&shared, &input);
         // Where its outputs' sound comes from: this desk's buses (§A.16).
         problems::tell_origin(&shared);
         // Inputs: the routable receiver, a lane per transmitter.
-        let router = match &shared.cfg.node {
-            Some(node) => {
-                let labels = input_labels(shared.desk.lock_ok().settings(), inputs);
-                let rx = Arc::new(AudioReceiver::register_as(
-                    node,
-                    &shared.cfg.name,
-                    inputs as u16,
-                    &labels,
-                    ReceiverKind::Desk,
-                )?);
-                *shared.receiver.lock_ok() = Some(rx.clone());
-                // Its need to the site and the site's floor for it (§A.14): the desk in line
-                // with the other receivers of its sources.
-                if shared.cfg.adaptive {
-                    rx.attach_mixer(&input);
-                }
-                let (lanes, heard) = (shared.lanes.clone(), shared.heard.clone());
-                let talkers = shared.talkers.clone();
-                let arrivals = shared.arrivals.clone();
-                let (input, latency) = (input.clone(), shared.cfg.latency_ms);
-                let adaptive = shared.cfg.adaptive;
-                // Each same-machine transmitter's target: (ms, last needed).
-                let targets: Mutex<BTreeMap<String, (u32, Instant)>> = Mutex::default();
-                Some(Router::start(
-                    node.clone(),
-                    rx,
-                    RouterConfig {
-                        lossless: true,
-                        // The desk asks its inputs' transmitters to identify (§M.30).
-                        identify: true,
-                    },
-                    move |ev| match ev {
-                        RouterEvent::Block(b) => {
-                            heard.lock_ok().insert(b.tx.to_owned(), Instant::now());
-                            // Counted by its timecode (a lost block still counts) and timed
-                            // when it arrived, not when handled here.
-                            arrivals.note(
-                                b.tx,
-                                b.audio.header.timecode,
-                                b.audio.channels.first().map_or(0, Vec::len) as u64,
-                                b.audio.header.sample_rate,
-                                b.audio.received,
-                            );
-                            let mut l = lanes.lock_ok();
-                            // The desk's own, unless the site sets the receiver's (§A.12).
-                            let want = b.latency_ms.unwrap_or(latency);
-                            // A program on this machine (shared memory, the ASIO driver)
-                            // runs on the desk's clock (R.26): its sound needs only its own
-                            // block and a little room (the lane grows on an underrun).
-                            // From its largest block of the last 10 s: up at once, down
-                            // only after 10 s and by 2 ms or more. Each block's own made a
-                            // source whose blocks vary (128 or 256 frames) refill its lane
-                            // over and over: continuous crackle.
-                            let want = if b.audio.via == "machine" && b.latency_ms.is_none() {
-                                let rate = b.audio.header.sample_rate.max(1) as u64;
-                                let frames = b.audio.channels.first().map_or(0, Vec::len) as u64;
-                                let need = (frames * 1000).div_ceil(rate) as u32 + 3;
-                                let now = Instant::now();
-                                let mut t = targets.lock_ok();
-                                let e = t.entry(b.tx.to_owned()).or_insert((need, now));
-                                if need > e.0 {
-                                    *e = (need, now);
-                                } else if need + 2 > e.0 {
-                                    e.1 = now;
-                                } else if now.duration_since(e.1) > Duration::from_secs(10) {
-                                    *e = (need, now);
-                                }
-                                want.min(e.0)
-                            } else {
-                                want
-                            };
-                            // Adapting (R.30): a network source from its path's start, a
-                            // program here from its own need (never under it); in line with
-                            // the others either way. The site's latency still wins.
-                            let here = b.audio.via == "machine";
-                            let lane = l.entry(b.tx.to_owned()).or_insert_with(|| {
-                                input.lane(&LaneConfig {
-                                    latency_ms: if adaptive && !here && b.latency_ms.is_none() {
-                                        b.path.start_ms()
-                                    } else {
-                                        want
-                                    },
-                                    max_correction_ppm: 1000.0,
-                                    adaptive,
-                                    min_ms: if here { want } else { 2 },
-                                    keep_start_level: false,
-                                })
-                            });
-                            if adaptive {
-                                lane.follow_site(b.latency_ms);
-                            } else {
-                                lane.follow_latency(want);
-                            }
-                            let at = idn_open_protocol::audio::site_time(
-                                b.audio.header.timestamp,
-                                b.audio.header.metadata.as_deref(),
-                            );
-                            lane.push_timed(
-                                b.audio.header.sample_rate,
-                                &b.audio.channels,
-                                Some(b.map),
-                                at,
-                            );
-                        }
-                        RouterEvent::Gone(tx) => {
-                            lanes.lock_ok().remove(tx);
-                            targets.lock_ok().remove(tx);
-                            heard.lock_ok().remove(tx);
-                            talkers.lock_ok().remove(tx);
-                            arrivals.forget(tx);
-                        }
-                        // Who is talking on a Voice channel (§M.28.3): kept for the
-                        // input's name, which the saver's next pass shows. Parsed here
-                        // (the router bounds it: 4 KiB, a few a second), never waiting on
-                        // the desk.
-                        // Each one, changed or not, keeps them from being forgotten.
-                        RouterEvent::Metadata { tx, xml } => note_talkers(&talkers, tx, xml),
-                        // (The router logs it; the desk has no lamp or screen of its own.)
-                        RouterEvent::Identify { .. } => {}
-                        // (Kinds the router may add later: nothing for the desk to do.)
-                        _ => {}
-                    },
-                )?)
-            }
-            None => None,
-        };
+        let router = startup::router(&shared, &input, inputs)?;
         // Its plugins, as saved.
         sync_plugins(&shared, false);
-        let clock = {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("idn-mixer-clock".into())
-                // Real-time where the system allows (as the plugin host's threads): at
-                // normal priority blocks started up to 19 ms late with 12 of 16 cores busy,
-                // 27 ms with 20 busy threads (2.4 ms idle), past the
-                // inputs' 10 ms. A desk that falls behind goes back to normal priority
-                // (`run`): real-time, it starved the threads feeding it.
-                .spawn(move || {
-                    let rt = idn_common::rt::audio_this_thread();
-                    shared.realtime.store(rt, Ordering::Relaxed);
-                    // Started again after a panic (a bug in a block's processing): the desk
-                    // goes on, and the status says how often.
-                    idn_common::heartbeat::keep_running(
-                        "the desk's clock",
-                        &shared.stop,
-                        &shared.clock_beat,
-                        || run(&shared, &input),
-                    )
-                })?
-        };
-        let watch = {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("idn-mixer-plugins".into())
-                .spawn(move || watch_plugins(&shared))?
-        };
-        let follow = {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("idn-mixer-afv".into())
-                .spawn(move || watch_switcher(&shared))?
-        };
-        let switcher_outputs = match &shared.cfg.node {
-            Some(_) => {
-                let shared = shared.clone();
-                Some(
-                    std::thread::Builder::new()
-                        .name("idn-mixer-switchers".into())
-                        .spawn(move || watch_switcher_outputs(&shared))?,
-                )
-            }
-            None => None,
-        };
-        let x32_watch = {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("idn-mixer-x32".into())
-                .spawn(move || x32_link::watch(&shared))?
-        };
+        let threads = startup::threads(&shared, &input)?;
         // (Weak: the desk's output must go before the publisher when the console drops.)
         let on_stop = {
             let shared = Arc::downgrade(&shared);
@@ -1029,24 +690,24 @@ impl Console {
             shared,
             _publisher: publisher,
             _router: router,
-            clock: Some(clock),
-            watch: Some(watch),
-            follow: Some(follow),
-            switcher_outputs,
-            x32_watch: Some(x32_watch),
+            clock: Some(threads.clock),
+            watch: Some(threads.watch),
+            follow: Some(threads.follow),
+            switcher_outputs: threads.switcher_outputs,
+            x32_watch: Some(threads.x32_watch),
             cards,
             _on_stop: on_stop,
         })
     }
 
     /// Its audit: every change, who made it and from where (§M.25).
-    pub fn audit(&self) -> &Arc<idn_open_protocol::web::audit::Audit> {
+    pub fn audit(&self) -> &Arc<idn_web::audit::Audit> {
         &self.audit
     }
 
     /// What checks site-signed tokens for this desk (with a Node), for a network front
-    /// ([`idn_open_protocol::web::PasswordGate::with_tokens`]).
-    pub fn token_check(&self) -> Option<Arc<idn_open_protocol::web::TokenCheck>> {
+    /// ([`idn_web::PasswordGate::with_tokens`]).
+    pub fn token_check(&self) -> Option<Arc<idn_web::TokenCheck>> {
         self.tokens.clone()
     }
 
@@ -1056,7 +717,7 @@ impl Console {
     /// for its own answer (HTTP's 403).
     pub fn command_as(
         &self,
-        who: &idn_open_protocol::web::Who,
+        who: &idn_web::Who,
         cmd: &str,
         v: &Value,
     ) -> Result<(), String> {
@@ -1076,7 +737,7 @@ impl Console {
     /// new mix's), else `{}`.
     pub fn command_answer_as(
         &self,
-        who: &idn_open_protocol::web::Who,
+        who: &idn_web::Who,
         cmd: &str,
         v: &Value,
     ) -> Result<Value, String> {
@@ -1219,13 +880,22 @@ impl Console {
             std::thread::sleep(Duration::from_millis(10));
             let rt = self.shared.desk.lock_ok().round_trip();
             match rt {
-                crate::desk::RoundTrip::Done { samples, .. } => {
+                crate::desk::RoundTrip::Done {
+                    samples,
+                    output: o,
+                    input: i,
+                } if (o + 1, i + 1) == (output, input) => {
                     let ms = samples as f64 * 1000.0 / f64::from(crate::desk::rate_hz());
                     let r = json!({"ms": (ms * 100.0).round() / 100.0, "samples": samples,
                         "output": output, "input": input, "at": idn_common::epoch::now().as_secs()});
                     *self.shared.round_trip_last.lock_ok() = Some(r.clone());
                     self.changed();
                     return Ok(r);
+                }
+                // Another's test, started once this one ended: not this one's result (bug
+                // run 2026-12).
+                crate::desk::RoundTrip::Done { .. } => {
+                    return Err("another latency test ran meanwhile: try again".into());
                 }
                 crate::desk::RoundTrip::Failed(why) => return Err(why),
                 _ if std::time::Instant::now() >= end => {

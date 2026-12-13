@@ -1,5 +1,5 @@
-//! Joining and pairing: tokens, the panel's PIN, approvals, signed updates; relayed pairings
-//! (§N.42.3) and the panels' requests.
+//! The panels' tokens and PIN, relayed pairings (§N.42.3) and the panels' requests. (A
+//! program's approval is in approval.rs, an update offered in node_core.rs.)
 
 use super::requests::Req;
 use super::*;
@@ -20,97 +20,6 @@ impl NodeCore {
         Some(v.remove(i).2)
     }
 
-    /// An update offered by the Site Manager (idn-site-manager.md §SM.9): a release of the
-    /// application carrying this Node, checked ([`crate::update::check_offer`]), fetched
-    /// and handed to the carrier (now or at the next start) on a thread of its own.
-    pub(super) fn take_update(self: &Arc<Self>, e: &Element) -> io::Result<()> {
-        use crate::update;
-        let (m, p) = update::check_offer(&self.dir, e, Some(&self.update_track()))
-            .inspect_err(|err| {
-                self.log(&format!(
-                    "update {} offered by the Site Manager refused: {err}",
-                    e.attr("version").unwrap_or("")
-                ))
-            })?;
-        let host = self
-            .settings()
-            .server
-            .ok_or_else(|| io::Error::other("update: not in a site"))?;
-        // The name without its port, an IPv6 address bracketed for the URL (consistency
-        // round 2026-12-02: a bare IPv6 address lost its last group).
-        let host = match idn_common::net::split_host(&host).0 {
-            h if h.contains(':') => format!("[{h}]"),
-            h => h.to_owned(),
-        };
-        let when_now = e.attr("when") != Some("restart");
-        // One at a time, whichever path (this one, the link's) asked: held until the
-        // package is handed over or kept (the files then say an install is under way).
-        let busy = idn_open_protocol::update::take_busy(&self.dir)?;
-        *self.update.lock_ok() = Some(update::Progress {
-            state: "downloading".into(),
-            version: m.version.clone(),
-            ..Default::default()
-        });
-        self.log(&format!(
-            "update {} of {}: fetching it from the Site Manager",
-            m.version, m.product
-        ));
-        let (core, e) = (self.clone(), e.clone());
-        std::thread::Builder::new()
-            .name("idn-node-update".into())
-            .spawn(move || {
-                let _busy = busy;
-                let set = |state: &str, error: &str, progress: u8| {
-                    *core.update.lock_ok() = Some(update::Progress {
-                        state: state.into(),
-                        version: m.version.clone(),
-                        error: error.into(),
-                        progress,
-                    });
-                };
-                let got = update::fetch(&core.dir, &host, &e, &m, &p, &|pc| {
-                    set("downloading", "", pc)
-                });
-                let proof = update::proof_of(&e);
-                // Handed to the carrier, or kept for the next start: from here the files
-                // say how it goes (a refusal left "installing" here for good, every next
-                // offer refused as one in progress; bug run B).
-                let r = got.and_then(|pkg| {
-                    if when_now {
-                        update::install(
-                            &core.dir,
-                            &m,
-                            &pkg,
-                            &proof,
-                            core.service.load(Ordering::Relaxed),
-                            false,
-                        )
-                    } else {
-                        update::stage(&core.dir, &m.version, &pkg, &proof)
-                    }
-                });
-                match r {
-                    Ok(()) => {
-                        *core.update.lock_ok() = None;
-                        core.log(&format!(
-                            "update {}: {}",
-                            m.version,
-                            if when_now {
-                                "handed to the carrier"
-                            } else {
-                                "installed at the next start"
-                            }
-                        ));
-                    }
-                    Err(err) => {
-                        core.log(&format!("update {}: {err}", m.version));
-                        set("failed", &err.to_string(), 0);
-                    }
-                }
-            })?;
-        Ok(())
-    }
-
     /// Checks a PIN that leaves simple mode (§N.20): none set, anything goes; five wrong
     /// in a row, a minute's wait.
     pub(super) fn check_panel_pin(&self, pin: &str) -> Result<(), String> {
@@ -120,28 +29,7 @@ impl NodeCore {
         // The try counted as wrong before the (slow) check: tries at the same time can't
         // all slip under the limit (as logins).
         self.pin_lock
-            .check(|| idn_open_protocol::web::verify_password(&hash, pin.trim()))
-    }
-
-    /// Where the program at `exe` stands (§N.8.1).
-    pub fn approval(&self, exe: &str) -> Approval {
-        let s = self.settings();
-        if !s.approve_programs {
-            return Approval::Allowed;
-        }
-        if !exe.is_empty() {
-            if let Some(r) = s.programs.iter().find(|r| super::same_path(&r.path, exe)) {
-                return if r.allow {
-                    Approval::Allowed
-                } else {
-                    Approval::Blocked
-                };
-            }
-            if installed_with_node(exe) {
-                return Approval::Allowed;
-            }
-        }
-        Approval::Pending
+            .check(|| idn_web::verify_password(&hash, pin.trim()))
     }
 
     /// Whether program `cid` may relay pairings with the site's code: the program that
@@ -159,13 +47,32 @@ impl NodeCore {
         })
     }
 
-    /// The program on connection `cid` ("" when not known).
-    fn exe_of(&self, cid: u64) -> String {
+    /// The program on connection `cid` ("" when not known), and its account.
+    fn who(&self, cid: u64) -> (String, Option<idn_open_protocol::diag::Owner>) {
         self.clients
             .lock_ok()
             .get(&cid)
-            .map(|c| c.exe.clone())
+            .map(|c| (c.exe.clone(), c.owner.clone()))
             .unwrap_or_default()
+    }
+
+    /// Whether relayed pairing `ticket` was asked by the program on connection `cid`: the
+    /// same program file run by the same account (a reconnect still collects its
+    /// answer); one whose file or account the system didn't say, by its connection.
+    /// (By the file alone, another account running the same program took the site key;
+    /// bug run 2026-12.)
+    pub(super) fn asked_by(&self, ticket: u64, cid: u64) -> bool {
+        let (exe, owner) = self.who(cid);
+        self.key_tickets
+            .lock_ok()
+            .get(&ticket)
+            .is_some_and(|(by_exe, by_owner, by)| {
+                if by_exe.is_empty() || by_owner.is_none() {
+                    *by == cid
+                } else {
+                    *by_exe == exe && *by_owner == owner
+                }
+            })
     }
 
     /// A client's pairing relayed by a program here (a host program on a machine
@@ -180,8 +87,9 @@ impl NodeCore {
                     .filter(|p| !p.is_empty() && self.may_relay(cid)),
             ) {
                 Ok(t) => {
+                    let (exe, owner) = self.who(cid);
                     let mut kt = self.key_tickets.lock_ok();
-                    kt.insert(t, (self.exe_of(cid), cid));
+                    kt.insert(t, (exe, owner, cid));
                     while kt.len() > KEY_TICKETS {
                         kt.pop_first();
                     }
@@ -228,19 +136,7 @@ impl NodeCore {
         ) {
             // (Only the program that asked is answered: an answer is taken once, and
             // it is a site key.)
-            (Some(_), Some(t))
-                if !self.key_tickets.lock_ok().get(&t).is_some_and(|(exe, by)| {
-                    // (By its program file; one the system didn't say: by its
-                    // connection.)
-                    if exe.is_empty() {
-                        *by == cid
-                    } else {
-                        *exe == self.exe_of(cid)
-                    }
-                }) =>
-            {
-                rq.error("bad", "no such pairing")
-            }
+            (Some(_), Some(t)) if !self.asked_by(t, cid) => rq.error("bad", "no such pairing"),
             (Some(e), Some(t)) => match e.key_status(t) {
                 idn_open_protocol::trust::KeyStatus::Waiting { code_wrong } => {
                     let w = rq.ok().with_attr("waiting", "true");
@@ -272,14 +168,7 @@ impl NodeCore {
             m.attr("ticket").and_then(|t| t.parse::<u64>().ok()),
         ) {
             (Some(e), Some(t)) => {
-                let mine = self.key_tickets.lock_ok().get(&t).is_some_and(|(exe, by)| {
-                    if exe.is_empty() {
-                        *by == cid
-                    } else {
-                        *exe == self.exe_of(cid)
-                    }
-                });
-                if !mine {
+                if !self.asked_by(t, cid) {
                     rq.error("bad", "no such pairing")
                 } else {
                     // (Kept while its answer is still to collect: a key that came

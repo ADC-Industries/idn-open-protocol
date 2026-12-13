@@ -17,8 +17,8 @@ pub enum ChromaSetting {
     Auto,
     /// 4:2:2 always.
     Always422,
-    /// 4:2:0 always, but for what forces 4:2:2 (a chroma key in use, an HDR program,
-    /// graphics with "4:2:2 for graphics" on): those still win.
+    /// 4:2:0 always, but for what forces 4:2:2 (a chroma or colour key in use, graphics
+    /// with "4:2:2 for graphics" on): those still win.
     Always420,
 }
 
@@ -121,92 +121,126 @@ impl Native {
     }
 }
 
-/// One live input, as the choice sees it.
-#[derive(Debug, Clone, PartialEq)]
+/// One live input, as the choice sees it, by its id (its label is looked up only when the
+/// reason is said, [`Why::text`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Live {
-    /// A video input (a camera, a file, a stream): its label and its pictures' chroma.
-    Video(String, Native),
+    /// A video input (a camera, a file, a stream): its id and its pictures' chroma.
+    Video(u32, Native),
     /// A graphic on air (a title, a still, a slideshow, a picture fed by the host): its
-    /// label. RGBA at heart; 4:2:0 is fine for it unless "4:2:2 for graphics" is on.
-    Graphic(String),
+    /// id. RGBA at heart; 4:2:0 is fine for it unless "4:2:2 for graphics" is on.
+    Graphic(u32),
 }
 
-/// What forces 4:2:2 whatever the inputs and the setting.
-#[derive(Debug, Clone, PartialEq)]
+/// What forces 4:2:2 whatever the inputs and the setting. (An HDR program no longer
+/// does: it is composed and sent in 4:2:0 too, §S.2a.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Forced {
-    /// An HDR program (§S.34): its 16-bit path is 4:2:2 (first stage).
-    Hdr,
-    /// A chroma key on a live input (its label): the key is cut from the chroma, so its
+    /// A chroma key on a live input (its id): the key is cut from the chroma, so its
     /// edge has the chroma's rows.
-    ChromaKey(String),
-    /// A colour key on a live input (its label): keyed on luma and chroma together, its
+    ChromaKey(u32),
+    /// A colour key on a live input (its id): keyed on luma and chroma together, its
     /// edge likewise.
-    ColourKey(String),
+    ColourKey(u32),
 }
 
-impl Forced {
-    fn why(&self) -> String {
+/// Why a mode is wanted, with the inputs by id: no text is made each frame, only when it
+/// is said ([`Why::text`]: on a change, or when the state is asked for).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// No choice made yet (4:2:2).
+    NotChosen,
+    /// What forces 4:2:2; `true` when it wins over "4:2:0 always".
+    Forced(Forced, bool),
+    /// A graphic on air with "4:2:2 for graphics" on.
+    Graphic(u32),
+    /// Set to 4:2:2 always.
+    Set422,
+    /// Set to 4:2:0 always.
+    Set420,
+    /// A live video input whose pictures are 4:2:2 or 4:4:4.
+    Fuller(u32, Native),
+    /// Every live video input is 4:2:0.
+    All420,
+    /// No 4:2:2 video input live (none with a picture yet, or graphics only).
+    No422,
+}
+
+impl Why {
+    /// The mode this reason is for.
+    pub fn sampling(self) -> Sampling {
         match self {
-            Forced::Hdr => "an HDR program".into(),
-            Forced::ChromaKey(l) => format!("chroma key on {l}"),
-            Forced::ColourKey(l) => format!("colour key on {l}"),
+            Why::Set420 | Why::All420 | Why::No422 => Sampling::S420,
+            Why::NotChosen
+            | Why::Forced(..)
+            | Why::Graphic(_)
+            | Why::Set422
+            | Why::Fuller(..) => Sampling::S422,
         }
+    }
+
+    /// As the log and the state say it ("4:2:2: input CAM 2 is 4:2:2"), with `label`
+    /// giving an input's label from its id.
+    pub fn text(self, label: &dyn Fn(u32) -> String) -> String {
+        let why = match self {
+            Why::NotChosen => "not chosen yet".to_owned(),
+            Why::Forced(f, over) => {
+                let over = if over { " (over \"4:2:0 always\")" } else { "" };
+                match f {
+                    Forced::ChromaKey(id) => format!("chroma key on {}{over}", label(id)),
+                    Forced::ColourKey(id) => format!("colour key on {}{over}", label(id)),
+                }
+            }
+            Why::Graphic(id) => format!("graphic {} on air (4:2:2 for graphics)", label(id)),
+            Why::Set422 => "set to 4:2:2".to_owned(),
+            Why::Set420 => "set to 4:2:0".to_owned(),
+            Why::Fuller(id, n) => format!("input {} is {}", label(id), n.name()),
+            Why::All420 => "every live video input is 4:2:0".to_owned(),
+            Why::No422 => "no 4:2:2 video input live".to_owned(),
+        };
+        format!("{}: {why}", self.sampling().name())
     }
 }
 
-/// The mode a frame wants and why ("4:2:2: input CAM 2 is 4:2:2").
-#[derive(Debug, Clone, PartialEq)]
+/// The mode a frame wants and why (`Why::Fuller(2, Native::S422)`, said as "4:2:2: input
+/// CAM 2 is 4:2:2"). Plain values: made each frame without allocating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Wanted {
     pub sampling: Sampling,
-    pub why: String,
+    pub why: Why,
 }
 
 /// The mode the inputs, what is forced and the settings want now (before the hold).
 pub fn want(prefs: &ChromaPrefs, live: &[Live], forced: &[Forced]) -> Wanted {
-    let w = |sampling: Sampling, why: String| Wanted {
-        why: format!("{}: {why}", sampling.name()),
-        sampling,
+    let w = |why: Why| Wanted {
+        sampling: why.sampling(),
+        why,
     };
     // What forces 4:2:2 wins over everything, "4:2:0 always" too.
-    if let Some(f) = forced.first() {
-        let over = if prefs.setting == ChromaSetting::Always420 {
-            " (over \"4:2:0 always\")"
-        } else {
-            ""
-        };
-        return w(Sampling::S422, format!("{}{over}", f.why()));
+    if let Some(&f) = forced.first() {
+        return w(Why::Forced(f, prefs.setting == ChromaSetting::Always420));
     }
     if prefs.graphics_422
-        && let Some(Live::Graphic(l)) = live.iter().find(|l| matches!(l, Live::Graphic(_)))
+        && let Some(&Live::Graphic(id)) = live.iter().find(|l| matches!(l, Live::Graphic(_)))
     {
-        return w(
-            Sampling::S422,
-            format!("graphic {l} on air (4:2:2 for graphics)"),
-        );
+        return w(Why::Graphic(id));
     }
     match prefs.setting {
-        ChromaSetting::Always422 => return w(Sampling::S422, "set to 4:2:2".into()),
-        ChromaSetting::Always420 => return w(Sampling::S420, "set to 4:2:0".into()),
+        ChromaSetting::Always422 => return w(Why::Set422),
+        ChromaSetting::Always420 => return w(Why::Set420),
         ChromaSetting::Auto => {}
     }
-    let fuller = live.iter().find_map(|l| match l {
-        Live::Video(label, n @ (Native::S422 | Native::S444)) => Some((label, n)),
+    let fuller = live.iter().find_map(|l| match *l {
+        Live::Video(id, n @ (Native::S422 | Native::S444)) => Some((id, n)),
         _ => None,
     });
-    if let Some((label, n)) = fuller {
-        return w(Sampling::S422, format!("input {label} is {}", n.name()));
+    if let Some((id, n)) = fuller {
+        return w(Why::Fuller(id, n));
     }
     let any_420 = live
         .iter()
         .any(|l| matches!(l, Live::Video(_, Native::S420)));
-    w(
-        Sampling::S420,
-        if any_420 {
-            "every live video input is 4:2:0".into()
-        } else {
-            "no 4:2:2 video input live".into()
-        },
-    )
+    w(if any_420 { Why::All420 } else { Why::No422 })
 }
 
 /// The mode from frame to frame: 4:2:2 is taken at once (a 4:2:2 picture never loses its
@@ -217,7 +251,7 @@ pub fn want(prefs: &ChromaPrefs, live: &[Live], forced: &[Forced]) -> Wanted {
 #[derive(Debug, Clone)]
 pub struct Chooser {
     mode: Sampling,
-    why: String,
+    why: Why,
     /// Frames in a row 4:2:0 has been wanted while in 4:2:2.
     waited: u32,
     /// No choice made yet.
@@ -230,7 +264,7 @@ impl Default for Chooser {
     fn default() -> Chooser {
         Chooser {
             mode: Sampling::S422,
-            why: "4:2:2: not chosen yet".into(),
+            why: Why::NotChosen,
             waited: 0,
             fresh: true,
             switches: 0,
@@ -277,12 +311,14 @@ impl Chooser {
         self.mode
     }
 
-    /// Why ("4:2:2: chroma key on CAM 1"; while 4:2:0 is waited for, said so).
-    pub fn why(&self) -> String {
+    /// Why ("4:2:2: chroma key on CAM 1"; while 4:2:0 is waited for, said so), with
+    /// `label` giving an input's label from its id.
+    pub fn why(&self, label: &dyn Fn(u32) -> String) -> String {
+        let text = self.why.text(label);
         if self.waited > 0 {
-            format!("{} (holding before 4:2:0)", self.why)
+            format!("{text} (holding before 4:2:0)")
         } else {
-            self.why.clone()
+            text
         }
     }
 
@@ -302,8 +338,36 @@ pub fn hold_frames(prefs: &ChromaPrefs, fps: (u32, u32)) -> u32 {
 mod tests {
     use super::*;
 
-    fn cam(l: &str, n: Native) -> Live {
-        Live::Video(l.into(), n)
+    const CAM1: u32 = 1;
+    const CAM2: u32 = 2;
+    const CAM3: u32 = 3;
+    const SCREEN: u32 = 4;
+    const LOWER_THIRD: u32 = 5;
+    const NAME: u32 = 6;
+    const LOGO: u32 = 7;
+
+    /// The inputs' labels, as the engine looks them up when a reason is said.
+    fn label(id: u32) -> String {
+        let name = match id {
+            CAM1 => "CAM 1",
+            CAM2 => "CAM 2",
+            CAM3 => "CAM 3",
+            SCREEN => "Screen",
+            LOWER_THIRD => "Lower third",
+            NAME => "Name",
+            LOGO => "Logo",
+            _ => "?",
+        };
+        name.to_owned()
+    }
+
+    fn cam(id: u32, n: Native) -> Live {
+        Live::Video(id, n)
+    }
+
+    /// What a choice says, with the labels above.
+    fn said(w: Wanted) -> String {
+        w.why.text(&label)
     }
 
     /// Every live video input 4:2:0: 4:2:0; one 4:2:2 or 4:4:4 among them: 4:2:2, saying
@@ -311,79 +375,78 @@ mod tests {
     #[test]
     fn the_inputs_decide() {
         let p = ChromaPrefs::default();
-        let hx = [cam("CAM 1", Native::S420), cam("CAM 3", Native::S420)];
+        let hx = [cam(CAM1, Native::S420), cam(CAM3, Native::S420)];
         assert_eq!(want(&p, &hx, &[]).sampling, Sampling::S420);
         assert_eq!(
-            want(&p, &hx, &[]).why,
+            said(want(&p, &hx, &[])),
             "4:2:0: every live video input is 4:2:0"
         );
         let mixed = [
-            cam("CAM 1", Native::S420),
-            cam("CAM 2", Native::S422),
-            cam("CAM 3", Native::S420),
+            cam(CAM1, Native::S420),
+            cam(CAM2, Native::S422),
+            cam(CAM3, Native::S420),
         ];
         let w = want(&p, &mixed, &[]);
         assert_eq!(w.sampling, Sampling::S422);
-        assert_eq!(w.why, "4:2:2: input CAM 2 is 4:2:2");
-        let w = want(&p, &[cam("Screen", Native::S444)], &[]);
+        assert_eq!(w.why, Why::Fuller(CAM2, Native::S422));
+        assert_eq!(said(w), "4:2:2: input CAM 2 is 4:2:2");
+        let w = want(&p, &[cam(SCREEN, Native::S444)], &[]);
         assert_eq!(
-            (w.sampling, w.why.as_str()),
+            (w.sampling, said(w).as_str()),
             (Sampling::S422, "4:2:2: input Screen is 4:4:4")
         );
         // Nothing yet, and a title on air: 4:2:0 (graphics are 4:2:0-ok by default).
-        let quiet = [
-            cam("CAM 1", Native::Unknown),
-            Live::Graphic("Lower third".into()),
-        ];
+        let quiet = [cam(CAM1, Native::Unknown), Live::Graphic(LOWER_THIRD)];
         assert_eq!(want(&p, &quiet, &[]).sampling, Sampling::S420);
+        assert_eq!(said(want(&p, &quiet, &[])), "4:2:0: no 4:2:2 video input live");
         assert_eq!(want(&p, &[], &[]).sampling, Sampling::S420);
     }
 
     /// "4:2:2 for graphics": a graphic on air forces 4:2:2; off, it doesn't.
     #[test]
     fn graphics_force_422_when_asked() {
-        let live = [cam("CAM 1", Native::S420), Live::Graphic("Name".into())];
+        let live = [cam(CAM1, Native::S420), Live::Graphic(NAME)];
         let mut p = ChromaPrefs::default();
         assert_eq!(want(&p, &live, &[]).sampling, Sampling::S420);
         p.graphics_422 = true;
         let w = want(&p, &live, &[]);
         assert_eq!(w.sampling, Sampling::S422);
-        assert_eq!(w.why, "4:2:2: graphic Name on air (4:2:2 for graphics)");
+        assert_eq!(said(w), "4:2:2: graphic Name on air (4:2:2 for graphics)");
         // With "4:2:0 always" too: the graphics setting still wins.
         p.setting = ChromaSetting::Always420;
         assert_eq!(want(&p, &live, &[]).sampling, Sampling::S422);
     }
 
-    /// A chroma key, a colour key or an HDR program force 4:2:2, over "4:2:0 always" too;
+    /// A chroma key or a colour key force 4:2:2, over "4:2:0 always" too;
     /// "4:2:2 always" is 4:2:2 whatever the inputs.
     #[test]
     fn forced_cases_and_the_override() {
-        let hx = [cam("CAM 1", Native::S420)];
+        let hx = [cam(CAM1, Native::S420)];
         let mut p = ChromaPrefs::default();
-        let key = [Forced::ChromaKey("CAM 1".into())];
+        let key = [Forced::ChromaKey(CAM1)];
         let w = want(&p, &hx, &key);
         assert_eq!(
-            (w.sampling, w.why.as_str()),
+            (w.sampling, said(w).as_str()),
             (Sampling::S422, "4:2:2: chroma key on CAM 1")
         );
-        assert_eq!(want(&p, &hx, &[Forced::Hdr]).why, "4:2:2: an HDR program");
+        let w = want(&p, &hx, &[Forced::ColourKey(LOGO)]);
         assert_eq!(
-            want(&p, &hx, &[Forced::ColourKey("Logo".into())]).sampling,
-            Sampling::S422
+            (w.sampling, said(w).as_str()),
+            (Sampling::S422, "4:2:2: colour key on Logo")
         );
         p.setting = ChromaSetting::Always420;
-        let w = want(&p, &[cam("CAM 2", Native::S422)], &[]);
+        let w = want(&p, &[cam(CAM2, Native::S422)], &[]);
         assert_eq!(
-            (w.sampling, w.why.as_str()),
+            (w.sampling, said(w).as_str()),
             (Sampling::S420, "4:2:0: set to 4:2:0")
         );
         let w = want(&p, &hx, &key);
         assert_eq!(w.sampling, Sampling::S422);
-        assert_eq!(w.why, "4:2:2: chroma key on CAM 1 (over \"4:2:0 always\")");
+        assert_eq!(said(w), "4:2:2: chroma key on CAM 1 (over \"4:2:0 always\")");
         p.setting = ChromaSetting::Always422;
         let w = want(&p, &hx, &[]);
         assert_eq!(
-            (w.sampling, w.why.as_str()),
+            (w.sampling, said(w).as_str()),
             (Sampling::S422, "4:2:2: set to 4:2:2")
         );
         assert_eq!(ChromaSetting::parse("4:2:0"), Ok(ChromaSetting::Always420));
@@ -404,16 +467,17 @@ mod tests {
         let p = ChromaPrefs::default();
         let hold = hold_frames(&p, (30, 1));
         assert_eq!(hold, 60);
-        let hx = [cam("CAM 1", Native::S420)];
-        let mixed = [cam("CAM 1", Native::S420), cam("CAM 2", Native::S422)];
+        let hx = [cam(CAM1, Native::S420)];
+        let mixed = [cam(CAM1, Native::S420), cam(CAM2, Native::S422)];
         let mut c = Chooser::default();
+        assert_eq!(c.why(&label), "4:2:2: not chosen yet");
         // The first choice at once.
         assert_eq!(c.next(want(&p, &hx, &[]), hold), Sampling::S420);
         assert_eq!(c.switches(), 0);
         // A 4:2:2 input appears: 4:2:2 on that very frame.
         assert_eq!(c.next(want(&p, &mixed, &[]), hold), Sampling::S422);
         assert_eq!(c.switches(), 1);
-        assert_eq!(c.why(), "4:2:2: input CAM 2 is 4:2:2");
+        assert_eq!(c.why(&label), "4:2:2: input CAM 2 is 4:2:2");
         // It comes and goes every frame: 4:2:2 throughout.
         for k in 0..200 {
             let live: &[Live] = if k % 2 == 0 { &hx } else { &mixed };
@@ -431,11 +495,12 @@ mod tests {
                 Sampling::S422,
                 "frame {k}"
             );
-            assert!(c.why().contains("holding"), "{}", c.why());
+            let why = c.why(&label);
+            assert!(why.contains("holding"), "{why}");
         }
         assert_eq!(c.next(want(&p, &hx, &[]), hold), Sampling::S420);
         assert_eq!(c.switches(), 2);
-        assert_eq!(c.why(), "4:2:0: every live video input is 4:2:0");
+        assert_eq!(c.why(&label), "4:2:0: every live video input is 4:2:0");
         // A hold of 0: back at once.
         let quick = ChromaPrefs {
             hold_s: 0.0,
@@ -444,6 +509,39 @@ mod tests {
         let mut c = Chooser::default();
         c.next(want(&quick, &mixed, &[]), 0);
         assert_eq!(c.next(want(&quick, &hx, &[]), 0), Sampling::S420);
+    }
+
+    /// The reason keeps the input's id, not its label: it is said with the label the
+    /// input has when it is asked for (no text made each frame).
+    #[test]
+    fn the_reason_is_said_with_the_label_of_now() {
+        let p = ChromaPrefs::default();
+        let mut c = Chooser::default();
+        c.next(want(&p, &[cam(CAM2, Native::S422)], &[]), 60);
+        assert_eq!(c.why(&label), "4:2:2: input CAM 2 is 4:2:2");
+        let renamed = |id: u32| {
+            if id == CAM2 {
+                "Pulpit".to_owned()
+            } else {
+                label(id)
+            }
+        };
+        assert_eq!(c.why(&renamed), "4:2:2: input Pulpit is 4:2:2");
+        // Every reason's mode is the one it is for.
+        for why in [
+            Why::NotChosen,
+            Why::Forced(Forced::ChromaKey(CAM1), false),
+            Why::Graphic(NAME),
+            Why::Set422,
+            Why::Fuller(SCREEN, Native::S444),
+        ] {
+            assert_eq!(why.sampling(), Sampling::S422, "{why:?}");
+            assert!(why.text(&label).starts_with("4:2:2: "), "{why:?}");
+        }
+        for why in [Why::Set420, Why::All420, Why::No422] {
+            assert_eq!(why.sampling(), Sampling::S420, "{why:?}");
+            assert!(why.text(&label).starts_with("4:2:0: "), "{why:?}");
+        }
     }
 
     #[test]

@@ -150,6 +150,9 @@ pub(super) async fn on_bi(
             blocking(move || h.on_message(&peer, &kind, payload)).await?;
         }
         OP_REQUEST => {
+            // (Under way while its handler runs: a long one isn't reaped as idle and its
+            // answer lost; bug run 2026-12.)
+            let _busy = ch.transfer(&peer.fingerprint, &conn);
             let (status, body) = match kind.as_str() {
                 "idn.status" => (ST_OK, ch.status_xml().into_bytes()),
                 "idn.file.push" => on_push(&ch, &peer, &payload, conn).await,
@@ -171,7 +174,11 @@ pub(super) async fn on_bi(
             write_reply(&mut send, status, &body).await?;
             let _ = send.finish().await;
         }
-        OP_FETCH => serve_fetch(&ch, &peer, send, rs, &payload).await?,
+        OP_FETCH => {
+            // (Under way: the connection isn't idle, bug run 2026-12.)
+            let _busy = ch.transfer(&peer.fingerprint, &conn);
+            serve_fetch(&ch, &peer, send, rs, &payload).await?
+        }
         _ => rs.stop(2),
     }
     Ok(())

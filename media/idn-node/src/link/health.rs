@@ -103,12 +103,12 @@ fn readings(node: LinkClient, cfg: HealthConfig, stop: Arc<AtomicBool>, run: u64
     let mut slow_at: Option<Instant> = None;
     let me = sysinfo::get_current_pid().ok();
     sys.refresh_cpu_usage();
+    let mut first = true;
     loop {
-        if crate::link::modules::wait_or_stop(&stop, every.min(Duration::from_secs(60)))
-            || node.stopped()
-        {
+        if crate::link::modules::wait_or_stop(&stop, next_wait(first, every)) || node.stopped() {
             return;
         }
+        first = false;
         let mut now_vals = read(&mut sys, &cfg, me);
         if slow_at.is_none_or(|t| t.elapsed() >= SLOW_EVERY) {
             slow = read_slow(&cfg);
@@ -134,12 +134,28 @@ fn readings(node: LinkClient, cfg: HealthConfig, stop: Arc<AtomicBool>, run: u64
                 quality: "good".into(),
             })
             .collect();
-        note_sent(run, &send);
         if !send.is_empty()
             && let Err(e) = node.send_values(&send)
         {
             idn_open_protocol::log::log(&format!("health: {e}"));
+            // Not taken (the outbox full, the link stopping): forgotten, so sent again
+            // next time, not only once changed or 10 minutes on (bug run 2026-12).
+            for v in &send {
+                last.remove(&v.name);
+            }
+            continue;
         }
+        note_sent(run, &send);
+    }
+}
+
+/// The wait before the next reading: [`readings`]' `every`; the first within a minute
+/// (`every_s` above 60 was taken as 60 for every reading; bug run 2026-12).
+fn next_wait(first: bool, every: Duration) -> Duration {
+    if first {
+        every.min(Duration::from_secs(60))
+    } else {
+        every
     }
 }
 
@@ -180,30 +196,19 @@ fn read(
     cfg: &HealthConfig,
     me: Option<sysinfo::Pid>,
 ) -> Vec<(String, serde_json::Value)> {
+    use idn_open_protocol::node::report::health as H;
     use serde_json::json;
     sys.refresh_cpu_usage();
     sys.refresh_memory();
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     let mut v: Vec<(String, serde_json::Value)> = vec![
+        (H::CPU_PERCENT.into(), json!(round1(sys.global_cpu_usage()))),
+        (H::MEMORY_AVAILABLE.into(), json!(sys.available_memory())),
+        (H::MEMORY_TOTAL.into(), json!(sys.total_memory())),
+        (H::SWAP_USED.into(), json!(sys.used_swap())),
+        (H::UPTIME.into(), json!(sysinfo::System::uptime().ok())),
         (
-            "health/cpu/percent".into(),
-            json!(round1(sys.global_cpu_usage())),
-        ),
-        (
-            "health/memory/available_bytes".into(),
-            json!(sys.available_memory()),
-        ),
-        (
-            "health/memory/total_bytes".into(),
-            json!(sys.total_memory()),
-        ),
-        ("health/swap/used_bytes".into(), json!(sys.used_swap())),
-        (
-            "health/uptime_s".into(),
-            json!(sysinfo::System::uptime().ok()),
-        ),
-        (
-            "health/boot_ms".into(),
+            H::BOOT_MS.into(),
             json!(sysinfo::System::boot_time().ok().map(|b| b * 1000)),
         ),
     ];
@@ -213,31 +218,14 @@ fn read(
             continue;
         }
         let name = volume(d.mount_point());
-        v.push((
-            format!("health/disk/{name}/free_bytes"),
-            json!(d.available_space()),
-        ));
-        v.push((
-            format!("health/disk/{name}/total_bytes"),
-            json!(d.total_space()),
-        ));
+        v.push((H::disk_free(&name), json!(d.available_space())));
+        v.push((H::disk_total(&name), json!(d.total_space())));
     }
     // Absent on much hardware (Windows especially): absent is normal, not a fault.
     let components = sysinfo::Components::new_with_refreshed_list().ok();
     for c in components.iter().flat_map(|c| c.iter()) {
         if let Some(t) = c.temperature().filter(|t| t.is_finite() && *t > 0.0) {
-            let label: String = c
-                .label()
-                .chars()
-                .map(|ch| {
-                    if ch.is_ascii_alphanumeric() {
-                        ch.to_ascii_lowercase()
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            v.push((format!("health/temperature/{label}_c"), json!(round1(t))));
+            v.push((H::temperature(c.label()), json!(round1(t))));
         }
     }
     for p in &cfg.processes {
@@ -248,18 +236,15 @@ fn read(
             n == want || n.trim_end_matches(".exe") == want_exe
         });
         v.push((
-            format!("health/process/{}/running", idn_mqtt::topic::level(p)),
+            H::process_running(&idn_mqtt::topic::level(p)),
             json!(running),
         ));
     }
     // The Node's own use, so "the agent is the problem" can be answered: itself, and with
     // the processes it started (SQL workers, the session helper).
     if let Some(p) = me.and_then(|pid| sys.process(pid)) {
-        v.push(("health/self/memory_bytes".into(), json!(p.memory())));
-        v.push((
-            "health/self/cpu_percent".into(),
-            json!(round1(p.cpu_usage())),
-        ));
+        v.push((H::SELF_MEMORY.into(), json!(p.memory())));
+        v.push((H::SELF_CPU_PERCENT.into(), json!(round1(p.cpu_usage()))));
         let kids: Vec<&sysinfo::Process> = sys
             .processes()
             .values()
@@ -326,6 +311,13 @@ fn read_slow(cfg: &HealthConfig) -> Vec<(String, serde_json::Value)> {
 }
 
 fn quiet(cmd: &str, args: &[&str]) -> Option<std::process::Output> {
+    // Windows' own programs by full path: the service runs them as SYSTEM (code review).
+    #[cfg(windows)]
+    let mut c = std::process::Command::new(match cmd {
+        "powershell.exe" => crate::service::powershell(),
+        _ => crate::service::system_tool(cmd),
+    });
+    #[cfg(not(windows))]
     let mut c = std::process::Command::new(cmd);
     c.args(args)
         .stdin(std::process::Stdio::null())
@@ -407,6 +399,16 @@ fn smart_failure() -> Option<bool> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// `every_s` above 60 is kept after the first reading (bug run 2026-12).
+    #[test]
+    fn readings_follow_every_s_after_the_first() {
+        let ten_min = Duration::from_secs(600);
+        assert_eq!(next_wait(true, ten_min), Duration::from_secs(60));
+        assert_eq!(next_wait(false, ten_min), ten_min);
+        let five = Duration::from_secs(5);
+        assert_eq!((next_wait(true, five), next_wait(false, five)), (five, five));
+    }
 
     /// The values a run sent go in the report (§N.11.2); an older run's don't.
     #[test]

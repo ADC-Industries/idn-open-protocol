@@ -121,6 +121,52 @@ fn an_rtmp_server_takes_a_push() {
     assert_eq!(ingest.status().state, "receiving");
 }
 
+/// A pusher that goes silent with its connection left open (a laptop asleep; here the
+/// ffmpeg process stopped) is given up after the ingest's timeout, and the server listens
+/// again: the next push comes through (it waited on the silent one for good).
+#[cfg(unix)]
+#[test]
+fn an_rtmp_server_listens_again_after_a_silent_pusher() {
+    let ff = Arc::new(Ffmpeg::probe());
+    let port = free_port();
+    let p = publisher();
+    let ingest = Ingest::start(
+        &p,
+        OutputConfig {
+            port: free_port(),
+            ..OutputConfig::new("Pushed")
+        },
+        &format!("rtmp://127.0.0.1:{port}/live/test?listen=1"),
+        ff,
+        IngestConfig {
+            timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let first = push(port);
+    let rx = input(ingest.output().port());
+    let got = arrivals(&rx, Duration::from_secs(8), 1.0);
+    assert!(got.len() >= 15, "{} pictures in 1 s", got.len());
+    let stopped = std::process::Command::new("kill")
+        .args(["-STOP", &first.0.id().to_string()])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(stopped, "the pusher stopped");
+    idn_common::testing::wait_for("the silent pusher given up", Duration::from_secs(10), || {
+        ingest.status().reconnects >= 1
+    });
+    let _second = push(port);
+    let got = arrivals(&rx, Duration::from_secs(10), 1.0);
+    assert!(
+        got.len() >= 15,
+        "{} pictures in 1 s from the next push; {:?}",
+        got.len(),
+        ingest.status()
+    );
+}
+
 #[test]
 fn hls_is_paced_by_its_own_times() {
     let ff = Arc::new(Ffmpeg::probe());

@@ -51,10 +51,29 @@ fn feed_puts_audio_on_the_desk_inputs() {
     assert!(c.feed("prog", 0, 48_000, &block).is_err());
     // Beyond the desk's inputs is refused (8 inputs; from 8, two channels reach 9).
     assert!(c.feed("prog", 8, 48_000, &block).is_err());
-    // A valid feed is accepted, and the same name reuses its lane.
-    c.feed("prog", 1, 48_000, &block).unwrap();
-    c.feed("prog", 1, 48_000, &block).unwrap();
+    // A feed from input 3 is heard on channels 3 and 4 (each on its own input), not on 1
+    // and 2; the same name reuses its lane (bug run 2026-12: neither was checked).
+    let tone: Vec<f32> = (0..480).map(|k| 0.3 * (k as f32 * 0.13).sin()).collect();
+    let peak_in = |ch: usize| c.meters()["ch"][ch][0].as_f64().unwrap();
+    let heard = || peak_in(2) > -20.0 && peak_in(3) > -20.0;
+    let end = Instant::now() + Duration::from_secs(5);
+    while !heard() && Instant::now() < end {
+        c.feed("prog", 3, 48_000, &[tone.clone(), tone.clone()]).unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(heard(), "{}", c.meters()["ch"]);
+    assert!(peak_in(0) < -60.0 && peak_in(1) < -60.0, "{}", c.meters()["ch"]);
+    assert_eq!(c.shared.feeds.lock_ok().len(), 1, "one lane for the name");
+    // Its map to desk inputs is kept between blocks, and follows a feed moved to others.
+    let map = || c.shared.feeds.lock_ok()["prog"].1.clone();
+    assert_eq!(map(), [(0usize, 2u16), (1, 3)]);
+    c.feed("prog", 1, 48_000, &[tone.clone()]).unwrap();
+    assert_eq!(map(), [(0usize, 0u16)]);
+    c.feed("prog", 2, 48_000, &[tone.clone()]).unwrap();
+    assert_eq!(map(), [(0usize, 1u16)]);
+    assert_eq!(c.shared.feeds.lock_ok().len(), 1);
     c.feed_stop("prog");
+    assert!(c.shared.feeds.lock_ok().is_empty());
 }
 
 /// A recalled snapshot leaves parking as the desk has it, and doesn't count it as a
@@ -672,7 +691,7 @@ fn output_endpoints_are_their_own_outputs() {
     assert!(e["source"].as_str().unwrap().contains("Main PA"), "{e}");
     assert_eq!(e["channels"].as_array().unwrap().len(), 3);
     // The typed command answers the id as the API does.
-    let who = idn_open_protocol::web::Who::host("test");
+    let who = idn_web::Who::host("test");
     let a = c
         .command_answer_as(
             &who,
@@ -685,6 +704,34 @@ fn output_endpoints_are_their_own_outputs() {
     let st = c.state();
     assert_eq!(st["endpoints"].as_array().unwrap().len(), 1);
     assert!(c.endpoint_remove(&json!({"id": "e1"})).is_err());
+}
+
+/// An endpoint can't take the IEM flow's name (both would be published as `<desk> IEM`),
+/// nor another endpoint's in other case: names on the network compare without case (bug
+/// run 2026-12).
+#[test]
+fn endpoint_names_clash_without_case_and_with_the_iem_flow() {
+    let c = small("endpoint names");
+    for iem in ["IEM", "iem", " Iem "] {
+        let e = c
+            .endpoint_add(&json!({"name": iem, "outputs": [1, 2]}))
+            .unwrap_err();
+        assert!(e.contains("IEM flow"), "{e}");
+    }
+    c.endpoint_add(&json!({"name": "PA", "outputs": [1, 2]}))
+        .unwrap();
+    assert!(
+        c.endpoint_add(&json!({"name": "pa", "outputs": [3]}))
+            .is_err()
+    );
+    let id = c
+        .endpoint_add(&json!({"name": "Lobby", "outputs": [3]}))
+        .unwrap();
+    assert!(c.endpoint(&json!({"id": id, "name": "pA"})).is_err());
+    assert!(c.endpoint(&json!({"id": id, "name": "iem"})).is_err());
+    // Its own name in other case: fine.
+    c.endpoint(&json!({"id": id, "name": "LOBBY"})).unwrap();
+    assert_eq!(c.settings().endpoints.len(), 2);
 }
 
 /// The clock chosen by hand: kept, shown, refused when unknown; the
@@ -725,7 +772,8 @@ fn the_clock_can_follow_a_named_device() {
     assert_eq!(c.settings().clock, "auto");
     assert!(c.desk(&json!({"clock_device": 5})).is_err());
     // The name alone, then the choice; both at once too.
-    c.desk(&json!({"clock_device": " STAGE (Desk A) "})).unwrap();
+    c.desk(&json!({"clock_device": " STAGE (Desk A) "}))
+        .unwrap();
     assert_eq!(c.settings().clock_device, "STAGE (Desk A)");
     assert_eq!(c.settings().clock, "auto");
     c.desk(&json!({"clock": "device"})).unwrap();
@@ -741,8 +789,22 @@ fn the_clock_can_follow_a_named_device() {
     // Not received here: not followed.
     assert_ne!(c.state()["clock"]["source"], "device");
     // Back to automatic: the name kept, null only when cleared.
-    c.desk(&json!({"clock": "auto", "clock_device": null})).unwrap();
+    c.desk(&json!({"clock": "auto", "clock_device": null}))
+        .unwrap();
     assert_eq!(c.state()["clock"]["device"], Value::Null);
+}
+
+/// The clock won't follow the desk's own output, nor its IEM flow's, made or not (bug run
+/// 2026-12: the IEM flow's was taken, and the desk followed itself).
+#[test]
+fn the_clock_wont_follow_the_desks_own_outputs() {
+    let c = small("Own clock");
+    let iem = c.shared.iem.full_name(&c.shared.cfg.name);
+    assert!(iem.ends_with("(Own clock IEM)"), "{iem}");
+    for own in [c.shared.out.name().to_string(), iem] {
+        let e = c.desk(&json!({"clock_device": own})).unwrap_err();
+        assert!(e.contains("its own output"), "{own}: {e}");
+    }
 }
 
 /// `channel_reset` (§M.28): the channel as on a fresh desk, its name, colour and input kept.
@@ -851,8 +913,10 @@ fn the_channel_count_is_kept_for_the_next_start() {
 fn the_state_adds_up_the_desks_delays() {
     let c = small("latency");
     c.command("desk", &json!({"output_delay": [0.0, 12.5]}))
-        .ok();
+        .unwrap();
     let l = c.state()["latency"].clone();
+    // (The delay taken, and counted: bug run 2026-12, neither was checked.)
+    assert_eq!(l["output_delay_ms"], 12.5, "{l}");
     assert!(l["block_ms"].as_f64().unwrap() > 0.0);
     assert_eq!(l["input_ms"], 10.0);
     assert!(l["measured"].is_null());
@@ -868,6 +932,46 @@ fn the_state_adds_up_the_desks_delays() {
     .map(|k| l[*k].as_f64().unwrap())
     .sum();
     assert!((total - sum).abs() < 0.02, "{l}");
+}
+
+/// A recall's fade is set in its own change's turn: one waiting for its turn has set none
+/// yet, for another change to take (bug run 2026-12: one recall got the other's fade).
+#[test]
+fn a_recalls_fade_waits_for_its_turn() {
+    let c = Arc::new(small("fade turn"));
+    c.command("snapshot_save", &json!({"name": "A"})).unwrap();
+    let turn = c.shared.editing.lock_ok();
+    let recall = {
+        let c = c.clone();
+        std::thread::spawn(move || {
+            c.command("snapshot_recall", &json!({"name": "A", "fade_s": 10}))
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(c.shared.desk.lock_ok().fade_pending(), None);
+    drop(turn);
+    recall.join().unwrap().unwrap();
+    assert_eq!(
+        c.shared.desk.lock_ok().fade_pending(),
+        None,
+        "taken by its own change"
+    );
+}
+
+/// `output` with a source refused changes nothing: its delay isn't set either (bug run
+/// 2026-12: the delay stayed, with an error).
+#[test]
+fn a_refused_output_changes_nothing() {
+    let c = small("output");
+    for source in [json!("bogus:1"), json!(null)] {
+        let body = json!({"out": 3, "delay": 120, "source": source});
+        assert!(c.command("output", &body).is_err(), "{body}");
+        assert_eq!(c.settings().output_delay[2], 0.0, "{body}");
+    }
+    c.command("output", &json!({"out": 3, "delay": 120, "source": "bus:0"}))
+        .unwrap();
+    assert_eq!(c.settings().output_delay[2], 120.0);
+    assert_eq!(c.settings().outputs[2], "bus:0");
 }
 
 /// The typed state (refactor 4): the state a desk gives has exactly the keys its schema
@@ -924,7 +1028,10 @@ fn identify_commands_say_why_not() {
     }
     for (cmd, v) in [
         ("identify_input", json!({"input": 1, "tone": "yes"})),
-        ("identify_receiver", json!({"receiver": "PC (Lobby)", "tone": 1})),
+        (
+            "identify_receiver",
+            json!({"receiver": "PC (Lobby)", "tone": 1}),
+        ),
     ] {
         assert_eq!(err(cmd, v), "tone: true or false", "{cmd}");
     }
@@ -938,7 +1045,10 @@ fn identify_commands_say_why_not() {
         "nothing is receiving that output"
     );
     assert_eq!(
-        err("identify_receiver", json!({"receiver": "PC (Lobby)", "tone": true})),
+        err(
+            "identify_receiver",
+            json!({"receiver": "PC (Lobby)", "tone": true})
+        ),
         "PC (Lobby) isn't receiving that output"
     );
     assert_eq!(
@@ -955,7 +1065,10 @@ fn identify_commands_say_why_not() {
     );
     for (cmd, v) in [
         ("identify_input", json!({"input": 3, "tone": true})),
-        ("identify_receiver", json!({"receiver": "PC (Lobby)", "tone": true})),
+        (
+            "identify_receiver",
+            json!({"receiver": "PC (Lobby)", "tone": true}),
+        ),
     ] {
         assert_eq!(err(cmd, v), "tone: not while the desk is locked", "{cmd}");
     }
@@ -1001,7 +1114,12 @@ fn bad_endpoint_ids_are_made_unique_on_load() {
         ..Default::default()
     })
     .unwrap();
-    let ids: Vec<String> = c.settings().endpoints.iter().map(|e| e.id.clone()).collect();
+    let ids: Vec<String> = c
+        .settings()
+        .endpoints
+        .iter()
+        .map(|e| e.id.clone())
+        .collect();
     assert_eq!(ids, ["e2", "e3", "e1", "e4"]);
     c.reconcile_endpoints();
     let st = c.state();
@@ -1020,6 +1138,37 @@ fn bad_endpoint_ids_are_made_unique_on_load() {
     drop(c);
 }
 
+/// A desk file edited by hand with an endpoint named as the IEM flow (any case): not
+/// published, as the commands refuse that name; the others are (bug run 2026-12).
+#[test]
+fn an_endpoint_named_as_the_iem_flow_in_a_desk_file_isnt_published() {
+    let dir = idn_common::testing::TempDir::new("mixer-endpoint-iem-name");
+    let mut desk = serde_json::to_value(Settings::new(4)).unwrap();
+    desk["endpoints"] = json!([
+        {"id": "e1", "name": "iem", "outputs": [1]},
+        {"id": "e2", "name": "PA", "outputs": [2]},
+    ]);
+    std::fs::write(dir.join(DESK_FILE), desk.to_string()).unwrap();
+    let c = Console::start(ConsoleConfig {
+        name: "Endpoint IEM name test".into(),
+        channels: 4,
+        mdns: Some(false),
+        state_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    })
+    .unwrap();
+    c.reconcile_endpoints();
+    let st = c.state();
+    let published: Vec<&str> = st["endpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(published, ["PA"]);
+    drop(c);
+}
+
 /// The round trip is measured while the desk is locked (§M.28): its answer, whatever it
 /// is, isn't the lock's.
 #[test]
@@ -1027,7 +1176,7 @@ fn a_locked_desk_still_measures() {
     let c = small("Locked latency test");
     assert!(works_locked("latency_test"));
     c.command("lock", &json!({"on": true})).unwrap();
-    let who = idn_open_protocol::web::Who::host("test");
+    let who = idn_web::Who::host("test");
     let body = json!({"output": 999, "input": 999});
     let e = c
         .command_answer_as(&who, "latency_test", &body)
@@ -1048,7 +1197,10 @@ fn desk_nulls_are_unchanged() {
     c.desk(&json!({"iem_meter_hz": null, "iem_control": null, "clock": null}))
         .unwrap();
     let s = c.settings();
-    assert_eq!((s.iem_meter_hz, s.iem_control, s.clock.as_str()), (4, true, "own"));
+    assert_eq!(
+        (s.iem_meter_hz, s.iem_control, s.clock.as_str()),
+        (4, true, "own")
+    );
     // The typed form, with those as None, runs the same.
     let t = typed::parse(
         "desk",
@@ -1123,5 +1275,6 @@ fn snapshots_are_capped() {
     let long = "x".repeat(snapshots::MAX_SNAPSHOT_NAME + 1);
     assert!(c.snapshot_save(&long).is_err());
     assert!(c.preset_save(&long, 1).is_err());
-    c.snapshot_save(&"x".repeat(snapshots::MAX_SNAPSHOT_NAME)).unwrap();
+    c.snapshot_save(&"x".repeat(snapshots::MAX_SNAPSHOT_NAME))
+        .unwrap();
 }

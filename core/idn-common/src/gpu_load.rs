@@ -127,10 +127,16 @@ fn busy_by_client_engine() -> Option<Busy> {
     None
 }
 
-/// `drm-engine-NAME: N ns` lines.
+/// `drm-engine-NAME: N ns` lines; each engine named with its GPU (`drm-pdev`) where the
+/// driver says which: two GPUs' engines of one name are not one engine (bug run 2026-12).
 // Used on Linux only; kept everywhere for its tests.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_engines(text: &str) -> Vec<(String, u64)> {
+    let pdev = text
+        .lines()
+        .find_map(|l| l.strip_prefix("drm-pdev:"))
+        .map(str::trim)
+        .filter(|d| !d.is_empty());
     text.lines()
         .filter_map(|l| {
             let (k, v) = l.split_once(':')?;
@@ -140,7 +146,11 @@ fn parse_engines(text: &str) -> Vec<(String, u64)> {
                 return None;
             }
             let ns = v.trim().strip_suffix("ns")?.trim().parse().ok()?;
-            Some((engine.to_owned(), ns))
+            let name = match pdev {
+                Some(d) => format!("{d} {engine}"),
+                None => engine.to_owned(),
+            };
+            Some((name, ns))
         })
         .collect()
 }
@@ -303,6 +313,18 @@ mod tests {
         if let Some(v) = p.percent() {
             assert!((0.0..=100.0).contains(&v));
         }
+    }
+
+    /// Two GPUs' engines of one name (an iGPU's and a dGPU's `gfx`) are kept apart, not
+    /// summed into one too busy engine.
+    #[test]
+    fn engines_are_named_with_their_gpu() {
+        let igpu = "drm-pdev:\t0000:05:00.0\ndrm-client-id:\t7\ndrm-engine-gfx:\t60 ns\n";
+        let dgpu = "drm-pdev:\t0000:03:00.0\ndrm-client-id:\t8\ndrm-engine-gfx:\t60 ns\n";
+        let a = super::parse_engines(igpu);
+        let b = super::parse_engines(dgpu);
+        assert_eq!(a, vec![("0000:05:00.0 gfx".to_owned(), 60)]);
+        assert_ne!(a[0].0, b[0].0);
     }
 
     /// Windows' counters: each engine's instances summed (over processes for the machine,

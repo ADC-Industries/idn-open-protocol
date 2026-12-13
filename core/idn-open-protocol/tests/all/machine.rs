@@ -2,6 +2,7 @@
 //! pictures and sound go to its receivers on this machine through rings of shared memory,
 //! not encoded, encrypted or sent; the connection carries only setup and control.
 
+use idn_open_protocol::api::AudioOptions;
 use idn_open_protocol::api::{
     AudioBlock, Output, OutputConfig, Publisher, PublisherConfig, VideoFrame,
 };
@@ -42,11 +43,8 @@ fn receivers_on_this_machine_take_pictures_from_the_ring() {
     {
         let _ = out.send(VideoFrame::rgba(320, 180, px.clone(), AlphaMode::Opaque));
         let _ = out.send_audio(
-            AudioBlock {
-                sample_rate: 48000,
-                channels: vec![vec![0.25; 1600]; 2],
-            },
-            None,
+            AudioBlock::new(48000, vec![vec![0.25; 1600]; 2]),
+            AudioOptions::default(),
         );
         for (i, input) in inputs.iter().enumerate() {
             while let Some(ev) = input.recv(Duration::from_millis(1)) {
@@ -145,13 +143,7 @@ fn a_desk_taking_only_sound_gets_it_from_the_ring_in_order() {
             })
             .collect();
         sent += block;
-        let _ = out.send_audio(
-            AudioBlock {
-                sample_rate: 48000,
-                channels: ch,
-            },
-            None,
-        );
+        let _ = out.send_audio(AudioBlock::new(48000, ch), AudioOptions::default());
         while let Some(ev) = input.recv(Duration::ZERO) {
             if let InputEvent::Audio(a) = ev {
                 if a.via == "machine" {

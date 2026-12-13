@@ -281,8 +281,16 @@ struct Prio<T> {
     want: usize,
     queues: [VecDeque<Vec<u8>>; 3],
     queued: usize,
+    /// Each stream's frames waiting in the queues: how many, and the lowest class among
+    /// them (its later frames wait there too, never passing them).
+    waiting: HashMap<u32, (usize, usize)>,
     /// The frame being sent, and how much of it went.
     sending: Option<(Vec<u8>, usize)>,
+}
+
+/// The yamux stream id of a frame (0: the session's own).
+fn stream_id(frame: &[u8]) -> u32 {
+    u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]])
 }
 
 impl<T> Prio<T> {
@@ -294,17 +302,39 @@ impl<T> Prio<T> {
             want: HEADER,
             queues: Default::default(),
             queued: 0,
+            waiting: HashMap::new(),
             sending: None,
         }
     }
 
-    fn class_of(&self, frame: &[u8]) -> usize {
-        let id = u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
+    /// The queue a frame goes in: its stream's class, or a lower one where the stream's
+    /// earlier frames still wait. yamux has no sequence numbers, so a stream's frames must
+    /// go in order: a bulk stream whose class handle went (it finished writing) had its
+    /// last frames and its FIN classed normal, sent ahead of its queued data, and the file
+    /// arrived cut or the stream reset (bug run 2026-12). Likewise for a class changed
+    /// while frames wait.
+    fn class_of(&mut self, frame: &[u8]) -> usize {
+        let id = stream_id(frame);
         if id == 0 {
             // The session's own (ping, go-away): first.
             return Class::Realtime as usize;
         }
-        self.classes.lock_ok().get(&id).copied().unwrap_or_default() as usize
+        let c = self.classes.lock_ok().get(&id).copied().unwrap_or_default() as usize;
+        let w = self.waiting.entry(id).or_insert((0, c));
+        w.0 += 1;
+        w.1 = w.1.max(c);
+        w.1
+    }
+
+    /// A frame left its queue: its stream has one fewer waiting.
+    fn dequeued(&mut self, frame: &[u8]) {
+        let id = stream_id(frame);
+        if let Some(w) = self.waiting.get_mut(&id) {
+            w.0 -= 1;
+            if w.0 == 0 {
+                self.waiting.remove(&id);
+            }
+        }
     }
 
     /// Takes in what fits of `buf` towards whole frames; how much was taken.
@@ -348,6 +378,7 @@ impl<T: AsyncWrite + Unpin> Prio<T> {
                 let Some(f) = self.queues.iter_mut().find_map(|q| q.pop_front()) else {
                     return Poll::Ready(Ok(()));
                 };
+                self.dequeued(&f);
                 self.sending = Some((f, 0));
             }
             let (f, at) = self.sending.as_mut().expect("set above");
@@ -472,6 +503,34 @@ mod tests {
         assert_eq!(p.queues[Class::Normal as usize].len(), 1);
         assert_eq!(p.queues[Class::Bulk as usize].len(), 1);
         assert_eq!(p.queues[Class::Bulk as usize][0].len(), HEADER + 40);
+    }
+
+    /// A stream's frames go in order even when its class goes while some wait (bug run
+    /// 2026-12): a bulk stream's last data and FIN, classed normal once its handle was
+    /// dropped, went ahead of its queued data.
+    #[test]
+    fn a_streams_frames_keep_their_order_when_its_class_goes() {
+        let classes = Classes::default();
+        classes.lock_ok().insert(3, Class::Bulk);
+        let mut p = Prio::new(Vec::<u8>::new(), classes.clone());
+        let (data, last, other) = (
+            frame(TYPE_DATA, 3, &[1; 10]),
+            frame(TYPE_DATA, 3, &[2; 5]),
+            frame(TYPE_DATA, 5, &[3; 4]),
+        );
+        assert_eq!(p.take(&data), data.len());
+        // The handle went (the stream finished writing); its last frame follows.
+        classes.lock_ok().remove(&3);
+        assert_eq!(p.take(&last), last.len());
+        assert_eq!(p.take(&other), other.len());
+        assert_eq!(p.queues[Class::Bulk as usize].len(), 2, "behind its data");
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(p.drain(&mut cx), Poll::Ready(Ok(()))));
+        assert_eq!(p.io, [other, data, last].concat());
+        assert!(p.waiting.is_empty());
+        // Nothing of it waits now: its frames take their class again.
+        p.take(&frame(1, 3, &[]));
+        assert_eq!(p.queues[Class::Normal as usize].len(), 1);
     }
 
     #[test]

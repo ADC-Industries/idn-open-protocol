@@ -52,7 +52,7 @@ pub(super) fn socket(cfg: &ClockConfig, port: u16) -> io::Result<UdpSocket> {
 /// back through the multicast loop.
 pub(super) fn wanted(protocol: Protocol, data: &[u8], me: &[u8; 8]) -> bool {
     match protocol {
-        Protocol::V2 => data.len() >= 34 && !is_v1(data) && data[20..28] != *me,
+        Protocol::V2 | Protocol::Auto => data.len() >= 34 && !is_v1(data) && data[20..28] != *me,
         // v1: a 40-byte header; the sender's UUID at 22..28 (ours: the identity's first 6).
         Protocol::V1 => data.len() >= 40 && is_v1(data) && data[22..28] != me[..6],
         Protocol::Both => wanted(Protocol::V1, data, me) || wanted(Protocol::V2, data, me),
@@ -63,6 +63,19 @@ pub(super) fn site_at(clock: &Site, mono: i64) -> Time {
     clock
         .lock_ok()
         .time_from_underlying(Time::from_nanos(mono as u64))
+}
+
+/// Whether `data` is a v1 message of another clock's (a leader's, or a follower's).
+pub fn v1_from_another(data: &[u8], me: &[u8; 8]) -> bool {
+    data.len() >= 40 && is_v1(data) && data[22..28] != me[..6]
+}
+
+/// Whether `data` is a v1 Sync from another clock: a v1 leader keeping time here (v1 has
+/// no Announce; its Sync, control 0, carries the leader's data set). `me`: this clock's
+/// identity, whose first six bytes are its v1 UUID (its own Syncs come back through the
+/// group's loop).
+pub fn v1_leader_sync(data: &[u8], me: &[u8; 8]) -> bool {
+    data.len() >= 40 && is_v1(data) && data[32] == 0 && data[22..28] != me[..6]
 }
 
 /// SO_TIMESTAMPNS on a socket, for [`recv_timed`] (tests' stand-in leaders).
@@ -262,5 +275,15 @@ mod tests {
         v1[22..28].copy_from_slice(&me[..6]);
         assert!(!wanted(Protocol::V1, &v1, &me) && !wanted(Protocol::Both, &v1, &me));
         assert!(!wanted(Protocol::V1, &v1[..39], &[9; 8]));
+        // A v1 leader's Sync from another clock is what the Node listens for (automatic):
+        // not a follower's Delay_Req, not our own, not v2.
+        v1[22..28].copy_from_slice(&[7; 6]);
+        v1[32] = 0;
+        assert!(v1_leader_sync(&v1, &me));
+        v1[32] = 1;
+        assert!(!v1_leader_sync(&v1, &me) && v1_from_another(&v1, &me));
+        v1[32] = 0;
+        v1[22..28].copy_from_slice(&me[..6]);
+        assert!(!v1_leader_sync(&v1, &me) && !v1_leader_sync(&v2, &[9; 8]));
     }
 }
