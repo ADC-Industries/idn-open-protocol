@@ -337,28 +337,28 @@ fn trusted_passing_through_starts_at_once_and_is_still_proven() {
     // ends it, for drift. One the other way (a source's sound wandering about its
     // stamps) starts the count again.
     let mut relevel: Relevel = None;
-    w.hold(&mut rate, 1.5, s(10), &mut relevel);
+    stands_still(&mut w, &mut rate, 1.5, 10, &mut relevel);
     assert!(relevel.is_some() && rate.is_through(), "the first fix");
     relevel = None;
-    w.hold(&mut rate, -1.5, s(20), &mut relevel);
+    stands_still(&mut w, &mut rate, -1.5, 20, &mut relevel);
     assert!(relevel.is_some() && rate.is_through(), "one the other way");
     relevel = None;
-    w.hold(&mut rate, -1.5, s(30), &mut relevel);
+    stands_still(&mut w, &mut rate, -1.5, 30, &mut relevel);
     assert!(relevel.is_some() && rate.is_through(), "a second the same way");
     relevel = None;
-    w.hold(&mut rate, 1.2, s(40), &mut relevel);
+    stands_still(&mut w, &mut rate, 1.2, 40, &mut relevel);
     assert!(relevel.is_some() && rate.is_through(), "the other way again");
     relevel = None;
-    w.hold(&mut rate, 1.2, s(100), &mut relevel);
+    stands_still(&mut w, &mut rate, 1.2, 100, &mut relevel);
     assert!(relevel.is_some() && rate.is_through(), "a second that way");
     relevel = None;
-    w.hold(&mut rate, 1.2, s(450), &mut relevel);
+    stands_still(&mut w, &mut rate, 1.2, 450, &mut relevel);
     assert!(rate.is_through(), "over 5 minutes after the last: the first again");
     relevel = None;
-    w.hold(&mut rate, 1.2, s(500), &mut relevel);
+    stands_still(&mut w, &mut rate, 1.2, 500, &mut relevel);
     assert!(relevel.is_some() && rate.is_through());
     relevel = None;
-    w.hold(&mut rate, 1.2, s(550), &mut relevel);
+    stands_still(&mut w, &mut rate, 1.2, 550, &mut relevel);
     assert!(!rate.is_through(), "the third the same way");
     assert_eq!(w.ended, "drift");
     assert!(w.doubted);
@@ -784,6 +784,49 @@ fn the_drift_is_measured_through_small_changes_of_the_level() {
     assert!(w.thru.is_none());
 }
 
+/// Passing through, an offset nothing explains for eight seconds running, standing still:
+/// the eighth sets it right ([`Watch::hold`]).
+fn stands_still(w: &mut Watch, rate: &mut Rate, off: f64, from: u64, relevel: &mut Relevel) {
+    let t0 = Instant::now();
+    for n in 0..8 {
+        assert!(relevel.is_none(), "not before it has stood still (reading {n})");
+        w.hold(rate, off, t0 + Duration::from_secs(from + n), relevel);
+    }
+}
+
+/// An offset still moving is left: a sender that lost 2.4 ms of its capture and brings
+/// its sound back over the next seconds is not set right at once and then four times
+/// more as it comes back (lab round 2026-12). With the lane's level up 2 ms in the same
+/// second, the level's part alone is set right.
+#[test]
+fn an_offset_still_moving_is_left_while_passing_through() {
+    let t0 = Instant::now();
+    let s = |secs: u64| t0 + Duration::from_secs(secs);
+    let mut rate = Rate::new(48000, 48000, 2, 96, 0.003).unwrap();
+    rate.allow_through(true);
+    rate.set_through(true);
+    let mut w = Watch::new();
+    w.level(19.0);
+    w.level(21.0);
+    // 3.9 ms early: 2 of it the level's. That part is set right, and is no fix.
+    let mut relevel: Relevel = None;
+    w.hold(&mut rate, -3.9, s(1), &mut relevel);
+    assert_eq!(relevel.map(|(off, _)| off), Some(-2.0));
+    assert!(w.fix.is_none() && w.fixes == 0);
+    // The rest comes back a tenth of a millisecond a second: never still, never set
+    // right, and it ends within a millisecond by itself.
+    relevel = None;
+    for n in 0..20u64 {
+        w.hold(&mut rate, -1.9 + 0.1 * n as f64, s(10 + n), &mut relevel);
+        assert!(relevel.is_none(), "second {n}");
+    }
+    assert!(rate.is_through() && w.fix.is_none());
+    // One that stands still is set right at its eighth second, a fix as ever.
+    stands_still(&mut w, &mut rate, 1.4, 40, &mut relevel);
+    assert_eq!(relevel.map(|(off, _)| off), Some(1.4));
+    assert!(w.fix.is_some() && w.fixes == 1 && rate.is_through());
+}
+
 /// The second a lane's level changed in by half a millisecond or more is marked: its
 /// mean offset is of both levels, and a lane passing through is not judged by it (lab
 /// round lab round 2026-12: the half the change didn't explain was a fix against the clocks, and
@@ -851,13 +894,13 @@ fn a_target_walking_down_is_not_drift() {
     assert!(!w.doubted && w.fix.is_none());
     // An offset the level doesn't explain is a fix as ever, and the third ends it.
     let mut relevel: Relevel = None;
-    w.hold(&mut rate, 1.5, s(200), &mut relevel);
+    stands_still(&mut w, &mut rate, 1.5, 200, &mut relevel);
     assert!(relevel.is_some() && w.fix.is_some() && rate.is_through());
     relevel = None;
-    w.hold(&mut rate, 1.5, s(210), &mut relevel);
+    stands_still(&mut w, &mut rate, 1.5, 210, &mut relevel);
     assert!(relevel.is_some() && rate.is_through());
     relevel = None;
-    w.hold(&mut rate, 1.5, s(220), &mut relevel);
+    stands_still(&mut w, &mut rate, 1.5, 220, &mut relevel);
     assert_eq!(w.ended, "drift");
 
     // Filtering (not trusted): the lane follows the level down by resampling, −200 ppm,
@@ -895,6 +938,20 @@ fn a_target_walking_down_is_not_drift() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
 fn a_first_settling_by_time_is_one_cut_and_holds() {
+    first_settling(false);
+}
+
+/// The same from a sender that stamps a block with its first sample's time (it is a
+/// block old, 33 ms, when it comes): the target takes that in as well, so the buffer
+/// under it is the same, and it holds (it settled a block too low, ran dry within
+/// seconds and took its start guess back, minutes of coming down: a lab check).
+#[test]
+#[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
+fn a_first_settling_by_time_counts_the_blocks_age() {
+    first_settling(true);
+}
+
+fn first_settling(aged: bool) {
     let _turn = REAL_TIME.lock_ok();
     let map = Mapping {
         mono_ns: 0,
@@ -931,10 +988,14 @@ fn a_first_settling_by_time_is_one_cut_and_holds() {
                 48000,
                 &[ch.clone(), ch],
                 None,
-                Some(((m0 + (pushed * block_ns) as i64) as Ns, map)),
+                Some((
+                    (m0 + (pushed * block_ns) as i64 - if aged { block_ns as i64 } else { 0 })
+                        as Ns,
+                    map,
+                )),
             );
             pushed += 1;
-            if settled.is_none() && inner.auto_ms < 30.0 {
+            if settled.is_none() && inner.auto_ms < 55.0 {
                 settled = Some((now, inner.auto_ms));
                 under_then = shared.underruns.load(Ordering::Relaxed);
             }
@@ -946,7 +1007,10 @@ fn a_first_settling_by_time_is_one_cut_and_holds() {
     let to = inner.auto_ms;
     // The arrivals' 4 ms with a fifth more, a device block (2.7 ms), the resampler's
     // chunk (2 ms) and its filter's delay (1.4 ms).
-    assert!((9.0..14.0).contains(&to), "settled at {to} ms");
+    let age = if aged { 33.3 } else { 0.0 };
+    // And room for a later block: a sixth of the block, 4 ms at most, less the
+    // 0.5 ms counted already.
+    assert!((12.5 + age..17.5 + age).contains(&to), "settled at {to} ms");
     let st = stats.lock_ok().clone();
     assert!(st.by_time && st.adaptive);
     assert_eq!(st.jumps, 0, "counted as a jump of {} ms", st.last_jump_ms);
@@ -956,6 +1020,7 @@ fn a_first_settling_by_time_is_one_cut_and_holds() {
         "underruns after settling at {to} ms (target {} ms now)",
         st.target_ms
     );
-    assert!((45.0..56.0).contains(&st.dropped_ms), "cut {} ms", st.dropped_ms);
+    // (The start guess held the block's age too: the same cut either way.)
+    assert!((41.0..53.0).contains(&st.dropped_ms), "cut {} ms", st.dropped_ms);
     assert!(st.late_ms.abs() < 3.0, "{} ms late", st.late_ms);
 }

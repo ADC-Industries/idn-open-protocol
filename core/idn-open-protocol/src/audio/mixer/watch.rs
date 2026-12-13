@@ -54,7 +54,17 @@ pub(super) struct Watch {
     /// mean offset is of both levels, and a lane passing through is not judged by it
     /// ([`level`](Self::level)).
     pub(super) changed: bool,
+    /// Passing through: the last offsets of a millisecond or more in a row that nothing
+    /// explains, and how many ([`hold`](Self::hold) sets one right only once it stands
+    /// still).
+    pub(super) still: [f64; STILL_N],
+    pub(super) still_n: usize,
 }
+
+/// Passing through, an offset nothing explains is set right once it has stood still for
+/// this many readings (seconds), within [`STILL_MS`] of each other.
+const STILL_N: usize = 8;
+const STILL_MS: f64 = 0.3;
 
 /// Steady seconds (readings of the offset, a second apart) before a lane trusted to be on
 /// one clock with its consumer passes through ([`Watch::watch`]'s `trusted`).
@@ -75,6 +85,8 @@ impl Watch {
             stepped: 0.0,
             thru: None,
             changed: false,
+            still: [0.0; STILL_N],
+            still_n: 0,
         }
     }
 
@@ -182,15 +194,52 @@ impl Watch {
     /// minutes, filtered for two, and never trusted again.) An offset the level's own
     /// changes explain ([`level`](Self::level)) is set right the same way and is no such
     /// fix: it proves nothing about the clocks.
+    ///
+    /// An offset larger than the level's changes explain, the same way: the level's part
+    /// is set right, and the rest is judged like any other. And an offset nothing
+    /// explains is set right only once it has stood still for [`STILL_N`] seconds
+    /// (within [`STILL_MS`]): one still moving is the source's own doing, and may well
+    /// go back by itself. (A sender that lost 2.4 ms of its capture brought its sound
+    /// back to its stamps over the next 40 s; the lane, its level up 2 ms in the same
+    /// second, padded 3.9 ms at once and then cut 1 ms four times as the sender came
+    /// back: lab round 2026-12. Clocks that drift still show: a slow steady slide
+    /// stands still enough, and a fast one reaches a jump's 5 ms.)
     pub(super) fn hold(&mut self, rate: &mut Rate, off: f64, now: Instant, relevel: &mut Relevel) {
-        if off.abs() < 1.0 || relevel.is_some() {
+        if relevel.is_some() {
+            self.still_n = 0;
             return;
         }
-        let moved = std::mem::take(&mut self.moved);
-        if moved != 0.0 && (off - moved).abs() < 1.0 {
-            *relevel = Some((off, now));
+        if off.abs() < 1.0 {
+            self.still_n = 0;
             return;
         }
+        if self.moved != 0.0 {
+            let moved = std::mem::take(&mut self.moved);
+            self.still_n = 0;
+            if (off - moved).abs() < 1.0 {
+                *relevel = Some((off, now));
+                return;
+            }
+            if moved.abs() >= 1.0 && moved.signum() == off.signum() && off.abs() > moved.abs() {
+                *relevel = Some((moved, now));
+                return;
+            }
+        }
+        // (Standing still: the last readings, this one too, all within `STILL_MS`.)
+        if self.still_n == STILL_N {
+            self.still.copy_within(1.., 0);
+            self.still_n -= 1;
+        }
+        self.still[self.still_n] = off;
+        self.still_n += 1;
+        let seen = &self.still[..self.still_n];
+        let (lo, hi) = seen
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        if self.still_n < STILL_N || hi - lo > STILL_MS {
+            return;
+        }
+        self.still_n = 0;
         let way = if off > 0.0 { 1 } else { -1 };
         let again = self
             .fix

@@ -692,19 +692,15 @@ fn desktop_sound(
         channels: Some(2),
         ..Default::default()
     };
-    match idn_audio::Capture::start(&cfg, move |block, tc| {
+    match idn_audio::Capture::start(&cfg, move |block, tc, age| {
         if let Some(o) = to.get() {
             // Stamped when its first sample was taken, as the screen's pictures are when
-            // captured: the block's length ago (it comes when its last one is in).
-            let n = block.channels.first().map_or(0, |c| c.len()) as u64;
-            let len = std::time::Duration::from_nanos(
-                n * 1_000_000_000 / u64::from(block.sample_rate.max(1)),
-            );
+            // captured (by the count of samples: about the block's length ago).
             let _ = o.send_audio(
                 std::mem::take(block),
                 idn_open_protocol::api::AudioOptions {
                     timecode: Some(tc),
-                    timestamp: Some(idn_open_protocol::api::timestamp_ago(len)),
+                    timestamp: Some(idn_open_protocol::api::timestamp_ago(age)),
                     ..Default::default()
                 },
             );

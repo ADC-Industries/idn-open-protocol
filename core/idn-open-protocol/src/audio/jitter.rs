@@ -82,6 +82,30 @@ impl Jitter {
                 .fold(0.0, f64::max),
         )
     }
+
+    /// The `n`th largest of the per-second lateness of the last `secs` seconds (the
+    /// lateness that many of them reached): what a path needs that was late more than
+    /// once, a single late second left out with `n` 2. Nothing before `after` seconds
+    /// have been looked at; 0 with fewer than `n` seconds.
+    pub(crate) fn nth_ms(&self, now: Instant, secs: u64, after: u64, n: usize) -> Option<f64> {
+        let start = self.start?;
+        let sec = now.duration_since(start).as_secs();
+        if sec < after {
+            return None;
+        }
+        // (The largest `n`, found without allocating: `n` is small.)
+        let mut top = [0.0f64; 8];
+        let n = n.clamp(1, top.len());
+        for (_, m) in self.seconds.iter().filter(|(s, _)| sec - s < secs) {
+            let mut m = *m;
+            for t in &mut top[..n] {
+                if m > *t {
+                    std::mem::swap(&mut m, t);
+                }
+            }
+        }
+        Some(top[n - 1])
+    }
 }
 
 #[cfg(test)]
@@ -114,6 +138,31 @@ mod tests {
         assert!(j.need_ms(ms(10.0), 30).is_none());
         j.reset();
         assert!(j.need_ms(now, 1).is_none());
+    }
+
+    /// One late second in the window: the largest holds it, the second largest
+    /// doesn't; late in two seconds: both do.
+    #[test]
+    fn the_second_largest_leaves_one_late_second_out() {
+        let t0 = Instant::now();
+        let mut j = Jitter::default();
+        let ms = |m: f64| t0 + Duration::from_secs_f64(m / 1000.0);
+        for k in 0..5000u32 {
+            let mut at = f64::from(k) * 2.0;
+            if k == 2600 || k == 4200 {
+                at += 7.0;
+            }
+            j.arrive(ms(at), 2.0);
+            if k == 4000 {
+                let now = ms(at);
+                assert!((j.nth_ms(now, 30, 3, 1).unwrap() - 7.0).abs() < 1e-6);
+                assert!(j.nth_ms(now, 30, 3, 2).unwrap() < 0.01);
+            }
+        }
+        let now = ms(9999.0);
+        assert!((j.nth_ms(now, 30, 3, 2).unwrap() - 7.0).abs() < 1e-6);
+        assert!(j.nth_ms(now, 30, 3, 3).unwrap() < 0.01);
+        assert!(j.nth_ms(ms(10.0), 30, 3, 1).is_none());
     }
 
     /// A sender's clock 100 ppm fast (its blocks come a little early, steadily): no

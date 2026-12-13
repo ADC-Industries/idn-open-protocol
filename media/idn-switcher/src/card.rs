@@ -47,7 +47,7 @@ impl CardIn {
                     // Opened (and again when lost: the same lane).
                     let open = || {
                         let (lane, seen) = (lane.clone(), real.clone());
-                        Capture::start(&cfg, move |block, _timecode| {
+                        Capture::start(&cfg, move |block, _timecode, _age| {
                             // Inputs `first` and the next; the last one alone on both
                             // sides (it took the card's first instead).
                             let n = match seen.load(Ordering::Relaxed) {

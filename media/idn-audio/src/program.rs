@@ -92,7 +92,7 @@ usage: idn audio devices
             to it), and shows the machine's name on its screens while the display
             service runs; recv beeps on its outputs (--routable: its channels only) when
             the request asks for the tone; mic never beeps. Every request is logged.
-  --low-latency  send: 2 ms blocks (default 10); recv: a 10 ms buffer (default 60). Use it
+  --low-latency  send: 2 ms blocks (default: the device's period, 128 frames); recv: a 10 ms buffer (default 60). Use it
             on a wired network for monitoring and live sound; the CPU cost rises (about
             10% of a core per stream at 2 ms blocks). Explicit --block-ms / --latency win.
   --ultra-low  send: 1 ms blocks; recv: a 2 ms buffer and a 128-frame device buffer (2.7 ms

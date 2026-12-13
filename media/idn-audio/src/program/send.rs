@@ -230,11 +230,14 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
     );
     let make = || {
         let o = out.clone();
-        Capture::start(&cfg, move |block, timecode| {
+        Capture::start(&cfg, move |block, timecode, age| {
+            // Stamped when its first sample was taken, by the count of samples: a
+            // receiver on the site's clock plays it by this time (idn-clock.md §C.4).
             let _ = o.send_audio(
                 std::mem::take(block),
                 AudioOptions {
                     timecode: Some(timecode),
+                    timestamp: Some(idn_open_protocol::api::timestamp_ago(age)),
                     ..Default::default()
                 },
             );
@@ -318,7 +321,13 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
     // Receivers asking this source to identify itself (it plays no sound: no tone).
     let identifier = crate::identify::Identifier::new(led, blink_ms);
     loop {
-        std::thread::sleep(Duration::from_millis(100));
+        // (Up at the progress line's moment: woken every 100 ms and a little, the
+        // line came up to 100 ms late, later each time, then on time again: one
+        // interval in fifteen counted 95 ms fewer frames, which read as sound lost.)
+        let nap = next
+            .saturating_duration_since(Instant::now())
+            .clamp(Duration::from_millis(1), Duration::from_millis(100));
+        std::thread::sleep(nap);
         for (who, i) in out.take_identify() {
             identifier.act(&who, i, None);
         }

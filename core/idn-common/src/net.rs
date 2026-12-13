@@ -73,12 +73,32 @@ impl Path {
 /// The path to `peer`: this machine (a loopback address or one of its own), else the link
 /// the system's routes would send through (a UDP socket connected to it says which local
 /// address: nothing is sent).
+///
+/// `IDN_NET_PATH` (`wired`, `wi-fi`, `tunnel`) says what the path to other machines is
+/// when the system can't: a container's link is virtual, which reads as a tunnel, on a
+/// wired network underneath. Read once; this machine itself stays local.
 pub fn path_to(peer: std::net::IpAddr) -> Path {
     let links = links();
-    path_with(peer, &links, |ip| match local_addr_towards(ip)? {
+    let path = path_with(peer, &links, |ip| match local_addr_towards(ip)? {
         std::net::IpAddr::V4(a) => Some(a),
         _ => None,
-    })
+    });
+    static SAID: std::sync::OnceLock<Option<Path>> = std::sync::OnceLock::new();
+    let said = *SAID.get_or_init(|| said_path(std::env::var("IDN_NET_PATH").ok().as_deref()));
+    match (path, said) {
+        (Path::Local, _) | (_, None) => path,
+        (_, Some(p)) => p,
+    }
+}
+
+/// `IDN_NET_PATH`'s value as a path (anything else: none said).
+fn said_path(v: Option<&str>) -> Option<Path> {
+    match v?.trim().to_ascii_lowercase().as_str() {
+        "wired" => Some(Path::Wired),
+        "wi-fi" | "wifi" | "wireless" => Some(Path::Wireless),
+        "tunnel" => Some(Path::Tunnel),
+        _ => None,
+    }
 }
 
 /// This machine's address that `peer` is reached from, IPv4 or IPv6 as `peer` is: the one

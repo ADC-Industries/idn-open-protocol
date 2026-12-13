@@ -654,7 +654,7 @@ impl Driver {
         // (The clock thread fills buffers handed to it by the sender, which makes them: it
         // allocated one per channel each buffer, ~1500 a second at 32 frames, on the
         // raised-priority thread; bug run 2026-11-25.)
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, Vec<Vec<f32>>)>(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, Vec<Vec<f32>>, i64)>(64);
         let (spare_tx, spare_rx) = std::sync::mpsc::sync_channel::<Vec<Vec<f32>>>(64);
         // Blocks made now, for the clock to fill (it never allocates): about 100 ms of
         // them (8 were 5 ms at 32 frames: a sender held off by a busy program lost
@@ -678,7 +678,7 @@ impl Driver {
             .name("idn-asio-send".into())
             .spawn(move || {
                 let out = out_rx.recv().ok().flatten();
-                while let Ok((sample_rate, b)) = rx.recv() {
+                while let Ok((sample_rate, b, due_mono)) = rx.recv() {
                     let Some(o) = &out else {
                         let _ = spare_tx.try_send(b);
                         continue;
@@ -687,7 +687,12 @@ impl Driver {
                     // review); the clock gets an empty one in its place, from the pool.
                     let (block, empty) = to_send(&pool, sample_rate, b, frames);
                     let _ = spare_tx.try_send(empty);
+                    // Stamped with the time its buffer was due on the clock that cuts
+                    // them (its first sample's, counted in buffers), not the moment
+                    // this thread sends it: that moves with every late wake-up, and a
+                    // receiver playing by time moves its sound with it.
                     let opts = AudioOptions {
+                        timestamp: Some(idn_open_protocol::api::timestamp_at(due_mono)),
                         paced_by_site: paced_tx.load(Ordering::Relaxed),
                         ..AudioOptions::default()
                     };
@@ -830,10 +835,10 @@ impl Driver {
                                         to.clear();
                                         to.extend_from_slice(&h[half]);
                                     }
-                                    if let Err(e) = tx.try_send((rate, channels)) {
+                                    if let Err(e) = tx.try_send((rate, channels, due_mono)) {
                                         // Full or gone: kept for the next buffer.
-                                        let (std::sync::mpsc::TrySendError::Full((_, c))
-                                        | std::sync::mpsc::TrySendError::Disconnected((_, c))) = e;
+                                        let (std::sync::mpsc::TrySendError::Full((_, c, _))
+                                        | std::sync::mpsc::TrySendError::Disconnected((_, c, _))) = e;
                                         spare = Some(c);
                                     }
                                 }

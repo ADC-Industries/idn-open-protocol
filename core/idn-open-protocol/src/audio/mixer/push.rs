@@ -18,6 +18,7 @@ pub(crate) struct PushCfg {
     pub(crate) min_ms: u32,
     pub(crate) keep_start_level: bool,
     pub(crate) extra_ms: u32,
+    pub(crate) rise_after: u32,
 }
 
 impl PushCfg {
@@ -29,6 +30,7 @@ impl PushCfg {
             min_ms: c.min_ms,
             keep_start_level: c.keep_start_level,
             extra_ms: c.extra_ms,
+            rise_after: c.rise_after,
         }
     }
 }
@@ -45,6 +47,8 @@ struct Arrival {
     underruns: u64,
     /// The block's length, ms.
     in_block_ms: f64,
+    /// How old its first sample was when it came, by its site time, ms (none without).
+    age_ms: Option<f64>,
 }
 
 /// The ring's levels with this block, in ms of device sound, and the units its edits
@@ -169,6 +173,7 @@ pub(crate) fn push_inner<C: AsRef<[f32]>>(
         steady,
         underruns,
         in_block_ms: frames as f64 * 1000.0 / sample_rate as f64,
+        age_ms: at.map(|(t0, map)| (map.site(crate::ptp::mono_ns()) - t0) as f64 / 1e6),
     };
     // The target before the ring is locked: adapting takes the sync group's and the
     // stats' locks, which status threads hold too, and a device callback waiting for the
@@ -474,10 +479,12 @@ fn adapt_target(
         steady,
         underruns,
         in_block_ms: in_ms,
+        age_ms,
     } = a;
     let Inner {
         relevel,
         underruns_seen,
+        block_age,
         age_floor,
         starting,
         jitter,
@@ -506,7 +513,41 @@ fn adapt_target(
         let held = rate.as_ref().map_or(0.0, |(src, _, r)| {
             r.chunk() as f64 * 1000.0 / (*src as f64).max(1.0) + r.output_delay() as f64 / dev
         });
-        shared.block.load(Ordering::Relaxed) as f64 / dev + held
+        // And a block stamped with its first sample's time is a block old when its
+        // last one is in and it can be sent: that much less of the target is buffer.
+        // Measured, the least age of the last 10–20 s, up to the block's length (a
+        // sender that stamps the moment of sending: none; the path's own delay isn't
+        // counted here). Held while it moves by less than 1 ms: the two machines'
+        // clocks wander that much against each other, and every change of the target
+        // is a pad or a cut on every lane of the group.
+        let (from, least, before, used) =
+            block_age.get_or_insert((now, f64::INFINITY, f64::INFINITY, f64::NAN));
+        if now.duration_since(*from) >= Duration::from_secs(10) {
+            (*from, *before, *least) = (now, *least, f64::INFINITY);
+        }
+        if let Some(age) = age_ms {
+            *least = least.min(age);
+        }
+        let seen = least.min(*before);
+        if seen.is_finite() {
+            let seen = seen.clamp(0.0, in_ms);
+            if used.is_nan() || (seen - *used).abs() >= 1.0 {
+                *used = seen;
+            }
+        }
+        let age = if used.is_nan() { 0.0 } else { *used };
+        // Until the path is measured the start guess holds that age too: a wired
+        // start of 10 ms under blocks of 10.7 ran dry until the first settling.
+        if !*measured && underrun_at.is_none() {
+            *auto_ms = auto_ms.max(cfg.latency_ms as f64 + age);
+        }
+        // And room for a block a little later than any seen yet, more of it for a
+        // long block (a sixth of it, 4 ms at most, in place of the 0.5 ms every lane
+        // has): a fifth over the worst lateness of the last half minute left a lane
+        // on 10.7 ms blocks about 1 ms, and a block 2 ms later than usual ran it dry
+        // every few minutes. By the level a lane has half its block for that.
+        let room = ((in_ms / 6.0).min(4.0) - 0.5).max(0.0);
+        shared.block.load(Ordering::Relaxed) as f64 / dev + held + age + room
     } else {
         0.0
     };
@@ -548,8 +589,17 @@ fn adapt_target(
         // (A rise is taken from the last seconds' arrivals; a fall only from the whole
         // window.)
         let want = (need * 1.2 + 0.5 + dev_ms).max(floor);
-        if want > *auto_ms {
-            *auto_ms = want.min(500.0);
+        // Grown for lateness seen in `rise_after` seconds of the window (2: not for
+        // one late second alone, which the buffer there is takes or an underrun
+        // answers); at the first with 1, from the last seconds as before.
+        let rise = match cfg.rise_after {
+            0 | 1 => want,
+            n => jitter
+                .nth_ms(now, ADAPT_WINDOW_S, ADAPT_RISE_S, n as usize)
+                .map_or(0.0, |late| (late * 1.2 + 0.5 + dev_ms).max(floor)),
+        };
+        if rise > *auto_ms {
+            *auto_ms = rise.min(500.0);
             *auto_at = Some(now);
             *measured = true;
         } else if !*measured && underrun_at.is_none() {

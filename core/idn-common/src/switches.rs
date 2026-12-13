@@ -498,6 +498,11 @@ pub const ALL: &[Switch] = &[
         Test,
         "the IDN Node: offers the network audio device settings not yet checked on real equipment (R.32 stage 2; lab runs only)",
     ),
+    s(
+        "IDN_NET_PATH",
+        Value,
+        "the path to other machines when the system can't tell (wired, wi-fi, tunnel): a container's virtual link reads as a tunnel on a wired network underneath",
+    ),
     s("IDN_NODE", Value, "the IDN Node's endpoint; off: none"),
     s(
         "IDN_NODE_INPUT",

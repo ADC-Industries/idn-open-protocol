@@ -417,6 +417,7 @@ impl RoutedInputs {
                     min_ms: if here { want } else { 2 },
                     keep_start_level: false,
                     extra_ms: 0,
+                    ..Default::default()
                 })
             }),
         };

@@ -9,6 +9,7 @@ use idn_open_protocol::audio::servo::Servo;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// How to capture.
 #[derive(Debug, Clone)]
@@ -20,7 +21,9 @@ pub struct CaptureConfig {
     pub channels: Option<u16>,
     /// The rate to send at; the device's rate is converted when it differs. Default 48000.
     pub sample_rate: u32,
-    /// Block length to send, in milliseconds (10 → 480 samples at 48 kHz). 0 (the
+    /// Block length to send, in milliseconds: the device's period nearest it (a power
+    /// of two: 10 → 512 samples at 48 kHz, 2 → 128), each sent as it comes; the length
+    /// itself (10 → 480) only with `device_buffer` set too. 0 (the
     /// default): the device's period, each as it comes: packets as small as the
     /// card's own (a receiver's buffer can't be smaller than one packet: 10 ms blocks were
     /// 31 ms from card to card on one machine, 128-frame ones 9).
@@ -40,7 +43,8 @@ pub struct CaptureConfig {
     /// The device's period in frames (32, 64, 128, 256, 512, 1024 …), as audio programs
     /// offer it. Default: 128 with `block_ms` 0; else the power of two nearest the block
     /// (960 → 1024, 480 → 512), which lines up with sound servers' cycles (PipeWire's is
-    /// 1024), the blocks sent staying `block_ms` whatever the period.
+    /// 1024), and the blocks sent are those periods. Set with `block_ms`: the blocks
+    /// sent are `block_ms` whatever the period.
     pub device_buffer: Option<u32>,
 }
 
@@ -203,7 +207,11 @@ impl Capture {
     /// Opens the device and starts: `sink` gets each block with its timecode (100 ns
     /// since the Unix epoch, counted in samples from the start so it doesn't jitter,
     /// whatever size the device delivers in; moved by the time lost when input is lost,
-    /// [`RESYNC_MS`]; pass it to `Output::send_audio` as `AudioOptions::timecode`). It
+    /// [`RESYNC_MS`]; pass it to `Output::send_audio` as `AudioOptions::timecode`), and
+    /// how long ago its first sample was taken, counted in samples too (for
+    /// `AudioOptions::timestamp`, as `timestamp_ago`: a stamp of the moment the block
+    /// is sent moves with every change in when the device delivers, and a receiver
+    /// playing by time then moves its sound for nothing). It
     /// runs on the audio thread and must not block — `Output::send_audio` doesn't.
     ///
     /// The block is the capture's own, refilled in place for the next one: a sink that
@@ -211,7 +219,7 @@ impl Capture {
     /// `std::mem::take(block)`; its channels are made anew for the next block.
     pub fn start(
         cfg: &CaptureConfig,
-        sink: impl FnMut(&mut AudioBlock, i64) + Send + 'static,
+        sink: impl FnMut(&mut AudioBlock, i64, Duration) + Send + 'static,
     ) -> io::Result<Capture> {
         if let Some(app) = &cfg.app {
             return Capture::start_app(cfg, app, Box::new(sink));
@@ -407,7 +415,7 @@ impl Capture {
     fn start_app(
         cfg: &CaptureConfig,
         app: &str,
-        sink: Box<dyn FnMut(&mut AudioBlock, i64) + Send>,
+        sink: Box<dyn FnMut(&mut AudioBlock, i64, Duration) + Send>,
     ) -> io::Result<Capture> {
         #[cfg(not(windows))]
         {
@@ -476,7 +484,7 @@ impl Capture {
     #[cfg(target_os = "linux")]
     fn start_desktop(
         cfg: &CaptureConfig,
-        sink: Box<dyn FnMut(&mut AudioBlock, i64) + Send>,
+        sink: Box<dyn FnMut(&mut AudioBlock, i64, Duration) + Send>,
     ) -> io::Result<Capture> {
         let out_rate = if cfg.sample_rate == 0 {
             48000
@@ -566,7 +574,12 @@ fn period_and_chunk(cfg: &CaptureConfig, dev_rate: u32) -> (u32, usize) {
         } else {
             nearest_pow2((dev_rate as usize * cfg.block_ms.clamp(1, 1000) as usize / 1000) as u32)
         });
-    let chunk = if cfg.block_ms == 0 {
+    // The blocks sent are the device's periods, each as it comes, with a block
+    // length asked too (10 ms: 512 frames, 10.7 ms). Cut to the length itself (480
+    // from periods of 512), up to a block waited for the next: a block's length of
+    // lateness, back and forth, which every receiver held as buffer. Only with the
+    // device's period asked as well are the blocks the length asked.
+    let chunk = if cfg.block_ms == 0 || cfg.device_buffer.is_none() {
         (period as usize).max(32)
     } else {
         (dev_rate as usize * cfg.block_ms.clamp(1, 1000) as usize / 1000).max(32)
@@ -604,6 +617,11 @@ pub(crate) struct Work {
     /// seconds and subtracted from later readings; the servo runs from then.
     baseline: Option<f64>,
     baseline_acc: (f64, u32),
+    /// The largest lead seen (ms, as `baseline`): a callback on time with nothing left
+    /// over in the resampler. The blocks' times are counted from it: the device
+    /// delivers in its own size and the blocks go out in ours, so what waits for the
+    /// next block goes up and down, and the mean lead is half a block late on it.
+    head: f64,
     /// The timecode of the first sample sent (100 ns since the epoch); later blocks
     /// count samples from it.
     base_tc: Option<i64>,
@@ -613,7 +631,7 @@ pub(crate) struct Work {
     /// allocates: the buffers come back when the last receiver has sent them.
     block: AudioBlock,
     pool: idn_open_protocol::api::SamplePool,
-    sink: Box<dyn FnMut(&mut AudioBlock, i64) + Send>,
+    sink: Box<dyn FnMut(&mut AudioBlock, i64, Duration) + Send>,
     state: Arc<State>,
     /// Whether the device delivers faster than its rate, and the waits holding it there.
     pacer: Pacer,
@@ -626,7 +644,7 @@ impl Work {
         dev_ch: usize,
         send_ch: usize,
         out_rate: u32,
-        sink: Box<dyn FnMut(&mut AudioBlock, i64) + Send>,
+        sink: Box<dyn FnMut(&mut AudioBlock, i64, Duration) + Send>,
         state: Arc<State>,
     ) -> Self {
         // (The device's rate as its opener set it; 0 in tests: nothing paced.)
@@ -645,6 +663,7 @@ impl Work {
             last: None,
             baseline: None,
             baseline_acc: (0.0, 0),
+            head: f64::NEG_INFINITY,
             base_tc: None,
             block: AudioBlock::new(out_rate, vec![Vec::new(); send_ch]),
             // (A few blocks' worth: receivers hold a block until it is sent.)
@@ -728,13 +747,28 @@ impl Work {
             p.resize(frames, 0.0); // channels the device lacks: silence
         }
         self.rate.push(&self.planar);
-        let (out_rate, mut produced) = (self.out_rate, 0u64);
+        let (out_rate, mut produced, mut block_n) = (self.out_rate, 0u64, 0usize);
         let (sink, block, pool) = (&mut self.sink, &mut self.block, &self.pool);
         let st = &self.state;
         let sent = self.out_frames;
+        // When a block's first sample was taken, on the line the servo holds the
+        // samples to (the clock less the standing lead): how long before now. Not the
+        // moment it is delivered, which moves by milliseconds when the device's
+        // delivery does while no sound was lost or gained. Before the line is known
+        // (the first seconds): the block's length ago.
+        let elapsed = now - start;
+        let baseline = self.baseline.map(|b| b.max(self.head));
         let r = self.rate.pull(|planar, n| {
             let tc = base_tc + ((sent + produced) as i128 * 10_000_000 / out_rate as i128) as i64;
+            let age = match baseline {
+                Some(base) => {
+                    elapsed + base / 1000.0 - (sent + produced) as f64 / out_rate as f64
+                }
+                None => n as f64 / out_rate as f64,
+            };
+            let age = Duration::from_secs_f64(age.clamp(0.0, 1.0));
             produced += n as u64;
+            block_n = block_n.max(n);
             block.sample_rate = out_rate;
             block.channels.resize_with(planar.len(), Default::default);
             for (b, c) in block.channels.iter_mut().zip(planar) {
@@ -745,18 +779,18 @@ impl Work {
                 *b = pool.share(v);
             }
             st.live.blocks_out.fetch_add(1, Ordering::Relaxed);
-            sink(block, tc);
+            sink(block, tc, age);
         });
         if r.is_err() {
             st.error();
         }
         self.out_frames += produced;
         // The drift servo: produced samples against the clock, after a second of settling.
-        let elapsed = now - start;
         let lead_ms = (self.out_frames as f64 / out_rate as f64 - elapsed) * 1000.0;
         if (1.0..3.0).contains(&elapsed) && self.baseline.is_none() {
             self.baseline_acc.0 += lead_ms;
             self.baseline_acc.1 += 1;
+            self.head = self.head.max(lead_ms);
         } else if elapsed >= 3.0 {
             let (sum, n) = self.baseline_acc;
             let mut base =
@@ -772,9 +806,14 @@ impl Work {
                 }
                 base = lead_ms;
                 self.baseline = Some(base);
+                self.head = base;
                 self.servo.reset();
                 st.live.resyncs.fetch_add(1, Ordering::Relaxed);
             }
+            // (Never ahead of the servo's line by more than a block: a reading beyond
+            // that is the clock's, not sound taken early.)
+            let most = base + block_n as f64 * 1000.0 / out_rate as f64;
+            self.head = self.head.max(lead_ms.min(most));
             let dt = self.last.map_or(0.0, |l| now - l);
             let rel = self.servo.update(lead_ms - base, dt);
             self.rate.set_relative(rel);
@@ -948,7 +987,7 @@ mod tests {
             2,
             1,
             48000,
-            Box::new(move |b: &mut AudioBlock, tc: i64| {
+            Box::new(move |b: &mut AudioBlock, tc: i64, _| {
                 tx.send((tc, b.channels[0].clone())).unwrap()
             }),
             state.clone(),
@@ -1018,7 +1057,7 @@ mod tests {
             1,
             1,
             48000,
-            Box::new(move |b: &mut AudioBlock, tc: i64| {
+            Box::new(move |b: &mut AudioBlock, tc: i64, _| {
                 tx.send((tc, b.channels[0].len())).unwrap()
             }),
             state.clone(),
@@ -1040,6 +1079,91 @@ mod tests {
         let moved = (end - first.0 - (frames as i64 * 10_000_000 / 48000)) as f64 / 10_000.0;
         assert!((moved - 200.0).abs() < 25.0, "moved {moved} ms");
         assert_eq!(state.stats().resyncs, 1);
+    }
+
+    /// The device starts to deliver 2.4 ms later (its blocks the same, nothing lost):
+    /// each block's first sample is still said to be taken when it was, by the count
+    /// of samples, not 2.4 ms later (a receiver playing by time would move its sound
+    /// by that, and back again while the servo takes the lead back).
+    #[test]
+    fn a_blocks_time_stays_with_its_samples_when_delivery_moves() {
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(State {
+            health: Default::default(),
+            live: Default::default(),
+            stats: Mutex::new(CaptureStats::default()),
+        });
+        let now = Arc::new(Mutex::new(0.0f64));
+        let at = now.clone();
+        let mut w = Work::new(
+            Rate::new(48000, 48000, 1, 96, 0.002).unwrap(),
+            Servo::new(0.0),
+            1,
+            1,
+            48000,
+            Box::new(move |_: &mut AudioBlock, tc: i64, age: Duration| {
+                tx.send((tc, *at.lock().unwrap() - age.as_secs_f64())).unwrap()
+            }),
+            state.clone(),
+        );
+        let data = vec![0.25f32; 96];
+        let feed = |w: &mut Work, t: f64| {
+            *now.lock().unwrap() = t;
+            w.feed_at(&data, t);
+        };
+        // 2 ms a call for 6 s; then every call 2.4 ms later, for 2 s.
+        for k in 0..3000 {
+            feed(&mut w, k as f64 * 0.002);
+        }
+        for k in 3000..4000 {
+            feed(&mut w, k as f64 * 0.002 + 0.0024);
+        }
+        // When each block was taken against its timecode (the count of samples): the
+        // same before and after, within what the servo stretched in those 2 s.
+        let v: Vec<(i64, f64)> = rx.try_iter().collect();
+        let off = |(tc, taken): (i64, f64)| (taken - (tc - v[0].0) as f64 / 1e7) * 1000.0;
+        let mean = |s: &[(i64, f64)]| s.iter().map(|&x| off(x)).sum::<f64>() / s.len() as f64;
+        let n = v.len();
+        let before = mean(&v[n * 5 / 8..n * 6 / 8 - 10]);
+        let after = mean(&v[n * 6 / 8 + 10..]);
+        assert!((after - before).abs() < 0.3, "moved {} ms", after - before);
+        assert_eq!(state.stats().resyncs, 0);
+    }
+
+    /// A device that delivers 512 frames at a time, sent on in blocks of 480: what
+    /// waits for the next block goes up and down, and every block's first sample is
+    /// still said to be at least the block's length old (it was said about half a
+    /// block younger, by the mean: a receiver playing by time kept that much less).
+    #[test]
+    fn a_blocks_first_sample_is_at_least_a_block_old() {
+        let (tx, rx) = mpsc::channel();
+        let state = Arc::new(State {
+            health: Default::default(),
+            live: Default::default(),
+            stats: Mutex::new(CaptureStats::default()),
+        });
+        let mut w = Work::new(
+            Rate::new(48000, 48000, 1, 480, 0.002).unwrap(),
+            Servo::new(0.0),
+            1,
+            1,
+            48000,
+            Box::new(move |_: &mut AudioBlock, _: i64, age: Duration| {
+                tx.send(age.as_secs_f64() * 1000.0).unwrap()
+            }),
+            state.clone(),
+        );
+        let data = vec![0.25f32; 512];
+        for k in 0..800 {
+            w.feed_at(&data, k as f64 * 512.0 / 48000.0);
+        }
+        let ages: Vec<f64> = rx.try_iter().collect();
+        let late = &ages[ages.len() / 2..];
+        let (least, most) = late
+            .iter()
+            .fold((f64::MAX, 0.0f64), |(a, b), &x| (a.min(x), b.max(x)));
+        assert!(least > 9.5, "least {least} ms");
+        assert!(most < 23.0, "most {most} ms");
     }
 
     /// A device with no clock (ALSA's `null`: a block costs it 1/37 of its length) is

@@ -480,6 +480,11 @@ unsafe extern "C" fn raw_audio(data: *mut c_void, frames: *mut ffi::audio_data) 
         AudioBlock::new(sample_rate, channels),
         AudioOptions {
             timecode: Some(t),
+            // Stamped with OBS's own time for the block's first sample, as the
+            // pictures are with theirs (it was the moment of this call, which moves
+            // with OBS's threads: a receiver playing by time moved the sound with
+            // it). Never in the future.
+            timestamp: Some(t.min(idn_open_protocol::api::timestamp_now())),
             ..Default::default()
         },
     );

@@ -43,6 +43,13 @@ pub struct LaneConfig {
     /// plus the delay instead, the delay added only the difference to what the lane had
     /// adapted to: 80 ms asked gave 51–60 (lab round 2026-12).
     pub extra_ms: u32,
+    /// Adapting: how many seconds of the last 30 must have had a block later than the
+    /// latency covers before it grows. Default 2: one late second alone (a sender's
+    /// sound device stumbling once) is left to the buffer there is; the latency grew
+    /// by it at once and came back half a minute later, a pad and a cut on every lane
+    /// of the group for nothing. 1: grown at the first. An underrun always grows it
+    /// at once.
+    pub rise_after: u32,
 }
 
 impl Default for LaneConfig {
@@ -54,6 +61,7 @@ impl Default for LaneConfig {
             min_ms: 2,
             keep_start_level: false,
             extra_ms: 0,
+            rise_after: 2,
         }
     }
 }
@@ -502,6 +510,10 @@ struct Inner {
     /// Adapting, by time: the target the source's age needs (`too_old`); adapting never
     /// goes back under it (it would run dry and start over, every time it settled).
     age_floor: f64,
+    /// By time: the least age of a block's first sample when it came (its site time),
+    /// ms, in these 10 s and the 10 s before, when these began, and the age counted in
+    /// the target (not a number: none yet).
+    block_age: Option<(Instant, f64, f64, f64)>,
     /// By time: how late the next sample plays against its time + latency, ns, summed
     /// since the servo last ran, and the count.
     late_sum: f64,
@@ -801,6 +813,7 @@ impl Lane {
                 paced: false,
                 too_old: None,
                 age_floor: 0.0,
+                block_age: None,
                 late_sum: 0.0,
                 late_n: 0,
                 drift_ppm: 0.0,

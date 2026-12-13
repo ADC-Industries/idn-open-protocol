@@ -160,7 +160,7 @@ impl Cards {
                             ..Default::default()
                         };
                         let mut map = Vec::new();
-                        Capture::start(&cfg, move |block, _timecode| {
+                        Capture::start(&cfg, move |block, _timecode, _age| {
                             let n = block.channels.first().map_or(0, |c| c.len()) as u64;
                             {
                                 let mut c = counting.0.lock_ok();

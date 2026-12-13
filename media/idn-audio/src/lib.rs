@@ -21,10 +21,11 @@
 //! let p = Publisher::new(PublisherConfig::default()).unwrap();
 //! let out = Arc::new(Output::new(&p, OutputConfig::new("Mixer")).unwrap());
 //! let o = out.clone();
-//! let capture = Capture::start(&CaptureConfig::default(), move |block, timecode| {
+//! let capture = Capture::start(&CaptureConfig::default(), move |block, timecode, age| {
 //!     // The capture's own block: taken to be sent (its channels made anew for the next).
 //!     let opts = AudioOptions {
 //!         timecode: Some(timecode),
+//!         timestamp: Some(idn_open_protocol::api::timestamp_ago(age)),
 //!         ..AudioOptions::default()
 //!     };
 //!     let _ = o.send_audio(std::mem::take(block), opts);

@@ -58,6 +58,7 @@ fn rig(latency_ms: u32) -> (Shared, Inner, LaneConfig, Mutex<LaneStats>) {
         paced: false,
         too_old: None,
         age_floor: 0.0,
+        block_age: None,
         late_sum: 0.0,
         late_n: 0,
         drift_ppm: 0.0,

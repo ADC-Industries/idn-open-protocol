@@ -1066,7 +1066,7 @@ mod tests {
             channels,
             channels,
             48000,
-            Box::new(|_: &mut idn_open_protocol::api::AudioBlock, _: i64| {}),
+            Box::new(|_: &mut idn_open_protocol::api::AudioBlock, _: i64, _| {}),
             state.clone(),
         );
         (w, state)

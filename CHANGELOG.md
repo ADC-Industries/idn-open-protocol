@@ -33,6 +33,66 @@ people who integrate against the crate. Newest first.
   out.frame_rate = (30000, 1001);
   ```
 
+## [Unreleased]
+
+## [v0.4.27-Beta62] — 2026-12-13 (pre-release)
+
+Crates 0.4.27. Built on v0.4.26-Beta61-PraisingPanda: the known issue of that release
+(mixer lanes on 10 ms blocks wandering) is fixed at its cause, sound stamps counted in
+samples, and a mixer lane's latency settles lower and moves less. Lab-run on Linux; the
+Windows zip, the ASIO driver's and the OBS output's stamps are not lab-checked. Two
+library calls changed shape (see Changed): `idn_audio::Capture::start`'s sink and
+`audio::LaneConfig`.
+
+### Fixed
+
+- **Mixer lanes passing through:** an offset nothing explains is set right only once it
+  has stood still for 8 s (within 0.3 ms), and of an offset larger than the lane's own
+  level change explains, only the level's part is set right at once. A sender that lost
+  a few milliseconds of its capture and brought its sound back over the next half
+  minute had the lane correct it all at once and then undo it in 1 ms steps (the known
+  issue of v0.4.26-Beta61-PraisingPanda).
+- **`idn audio send` stamps by the count of samples:** a block's timestamp was the
+  moment it was sent, so when the sound device began to deliver a few milliseconds
+  later (nothing lost), every stamp moved by that and a mixer lane playing by site time
+  moved its sound with it, then back while the sender's drift servo recovered. The
+  stamp is now the first sample's time on the line the servo holds the samples to.
+- **Mixer lanes by time count a block's age:** a block stamped with its first
+  sample's time is a block old when it arrives, so that much of the target was not
+  buffer. The lane measures the least age of arriving blocks (up to the block's
+  length) and adds it to what the target needs. Without it the first settling went a
+  block too low, ran dry and took the start guess back.
+- **Mixer lanes by time leave room for a late block on long blocks:** a sixth of the
+  block, 4 ms at most (1.8 ms on 10.7 ms blocks; lanes on blocks of 3 ms or less keep
+  their 0.5 ms). A fifth over the worst lateness of the last half minute left a lane
+  on 10.7 ms blocks about 1 ms, and one block 2 ms later than usual ran it dry.
+- **The ASIO driver and the OBS output stamp sound by its own time too:** the ASIO
+  driver with the time its buffer was due on the clock that cuts the buffers, the OBS
+  output with OBS's time for the block (as its pictures). Both stamped the moment of
+  sending.
+- **`idn audio send`'s progress line comes on time:** it came up to 100 ms late, later
+  each time, then on time again, so about one 10 s interval in fifteen counted 95 ms
+  fewer frames. No sound was lost; only the count's moment moved.
+
+### Changed
+
+- **A mixer lane's latency no longer grows for one late second alone:** lateness must
+  be seen in two seconds of the last 30 (`LaneConfig::rise_after`, default 2; 1 is the
+  old behaviour). An underrun still grows it at once. One stumble of a sender's sound
+  device raised every lane of the group by 2 ms and brought it down half a minute
+  later, a pad and a cut each time.
+- **`idn audio send --block-ms N` sends the device's own period nearest N** (512 frames
+  for 10 ms, 128 for 2 ms), each as it comes; the length itself only with
+  `--device-buffer` too. Blocks of 480 cut from periods of 512 left up to a block
+  waiting for the next, which every receiver held as buffer.
+- **`IDN_NET_PATH`** (`wired`, `wi-fi`, `tunnel`) says what the path to other machines
+  is when the system can't tell: a container's virtual link reads as a tunnel (60 ms
+  start, sound joined into 5 ms packets) on a wired network underneath.
+- **`idn_audio::Capture::start`: the sink gets a third value**, how long ago the
+  block's first sample was taken (`Duration`), for
+  `AudioOptions::timestamp: Some(api::timestamp_ago(age))`. Sinks that don't send can
+  ignore it.
+
 ## [v0.4.26-Beta61-PraisingPanda] — 2026-12-12 (pre-release)
 
 Crates 0.4.26. Built on v0.4.10-Beta51: the site clock (modules sample-locked to the
