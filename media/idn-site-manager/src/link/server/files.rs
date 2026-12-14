@@ -18,7 +18,7 @@
 //!
 //! What the folder holds and promises (asked before every upload, offer and fetch) and the
 //! offers waiting in it come from an index kept in memory ([`FolderIndex`]), not a walk of
-//! the folder each time: with thousands of files that walk was slow (side note N161).
+//! the folder each time: with thousands of files that walk was slow.
 
 use super::files_watch::{self as fw, Heard, Watch};
 use super::*;
@@ -66,7 +66,7 @@ pub(super) struct State {
     up: Mutex<HashMap<String, Arc<Pacer>>>,
     down: Mutex<HashMap<String, Arc<Pacer>>>,
     /// One change to the `<id>.to.json` lists at a time: two offers at once each read the
-    /// old list, and the second written lost the first's machine (bug run 2026-12).
+    /// old list, and the second written lost the first's machine.
     offering: Mutex<()>,
 }
 
@@ -111,7 +111,7 @@ fn part_len(folder: &Folder, id: &str) -> u64 {
         .map_or(0, |m| m.len())
 }
 
-// ---- what the folder holds and promises, kept in memory (side note N161)
+// ---- what the folder holds and promises, kept in memory
 
 /// Until the folder has been still this long, its modified time alone isn't trusted: a
 /// change in the same tick of the file system's clock (a second or two on some) leaves the
@@ -798,7 +798,7 @@ enum Kept {
 
 /// What the folder holds and promises ([`committed_in`]) and the offers waiting in it
 /// ([`all_pending_in`]), from an index kept in memory rather than a walk of the folder at
-/// every ask (side note N161). Made at the first ask by a full walk, so after a start (a
+/// every ask. Made at the first ask by a full walk, so after a start (a
 /// crash too) it is what the disk holds; nothing of it is saved. Then kept right by:
 /// - the operating system's watch on the folder, where there is one (`IDN_FILE_INDEX_WATCH`;
 ///   inotify on Linux): each name made, removed, renamed, or written and closed, looked at
@@ -1084,7 +1084,7 @@ impl Config {
         if let Some(n) = number("IDN_FILE_FETCHES", 1)? {
             self.file_fetches = n as usize;
         }
-        // The folder's index (side note N161).
+        // The folder's index.
         let ranged = |b: &Bounds| -> io::Result<Option<u64>> {
             idn_common::switches::value(b.name)
                 .map(|v| b.parse(&v))
@@ -1411,7 +1411,7 @@ impl SiteManager {
             )),
             // For good: the machine no longer has it, refused it, or it can't be taken
             // here. Not on a failure here (the disk, the folder's permissions), though of
-            // the same kind: dropped, the machine deleted the only copy (bug run 2026-12).
+            // the same kind: dropped, the machine deleted the only copy.
             Err(e) if lf::is_final_answer(&e) => {
                 idn_open_protocol::log::log(&format!(
                     "site manager: {name}'s file {} not fetched: {e}; dropped",
@@ -1472,7 +1472,7 @@ impl SiteManager {
                 let sem = State::semaphore(&st.fetches, &p.fp, st.per_link);
                 let _permit = sem.acquire_owned().await.map_err(io::Error::other)?;
                 // Deleted while it waited its turn (`delete_file`): not fetched, else the
-                // file came back and its event reached the application (bug run 2026-12).
+                // file came back and its event reached the application.
                 if !st.offer_path(id).exists() {
                     return Ok(None);
                 }
@@ -1662,7 +1662,7 @@ mod tests {
     }
 
     /// Offers of one file to many machines at once: each machine kept in its list, none
-    /// lost to another's write (bug run 2026-12).
+    /// lost to another's write.
     #[test]
     fn offers_at_once_keep_every_machine() {
         let d = idn_common::testing::TempDir::new("idn-sm-files-offered");
@@ -1690,7 +1690,7 @@ mod tests {
 
     /// A fetch failing here (the folder's permissions, the disk) keeps the offer, and the
     /// machine its copy, though of the kind the machine's refusal has; the machine's final
-    /// answer drops it and tells the machine (bug run 2026-12).
+    /// answer drops it and tells the machine.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn only_the_machines_final_answer_drops_an_offer() {
         let d = idn_common::testing::TempDir::new("idn-sm-files-final");
@@ -1730,7 +1730,7 @@ mod tests {
         assert_eq!(taken.kind, lf::TAKEN);
     }
 
-    // ---- the folder's index (side note N161)
+    // ---- the folder's index
 
     /// An offer from machine `ab…` of `size` bytes as file `id`.
     fn an_offer(id: &str, size: u64) -> Pending {
@@ -1808,7 +1808,7 @@ mod tests {
 
     /// Files kept, replaced and removed here, an offer kept, its fetch growing in place,
     /// and the offer dropped: the index answers as the walk at each step, also when only
-    /// the names told to it are looked at (side note N161).
+    /// the names told to it are looked at.
     #[test]
     fn the_index_answers_as_the_walk_after_changes_here() {
         let d = idn_common::testing::TempDir::new("idn-sm-files-index");
@@ -1854,7 +1854,7 @@ mod tests {
     }
 
     /// After a stop (a crash too) the index is made again from the disk: what changed
-    /// while nothing ran is counted (side note N161).
+    /// while nothing ran is counted.
     #[test]
     fn the_index_is_made_again_from_the_disk_after_a_restart() {
         let d = idn_common::testing::TempDir::new("idn-sm-files-index-restart");
@@ -1888,7 +1888,7 @@ mod tests {
     /// Names made, removed or replaced by another program (nothing told to the index) are
     /// seen once the folder's time shows a change; a fetch's part growing in place at every
     /// ask; bytes written into a kept file in place (no time shows that) at the next full
-    /// walk (side note N161). The folder not watched (as where there is no watch).
+    /// walk. The folder not watched (as where there is no watch).
     #[test]
     fn the_index_sees_changes_from_outside() {
         let d = idn_common::testing::TempDir::new("idn-sm-files-index-outside");
@@ -1938,7 +1938,7 @@ mod tests {
     }
 
     /// A folder with more names than the index holds is walked at every ask, as before
-    /// the index (side note N161).
+    /// the index.
     #[test]
     fn a_folder_with_too_many_names_is_walked() {
         let d = idn_common::testing::TempDir::new("idn-sm-files-index-many");
@@ -2119,8 +2119,7 @@ mod tests {
 
     /// The offers waiting come from the index, the same as a walk of the folder finds them:
     /// kept and dropped here, one whose record isn't an offer, one whose name isn't an id's,
-    /// one whose record names another id, written by another program; watched or not
-    /// (side note N161).
+    /// one whose record names another id, written by another program; watched or not.
     #[test]
     fn the_offers_waiting_come_from_the_index() {
         for watch in [Some(false), None] {

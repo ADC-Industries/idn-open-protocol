@@ -96,7 +96,7 @@ fn an_input_follows_the_router_to_each_source() {
 fn an_encrypting_site_routes_too() {
     use idn_common::sync::LockOk as _;
     use idn_open_protocol::secure::SecureConfig;
-    // Secure QUIC: not while another test simulates UDP blocked (bug run 2026-12).
+    // Secure QUIC: not while another test simulates UDP blocked.
     let _g = crate::secure::SQUIC.lock_ok();
     let mut sc = SecureConfig::new("St Mark's AV").unwrap();
     sc.require = true;
@@ -267,7 +267,6 @@ fn a_router_started_again_on_its_port_is_followed_too() {
 
 /// The router's target restarts (resume/1): the input starts again from the router, not
 /// with a fast reconnect to the target's address, so a later route still reaches it
-/// (bug run 2026-12).
 #[test]
 fn a_routed_input_whose_target_restarts_follows_the_next_route() {
     let publisher = Publisher::new(PublisherConfig {
@@ -362,7 +361,7 @@ fn old_source_strays(machine: bool) -> (usize, usize) {
         })
     };
     // A busy machine: the race needs the old reader to be a moment behind. Four busy
-    // threads, not one per core: the timing tests beside it suffered (a bug run); it
+    // threads, not one per core: the timing tests beside it suffered; it
     // runs in the real-time group, one at a time with the lanes' tests.
     let busy: Vec<_> = (0..std::thread::available_parallelism().map_or(4, |n| n.get().min(4)))
         .map(|_| {

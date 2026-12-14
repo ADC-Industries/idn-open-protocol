@@ -798,7 +798,7 @@ pub fn get_sound_in(
             u32_at(12) as usize,
         );
         // (Checked sizes, and a rate a receiver can take: a ring is another program's
-        // memory; deep bug run 2026-11-09.)
+        // memory.)
         let size = n
             .checked_mul(samples)
             .and_then(|x| x.checked_mul(4))

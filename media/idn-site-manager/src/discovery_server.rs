@@ -235,8 +235,8 @@ fn run(standalone: bool) -> std::io::Result<()> {
             idn_open_protocol::backup::restore(&files, dir, true)?;
             // What follows a restore (the store renewed, the backup's API keys switched
             // off) is done by the next start that opens the store, this one or, after
-            // `--setup`, the service's: the folder's mark says so until then (bug run
-            // 2026-12: after `--setup` it was never done).
+            // `--setup`, the service's: the folder's mark says so until then (
+            // after `--setup` it was never done).
             idn_open_protocol::backup::mark_renew(
                 dir,
                 &crate::tokens::restore_note(keep, keep_logins),
@@ -275,7 +275,7 @@ fn run(standalone: bool) -> std::io::Result<()> {
     // Set up and stop (the carrier's install step, before the IDN Node runs it): the keys are made; the
     // site password from the environment, never a command line.
     // As at a start: a staged backup put in place, and after a restore this machine's
-    // certificate from the restored keys (a bug run).
+    // certificate from the restored keys.
     if setup {
         // On Postgres the site CA is the database's: set up here, without the store putting
         // the folder back first, a new CA would be made and later overwrite the real one.
@@ -300,7 +300,7 @@ fn run(standalone: bool) -> std::io::Result<()> {
                 println!("{line}")
             })?;
         // The one way (§SM.3.5): a changed password withdraws the administrator's tokens
-        // (a restored site's included), the same one nothing (bug run 2026-12).
+        // (a restored site's included), the same one nothing.
         if let Some(p) = crate::env_site_password() {
             crate::users::set_site_password(&a, &dir, &store, &p)?;
             println!("site password set");
@@ -309,11 +309,11 @@ fn run(standalone: bool) -> std::io::Result<()> {
         return Ok(());
     }
     // The site password: from a file, then (a container or a service) from the environment
-    // at each start, which wins (a bug run: the file's left the environment's out).
-    // The example's placeholder (an old compose file) isn't a password (a bug round:
+    // at each start, which wins (the file's left the environment's out).
+    // The example's placeholder (an old compose file) isn't a password (
     // the published one let anyone on the network in). Both set by the start, the one way
     // (§SM.3.5): a changed password withdraws the administrator's tokens; the file's was
-    // written here before, and withdrew none (bug run 2026-12).
+    // written here before, and withdrew none.
     let from_file = match &password_file {
         Some(f) => {
             let p = std::fs::read_to_string(f)?;
@@ -566,7 +566,6 @@ mod tests {
 
     /// A password file's password is set by the start (so a changed one withdraws the
     /// administrator's tokens, §SM.3.5), the environment's winning when it can be taken
-    /// (bug run 2026-12).
     #[test]
     fn the_password_files_password_is_the_starts() {
         let s = |v: &str| Some(v.to_owned());

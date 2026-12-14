@@ -63,7 +63,7 @@ impl SiteManager {
     }
 
     /// Drops the tokens that ran out longer than [`Config::tokens_kept`] ago, used or not
-    /// (they were kept for ever, and listed: code review 2026-12). The number dropped.
+    /// (they were kept for ever, and listed). The number dropped.
     pub(super) fn prune_tokens(&self) -> io::Result<u64> {
         let before = wire::now_ms() - self.0.cfg.tokens_kept.as_millis() as i64;
         self.0.store.write(|w| {
@@ -651,7 +651,7 @@ impl SiteManager {
     }
 
     /// Machine `fp`'s record with whether it is connected now, read by its key (not every
-    /// record read to find one: code review 2026-12).
+    /// record read to find one).
     pub(crate) fn machine_now(&self, fp: &str) -> Option<Machine> {
         let mut m = self.machine(fp)?;
         m.online = self.0.online.lock_ok().get(fp).map(|(_, o, _)| o.clone());
@@ -659,8 +659,8 @@ impl SiteManager {
     }
 
     /// Changes a machine's record in one write (read in it): a record read, then put back
-    /// after a wait on the network, undid a revoke made meanwhile (deep bug run
-    /// 2026-11-09). `None`: no such machine.
+    /// after a wait on the network, undid a revoke made meanwhile.
+    /// `None`: no such machine.
     pub(super) fn update_machine(
         &self,
         fp: &str,
@@ -690,8 +690,7 @@ impl SiteManager {
     /// waiting keep the tags they arrived with (idn-site-manager.md §SM.6.2).
     pub async fn set_tags(&self, fp: &str, tags: BTreeMap<String, String>) -> io::Result<()> {
         check_tags(&tags)?;
-        // The record's commit and the status published off the runtime's workers (code review
-        // 2026-12).
+        // The record's commit and the status published off the runtime's workers.
         let f = fp.to_owned();
         sidecar::blocking(self, move |sm| {
             sm.put_tags(&f, &tags)?;
@@ -706,7 +705,7 @@ impl SiteManager {
     /// Keeps machine `fp`'s tags where they live (§SM.4.5): on its link record when it has
     /// one, else, for a machine of the site on the LAN only (the site CA's, not revoked),
     /// in [`LAN_TAGS`] until its record is made. Any machine of the machine list can be
-    /// tagged, not only one that has been on the link (lab round 2026-12: 400 "no such machine"
+    /// tagged, not only one that has been on the link (a lab round: 400 "no such machine"
     /// for one on the LAN). One write, the record looked for in it: a record its first
     /// link made a moment ago takes them, not the table it was just moved out of.
     /// `NotFound` "no such machine" for any other fingerprint.
@@ -761,7 +760,7 @@ impl SiteManager {
     /// Machine `fp`'s record follows its name as its Node reports it on the LAN (a rename
     /// on its panel, `name` as `report` says it): once it no longer reports, its record's
     /// name is what names it (the machine list, its events, `crate::machines::name_now`),
-    /// and that was the name from its last hello, from before the rename (lab round 2026-12:
+    /// and that was the name from its last hello, from before the rename (a lab round:
     /// "machine r" and "R" for one machine). Made safe as a hello's name; its topic stays
     /// as made (§SM.4.5). Nothing without a record or when the names agree.
     pub(crate) fn follow_name(&self, fp: &str, name: &str) {
@@ -777,6 +776,21 @@ impl SiteManager {
             Err(e) => idn_open_protocol::log::log(&format!(
                 "site manager: {name} (renamed)'s record: {e}"
             )),
+        }
+    }
+
+    /// Machine `fp`'s values (one item's): its record follows the name it holds as
+    /// `node/name` (its Node's name as it reports it, sent on the link), as
+    /// [`Self::follow_name`]: a machine on the link alone renamed shows its new name at once.
+    pub(crate) fn note_name(&self, fp: &str, vals: &[idn_link::Value]) {
+        if let Some(name) = vals
+            .iter()
+            .rev()
+            .find(|v| v.name == "node/name")
+            .and_then(|v| v.value.as_str())
+            .filter(|n| !n.trim().is_empty())
+        {
+            self.follow_name(fp, name);
         }
     }
 
@@ -837,7 +851,7 @@ pub(crate) fn hello_name(hello: &serde_json::Value) -> Option<String> {
 }
 
 /// A tag's key or value as the site takes it (§SM.6.2): letters, digits, `-`, `_` and
-/// `.`, 64 at most. The one rule (the API's and a recovery's: code review 2026-12).
+/// `.`, 64 at most. The one rule (the API's and a recovery's).
 pub(super) fn tag_ok(x: &str) -> bool {
     !x.is_empty()
         && x.len() <= 64

@@ -113,7 +113,7 @@ fn parse_args() -> Result<Option<Args>, String> {
 }
 
 /// The longest --talk, --every or --for: far more than a test runs, and small enough that
-/// adding it to now can't overflow (a huge value panicked; bug run 2026-12).
+/// adding it to now can't overflow (a huge value panicked).
 const MAX_SECONDS: f64 = 365.0 * 24.0 * 3600.0;
 
 fn seconds(name: &str, v: &str) -> Result<Duration, String> {

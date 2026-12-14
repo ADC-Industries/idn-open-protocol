@@ -5,7 +5,7 @@
 
 use super::*;
 
-/// The desk's name when not set: not the session desk's "Mixer" (a bug run: both on one
+/// The desk's name when not set: not the session desk's "Mixer" (both on one
 /// machine, the second to start found the name taken and restarted for good).
 const DESK_NAME: &str = "Network Mixer";
 
@@ -61,7 +61,7 @@ pub fn netaudio_device_name(host: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .take(27)
         .collect();
-    // Not starting with "-" (a host name starting with another alphabet's letter; a bug run:
+    // Not starting with "-" (a host name starting with another alphabet's letter;
     // a name the device's rules refuse).
     let n = n.trim_start_matches('-');
     if n.is_empty() {
@@ -101,7 +101,7 @@ impl NetAudioSetting {
                     && (v.len() > 31
                         || option_like(v)
                         // Nor ending with it (the device's own rule: other devices'
-                        // subscriptions to it were refused; a bug run).
+                        // subscriptions to it were refused).
                         || v.ends_with('-')
                         || !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
                 {
@@ -270,7 +270,7 @@ impl NetAudioSetting {
         if !self.on || !self.desk {
             return None;
         }
-        // As many inputs and outputs as the device has channels (a bug run: the desk
+        // As many inputs and outputs as the device has channels (the desk
         // kept 64, and channels 65–128 were lost), on ports of its own beside a desk the
         // session runs (before, both took the desk's port and one restarted forever).
         let n = self.channels.unwrap_or(64);
@@ -298,7 +298,7 @@ impl NetAudioSetting {
             "--lan-port".into(),
             idn_common::ports::NET_DESK_LAN.to_string(),
             // --rate, not --machine-rate: a desk in the device's rings runs at the
-            // device's rate whatever its own setting (a bug run: one of its own left it
+            // device's rate whatever its own setting (one of its own left it
             // silent).
             "--rate".into(),
             rate.to_string(),

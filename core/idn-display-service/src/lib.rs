@@ -60,7 +60,7 @@ pub const SERVICE_FILE: &str = "service.json";
 const THUMBNAIL_WAIT: Duration = Duration::from_secs(5);
 /// The least time between two thumbnails asked of one screen's process (each is a GPU
 /// readback and a JPEG on the thread that draws the feed); one asked sooner, or while one
-/// is still out, gets the last thumbnail, or [`THUMBNAIL_BUSY`] (bug run 2026-12).
+/// is still out, gets the last thumbnail, or [`THUMBNAIL_BUSY`].
 const THUMBNAIL_EVERY: Duration = Duration::from_secs(1);
 /// The answer to a thumbnail over the limit with none kept yet.
 pub const THUMBNAIL_BUSY: &str = "the screen is busy with a thumbnail; try again in a second";
@@ -70,8 +70,8 @@ const CARDS_EVERY: Duration = Duration::from_secs(60);
 const DROP_WINDOW: Duration = Duration::from_secs(60);
 const DROPS_A_PROBLEM: u64 = 60;
 /// How long a screen's settings stay resolved (each path checked on the disk, the logo
-/// looked for) while they don't change: a file come or gone is seen after this (bug run
-/// 2026-12: resolved at every look, ten times a second, under the lock).
+/// looked for) while they don't change: a file come or gone is seen after this (
+/// resolved at every look, ten times a second, under the lock).
 const RESOLVE_EVERY: Duration = Duration::from_secs(2);
 
 /// Starts and lists the screens' processes (the real one runs `idn-display`; the tests'
@@ -292,7 +292,7 @@ pub struct Service {
     pub tokens: Option<Arc<idn_web::TokenCheck>>,
     pub lan: Option<idn_web::PasswordGate>,
     /// Thumbnails come back by id, with when (one answered after its asker gave up
-    /// went at the next; bug run 2026-11-24: it stayed for good).
+    /// went at the next; it stayed for good).
     thumbs: Mutex<HashMap<u64, Thumb>>,
     thumbs_ready: Condvar,
     next_id: AtomicU64,
@@ -438,7 +438,7 @@ impl Service {
         self.version.wait_past(after, timeout)
     }
 
-    /// `screens.json` written; why not, for the command to answer (bug run 2026-12: a
+    /// `screens.json` written; why not, for the command to answer (a
     /// change that only lived in memory was answered OK and gone after a restart).
     fn save(&self, g: &Inner) -> Result<(), String> {
         let path = self.dir.join(FILE);
@@ -487,8 +487,8 @@ impl Service {
 
     /// `path` if it is inside the state folder or the media folder (a logo or a slide:
     /// no other file of this machine may be shown, or read back as a thumbnail).
-    /// A logo is a file, a slideshow a folder: either is taken (consistency round
-    /// 2026-12-02: the shared check, `idn_common::fsutil`). Relative paths are in the
+    /// A logo is a file, a slideshow a folder: either is taken (
+    /// the shared check, `idn_common::fsutil`). Relative paths are in the
     /// media folder (the state folder without one).
     fn allowed(&self, path: &str) -> Result<PathBuf, String> {
         use idn_common::fsutil::{dir_inside, file_inside};
@@ -630,7 +630,7 @@ impl Service {
         let mut g = self.inner.lock_ok();
         let g = &mut *g;
         let now = Instant::now();
-        // (Identify over moves the state too: a long poll hears it; bug run 2026-12.)
+        // (Identify over moves the state too: a long poll hears it.)
         let before = (g.identify.len(), g.test.len());
         g.identify.retain(|_, (t, _)| *t > now);
         g.test.retain(|_, t| t.is_none_or(|t| t > now));
@@ -673,7 +673,7 @@ impl Service {
                     g.last.remove(&s.name);
                 }
                 // A screen nothing is wanted on isn't failing (one that failed during
-                // identify stayed `screen_failed`; bug run 2026-12).
+                // identify stayed `screen_failed`).
                 let failed = g.failed.contains_key(&s.name);
                 if failed {
                     g.came_up(&s.name);
@@ -781,7 +781,7 @@ impl Service {
                     FromChild::Ready { screen, adapter } => {
                         let ident = g.identify.get(&name).map(|(t, _)| *t);
                         // (The lines list the machine's interfaces: only made for an
-                        // identify waiting; bug run 2026-12.)
+                        // identify waiting.)
                         let lines = ident.map(|_| self.identify_lines(g, &name));
                         if let Some(r) = g.running.get_mut(&name) {
                             r.ready = Some((screen, adapter));
@@ -839,7 +839,7 @@ impl Service {
             .unwrap_or_default();
         // A process started again (it ended, or was restarted) while its feed was lost:
         // the loss goes on while the new one connects, so the feed coming back is
-        // `recovered`, not `playing` (§D.8.4; bug run 2026-12).
+        // `recovered`, not `playing` (§D.8.4).
         let mut was = before.clone();
         if matches!(was.state, State::Idle | State::Connecting)
             && let Some(l) = g

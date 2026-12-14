@@ -76,7 +76,7 @@ async fn main() {
             .await
             .unwrap();
             // Until the broker has it; a refusal (a reserved topic, not kept) is said and
-            // fails (bug run 2026-12).
+            // fails.
             let end = tokio::time::Instant::now() + Duration::from_secs(5);
             while let Ok(ev) = tokio::time::timeout_at(end, el.poll()).await {
                 match ev {

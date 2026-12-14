@@ -210,7 +210,7 @@ fn main() {
         Some("retry") => simple("retry"),
         Some("join") => {
             // (`--token` and the target's options in any order: `join --state DIR --token T`
-            // took the token for a join code; lab round 2026-12.)
+            // took the token for a join code; a lab round.)
             let (t, rest) = setup::Target::from_args(&mut args);
             match rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
                 ["--token", token] => setup::join_token(&t, token),
@@ -627,7 +627,7 @@ fn status() -> std::io::Result<()> {
             ),
             (p, _) => format!("{line}, PTP {p}"),
         };
-        // The jitter (lab 508) and a bridge's two time domains (a bug run).
+        // The jitter (lab 508) and a bridge's two time domains.
         let line = match ca("jitter_ns").as_str() {
             "" => line,
             j => format!("{line}, jitter {j} ns"),

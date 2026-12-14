@@ -196,7 +196,7 @@ pub(super) fn media_time_at(pos: i64, start_us: i64) -> i64 {
 
 /// The media time a pass's sound ends at: the file's own timestamps run from `start_us`
 /// for `duration_us`, a pass on from `loop_offset` (without `start_us`, the last
-/// `start_us` of every pass's sound was dropped: bug run 2026-12).
+/// `start_us` of every pass's sound was dropped).
 pub(super) fn pass_end(loop_offset: i64, start_us: i64, duration_us: Option<i64>) -> Option<i64> {
     duration_us
         .filter(|d| *d > 0)

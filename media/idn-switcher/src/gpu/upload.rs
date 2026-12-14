@@ -166,7 +166,7 @@ impl Gpu {
                     let (w, cw) = (p.width, Frame::chroma_width(p.width));
                     // The region holds the picture as it came, not its read-back samples
                     // (else never found held: read back and uploaded each frame, a still
-                    // too; bug run 2026-12).
+                    // too).
                     let came = p;
                     let samples;
                     let p = match &p.gpu {

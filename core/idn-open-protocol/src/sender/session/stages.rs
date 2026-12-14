@@ -219,7 +219,7 @@ pub(super) fn through_rings<'a>(
         // Refused (another account outside the trusted group, or not wanted): the rings
         // aren't kept for it. Taken again later, they are handed over again with a new
         // `x_idn_machine_from` (the old hand-over counted unnumbered sound, as a block
-        // held for joining, as in the rings, and it was lost; bug run 2026-12).
+        // held for joining, as in the rings, and it was lost).
         rings.take = None;
         rings.ring_use = None;
         rings.switched = (0, false, false);
@@ -317,7 +317,7 @@ pub(super) fn send_on_path(
                 client.skipped.fetch_add(1, Ordering::Relaxed);
                 // HX: a lost frame breaks the stream until a keyframe (§7.1.4), which the
                 // shared encoder is asked for (nothing asked, and the receiver waited for
-                // the next one on the encoder's own interval; bug run 2026-12).
+                // the next one on the encoder's own interval).
                 if *hx_started
                     && hx_key.is_some()
                     && let Some(slot) = client.slot.lock_ok().as_ref()
@@ -506,7 +506,7 @@ pub(super) fn choose_codec(
                 }
                 coding.coded = hub.subscribe(k, frames.0.clone()).map(|s| (s, k));
                 // Said once it has its encoder: with none (no thread), this is tried again
-                // on every picture (bug run 2026-12: the line came with each).
+                // on every picture (the line came with each).
                 if coding.coded.is_some() {
                     crate::log::log(&format!("receiver {peer}: {} video", k.codec.name()));
                 }
@@ -630,7 +630,7 @@ pub(super) fn open_media(
     }
     // Connecting may have taken up to 2 s: continue with the newest frame instead of
     // sending the backlog as a burst. (Not on a link, nor media inline without a secure
-    // QUIC offer: nothing was connected, and the queued sound must go; bug run 2026-12.)
+    // QUIC offer: nothing was connected, and the queued sound must go.)
     // Whether HX was dropped so: the receiver's stream then starts again on a keyframe.
     let mut dropped_hx = false;
     let f = if secure && link_conn.is_none() && wn.squic.is_some() {

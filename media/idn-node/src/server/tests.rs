@@ -82,7 +82,7 @@ fn the_nodes_own_routers_are_registered_and_reported() {
 
 /// A receiver's route states (§A.3): a short one reaches the status; one longer than a
 /// real state, or for a channel no route can name, is not kept (any length went into
-/// the status and the report, past a message's size; bug run 2026-12).
+/// the status and the report, past a message's size).
 #[test]
 fn route_states_too_long_or_out_of_range_are_dropped() {
     let dir = idn_common::testing::TempDir::new("idn-node-route-state");
@@ -406,7 +406,7 @@ fn a_server_set_by_hand_gets_a_slot_at_the_start() {
         (None, None, None, true)
     );
     // The site's lock stays the site's: not the machine's own, or every later site
-    // started locked (bug run 2026-12-02).
+    // started locked.
     assert!(!own.site_lock);
     // Once in a slot, nothing again.
     core.take_server_without_slot();
@@ -414,7 +414,7 @@ fn a_server_set_by_hand_gets_a_slot_at_the_start() {
     assert!(!dir.join("sites/site-2").exists());
 }
 
-/// Each service a site switches on or off is kept on its own (code review 2026-12: kept
+/// Each service a site switches on or off is kept on its own (kept
 /// as the message's `service_off="ID"`, a second switch replaced the first): all are laid
 /// over the machine's own settings when the site is active, and a switch made here drops
 /// only that service's.
@@ -911,6 +911,73 @@ fn a_restored_sites_certificate_is_joined_with_and_overwrites_no_other_site() {
         core.slot_dir(&own).join("device.crt").exists(),
         "in the restored one"
     );
+}
+
+/// The Site Manager the hosting program runs beside the Node: the certificate it issues
+/// this machine is taken in and its site made active, with the Site Manager's address;
+/// one from a restored site's keys (another CA) the same way, in a slot of its own, made
+/// active in place of the first; and the same site's again goes into its own slot. A start
+/// on another address with no new certificate: its site reached there.
+#[test]
+fn the_certificate_of_the_site_manager_run_beside_it_makes_its_site_active() {
+    use idn_open_protocol::backup::{HOST_CA, HOST_CERT};
+    let dir = idn_common::testing::TempDir::new("idn-node-own-sm");
+    let mut s = Settings::defaults();
+    s.auto_site = false;
+    s.save(&dir.join(SETTINGS_FILE)).unwrap();
+    let core = NodeCore::start(dir.path()).unwrap();
+    let sm = idn_common::testing::TempDir::new("idn-node-own-sm-dir");
+    let issue = |sub: &str| {
+        std::fs::create_dir_all(sm.join(sub)).unwrap();
+        let a = idn_authority::Authority::open(idn_authority::AuthorityConfig {
+            state_dir: sm.join(sub),
+            passphrase: None,
+        })
+        .unwrap();
+        let (cert, _) = a
+            .enrol_approved(&core.device_key.spki(), "HOST", "app")
+            .unwrap();
+        std::fs::write(sm.join(HOST_CA), a.ca_der()).unwrap();
+        std::fs::write(sm.join(HOST_CERT), &cert).unwrap();
+        cert
+    };
+    // Nothing to take: nothing changes.
+    core.set_own_site_manager(Some((sm.to_path_buf(), " 192.0.2.5:5959 ".into())));
+    assert_eq!(core.settings().site, None);
+    // Its first start: in its site, no code.
+    let cert = issue("first");
+    core.take_own_issued();
+    assert!(!sm.join(HOST_CERT).exists() && sm.join(HOST_CA).exists());
+    let first = core.settings().site.expect("its site active");
+    assert_eq!(core.record(&first).server, "192.0.2.5:5959");
+    assert_eq!(
+        std::fs::read(core.slot_dir(&first).join("device.crt")).unwrap(),
+        cert
+    );
+    // A restore: the restored site's certificate, its own slot, made active.
+    issue("restored");
+    core.take_own_issued();
+    let restored = core.settings().site.expect("the restored site active");
+    assert_ne!(restored, first);
+    assert_ne!(core.record(&restored).id, core.record(&first).id);
+    assert_eq!(core.record(&restored).server, "192.0.2.5:5959");
+    // That site's certificate again: the same slot.
+    issue("restored");
+    core.take_own_issued();
+    assert_eq!(core.settings().site, Some(restored.clone()));
+    // A start on another port, no new certificate: its site is reached at the new address.
+    core.set_own_site_manager(Some((sm.to_path_buf(), "192.0.2.5:6060".into())));
+    assert_eq!(core.settings().site, Some(restored.clone()));
+    assert_eq!(core.settings().server.as_deref(), Some("192.0.2.5:6060"));
+    // (The membership's round keeps the record as the settings say: the new address.)
+    core.settle_site();
+    assert_eq!(core.record(&restored).server, "192.0.2.5:6060");
+    assert_eq!(core.record(&first).server, "192.0.2.5:5959");
+    // Told none: nothing taken.
+    core.set_own_site_manager(None);
+    issue("first");
+    core.take_own_issued();
+    assert!(sm.join(HOST_CERT).exists());
 }
 
 /// Two services restarted from the site one after the other, and a refused change of a

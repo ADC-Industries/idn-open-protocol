@@ -8,7 +8,7 @@ use super::*;
 #[test]
 #[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
 fn an_adapting_lane_follows_its_path_both_ways() {
-    // (A lane playing in real time: one such test at a time; bug run 2026-12.)
+    // (A lane playing in real time: one such test at a time.)
     let _turn = REAL_TIME.lock_ok();
     let (shared, mut inner, mut cfg, stats) = rig(20);
     cfg.adaptive = true;
@@ -89,7 +89,7 @@ fn a_mixers_adapting_lanes_hold_one_target() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
 fn a_lower_latency_cuts_the_surplus_once() {
-    // (A lane playing for seconds: one real-time test at a time; bug run 2026-12.)
+    // (A lane playing for seconds: one real-time test at a time.)
     let _turn = REAL_TIME.lock_ok();
     // An OBS source's low-latency box: 60 ms to 10 ms while playing.
     let mixer = Mixer::new(48000, 2, "test");
@@ -234,7 +234,7 @@ fn a_start_guess_is_not_the_groups_need() {
 /// for the 30 s before a fall is allowed, then 1 ms every 5 s).
 #[test]
 fn a_measured_need_not_the_guess_is_published() {
-    // (A lane fed in real time: one such test at a time; bug run 2026-12.)
+    // (A lane fed in real time: one such test at a time.)
     let _turn = REAL_TIME.lock_ok();
     let (shared, mut inner, mut cfg, stats) = rig(40);
     cfg.adaptive = true;
@@ -302,7 +302,7 @@ fn a_lanes_latency_counts_the_devices_delay() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
 fn a_real_time_source_starts_at_its_level() {
-    // (A lane playing in real time: one such test at a time; bug run 2026-12.)
+    // (A lane playing in real time: one such test at a time.)
     let _turn = REAL_TIME.lock_ok();
     let (shared, mut inner, cfg, stats) = rig(20);
     let (block, dev_block) = (480usize, 240usize);
@@ -394,7 +394,7 @@ fn a_real_time_source_starts_at_its_level() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
 fn a_device_late_at_the_start_is_kept_not_stepped() {
-    // (A lane playing in real time: one such test at a time; bug run 2026-12.)
+    // (A lane playing in real time: one such test at a time.)
     let _turn = REAL_TIME.lock_ok();
     let (shared, mut inner, cfg, stats) = rig(20);
     let (block, dev_block) = (480usize, 240usize);

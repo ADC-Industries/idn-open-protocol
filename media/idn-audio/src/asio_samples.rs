@@ -81,7 +81,7 @@ pub fn read(t: SampleType, b: &[u8], k: usize) -> f32 {
             let v = i32::from_le_bytes([b[4 * k], b[4 * k + 1], b[4 * k + 2], b[4 * k + 3]]);
             // A 32-bit container's N significant bits are at the bottom: the sign taken
             // from bit N-1 (a driver leaving the top bits zero isn't read as loud
-            // positive values; bug run 2026-11-25).
+            // positive values).
             let n = bits(t);
             let v = if n < 32 {
                 (v << (32 - n)) >> (32 - n)

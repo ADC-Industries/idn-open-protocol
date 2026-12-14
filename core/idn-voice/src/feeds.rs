@@ -146,7 +146,7 @@ impl Feeds {
     /// The programs the channels ask for: started, stopped, started again when changed.
     /// The channels are read (`channels`) under the programs' lock: two changes at once
     /// are applied in the order they read the list, the newest last (read before it, an
-    /// older list could be applied after a newer one; bug run 2026-12).
+    /// older list could be applied after a newer one).
     pub fn sync(&self, channels: impl FnOnce() -> Vec<Channel>) {
         let mut m = self.progs.lock_ok();
         let want: HashMap<(u32, Key), (Vec<String>, String)> = channels()
@@ -207,7 +207,7 @@ mod tests {
     use super::*;
 
     /// The channels are read under the programs' lock, so an older list can't be applied
-    /// after a newer one (bug run 2026-12).
+    /// after a newer one.
     #[test]
     fn the_channels_are_read_under_the_programs_lock() {
         let f = Feeds::new(Arc::new(VoiceConfig::new(std::env::temp_dir())));

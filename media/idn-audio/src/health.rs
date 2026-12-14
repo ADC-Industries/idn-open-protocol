@@ -99,7 +99,7 @@ impl Health {
             .is_some_and(|(at, _)| now.duration_since(*at) < ERROR_RECENT);
         let stalled = now.duration_since(moved_at);
         // The driver's "ended" counts once the sound has also stopped (an ASIO driver's
-        // other stream set up again plays on: no reopen for it; bug run 2026-11-25).
+        // other stream set up again plays on: no reopen for it).
         let ended = ended.or(mine.as_deref().filter(|_| stalled >= LOST_AFTER));
         let (state, text) = if let Some(why) = ended {
             (DeviceState::Lost, format!("ended: {why}"))

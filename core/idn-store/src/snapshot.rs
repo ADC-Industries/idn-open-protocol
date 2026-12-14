@@ -252,7 +252,7 @@ pub fn write_new_dir<T>(
     ));
     // For this user alone, whatever `dir` allows: a store's copy holds what the store
     // holds (a site's unused enrolment tokens), and the files in it are made with the
-    // system's default mode (bug run 2026-12: any local account could read them).
+    // system's default mode (any local account could read them).
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;

@@ -256,7 +256,7 @@ fn addresses_for(
 
 /// A connection to the first of `addrs` that answers, each tried in turn: an unreachable
 /// first one (an IPv6 address with no route) failed the whole request while the next
-/// would have worked (bug run 2026-12). `stop`: as [`connect_stoppable`]. The last
+/// would have worked. `stop`: as [`connect_stoppable`]. The last
 /// address's error when none answers.
 fn connect_any(
     addrs: &[std::net::SocketAddr],
@@ -304,7 +304,6 @@ fn connect_stoppable(
 
 /// Where `url` redirects to (one step), or `None` when it answers itself: e.g. which
 /// release a project's `releases/latest` is, so its files are all fetched from that one
-/// (a bug round).
 pub fn redirect_of(url: &str, timeout: Duration) -> io::Result<Option<String>> {
     let (status, location, _) = exchange(
         "GET",
@@ -338,7 +337,7 @@ pub struct Expected {
 /// passed with nothing, or `stop` is set (then `Interrupted`).
 /// (A stop is told as `Other` "stopped" here, made `Interrupted` by
 /// [`download_stoppable`]: `Interrupted` from a transport means "read again" to TLS, which
-/// would go round for good; a bug run. The time with nothing counts across reads.)
+/// would go round for good. The time with nothing counts across reads.)
 struct Patient<'a> {
     inner: TcpStream,
     stop: Option<&'a std::sync::atomic::AtomicBool>,
@@ -560,7 +559,7 @@ fn download_inner(
                 Ok(n) => n,
                 // A TLS connection that ended without its closing message: the end only
                 // when the length says so (without one, a cut-off download passed as
-                // whole; a bug round).
+                // whole).
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && length.is_some() => break,
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                     let _ = std::fs::remove_file(&part);
@@ -612,7 +611,7 @@ fn download_inner(
 /// (TLS, host, port, path, host:port as given) of an `http(s)://` address.
 fn split_url(url: &str) -> io::Result<(bool, String, u16, String, String)> {
     // (No control characters: a redirect's `Location` with bare line feeds put headers
-    // of the far server's choosing into the next request, to an inner host; a bug run.
+    // of the far server's choosing into the next request, to an inner host.
     // A space, as typed in an address, is sent as `%20`.)
     if url.chars().any(char::is_control) {
         return Err(bad("the address has control characters"));
@@ -649,8 +648,7 @@ fn resolve(from: &str, to: &str) -> String {
         return to.to_owned();
     }
     let scheme_end = from.find("://").map_or(0, |i| i + 3);
-    // `//host/path`: another host, same scheme (it was taken as a path here; bug run
-    // 2026-12).
+    // `//host/path`: another host, same scheme (it was taken as a path here).
     if to.starts_with("//") {
         return format!("{}{}", &from[..scheme_end.saturating_sub(2)], to);
     }
@@ -682,7 +680,7 @@ fn exchange(
 ) -> io::Result<(u16, Option<String>, Vec<u8>)> {
     // The method starts the request line: a token (RFC 9110), never a space or a line
     // break that would add lines of the caller's choosing, as a header's are refused (the
-    // address's path is checked by `split_url`; bug run 2026-12).
+    // address's path is checked by `split_url`).
     let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
     if method.is_empty() || !method.bytes().all(tchar) {
         return Err(bad("the method isn't a single word"));
@@ -890,7 +888,7 @@ mod tests {
     }
 
     /// A download checked against its pin: the right file kept, a changed one refused and
-    /// nothing left behind (a bug round).
+    /// nothing left behind.
     #[test]
     fn a_pinned_download_keeps_only_the_right_file() {
         use sha2::Digest;
@@ -1125,7 +1123,7 @@ mod tests {
     }
 
     /// A method that isn't one word is refused before anything is sent: it would put lines
-    /// of the caller's choosing into the request (bug run 2026-12).
+    /// of the caller's choosing into the request.
     #[test]
     fn a_method_with_a_space_or_a_line_break_is_refused() {
         use std::io::{Read, Write};
@@ -1149,7 +1147,7 @@ mod tests {
         assert!(h.join().unwrap().starts_with("M-SEARCH /x HTTP/1.1\r\n"));
     }
 
-    /// `request_with` checks its one connection's address (bug run 2026-12-02).
+    /// `request_with` checks its one connection's address.
     #[test]
     fn a_request_with_a_policy_checks_its_address() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

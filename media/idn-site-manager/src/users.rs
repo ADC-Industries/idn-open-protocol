@@ -42,7 +42,7 @@ pub struct Users {
     /// One writer at a time (the file is read, changed and written whole).
     lock: Mutex<()>,
     /// The users as last read, with the file's change time and size then: the file is read
-    /// again only when it changed (code review 2026-12: every request checks a role).
+    /// again only when it changed (every request checks a role).
     cache: Mutex<Option<(std::time::SystemTime, u64, serde_json::Map<String, Value>)>>,
     /// The audit (`web::audit`: the same lines as the engines'); into the store while the
     /// link component runs (its sink).
@@ -68,7 +68,7 @@ impl Users {
 
     /// The users in the file (none when there is no file yet). A file that can't be read
     /// is an error, never read as "no users": a change then made would write only that
-    /// user, every other one gone (bug round 2026-11-09). One that reads but doesn't parse
+    /// user, every other one gone. One that reads but doesn't parse
     /// is set aside and said; one that can't be read at all (a passing failure: out of
     /// file handles, a disk error) is left where it is, the request failing.
     fn load(&self) -> io::Result<serde_json::Map<String, Value>> {
@@ -170,7 +170,7 @@ impl Users {
             .and_then(|u| Some((u, u.get("hash")?.as_str()?)));
         let Some((u, hash)) = found else {
             // Checked all the same, against a hash of nothing: refused as slowly as a wrong
-            // password, the time doesn't tell which names are users (bug run 2026-12).
+            // password, the time doesn't tell which names are users.
             let _ = unknown_hash().is_some_and(|h| web::verify_password(h, password));
             return None;
         };
@@ -182,7 +182,7 @@ impl Users {
 
     /// Adds a user or changes one: a new password (8 characters or more; needed for a
     /// new user), a role, or both. No role: the user's own kept (a password reset doesn't
-    /// demote; a bug run), a new user a viewer.
+    /// demote), a new user a viewer.
     pub fn set(&self, name: &str, password: Option<&str>, role: Option<Role>) -> io::Result<()> {
         let name = name.trim();
         let _one = self.lock.lock_ok();
@@ -214,7 +214,7 @@ impl Users {
     }
 
     /// What [`set`](Self::set) would refuse, nothing changed: asked before anything is
-    /// done for the change (a refused one withdraws no one's tokens; bug run 2026-12).
+    /// done for the change (a refused one withdraws no one's tokens).
     pub(crate) fn check_set(&self, name: &str, password: Option<&str>) -> io::Result<()> {
         set_refused(&self.load()?, name.trim(), password)
     }
@@ -284,7 +284,7 @@ fn set_refused(
         ));
     }
     // `key:` names the API keys' subjects (§N.42): a user so named would share a
-    // key's revocation and audit (a bug run).
+    // key's revocation and audit.
     if name.starts_with("key:") {
         return Err(err(
             io::ErrorKind::InvalidInput,
@@ -311,7 +311,7 @@ fn set_refused(
         .and_then(Value::as_str)
         .is_some();
     match password.filter(|p| !p.is_empty()) {
-        // The one minimum for a new password (consistency round 2026-12-02).
+        // The one minimum for a new password.
         Some(p) => web::PasswordGate::check_password_rules(p)
             .map_err(|e| err(io::ErrorKind::InvalidInput, &e)),
         None if !has_hash => Err(err(
@@ -388,6 +388,10 @@ pub const POST_PATHS: &[&str] = &[
     "backup",
     "backup_schedule",
     "backup_now",
+    "cloud_backup",
+    "cloud_backup_now",
+    "cloud_drive_start",
+    "cloud_drive_finish",
     "restore",
     "mqtt",
     "mqtt_user",
@@ -458,7 +462,7 @@ pub(crate) fn set_user(
         return users.set(name, password, role).map(|()| false);
     }
     // A change the users refuse (a short password, a `key:` name) refused before anyone's
-    // tokens are touched (bug run 2026-12).
+    // tokens are touched.
     users.check_set(name, password)?;
     let existed = users.try_role(name)?.is_some();
     let withdrawn = if existed {
@@ -506,7 +510,7 @@ pub(crate) fn set_site_password(
 ) -> io::Result<()> {
     // The tokens end exactly when the password changed: IDN_SITE_PASSWORD given again at
     // each start isn't a change. (The hash is salted: the password is checked against the
-    // stored one, not the files compared; bug run 2026-12.)
+    // stored one, not the files compared.)
     if crate::site_password_hash(dir).is_some_and(|h| web::verify_password(&h, password)) {
         return Ok(());
     }
@@ -523,7 +527,7 @@ pub(crate) fn set_site_password(
 
 /// Whether a site password is stored in `dir` and it isn't `password`: setting `password`
 /// replaces another one. For the start's line when `IDN_SITE_PASSWORD` does so (lab
-/// lab round 2026-12: a password reset with `admin-password` was gone at the next start, and
+/// a lab round: a password reset with `admin-password` was gone at the next start, and
 /// nothing said why).
 pub fn replaces_another(dir: &Path, password: &str) -> bool {
     crate::site_password_hash(dir).is_some_and(|h| !web::verify_password(&h, password))
@@ -623,7 +627,7 @@ mod tests {
     }
 
     /// A name that isn't a user's is refused about as slowly as a user's wrong password:
-    /// the time doesn't tell which names are users (bug run 2026-12: it came back at once).
+    /// the time doesn't tell which names are users (it came back at once).
     #[test]
     fn an_unknown_name_takes_as_long_as_a_wrong_password() {
         let d = dir("timing");
@@ -677,7 +681,7 @@ mod tests {
         u.set("viv", None, Some(Role::Admin)).unwrap();
         assert_eq!(u.role("viv"), Some(Role::Admin));
         assert!(u.verify("viv", "password2", None).is_some());
-        // A password reset with no role keeps the role (a bug run); a new user: a viewer.
+        // A password reset with no role keeps the role; a new user: a viewer.
         u.set("viv", Some("password4"), None).unwrap();
         assert_eq!(u.role("viv"), Some(Role::Admin));
         u.set("ned", Some("password5"), None).unwrap();
@@ -759,7 +763,7 @@ mod tests {
     }
 
     /// The site password set again unchanged withdraws nothing; changed, the
-    /// administrator's tokens (bug run 2026-12: a sidecar's IDN_SITE_PASSWORD at each start).
+    /// administrator's tokens (a sidecar's IDN_SITE_PASSWORD at each start).
     #[test]
     fn the_same_site_password_again_withdraws_nothing() {
         use idn_open_protocol::trust::{OptionScope, token};
@@ -791,7 +795,7 @@ mod tests {
     /// `admin-password` command's own call, `crate::set_password`) withdraws the
     /// administrator's tokens at the next start, once; nothing remembered yet (the first
     /// start), nothing; a change the one way, not again at the next start. Only a digest of
-    /// the hash is kept (bug run 2026-12).
+    /// the hash is kept.
     #[test]
     fn a_site_password_set_while_stopped_withdraws_the_admins_tokens_at_the_start() {
         use idn_open_protocol::trust::{OptionScope, token};

@@ -7,7 +7,7 @@ impl Worker {
     /// (§6.4.1), leaving the previous ones; kept to rejoin when the quality changes.
     pub(super) fn join_multicast(&mut self, xml: &str) {
         // The same groups at another quality (`LowBandwidth`): the ones joined stay until
-        // the new ones are, so a join that fails loses nothing (bug run 2026-12).
+        // the new ones are, so a join that fails loses nothing.
         let rejoin = self.multicast.is_some() && self.mc_announcement.as_deref() == Some(xml);
         self.mc_announcement = Some(xml.to_owned());
         let s = trx::parse_multicast_announcement(xml);
@@ -59,7 +59,7 @@ impl Worker {
                 self.quality
             ))),
             // The sender sends this session's media to the groups only: without them the
-            // input stayed connected with nothing (bug run 2026-12). The session ends, and
+            // input stayed connected with nothing. The session ends, and
             // the next ones ask for unicast for a while (the spec has no way to ask for it
             // within a session, §6.1).
             Err(e) => {

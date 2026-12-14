@@ -36,11 +36,11 @@ const COOKIE: &str = idn_web::guard::VOICE.session();
 pub struct Logins {
     /// Each login: its user's name, the user and their password stamp when it signed in
     /// ([`crate::Host::password_stamp`]); 12 hours from signing in, not kept going by use
-    /// (a login taken stayed one for ever while used, deep bug run 2026-11-09).
+    /// (a login taken stayed one for ever while used).
     sessions: Sessions<(User, Option<u64>)>,
     links: Mutex<HashMap<String, (String, Instant)>>,
     /// Wrong passwords by address in the last minute (the Site Managers' own count: the
-    /// check and the count in one step, deep bug run 2026-11-09).
+    /// check and the count in one step).
     pub(crate) fails: idn_web::Logins,
 }
 
@@ -96,8 +96,8 @@ pub(crate) fn safe_for_handsets(v: &Voice, headers: &HeaderMap, peer: IpAddr, tl
 }
 
 /// Whether the request came by HTTPS: this server's own TLS, or a proxy the host trusts
-/// (its tunnel) saying so (the shared rule, `web::came_by_https`; consistency round
-/// 2026-12-02: some answers believed `X-Forwarded-Proto` from anyone).
+/// (its tunnel) saying so (the shared rule, `web::came_by_https`;
+/// some answers believed `X-Forwarded-Proto` from anyone).
 pub(crate) fn came_by_https(v: &Voice, headers: &HeaderMap, peer: IpAddr, tls: bool) -> bool {
     let host = &v.hub.host;
     idn_web::Headers::came_by_https(headers, peer, tls, |p| host.trusted_proxy(p))
@@ -107,7 +107,7 @@ pub(crate) fn came_by_https(v: &Voice, headers: &HeaderMap, peer: IpAddr, tls: b
 /// only make stricter or more correct — an address's scheme in a link or QR code, a
 /// cookie's `Secure` — never to let a secret cross ([`safe_for_handsets`]). Behind a
 /// tunnel that isn't a trusted proxy (a Docker setup) the links said
-/// `http` and cookies lost `Secure` (bug run 2026-12-02).
+/// `http` and cookies lost `Secure`.
 pub(crate) fn says_https(headers: &HeaderMap, peer: IpAddr, tls: bool) -> bool {
     idn_web::Headers::came_by_https(headers, peer, tls, |_| true)
 }
@@ -134,7 +134,7 @@ fn user_of(v: &Voice, headers: &HeaderMap) -> Option<User> {
     let own = cookie(headers, COOKIE).and_then(|t| {
         let (u, stamp) = v.logins.user(t)?;
         // As the site has them now: a user removed is signed out, one whose roles changed
-        // has the new ones (they were kept from signing in, deep bug run 2026-11-09), and
+        // has the new ones (they were kept from signing in), and
         // one whose password changed since is signed out too (wide run 2026-12-03).
         let now = v
             .hub
@@ -220,7 +220,7 @@ pub(crate) fn identify(v: &Voice, credential: &str) -> Result<(Credential, Who),
 
 /// A signed-in browser's user ([`user_of`]) as [`signed_in`] makes it, asked off the
 /// runtime that carries everyone's sound (the store, the host's users: a round trip on
-/// Postgres), as a Bearer's is (bug run 2026-12).
+/// Postgres), as a Bearer's is.
 async fn signed_in_off_runtime(v: &Voice, headers: &HeaderMap) -> Option<Who> {
     let (v, h) = (v.clone(), headers.clone());
     tokio::task::spawn_blocking(move || user_of(&v, &h).map(|u| signed_in(&v, &u, &h)))
@@ -319,7 +319,7 @@ async fn ws(
     let peer_ip = peer.ip();
     let bearer = idn_web::bearer(&headers);
     // Who a Bearer is, asked off the runtime that carries everyone's sound (the store, the
-    // host's users: a round trip on Postgres), as the link asks it (bug run 2026-12).
+    // host's users: a round trip on Postgres), as the link asks it.
     let identified = match bearer {
         Some(t) if q.feed.is_none() => {
             let (v, t) = (v.clone(), t.to_owned());
@@ -386,7 +386,7 @@ async fn ws(
     };
     // Channel passwords are counted by the client's own address: behind the Site
     // Manager's tunnel every client is the tunnel's, and one wrong password then held
-    // everyone's joins back (a bug run).
+    // everyone's joins back.
     let mut who = who;
     let host = v.hub.host.clone();
     who.client = Some(idn_web::client_ip(&headers, peer_ip, |p| {
@@ -446,7 +446,7 @@ async fn login(
         .host
         .audit(&u.name, "voice.login", json!({"address": ip.to_string()}));
     // Secure over HTTPS: else the browser sent it over plain HTTP to the same host too
-    // (any port). Over plain HTTP (a plant's network) it stays as it was (bug run 2026-12).
+    // (any port). Over plain HTTP (a plant's network) it stays as it was.
     let https = says_https(&headers, peer.ip(), tls.is_some());
     (
         [(
@@ -618,7 +618,7 @@ async fn channel_put(
         return bad(why);
     }
     // A new password hashed first (it takes a while), then the channels read and the
-    // channel written as one edit: two at once lost one (bug run 2026-12).
+    // channel written as one edit: two at once lost one.
     let new_hash = if b.access == "password" && !b.password.is_empty() {
         match idn_web::hash_password(&b.password) {
             Ok(h) => Some(h),
@@ -803,7 +803,7 @@ async fn settings_put(
     let Some(given) = body.as_object() else {
         return bad("the settings: an object");
     };
-    // Read, changed and written as one edit: two at once lost one (bug run 2026-12).
+    // Read, changed and written as one edit: two at once lost one.
     let _edit = v.hub.edits.lock_ok();
     let mut now = json!(v.hub.settings());
     for (k, x) in given {

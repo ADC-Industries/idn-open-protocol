@@ -376,7 +376,7 @@ pub(super) mod win {
             .is_some_and(|r| r.len() == 16 && r.chars().all(|c| c.is_ascii_hexdigit()))
     }
 
-    // The shared copy (consistency round 2026-12-02).
+    // The shared copy.
     pub(super) use idn_common::win::wide;
 
     pub(super) fn d3d<T>(r: windows::core::Result<T>, what: &str) -> io::Result<T> {

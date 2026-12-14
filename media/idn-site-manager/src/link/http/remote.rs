@@ -293,12 +293,12 @@ struct FromKeyframe {
 impl FromKeyframe {
     /// A viewer joining waits for the next keyframe on the live stream: given the latest
     /// one kept, it missed the pictures between that and its joining and smeared for up
-    /// to 2 s (bug run 2026-12).
+    /// to 2 s.
     fn joining() -> Self {
         FromKeyframe { waiting: true }
     }
 
-    /// Pictures were lost: none until the next keyframe (bug run 2026-12).
+    /// Pictures were lost: none until the next keyframe.
     fn lost(&mut self) {
         self.waiting = true;
     }
@@ -380,7 +380,7 @@ pub(super) async fn screen_socket(
 }
 
 /// A picture record every viewer shares, as a message: its bytes handed over as they are
-/// (each viewer copied each picture; bug run 2026-12).
+/// (each viewer copied each picture).
 fn picture(rec: std::sync::Arc<Vec<u8>>) -> Message {
     struct Shared(std::sync::Arc<Vec<u8>>);
     impl AsRef<[u8]> for Shared {
@@ -418,8 +418,8 @@ mod tests {
     }
 
     /// A viewer that joins is sent nothing until the next keyframe on the live stream,
-    /// then every picture; after it lost some, again from the next keyframe (bug run
-    /// 2026-12: a joining viewer smeared until the keyframe after).
+    /// then every picture; after it lost some, again from the next keyframe (
+    /// a joining viewer smeared until the keyframe after).
     #[test]
     fn a_joining_viewer_starts_at_the_next_keyframe() {
         let delta = [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 7];

@@ -44,7 +44,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 /// How long the Node's program has to answer a request from the Site Manager: under the
 /// Site Manager's own 60 s wait, so its answer (not a cut connection) is what arrives; it
-/// was 30 s, under an action's own 60 s and SQL's 40 s (deep bug run 2026-11-09).
+/// was 30 s, under an action's own 60 s and SQL's 40 s.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(55);
 /// A screen session's start (`remote.screen.start`): the person at the machine may be
 /// asked first ((the Node's remote-support ask wait)), then the capture opens.
@@ -148,8 +148,8 @@ impl Command {
     }
 
     /// Nobody waits for the answer any more (the Node gave up on it, [`ANSWER_TIMEOUT`]):
-    /// not to be run — the Site Manager was told it didn't happen in time (deep bug run
-    /// 2026-11-09: a queued plant command ran minutes after its timeout).
+    /// not to be run — the Site Manager was told it didn't happen in time (
+    /// a queued plant command ran minutes after its timeout).
     pub fn given_up(&self) -> bool {
         self.reply.is_closed()
     }

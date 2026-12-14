@@ -114,7 +114,7 @@ HTTP port, `Handle::link_error()` says why.
 | `discovery_port()`, `api()`, `api_error()` | The ports bound. `api()` is `Some((port, certificate SHA-256))`. |
 | `link()`, `link_http()`, `link_error()` | The link component's Site Manager side (machines, tokens, inbox, broker) and its HTTP address. |
 | `events(since)`, `events_wait(since, timeout)` | The site's typed events after place `since` (0: all still kept), as `SiteEvents { events, next, missed }`. `events_wait` waits up to `timeout` when there is none yet. |
-| `device_health()` | `Vec<DeviceHealth>`: each machine, online and how (`trust`, `link`), last report, build, services, update, health values, `relay`, `attention`. |
+| `device_health()` | `Vec<DeviceHealth>`: each machine, online and how (`trust`, `link`), last report, build, services, update, health values, `relay`, `attention`. A machine on the link alone: its build from its hello, `last_seen` when the link last heard from it, its services as its Node sends them there. |
 | `run(user, &SiteCommand)`, `run_from(user, &Caller, &SiteCommand)` | A change made as `user`: their role is checked and it is audited as theirs. `run_from` adds the caller's address and client to the audit. Needs the API. |
 | `issue_token(user, &TokenAud, scope, ttl)` | An engine token (§SM.3.5) for one of the host's users. No role is checked here. `ttl` at most 12 hours. Works without the API. |
 | `verify_token(token, app)` | Checks a token for the host's own API (audience `app:<app>`): signature, audience, life, withdrawal. Gives `SiteToken` with its claims and the holder's role. |
@@ -214,8 +214,23 @@ pub fn stage_restore(&self, backup: &[u8], passphrase: &str,
 - It checks the passphrase and that the backup is a Site Manager's, then stages it to take
   the folder's place at the next start. Stop the Site Manager and start it again to
   finish. It returns the backup's `Manifest` (`kind`, `created`, `build`, `files`).
-- It is refused once machines other than this one have joined the site. This machine
-  (named by `IDN_SITE_HOST_SPKI`) doesn't count. It is refused on Postgres too.
+- It is refused once machines other than this one have joined the site. This machine's
+  own members don't count: the machine named by `Config::host` (else
+  `IDN_SITE_HOST_SPKI`), and the services you joined with `join_own_site`. After the
+  restore, call `join_own_site` again: each service joins the restored site anew, with
+  the same identity. It is refused on Postgres too.
+- A program that runs its own IDN Node beside the Site Manager should pass the Node as
+  `Config::host` (`NodeCore::device_spki_hex` and its name). Otherwise the Node counts as
+  another machine, and it gets no certificate from the restored keys. Then, after the Site
+  Manager's start, tell the Node which Site Manager is its own:
+  `node.set_own_site_manager(Some((&site_manager_dir, "127.0.0.1:5959")))` (the folder
+  and the address of its Discovery Server). The Node is then in the site with no code or
+  approval: the Site Manager issues it a certificate at the first start where the site
+  never had it, and the Node takes it in. After a restore it takes the certificate from
+  the restored keys the same way, and the restored site becomes its active site, with
+  the same key. Call it at every start: the address given counts at each start (a Site
+  Manager on another port this time is reached there), found by the site's CA the Site
+  Manager leaves in its folder.
 - At the next start it is put in place before anything in the folder is opened. It is
   **not** used, but set aside as `restore-pending.not-used-…` and logged, when a machine
   joined after it was staged, or when it was staged over a week ago.
@@ -400,8 +415,12 @@ differs from one already set in the process.
 idn-link.md §L.9.1), `clock()`, `site_address()`, `enrollment()` (the membership now; ask
 again rather than keep it), `token_check(engine)`, `set_site(server)`,
 `join_with_code(code)`, `leave_site()`, `sites_found()`, `search_sites()`, `sites()`,
-`switch_site(which)`, `forget_site(which)`, `site_status()`, and `stop()`, which returns
-once the Node and its services have stopped. Dropping the handle stops it too.
+`switch_site(which)`, `forget_site(which)`, `site_status()`, `set_name(name)` and
+`set_settings(json)` (this machine's own settings, as an administrator changes them in its
+panel: the panel's settings body, only the keys to change; refused on a machine its site
+locked; a key that is no setting is ignored, as the panel ignores it), `set_own_site_manager(Some((dir, server)))` (the Site Manager this program runs
+beside the Node, see the restore above), and `stop()`, which returns once the Node and its services have stopped. Dropping
+the handle stops it too.
 
 `link().library(timeout)` is the site's media library over the link, for a machine off
 site: the same `idn_library::Library` as on the site's network, served by the program

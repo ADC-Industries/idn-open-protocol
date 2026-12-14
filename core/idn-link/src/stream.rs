@@ -6,10 +6,13 @@
 //! Priority: each stream has a [`Class`] (realtime, normal, bulk), set by whoever opens
 //! or serves it: QUIC's stream priority, or on the WebSocket the yamux session's priority
 //! writer. The opener's class goes along in the item's JSON (`"class"`), so a relay and
-//! the far end send their side in it too. Files (idn-link.md §L.9.2) are bulk.
+//! the far end send their side in it too. Files (idn-link.md §L.9.2) are bulk. Either side
+//! may change its own sending class mid-stream ([`LinkStream::set_class`]; a program on a
+//! WebSocket bridge by a text message, [`splice_ws`]); the other side keeps its own.
 
 use crate::transport::{Link, Recv, Send};
 use crate::wire::{self, Item};
+use idn_common::sync::LockOk as _;
 use std::future::Future as _;
 use std::io;
 use std::pin::Pin;
@@ -34,12 +37,24 @@ pub use idn_open_protocol::mux::Class;
 /// The class an opener asked for in its item's JSON (`"class"`: `realtime`, `normal`,
 /// `bulk`), if any.
 pub fn class_in(payload: &serde_json::Value) -> Option<Class> {
-    match payload.get("class")?.as_str()? {
+    class_from(payload.get("class")?.as_str()?)
+}
+
+/// A class by its name (`realtime`, `normal`, `bulk`, as [`class_name`] gives it); `None`
+/// for another word.
+pub fn class_from(name: &str) -> Option<Class> {
+    match name {
         "realtime" => Some(Class::Realtime),
         "normal" => Some(Class::Normal),
         "bulk" => Some(Class::Bulk),
         _ => None,
     }
+}
+
+/// A class change on a WebSocket bridged to a stream ([`splice_ws`]): the text message
+/// `{"class": "realtime"|"normal"|"bulk"}`; `None` for any other text.
+pub fn class_message(text: &str) -> Option<Class> {
+    class_in(&serde_json::from_str::<serde_json::Value>(text).ok()?)
 }
 
 /// `class` as [`class_in`] reads it.
@@ -140,6 +155,14 @@ impl LinkStream {
     }
 
     /// Sends this side's bytes in `class` from now on.
+    ///
+    /// The stream's bytes always arrive in the order they were written, across any
+    /// number of class changes: there is no need to wait for earlier bytes to be sent
+    /// before changing the class. Over QUIC the class applies at once to all of the
+    /// stream's unsent bytes. Over WebSocket, bytes written after a change to a higher
+    /// class wait behind the stream's bytes still queued in the lower class, and the new
+    /// class takes effect once those have gone (a stream that never stops writing may
+    /// keep sending in the lower class); a change to a lower class takes effect at once.
     pub fn set_class(&self, class: Class) {
         self.send.set_priority(class.priority());
     }
@@ -308,10 +331,155 @@ pub async fn splice(
     a: &mut LinkStream,
     other: &mut (impl AsyncRead + AsyncWrite + Unpin + ?Sized),
 ) -> io::Result<(u64, u64)> {
-    let Some(idle) = a.idle.as_ref().map(|(d, _)| *d) else {
+    let idle = a.idle.as_ref().map(|(d, _)| *d);
+    let activity = a.activity.clone();
+    copy_idle(a, other, idle, activity).await
+}
+
+/// Class changes for [`splice_classed`], in the order asked: each `(at, class)` sends
+/// this side's bytes from the `at`-th on (counted from the splice's start) in `class`.
+/// Shared between whoever asks and the splice.
+#[derive(Debug, Clone, Default)]
+pub struct ClassChanges(Arc<std::sync::Mutex<std::collections::VecDeque<(u64, Class)>>>);
+
+impl ClassChanges {
+    /// Bytes from the `at`-th on in `class`. `at` must not go back; a second change at the
+    /// same byte replaces the first.
+    pub fn push(&self, at: u64, class: Class) {
+        let mut q = self.0.lock_ok();
+        if q.back().is_some_and(|&(last, _)| last >= at) {
+            q.pop_back();
+        }
+        q.push_back((at, class));
+    }
+
+    /// The class due by byte `written` (the last of the changes up to it), if any, and
+    /// the byte of the next change after it.
+    fn due(&self, written: u64) -> (Option<Class>, Option<u64>) {
+        let mut q = self.0.lock_ok();
+        let mut class = None;
+        while let Some(&(at, c)) = q.front() {
+            if at > written {
+                break;
+            }
+            class = Some(c);
+            q.pop_front();
+        }
+        (class, q.front().map(|&(at, _)| at))
+    }
+}
+
+/// [`splice`], with this side's class changed as `changes` say, each at its exact byte:
+/// the bytes before it go in the old class, from it on in the new one (the stream's order
+/// kept either way, [`LinkStream::set_class`]). The other side's class is its own.
+pub async fn splice_classed(
+    a: &mut LinkStream,
+    other: &mut (impl AsyncRead + AsyncWrite + Unpin + ?Sized),
+    changes: ClassChanges,
+) -> io::Result<(u64, u64)> {
+    let idle = a.idle.as_ref().map(|(d, _)| *d);
+    let activity = a.activity.clone();
+    let mut a = Classed {
+        stream: a,
+        changes,
+        written: 0,
+    };
+    copy_idle(&mut a, other, idle, activity).await
+}
+
+/// Bridges an upgraded WebSocket (axum) to `st` (idn-link.md §L.9.3) until either ends:
+/// binary messages carry the bytes both ways; a text message `{"class": ...}`
+/// ([`class_message`]) sends this side's bytes after it in that class (the far side keeps
+/// its own). Any other text message is ignored, the first one logged.
+pub async fn splice_ws(
+    st: &mut LinkStream,
+    ws: axum::extract::ws::WebSocket,
+    service: &str,
+) -> io::Result<(u64, u64)> {
+    let changes = ClassChanges::default();
+    let asked = changes.clone();
+    let service = service.to_owned();
+    let mut said = false;
+    let mut io = crate::transport::axum_bytes_with_text(ws, move |at, text| {
+        match class_message(text) {
+            Some(class) => asked.push(at, class),
+            None if !said => {
+                said = true;
+                idn_open_protocol::log::log(&format!(
+                    "link: stream {service}: a text message not taken (a class change is \
+                     {{\"class\": \"realtime\"|\"normal\"|\"bulk\"}}); others ignored"
+                ));
+            }
+            None => {}
+        }
+    });
+    splice_classed(st, &mut io, changes).await
+}
+
+/// A stream written through [`splice_classed`]: a write stops at the next class change,
+/// which is made before the bytes after it.
+struct Classed<'a> {
+    stream: &'a mut LinkStream,
+    changes: ClassChanges,
+    /// Bytes written so far.
+    written: u64,
+}
+
+impl AsyncRead for Classed<'_> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Classed<'_> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let me = self.get_mut();
+        let (class, next) = me.changes.due(me.written);
+        if let Some(class) = class {
+            me.stream.set_class(class);
+        }
+        let room = next.map_or(buf.len(), |at| {
+            usize::try_from(at - me.written).unwrap_or(usize::MAX)
+        });
+        let r = Pin::new(&mut *me.stream).poll_write(cx, &buf[..buf.len().min(room)]);
+        if let Poll::Ready(Ok(n)) = &r {
+            me.written += *n as u64;
+        }
+        r
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
+/// Copies both ways between `a` (a link stream's bytes) and `other`, ended after `idle`
+/// with no bytes either way ([`splice`]).
+async fn copy_idle<A, B>(
+    a: &mut A,
+    other: &mut B,
+    idle: Option<Duration>,
+    activity: Arc<Activity>,
+) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    let Some(idle) = idle else {
         return tokio::io::copy_bidirectional(a, other).await;
     };
-    let activity = a.activity.clone();
     let mut copy = std::pin::pin!(tokio::io::copy_bidirectional(a, other));
     let mut wake = Box::pin(tokio::time::sleep(idle));
     std::future::poll_fn(|cx| {
@@ -387,6 +555,107 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
         drop(far);
+    }
+
+    #[test]
+    fn class_names_read_back() {
+        for c in [Class::Realtime, Class::Normal, Class::Bulk] {
+            assert_eq!(class_from(class_name(c)), Some(c));
+        }
+        assert_eq!(class_from("fast"), None);
+        assert_eq!(class_from("Realtime"), None);
+        assert_eq!(class_message(r#"{"class": "bulk"}"#), Some(Class::Bulk));
+        assert_eq!(class_message(r#"{"class": "fast"}"#), None);
+        assert_eq!(class_message(r#"{"class": 1}"#), None);
+        assert_eq!(class_message("realtime"), None);
+    }
+
+    #[test]
+    fn class_changes_come_due_at_their_byte() {
+        let c = ClassChanges::default();
+        c.push(0, Class::Bulk);
+        c.push(5, Class::Normal);
+        // A second change at the same byte replaces the first.
+        c.push(5, Class::Realtime);
+        assert_eq!(c.due(0), (Some(Class::Bulk), Some(5)));
+        assert_eq!(c.due(4), (None, Some(5)));
+        assert_eq!(c.due(9), (Some(Class::Realtime), None));
+        assert_eq!(c.due(9), (None, None));
+    }
+
+    /// A sending half that notes each write's length and the class it went in.
+    struct Noted {
+        w: tokio::io::DuplexStream,
+        class: std::sync::Mutex<Class>,
+        log: Arc<std::sync::Mutex<Vec<(usize, Class)>>>,
+    }
+
+    impl AsyncWrite for Noted {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let me = self.get_mut();
+            let r = Pin::new(&mut me.w).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = &r {
+                let class = *me.class.lock_ok();
+                me.log.lock_ok().push((*n, class));
+            }
+            r
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().w).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().w).poll_shutdown(cx)
+        }
+    }
+
+    impl crate::transport::SendHalf for Noted {
+        fn set_priority(&self, priority: i32) {
+            *self.class.lock_ok() = Class::of_priority(priority);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_class_change_falls_on_its_byte() {
+        use tokio::io::AsyncReadExt as _;
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        // The link: what this side sends read at `far`; nothing comes the other way.
+        let (w, mut far) = tokio::io::duplex(64);
+        let (r, none) = tokio::io::duplex(64);
+        drop(none);
+        let send = Noted {
+            w,
+            class: std::sync::Mutex::new(Class::Normal),
+            log: log.clone(),
+        };
+        let mut s = LinkStream::new(Box::new(send), Box::new(r), None, None);
+        let (mut other, mut program) = tokio::io::duplex(64);
+        let changes = ClassChanges::default();
+        changes.push(3, Class::Realtime);
+        program.write_all(b"abcdefgh").await.unwrap();
+        program.shutdown().await.unwrap();
+        let n = tokio::time::timeout(
+            Duration::from_secs(5),
+            splice_classed(&mut s, &mut other, changes),
+        )
+        .await
+        .expect("the splice ended")
+        .unwrap();
+        assert_eq!(n, (0, 8));
+        let mut got = Vec::new();
+        far.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"abcdefgh");
+        let log = log.lock_ok().clone();
+        let sent_in = |class: Class| -> usize {
+            log.iter().filter(|e| e.1 == class).map(|e| e.0).sum()
+        };
+        assert_eq!((sent_in(Class::Normal), sent_in(Class::Realtime)), (3, 5));
+        drop(program);
     }
 }
 

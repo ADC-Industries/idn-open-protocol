@@ -680,7 +680,7 @@ fn site_certificates(authority: &Authority, node: &Node, panel: u16, lan_port: u
 fn node_tokens(authority: &Authority, panel: u16, lan_port: u16, cookie: Option<&str>) {
     // Asked with the administrator's session from before the wrong passwords (a new login
     // from this address is blocked a minute by them): the Site Manager's own token path,
-    // not one signed here (bug run 2026-12: that path was never taken).
+    // not one signed here (that path was never taken).
     let ask = |engine: &str, scope: &str| -> String {
         let (c, _, body) = https(
             panel,

@@ -338,7 +338,7 @@ impl Jitter {
                         self.state = State::Idle;
                         self.next = None;
                         // The newest too: a next talk counting from 0 must not be measured
-                        // against the old count (bug run 2026-12).
+                        // against the old count.
                         self.last = None;
                         self.target = self.start + (self.target - self.start) / 2;
                         return Pop::Silence;

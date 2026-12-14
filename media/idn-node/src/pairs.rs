@@ -40,7 +40,7 @@ struct Outgoing {
     confirmed: Option<bool>,
     /// Which request this is: a second request replaced the first while its thread still
     /// waited, which then took the second's confirmation as its own and linked with no
-    /// code compared (a bug round).
+    /// code compared.
     serial: u64,
 }
 
@@ -98,7 +98,7 @@ pub struct Pairs {
     once: Mutex<HashMap<String, Once>>,
     /// Set when the Node stops: its listener ends and lets go of its port (it never did:
     /// a Node started again in the same process got another port, and peers linking by
-    /// address reached the old one's thread; a bug run).
+    /// address reached the old one's thread).
     stopped: AtomicBool,
 }
 
@@ -156,7 +156,7 @@ impl Pairs {
             .filter(|l| !l.once)
             .fold(Element::new("pairs"), |e, l| e.with_child(l.to_element()));
         // Whole or not at all (written in place, a power cut mid-write lost every link at
-        // the next start; a bug round). Kept under the list's lock: saves in order.
+        // the next start). Kept under the list's lock: saves in order.
         if let Err(x) = idn_common::fsutil::write_atomic(&self.path, e.to_xml().as_bytes()) {
             idn_common::log::log_or_stderr(&format!("idn-node: {}: {x}", self.path.display()));
         }
@@ -199,7 +199,7 @@ impl Pairs {
 
     fn said(&self, ok: bool, text: String) {
         // What another computer sent (a refusal's reason) is in it: no line breaks or other
-        // control characters, at most 200 characters (a bug run: a peer could write
+        // control characters, at most 200 characters (a peer could write
         // its own lines into the log).
         let text: String = text
             .chars()
@@ -282,8 +282,7 @@ impl Pairs {
         for fp in &gone {
             // Linked again as remembered since the look above (`add` between the two
             // locks): its one-time entry is gone, or its list entry no longer one-time;
-            // that link stays (it was dropped from memory until the next start; bug run
-            // 2026-12).
+            // that link stays (it was dropped from memory until the next start).
             if o.remove(fp).is_none() {
                 continue;
             }
@@ -434,7 +433,7 @@ impl Pairs {
         }
         // The request heard before the one place is taken: a connection that sends
         // nothing held it, and every real request was refused for as long as it kept
-        // reconnecting (a bug round).
+        // reconnecting.
         let Ok(hello) = pair::first(&mut s) else {
             return;
         };
@@ -598,11 +597,11 @@ impl Pairs {
         spki: &[u8],
         changed: Changed,
     ) -> io::Result<(String, String)> {
-        // Shown at once, and one ask at a time (a bug run: the panel showed nothing
+        // Shown at once, and one ask at a time (the panel showed nothing
         // while the other computer answered, and a second click started a second ask).
         {
             let mut o = self.outgoing.lock_ok();
-            // One request at a time: not over one asking, waiting or accepted (a bug run:
+            // One request at a time: not over one asking, waiting or accepted (
             // a failed second ask replaced it, and its computer was told
             // "cancelled").
             if o.as_ref()
@@ -660,7 +659,7 @@ impl Pairs {
                     Ok(once) => {
                         let word = me.wait_confirmed(serial, &changed);
                         // Kept only when the other computer was told (it keeps the link
-                        // only then; a bug run: this one kept it anyway).
+                        // only then; this one kept it anyway).
                         let told = asking.done(word == Some(true));
                         match (word, told) {
                             (Some(true), Ok(())) => {

@@ -3,7 +3,7 @@
 use super::*;
 
 /// The name a device rename (0x1001) asks for, if `req` is one with a name: the caller
-/// checks it isn't another device's on the network first (a bug run).
+/// checks it isn't another device's on the network first.
 pub fn rename_device_to(req: &[u8]) -> Option<String> {
     let h = request_header(req)?;
     (h.opcode == op::RENAME_DEVICE && req.len() > 10)
@@ -37,7 +37,7 @@ pub(crate) fn rename_device(dev: &mut Device, h: Header, req: &[u8]) -> Answer {
         None if req.len() != 10 => return refuse,
         _ => {}
     }
-    // No name: back to the one it started with (a bug run: acknowledged, kept).
+    // No name: back to the one it started with (acknowledged, kept).
     dev.identity.name = name
         .clone()
         .unwrap_or_else(|| dev.identity.default_name.clone());
@@ -65,7 +65,7 @@ pub(crate) fn items(
             let ch = usize::from(u16_at(req, at + ch_at)?);
             let p = usize::from(u16_at(req, at + ptr_at)?);
             // No name: back to the default (D6 §6, "reset a channel name": the same body
-            // without the name, so pointer 0, the request's end or an empty string; a bug run:
+            // without the name, so pointer 0, the request's end or an empty string;
             // it once refused the end). A pointer past the request refuses it.
             let name = if p == 0 || p == req.len() {
                 None
@@ -93,7 +93,7 @@ pub(crate) fn tx_rename(dev: &mut Device, h: Header, req: &[u8]) -> Answer {
         };
     };
     // Every output's name stays its own, against the others' names and default names, in
-    // any case (a bug run: two `_netaudio-chan` instances of one name, a receiver on
+    // any case (two `_netaudio-chan` instances of one name, a receiver on
     // the wrong channel).
     let mut names: Vec<String> = dev.tx.iter().map(|c| c.name.clone()).collect();
     for (ch, name) in &v {
@@ -106,7 +106,7 @@ pub(crate) fn tx_rename(dev: &mut Device, h: Header, req: &[u8]) -> Answer {
             i != j
                 && (a.eq_ignore_ascii_case(b)
                     || a.eq_ignore_ascii_case(&format!("TX {}", j + 1))
-                    // and its factory name, announced too ("05": a bug run)
+                    // and its factory name, announced too ("05")
                     || a.eq_ignore_ascii_case(&Device::factory_channel_name(j + 1)))
         })
     });
@@ -156,7 +156,7 @@ mod tests {
     use super::*;
 
     /// A reset as D6 §6 sends it (the body without the name: the pointer at the request's
-    /// end) resets; pointer 0 too; past the end refuses (a bug run).
+    /// end) resets; pointer 0 too; past the end refuses.
     #[test]
     fn a_reset_points_at_the_end() {
         let mut req = vec![0u8; 18];

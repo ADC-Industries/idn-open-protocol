@@ -200,6 +200,21 @@ pub trait SiteStore: Send + Sync {
             "this needs the IDN Node",
         ))
     }
+    /// The Node's report as its trust connection sends it (idn-node.md §N.11.2), for what
+    /// the link carries of it (its services); `None` where no Node runs here.
+    fn node_report(&self) -> Option<idn_open_protocol::xml::Element> {
+        None
+    }
+    /// Takes the site's settings for this machine sent over the link to a Node with no
+    /// trust connection (`idn.node_set`: an `idn_node_set` of settings as attributes,
+    /// idn-node.md §N.11.2), as that connection's are taken; the answer, an
+    /// `idn_node_set_result`. Refused where no Node holds the machine's settings.
+    fn node_set(&self, _m: &idn_open_protocol::xml::Element) -> io::Result<idn_open_protocol::xml::Element> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this needs the IDN Node",
+        ))
+    }
 }
 
 /// Whether slot folder `dir` has link addresses of its own (`link.json` from a token

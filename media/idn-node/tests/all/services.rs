@@ -107,7 +107,7 @@ fn services_switch_off_and_on_and_report_their_state() {
         (Some("running"), Some("2"), Some("30.0 fps"))
     );
     // A newer runner (another log-in) runs them, then stops them for the session now in
-    // front and says so: the first runner's states are shown again (bug run 2026-12).
+    // front and says so: the first runner's states are shown again.
     let newer = Node::connect_to(&endpoint, "idn session").unwrap();
     newer
         .request(

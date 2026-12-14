@@ -141,7 +141,7 @@ type Ready = std::sync::mpsc::Sender<(Arc<NodeCore>, u16, Option<crate::link::ha
 
 /// What every way out of [`serve_with`] after its endpoint is taken undoes: the endpoint
 /// (a socket file left behind), the Node's background work once it started, and the site
-/// clock this process's senders and receivers read (bug run: an early error, an update
+/// clock this process's senders and receivers read (an early error, an update
 /// installed at the start or the panel's port taken skipped all of it).
 struct Ending<'a> {
     place: &'a Place,
@@ -169,7 +169,7 @@ async fn serve_with(
     let place = &cfg.place;
     // Its log and crash reports in its state directory; its own crash reports from before
     // join the programs' for the Site Manager (§N.16). (Process-wide: stderr and the panic
-    // hook; a host program may keep its own, a bug run.)
+    // hook; a host program may keep its own.)
     if cfg.diagnostics {
         idn_open_protocol::diag::init_in("idn-node", &place.state.join("logs"));
     }
@@ -196,7 +196,7 @@ async fn serve_with(
     }
     // How the carrier's last install went, and an update staged for this start handed to
     // the carrier (idn-site-manager.md §SM.9). The machine's service only when it is one
-    // (a bug run: every hosted Node counted as the service).
+    // (every hosted Node counted as the service).
     let service = cfg.service;
     crate::update::at_start(&place.state, service);
     let core = NodeCore::start(&place.state)?;
@@ -220,7 +220,7 @@ async fn serve_with(
             let sites: Arc<dyn crate::link::sites::SiteStore> = core.clone();
             let name = Some(core.settings().name).filter(|n| !n.is_empty());
             let listen = cfg.local_api;
-            // (The core's word on it, the one kept: code review 2026-12.)
+            // (The core's word on it, the one kept.)
             let service = core.runs_as_service();
             match tokio::task::spawn_blocking(move || {
                 crate::link::service::start(&state, sites, name, listen, service)
@@ -255,10 +255,10 @@ async fn serve_with(
         false => None,
     };
     let panel_port = panel.as_ref().map_or(0, |p| p.port());
-    // Without one, no panel link handed out and none reported (bug run).
+    // Without one, no panel link handed out and none reported.
     core.set_panel_running(panel.is_some());
     if let Some(p) = &panel {
-        // A free port asked for (0): the one it got, for the panel's links (a bug run).
+        // A free port asked for (0): the one it got, for the panel's links.
         if core.settings().panel_port == 0 {
             core.set_panel_port(p.port());
         }
@@ -396,7 +396,9 @@ fn node_services(
     while !stop.load(Ordering::Relaxed) {
         // A restore of this machine's Site Manager: its certificate from the restored keys.
         core.take_host_issued(&site_manager_dir);
-        // The machine's rate worked out now, before the commands carry it (a bug run:
+        // And of the one the hosting program runs beside it, when it said which.
+        core.take_own_issued();
+        // The machine's rate worked out now, before the commands carry it (
         // at the start they had 48 kHz, then started again at the real rate).
         core.audio_rate();
         let services: Vec<_> = core
@@ -724,6 +726,36 @@ impl Handle {
     /// The machine's site membership, typed ([`site_status`] of this Node).
     pub fn site_status(&self) -> SiteStatus {
         site_status(&self.core)
+    }
+
+    /// The Site Manager this program runs beside the Node (`idn_site_manager::host`):
+    /// its folder (`dir`) and the address this machine reaches its Discovery Server on
+    /// (`server`, `HOST[:PORT]`), the Site Manager started with this machine as its host
+    /// (its `Config::host`: [`NodeCore::device_spki_hex`] and a name). This machine is then
+    /// that site's own: in it with no code or approval (the certificate the Site Manager
+    /// issues it at its first start), never counted against a restore, and after a
+    /// restore in the restored site at the next start, with the same key. Said at each
+    /// start, after the Site Manager's; `None`: none.
+    pub fn set_own_site_manager(&self, sm: Option<(&std::path::Path, &str)>) {
+        self.core
+            .set_own_site_manager(sm.map(|(d, s)| (d.to_owned(), s.to_owned())));
+    }
+
+    /// Changes this Node's settings as an administrator on this machine does in its panel:
+    /// `settings` is the panel's settings body (`POST settings`, the keys its `GET
+    /// settings` gives), only the keys to change; a key present changes the setting, ""
+    /// clears an optional one. A name, server or passphrase changed starts the membership
+    /// again with it, as `idn-node set` does. Refused with why: a value out of range, or a
+    /// machine its site locked (its settings come from the Site Manager then).
+    pub fn set_settings(&self, settings: &serde_json::Value) -> Result<(), String> {
+        let c = crate::server::change_from_panel(settings, false)?;
+        self.core.set(c).map_err(|e| e.to_string())
+    }
+
+    /// Names this machine (the Node's `name`, what its site and the network see), as
+    /// `idn-node set name=…` does: [`set_settings`](Self::set_settings) with `{"name"}`.
+    pub fn set_name(&self, name: &str) -> Result<(), String> {
+        self.set_settings(&serde_json::json!({ "name": name }))
     }
 
     /// The Node itself (its internal interface: not a stable API).

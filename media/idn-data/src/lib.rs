@@ -91,7 +91,7 @@ impl Feed {
 /// Whether a feed's address may be on this machine (`--local-feeds`). Off by default: a
 /// client of the API (a site token from the network among them) could otherwise have
 /// this service read this machine's own web APIs, which trust local callers, and see the
-/// answer in a preview (bug run 2026-12-02).
+/// answer in a preview.
 pub static LOCAL_FEEDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// How a feed is read: an address (and each redirect) never on this machine, unless
@@ -136,7 +136,7 @@ struct Inner {
     dir: Option<PathBuf>,
     feeds: Mutex<Vec<Running>>,
     /// Held over a save of [`FEEDS_FILE`] or [`ROWS_FILE`], from the list read to the file
-    /// written: two at once could write the older list last (bug run 2026-12). Taken
+    /// written: two at once could write the older list last. Taken
     /// before `feeds`.
     saving: Mutex<()>,
     version: Arc<idn_common::sync::Version>,
@@ -174,7 +174,7 @@ impl Feeds {
             reads: AtomicU64::new(0),
         });
         // (One that can't be read is set aside and said: read as none, the next feed
-        // added or removed wrote the list over with only itself; a bug run.)
+        // added or removed wrote the list over with only itself.)
         let kept: Vec<Value> = match inner
             .dir
             .as_ref()
@@ -367,7 +367,7 @@ fn kept_rows(v: &Value) -> Option<DataMessage> {
 
 /// Writes every feed's last good rows to [`ROWS_FILE`]. Called without the feeds lock:
 /// the rows are taken under it, the file written after it (the feeds' state and changes
-/// didn't wait for the disk; bug run 2026-12).
+/// didn't wait for the disk).
 fn save_rows(inner: &Inner) {
     let Some(d) = &inner.dir else { return };
     // Taken before the feeds: the rows read and written in turn, the newest last.
@@ -439,7 +439,7 @@ fn tick(inner: &Arc<Inner>) {
                 let mut list = inner.feeds.lock_ok();
                 // Unless it was changed or removed while it was read: then the feed of that
                 // name is free to be read again (it stayed `reading` for good, its titles
-                // frozen; a bug round).
+                // frozen).
                 let Some(r) = list.iter_mut().find(|r| r.feed == f) else {
                     if let Some(r) = list.iter_mut().find(|r| r.feed.name == f.name) {
                         r.reading = false;

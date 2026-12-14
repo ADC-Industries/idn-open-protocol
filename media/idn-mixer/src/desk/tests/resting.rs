@@ -87,7 +87,7 @@ fn a_muted_bank_rests_meters_and_comes_back() {
     );
     let muted_level = peak(&with_mute[0]);
     // Its strip's lists and delay line as they are at rest: kept when it wakes afresh
-    // (code review: a new strip made, and the old one freed, on the clock thread).
+    // (a new strip made, and the old one freed, on the clock thread).
     let held = |d: &Desk| (d.strips[5].gains.as_ptr(), d.strips[5].delay.buf.as_ptr());
     let at_rest = held(&d);
     let mut s = d.settings().clone();
@@ -105,7 +105,7 @@ fn a_muted_bank_rests_meters_and_comes_back() {
     );
 }
 
-/// A muted channel that keys another's gate keeps its bank awake (code review): the
+/// A muted channel that keys another's gate keeps its bank awake: the
 /// music still ducks under the muted voice long after the half second a muted bank
 /// waits before it rests.
 #[test]
@@ -332,7 +332,7 @@ fn a_delay_change_has_no_gap_or_jump() {
 
 /// A delay line with its room made ahead (at set-up, or mid-run where a setting asks for
 /// it), or restarted, plays exactly what one grown as it goes plays, sample for sample;
-/// with its room made it makes nothing more (code review).
+/// with its room made it makes nothing more.
 #[test]
 fn a_delay_with_room_made_ahead_plays_the_same() {
     use super::super::Delay;

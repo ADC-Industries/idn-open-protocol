@@ -1,5 +1,5 @@
 //! The napi binding's index.d.ts is written by hand: these tests hold its answer types to
-//! what the engine sends (code review 2026-12). Each interface's fields are
+//! what the engine sends. Each interface's fields are
 //! read from the file and compared with the Rust type's (its JSON schema, or a value with
 //! every optional part filled). A field the engine adds or renames fails here until the
 //! d.ts says so too.

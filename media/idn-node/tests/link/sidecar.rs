@@ -504,7 +504,7 @@ fn a_restored_snapshot_recovers_machines_enrolled_after_it() {
     assert_eq!(rb.name, "batch-b");
     assert!(!rb.revoked);
     // a revoked again by the apply, as the Site Manager's own record says (a offline in
-    // its backoff showed nothing either way; bug run 2026-12).
+    // its backoff showed nothing either way).
     assert!(
         m.iter().any(|m| m.fingerprint == fp_a && m.revoked),
         "a's revocation applied again"

@@ -365,6 +365,9 @@ impl Supervisor {
     /// the link: the Node's own word, as its core has it, not a fact of the process).
     pub fn set_service(&self, on: bool) {
         self.service.store(on, Ordering::Relaxed);
+        // (The media folder is the service's own: the backup follows it.)
+        let state = self.state.clone();
+        std::thread::spawn(move || crate::cloud::set_service(&state, on));
     }
 
     /// Starts the modules from the files in `state` (the Node's state folder), restarted when
@@ -393,6 +396,11 @@ impl Supervisor {
             ended: Arc::new(AtomicBool::new(false)),
         });
         s.reload();
+        // This machine's part of the site's backup to the cloud, as last sent.
+        {
+            let state = s.state.clone();
+            std::thread::spawn(move || crate::cloud::follow(&state));
+        }
         // Updates over the link (idn-site-manager.md §SM.9): the new Node's check-in, and where an update is,
         // in the Node's own updates folder.
         crate::link::update::watch(s.node.clone(), s.state.clone(), s.ended.clone());
@@ -456,10 +464,12 @@ impl Supervisor {
         let s = &loaded.settings;
         // The old set is stopped but stays in place until the new one replaces it: its
         // settings stay in force meanwhile, so a command or webhook during the reload isn't
-        // refused as unknown (bug run 2026-12).
+        // refused as unknown.
         if let Some(old) = self.running.lock_ok().as_ref() {
             old.stop.store(true, Ordering::Relaxed);
         }
+        // The Node's services, for a Site Manager that reaches it on the link alone.
+        crate::link::node_services::start(self.node.clone(), stop.clone());
         // Each module only when on (§N.47: off by default).
         if let Some(h) = s.health.clone().filter(|h| h.enabled) {
             crate::link::health::start(self.node.clone(), h, stop.clone());
@@ -627,6 +637,36 @@ impl Supervisor {
             })
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
+            match r {
+                Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
+                Err(e) => c.answer(false, e.into_bytes()),
+            }
+            return None;
+        }
+        // The site's settings for a machine with no trust connection (its name, the
+        // site's values): taken as that connection's are.
+        if c.kind == idn_open_protocol::node::command::LINK_NODE_SET {
+            let sites = self.node.sites();
+            let text = String::from_utf8_lossy(&c.payload).into_owned();
+            let r = tokio::task::spawn_blocking(move || {
+                let m = idn_open_protocol::xml::parse(&text)
+                    .ok_or_else(|| "not an idn_node_set".to_owned())?;
+                sites.node_set(&m).map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            match r {
+                Ok(reply) => c.answer(true, reply.to_xml().into_bytes()),
+                Err(e) => c.answer(false, e.into_bytes()),
+            }
+            return None;
+        }
+        // This machine's part of the site's backup to the cloud (§SM.8.2).
+        if c.kind == idn_cloud::LINK_CLOUD {
+            let (state, payload) = (self.state.clone(), c.payload.clone());
+            let r = tokio::task::spawn_blocking(move || crate::cloud::handle(&state, &payload))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
             match r {
                 Ok(v) => c.answer(true, serde_json::to_vec(&v).unwrap_or_default()),
                 Err(e) => c.answer(false, e.into_bytes()),
@@ -820,7 +860,7 @@ fn dispatch_to(
                     }
                     // A place in the queue, waited for a while (more than 64 at once come
                     // when a machine reconnects and its held commands arrive: they were
-                    // answered "unknown", their answer kept, the commands lost; bug review
+                    // answered "unknown", their answer kept, the commands lost
                     // 3). No program reading commands, or none taken in time: unknown here.
                     match tokio::time::timeout(Duration::from_secs(30), tx.reserve()).await {
                         Ok(Ok(place)) => place.send(c),

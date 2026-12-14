@@ -469,7 +469,7 @@ fn errors(w: &Worker) -> Vec<String> {
 }
 
 /// A link probe that completes while a route is followed leaves the routing source's
-/// connection alone (bug run 2026-12): moved to the link, it was closed a second later and
+/// connection alone: moved to the link, it was closed a second later and
 /// later routes were never heard.
 #[test]
 fn a_link_probe_never_moves_the_routing_sources_session() {
@@ -509,7 +509,7 @@ fn a_link_probe_never_moves_the_routing_sources_session() {
     assert!(w.link_suspect.contains_key(&target));
 }
 
-/// The control connection gives up on data left unacknowledged (bug run 2026-12): the
+/// The control connection gives up on data left unacknowledged: the
 /// input's own reports kept keepalive from probing a source that vanished.
 #[cfg(target_os = "linux")]
 #[test]
@@ -557,7 +557,7 @@ fn enabled_streams(w: &mut Worker) -> String {
 }
 
 /// A multicast join that fails ends the session with an error, and the next sessions ask
-/// for unicast (bug run 2026-12): the sender sent to the groups only, and the input stayed
+/// for unicast: the sender sent to the groups only, and the input stayed
 /// connected with nothing.
 #[test]
 fn a_failed_multicast_join_ends_the_session_and_the_next_asks_for_unicast() {
@@ -576,7 +576,7 @@ fn a_failed_multicast_join_ends_the_session_and_the_next_asks_for_unicast() {
     assert!(!next.contains("multicast"), "{next}");
 }
 
-/// A rejoin for another quality that fails keeps the groups joined (bug run 2026-12).
+/// A rejoin for another quality that fails keeps the groups joined.
 #[test]
 fn a_failed_rejoin_for_another_quality_keeps_the_groups_joined() {
     let (mut w, _peer) = unjoinable_worker();
@@ -599,7 +599,7 @@ fn a_failed_rejoin_for_another_quality_keeps_the_groups_joined() {
 }
 
 /// With a decoder that reorders pictures (B-frames), each picture finds its own header
-/// (bug run 2026-12): the later access units' headers were thrown away, and with them one
+///: the later access units' headers were thrown away, and with them one
 /// picture in three.
 #[test]
 fn reordered_pictures_find_their_own_headers() {
@@ -653,7 +653,7 @@ fn reordered_pictures_find_their_own_headers() {
     assert_eq!(left, [6], "P6's header waits for its picture");
 }
 
-/// A secure QUIC stream with a wrong media token ends the session (bug run 2026-12): only
+/// A secure QUIC stream with a wrong media token ends the session: only
 /// reported, the session ran on and the reconnect never started.
 #[test]
 fn a_wrong_secure_quic_token_ends_the_session() {
@@ -676,8 +676,8 @@ fn a_wrong_secure_quic_token_ends_the_session() {
     assert_eq!(w.active, 0);
 }
 
-/// Only the session's sender's QUIC connection is watched for going silent (bug run
-/// 2026-12): any host's idle connection ended the session.
+/// Only the session's sender's QUIC connection is watched for going silent:
+/// any host's idle connection ended the session.
 #[test]
 fn only_the_senders_quic_connection_ends_the_session_when_idle() {
     let mut w = worker();
@@ -699,7 +699,7 @@ fn only_the_senders_quic_connection_ends_the_session_when_idle() {
     assert!(w.conns.is_empty());
 }
 
-/// Multicast messages held for a lost one go with their session (bug run 2026-12): they
+/// Multicast messages held for a lost one go with their session: they
 /// were released into the next source's session as its first pictures.
 #[test]
 fn held_multicast_messages_go_with_their_session() {
@@ -731,8 +731,8 @@ fn held_multicast_messages_go_with_their_session() {
     assert_eq!(held(&w), 0, "dropped as the next session starts");
 }
 
-/// A picture of an ended session still decoding on the side isn't handed over (bug run
-/// 2026-12): it set the never-back-in-time mark from the last sender's clock, and the
+/// A picture of an ended session still decoding on the side isn't handed over:
+/// it set the never-back-in-time mark from the last sender's clock, and the
 /// next sender's pictures were dropped for up to 2 s.
 #[test]
 fn a_picture_decoded_for_an_ended_session_is_not_handed_over() {

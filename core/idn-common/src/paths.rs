@@ -56,8 +56,8 @@ pub fn state_dir_or_temp() -> PathBuf {
 /// with no `HOME`): `idn-open-protocol-<uid>`, made for this user alone (mode 0700) and
 /// used only when it is that: a real folder, this user's, closed to others. The temporary
 /// folder is shared: a program's state went straight into `/tmp/<program>`, a name anyone
-/// on the machine could make first and so read or plant keys and password hashes in
-/// (code review 2026-12). When the folder is someone else's (or a link), one more is
+/// on the machine could make first and so read or plant keys and password hashes in.
+/// When the folder is someone else's (or a link), one more is
 /// tried, with this process's id in its name (state then lasts for this run only); if
 /// that isn't ours either, it is still returned and a line on stderr says so.
 #[cfg(unix)]

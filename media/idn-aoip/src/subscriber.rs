@@ -107,7 +107,7 @@ fn group_socket(ip: Ipv4Addr, group: Ipv4Addr, port: u16) -> std::io::Result<Udp
     #[cfg(unix)]
     s.set_reuse_port(true)?;
     // Only this socket's own group: every multicast flow is on the media port, and Linux
-    // otherwise hands a socket every group any socket on the machine joined (a bug run:
+    // otherwise hands a socket every group any socket on the machine joined (
     // two joined flows took each other's packets). Windows filters already.
     #[cfg(target_os = "linux")]
     s.set_multicast_all_v4(false)?;
@@ -153,7 +153,7 @@ impl Subscriber {
         let mut pass_every = Duration::from_secs(2);
         let mut failed: BTreeMap<usize, u16> = BTreeMap::new();
         // What each channel was subscribed to when its failure was kept: a new
-        // subscription starts clean (a bug run).
+        // subscription starts clean.
         let mut failed_for: BTreeMap<usize, (String, String)> = BTreeMap::new();
         let mut seq = 0u16;
         let own_name = |s: &Server| s.device.lock_ok().identity.name.clone();
@@ -203,14 +203,14 @@ impl Subscriber {
                 failed_for.insert(i + 1, now_for);
                 keys.push((i + 1, device, sub.channel.clone()));
             }
-            // Lookups of what nothing is subscribed to now forgotten (a bug run: an old
+            // Lookups of what nothing is subscribed to now forgotten (an old
             // one was used again on a resubscription, the wrong channel after renames).
             resolved.retain(|(d, c), _| keys.iter().any(|(_, kd, kc)| kd == d && kc == c));
             let mut lookups: Vec<(String, String)> = Vec::new();
             for (_, device, channel) in &keys {
                 let key = (device.clone(), channel.clone());
                 // Found and working: kept. Found but its set-up failed (misses set): looked
-                // up again after the wait, as one not found (a bug run: a transmitter
+                // up again after the wait, as one not found (a transmitter
                 // that moved stayed failed until a restart).
                 let fresh = resolved.get(&key).is_some_and(|(at, info, misses)| {
                     (info.is_some() && *misses == 0)
@@ -262,7 +262,7 @@ impl Subscriber {
                 .into_iter()
                 .map(|(rx, device, channel)| {
                     // A set-up refused or not answered (misses set, info kept): asked again
-                    // only after its wait, not every pass (a bug run: every 2 s, 3 s
+                    // only after its wait, not every pass (every 2 s, 3 s
                     // waits holding the other channels).
                     let mut info = resolved
                         .get(&(device.clone(), channel.clone()))
@@ -382,7 +382,7 @@ impl Subscriber {
                 let waiting = count(&|s| s == status::UNRESOLVED || s == status::IN_PROGRESS);
                 let format = count(&|s| s == status::CHANNEL_FORMAT || s == status::BUNDLE_FORMAT);
                 let failed = count(&|s| s == status::FAILED || s == status::NO_FLOWS);
-                // Not held while it logs (a bug run: a stalled log pipe stalled the device).
+                // Not held while it logs (a stalled log pipe stalled the device).
                 drop(d);
                 log(&format!(
                     "{} channel(s) changed status: {receiving} receiving, {waiting} waiting{}{}",
@@ -539,7 +539,7 @@ impl Pass<'_> {
                 let handle: flowctl::Handle = body[..6].try_into().unwrap_or_default();
                 let latency = frames(latency_ns, self.dev.format.rate);
                 let (map, _) = flow_slots(&self.plan.slots, number, slots.len());
-                // Only the transmitter's packets (a bug run).
+                // Only the transmitter's packets.
                 let mut run = RxRun::new(sock, map, usize::from(bits / 8), latency, false);
                 run.source = Some(flowctl.ip());
                 self.sub.engine.rx.lock_ok().insert(number, run);
@@ -570,7 +570,7 @@ impl Pass<'_> {
                     self.failed.insert(*rx, code);
                 }
                 // The failed set-up's own channels wait to be tried again, not the
-                // device's others (a bug run: those in a working flow lost their info,
+                // device's others (those in a working flow lost their info,
                 // and the flow was stopped).
                 self.hold(&rxs);
             }
@@ -582,7 +582,7 @@ impl Pass<'_> {
     fn join(&mut self, number: u16, device: &str, bundle: u16) {
         let ip = self.sub.ip;
         let rate = self.dev.format.rate;
-        // A join that can't be made: its channels wait before the next try (a bug run:
+        // A join that can't be made: its channels wait before the next try (
         // 600 ms and a log line every pass).
         let rxs = rxs_in(&self.plan.slots, number);
         let Some((b, transmitter)) = mdns::resolve(
@@ -599,7 +599,7 @@ impl Pass<'_> {
             return;
         };
         // The flow at another rate (its own TXT says, where the channel's didn't): not
-        // joined, "formats don't match" (a bug run).
+        // joined, "formats don't match".
         if b.rate.is_some_and(|r| r != rate) {
             for rx in &rxs {
                 self.failed.insert(*rx, receiver::FORMAT_MULTICAST);
@@ -615,10 +615,10 @@ impl Pass<'_> {
             self.hold(&rxs);
             return;
         };
-        // What it plays at, as a set-up flow's (a bug run: the transmitter's shown).
+        // What it plays at, as a set-up flow's (the transmitter's shown).
         let latency_ns = flowctl::flow_latency_ns(b.latency_ns, self.dev.active_latency_ns);
         let latency = frames(latency_ns, rate);
-        // Sized as the flow's own TXT says (a bug run: the channel's `nchan` is min(8,
+        // Sized as the flow's own TXT says (the channel's `nchan` is min(8,
         // its device's channels), a 2-channel flow of a 64-channel device was read as 8
         // channels, garbled); a position past it fails.
         let (map, past) = flow_slots(&self.plan.slots, number, b.nchan);
@@ -630,10 +630,10 @@ impl Pass<'_> {
         for rx in &past {
             self.failed.insert(*rx, receiver::BUNDLE_POSITION);
         }
-        // Looked up again after the wait (its TXT may be stale; a bug run: failed for
+        // Looked up again after the wait (its TXT may be stale; failed for
         // good).
         self.hold(&past);
-        // Only the transmitter's packets, as a unicast flow's (a bug run): any host
+        // Only the transmitter's packets, as a unicast flow's: any host
         // sending to the group and port was played.
         let mut run = RxRun::new(sock, map, usize::from(b.bits / 8), latency, true);
         run.source = Some(transmitter);

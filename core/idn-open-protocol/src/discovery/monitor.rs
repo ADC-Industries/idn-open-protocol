@@ -394,7 +394,7 @@ fn watch(
                     } else if name == format!("{tag}s") {
                         // The full list: add newcomers (and subscribe), drop the missing.
                         // (A set: the list's every id was looked for in a list, O(n²) at
-                        // 65 536; bug run 2026-11-25.)
+                        // 65 536.)
                         let mut seen = std::collections::HashSet::new();
                         for item in e.children_named(tag) {
                             let id = item.child_text(&id_tag).to_owned();
@@ -452,7 +452,7 @@ fn watch(
                                     let mut any = false;
                                     for p in dev.children_named("property") {
                                         // (At most 64 names a device, values of 256 bytes:
-                                        // a peer's grew it without end; bug run 2026-11-25.)
+                                        // a peer's grew it without end.)
                                         if let (Some(n), Some(v)) =
                                             (p.attr("name"), p.attr("value"))
                                             && n.len() <= 64

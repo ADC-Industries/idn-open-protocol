@@ -126,8 +126,8 @@ impl AsioDevice {
             max: p.frames.1,
         };
         // Every count from all its channels down to one (a stream opens its first N: the
-        // desk taking 8 of a 64-channel card converted all 64 each buffer; bug run
-        // 2026-11-25), all of them first.
+        // desk taking 8 of a 64-channel card converted all 64 each buffer),
+        // all of them first.
         let most = ch.min(ChannelCount::MAX as usize) as ChannelCount;
         Ok(p.rates
             .iter()

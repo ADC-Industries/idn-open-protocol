@@ -139,7 +139,7 @@ impl Client {
             }
             // Closed by `close`: finish the stream and wait for the receiver to have it all
             // (`close` bounds the whole wait; a 2 s wait per stream could cut a large
-            // last frame on a loaded machine; bug run 2026-12-02).
+            // last frame on a loaded machine).
             let _ = send.finish();
             let _ = send.stopped().await;
         });
@@ -153,7 +153,7 @@ impl Client {
     }
 
     /// As [`send_message`](Self::send_message), the frame's own buffer handed to quinn:
-    /// no copy of a whole video frame to put its length in front (bug run 2026-12).
+    /// no copy of a whole video frame to put its length in front.
     pub(crate) fn send_message_owned(&mut self, stream: u64, frame_bytes: Vec<u8>) {
         self.queue(stream, Bytes::from(frame_bytes));
     }

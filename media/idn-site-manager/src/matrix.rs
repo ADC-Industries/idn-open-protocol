@@ -30,7 +30,7 @@ const MAX_POOL_INPUT: i64 = 4096;
 pub(crate) const NET: &str = " (network audio)";
 
 /// A device subscription's status (§3.7 of the device's spec): its state and the words for
-/// it. Another sample rate has its own (a bug run).
+/// it. Another sample rate has its own.
 pub(crate) fn net_status(status: &Value) -> (&'static str, &'static str) {
     let n = match status {
         Value::Number(n) => n.as_u64().unwrap_or(0),
@@ -129,7 +129,7 @@ fn from_parts(audio: Value, net: &Value) -> Value {
     let read_only = !read_only_on.is_empty();
     // Each device once, though every machine running a device reads the whole network; the
     // reading that names it "this" (its own) wins, so an IDN device stays out of the rows
-    // whoever read it (a bug run).
+    // whoever read it.
     let mut by_name: BTreeMap<String, Value> = BTreeMap::new();
     let mut read_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut ours: BTreeSet<String> = BTreeSet::new();
@@ -178,7 +178,7 @@ fn from_parts(audio: Value, net: &Value) -> Value {
         tx_names.insert(s(d, "name").into(), labels.clone());
         if !labels.is_empty() {
             // `device` asks by the mDNS instance; a subscription names the device by its
-            // name (a bug run).
+            // name.
             let name = format!("{}{NET}", s(d, "name"));
             txs.push(json!({
                 "id": name, "name": name, "kind": "network", "channels": labels.len(),
@@ -229,7 +229,7 @@ fn from_parts(audio: Value, net: &Value) -> Value {
             continue;
         };
         // A pool input is drawn as its device's only while the device's own list still has
-        // it subscribed there (a bug run).
+        // it subscribed there.
         let ins: Vec<Value> = arr(&p["ins"])
             .iter()
             .filter(|i| {

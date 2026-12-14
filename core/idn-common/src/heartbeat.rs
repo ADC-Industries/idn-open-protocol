@@ -70,7 +70,7 @@ const RECOVERED: Duration = Duration::from_secs(10);
 /// report). `what` names it in the log ("the desk's clock"). The panic itself has been
 /// reported by then (the panic hook's crash report).
 pub fn keep_running(what: &str, stop: &AtomicBool, beat: &Heartbeat, mut clock: impl FnMut()) {
-    // The shared doubling (consistency round 2026-12-02).
+    // The shared doubling.
     let mut backoff = crate::backoff::Backoff::new(FIRST_WAIT, LONGEST_WAIT);
     loop {
         let started = Instant::now();

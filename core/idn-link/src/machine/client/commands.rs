@@ -123,7 +123,7 @@ impl LinkClient {
     pub(super) async fn command(&self, it: Item) -> (u8, Vec<u8>) {
         // Remote support (mouse and keys, the screen, chat) isn't claimed on disk: a
         // session's many inputs pushed the plant's commands out of the claims kept, and a
-        // held plant command sent again would then run twice (deep bug run 2026-11-09).
+        // held plant command sent again would then run twice.
         // Sent again, an input is at worst repeated.
         // (A direct link's offer alike: a path asked again is a new one.)
         if it.kind.starts_with("remote.") || it.kind == crate::punch::DIRECT_OFFER {
@@ -133,8 +133,7 @@ impl LinkClient {
         // Running here now: wait for that run's answer. Not running: marked so in the same
         // lock take as the look. (In two takes, with the claim on disk between them, the
         // same command arriving twice at once, as after a reconnect, passed the look
-        // twice, and the second was answered "may have run" while the first ran: code review
-        // 2026-12.)
+        // twice, and the second was answered "may have run" while the first ran.)
         let waiting = {
             let mut r = self.0.down.running.lock_ok();
             match r.entry(id) {
@@ -156,7 +155,7 @@ impl LinkClient {
         }
         let mark = RunningMark(self, id);
         // Claimed and answered on disk off the runtime's threads: each is a commit, and a
-        // slow disk held up the pings and the serving (code review 2026-12).
+        // slow disk held up the pings and the serving.
         let me = self.clone();
         let claim = tokio::task::spawn_blocking(move || me.0.outbox.claim(&id))
             .await
@@ -173,7 +172,7 @@ impl LinkClient {
                 let a = match self.run_command(it).await {
                     Ok(a) => a,
                     // Never handed to the program (its queue full): nothing ran, so the
-                    // claim goes and the same command sent again runs (bug run 2026-12:
+                    // claim goes and the same command sent again runs (
                     // kept, a passing full queue was its answer for good).
                     Err(a) => {
                         let me = self.clone();

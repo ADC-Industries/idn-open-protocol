@@ -91,7 +91,7 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
     );
     let (mut ws, _) = tungstenite::connect(&ws_url).expect("it upgrades");
     // Reads that end now and then, so the deadline below is looked at: with none, a
-    // channel that sent no state hung the test instead of failing it (bug run 2026-12).
+    // channel that sent no state hung the test instead of failing it.
     if let tungstenite::stream::MaybeTlsStream::Plain(s) = ws.get_ref() {
         s.set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
@@ -284,7 +284,7 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
         .expect("the host takes the commands");
     assert!(none.is_none(), "no command came");
     // Two callers at once: each waits its own wait, the other's turn included (the second
-    // waited the first's whole wait, then its own; bug run 2026-12).
+    // waited the first's whole wait, then its own).
     let at = std::time::Instant::now();
     let (a, b) = rt.block_on(async {
         tokio::join!(
@@ -312,6 +312,13 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
     });
     assert!(started, "the link starts again after a stop: {why}");
     assert!(!link.send_message("example.again", b"{}".to_vec()).unwrap().is_empty());
+    // The host names its Node, and changes its settings, as the panel does.
+    again.set_name("Hosted Desk").expect("named");
+    assert_eq!(again.core().settings().name, "Hosted Desk");
+    again
+        .set_settings(&serde_json::json!({ "name": "Hosted Desk 2" }))
+        .expect("set");
+    assert_eq!(again.core().settings().name, "Hosted Desk 2");
     // Nothing of a stopped Node stays in memory: its core and its link client are freed
     // some moments after the stop (parts of it held each other for the life of the
     // process, a leak in a program that stops and starts its Node).

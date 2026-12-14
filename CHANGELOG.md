@@ -35,6 +35,119 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.29-Beta64] — 2026-12-14 (pre-release)
+
+Crates 0.4.29. Built on v0.4.28-Beta63: the media library gets sets (ordered, nested
+lists of items with rights), copies found and merged (a merged id answers as the kept
+item for ever), every file kind with attachments, programs' own data and font names,
+revisions with a "changed elsewhere" answer, and a write switch for indexed folders. The
+library's index is now a snapshot plus a journal of changes. Backup to the cloud through
+rclone (shipped beside the programs): the site's backups, each machine's media library
+and its recordings, nightly, to a folder, S3, Google Drive or any rclone remote. Also
+in this release: rotated screens on the Android library, stream classes on the Node's
+local API, and the hosted Node's name, settings and own-machine Site Manager.
+
+### Added
+
+- Media library: sets. Named, ordered lists of items in a tree (`sets`, `set_make`,
+  `set_change`, `set_items`, `set_delete`); an item may be in any number, and no file is
+  copied. A top-level set's rights (`see`, `edit`) hold for the sets under it; a set
+  may belong to one program (`holder`). Changes on the feed as `set_changed`, only to
+  callers who may see the set.
+- Media library: copies and merging. `duplicates` lists items with the same SHA-256;
+  `merge {keep, drop}` keeps one, and each dropped id answers as the kept item for ever
+  (its sets, marks, tags, data and attachments move over). A merged copy restored from
+  the trash comes back as a new item or unmerged (`restore {id, as}`).
+- Media library: every file kind in the library's own folder (`kind`: video, picture,
+  sound, font, subtitle, document, package, other; `kinds` filters on the catalog and
+  the feed), items attached to others (`attach`, `detach`), programs' own data on items
+  (`item_data`, up to 8 KB per program), font names read from font files (`fonts`).
+- Media library: revisions. Items and sets carry `rev`; a change sent with an older
+  `rev` is refused as `changed_elsewhere` with the current state, unless sent with
+  `overwrite`.
+- Media library: switches per indexed folder (`roots {share, write, all_files}`). With
+  `write` on, moves, deletes, merges, restores and uploads work there as in the
+  library's own folder; with `all_files` on, every file there is an item.
+- Cloud backup through rclone (new crate `idn-cloud`; rclone v1.76.1 ships beside the
+  programs and only that exact file runs). Set up once on the Site Manager
+  (`cloud_backup`, `cloud_backup_now`, Google Drive sign-in with `cloud_drive_start` and
+  `cloud_drive_finish`): a folder on site, S3, Google Drive or any rclone remote. Each
+  night, inside the hours set, the Site Manager copies its scheduled site backups and
+  each machine copies its media library and recordings. Copies are plain files; replaced
+  and removed files are kept in dated folders for `keep_days`. Sign-ins are sealed with
+  a key file on the machine.
+- Android library: a screen turned on its side. The site's rotation (90, 180, 270) is
+  given to the hardware decoder, which draws the picture turned; `place` gives the
+  turned picture's rectangle, and `show` carries the turn for what the app draws itself
+  (the logo, slides, the test pattern). A new turn takes effect at the feed's next
+  keyframe.
+- Link streams: a class (priority) for streams opened through the Node's local API,
+  `GET /streams/{service}?class=realtime|normal|bulk`, as on the Site Manager's route.
+  On either route a text message `{"class": "realtime"|"normal"|"bulk"}` changes the
+  class of the bytes sent after it; the stream's bytes keep their order.
+  `LinkStream::set_class` documents the same.
+- Node host API: `Handle::set_name(name)` and `Handle::set_settings(json)` change the
+  hosted Node's own name and settings, as an administrator does in its panel.
+- Node host API: `Handle::set_own_site_manager(Some((dir, server)))` tells a hosted Node
+  which Site Manager the same program runs beside it. With the Site Manager's
+  `Config::host` naming this machine, the Node is in that site with no join code or
+  approval, never counts against a restore, and after a restore it is in the restored
+  site at the next start, with the same key.
+
+### Changed
+
+- Media library: the index is kept as a snapshot plus a journal of changes
+  (`.library/index.journal`), so a change writes a line, not the whole index. A torn last
+  line after a crash is ignored.
+- Media library: hidden, system, temp and lock files are never taken as items (also in
+  folders indexed in place).
+- Site Manager: `Config::host` (this machine) also gets its certificate at a start where
+  the site never had that machine, not only after a restore (`host-issued*.der` in the
+  folder, for its Node; left out of backups). A machine that left the site or was
+  revoked is not given one again.
+- Source comments no longer carry dated working notes. No change in behaviour.
+
+### Fixed
+
+- Site Manager: a Node's settings, its name among them, reach a machine connected on the
+  link alone (the `Node` command answered "that machine isn't online, or doesn't run an
+  IDN Node"). They go on the trust connection, else on the link (`idn.node_set`). The
+  typed device list (`device_health()`) gives such a machine's build, when it was last
+  seen and its services (the Node now sends them on the link as `node/services`), and
+  its name as soon as it changes (`node/name`), not only after its next restart. The
+  `Node` command takes `audio_rate` and refuses a key that is no setting of it; before,
+  such a key was dropped and the answer said done.
+- Hosted Node: `set_own_site_manager` takes the address it is given at every start, so
+  a Site Manager on another port this time is reached there (the Node kept the old
+  address and never reconnected).
+- Link video on per-frame streams: two frames that finished at the same moment could be
+  shown in the wrong order (an older picture after a newer one).
+- Node panel: a clock domain or priority over 255 is refused with the reason (it was
+  dropped without a word).
+- Media library: a file that goes away and comes back (moved out by hand and back, a
+  sync tool, an editor that saves by renaming) keeps its item id. An item whose file a
+  look finds gone is kept aside for 24 hours (`Index::set_gone_kept_s`); a file that
+  appears meanwhile with its size and time, or later with its SHA-256, is that item
+  again. Before, any look while the file was away (a `catalog()` call, `rescan()`, the
+  background rescan) gave it a new id.
+- Media library: an upload cut part way goes on from the bytes the library already holds
+  instead of starting again. `Library::upload` pushes again after a short wait (5 times
+  by default, `set_upload_retries`), and an upload of the same file, folder and size from
+  the same machine within 15 minutes takes up the one that was cut. A refused upload
+  (no room, a file that isn't the one offered) is not retried.
+- Android library: the 64-bit native libraries are aligned for 16 KB memory pages
+  (Android 15 devices; Google Play's rule from `targetSdk` 35); the build checks it. The
+  AAR's and the demo app's manifests mark Wi-Fi as optional, so devices on Ethernet
+  alone aren't filtered out. `docs/ANDROID.md` gives the release asset's name, the events' fields, `state()`,
+  the rest of the API, what happens when the Surface goes, and what isn't there yet
+  (the site's name, listing sources).
+- Site Manager: a restore (`Handle::stage_restore`, `POST /api/v1/restore`) is no longer
+  refused when the only members are this machine's own. Services the host joined with
+  `Handle::join_own_site` don't count, nor does the machine named by `Config::host`. The
+  check used to read only `IDN_SITE_HOST_SPKI` and ignored `Config::host`. Both are
+  noted in the Site Manager's folder (`this-machine.txt`, `own-services.txt`); these
+  files are left out of backups.
+
 ## [v0.4.28-Beta63] — 2026-12-14 (pre-release)
 
 Crates 0.4.28. Built on v0.4.27-Beta62: the Site Manager and the Node stop and start

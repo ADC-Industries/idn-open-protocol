@@ -71,7 +71,7 @@ fn listing_document() {
 }
 
 /// A host that sends its listing a byte now and then is given up on once the timeout is
-/// spent in all, not only between bytes (bug run 2026-12).
+/// spent in all, not only between bytes.
 #[test]
 fn a_dripping_listing_is_given_up_on() {
     use std::io::Write as _;

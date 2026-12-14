@@ -504,7 +504,7 @@ impl PerSecond {
 /// The target a command names: `channel`, `user`, `all` or `call`.
 fn target(v: &Value) -> Option<Target> {
     if let Some(c) = v["channel"].as_u64() {
-        // Past 32 bits no channel, not another one cut down (bug run 2026-12).
+        // Past 32 bits no channel, not another one cut down.
         return u32::try_from(c).ok().map(Target::Channel);
     }
     if let Some(u) = v["user"].as_str() {
@@ -540,7 +540,7 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             let password = v["password"].as_str().map(str::to_owned);
             // A password: counted like a login, per client address and per channel
             // (§V.3), checked off the runtime, a few at once. Only a wrong
-            // password stays counted: a full or missing channel isn't a guess (a bug run).
+            // password stays counted: a full or missing channel isn't a guess.
             if password.is_some() {
                 use idn_web::LoginRefused;
                 let mut other: Option<String> = None;

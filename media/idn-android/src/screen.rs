@@ -28,6 +28,9 @@ pub enum AppEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         slideshow: Option<PathBuf>,
         slide_s: u32,
+        /// The screen's turn (clockwise: 0, 90, 180, 270): the app turns what it draws
+        /// in the picture's place (the logo, the slides, the test pattern) by it.
+        rotation: u16,
         /// Why (the feed lost, the reconnect cap reached …).
         reason: String,
     },
@@ -35,9 +38,11 @@ pub enum AppEvent {
     Identify { lines: Vec<String>, seconds: f64 },
     /// Where the picture goes on the screen, in the screen's pixels: `clip` is the part of
     /// the screen it shows on (left, top, width, height), `picture` the place the whole
-    /// picture would take (the same, or larger for a wall's tile or overscan), `rotation`
-    /// its turn in degrees. The app lays its SurfaceView out at `picture`, clipped to
-    /// `clip`. `None` of it: a tile the picture doesn't reach (`clip` empty).
+    /// picture would take, turned (the same, or larger for a wall's tile or overscan),
+    /// `rotation` the turn the decoder gives it, in degrees clockwise (already on the
+    /// Surface: the view itself is never turned). The app lays its SurfaceView out at
+    /// `picture`, clipped to `clip`. `None` of it: a tile the picture doesn't reach
+    /// (`clip` empty).
     Place {
         clip: [f32; 4],
         picture: [f32; 4],
@@ -65,8 +70,9 @@ pub struct Screen {
     track: Track,
     attempts: u64,
     test_pattern: bool,
-    /// The feed's picture size, once known (for [`AppEvent::Place`]).
-    picture: Option<(u32, u32)>,
+    /// The feed's picture size as received, once known, and the turn the decoder shows
+    /// it with (for [`AppEvent::Place`]).
+    picture: Option<((u32, u32), u16)>,
     surface: (u32, u32),
     /// The folders the fallback's files are looked for in: the media cache, then the
     /// state folder.
@@ -121,6 +127,15 @@ impl Screen {
             .wall
             .as_ref()
             .map(|w| view::sync_group(w, &self.feed))
+    }
+
+    /// The turn the settings ask for, clockwise: 0, 90, 180 or 270 (anything else: 0, as
+    /// [`view::place`] takes it).
+    pub fn rotation(&self) -> u16 {
+        match self.settings.view.rotation {
+            r @ (90 | 180 | 270) => r,
+            _ => 0,
+        }
     }
 
     /// Whether the feed is still to be reached: set, and the cap not reached.
@@ -183,9 +198,10 @@ impl Screen {
         self.update(Instant::now());
     }
 
-    /// A picture of the feed is on the screen (`size` its picture's): it plays.
-    pub fn picture(&mut self, size: (u32, u32)) {
-        let resized = self.hold(size);
+    /// A picture of the feed is on the screen (`size` its picture's as received, `turn`
+    /// the decoder's): it plays.
+    pub fn picture(&mut self, size: (u32, u32), turn: u16) {
+        let resized = self.hold(size, turn);
         let back = self.track.out_since.is_some() || !self.track.played;
         if back {
             self.track.back();
@@ -197,18 +213,19 @@ impl Screen {
 
     /// A picture is on the screen that isn't the feed's (the feed before it, still shown
     /// while the new one connects): held, but the new feed hasn't played.
-    pub fn held_picture(&mut self, size: (u32, u32)) {
-        if self.hold(size) {
+    pub fn held_picture(&mut self, size: (u32, u32), turn: u16) {
+        if self.hold(size, turn) {
             self.update(Instant::now());
         }
     }
 
-    /// A picture of `size` on the screen: laid out again when its size is new (true).
-    fn hold(&mut self, size: (u32, u32)) -> bool {
-        if self.picture == Some(size) {
+    /// A picture of `size` turned `turn` on the screen: laid out again when either is new
+    /// (true).
+    fn hold(&mut self, size: (u32, u32), turn: u16) -> bool {
+        if self.picture == Some((size, turn)) {
             return false;
         }
-        self.picture = Some(size);
+        self.picture = Some((size, turn));
         self.place();
         true
     }
@@ -286,7 +303,7 @@ impl Screen {
             decide(&self.settings.fallback, &seen)
         };
         // (Run at every turn with a feed: a string made only when the reason or what
-        // shows changes; bug run 2026-12.)
+        // shows changes.)
         let reason = match state {
             State::Idle | State::Playing => "",
             State::Fallback if self.track.gave_up => GAVE_UP,
@@ -325,6 +342,7 @@ impl Screen {
                 .then(|| self.find(&f.slideshow))
                 .flatten(),
             slide_s: f.slide_s,
+            rotation: self.rotation(),
             reason: reason.to_owned(),
         };
         if self.last_show.as_ref() != Some(&ev) {
@@ -383,11 +401,17 @@ impl Screen {
             .find(|p| p.exists())
     }
 
+    /// The picture laid out with the turn it has on the Surface: a new turn asked for
+    /// moves it once the decoder shows it (at the feed's next keyframe), not before.
     fn place(&mut self) {
-        let Some(picture) = self.picture else {
+        let Some((picture, turn)) = self.picture else {
             return;
         };
-        let ev = place_event(self.surface, picture, &self.settings.view);
+        let view = View {
+            rotation: turn,
+            ..self.settings.view.clone()
+        };
+        let ev = place_event(self.surface, picture, &view);
         if self.last_place.as_ref() != Some(&ev) {
             self.last_place = Some(ev.clone());
             self.events.push(ev);
@@ -440,7 +464,7 @@ mod tests {
         assert_eq!(shows(&mut s), [Showing::Black]);
         s.set_feed("BOOTH (Program)");
         assert_eq!(s.status().state, State::Connecting);
-        s.picture((1920, 1080));
+        s.picture((1920, 1080), 0);
         assert_eq!(s.status().state, State::Playing);
         let ev = s.take_events();
         assert!(ev.contains(&AppEvent::Place {
@@ -458,7 +482,7 @@ mod tests {
         assert_eq!(s.status().state, State::Fallback);
         assert_eq!(shows(&mut s), [Showing::Logo]);
         // Back: the feed again.
-        s.picture((1920, 1080));
+        s.picture((1920, 1080), 0);
         assert_eq!(shows(&mut s), [Showing::Feed]);
     }
 
@@ -485,7 +509,7 @@ mod tests {
         let mut s = Screen::new((1920, 1080), vec![]);
         let t0 = Instant::now();
         s.set_feed_at("BOOTH (Program)", t0);
-        s.picture((1920, 1080));
+        s.picture((1920, 1080), 0);
         assert_eq!(s.status().state, State::Playing);
         let lost = t0 + Duration::from_secs(60);
         s.lost_at("gone", lost);
@@ -502,7 +526,7 @@ mod tests {
     fn the_test_pattern_goes_and_what_was_shown_comes_back() {
         let mut s = Screen::new((1920, 1080), vec![]);
         s.set_feed("BOOTH (Program)");
-        s.picture((1920, 1080));
+        s.picture((1920, 1080), 0);
         s.take_events();
         s.test_pattern(true);
         assert_eq!(shows(&mut s), [Showing::TestPattern]);
@@ -548,6 +572,93 @@ mod tests {
         assert_eq!(s.logo(&f), Some(real));
         assert_eq!(s.find(&d.join("../x").to_string_lossy()), None);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_turned_picture_is_laid_out_with_its_sides_swapped() {
+        let turned = |r| View {
+            rotation: r,
+            ..Default::default()
+        };
+        // A landscape picture a quarter turn on a portrait screen: it fills it.
+        for r in [90, 270] {
+            assert_eq!(
+                place_event((1080, 1920), (1920, 1080), &turned(r)),
+                AppEvent::Place {
+                    clip: [0.0, 0.0, 1080.0, 1920.0],
+                    picture: [0.0, 0.0, 1080.0, 1920.0],
+                    rotation: r
+                }
+            );
+        }
+        // On a landscape screen: upright, fitted, bars left and right.
+        assert_eq!(
+            place_event((1920, 1080), (1920, 1080), &turned(90)),
+            AppEvent::Place {
+                clip: [656.25, 0.0, 607.5, 1080.0],
+                picture: [656.25, 0.0, 607.5, 1080.0],
+                rotation: 90
+            }
+        );
+        // Upside down: the same place.
+        assert_eq!(
+            place_event((1920, 1080), (1920, 1080), &turned(180)),
+            AppEvent::Place {
+                clip: [0.0, 0.0, 1920.0, 1080.0],
+                picture: [0.0, 0.0, 1920.0, 1080.0],
+                rotation: 180
+            }
+        );
+        // A wall's tile, turned: the whole turned picture over two portrait screens
+        // side by side, this one the right half.
+        let v: View = serde_json::from_value(serde_json::json!({
+            "rotation": 90,
+            "wall": {"rows": 1, "cols": 2, "row": 0, "col": 1}
+        }))
+        .unwrap();
+        let AppEvent::Place { clip, picture, .. } = place_event((1080, 1920), (1920, 2160), &v)
+        else {
+            panic!()
+        };
+        assert_eq!(clip, [0.0, 0.0, 1080.0, 1920.0]);
+        assert_eq!(picture, [-1080.0, 0.0, 2160.0, 1920.0]);
+    }
+
+    #[test]
+    fn a_new_turn_moves_the_picture_once_the_decoder_shows_it() {
+        let mut s = Screen::new((1080, 1920), vec![]);
+        s.set_feed("BOOTH (Program)");
+        s.picture((1920, 1080), 0);
+        s.take_events();
+        let mut st = Settings::default();
+        st.view.rotation = 90;
+        s.set_settings(st);
+        assert_eq!(s.rotation(), 90);
+        // The app's own pictures turn at once; the feed's stays where it is…
+        let ev = s.take_events();
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, AppEvent::Show { rotation: 90, .. })),
+            "{ev:?}"
+        );
+        assert!(!ev.iter().any(|e| matches!(e, AppEvent::Place { .. })));
+        s.picture((1920, 1080), 0);
+        assert!(s.take_events().is_empty());
+        // …until the decoder turns it.
+        s.picture((1920, 1080), 90);
+        assert_eq!(
+            s.take_events(),
+            [AppEvent::Place {
+                clip: [0.0, 0.0, 1080.0, 1920.0],
+                picture: [0.0, 0.0, 1080.0, 1920.0],
+                rotation: 90
+            }]
+        );
+        // A turn the API never allows counts as none.
+        let mut st = Settings::default();
+        st.view.rotation = 45;
+        s.set_settings(st);
+        assert_eq!(s.rotation(), 0);
     }
 
     #[test]

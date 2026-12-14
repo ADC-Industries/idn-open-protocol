@@ -210,7 +210,7 @@ impl Switcher {
                 Ok(t) => *slot.link.thread.lock_ok() = Some(t),
                 Err(e) => {
                     // Its slideshow and virtual shot go with it (they were left behind for
-                    // an input never added; bug run 2026-12).
+                    // an input never added).
                     sh.media.slides.lock_ok().remove(&id);
                     sh.cams.views.lock_ok().remove(&id);
                     return Err(e);
@@ -626,8 +626,8 @@ impl Switcher {
     /// an error, and the filters stay as they were.
     pub fn set_filters(&self, id: u32, mut items: Vec<crate::filter::Item>) -> Result<(), String> {
         let slot = self.slot(id)?;
-        // A LUT file only from the folders titles' data files may be in (bug run
-        // 2026-12-02: any path was read, a device or a network share among them); a name
+        // A LUT file only from the folders titles' data files may be in (
+        // any path was read, a device or a network share among them); a name
         // without a folder of its own is looked for in each.
         let dirs = &self.shared.cfg.data_access.dirs;
         for it in &mut items {

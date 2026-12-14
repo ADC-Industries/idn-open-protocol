@@ -147,7 +147,7 @@ impl Console {
         }
         self.edit(true, |cur| {
             // The fade set in this change's turn: set before it, another recall's change
-            // could take it (bug run 2026-12).
+            // could take it.
             if let Some(f) = scope.fade_s {
                 self.shared.desk.lock_ok().next_fade(f);
             }

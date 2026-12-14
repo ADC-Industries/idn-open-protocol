@@ -94,7 +94,7 @@ fn an_old_source_by_time_plays_adapting() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
 fn a_small_target_by_time_settles() {
-    // (A lane playing in real time: one such test at a time; bug run 2026-12.)
+    // (A lane playing in real time: one such test at a time.)
     let _turn = REAL_TIME.lock_ok();
     // Lab item 129: by site time at a 10 ms target, 2 ms blocks up to 1 ms late, a
     // device taking 128 frames: about 100 underruns a second before. Now a few at
@@ -388,7 +388,7 @@ fn trusted_passing_through_starts_at_once_and_is_still_proven() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
 fn a_lower_latency_by_time_is_cut_at_once() {
-    // (A lane playing in real time: one such test at a time; bug run 2026-12.)
+    // (A lane playing in real time: one such test at a time.)
     let _turn = REAL_TIME.lock_ok();
     let mixer = Mixer::new(48000, 2, "test");
     let lane = mixer.lane(&LaneConfig {
@@ -470,7 +470,7 @@ fn a_lower_latency_by_time_is_cut_at_once() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
 fn two_lanes_by_time_play_the_same_sample() {
-    // (Lanes playing in real time: one such test at a time; bug run 2026-12.)
+    // (Lanes playing in real time: one such test at a time.)
     let _turn = REAL_TIME.lock_ok();
     // idn-clock.md §C.6 test 3: the same 2 ms blocks, site-timed, 0-3 ms late, into
     // two devices whose clocks run 200 ppm fast and 300 ppm slow. Played by time with
@@ -638,7 +638,7 @@ fn a_timed_start_fades_in_whole() {
     }
 }
 
-/// Two desks on one machine and one site clock (lab round 2026-12): the sender's blocks
+/// Two desks on one machine and one site clock (a lab round): the sender's blocks
 /// of 128 frames and the consumer's pulls both start up to 4 ms late now and then (a
 /// thread's turn), catching up after. `by_due`: the blocks stamped, and the pulls
 /// counted, by the moment they were due ([`Mixer::fill_planar_at`]); else by the moment
@@ -732,7 +732,7 @@ fn late_starts_by_the_moment_they_happened() {
     );
 }
 
-/// Passing through, the drift is still measured (lab round 2026-12: the state's figure
+/// Passing through, the drift is still measured (a lab round: the state's figure
 /// stayed the one the lane was let through with): each calm time of readings gives the
 /// offset's slope, and a cut or a pad waiting to be made starts the stretch again.
 #[test]
@@ -758,7 +758,7 @@ fn the_drift_is_measured_while_passing_through() {
 }
 
 /// A level that moves a little every second (a device's 10 ms blocks) doesn't keep the
-/// drift from being measured while passing through (lab round 2026-12: the stretch
+/// drift from being measured while passing through (a lab round: the stretch
 /// started again at every change and never ended); the changes are taken out of the line.
 #[test]
 fn the_drift_is_measured_through_small_changes_of_the_level() {
@@ -796,7 +796,7 @@ fn stands_still(w: &mut Watch, rate: &mut Rate, off: f64, from: u64, relevel: &m
 
 /// An offset still moving is left: a sender that lost 2.4 ms of its capture and brings
 /// its sound back over the next seconds is not set right at once and then four times
-/// more as it comes back (lab round 2026-12). With the lane's level up 2 ms in the same
+/// more as it comes back (a lab round). With the lane's level up 2 ms in the same
 /// second, the level's part alone is set right.
 #[test]
 fn an_offset_still_moving_is_left_while_passing_through() {
@@ -829,7 +829,7 @@ fn an_offset_still_moving_is_left_while_passing_through() {
 
 /// The second a lane's level changed in by half a millisecond or more is marked: its
 /// mean offset is of both levels, and a lane passing through is not judged by it (lab
-/// lab round 2026-12: the half the change didn't explain was a fix against the clocks, and
+/// a lab round: the half the change didn't explain was a fix against the clocks, and
 /// the rest a second later another). The next second is judged, the change explaining
 /// its offset whole.
 #[test]
@@ -857,7 +857,7 @@ fn the_second_the_level_changed_in_is_marked() {
 }
 
 /// The level a lane holds brought down 1 ms every 5 s (an adapting target walking down
-/// from its start guess) is not drift (lab round 2026-12: it read as a steady −200 ppm;
+/// from its start guess) is not drift (a lab round: it read as a steady −200 ppm;
 /// no lane passed through while it lasted, and one passing through was ended with "the
 /// clocks drifted" and never trusted again).
 #[test]
@@ -930,7 +930,7 @@ fn a_target_walking_down_is_not_drift() {
 }
 
 /// An adapting lane by time settling from a start guess of 60 ms (a tunnel's), 33 ms
-/// blocks up to 4 ms late (lab round 2026-12): the first settling went to a target a
+/// blocks up to 4 ms late (a lab round): the first settling went to a target a
 /// late block couldn't meet (no device block in it, nor what the resampler holds back),
 /// cut its 50 ms in two bites counted as jumps of the clock, underran within seconds
 /// and took the guess back with 50 ms of silence. Now one cut, the lane's own, to a

@@ -17,7 +17,7 @@ impl Broker {
     }
 
     /// Login `name`'s live connections closed: removed, or its password changed (one
-    /// already connected went on publishing commands with the login gone; a bug run).
+    /// already connected went on publishing commands with the login gone).
     fn log_out(&self, name: &str) {
         let st = self.0.state.lock_ok();
         for (id, l) in &st.live {
@@ -68,8 +68,8 @@ impl Broker {
     /// each on a blocking thread), then the try counted against the address and the name
     /// ([`Logins`]: 5 wrong an address, 20 a name, in a minute), then the check. Counted in
     /// the turn, so a machine whose programs all log in at once isn't refused the right
-    /// password for tries of its own still waiting (a bug round), and CONNECTs sent
-    /// at once can't all pass the count before any has failed (bug run 2026-11-25).
+    /// password for tries of its own still waiting, and CONNECTs sent
+    /// at once can't all pass the count before any has failed.
     pub(super) async fn login(&self, name: &str, password: &str, remote: &str) -> bool {
         // An address that isn't one (not over TCP) is counted with every other such.
         let from = idn_common::net::ip_of_addr(remote);

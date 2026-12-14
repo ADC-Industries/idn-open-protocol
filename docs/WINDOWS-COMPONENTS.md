@@ -37,6 +37,8 @@ idn-windows-x64-VER-TAG/
     idn_asio.dll            the ASIO driver (registered, section 8)
     idn_camera.dll          the virtual camera's media source (registered, section 8)
     dxcompiler.dll          Microsoft's DXC shader compiler, with dxcompiler-LICENSE.txt
+    rclone.exe              rclone v1.76.1 as released (MIT): cloud backup; run only if it
+                            is this exact file (checked by its SHA-256)
     drivers\display\        VirtualDrivers' Virtual Display Driver, as released (MIT, signed)
     drivers\audio\          VirtualDrivers' Virtual Audio Driver, as released (MIT, signed)
   ffmpeg/                   FFmpeg 8.1 (BtbN's LGPL build): copy into bin\ (section 10)

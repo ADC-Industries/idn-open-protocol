@@ -182,8 +182,7 @@ pub struct SyncStats {
 /// Microseconds since the Unix epoch, now, on the clock frames are stamped with (site
 /// time while the machine's site clock is usable, else the system's): the system's clock
 /// here measured the offset between two system clocks while frames carried site time, and
-/// a sender's system clock off the site's had every frame dropped as late (bug run
-/// 2026-11-25).
+/// a sender's system clock off the site's had every frame dropped as late.
 fn wall_us() -> i64 {
     crate::api::timestamp_now() / 10
 }
@@ -275,7 +274,7 @@ pub(crate) struct Receiver {
     frame_ms: f64,
     held: BinaryHeap<Held>,
     /// Held events let go ahead of one handed over at once, in order: at a clock step
-    /// (bug run 2026-11-24: they came after it) or already due (bug run 2026-11-28).
+    /// (they came after it) or already due.
     /// See [`Receiver::take_flushed`].
     flushed: Vec<InputEvent>,
     seq: u64,
@@ -583,7 +582,7 @@ impl Receiver {
         };
         // A picture is handed over the lead before its presentation instant (a renderer
         // queues it for the right refresh), audio at it; at once if that is now or past,
-        // after the held ones already due (bug run 2026-11-28: with a lead, a picture
+        // after the held ones already due (with a lead, a picture
         // whose hand-over passed while it was decoded overtook them).
         let lead = if video {
             self.cfg.lead
@@ -775,7 +774,7 @@ pub(crate) fn report(
     );
     // A new member hears the group's delay at once (written once the registry is let go,
     // as `tick` does: a receiver not reading held every output's frames, which ask the
-    // registry each frame, for up to the write's 5 s; a bug review).
+    // registry each frame, for up to the write's 5 s).
     let say = fresh
         .then(|| reg.groups.get(&group).and_then(|g| g.delay_ms))
         .flatten();
@@ -824,7 +823,7 @@ fn tick() {
         let now = Instant::now();
         reg.members
             .retain(|_, m| now.duration_since(m.seen) < STALE * 4);
-        // Each group once; groups no member is in any more go (bug run 2026-11-25: kept for
+        // Each group once; groups no member is in any more go (kept for
         // the process's life, a new name each second grew them without end).
         let names: std::collections::BTreeSet<String> =
             reg.members.values().map(|m| m.group.clone()).collect();

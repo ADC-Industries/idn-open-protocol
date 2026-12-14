@@ -148,7 +148,7 @@ pub fn carrier(state: &Path) -> Option<Carrier> {
 }
 
 /// The last complaint about each state folder's carrier file, so one that stays wrong is
-/// said once, not at every report and offer (bug run 2026-12: the log filled with it).
+/// said once, not at every report and offer (the log filled with it).
 static SAID: std::sync::Mutex<std::collections::BTreeMap<PathBuf, String>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
@@ -487,7 +487,7 @@ pub fn pieces_from_site_manager(
 }
 
 /// The URL of one piece at `base`: the offer's token percent-encoded in the query (pasted
-/// as it came, one with `&` or `#` in it would have ended the query; bug run 2026-12).
+/// as it came, one with `&` or `#` in it would have ended the query).
 fn piece_url(base: &str, offset: u64, len: usize, token: &str) -> String {
     let token: String = token
         .bytes()
@@ -569,7 +569,7 @@ fn progress(state: &str, version: &str, error: &str, pc: u8) -> Progress {
 /// ([`up::fetch_package`]), then handed to the carrier now ([`install`]) or kept for its
 /// next start ([`stage`]). Where it is goes to `way.tell` and [`fetching`] as it goes.
 /// (The trust connection's and the link's offers each had a copy of this, which
-/// drifted; code review 2026-12.)
+/// drifted.)
 pub fn run_offer(state: &Path, service: bool, offer: Offer, way: OfferWay) -> io::Result<()> {
     let busy = up::take_busy(state)?;
     let state = state.to_owned();
@@ -610,7 +610,7 @@ pub fn run_offer(state: &Path, service: bool, offer: Offer, way: OfferWay) -> io
             });
             // Handed to the carrier, or kept for the next start: from here the files say
             // how it goes (a refusal left "installing" for good, every next offer refused
-            // as one in progress; a bug run).
+            // as one in progress).
             let r = got.and_then(|pkg| {
                 if now {
                     install(&state, &m, &pkg, &proof, service, false)

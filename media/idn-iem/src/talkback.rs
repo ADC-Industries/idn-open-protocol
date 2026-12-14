@@ -646,7 +646,7 @@ impl Inner {
     }
 
     /// A refusal of the channel (said whether or not the app held the talk): a talk held
-    /// is let go with it, as in [`Self::talk_over`] (bug run 2026-12: still held, a later
+    /// is let go with it, as in [`Self::talk_over`] (still held, a later
     /// join that may talk started a talk nobody pressed for).
     fn refused(&self, st: &mut State, reason: String, out: &mut Vec<TalkbackEvent>) {
         if st.asked {
@@ -1289,7 +1289,7 @@ mod tests {
     }
 
     /// A refusal of the channel lets a held talk go: a later join that may talk starts
-    /// none nobody pressed for (bug run 2026-12).
+    /// none nobody pressed for.
     #[test]
     fn a_refused_channel_lets_the_held_talk_go() {
         let joined = |may_talk| VoiceEvent::Joined {

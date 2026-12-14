@@ -132,7 +132,7 @@ pub fn idct_8x8(f: &[i32; 64], out: &mut [u8; 64]) {
 }
 
 /// As [`idct_8x8`], in `p` as the caller looked it up once for many blocks (not for each
-/// block: three atomic loads for every one of a 4K picture's 260 000; bug run 2026-12).
+/// block: three atomic loads for every one of a 4K picture's 260 000).
 pub(super) fn idct_8x8_in(f: &[i32; 64], out: &mut [u8; 64], p: Precision) {
     dispatch(f, out, None, p);
 }

@@ -60,7 +60,7 @@ pub const OBS_PANEL: u16 = 29217;
 /// The viewing page (WHEP).
 pub const VIEW: u16 = 29218;
 /// The desk run on a network-audio device's rings by the Node (R.33): its panel and API
-/// (loopback), beside a desk of the session's own (a bug run: both took DESK).
+/// (loopback), beside a desk of the session's own (both took DESK).
 pub const NET_DESK: u16 = 29219;
 /// That desk's panel on the network (HTTPS).
 pub const NET_DESK_LAN: u16 = 29220;

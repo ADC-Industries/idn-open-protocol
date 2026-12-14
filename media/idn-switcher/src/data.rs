@@ -136,7 +136,7 @@ impl Source {
 /// file only inside `dirs` (the switcher's media folder and its own folder), an address
 /// never on this machine unless `local`. Any API client that may change a title sets its
 /// source; read as the switcher's account they could show any file it can read, or reach
-/// this machine's own services (bug run 2026-12-02). The default: no files, no local
+/// this machine's own services. The default: no files, no local
 /// addresses.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Access {
@@ -168,7 +168,7 @@ mod tests {
     }
 
     /// An address on this machine is read only with local feeds allowed; every address
-    /// passes the check made when a source is set (bug run 2026-12-02).
+    /// passes the check made when a source is set.
     #[test]
     fn an_address_on_this_machine_needs_local_feeds() {
         use std::io::{Read, Write};
@@ -201,7 +201,7 @@ mod tests {
         );
     }
 
-    /// A file source is read only inside the allowed folders (bug run 2026-12-02).
+    /// A file source is read only inside the allowed folders.
     #[test]
     fn a_file_only_in_the_allowed_folders() {
         let media = idn_common::testing::TempDir::new("switcher-data-media");

@@ -6,7 +6,7 @@ use super::*;
 use idn_authority::NodeReport;
 use idn_open_protocol::xml::Element;
 
-/// Read only on any machine is read only for the site (K.5; a bug run).
+/// Read only on any machine is read only for the site (K.5).
 pub(super) fn read_only(reports: &[NodeReport]) -> bool {
     !read_only_on(reports).is_empty()
 }
@@ -25,7 +25,7 @@ pub(super) fn named(d: &Element, device: &str) -> bool {
     d.attr("name") == Some(device) || d.attr("instance") == Some(device)
 }
 
-/// Whether `device` is a machine's own IDN device, whichever machine lists it (a bug run:
+/// Whether `device` is a machine's own IDN device, whichever machine lists it (
 /// only the acting Node checked).
 pub(super) fn own_device(reports: &[NodeReport], device: &str) -> bool {
     reports.iter().any(|r| {
@@ -261,7 +261,7 @@ fn settings_json(reply: &Element) -> serde_json::Map<String, serde_json::Value> 
         "heard",
     ];
     const NUMBERS: &[&str] = &["rate", "encoding", "latency_ms"];
-    // Only these are yes/no (bug run 2026-11-26: a device named "true" came as a boolean).
+    // Only these are yes/no (a device named "true" came as a boolean).
     const BOOLS: &[&str] = &[
         "unchecked",
         "read_only",
@@ -366,7 +366,7 @@ pub(super) fn devices_json(reports: &[idn_authority::NodeReport]) -> serde_json:
             }))
         })
         .collect();
-    // The site's read only, from every machine's report (a bug run: the page saw only
+    // The site's read only, from every machine's report (the page saw only
     // the machines with a device on, and offered changes the server refused).
     json!({ "machines": machines, "read_only": read_only_on(reports) })
 }

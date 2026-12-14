@@ -271,7 +271,7 @@ impl SceneGpu {
                 queue: self.queue.clone(),
             };
             let (coef_buf, jobs) = self.coefs.upload(&hand).map_err(|e| {
-                // Too large for its buffers: that frame alone (a bug run).
+                // Too large for its buffers: that frame alone.
                 if e.kind() == std::io::ErrorKind::FileTooLarge {
                     format!("{}{e}", crate::TOO_LARGE)
                 } else {
@@ -497,7 +497,7 @@ impl SceneGpu {
         let end = placed.iter().map(|&(b, s)| b + s).max().unwrap_or(4).max(4);
         if end > self.limit {
             // Too large: this scene alone drawn on the CPU, the GPU kept for the others
-            // (bug run 2026-12; it drew every scene on the CPU from then on).
+            // (it drew every scene on the CPU from then on).
             return Err(format!(
                 "{}the scene's pictures ({} MB) are more than the GPU takes in one buffer",
                 crate::TOO_LARGE,

@@ -165,7 +165,7 @@ pub async fn map(want: &Want, held: Option<&Mapping>) -> io::Result<Mapping> {
     // The held one not renewed but another made (another way, or another device): the
     // held one deleted, best effort, rather than left (a UPnP forward may have no end).
     // Not when that delete would take the new one with it: the same router's PCP or
-    // NAT-PMP granting another outside port (bug run 2026-12).
+    // NAT-PMP granting another outside port.
     if let (Ok(m), Some(h)) = (&m, held)
         && !h.same_forward(m)
         && !h.unmap_takes(m)

@@ -55,7 +55,7 @@ pub struct Cards {
 #[derive(Default)]
 struct Counted(Mutex<(u64, i64)>);
 
-/// Keeps one card open, the input and the output alike (code review): opened again
+/// Keeps one card open, the input and the output alike: opened again
 /// when lost (unplugged, its driver ended the stream) or when it couldn't be opened at
 /// all (a USB card slow to appear at boot), after [`idn_audio::reopen`]'s wait and
 /// backing off; the old one closed first (a driver may take one at a time).
@@ -149,7 +149,7 @@ impl Cards {
                             device: c.device.clone(),
                             channels: c.channels,
                             sample_rate: crate::desk::rate_hz(),
-                            // The card's period the desk's block (a bug run: 128 frames
+                            // The card's period the desk's block (128 frames
                             // whatever the block), each handed on as it comes.
                             block_ms: 0,
                             device_buffer: Some(block as u32),
@@ -181,7 +181,7 @@ impl Cards {
                     });
                     // The playback, opened (and again): at the desk's rate where the card
                     // offers it (then nothing is converted) and with the desk's block as
-                    // its buffer, as the input (code review); its lane and clock
+                    // its buffer, as the input; its lane and clock
                     // handed to the desk.
                     let open_playback = |o: &CardOut| -> std::io::Result<(Playback, Arc<Lane>)> {
                         let p = Playback::start(&PlaybackConfig {
@@ -209,7 +209,7 @@ impl Cards {
                     let mut first = true;
                     while !stop.load(Ordering::Relaxed) {
                         // The input card lost or not open: opened again on the same lane
-                        // (bug run 2026-11-25: it stayed silent for good).
+                        // (it stayed silent for good).
                         if let (Some((c, r)), Some(lane)) = (&mut capture, &in_lane) {
                             keep_open(
                                 r,
@@ -227,7 +227,7 @@ impl Cards {
                                 },
                             );
                         }
-                        // The output card the same (code review: one that didn't open at
+                        // The output card the same (one that didn't open at
                         // the start was never tried again; one that ended started the
                         // whole desk again): the desk's outputs and clock move to the new
                         // one. Nothing plays on it while it is closed.

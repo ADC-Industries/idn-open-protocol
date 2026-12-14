@@ -102,7 +102,7 @@ struct App {
 
 impl App {
     /// A request on this machine: `local` (everything), or, carrying a site token, its
-    /// holder with its scope (consistency round 2026-12-02: a token was ignored here).
+    /// holder with its scope (a token was ignored here).
     fn handle(&self, r: Request) -> Response {
         match self.svc.local_caller(&r) {
             Ok(who) => self.handle_as(r, who),
@@ -209,8 +209,7 @@ fn main() {
             "--lan-password-env" => {
                 let var = it.value::<String>(&a);
                 lan_password = std::env::var(&var).ok().filter(|p| !p.is_empty());
-                // Said, as a short one is: else nothing tells why logins fail (bug run
-                // 2026-12).
+                // Said, as a short one is: else nothing tells why logins fail.
                 if lan_password.is_none() {
                     eprintln!("idn-switcher: {var} is not set (or empty): no LAN password");
                 }
@@ -286,7 +285,7 @@ fn main() {
     // The network's front: the password's logins, and the site's tokens (with a Node).
     let tokens = svc.token_check().filter(|_| !no_lan);
     // A password under the minimum is refused, but the program runs on (a service that
-    // stopped would be restarted again and again; bug run 2026-12-02): the network then
+    // stopped would be restarted again and again): the network then
     // takes only site tokens.
     let password = lan_password
         .filter(|p| !p.is_empty() && !no_lan)

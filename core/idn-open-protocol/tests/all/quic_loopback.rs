@@ -235,7 +235,7 @@ fn a_stream_from_an_earlier_session_ends_when_the_ids_are_renewed() {
         };
         flush(&mut c);
         // The ids are renewed; or never (the loop below ended first): no wait for ever, the
-        // test fails on its assert, not by hanging (bug run 2026-12).
+        // test fails on its assert, not by hanging.
         if go_rx.recv().is_err() {
             c.close();
             return;

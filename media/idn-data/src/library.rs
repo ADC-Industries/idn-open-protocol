@@ -118,7 +118,7 @@ pub fn thumbnail(path: &Path, kind: &str, duration: Option<f64>, to: &Path) -> b
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         // (30 s at most, as the probe: one file that hangs ffmpeg held every download
-        // request behind it; a bug round.)
+        // request behind it.)
         .status_within(std::time::Duration::from_secs(30))
         .is_ok_and(|s| s.success())
         && to.exists()
@@ -178,8 +178,8 @@ fn sweep_uploads(uploads: &Path, older: Duration) {
 }
 
 /// Whether `more` bytes of an upload fit on the library's disk (`free` bytes free, `None`:
-/// not known), leaving [`lib::server::KEEP_FREE`] as the library's own uploads do (bug run
-/// 2026-12: partial uploads could fill the disk).
+/// not known), leaving [`lib::server::KEEP_FREE`] as the library's own uploads do (
+/// partial uploads could fill the disk).
 fn upload_fits(free: Option<u64>, more: u64) -> Result<(), String> {
     let keep = lib::server::KEEP_FREE;
     match free {
@@ -254,7 +254,7 @@ impl Library {
     /// Keeps it going: metadata for new and changed items every 20 s, programs'
     /// download requests every second, abandoned uploads removed at start and each hour.
     /// The requests on a thread of their own: a long refresh (`ffprobe` and a thumbnail an
-    /// item at a time) held them up for minutes (bug run 2026-12).
+    /// item at a time) held them up for minutes.
     pub fn start(self: &Arc<Self>) {
         let me = self.clone();
         std::thread::spawn(move || {
@@ -296,7 +296,7 @@ impl Library {
         let _one = self.writing.lock_ok();
         // A file that can't be read is set aside (and said), not read as empty and saved
         // over with every title and tag gone; written to the disk before it takes the
-        // old one's place (a power cut left it empty; a bug round).
+        // old one's place (a power cut left it empty).
         let mut items: Map<String, Value> =
             match idn_common::fsutil::load_saved(&self.meta_path(), |b| {
                 serde_json::from_slice::<Value>(b).ok()?["items"]
@@ -433,7 +433,7 @@ impl Library {
             let job = self.jobs.lock_ok().get(id).copied();
             let v = match job {
                 // Not a job of this run: finished (left as it is), or cut short by a
-                // restart — said so, not "downloading 40%" for ever (a bug round).
+                // restart — said so, not "downloading 40%" for ever.
                 None if state.exists() => {
                     let st: Value = std::fs::read(&state)
                         .ok()
@@ -450,7 +450,7 @@ impl Library {
                     .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                 {
                     // Being written still (the Node writes it in place): read again next
-                    // time; one that stays unreadable fails (bug run 2026-12: a
+                    // time; one that stays unreadable fails (a
                     // half-written one failed for good).
                     None if written_lately(&e.path()) => continue,
                     None => json!({"state": "failed", "error": "the request can't be read"}),
@@ -476,7 +476,7 @@ impl Library {
                 Some(j) => match self.downloads.job_state(j) {
                     Some(JobState::Starting) => json!({"state": "queued"}),
                     // Its job forgotten (the panel, the API) or pushed off the list before
-                    // its end was seen here: ended, not queued for ever (bug run 2026-12).
+                    // its end was seen here: ended, not queued for ever.
                     None => {
                         self.jobs.lock_ok().remove(id);
                         json!({"state": "failed", "error": "the download is no longer listed"})
@@ -606,7 +606,7 @@ impl Library {
             return Err("a video, picture or sound file".into());
         }
         // (Not `C:evil.mp4` or `a.mp4:x` on Windows: outside the library, or a hidden
-        // stream; a bug round.)
+        // stream.)
         if !lib::safe_name(name) || name.contains(':') {
             return Err("a file name without : or other special characters".into());
         }
@@ -810,7 +810,7 @@ mod tests {
     }
 
     /// A request whose download is no longer listed (forgotten before its end was seen)
-    /// ends as failed, not queued for ever (bug run 2026-12).
+    /// ends as failed, not queued for ever.
     #[test]
     fn a_request_whose_download_went_from_the_list_ends() {
         let dir = idn_common::testing::TempDir::new("data-req-gone");
@@ -833,7 +833,7 @@ mod tests {
         assert!(l.jobs.lock_ok().is_empty());
     }
 
-    /// The requests are answered while a refresh is slow (bug run 2026-12: they waited
+    /// The requests are answered while a refresh is slow (they waited
     /// behind it on the same thread).
     #[test]
     fn requests_dont_wait_behind_a_slow_refresh() {

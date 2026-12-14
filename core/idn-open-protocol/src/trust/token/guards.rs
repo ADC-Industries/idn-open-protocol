@@ -1,4 +1,4 @@
-//! Each program's web guard (`web::guard`, code review 2026-12), checked
+//! Each program's web guard (`web::guard`), checked
 //! across the workspace's sources: what is still written out (in tests mostly) must be
 //! its program's row: the token audience a `TokenCheck` is made for (one of [`ENGINES`]),
 //! the header a change must carry and the session cookie. A new `X-IDN-…` header that

@@ -103,7 +103,7 @@ impl CodecHub {
                 });
                 if spawned.is_err() {
                     // Out of threads: no slot left with nothing to feed its receivers
-                    // (they waited for good; bug run 2026-12). Tried again later.
+                    // (they waited for good). Tried again later.
                     static SAID: Mutex<crate::log::Throttle> =
                         Mutex::new(crate::log::Throttle::new(NO_THREAD_LOG_EVERY));
                     SAID.lock_ok().log("compressed video: no thread for an encoder", "tries");
@@ -141,7 +141,7 @@ impl CodecHub {
     /// Sends `f` to the slot's receivers, forgetting those that have gone. A receiver
     /// whose HX was cut for being far behind asks for a keyframe: it gets no picture
     /// after a gap to ask for one itself, and waited for the encoder's own interval (or a
-    /// file's next keyframe; bug run 2026-12).
+    /// file's next keyframe).
     pub(super) fn deliver(slot: &EncSlot, f: Arc<MediaFrame>) {
         slot.subscribers.lock_ok().retain(|q| {
             let waiting = q.needs_key();

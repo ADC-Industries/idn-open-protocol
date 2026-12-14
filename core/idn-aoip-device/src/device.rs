@@ -152,7 +152,7 @@ pub struct Device {
     /// Its receive latency, and the one it gives its transmit channels (ns).
     pub rx_latency_ns: u32,
     /// The receive latency in use: `rx_latency_ns` when the program started (a
-    /// controller's change is kept and used from the next start; a bug run).
+    /// controller's change is kept and used from the next start).
     pub active_latency_ns: u32,
     pub tx_latency_ns: u32,
     /// The latencies it allows (ns).

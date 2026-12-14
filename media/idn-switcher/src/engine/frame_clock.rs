@@ -230,7 +230,7 @@ impl Clock {
         let t0 = Instant::now();
         let stamps = frame_stamps(sh, due, t0);
         // The frame's sound is taken from its lanes as at the frame's due moment, not at
-        // the moment this thread got to it (lab round 2026-12: a late start read as the
+        // the moment this thread got to it (a lab round: a late start read as the
         // lanes' sound arriving early, and they never stayed locked).
         idn_open_protocol::audio::block_due(Some(
             idn_open_protocol::ptp::mono_ns()
@@ -306,7 +306,7 @@ impl Clock {
             }
         }
         // The mixes and the ISO taps are made from this frame's pictures: this frame's
-        // stamps, not the held program's (bug run 2026-12: a frame early on the GPU).
+        // stamps, not the held program's (a frame early on the GPU).
         self.mixes.frame(
             sh,
             &rs,
@@ -518,14 +518,14 @@ impl Clock {
         match made {
             Ok(out) => Some(out),
             // One frame's pictures too large for the GPU's buffers together: that frame
-            // on the CPU, the GPU kept (a bug run: off it for good), said once.
+            // on the CPU, the GPU kept (off it for good), said once.
             Err(e) if e.starts_with(crate::TOO_LARGE) => {
                 if !std::mem::replace(&mut self.said_too_large, true) {
                     idn_open_protocol::log::log(&format!(
                         "switcher: {e}; such frames composed on the CPU"
                     ));
                 }
-                // In the pipeline's order, as a direct picture is (a bug run: the
+                // In the pipeline's order, as a direct picture is (the
                 // GPU's last frame came out after this one): its last frame read out
                 // now, this one composed on the CPU and held for the next.
                 let mut last = recycled(&mut self.pool);
@@ -750,7 +750,7 @@ impl Clock {
         let (planes, sent) = program_planes(out, want, &mut self.pool, &mut self.shared_planes);
         // 4:2:0 where 4:2:2 is wanted: composed on the GPU without its samples read back
         // (none wanted them then), a receiver come since. That one frame isn't sent,
-        // rather than sent as written (bug run 2026-12-08-1 B3). (4:2:2 where 4:2:0 is
+        // rather than sent as written. (4:2:2 where 4:2:0 is
         // wanted goes as it is: every receiver takes 4:2:2.)
         if sent == crate::frame::Sampling::S420 && want == crate::frame::Sampling::S422 {
             caption_next(sh, self.num, self.den);
@@ -800,8 +800,8 @@ impl Clock {
 
 /// Lanes an earlier run of this clock made (it restarted after a panic) dropped: this
 /// run knows only its own, and an input left with one went on being mixed into the
-/// program (and the monitor) for good (bug round 2026-11-09). The Preview output's too:
-/// a new run's preview follows only its own (bug run 2026-12).
+/// program (and the monitor) for good. The Preview output's too:
+/// a new run's preview follows only its own.
 pub(super) fn drop_earlier_lanes(sh: &Shared) {
     for slot in sh.inputs.lock_ok().values() {
         *slot.sound.lane.lock_ok() = None;
@@ -1369,7 +1369,7 @@ pub(super) fn monitor_frame(
     }
     if received {
         // Stamped with the frame's due moment, as the program's sound is (at the send's
-        // own moment its stamps stepped unevenly: 0.1 to 3.7 ms, lab round 2026-12).
+        // own moment its stamps stepped unevenly: 0.1 to 3.7 ms, a lab round).
         let _ = sh.monitor.monitor_net.send_audio(
             AudioBlock::shared(sh.rate(), ch.clone()),
             AudioOptions {

@@ -34,7 +34,7 @@ impl NodeCore {
             return Ok(());
         }
         // (No control characters, at most 128: the name goes into the program rules,
-        // one a line, and the panel; bug run 2026-11-24.)
+        // one a line, and the panel.)
         let app: String = hello
             .attr("app")
             .unwrap_or("unnamed program")

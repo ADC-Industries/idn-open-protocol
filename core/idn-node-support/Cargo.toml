@@ -9,7 +9,7 @@ edition = "2024"
 publish = false
 
 # Above the protocol library (until 2026-12-09 its `node::bridges` and `node::session`
-# modules, code review 2026-12 section 5 step 3): a program that sends or receives media, or
+# modules): a program that sends or receives media, or
 # asks the Node for its settings, builds without it.
 [dependencies]
 idn-common = { path = "../idn-common" }

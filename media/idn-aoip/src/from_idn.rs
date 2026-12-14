@@ -102,7 +102,7 @@ pub fn late(target: usize, written: usize, lead: usize, fpp: usize) -> bool {
 /// lanes' latency is at least `floor` ms ([`lane_floor_ms`]), adapting too (`min_ms`):
 /// the mixer's output is heard its output delay later, which a lane playing by time must
 /// cover (one below it waited for sound from the future and played silence: profile round
-/// 12; an adapting lane came back down below it within seconds: a bug run).
+/// 12; an adapting lane came back down below it within seconds).
 pub fn receiver(
     node: &Arc<Node>,
     name: &str,

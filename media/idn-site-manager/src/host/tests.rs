@@ -63,7 +63,7 @@ fn a_site_manager_hosted_in_this_process() {
         to: vec!["cd".into()],
     };
     assert!(site.run("admin", &tpl).unwrap_err().contains("no template"));
-    // A machine named many times is sent the settings once (bug run 2026-12).
+    // A machine named many times is sent the settings once.
     let apply = SiteCommand::Apply {
         to: vec!["cd".into(); 5],
         settings: [("audio.mic".to_owned(), serde_json::json!(true))]
@@ -1704,6 +1704,45 @@ fn the_device_list_names_a_machine_as_its_link_record_does() {
     site.stop();
 }
 
+/// A machine on the link alone renamed (on its panel, by its host, over the link): its
+/// Node's `node/name` value renames its record, so the device list says the new name
+/// before its next hello.
+#[test]
+fn a_link_only_machines_name_value_renames_it() {
+    let (_dir, site) = with_link("idn-sm-link-name-value");
+    let link = site.link().unwrap();
+    let key = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+    let (_, dev) = site
+        .authority()
+        .enrol_approved(&key.spki(), "OLD", "app")
+        .unwrap();
+    let hello = serde_json::json!({ "name": "OLD", "version": "test" });
+    link.record_at_link(&dev.fingerprint, &hello)
+        .expect("its record");
+    let value = |name: &str, v: serde_json::Value| idn_link::Value {
+        name: name.into(),
+        value: v,
+        time_ms: 1,
+        quality: "good".into(),
+    };
+    link.note_name(
+        &dev.fingerprint,
+        &[
+            value("node/services", serde_json::json!([])),
+            value("node/name", "Vestry Desk".into()),
+        ],
+    );
+    // (Read once only: the link's side of the list is built at most once a second.)
+    let named = site
+        .device_health()
+        .into_iter()
+        .find(|d| d.fingerprint == dev.fingerprint)
+        .expect("listed")
+        .name;
+    assert_eq!(named, "Vestry Desk");
+    site.stop();
+}
+
 /// A machine that left the site (its certificates withdrawn, no longer in the CA's list)
 /// and is then revoked is denied at the site CA: it can't simply join again (§SM.4.5).
 #[test]
@@ -1952,7 +1991,7 @@ fn one_operation_on_both_apis() {
 
 /// A site whose keys a Node made first (a site made on a Node, §N.43) is still new to the
 /// Site Manager: it takes machines by code or approval; a mode set since is kept at the
-/// next start (bug run 2026-12-08-2a-2).
+/// next start.
 #[test]
 fn a_site_a_node_made_takes_join_codes() {
     use idn_open_protocol::trust::JoinMode;
@@ -1977,7 +2016,7 @@ fn a_site_a_node_made_takes_join_codes() {
 }
 
 /// An item sent down that its machine refuses (or never takes) doesn't hold up the
-/// machine's queue for ever (code review 2026-12): it leaves the queue as a dead letter
+/// machine's queue for ever: it leaves the queue as a dead letter
 /// (`down`), the next goes on, and sent again from there it goes down again. One waiting
 /// is listed and dropped through the API.
 #[test]
@@ -2035,7 +2074,7 @@ fn a_refused_item_sent_down_leaves_its_queue() {
 }
 
 /// A request with no key or token is answered 401 before its body is looked at, whatever
-/// the body (code review 2026-12: a bad body was answered 400, 415 or 422 first).
+/// the body (a bad body was answered 400, 415 or 422 first).
 #[test]
 fn no_key_is_401_before_the_body() {
     let (_dir, site) = with_link("idn-sm-link-401-first");
@@ -2056,7 +2095,7 @@ fn no_key_is_401_before_the_body() {
 }
 
 /// The site password given at the start withdraws the administrator's tokens when it
-/// changed, and only then: the same one at each start withdraws nothing (bug run 2026-12).
+/// changed, and only then: the same one at each start withdraws nothing.
 #[test]
 fn a_changed_start_password_withdraws_the_admins_tokens() {
     use idn_open_protocol::trust::{OptionScope, token};
@@ -2104,7 +2143,7 @@ fn a_changed_start_password_withdraws_the_admins_tokens() {
 /// command's own call, `crate::set_password`) withdraws the administrator's tokens at the
 /// next start: one issued before is refused, one issued after holds; the start after
 /// withdraws nothing more; the first start, nothing remembered yet, nothing; a change the
-/// one way, not again at the next start (bug run 2026-12).
+/// one way, not again at the next start.
 #[test]
 fn a_password_reset_while_stopped_withdraws_the_admins_tokens_at_the_start() {
     use crate::typed::TokenAud;
@@ -2372,10 +2411,17 @@ fn restart_with_machines(voice: bool, link: bool, mode: u8) {
 }
 
 /// A backup made through the handle of one running site, staged through the handle of
-/// another (a new one, no machines): at its next start that one runs the first's site.
+/// another (a new one, only this machine's own members: the machine it runs on, as
+/// `Config::host` names it, and a service its host joined): at its next start that one
+/// runs the first's site. Another machine joined stops a restore.
 #[test]
 fn a_backup_staged_by_the_host_is_the_site_at_the_next_start() {
-    let cfg = |dir: &std::path::Path| Config {
+    let this_machine = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+    let host = (
+        idn_common::hex::hex(&this_machine.spki()),
+        "Server".to_owned(),
+    );
+    let cfg = |dir: &std::path::Path, host: Option<(String, String)>| Config {
         dir: dir.to_path_buf(),
         passphrase: None,
         discovery_port: idn_common::testing::test_port(),
@@ -2384,7 +2430,7 @@ fn a_backup_staged_by_the_host_is_the_site_at_the_next_start() {
         open_new_site: None,
         password: None,
         restored: false,
-        host: None,
+        host,
         voice: false,
         link: None,
     };
@@ -2392,12 +2438,39 @@ fn a_backup_staged_by_the_host_is_the_site_at_the_next_start() {
         idn_common::testing::TempDir::new("idn-sm-host-stage-a"),
         idn_common::testing::TempDir::new("idn-sm-host-stage-b"),
     );
-    let a = start(cfg(&da), |_| {}).expect("A starts");
+    let a = start(cfg(&da, None), |_| {}).expect("A starts");
     let site_a = a.authority().ca_fingerprint();
-    let backup = a.backup("a-backup-passphrase").expect("a backup of A, running");
+    let backup = a
+        .backup("a-backup-passphrase")
+        .expect("a backup of A, running");
     a.stop();
-    let b = start(cfg(&db), |_| {}).expect("B starts");
+    let b = start(cfg(&db, Some(host.clone())), |_| {}).expect("B starts");
     assert_ne!(b.authority().ca_fingerprint(), site_a, "a site of its own");
+    // This machine's own members: its Node and a service its host joined. The host's
+    // machine is in the site from its first start, its certificate left for its Node.
+    let fp = this_machine.fingerprint();
+    assert!(b.authority().devices().iter().any(|d| d.fingerprint == fp));
+    let issued = std::fs::read(db.join(idn_open_protocol::backup::HOST_CERT))
+        .expect("this machine's certificate for its Node");
+    assert_eq!(
+        idn_open_protocol::trust::pki::Anchor::new(b.authority().ca_der())
+            .unwrap()
+            .verify(&issued)
+            .unwrap()
+            .fingerprint,
+        fp
+    );
+    // Taken by its Node; not made again at the next start (the site has it).
+    std::fs::remove_file(db.join(idn_open_protocol::backup::HOST_CERT)).unwrap();
+    b.stop();
+    let b = start(cfg(&db, Some(host.clone())), |_| {}).expect("B starts again");
+    assert!(!db.join(idn_open_protocol::backup::HOST_CERT).exists());
+    let odir = idn_common::testing::TempDir::new("idn-sm-host-stage-own");
+    let own = b
+        .join_own_site(&odir, "Library", idn_open_protocol::trust::DeviceRole::App)
+        .expect("its own service joined");
+    let own_fp = own.fingerprint();
+    drop(own);
     assert!(
         b.stage_restore(&backup, "another-passphrase", false, false)
             .is_err(),
@@ -2410,12 +2483,34 @@ fn a_backup_staged_by_the_host_is_the_site_at_the_next_start() {
     b.stop();
     let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let seen = lines.clone();
-    let b = start(cfg(&db), move |l| seen.lock_ok().push(l)).expect("B starts again");
+    let b = start(cfg(&db, Some(host)), move |l| seen.lock_ok().push(l)).expect("B starts again");
     assert_eq!(
         b.authority().ca_fingerprint(),
         site_a,
         "B runs A's site: {:?}",
         lines.lock_ok()
     );
+    assert!(
+        db.join(idn_open_protocol::backup::HOST_CERT).is_file(),
+        "this machine's certificate from the restored keys"
+    );
+    // Its service joins the restored site anew, with the same identity.
+    let own = b
+        .join_own_site(&odir, "Library", idn_open_protocol::trust::DeviceRole::App)
+        .expect("joined the restored site");
+    assert_eq!(own.fingerprint(), own_fp);
+    assert!(
+        b.stage_restore(&backup, "a-backup-passphrase", false, false)
+            .is_ok()
+    );
+    // Another machine joined: refused.
+    let other = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+    b.authority()
+        .enrol_approved(&other.spki(), "Other", "app")
+        .unwrap();
+    let e = b
+        .stage_restore(&backup, "a-backup-passphrase", false, false)
+        .expect_err("another machine has joined");
+    assert!(e.to_string().contains("machines have joined"), "{e}");
     b.stop();
 }

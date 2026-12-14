@@ -172,7 +172,7 @@ impl MachineRings {
 
     /// `sound`, the sound of `f` kept when a receiver's queue dropped its picture, numbered
     /// as `f` was: unnumbered, it counted as written by another receiver's thread, and was
-    /// neither put in the sound ring nor sent (bug run 2026-12). The rings then write it
+    /// neither put in the sound ring nor sent. The rings then write it
     /// once, or find it written already.
     pub(super) fn number_like(&self, f: &Arc<MediaFrame>, sound: &Arc<MediaFrame>) {
         if !self.is_live() {

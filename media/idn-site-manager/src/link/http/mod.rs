@@ -221,7 +221,7 @@ pub fn router_opts(sm: SiteManager, api_key: String, opts: RouterOptions) -> Rou
         app.voice_here = true;
     }
     // An address with no route: the one error format too (axum's own answers an empty
-    // 404; bug run 2026-12-02). The router's trusted proxies go with each request, for
+    // 404). The router's trusted proxies go with each request, for
     // `remote` (which the handlers call with the request's parts, not the state).
     r.fallback(|| async { err(StatusCode::NOT_FOUND, "no such page") })
         .layer(axum::middleware::map_response(
@@ -425,7 +425,7 @@ fn authorised(app: &App, h: &HeaderMap) -> bool {
 
 /// A request's caller (§SM.3, §SM.11), found once for the request ([`caller`]): their
 /// role, and the name what they change is audited under, the same name from the check to
-/// the audit however long the request takes (code review 2026-12: a second look after a
+/// the audit however long the request takes (a second look after a
 /// command's wait could name the API key). Taken as an extractor before a body
 /// (`Json`, `Bytes`, `String`): a request with no key or token is answered 401 before its
 /// body is read.
@@ -485,8 +485,7 @@ fn require(app: &App, h: &HeaderMap, need: Role) -> Result<Caller, Response> {
 /// Operator: a viewer sees that a request came or an item was refused, not its payload
 /// (`payload`, `payload_b64`; a dead letter's item, `text`), as `/api/inbox` and the
 /// machines' values are an operator's to read (§SM.3.2). A journal event's `text` is
-/// its line for people, kept ([`crate::journal::without_payload`]; bug run
-/// 2026-12-08-2b-3).
+/// its line for people, kept ([`crate::journal::without_payload`]).
 pub(crate) fn hidden_for_viewer(v: &mut serde_json::Value) {
     if v.get("msg").and_then(|m| m.as_str()) == Some("event") {
         return crate::journal::without_payload(v);
@@ -530,7 +529,7 @@ fn refused(_h: &HeaderMap) -> Response {
 
 /// A failure by its kind, with the status the LAN API gives it
 /// ([`crate::site_api::ApiError`]'s one map: invalid input 400, permission denied 403, not
-/// found 404, not connected 503, timed out 504, anything else 500; code review 2026-12).
+/// found 404, not connected 503, timed out 504, anything else 500).
 fn fail(e: std::io::Error) -> Response {
     api_err(&crate::site_api::ApiError::from(e))
 }

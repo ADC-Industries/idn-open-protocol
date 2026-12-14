@@ -1,7 +1,8 @@
 //! A machine's service over the link for the application (idn-link.md §L.9.3): `GET
 //! /api/machines/{fp}/streams/{service}` as a WebSocket, binary messages carrying the
 //! bytes both ways; `?class=realtime|normal|bulk` its place on the link (normal by
-//! default).
+//! default). A text message `{"class": ...}` changes the class of the application's bytes
+//! after it (the machine's side keeps its own).
 
 use super::*;
 
@@ -20,7 +21,7 @@ pub(super) async fn machine_stream(
     };
     let class = match q.get("class") {
         None => idn_link::stream::Class::Normal,
-        Some(c) => match idn_link::stream::class_in(&serde_json::json!({ "class": c })) {
+        Some(c) => match idn_link::stream::class_from(c) {
             Some(c) => c,
             None => return err(StatusCode::BAD_REQUEST, "class: realtime, normal or bulk"),
         },
@@ -31,8 +32,7 @@ pub(super) async fn machine_stream(
         Err(e) => return err(stream_refused(&e), e),
     };
     ws.on_upgrade(move |socket| async move {
-        let mut io = idn_link::transport::axum_bytes(socket);
-        let _ = idn_link::stream::splice(&mut st, &mut io).await;
+        let _ = idn_link::stream::splice_ws(&mut st, socket, &service).await;
     })
 }
 

@@ -552,7 +552,7 @@ fn library_v2(
     assert!(c.path(&uid).is_some(), "the pinned one stays");
     assert_eq!(c.state("ffffffffffffffff"), ItemState::NotKept);
     // Wanted, but bigger than the room the pinned one leaves: failed, not fetched and
-    // removed at once (bug run 2026-12).
+    // removed at once.
     c.want(&w.id);
     poll(Duration::from_secs(10), || match c.state(&w.id) {
         ItemState::Failed(e) if e.contains("no room") => Ok(()),

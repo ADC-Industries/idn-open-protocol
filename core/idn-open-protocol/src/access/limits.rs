@@ -49,7 +49,7 @@ pub enum LoginRefused {
     /// No such user, or the wrong password (the try stays counted).
     Wrong,
     /// Too many tries lately, from the address or for the name: not checked (answered
-    /// 429, so a right password isn't called wrong; bug run 2026-12-02).
+    /// 429, so a right password isn't called wrong).
     TooMany,
 }
 
@@ -85,7 +85,7 @@ enum Key {
     Addr(IpAddr),
     /// An IPv6 address's /64 ([`address_key`]), at the name's (higher) limit: one host can
     /// take any number of addresses in its /64, yet a LAN's clients share one, so one
-    /// phone's wrong tries mustn't lock the whole LAN out (a bug run).
+    /// phone's wrong tries mustn't lock the whole LAN out.
     Net(IpAddr),
     Name(String),
 }
@@ -383,8 +383,8 @@ impl Logins {
         .ok_or(LoginRefused::TooMany)
     }
 
-    /// A right one's try taken back from the counts it was made on only (bug run
-    /// 2026-12-02: taking one back from a name it wasn't counted on removed another's
+    /// A right one's try taken back from the counts it was made on only (
+    /// taking one back from a name it wasn't counted on removed another's
     /// failure); a try the check refused unchecked (`TooMany` from within) taken back
     /// too: no password was checked. Only a right one makes the address known for the
     /// name.
@@ -571,7 +571,7 @@ impl PasswordChecks {
         check: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
         // The turn goes into the blocking task: a caller that stops waiting (a client gone
-        // mid-login) can't free it while the check still runs (bug run 2026-12).
+        // mid-login) can't free it while the check still runs.
         let turn = self.0.clone().acquire_owned().await.ok()?;
         tokio::task::spawn_blocking(move || {
             let _turn = turn;
@@ -730,7 +730,7 @@ mod tests {
         );
         assert_eq!(l.check_as(a(6), "sam", || true), Ok(()));
         // A known address's right login takes back only its own count, not someone
-        // else's failure on the name (bug run 2026-12-02).
+        // else's failure on the name.
         let k = Logins::new(LoginLimits {
             per_name: 2,
             ..LoginLimits::default()

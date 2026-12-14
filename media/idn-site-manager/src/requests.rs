@@ -5,7 +5,7 @@ use super::*;
 
 /// A backup's or a restore's body as its role check and audit line take it: its fields,
 /// but a restore's base64 `data` passed over unread (up to ~700 MB: parsed whole, a second
-/// copy of it was held beside the request's while the restore ran; bug run 2026-12).
+/// copy of it was held beside the request's while the restore ran).
 fn audited_body(b: &[u8]) -> serde_json::Value {
     #[derive(serde::Deserialize)]
     struct Light {
@@ -177,8 +177,8 @@ impl State {
                 // The check and the count in one step (overlapping tries all
                 // slipped under the limit when counted after the slow password check).
                 // Per address and per name (an address that logged in as the name lately:
-                // its own limit only), as Voice's logins and the MQTT broker's count
-                // (consistency round 2026-12-02). (Argon2: a few at once, so logins sent
+                // its own limit only), as Voice's logins and the MQTT broker's count.
+                // (Argon2: a few at once, so logins sent
                 // together can't take the memory.)
                 let found = self.logins.check_as(r.peer, &name, || {
                     web::PasswordChecks::shared()
@@ -403,7 +403,7 @@ impl State {
                 if let Err(e) = crate::backups::only_on_redb(&self.dir, "restore") {
                     return Response::json_err("400 Bad Request", &e.to_string());
                 }
-                if crate::backups::machines_joined(&self.authority) {
+                if crate::backups::machines_joined(&self.authority, &self.dir) {
                     return Response::json_err("409 Conflict", crate::backups::MACHINES_JOINED);
                 }
                 // The body read once, its base64 borrowed from it rather than copied (up to
@@ -540,7 +540,7 @@ pub(super) fn site_levels(a: &Authority) -> String {
         (r, t0.elapsed())
     };
     // The last machine asked on this thread, the others each on one of its own meanwhile
-    // (one thread fewer every 200 ms; none for a site of one; bug run 2026-12).
+    // (one thread fewer every 200 ms; none for a site of one).
     let mine = fps.pop();
     let asks: Vec<_> = fps
         .into_iter()
@@ -609,8 +609,7 @@ mod tests {
         }
     }
 
-    /// A restore's audit takes its fields, not a copy of its backup's data (bug run
-    /// 2026-12).
+    /// A restore's audit takes its fields, not a copy of its backup's data.
     #[test]
     fn a_restores_data_is_not_parsed_for_its_audit() {
         let b = super::audited_body(

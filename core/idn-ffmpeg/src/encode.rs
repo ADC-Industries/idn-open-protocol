@@ -173,7 +173,7 @@ pub(crate) fn open_video_encoder(
         }
         Err(e) => {
             // A machine set to the CPU takes the CPU's first, not only: one that won't
-            // open moves to the GPU's (bug run 2026-12).
+            // open moves to the GPU's.
             if side == Side::Any
                 && cpu_first
                 && let Some(g) = gpu

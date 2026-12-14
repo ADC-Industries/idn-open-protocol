@@ -244,7 +244,7 @@ impl Engine {
         let cursor_file = self.dir.join(cursor_file(&q.name));
         // One run of a cursor at a time: after a reload the old engine's run may still be
         // going (it stops between runs), and both read the same cursor and sent the same
-        // rows (deep bug run 2026-11-09). This one tries again at its next turn.
+        // rows. This one tries again at its next turn.
         let _running = if q.kind == Kind::Cursor {
             match CursorRun::take(&cursor_file) {
                 Some(g) => Some(g),
@@ -293,7 +293,7 @@ impl Engine {
         // group holding the last row waits for the next run, with every row from its
         // first on, so the cursor stops before all of its rows. (The last group to first
         // appear was held instead: with groups interleaved the one cut was sent, and the
-        // cursor passed the held one's rows for good; bug run 2026-12.)
+        // cursor passed the held one's rows for good.)
         if q.kind == Kind::Cursor && full && !q.group_by.is_empty() {
             let cut = page.last().map(|r| key_of(r, &q.group_by));
             match page.iter().position(|r| Some(key_of(r, &q.group_by)) == cut) {

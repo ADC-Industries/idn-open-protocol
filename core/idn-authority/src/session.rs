@@ -44,7 +44,7 @@ impl Authority {
             return Ok(());
         };
         // The hello's address: a relayed session's own socket is the relay's loopback one,
-        // and the directory sent that to everyone (bug run 2026-12).
+        // and the directory sent that to everyone.
         let address = peer;
         let rates = self.device_rates(&info.fingerprint);
         let r = self.enrolled_messages(
@@ -200,7 +200,7 @@ impl Authority {
             "idn_key_request" => {
                 // At the device's rate: each is an event for the host, as each withdrawal
                 // of one is, and a device asking and withdrawing without end pushed the
-                // host's other events out (bug run 2026-12).
+                // host's other events out.
                 let reply = if e.gate.key_request(&e.info.fingerprint) {
                     self.key_requested(m, e.conn_id, &e.info)
                 } else {

@@ -77,7 +77,7 @@ pub unsafe fn import_host(
             |what: &'static str| move |e: vk::Result| io::Error::other(format!("{what}: {e}"));
         // The whole buffer is bound as one storage buffer when pictures are copied out of
         // it: past the device's limits, not imported (the CPU copies) rather than a
-        // validation error at the first picture (bug run 2026-12).
+        // validation error at the first picture.
         let lim = device.limits();
         let most = lim.max_storage_buffer_binding_size.min(lim.max_buffer_size);
         let made = super::vk_share::with_vk(device, |instance, phys, dev| -> io::Result<_> {

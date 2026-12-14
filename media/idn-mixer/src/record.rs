@@ -256,7 +256,7 @@ impl Recorder {
         let (back, spare) = sync_channel::<Vec<Vec<f32>>>(depth);
         // Blocks made here, ahead, as many as can wait: the clock thread only ever takes a
         // spare (made on it while none had come back yet, 64 against a queue of 1500; a bug
-        // round, code review).
+        // round).
         for _ in 0..depth {
             // (Each its own capacity: a cloned empty Vec keeps none.)
             let b = (0..tracks.len())
@@ -290,7 +290,7 @@ impl Recorder {
     pub fn push(&self, inputs: &[Vec<f32>]) {
         let Some(tx) = &self.tx else { return };
         // The writer gone (it stopped at an error): nothing more taken, filled or freed on
-        // the clock (bug run 2026-12: each block freed one of the spares it had given
+        // the clock (each block freed one of the spares it had given
         // back, until none was left). None spare: every block is waiting for the writer
         // (the queue full), so this one is dropped, counted, as a full queue drops it
         // (nothing made on the clock thread).
@@ -402,7 +402,7 @@ fn write_loop(
             if stopped {
                 // The recording ends at the first error (a full disk, a part that couldn't
                 // be made): it went on with some tracks short and others whole, or past
-                // a WAV's 4 GB, the tracks no longer lined up (deep bug run 2026-11-09).
+                // a WAV's 4 GB, the tracks no longer lined up.
                 for (_, w, _) in &mut outs {
                     let _ = w.sync();
                 }
@@ -718,7 +718,7 @@ fn read_ahead(
     // to play (a recording with no frames), ended rather than going round again at once.
     let mut wrapped = false;
     loop {
-        // The blocks the desk played, freed here (not on its clock thread; code review).
+        // The blocks the desk played, freed here (not on its clock thread).
         while used.try_recv().is_ok() {}
         let mut g = lock.lock_ok();
         // (Checked under the lock: `Drop` sets it under the lock too, so its wakeup
@@ -854,7 +854,7 @@ impl Soundcheck {
     }
 
     /// A block [`Soundcheck::next`] gave, played: back to the reader, which frees it (the
-    /// clock thread freed one a block, a list a track; code review). With the reader that
+    /// clock thread freed one a block, a list a track). With the reader that
     /// far behind, freed here.
     pub fn done(&self, b: Block) {
         let _ = self.used.try_send(b);

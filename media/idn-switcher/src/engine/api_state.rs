@@ -369,7 +369,7 @@ impl Switcher {
                     AudioSource::FollowProgram => json!("program"),
                     AudioSource::Input(id) => json!({"input": id}),
                     AudioSource::Routed => json!("routed"),
-                    // (Wider than u16: channel 65535 from 0 is 65536; bug run 2026-12.)
+                    // (Wider than u16: channel 65535 from 0 is 65536.)
                     AudioSource::Card { device, first } => json!({"card": device, "first": u32::from(*first) + 1}),
                 },
                 "routable": sh.routing.router.lock_ok().is_some(),

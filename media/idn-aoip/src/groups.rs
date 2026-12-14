@@ -17,7 +17,7 @@ pub enum Ask {
 
 /// The thread that checks and holds the multicast flows' groups, one ask at a time: a
 /// check waits for answers (2.4 s, longer when the group is taken), which on the main
-/// loop held up every other flow's start meanwhile (bug run 2026-12). It ends when the
+/// loop held up every other flow's start meanwhile. It ends when the
 /// sender is dropped.
 pub fn spawn(
     server: Arc<Server>,
@@ -83,7 +83,7 @@ pub fn claim(
         }
     }
     server.reserve(group);
-    // Checked again with it held (§2.6 step 3; a bug run): two devices that
+    // Checked again with it held (§2.6 step 3): two devices that
     // picked one group at once both see the other; this one moves.
     if idn_aoip_device::mdns::group_taken(ip, group) {
         server.release(group);

@@ -39,7 +39,7 @@ pub(super) fn allowed_roots(
 /// resolved (links followed, `..` gone) and must end inside; one not there yet (a
 /// slideshow's picture, read when shown) must have its nearest existing folder inside and
 /// nothing but plain names below that. Anything else there (a device, a dangling link) is
-/// refused. (Consistency round 2026-12-02: any absolute path was taken.)
+/// refused. (any absolute path was taken.)
 pub(super) fn within(
     roots: &[std::path::PathBuf],
     p: &std::path::Path,
@@ -74,11 +74,10 @@ pub(super) fn within(
 /// Where a recording goes (§S.7): a name without a folder, or a relative path, in the
 /// recordings folder (made if missing; without a home, the switcher's `files` folder); any
 /// file only inside the allowed folders `roots` (the recordings, media or switcher's
-/// folder), its folder existing there (consistency round 2026-12-02: any absolute path,
+/// folder), its folder existing there (any absolute path,
 /// and relative ones with `..`, were written).
 /// A name already taken gets " (2)", " (3)", … before its extension: the muxer opened
-/// it for writing and an earlier recording of the same name was lost (deep bug run
-/// 2026-11-09).
+/// it for writing and an earlier recording of the same name was lost.
 #[cfg(feature = "ffmpeg")]
 pub(super) fn recording_path(
     f: &str,
@@ -89,7 +88,7 @@ pub(super) fn recording_path(
         return Err("file: a .mp4 or .mkv path".into());
     }
     // (Without a home: the switcher's own files' folder, never its folder itself, which
-    // holds its credentials; a bug run.)
+    // holds its credentials.)
     let base = recordings_dir().unwrap_or_else(|| files_dir_in(&state_dir()));
     if !p.is_absolute() {
         // Its folder below the recordings folder made, for plain names only.

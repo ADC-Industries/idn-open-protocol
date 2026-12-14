@@ -42,7 +42,7 @@ impl Switcher {
         }
         let sh = &self.shared;
         // Nor another output's (Preview, Multiview, Monitor, another mix): two sources of
-        // one name, and a screen could get either (bug run 2026-12).
+        // one name, and a screen could get either.
         let own = &sh.cfg.name;
         let taken = |s: &State| {
             ["Preview", "Multiview", "Monitor"]
@@ -107,7 +107,7 @@ impl Switcher {
         if let Some(o) = &old {
             // The frame clock holds copies (its sender, the frame's sound) until its next
             // frame: waited for, so that the last copy, and the closing (its connections
-            // ended, withdrawn), is this one, not the frame clock's (bug run 2026-12).
+            // ended, withdrawn), is this one, not the frame clock's.
             let t = Instant::now();
             while Arc::strong_count(o) > 1 && t.elapsed() < MIX_CLOSE_WAIT {
                 std::thread::sleep(Duration::from_millis(1));

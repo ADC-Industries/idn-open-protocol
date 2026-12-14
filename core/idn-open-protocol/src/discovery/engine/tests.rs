@@ -677,7 +677,7 @@ mod old_sources {
         let (mut ans, mut add) = (Vec::new(), Vec::new());
         let mut qs = Vec::new();
         let mut unicast = oneshot;
-        // (Since bug run 2026-12 a question asked again is answered once, its QU bit
+        // (A question asked again is answered once, its QU bit
         // still heard; it was answered again.)
         let mut asked = std::collections::BTreeSet::new();
         for (q, t, c) in &m.questions {
@@ -1552,7 +1552,7 @@ fn qu_srv_unicast_and_not_ours_empty() {
     );
 }
 
-/// A bug run: 128 channels and a query repeating one question: every answer
+/// 128 channels and a query repeating one question: every answer
 /// there once (EachOnce), each datagram within PACKET_MOST, each PTR with its SRV.
 #[test]
 fn big_answers_split_and_questions_once() {
@@ -1583,7 +1583,7 @@ fn big_answers_split_and_questions_once() {
         }
     }
     assert_eq!(ptrs, 128);
-    // All: the question asked twice, the PTRs once (bug run 2026-12).
+    // All: the question asked twice, the PTRs once.
     let twice = ask(
         &[(chan(0).service, TYPE_PTR), (chan(0).service, TYPE_PTR)],
         false,
@@ -1621,7 +1621,7 @@ fn big_answers_split_and_questions_once() {
     }
 }
 
-/// Bug run 2026-12: under the NDI sources' rules too, a query repeating one question (1365
+/// Under the NDI sources' rules too, a query repeating one question (1365
 /// copies fit a 9 KB query) is answered as if asked once, and no more than
 /// [`QUESTIONS_MOST`] questions of a query are looked at.
 #[test]
@@ -1792,7 +1792,7 @@ fn multicast_answers_once_a_second() {
 }
 
 /// PerRecord: a record is its data too (RFC 6762 §6): one instance's PTR multicast
-/// doesn't hold back another's, never sent, within the second (bug run 2026-12).
+/// doesn't hold back another's, never sent, within the second.
 #[test]
 fn one_instances_ptr_does_not_hold_back_anothers() {
     let entries = vec![source(0), source(1)];
@@ -2051,7 +2051,7 @@ fn announcements_merge_and_wait() {
     assert_eq!(p.due(t0 + Duration::from_millis(600)), None);
     let again = p.due(t0 + Duration::from_millis(1100)).unwrap();
     assert_eq!(again, vec!["a".to_owned(), "b".to_owned()]);
-    // c a second after its own first (bug run 2026-12: it went with a and b).
+    // c a second after its own first (it went with a and b).
     assert_eq!(
         p.due(t0 + Duration::from_millis(1350)),
         Some(vec!["c".to_owned()])
@@ -2061,7 +2061,7 @@ fn announcements_merge_and_wait() {
 }
 
 /// A name first announced while others wait to go again waits its own second, not
-/// theirs (RFC 6762 §8.3; bug run 2026-12).
+/// theirs (RFC 6762 §8.3).
 #[test]
 fn each_name_waits_its_own_second() {
     let t0 = Instant::now();

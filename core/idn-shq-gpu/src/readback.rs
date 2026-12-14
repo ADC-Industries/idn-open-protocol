@@ -182,7 +182,7 @@ impl Reconstructor {
         // the samples' buffer, and the coefficients' (about as large) under it.
         let most = most_bytes(&self.gpu.device);
         if bytes > most {
-            // Its own kind: that picture only, not the GPU failing (a bug run).
+            // Its own kind: that picture only, not the GPU failing.
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
                 format!(
@@ -256,11 +256,11 @@ impl Reconstructor {
         let word_bytes = (self.words.len() as u64 * 4).max(4);
         // Over what one binding may be: this picture on the CPU, the GPU untouched (an 8K
         // picture's buffers went over the default 128 MiB, and the error that made turned
-        // the GPU off for every source; a bug round).
+        // the GPU off for every source).
         let most = most_bytes(device);
         let slack = |n: u64| n * 5 / 4 / 4 * 4 + 4;
         if word_bytes > most || at > most {
-            // Its own kind: that picture only, not the GPU failing (a bug run).
+            // Its own kind: that picture only, not the GPU failing.
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
                 format!(

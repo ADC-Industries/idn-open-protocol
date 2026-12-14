@@ -27,7 +27,7 @@ pub const PARTS: [&str; 5] = [
 /// number and the join codes, each a named part of bytes. Files in its folder by default
 /// ([`ListFiles`], what [`Authority::open`] uses), or an application's store
 /// ([`Authority::open_with_stores`]: the IDN Site Manager's one site store, where the
-/// parts of one change are written in one transaction; code review 2026-12).
+/// parts of one change are written in one transaction).
 pub trait ListStore: Send + Sync {
     /// A part as last written; `None` when it never was (a new site). An error when it
     /// is there but can't be read: the authority then doesn't start (read as empty, a
@@ -118,7 +118,7 @@ impl Authority {
         std::fs::create_dir_all(&dir)?;
         // The site's machines listed but its CA key gone (a restore cut short after the
         // store, before the keys): no new CA is made beside them, whose certificates it
-        // could not check, with nothing said but another fingerprint (bug run 2026-12).
+        // could not check, with nothing said but another fingerprint.
         let ca_key = dir.join("ca.key");
         if !ca_key.exists()
             && read_text(&*lists_store, DEVICES_PART)?.is_some_and(|t| !t.trim().is_empty())
@@ -152,17 +152,17 @@ impl Authority {
             .transpose()?;
         // The device and denied lists: none yet is a new site; there but unreadable stops
         // the authority (read as empty, the CRL issued at once said nothing was revoked, a
-        // revoked machine accepted again; bug round 2026-11-09).
+        // revoked machine accepted again).
         let devices_text = read_text(&*lists_store, DEVICES_PART)?;
         let denied_text = read_text(&*lists_store, DENIED_PART)?;
         let relays_text = read_text(&*lists_store, RELAYS_PART)?;
         // The site's options likewise: read as none, a revoked API key's "not before" was
         // gone (the key worked again) and the version started over below what machines
-        // hold, so they ignored every change (a bug run). (The store says so: an error.)
+        // hold, so they ignored every change. (The store says so: an error.)
         let mut options = options_store.load()?.unwrap_or_default();
         // A line that can't be read stops it too: dropped, a revoked certificate's serial
         // left the next CRL, and a withdrawn machine's was "learned again" as active when
-        // it connected (code review 2026-12). The file stays in place for a person to
+        // it connected. The file stays in place for a person to
         // mend (started without it, the CRL would say nothing was revoked), a copy set
         // aside beside it as it was.
         let devices = match devices_text.as_deref().map(parse_devices).transpose() {
@@ -280,6 +280,7 @@ impl Authority {
             keys: Mutex::new(keys),
             events: Default::default(),
             traffic: Mutex::new(None),
+            node_link: Mutex::new(None),
             crl: Mutex::new(()),
             saving: Mutex::new(()),
             closing: std::sync::atomic::AtomicBool::new(false),
@@ -331,8 +332,8 @@ impl Authority {
         self.0.anchor.accept_crl(&der)?;
         // The number is written, but the site's devices get the CRL whether or not it
         // could be (a full disk): returned before the push, a failed write left every
-        // device trusting the revoked certificate, the new CRL in this anchor alone
-        // (code review 2026-12). The error is returned after. (A number lost this way
+        // device trusting the revoked certificate, the new CRL in this anchor alone. The error
+        // is returned after. (A number lost this way
         // is made up for at the next start: numbers are at least the time.)
         let written = self
             .0

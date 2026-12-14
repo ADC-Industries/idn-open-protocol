@@ -75,7 +75,7 @@ impl CardIn {
                     let mut again = idn_audio::reopen::Reopen::default();
                     while !stop.load(Ordering::Relaxed) {
                         // Lost (its driver ended the stream, unplugged): opened again
-                        // (idn_audio::reopen; bug run 2026-11-25: it stayed silent).
+                        // (idn_audio::reopen; it stayed silent).
                         let (lost, moved) = match &cap {
                             Some(c) => (c.status().state == idn_audio::DeviceState::Lost, c.stats().frames_in > 0),
                             None => (true, true),
@@ -179,7 +179,7 @@ impl CardOut {
                     let mut again = idn_audio::reopen::Reopen::default();
                     while !stop.load(Ordering::Relaxed) {
                         // Lost: opened again (idn_audio::reopen), its new lane taking the
-                        // old one's place (bug run 2026-11-25).
+                        // old one's place.
                         let lost = p.as_ref().is_none_or(|p| p.status().state == idn_audio::DeviceState::Lost);
                         if again.due(lost, false) {
                             p = None;

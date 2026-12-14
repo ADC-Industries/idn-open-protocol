@@ -149,7 +149,7 @@ impl NodeCore {
         self.tag_crashes();
         let Some(server) = server else {
             // No site, by choice: the auto-switch doesn't undo it while the Node runs
-            // (§N.43.2: "leaves every site inactive"; bug run 2026-12-02).
+            // (§N.43.2: "leaves every site inactive").
             self.pause_auto_switch();
             return Ok((self.compose(now, None), None));
         };
@@ -214,7 +214,7 @@ impl NodeCore {
         if self.site_locked() {
             return Err("this machine is locked by its site: its Site Manager lets it go".into());
         }
-        // A hold that came while the network was searched (bug run 2026-12-02).
+        // A hold that came while the network was searched.
         if auto && !self.site_holds.lock_ok().is_empty() {
             return Err("a program holds the auto-switch back".into());
         }
@@ -232,8 +232,7 @@ impl NodeCore {
         let from = now.site.clone().map(|s| self.record(&s));
         let s = self.compose(&now, Some(&slot));
         // The slot left goes only once the change is saved, if its join never finished
-        // (let go before a save that failed, the site still active had lost its folder,
-        // code review 2026-12).
+        // (let go before a save that failed, the site still active had lost its folder).
         self.commit(
             &now,
             s,
@@ -245,7 +244,7 @@ impl NodeCore {
         .map_err(|e| format!("saving: {e}"))?;
         if !auto {
             // Until the site chosen has been connected and lost again (§N.43.2): not the
-            // next turn it isn't connected yet (bug run 2026-12-02).
+            // next turn it isn't connected yet.
             self.pause_auto_switch();
         }
         let text = format!(
@@ -285,7 +284,7 @@ impl NodeCore {
         }
         let r = self.record(&slot);
         // A site still being joined: the join ends with it (its membership ran on in the
-        // deleted folder, and the Node looked for no other site, code review 2026-12).
+        // deleted folder, and the Node looked for no other site).
         let joining = self
             .trial_site
             .lock_ok()

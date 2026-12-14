@@ -177,14 +177,12 @@ fn a_switcher_service_embedded_in_this_process() {
 }
 
 /// A title's own data source set over the API (§S.20): a file only in the switcher's
-/// folder (or the media folder), refused elsewhere, by `add_input` and by `title` (bug run
-/// 2026-12-02).
+/// folder (or the media folder), refused elsewhere, by `add_input` and by `title`.
 fn title_data_only_from_its_folders(svc: &std::sync::Arc<Service>, dir: &std::path::Path) {
     let elsewhere = idn_common::testing::TempDir::new("idn-switcher-not-its-folder");
     let outside = elsewhere.join("secret.csv");
     std::fs::write(&outside, "Key\nhidden\n").unwrap();
-    // Its files folder; not its folder itself, which holds its credentials (bug run
-    // 2026-12-02).
+    // Its files folder; not its folder itself, which holds its credentials.
     let inside = dir.join("files/names.csv");
     std::fs::write(&inside, "Name\nSam\n").unwrap();
     let creds = dir.join("destinations.json");
@@ -219,7 +217,7 @@ fn title_data_only_from_its_folders(svc: &std::sync::Arc<Service>, dir: &std::pa
 /// Local files and folders (§S.17a) only in the switcher's folder, the media folder or
 /// the recordings folder: a file input, a slideshow's pictures and folder, a title's
 /// picture layer, recordings; refused elsewhere with the reason; `file://` is no network
-/// address (consistency round 2026-12-02).
+/// address.
 fn files_only_in_its_folders(svc: &std::sync::Arc<Service>, dir: &std::path::Path) {
     let elsewhere = idn_common::testing::TempDir::new("idn-switcher-files-elsewhere");
     let outside = elsewhere.join("secret.png");
@@ -608,7 +606,7 @@ fn undo_and_setups_after_whole_changes(svc: &std::sync::Arc<Service>, dir: &std:
     let _ = std::fs::remove_file(dir.join("setups/Before wide run.json"));
 }
 
-/// Inputs given by label (bug run 2026-12): a stinger's input set by label or as a cue
+/// Inputs given by label: a stinger's input set by label or as a cue
 /// sends it, one that names no input refused (the slot was emptied, answering ok); an
 /// edit by label undone as one by id (it left no step back, and undo undid an older edit).
 fn inputs_by_label(svc: &std::sync::Arc<Service>) {
@@ -646,7 +644,7 @@ fn inputs_by_label(svc: &std::sync::Arc<Service>) {
         .find(|i| i["id"].as_u64() == Some(id));
     assert_eq!(me.map(|i| &i["label"]), Some(&json!("Yellow")), "{st}");
     // A cue's command that takes its input as `input`, by label: run (it failed with
-    // "input: a number"; bug run 2026-12).
+    // "input: a number").
     let solo = json!({"do": "switcher", "command": "monitor_solo",
         "body": {"input": "Yellow", "on": true}});
     let n = cmd(
@@ -659,7 +657,7 @@ fn inputs_by_label(svc: &std::sync::Arc<Service>) {
     assert_eq!(svc.state()["monitor"]["solo"], json!([id]), "{r}");
     cmd("monitor_solo", json!({"input": id, "on": false}));
     cmd("cue_delete", json!({"n": n}));
-    // An id past 32 bits names no input, not this one cut down (bug run 2026-12).
+    // An id past 32 bits names no input, not this one cut down.
     let wide = id + (1u64 << 32);
     for (c, v) in [
         (
@@ -675,7 +673,7 @@ fn inputs_by_label(svc: &std::sync::Arc<Service>) {
         let r = svc.command(c, &v);
         assert!(r.is_err(), "{c} {v}: {r:?}");
     }
-    // Captions with a bad layer: refused, and nothing changed (bug run 2026-12).
+    // Captions with a bad layer: refused, and nothing changed.
     let on = svc.state()["captions"]["on"].clone();
     for layer in [json!(99_999_999_999u64), json!(4_000_000)] {
         let r = svc.command("captions", &json!({"on": on != true, "layer": layer}));
@@ -924,7 +922,7 @@ fn what_the_panel_did(svc: &std::sync::Arc<Service>) {
     );
 }
 
-/// Cue edits undone as cue edits (a bug run): the places follow both ways; a cue's
+/// Cue edits undone as cue edits: the places follow both ways; a cue's
 /// errors follow it; the current cue removed at the end leaves no next.
 fn cue_edits_undone(svc: &std::sync::Arc<Service>, names: &dyn Fn() -> Vec<String>) {
     let places = || {
@@ -1129,8 +1127,7 @@ fn tokens_and_the_audit(svc: &std::sync::Arc<Service>) {
     );
     assert_eq!(code, 200, "{v}");
     assert!(labels().contains(&"Red".to_owned()));
-    // Where the switcher connects is not a control token's (an administrator's settings;
-    // consistency round 2026-12-02).
+    // Where the switcher connects is not a control token's (an administrator's settings).
     let (code, v) = http(
         port,
         "POST",

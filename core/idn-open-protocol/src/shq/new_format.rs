@@ -54,7 +54,7 @@ pub(super) fn decode_new(
                 let r = decode_new_row(&mut BitReader::new(chunk), &mut row, &mut ctx, 0, cols);
                 if r.is_err() {
                     // The rows streamed so far fenced before the canvas goes back to the
-                    // pool, as the stores require (bug run 2026-12).
+                    // pool, as the stores require.
                     stream_done();
                     return r;
                 }

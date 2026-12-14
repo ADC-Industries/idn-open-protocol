@@ -23,9 +23,16 @@
 //! ```
 
 pub mod cache;
+pub mod filekinds;
 pub mod index;
+pub mod merge;
 pub mod server;
+pub mod sets;
 pub mod stream;
+
+pub use index::{FontNames, Rights, Set};
+pub use merge::Rev;
+pub use server::Caller;
 
 use idn_open_protocol::channel::{Channel, ChannelConfig, Handler, PathSink, Reply};
 use idn_open_protocol::trust::Enrollment;
@@ -35,6 +42,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// File ids of library items on the channel: `lib:` and the item's id.
@@ -72,12 +80,15 @@ pub mod kinds {
     pub const UPLOAD: &str = "idn.library.upload";
     /// `{"token"}` → `{"state", "done", "total", "item", "existing", "error"}`.
     pub const UPLOAD_STATE: &str = "idn.library.upload_state";
-    /// `{"id", "by", "confirm"?, "reason"?}` → `{"ok", "overridden"}` (into the trash).
+    /// `{"id", "by", "confirm"?, "reason"?, "rev"?, "overwrite"?}` → `{"ok", "overridden"}`
+    /// (into the trash). `rev`: the item's revision the caller last saw; a newer one is
+    /// refused with `changed_elsewhere {item}` unless `overwrite`.
     pub const DELETE: &str = "idn.library.delete";
     /// `{}` → `{"trash_days", "items": [{"id", "path", "size", "sha256", "at", "by",
-    /// "holders"}]}`.
+    /// "holders", "merged"}]}` (`merged`: the id it was merged into, else `null`).
     pub const TRASH: &str = "idn.library.trash";
-    /// `{"id"}` → `{"id", "path"}`: back from the trash.
+    /// `{"id", "as"?}` → `{"id", "path"}`: back from the trash. A copy merged into another
+    /// needs `as`: `"new"` (a new id) or `"unmerge"` (its old id, sets and marks back).
     pub const RESTORE: &str = "idn.library.restore";
     /// `{"holder", "how": "set"|"add"|"remove", "ids"}` → `{"count"}`.
     pub const MARKS: &str = "idn.library.marks";
@@ -86,14 +97,47 @@ pub mod kinds {
     pub const SPACE: &str = "idn.library.space";
     /// `{"trash_days"?}` → the space and settings.
     pub const SETTINGS: &str = "idn.library.settings";
-    /// `{"add": NAME, "path"}` / `{"remove": NAME}` / `{}` → `{"roots": {NAME: path}}`:
-    /// folders indexed in place (a NAS share; read-only; items `@NAME/…`).
+    /// `{"add": NAME, "path"}` / `{"remove": NAME}` / `{"share": NAME, "write"?,
+    /// "all_files"?}` / `{}` → `{"roots": {NAME: path}, "shares": {NAME: {"path", "write",
+    /// "all_files", "shared_index"}}}`: folders indexed in place (a NAS share; items
+    /// `@NAME/…`; read-only to the library unless its `write` switch is on).
     pub const ROOTS: &str = "idn.library.roots";
-    /// `{"id", "title", "tags"}` → the item: its title ("" its file's name) and tags.
+    /// `{"id", "title", "tags", "rev"?, "overwrite"?}` → the item: its title ("" its
+    /// file's name) and tags.
     pub const SET: &str = "idn.library.set";
-    /// `{"id", "folder", "confirm"?}` → `{"id", "path"}`: moved, its id kept (an item
-    /// held in use only with its name or id typed back).
+    /// `{"id", "folder", "confirm"?, "rev"?, "overwrite"?}` → `{"id", "path"}`: moved, its
+    /// id kept (an item held in use only with its name or id typed back).
     pub const MOVE: &str = "idn.library.move";
+    // Sets, duplicates and merges, attachments, programs' data, fonts.
+    /// `{}` → `{"sets": [set…], "top": [ids]}`; `{"id"}` → one set.
+    pub const SETS: &str = "idn.library.sets";
+    /// `{"name", "parent"?, "holder"?, "rights"?, "at"?}` → the set.
+    pub const SET_MAKE: &str = "idn.library.set_make";
+    /// `{"id", "holder"?, "rev"?, "overwrite"?, "name"?, "parent"?, "at"?, "rights"?,
+    /// "new_holder"?}` → the set.
+    pub const SET_CHANGE: &str = "idn.library.set_change";
+    /// `{"id", "holder"?, "rev"?, "how": "set"|"add"|"remove"|"move", "ids", "at"?}` →
+    /// the set.
+    pub const SET_ITEMS: &str = "idn.library.set_items";
+    /// `{"id", "holder"?, "with_children"?}` → `{"deleted": [ids]}`.
+    pub const SET_DELETE: &str = "idn.library.set_delete";
+    /// `{"prefer_holder"?, "kinds"?}` → `{"groups": [{"sha256", "suggest", "items"}],
+    /// "unhashed"}`.
+    pub const DUPLICATES: &str = "idn.library.duplicates";
+    /// `{"keep", "drop": [ids], "by", "holder"?, "confirm"?}` → `{"merged": [ids],
+    /// "refused": [{"id", "why"}]}`.
+    pub const MERGE: &str = "idn.library.merge";
+    /// `{"id", "to", "role"}` → the item: attached to another.
+    pub const ATTACH: &str = "idn.library.attach";
+    /// `{"id"}` → the item: its own again.
+    pub const DETACH: &str = "idn.library.detach";
+    /// `{"id", "holder", "data"}` → the item: a program's data on it (`null` removes it).
+    pub const ITEM_DATA: &str = "idn.library.item_data";
+    /// `{"family"?, "style"?}` → `{"items": [item…]}`: fonts.
+    pub const FONTS: &str = "idn.library.fonts";
+    /// `{"id", "kind", "rev"?}` → the item: what it is, said by a program (not guessed
+    /// from its file's ending).
+    pub const KIND: &str = "idn.library.kind";
 }
 
 /// What an item is, by its file's ending.
@@ -145,6 +189,14 @@ pub fn take_endings(endings: &[&str], kind: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// An item attached to another ([`Item::attachments`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Attachment {
+    pub id: String,
+    /// `subtitle`, `lyric-timing`, `colour-table`…
+    pub role: String,
+}
+
 /// One item of the library.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Item {
@@ -157,8 +209,22 @@ pub struct Item {
     pub sha256: Option<String>,
     /// What it is called (its file's name without the ending, unless given).
     pub title: String,
-    /// `video`, `picture` or `sound`.
+    /// `video`, `picture`, `sound`, `font`, `document`, `subtitle`, `package` or `other`.
     pub kind: String,
+    /// The item it goes with, and its role there (`subtitle`), if attached.
+    pub attached_to: Option<String>,
+    pub role: String,
+    /// The items attached to it.
+    pub attachments: Vec<Attachment>,
+    /// Programs' own data on it, by holder.
+    pub data: BTreeMap<String, Value>,
+    /// Goes up with every change to it: a change sent with an older one is refused
+    /// (`changed_elsewhere`) unless it says to overwrite.
+    pub rev: u64,
+    /// Ids merged into it: each answers as this item.
+    pub aliases: Vec<String>,
+    /// A font's names.
+    pub font: Option<FontNames>,
     /// The folder it is in ("" at the top).
     pub folder: String,
     /// Bytes.
@@ -189,7 +255,8 @@ impl Item {
         self.path.rsplit('/').next().unwrap_or(&self.path)
     }
 
-    fn to_json(&self) -> Value {
+    /// As the library sends it.
+    pub fn to_json(&self) -> Value {
         json!({
             "id": self.id, "path": self.path, "sha256": self.sha256,
             "title": self.title, "kind": self.kind, "folder": self.folder,
@@ -197,12 +264,60 @@ impl Item {
             "width": self.width, "height": self.height, "codec": self.codec,
             "alpha": self.alpha, "audio_tracks": self.audio_tracks,
             "tags": self.tags, "thumb": self.thumb,
+            "attached_to": self.attached_to, "role": self.role,
+            "attachments": self.attachments_json(), "data": self.data, "rev": self.rev,
+            "aliases": self.aliases, "font": self.font_json(),
         })
     }
 
-    fn from_json(v: &Value) -> Option<Item> {
+    fn attachments_json(&self) -> Value {
+        json!(
+            self.attachments
+                .iter()
+                .map(|a| json!({"id": a.id, "role": a.role}))
+                .collect::<Vec<_>>()
+        )
+    }
+
+    fn font_json(&self) -> Value {
+        self.font.as_ref().map_or(Value::Null, |f| {
+            json!({"family": f.family, "style": f.style, "weight": f.weight})
+        })
+    }
+
+    /// As a program reads it.
+    pub fn from_json(v: &Value) -> Option<Item> {
         let s = |k: &str| v[k].as_str().unwrap_or("").to_owned();
         Some(Item {
+            attached_to: v["attached_to"].as_str().map(str::to_owned),
+            role: s("role"),
+            attachments: v["attachments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| {
+                    Some(Attachment {
+                        id: a["id"].as_str()?.to_owned(),
+                        role: a["role"].as_str().unwrap_or("").to_owned(),
+                    })
+                })
+                .collect(),
+            data: v["data"]
+                .as_object()
+                .map(|d| d.iter().map(|(k, x)| (k.clone(), x.clone())).collect())
+                .unwrap_or_default(),
+            rev: v["rev"].as_u64().unwrap_or(0),
+            aliases: v["aliases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect(),
+            font: v["font"].as_object().map(|f| FontNames {
+                family: f["family"].as_str().unwrap_or("").to_owned(),
+                style: f["style"].as_str().unwrap_or("").to_owned(),
+                weight: f["weight"].as_u64().unwrap_or(400).min(1000) as u16,
+            }),
             id: v["id"].as_str()?.to_owned(),
             path: v["path"].as_str()?.to_owned(),
             sha256: v["sha256"].as_str().map(str::to_owned),
@@ -230,16 +345,19 @@ impl Item {
     }
 }
 
-/// What happened to an item ([`Library::changes`]).
+/// What happened to an item or a set ([`Library::changes`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     /// Its place.
     pub seq: u64,
     /// `added`, `removed`, `changed`, or `removed_in_use` (deleted although held in use,
-    /// confirmed by a person).
+    /// confirmed by a person); `set_changed`, `merged`, `unmerged`, `data_changed`.
     pub kind: String,
-    /// The item's id.
+    /// The item's id (a set's for `set_changed`).
     pub id: String,
+    /// The event's other fields (`merged`: `{"into"}`; `set_changed`: `{"what", "rev",
+    /// …}`; `data_changed`: `{"holder"}`), if any.
+    pub detail: Option<Value>,
 }
 
 /// The library's contents.
@@ -304,6 +422,13 @@ impl Catalog {
             put(&mut out, "audio_tracks", &it.audio_tracks, false);
             put(&mut out, "tags", &it.tags, false);
             put(&mut out, "thumb", &it.thumb, false);
+            put(&mut out, "attached_to", &it.attached_to, false);
+            put(&mut out, "role", &it.role, false);
+            put(&mut out, "attachments", &it.attachments_json(), false);
+            put(&mut out, "data", &it.data, false);
+            put(&mut out, "rev", &it.rev, false);
+            put(&mut out, "aliases", &it.aliases, false);
+            put(&mut out, "font", &it.font_json(), false);
             out.push(b'}');
         }
         out.extend_from_slice(b"]}");
@@ -339,9 +464,10 @@ impl Catalog {
     }
 }
 
-/// A file or folder name the library shows (not hidden, not a partial download).
+/// A file or folder name the library shows ([`filekinds::shown_name`]: not hidden, not
+/// the system's own, not a temp file or a partial download).
 fn shown(name: &str) -> bool {
-    !name.starts_with('.') && !name.ends_with(".part") && !name.ends_with(".ytdl")
+    filekinds::shown_name(name)
 }
 
 /// What IDN Data found of the item (`m`: its entry in [`META_FILE`]) taken in: only if
@@ -479,6 +605,67 @@ pub struct Library {
     /// The administrator's site token changes to the folders and settings carry
     /// ([`set_admin_token`](Self::set_admin_token)).
     admin_token: std::sync::Mutex<Option<String>>,
+    /// How many times an upload cut part way is pushed again
+    /// ([`set_upload_retries`](Self::set_upload_retries)).
+    upload_retries: AtomicU32,
+}
+
+/// How many times [`Library::upload`] pushes a file again after a cut (a connection lost,
+/// a stall) before it gives up, each time after the bytes the library holds
+/// ([`Library::set_upload_retries`]).
+pub const UPLOAD_RETRIES: u32 = 5;
+/// The wait before the first push again after a cut, doubled each time up to
+/// [`UPLOAD_RETRY_WAIT_MOST`].
+pub const UPLOAD_RETRY_WAIT: Duration = Duration::from_secs(1);
+/// The longest wait between pushes again.
+pub const UPLOAD_RETRY_WAIT_MOST: Duration = Duration::from_secs(8);
+
+/// The wait before push again number `n` (from 0).
+fn retry_wait(n: u32) -> Duration {
+    UPLOAD_RETRY_WAIT
+        .saturating_mul(1 << n.min(16))
+        .min(UPLOAD_RETRY_WAIT_MOST)
+}
+
+/// Whether an upload's push or state failed for a cut on the way (the connection lost
+/// or stalled, the way down a moment): tried again. A refusal, a bad request or no room
+/// is not.
+fn is_cut(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind as K;
+    matches!(
+        kind,
+        K::ConnectionReset
+            | K::ConnectionAborted
+            | K::ConnectionRefused
+            | K::NotConnected
+            | K::BrokenPipe
+            | K::TimedOut
+            | K::WouldBlock
+            | K::UnexpectedEof
+            | K::Interrupted
+            | K::NetworkDown
+            | K::NetworkUnreachable
+            | K::HostUnreachable
+    )
+}
+
+/// An upload's state, done: the item's id and whether it was there already.
+fn upload_done(s: &Value) -> (String, bool) {
+    (
+        s["item"].as_str().unwrap_or("").to_owned(),
+        s["existing"] == true,
+    )
+}
+
+/// An upload's state, failed: why.
+fn upload_failed(s: &Value) -> io::Error {
+    io::Error::other(
+        s["error"]
+            .as_str()
+            .filter(|e| !e.is_empty())
+            .unwrap_or("the upload failed")
+            .to_owned(),
+    )
 }
 
 impl Library {
@@ -549,6 +736,7 @@ impl Library {
                     host: String::new(),
                     name: v["name"].as_str().unwrap_or("").to_owned(),
                     admin_token: std::sync::Mutex::new(None),
+                    upload_retries: AtomicU32::new(UPLOAD_RETRIES),
                 })
             }
             Reply::Error(e) => Err(io::Error::other(e)),
@@ -666,6 +854,7 @@ impl Library {
                         host: i.fingerprint,
                         name: i.machine,
                         admin_token: std::sync::Mutex::new(None),
+                        upload_retries: AtomicU32::new(UPLOAD_RETRIES),
                     });
                 }
             }
@@ -742,6 +931,14 @@ impl Library {
                 seq: e["seq"].as_u64().unwrap_or(0),
                 kind: e["kind"].as_str().unwrap_or("").to_owned(),
                 id: e["id"].as_str().unwrap_or("").to_owned(),
+                detail: e.as_object().and_then(|o| {
+                    let rest: serde_json::Map<String, Value> = o
+                        .iter()
+                        .filter(|(k, _)| !matches!(k.as_str(), "seq" | "kind" | "id"))
+                        .map(|(k, x)| (k.clone(), x.clone()))
+                        .collect();
+                    (!rest.is_empty()).then_some(Value::Object(rest))
+                }),
             })
             .collect();
         Ok((
@@ -755,6 +952,12 @@ impl Library {
     /// checked; `progress` gets (bytes, total) as the library receives it. The item's id,
     /// and whether it was there already (the same SHA-256: that item, nothing added).
     /// Refused when it won't fit on the library's disk.
+    ///
+    /// A push cut part way (a connection lost, a stall) is sent again after a short wait,
+    /// from the bytes the library already holds, up to
+    /// [`set_upload_retries`](Self::set_upload_retries) times. The same file put into the
+    /// same folder again later (within 15 minutes of the cut) also goes on from there. A
+    /// refusal is not tried again.
     pub fn upload(
         &self,
         path: &Path,
@@ -773,53 +976,115 @@ impl Library {
             v["token"].as_str().unwrap_or("").to_owned(),
             v["file_id"].as_str().unwrap_or("").to_owned(),
         );
-        let pushed = match &self.way {
-            Way::Channel(c) => c.push(&self.host, &file_id, path, Duration::from_secs(10))?,
-            Way::Streams(s) => s.push(&file_id, path)?,
+        let tries = self.upload_retries.load(Ordering::Relaxed);
+        let mut cuts = 0;
+        // After a cut: a wait, then once more (the error itself once the tries are used).
+        let mut again = |e: io::Error| -> io::Result<()> {
+            if cuts >= tries {
+                return Err(e);
+            }
+            std::thread::sleep(retry_wait(cuts));
+            cuts += 1;
+            Ok(())
         };
-        match pushed {
-            Reply::Ok(_) => {}
-            Reply::Error(e) => return Err(io::Error::other(e)),
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "the library refused the file",
-                ));
+        loop {
+            let pushed = match &self.way {
+                Way::Channel(c) => c.push(&self.host, &file_id, path, Duration::from_secs(10)),
+                Way::Streams(s) => s.push(&file_id, path),
+            };
+            match pushed {
+                Ok(Reply::Ok(_)) => {}
+                Ok(Reply::Error(e)) => return Err(io::Error::other(e)),
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "the library refused the file",
+                    ));
+                }
+                Err(e) if is_cut(e.kind()) => {
+                    again(e)?;
+                    // (What the library made of it first: in already, or failed for good.)
+                    if let Ok(s) = self.upload_state(&token) {
+                        match s["state"].as_str().unwrap_or("") {
+                            "done" => return Ok(upload_done(&s)),
+                            "failed" => return Err(upload_failed(&s)),
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            if let Some(done) = self.upload_watch(&token, size, progress, &mut again)? {
+                return Ok(done);
             }
         }
+    }
+
+    /// How many times [`upload`](Self::upload) pushes a file again after a cut before it
+    /// gives up ([`UPLOAD_RETRIES`]; 0: never).
+    pub fn set_upload_retries(&self, tries: u32) {
+        self.upload_retries.store(tries, Ordering::Relaxed);
+    }
+
+    fn upload_state(&self, token: &str) -> io::Result<Value> {
+        self.ask_json(
+            kinds::UPLOAD_STATE,
+            json!({"token": token}).to_string().as_bytes(),
+        )
+    }
+
+    /// An upload's state followed until it is in (the item), failed (the error) or cut
+    /// (`None`, after `again`: to be pushed again).
+    fn upload_watch(
+        &self,
+        token: &str,
+        size: u64,
+        progress: &mut dyn FnMut(u64, u64),
+        again: &mut dyn FnMut(io::Error) -> io::Result<()>,
+    ) -> io::Result<Option<(String, bool)>> {
         let mut quiet = Instant::now();
         let mut last = 0;
         loop {
-            let s = self.ask_json(
-                kinds::UPLOAD_STATE,
-                json!({"token": token}).to_string().as_bytes(),
-            )?;
+            let s = match self.upload_state(token) {
+                Ok(s) => s,
+                // (The way to the library down a moment: asked again.)
+                Err(e) if is_cut(e.kind()) => {
+                    again(e)?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let done = s["done"].as_u64().unwrap_or(0);
             progress(done, size);
             match s["state"].as_str().unwrap_or("") {
-                "done" => {
-                    return Ok((
-                        s["item"].as_str().unwrap_or("").to_owned(),
-                        s["existing"] == true,
-                    ));
-                }
-                "failed" => {
-                    return Err(io::Error::other(
-                        s["error"]
-                            .as_str()
-                            .unwrap_or("the upload failed")
-                            .to_owned(),
-                    ));
+                "done" => return Ok(Some(upload_done(&s))),
+                "failed" => return Err(upload_failed(&s)),
+                // Stopped part way, what arrived kept: pushed again.
+                "cut" => {
+                    let why = s["error"].as_str().unwrap_or("").to_owned();
+                    again(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        format!("the upload was cut: {why}"),
+                    ))?;
+                    return Ok(None);
                 }
                 _ => {}
             }
             if done != last {
                 (last, quiet) = (done, Instant::now());
             } else if quiet.elapsed() > Duration::from_secs(60) {
-                return Err(io::Error::new(
+                let e = io::Error::new(
                     io::ErrorKind::TimedOut,
                     "the upload made no progress for a minute",
-                ));
+                );
+                // Bytes still to come and none arriving: pushed again (the push stalled
+                // gives way to the new one). All in and being checked: not.
+                if done < size {
+                    again(e)?;
+                    return Ok(None);
+                }
+                return Err(e);
             }
             std::thread::sleep(Duration::from_millis(250));
         }
@@ -932,7 +1197,7 @@ impl Library {
 
     /// Indexes the folder `path` on the library's machine (a NAS share mounted there; a
     /// full path) in place as `name`: its files listed as `@NAME/…`, with ids and SHA-256s,
-    /// read-only to the library.
+    /// read-only to the library until [`set_share`](Self::set_share) turns writing on.
     /// Needs an administrator's token ([`set_admin_token`](Self::set_admin_token)).
     pub fn add_root(&self, name: &str, path: &str) -> io::Result<()> {
         self.ask_admin(kinds::ROOTS, json!({"add": name, "path": path}))
@@ -942,6 +1207,25 @@ impl Library {
     /// Needs an administrator's token ([`set_admin_token`](Self::set_admin_token)).
     pub fn remove_root(&self, name: &str) -> io::Result<()> {
         self.ask_admin(kinds::ROOTS, json!({"remove": name}))
+    }
+
+    /// Indexed folder `name`'s switches (those given): `write` (moves, deletes, merges and
+    /// uploads there) and `all_files` (every file an item, not only media).
+    /// Needs an administrator's token ([`set_admin_token`](Self::set_admin_token)).
+    pub fn set_share(
+        &self,
+        name: &str,
+        write: Option<bool>,
+        all_files: Option<bool>,
+    ) -> io::Result<()> {
+        let mut v = json!({"share": name});
+        if let Some(w) = write {
+            v["write"] = json!(w);
+        }
+        if let Some(a) = all_files {
+            v["all_files"] = json!(a);
+        }
+        self.ask_admin(kinds::ROOTS, v)
     }
 
     /// How long deleted items stay in the trash (1–365 days).
@@ -1101,6 +1385,22 @@ fn load_meta(dir: &Path) -> Value {
 mod tests {
     use super::*;
 
+    /// An upload is pushed again after a cut on the way, never after a refusal; the waits
+    /// between grow and stay short.
+    #[test]
+    fn only_a_cut_upload_is_pushed_again() {
+        use io::ErrorKind as K;
+        for k in [K::ConnectionReset, K::ConnectionAborted, K::TimedOut, K::UnexpectedEof] {
+            assert!(is_cut(k), "{k:?}");
+        }
+        for k in [K::PermissionDenied, K::InvalidInput, K::NotFound, K::StorageFull, K::Other] {
+            assert!(!is_cut(k), "{k:?}");
+        }
+        let waits: Vec<u64> = (0..6).map(|n| retry_wait(n).as_secs()).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 8, 8]);
+        assert_eq!(retry_wait(u32::MAX), UPLOAD_RETRY_WAIT_MOST);
+    }
+
     #[test]
     fn file_names_made_safe() {
         assert_eq!(
@@ -1121,8 +1421,8 @@ mod tests {
     }
 
     /// The catalog from the index: lasting ids, titles and tags from the index, IDN
-    /// Data's facts by id (only for this very file); hidden files, partial downloads and
-    /// other files left out; the same read beside the keeper ([`server::read_catalog`]).
+    /// Data's facts by id (only for this very file); hidden files and partial downloads
+    /// left out; the same read beside the keeper ([`server::read_catalog`]).
     #[test]
     fn a_folder_becomes_a_catalog() {
         let dir = idn_common::testing::TempDir::new("library");
@@ -1138,7 +1438,12 @@ mod tests {
         assert_eq!(c.folders, ["Empty", "Sunday"]);
         let mut paths: Vec<&str> = c.items.iter().map(|i| i.path.as_str()).collect();
         paths.sort();
-        assert_eq!(paths, ["Background.png", "Sunday/Welcome.mp4"]);
+        // (Every file in the library's own folder is an item, of its kind.)
+        assert_eq!(paths, ["Background.png", "Sunday/Welcome.mp4", "notes.txt"]);
+        assert_eq!(
+            c.items.iter().find(|i| i.path == "notes.txt").map(|i| i.kind.as_str()),
+            Some("document")
+        );
         let w = c
             .items
             .iter()

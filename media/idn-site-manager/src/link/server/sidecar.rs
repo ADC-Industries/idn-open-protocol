@@ -39,7 +39,7 @@ const SETTLE_WITHIN: Duration = Duration::from_millis(1500);
 /// The most a stop waits to give back the router's forward (beside the settling).
 const STOP_UNMAP_WITHIN: Duration = Duration::from_secs(1);
 /// The most a stop waits for the closed links' `Offline` events and the journal's queue
-/// to be written (bug run 2026-12: they were dropped), and how often it looks.
+/// to be written (they were dropped), and how often it looks.
 const JOURNAL_DRAIN_WITHIN: Duration = Duration::from_secs(1);
 const JOURNAL_DRAIN_EVERY: Duration = Duration::from_millis(10);
 
@@ -243,7 +243,7 @@ impl SiteManager {
         self.journal_drained(JOURNAL_DRAIN_WITHIN).await;
         // The audit's lines waiting committed and its writer closed (off the runtime's
         // workers): a line written from now on goes to the folder's file, not lost when
-        // the program ends (code review 2026-12).
+        // the program ends.
         let me = self.clone();
         let _ = tokio::task::spawn_blocking(move || me.audit_close()).await;
         // Its tasks for its life ended and the QUIC endpoint closed: nothing holds it
@@ -359,7 +359,7 @@ mod tests {
     }
 
     /// Events queued for the journal as a stop begins (the closed links' `Offline`) are
-    /// written before its task ends (bug run 2026-12: the task was ended with them queued).
+    /// written before its task ends (the task was ended with them queued).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stop_writes_the_journals_queue_first() {
         let d = idn_common::testing::TempDir::new("idn-sm-stop-journal");
@@ -389,7 +389,7 @@ mod tests {
 
     /// A link-only Site Manager (a sidecar, a tenant) withdraws the administrator's tokens
     /// at its start when the site password was reset while it was stopped (the
-    /// `admin-password` command's own call), as the full one does (bug run 2026-12).
+    /// `admin-password` command's own call), as the full one does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_password_reset_while_stopped_withdraws_the_admins_tokens() {
         use idn_open_protocol::trust::token;
@@ -418,7 +418,7 @@ mod tests {
 
     /// A link-only Site Manager switches off every person's login tokens at its start after
     /// a restore that didn't keep them (`restore`, `restore-snapshot`), as the full one
-    /// does, and the mark goes (bug run 2026-12b B1: a sidecar or tenant never did, and
+    /// does, and the mark goes (a sidecar or tenant never did, and
     /// `tokens` listed none while the mark stayed).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_restore_switches_off_login_tokens_at_a_link_only_start() {
@@ -447,8 +447,8 @@ mod tests {
 
     /// A link-only Site Manager follows a site password reset made while it runs, with no
     /// panel and no restart, at its look every 5 s: the administrator's tokens withdrawn
-    /// when the reset says to remove them, kept when it says to keep them (bug run 2026-12b
-    /// B2: nothing followed until the next start).
+    /// when the reset says to remove them, kept when it says to keep them (nothing
+    /// followed until the next start before).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_password_reset_while_running_is_followed() {
         use idn_open_protocol::trust::token;

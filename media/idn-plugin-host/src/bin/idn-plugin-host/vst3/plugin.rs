@@ -58,7 +58,7 @@ pub struct Vst3Processor {
     from_main: ToAudio,
     pending: Vec<(u32, f64)>,
     /// The block's place and the rate, handed to the plugin each block (many read it
-    /// without asking whether there is one: tempo-synced delays, meters; code review).
+    /// without asking whether there is one: tempo-synced delays, meters).
     context: ProcessContext,
     /// No events (notes): an empty list rather than none, for the same plugins.
     _events: ComWrapper<NoEvents>,
@@ -115,7 +115,7 @@ pub fn open(
         return Err("it didn't initialise".into());
     }
     // From here an error tears down what was made, in VST3's order, before the module can
-    // go (its objects kept each other alive, then ran code unloaded; a bug round).
+    // go (its objects kept each other alive, then ran code unloaded).
     let mut guard = Teardown {
         component: component.clone(),
         controller: None,
@@ -431,7 +431,7 @@ impl Plugin for Vst3 {
 
     fn save(&mut self) -> Vec<u8> {
         // The component's state, with its length, then the controller's; either empty
-        // when it keeps none (not what it may have half written; code review).
+        // when it keeps none (not what it may have half written).
         let mut out = Vec::new();
         let (s, sp) = stream_with(&[]);
         // SAFETY: our stream, alive past the call; the plugin's live objects, on the main thread.
@@ -461,7 +461,7 @@ impl Plugin for Vst3 {
         let ctrl = &state[4 + n..];
         // No component state (a plugin that keeps none): nothing to give it. One it gives
         // back as not implemented is taken as loaded, as VST3 has plugins without state
-        // answer (code review: the chain failed at every start).
+        // answer (the chain failed at every start).
         if !comp.is_empty() {
             let (_s, sp) = stream_with(comp);
             // SAFETY: our streams, alive past each call; the plugin's live objects, on the

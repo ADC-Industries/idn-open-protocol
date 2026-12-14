@@ -176,7 +176,7 @@ fn a_large_file_each_way_and_a_resumed_fetch() {
     wait("linked again", 20, || n.status().connected);
     // Resumed, not started over: the part never goes below what was held while the rest
     // comes (one started over is discarded and grows again from 0). Watched throughout,
-    // not once before the offer came again (bug run 2026-12).
+    // not once before the offer came again.
     let mut least = u64::MAX;
     wait("the resumed file whole", 60, || {
         if let Ok(m) = std::fs::metadata(&part) {

@@ -27,7 +27,7 @@ impl Console {
             (_, name, _) => name.unwrap_or("").to_owned(),
         };
         // The strip's load error before the change: one it had already (another plugin's,
-        // or the strip stuck) isn't the added plugin's (bug run 2026-12: a plugin that
+        // or the strip stuck) isn't the added plugin's (a plugin that
         // loaded was taken out for it, with the other's error).
         let mut now = self.settings();
         let had = plugins::strip(&mut now, v).ok().and_then(|(_, chain)| {
@@ -87,7 +87,7 @@ impl Console {
         })?;
         // Added but not loaded (not a plugin, or it failed): taken out again. (Not for a
         // plugin of the strip set aside after a crash: that one is said with the errors,
-        // and the strip's others, this one too, still run; code review.)
+        // and the strip's others, this one too, still run.)
         if let Some((chain, at, key)) = added
             && let Some(e) = self
                 .shared
@@ -103,7 +103,7 @@ impl Console {
             let e = e["error"].as_str().unwrap_or("").to_owned();
             // Only if it is still there (the chain may have changed in the seconds the
             // plugin took to fail: removing by place took out another plugin, or past the
-            // end panicked; deep bug run 2026-11-09).
+            // end panicked).
             self.edit(false, |s| {
                 let list = plugins::strip(s, v)?.0;
                 let i = if list.get(at).is_some_and(|p| p.key == key) {

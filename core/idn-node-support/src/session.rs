@@ -178,8 +178,7 @@ fn run(cfg: Config, stop: &AtomicBool) {
                 } else {
                     sup.stop_all();
                     // Said, so the Node drops this runner's last states (all "up", they
-                    // hid the states of the runner that has the services now; bug run
-                    // 2026-12).
+                    // hid the states of the runner that has the services now).
                     let _ = n.request(Element::new("services_state").with_attr("here", "false"));
                 }
                 // Another computer asks to link (§N.32): who, and the code to compare
@@ -470,7 +469,7 @@ fn report_encoders(node: Arc<Node>, endpoint: Option<String>) {
             Some(l)
         });
         // A failed probe isn't told as an empty list: the Node, still without one, asks
-        // again next round (it took the empty list as the answer for good; bug run 2026-12).
+        // again next round (it took the empty list as the answer for good).
         if let Some(list) = list {
             let mut e = Element::new("encoders");
             for (p, c, by) in &list {

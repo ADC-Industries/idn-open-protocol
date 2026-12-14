@@ -226,7 +226,7 @@ fn the_gpu_makes_what_the_cpu_makes() {
 /// A zoom whose preview is not the program's shape (4:3 in 16:9), without and with alpha,
 /// and a stinger's clip of another shape without alpha: the GPU makes what the CPU makes,
 /// the preview's bars zoomed with it (they popped in at the end on the GPU) and the clip's
-/// bars black over the bus (code review 2026-12).
+/// bars black over the bus.
 #[test]
 fn a_zoom_and_a_stinger_of_another_shape_as_on_the_cpu() {
     let _one = crate::GPU_TESTS.lock_ok();

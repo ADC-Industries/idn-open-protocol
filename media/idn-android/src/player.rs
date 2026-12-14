@@ -32,8 +32,12 @@ pub trait VideoOut: Send {
     /// size is on its way to the screen.
     fn frame(&mut self, v: &CompressedVideo) -> io::Result<()>;
     /// Pictures the decoder finished since the last call: released to the screen at their
-    /// moments. Called often while a feed plays. The size of the last one, if any.
-    fn poll(&mut self) -> Option<(u32, u32)>;
+    /// moments. Called often while a feed plays. The size of the last one (as received)
+    /// and the turn it is shown with (clockwise degrees), if any.
+    fn poll(&mut self) -> Option<((u32, u32), u16)>;
+    /// The turn pictures are shown with from now on (clockwise: 0, 90, 180 or 270), from
+    /// the feed's next keyframe.
+    fn rotate(&mut self, degrees: u16);
     /// The decoder closed (a new feed's first keyframe opens it again).
     fn reset(&mut self);
     /// Pictures put on the screen, dropped (late or no surface), failed to decode.
@@ -383,6 +387,7 @@ impl Run {
                 let group_before = self.screen.sync_group();
                 let pick_before = self.pick();
                 self.screen.set_settings(settings);
+                self.video.rotate(self.screen.rotation());
                 // A new wall group: the feed received again in it, without a gap.
                 if self.screen.sync_group() != group_before && self.screen.wants_feed() {
                     self.open_feed();
@@ -625,7 +630,7 @@ impl Run {
             };
             self.handle(e);
         }
-        if let Some(size) = self.video.poll() {
+        if let Some((size, turn)) = self.video.poll() {
             // The feed's own picture plays it; the one before it (still shown while the
             // new one connects) is only held (§D.8.4: `after_s` runs from the new feed).
             let feed = self.screen.feed();
@@ -637,9 +642,9 @@ impl Run {
                 None => true,
             };
             if current {
-                self.screen.picture(size);
+                self.screen.picture(size, turn);
             } else {
-                self.screen.held_picture(size);
+                self.screen.held_picture(size, turn);
             }
         }
     }
@@ -866,9 +871,10 @@ mod tests {
         fn frame(&mut self, _: &CompressedVideo) -> io::Result<()> {
             Ok(())
         }
-        fn poll(&mut self) -> Option<(u32, u32)> {
+        fn poll(&mut self) -> Option<((u32, u32), u16)> {
             None
         }
+        fn rotate(&mut self, _: u16) {}
         fn reset(&mut self) {}
         fn counts(&self) -> (u64, u64, u64) {
             (0, 0, 0)

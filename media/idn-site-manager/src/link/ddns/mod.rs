@@ -27,7 +27,7 @@ pub const DUCKDNS: &str = "https://www.duckdns.org/update";
 /// What it keeps: the address last sent, when, and a salted fingerprint of the provider
 /// settings it was sent with. A row of the site's store
 /// ([`crate::site_state::SITE_STATE`]) under the name its file had in the Site Manager's
-/// folder until 2026-12-09 (code review).
+/// folder until 2026-12-09.
 pub const STATE_FILE: &str = "ddns.json";
 /// `IDN_DDNS_CHECK_S`'s default, and its bounds.
 pub const CHECK_DEFAULT: Duration = Duration::from_secs(300);
@@ -784,7 +784,6 @@ mod tests {
 
     /// The state a Site Manager from before kept in `ddns.json` is moved into the store
     /// once (the file gone), read back after a restart, and a later update lands there
-    /// (code review 2026-12).
     #[test]
     fn the_state_file_moves_into_the_store() {
         let d = idn_common::testing::TempDir::new("idn-ddns-move");

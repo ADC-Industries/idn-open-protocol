@@ -52,7 +52,7 @@ fn feed_puts_audio_on_the_desk_inputs() {
     // Beyond the desk's inputs is refused (8 inputs; from 8, two channels reach 9).
     assert!(c.feed("prog", 8, 48_000, &block).is_err());
     // A feed from input 3 is heard on channels 3 and 4 (each on its own input), not on 1
-    // and 2; the same name reuses its lane (bug run 2026-12: neither was checked).
+    // and 2; the same name reuses its lane (neither was checked).
     let tone: Vec<f32> = (0..480).map(|k| 0.3 * (k as f32 * 0.13).sin()).collect();
     let peak_in = |ch: usize| c.meters()["ch"][ch][0].as_f64().unwrap();
     let heard = || peak_in(2) > -20.0 && peak_in(3) > -20.0;
@@ -375,7 +375,7 @@ fn filters_switch_at_their_last_frequency() {
     c.channel(1, &json!({"hpf": 0.0})).unwrap();
     assert_eq!((ch(&c).hpf, ch(&c).hpf_last), (0.0, 200.0));
     assert!(c.channel(1, &json!({"hpf_on": "yes"})).is_err());
-    // Off with a frequency: the one it comes back on at (a bug run).
+    // Off with a frequency: the one it comes back on at.
     c.channel(1, &json!({"hpf_on": false, "hpf": 120.0}))
         .unwrap();
     assert_eq!((ch(&c).hpf, ch(&c).hpf_last), (0.0, 120.0));
@@ -450,13 +450,13 @@ fn a_linked_pairs_second_channel_patches_its_first() {
     c.channel(4, &json!({"fader": -20.0})).unwrap();
     let s = c.settings();
     assert_eq!((s.channels[2].fader, s.channels[3].fader), (-10.0, -20.0));
-    // Only an odd-numbered channel starts a pair (a bug run).
+    // Only an odd-numbered channel starts a pair.
     let e = c.channel(4, &json!({"link": true})).unwrap_err();
     assert!(e.contains("odd"), "{e}");
     assert!(!c.settings().channels[3].link);
 }
 
-/// What reads a linked pair's second reads the pair (a bug run–M4): a surface's
+/// What reads a linked pair's second reads the pair: a surface's
 /// mute toggles and lights, recall safe set from either side, presets and copies, a
 /// scoped recall naming the second.
 #[test]
@@ -525,7 +525,7 @@ fn a_linked_pairs_second_reads_as_the_pair() {
 }
 
 /// A snapshot saved before the filters' last frequencies (hpf_last, lpf_last) were kept
-/// isn't "changed" right after its recall (a bug run): snapshots are made what the
+/// isn't "changed" right after its recall: snapshots are made what the
 /// desk's settings are made on loading.
 #[test]
 fn an_older_snapshot_is_unchanged_after_its_recall() {
@@ -794,8 +794,8 @@ fn the_clock_can_follow_a_named_device() {
     assert_eq!(c.state()["clock"]["device"], Value::Null);
 }
 
-/// The clock won't follow the desk's own output, nor its IEM flow's, made or not (bug run
-/// 2026-12: the IEM flow's was taken, and the desk followed itself).
+/// The clock won't follow the desk's own output, nor its IEM flow's, made or not (
+/// the IEM flow's was taken, and the desk followed itself).
 #[test]
 fn the_clock_wont_follow_the_desks_own_outputs() {
     let c = small("Own clock");
@@ -915,7 +915,7 @@ fn the_state_adds_up_the_desks_delays() {
     c.command("desk", &json!({"output_delay": [0.0, 12.5]}))
         .unwrap();
     let l = c.state()["latency"].clone();
-    // (The delay taken, and counted: bug run 2026-12, neither was checked.)
+    // (The delay taken, and counted: neither was checked before.)
     assert_eq!(l["output_delay_ms"], 12.5, "{l}");
     assert!(l["block_ms"].as_f64().unwrap() > 0.0);
     assert_eq!(l["input_ms"], 10.0);
@@ -935,7 +935,7 @@ fn the_state_adds_up_the_desks_delays() {
 }
 
 /// A recall's fade is set in its own change's turn: one waiting for its turn has set none
-/// yet, for another change to take (bug run 2026-12: one recall got the other's fade).
+/// yet, for another change to take (one recall got the other's fade).
 #[test]
 fn a_recalls_fade_waits_for_its_turn() {
     let c = Arc::new(small("fade turn"));
@@ -958,8 +958,8 @@ fn a_recalls_fade_waits_for_its_turn() {
     );
 }
 
-/// `output` with a source refused changes nothing: its delay isn't set either (bug run
-/// 2026-12: the delay stayed, with an error).
+/// `output` with a source refused changes nothing: its delay isn't set either (
+/// the delay stayed, with an error).
 #[test]
 fn a_refused_output_changes_nothing() {
     let c = small("output");
@@ -1145,7 +1145,7 @@ fn bad_endpoint_ids_are_made_unique_on_load() {
 }
 
 /// A desk file edited by hand with an endpoint named as the IEM flow (any case): not
-/// published, as the commands refuse that name; the others are (bug run 2026-12).
+/// published, as the commands refuse that name; the others are.
 #[test]
 fn an_endpoint_named_as_the_iem_flow_in_a_desk_file_isnt_published() {
     let dir = idn_common::testing::TempDir::new("mixer-endpoint-iem-name");

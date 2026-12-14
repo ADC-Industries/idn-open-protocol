@@ -398,7 +398,7 @@ impl Place {
     }
 
     /// A new lead (and largest packet): the writing moves by the difference, the reading
-    /// goes on as it was (a bug run: a new place resynced both, a click on every
+    /// goes on as it was (a new place resynced both, a click on every
     /// input). Moved on, the gap is made silent; moved back, the newer block is written
     /// over what was written for that time and not yet sent.
     pub fn set_lead(&mut self, lead: usize, packet: usize) {

@@ -61,7 +61,7 @@ pub struct Config {
     /// How it answers ([`Rules::DEVICE`], [`Rules::SOURCES`]).
     pub rules: Rules,
     /// Only the mDNS groups this socket joined, on its interfaces, are heard (Linux
-    /// `IP_MULTICAST_ALL` off; a bug run: every interface's mDNS came in where any
+    /// `IP_MULTICAST_ALL` off; every interface's mDNS came in where any
     /// program had joined it, and devices' addresses flipped between networks): the device.
     /// Not the NDI sources or the DNS-SD services, which always heard every group the host
     /// joined (with `--iface`, queries from the host's other networks too) and answer them
@@ -77,7 +77,7 @@ pub struct Config {
     pub thread_name: String,
 }
 
-/// The responses a responder hears, for a browser in the same program (a bug run: a
+/// The responses a responder hears, for a browser in the same program (a
 /// second socket on 5353 in one process took a share of the unicast datagrams, so some
 /// never reached the responder), and its socket to ask from.
 pub struct Heard {
@@ -206,14 +206,14 @@ impl Engine {
     /// The instances published from now on, under the host label `host`: goodbyes for
     /// those that went (every old one, and the old host's address, when the host changed),
     /// the new and changed ones announced (their SRV and TXT flush the old). One whose TXT
-    /// or port changed isn't said goodbye to (a bug run: controllers saw a channel go
+    /// or port changed isn't said goodbye to (controllers saw a channel go
     /// and come back).
     pub fn set(&self, entries: Vec<Entry>, host: String) {
         let i = &self.inner;
         let new: Vec<String> = {
             // The new ones stored in the same hold as the old are read, and the goodbyes
             // sent in it: the thread can't answer or announce from the old ones after them
-            // (a bug run: a renamed instance announced again just after its goodbye).
+            // (a renamed instance announced again just after its goodbye).
             let mut c = i.content.lock_ok();
             let old_host = c.host.clone();
             let same_host = old_host.label == host;
@@ -240,7 +240,7 @@ impl Engine {
             i.goodbye(&gone, &old_host, !same_host);
             new
         };
-        // Announced by the thread, as they are when it sends (a bug run).
+        // Announced by the thread, as they are when it sends.
         self.announce(new);
     }
 
@@ -283,7 +283,7 @@ impl Engine {
             .multicast_all(&dns::encode_response(0, &[bye], &[]));
     }
 
-    /// The responses heard on its socket, from now on, and the socket (a bug run).
+    /// The responses heard on its socket, from now on, and the socket.
     pub fn tap(&self) -> Heard {
         // Room for every device's channel answers at once while a browser resolves (a bug
         // run: goodbyes were dropped from a 256-deep tap).
@@ -311,11 +311,11 @@ impl Drop for Engine {
     fn drop(&mut self) {
         let i = &self.inner;
         i.stop.store(true, Ordering::Relaxed);
-        // Nothing answered after the goodbyes (a bug run: the thread answered with live
+        // Nothing answered after the goodbyes (the thread answered with live
         // records once more, and caches kept the device).
         let c = std::mem::take(&mut *i.content.lock_ok());
         i.goodbye(&c.entries, &c.host, true);
-        // The records it held go too (a bug run).
+        // The records it held go too.
         let held: Vec<Record> = c
             .held
             .iter()
@@ -475,7 +475,7 @@ impl Inner {
         }
         let (n, from) = match self.net.sock.recv_from(&mut st.buf) {
             Ok(got) => got,
-            // (A read timeout, as Windows tells it too: nothing came; a bug run.)
+            // (A read timeout, as Windows tells it too: nothing came.)
             Err(e) if idn_common::backoff::retry_at_once(&e) => return,
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(200));
@@ -508,7 +508,7 @@ impl Inner {
             }
         }
         // The asker's link is looked up (maybe a walk of the system's interfaces) without
-        // the content lock, so set and announce don't wait on it (bug run 2026-12).
+        // the content lock, so set and announce don't wait on it.
         let now = Instant::now();
         let rules = &self.config.rules;
         // (With Reach::Anywhere, nobody is looked up.)

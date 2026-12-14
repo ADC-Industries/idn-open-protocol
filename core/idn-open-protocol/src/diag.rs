@@ -398,8 +398,8 @@ pub fn tail(path: &Path, max: u64) -> std::io::Result<(String, bool)> {
 /// [`tail`], the file (as opened, not as named) also owned by `owner` when given: an
 /// account number on Unix; on Windows the account's SIDs, comma-separated (its user, and
 /// its default owner: an elevated program's files are the Administrators'). A folder on
-/// the way swapped for a link led elsewhere after the checks (a bug run); on Windows any
-/// program's log path was read with the Node's rights (bug run 2026-11-25).
+/// the way swapped for a link led elsewhere after the checks; on Windows any
+/// program's log path was read with the Node's rights.
 pub fn tail_owned(path: &Path, max: u64, owner: Option<&Owner>) -> std::io::Result<(String, bool)> {
     use std::io::{Read, Seek, SeekFrom};
     // A regular file only (`open_log`: not through a link, without waiting, on a disk):

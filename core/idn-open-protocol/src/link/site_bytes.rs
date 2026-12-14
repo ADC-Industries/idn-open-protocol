@@ -28,7 +28,7 @@ pub(super) struct Bytes {
     why: Mutex<Option<String>>,
 }
 
-/// Ends the link when the last [`SiteConn`] handle goes (bug run 2026-12: a session only
+/// Ends the link when the last [`SiteConn`] handle goes (a session only
 /// dropped, its streams' task holding it, stayed up with the byte stream under it for as
 /// long as the peer kept it).
 pub(super) struct LastHandle(Arc<Bytes>);
@@ -287,7 +287,7 @@ mod tests {
         assert_eq!(near.closed().as_deref(), Some("done"));
     }
 
-    /// Dropping the last handle ends the link (bug run 2026-12): the session and the
+    /// Dropping the last handle ends the link: the session and the
     /// byte stream under it stayed up for as long as the peer kept them.
     #[test]
     fn dropping_a_site_link_ends_it() {

@@ -200,23 +200,22 @@ StateDirectory=idn-node
 StateDirectoryMode=0700
 UMask=0007
 # The site clock's PTP ports 319 and 320 (below 1024): without this the service always
-# fell back to 10319/10320, which AES67 equipment doesn't hear (deep bug run 2026-11-09).
+# fell back to 10319/10320, which AES67 equipment doesn't hear.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 # Real-time scheduling for the programs it starts (the desk in a network device's rings):
-# limits.d applies at a log-on, not to services (a bug run: the headless desk ran
-# without it).
+# limits.d applies at a log-on, not to services (the headless desk ran without it).
 LimitRTPRIO=60
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=true
 ProtectSystem=strict
-# The media folder every user reads (review 2026-11-01 F4: read-only under strict, so
+# The media folder every user reads (read-only under strict, so
 # media sent to the machine was refused); `-`: no failure if it is missing.
 ReadWritePaths=-/var/lib/idn-media
 # Read-only, not hidden: users' programs keep their logs in their homes
 # (~/.local/state/…/logs), which the Site Manager's log snapshots read (§N.16; hidden,
-# every one failed on Linux, deep bug run 2026-11-09).
+# every one failed on Linux).
 ProtectHome=read-only
 PrivateTmp=true
 
@@ -318,7 +317,7 @@ const NAME: &str = "idn-node";
 
 /// One of Windows' own programs (`icacls.exe`, `WindowsPowerShell\v1.0\powershell.exe`)
 /// by its full path in `%SystemRoot%\System32`. The service runs them as SYSTEM: by bare
-/// name, the first one found on the search path would run (code review).
+/// name, the first one found on the search path would run.
 #[cfg(windows)]
 pub(crate) fn system_tool(name: &str) -> PathBuf {
     std::env::var_os("SystemRoot")

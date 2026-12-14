@@ -246,7 +246,7 @@ impl TextSource {
                         if waited >= REPEAT {
                             waited = Duration::ZERO;
                             // Taken out of the lock first: a send to a slow receiver must
-                            // not hold up send_data/send_caption (bug run 2026-12).
+                            // not hold up send_data/send_caption.
                             let last = sh.last.lock_ok().clone();
                             if let Some(x) = last {
                                 let _ = sh.out.send_metadata(&x);
@@ -298,8 +298,7 @@ impl Drop for TextSource {
 const CAPTION_LINES_KEPT: usize = 8;
 
 /// The final lines a receiver keeps for [`TextReceiver::new_finals`]: the oldest go. One
-/// read for its data only never takes them, and they grew for its whole life (bug run
-/// 2026-12).
+/// read for its data only never takes them, and they grew for its whole life.
 const FINALS_KEPT: usize = 64;
 
 /// `c` kept among the final lines not yet taken, at most [`FINALS_KEPT`].

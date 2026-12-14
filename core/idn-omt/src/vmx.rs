@@ -225,7 +225,7 @@ impl Vmx {
             return None;
         }
         // Room for the larger of the two heights libvmx may use: the frame decides which,
-        // not the header's interlaced flag a sender sets (bug run 2026-11-25: a flag that
+        // not the header's interlaced flag a sender sets (a flag that
         // didn't match the coding had libvmx write a row past the end). The picture as the
         // header says is kept.
         let room = self.preview_size(false).1.max(h);

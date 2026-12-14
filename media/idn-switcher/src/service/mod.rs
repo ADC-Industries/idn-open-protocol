@@ -170,7 +170,7 @@ pub struct Service {
     /// when an input of its label appears, kept in `sources.json` meanwhile.
     pending_shots: Mutex<Vec<Value>>,
     /// Saved inputs that couldn't be made at the start (a video on a drive not there yet):
-    /// kept in the saved list, not dropped by the next save (bug round 2026-11-09).
+    /// kept in the saved list, not dropped by the next save.
     unrestored: Mutex<Vec<Value>>,
     /// Saved scene items whose input isn't here, by the scene's label: kept the same way.
     unplaced_items: Mutex<std::collections::BTreeMap<String, Vec<Value>>>,
@@ -348,7 +348,7 @@ fn state_dir() -> std::path::PathBuf {
 /// The switcher's own files' folder (`files` in its folder): the one place of its own
 /// that inputs, pictures, titles' data and recordings may use. Not the folder itself,
 /// which holds its credentials (stream keys, the Planning Center token;
-/// bug run 2026-12-02: a title's data source could read them).
+/// a title's data source could read them).
 fn files_dir_in(dir: &std::path::Path) -> std::path::PathBuf {
     dir.join(FILES_DIR)
 }

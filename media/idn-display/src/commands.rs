@@ -256,7 +256,7 @@ impl App {
                 self.redraw();
             }
             ToChild::Thumbnail { id, width } => {
-                // Drawn now, answered at a tick once back from the GPU (bug run 2026-12:
+                // Drawn now, answered at a tick once back from the GPU (
                 // the event loop waited for it).
                 let busy = self.cmd.as_ref().is_some_and(|ch| ch.thumb.is_some());
                 let started = match (self.renderer.as_mut(), &mut self.cmd) {
@@ -361,7 +361,7 @@ impl App {
             ch.track = fallback::Track::default();
             if let Some(r) = &mut self.renderer {
                 r.mode = Mode::Black;
-                // Not held for the next feed: it was set off (bug run 2026-12: the old
+                // Not held for the next feed: it was set off (the old
                 // program's last picture came back while the next feed connected).
                 r.clear_picture();
             }
@@ -653,7 +653,7 @@ impl App {
             Showing::Logo => Some(PathBuf::from(&f.logo)).filter(|p| !p.as_os_str().is_empty()),
             Showing::Slideshow => {
                 // An empty folder listed again every [`EMPTY_SLIDES_EVERY`] (pictures put
-                // in it are seen then), not at every tick (bug run 2026-12).
+                // in it are seen then), not at every tick.
                 if ch.slides.is_empty()
                     && ch
                         .slides_at

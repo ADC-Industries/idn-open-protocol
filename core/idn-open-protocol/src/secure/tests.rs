@@ -168,7 +168,7 @@ fn read_until_clears_its_timeout_on_every_exit() {
 
 /// A frame trickled in a byte at a time, each well within the wait for the next byte:
 /// given up at the whole exchange's deadline, not read for as long as the peer trickles
-/// (bug run 2026-12: a 1 MiB frame at a byte every 4 s held a sender's session for weeks).
+/// (a 1 MiB frame at a byte every 4 s held a sender's session for weeks).
 #[test]
 fn a_trickled_frame_is_given_up_at_the_deadline() {
     let (mut a, mut b) = pair();

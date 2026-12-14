@@ -183,7 +183,7 @@ struct Shared {
     late: AtomicU64,
     block_us: AtomicU64,
     /// How late blocks started, the worst over the last 10 s (µs): the one just ended and
-    /// the one running, in atomics (the clock thread takes no lock for it; code review).
+    /// the one running, in atomics (the clock thread takes no lock for it).
     start_late: WorstLate,
     /// The clock's thread runs real-time (the system allowing it, and the desk keeping up).
     realtime: AtomicBool,
@@ -218,7 +218,7 @@ struct Shared {
     switchers_here: Mutex<std::collections::BTreeSet<String>>,
     /// Changes of `switchers` take turns here, each held from its copy to its write (the
     /// Node asked meanwhile): the watcher's and a panel's wrote whole copies over each
-    /// other, one's change lost (bug run 2026-12). Taken before `editing` and `desk`.
+    /// other, one's change lost. Taken before `editing` and `desk`.
     switchers_turn: Mutex<()>,
     /// The snapshot last saved or recalled.
     snapshot: Mutex<Option<String>>,
@@ -935,7 +935,7 @@ impl Console {
 /// On a stop (a signal through `shutdown`, or the console dropped): a recording
 /// finished, its headers written, the plugins' states and the desk saved.
 fn final_save(shared: &Shared) {
-    // A recording finished, its headers written (a bug run: the
+    // A recording finished, its headers written (the
     // Node's restart of its network desk, on a rate change, cut its last
     // seconds).
     let recording = shared.recorder.lock_ok().take();
@@ -1013,7 +1013,7 @@ mod tests;
 
 /// A saved file of the desk's (`file` in `dir`): empty when there is none; one that can't
 /// be read is set aside and said (the next save would have written over every preset with
-/// the one new; a bug review).
+/// the one new).
 fn load_state<T: Default>(
     dir: Option<&std::path::Path>,
     file: &str,
@@ -1034,7 +1034,7 @@ fn load_state<T: Default>(
 /// The saved snapshots, each on its own: one this build can't read is left out (said, and
 /// the file copied aside first so it isn't lost at the next save); a file that can't be
 /// read at all is set aside whole (one bad snapshot, or a cut-off file, lost every snapshot
-/// before, then the next save wrote the empty list; bug round 2026-11-09).
+/// before, then the next save wrote the empty list).
 fn load_snapshots(path: &std::path::Path) -> BTreeMap<String, Settings> {
     let all = match idn_common::fsutil::load_saved(path, |b| {
         serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(b).ok()

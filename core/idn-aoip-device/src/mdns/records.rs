@@ -148,7 +148,7 @@ pub fn services(dev: &Device, ports: Ports, bundles: &[(usize, u16, usize)]) -> 
     }
     // Each multicast transmit flow (§2.5).
     for (i, fl) in dev.tx_flows.flows.iter().enumerate() {
-        // Only once its group is checked and held (a bug run).
+        // Only once its group is checked and held.
         let Some(fl) = fl.as_ref().filter(|f| f.multicast && f.held) else {
             continue;
         };

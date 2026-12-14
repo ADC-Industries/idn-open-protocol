@@ -254,7 +254,7 @@ fn run(cmd: &str, args: &[&str]) -> io::Result<()> {
 /// kernelstub's steps from `old` to `new` through `run` (`-d` or `-a`, and the word): the
 /// words gone deleted, the new ones added; when a step fails, those done are undone, so
 /// the user's own words (a hand-set EDID entry, merged into the new word) aren't left
-/// deleted (bug run 2026-12).
+/// deleted.
 fn kernelstub_change(
     old: &[String],
     new: &[String],
@@ -284,7 +284,7 @@ fn write_boot(b: Boot, old: &[String], new: &[String]) -> io::Result<()> {
             let text = std::fs::read_to_string(GRUB_DEFAULT)?;
             // The original kept once (each change wrote over it with IDN's last edit), the
             // new file put in place whole, and the one before put back if update-grub
-            // fails (bug run 2026-11-25).
+            // fails.
             let backup = format!("{GRUB_DEFAULT}.idn-backup");
             if !Path::new(&backup).exists() {
                 std::fs::write(&backup, &text)?;
@@ -606,7 +606,7 @@ pub fn request(
     }
     // A change asked for over two minutes ago and never taken (the root helper not
     // there or failed before it could clear it) doesn't refuse every change after it
-    // for good (deep bug run 2026-11-09).
+    // for good.
     let pending = std::fs::metadata(dir.join("apply")).ok();
     if let Some(m) = pending {
         let stale = m
@@ -620,8 +620,8 @@ pub fn request(
         let _ = std::fs::remove_file(dir.join("apply"));
     }
     // One the root helper took and is still making (an initramfs rebuild over many
-    // kernels takes minutes): its end deleted a request written meanwhile with its own
-    // (bug run 2026-12). One older than the helper could take was cut short: not waited for.
+    // kernels takes minutes): its end deleted a request written meanwhile with its own.
+    // One older than the helper could take was cut short: not waited for.
     if let Ok(m) = std::fs::metadata(dir.join(APPLYING)) {
         let running = m
             .modified()
@@ -710,7 +710,7 @@ mod tests {
     }
 
     /// A request while the root helper is still making one (its mark there) waits, not
-    /// written over and deleted with it at its end (bug run 2026-12).
+    /// written over and deleted with it at its end.
     #[test]
     fn a_request_waits_while_the_helper_makes_one() {
         let d = idn_common::testing::TempDir::new("vscreen-applying");
@@ -724,7 +724,7 @@ mod tests {
     }
 
     /// A kernelstub step that fails undoes those done: the user's own word deleted for the
-    /// merged one is put back (bug run 2026-12).
+    /// merged one is put back.
     #[test]
     fn a_failed_kernelstub_change_is_undone() {
         let old = w("quiet drm.edid_firmware=DP-2:edid/mine.bin");

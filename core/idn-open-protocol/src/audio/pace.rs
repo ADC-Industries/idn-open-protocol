@@ -283,7 +283,7 @@ impl Arrivals {
 struct Meter {
     clock: ClockRef,
     /// Its readings: (monotonic ns, frames, nominal rate). (Room for [`CARD_SAMPLES`] made
-    /// once: never grown on the clock's thread; bug run 2026-12.)
+    /// once: never grown on the clock's thread.)
     readings: VecDeque<(i64, u64, u32)>,
     last_reading: i64,
     /// Its rate is used once its readings span this long (ns).
@@ -596,8 +596,7 @@ impl Pacer {
     pub fn due(&mut self, k: u64) -> i64 {
         let now = mono_ns();
         // Read once: the choice below is made on the mapping kept here (read again, the
-        // clock could lock in between: site time followed with no mapping; bug run
-        // 2026-12).
+        // clock could lock in between: site time followed with no mapping).
         let site = if self.site_only {
             crate::node::clock::site_usable_mapping()
         } else {

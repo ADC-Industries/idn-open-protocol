@@ -343,7 +343,7 @@ enum Attempt {
 /// aren't skipped ([`InputConfig::skip_late`] off); about 2.5 s at 25 fps.
 const MAX_VIDEO_WAITING: usize = 64;
 /// Sound messages waiting, at most (about 2.7 s of a sender's 32-sample blocks): more are
-/// dropped on arrival (unbounded, a worker held up kept every block; a bug round).
+/// dropped on arrival (unbounded, a worker held up kept every block).
 const MAX_AUDIO_WAITING: usize = 4096;
 
 /// The worker's inbox, counting the video messages waiting in it: when a newer picture
@@ -430,7 +430,7 @@ struct Worker {
     /// The name the session's source announced (`ndi_identify`), and after a fast
     /// reconnect the one it must announce again, until when: since IDN's ports are one
     /// block, the last address could be another source of that machine after its program
-    /// restarted (a bug round).
+    /// restarted.
     peer_name: Option<String>,
     expect_name: Option<(String, Instant)>,
     /// The routing source left while its target stays (§1.8): when to look for it again.

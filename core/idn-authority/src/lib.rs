@@ -25,6 +25,7 @@ mod lan_certs;
 mod node_traffic;
 mod nodes;
 pub use node_traffic::NodeTraffic;
+pub use nodes::NodeLink;
 mod join;
 mod session;
 mod site_options;
@@ -259,7 +260,7 @@ const PROOF_WINDOW: u64 = 600;
 const MAX_RELAYS_SEEN: usize = 4096;
 
 // The authority's state, in parts with a lock each (until 2026-12-09 one `State` under
-// one lock, which every message of every device took; code review 2026-12). Where two
+// one lock, which every message of every device took). Where two
 // are held at once they are taken in this order, never the other way: lists, joins,
 // options, sessions, keys.
 
@@ -408,6 +409,8 @@ struct Inner {
     /// The application's side of the Nodes' messages and streams
     /// ([`Authority::set_node_traffic`]).
     traffic: Mutex<Option<Arc<dyn NodeTraffic>>>,
+    /// The application's way to the Nodes over the link ([`Authority::set_node_link`]).
+    node_link: Mutex<Option<Arc<dyn NodeLink>>>,
     /// One CRL made at a time, from number to stored; pushing is outside it.
     crl: Mutex<()>,
     /// Held while the lists or the join codes are written ([`Authority::save`]), outside
@@ -593,7 +596,7 @@ impl Authority {
 
     /// A join or enrolment refused for a denied key, told as
     /// [`AuthorityEvent::Refused`]: once in [`REFUSED_EVERY`] for one key (anyone holding
-    /// a denied public key can repeat the join without end; bug run 2026-12).
+    /// a denied public key can repeat the join without end).
     fn refused(&self, name: String, fingerprint: String) {
         {
             let mut st = self.0.joins.lock_ok();

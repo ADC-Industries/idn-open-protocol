@@ -6,9 +6,11 @@ step with the picture, and serves the same display API as a desktop display box 
 API, `docs/MEDIA-API.md` §9). Your app draws its own screens (not connected, identify, the
 logo); the library tells it when.
 
-- **Library:** `idn-android-VER.aar`, a release asset of IDN, not on Maven.
+- **Library:** `idn-android-VER-TAG.aar`, a release asset of IDN, not on Maven.
   - It holds the Kotlin API `org.idn.android.IdnDisplay` and the native library for
     arm64-v8a, armeabi-v7a (many TV devices run 32-bit Android) and x86_64 (the emulator).
+  - The 64-bit libraries are aligned for 16 KB memory pages (Android 15 devices, and
+    Google Play's rule from `targetSdk` 35).
 - **Requirements:**
   - Android 14 (API 34) or later.
   - A hardware H.264 or HEVC decoder. Every TV chip has one: Amlogic, MediaTek,
@@ -26,7 +28,7 @@ logo); the library tells it when.
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/idn-android-0.4.28.aar"))
+    implementation(files("libs/idn-android-0.4.29-Beta64.aar"))
 }
 ```
 
@@ -35,6 +37,9 @@ The AAR's manifest adds these permissions:
 - `ACCESS_NETWORK_STATE`;
 - `ACCESS_WIFI_STATE`;
 - `CHANGE_WIFI_MULTICAST_STATE`.
+
+It also says Wi-Fi is optional (`<uses-feature android:name="android.hardware.wifi"
+android:required="false"/>`), so stores don't hide the app from devices on Ethernet only.
 
 If your app shrinks its code, the AAR's `proguard.txt` keeps the API's classes.
 
@@ -50,7 +55,7 @@ class ScreenActivity : Activity() {
         val surface = SurfaceView(this)
         setContentView(surface)
         lock = IdnDisplay.multicastLock(this)          // Wi-Fi: finding sources (mDNS)
-        val mode = windowManager.defaultDisplay.mode
+        val mode = display!!.mode
         idn = IdnDisplay.start(IdnConfig(
             name = "Lobby left",                       // the device's name on the site
             stateDir = File(filesDir, "idn"),          // keys and settings: private storage
@@ -92,12 +97,36 @@ Each event is a `JSONObject` with `t`.
 
 | `t` | What to do |
 |---|---|
-| `show` | What is on the screen: `feed` or `last` (hide your cards), `black`, `logo` (`logo`: a file to show, or none: your own), `slideshow` (`slideshow`: a folder, each picture `slide_s` seconds), `test_pattern`. `reason` says why. |
+| `show` | What is on the screen, in `showing`: `feed` or `last` (hide your cards), `black`, `logo` (`logo`: the full path of a file to show, or none: your own), `slideshow` (`slideshow`: the full path of a folder, each picture `slide_s` seconds), `test_pattern` (your app draws it). `reason` says why. `rotation` is the screen's turn, 0, 90, 180 or 270 degrees clockwise: turn what you draw in the picture's place by it (see "A screen on its side"). |
 | `identify` | Show `lines` (the screen's number and name) large for `seconds`. |
-| `place` | Lay the SurfaceView out at `picture` (`[x, y, width, height]` in the screen's pixels, maybe larger than the screen), clipped to `clip`, turned `rotation` degrees. Rotation, overscan, fit and video-wall tiles all come this way. |
-| `thumbnail_wanted` | Call `idn.thumbnail(id, width)`. It takes a PixelCopy of the attached view; where the device won't allow that, the library decodes the feed's latest keyframe instead. |
-| `status` | The screen's state (`idle`, `connecting`, `playing`, `lost`, `fallback`) and its figures: frames per second, dropped, decode errors, bit rate, transport, encryption, wall sync. |
-| `site` | Joining and the site. `trust.state` is named as the IDN Node names it: `pending` (show `trust.code` for the administrator to compare), `confirm` (`trust.code` to check against the Site Manager's), `waiting`, `enrolled` (`trust.connected`), `code_needed`, `code_accepted`, `wrong_code` (`trust.left`), `code_expired`, `denied`, `revoked`, `no_authority`, `starting` or `error` (`trust.error`). `joined` (`"token"`) and `left` say the device joined or left; `file` (`id`, `name`, `path`) means a file arrived in the media cache, `file_error` that one couldn't be stored. |
+| `place` | Lay the SurfaceView out at `picture` (`[x, y, width, height]` in the screen's pixels, maybe larger than the screen), clipped to `clip` (`[x, y, width, height]` too; all zeros: nothing to show). Overscan, fit, video-wall tiles and the screen's turn all come this way. `rotation` is the turn the decoder gives the picture (degrees clockwise): `picture` is already the turned picture's rectangle, so don't turn the view. |
+| `thumbnail_wanted` | Call `idn.thumbnail(id, width)` with the event's `id` and `width`. It takes a PixelCopy of the attached view; where the device won't allow that, the library decodes the feed's latest keyframe instead. |
+| `status` | Under `status`: `state` (`idle`, `connecting`, `playing`, `lost`, `fallback`), `showing`, `reason`, `attempts`, `gave_up`, `for_s`, and the figures under `status.stats`: `fps`, `received`, `shown`, `dropped`, `late`, `decode_errors`, `bitrate_kbps`, `transport`, `encrypted`, `site_trust`, `reconnects`, `source_size`, `screen_size`, `sync` (a wall). The same object as the display API's screen status (`docs/MEDIA-API.md` §9). |
+| `site` | Joining and the site. Each has one key that says what: `trust`, `joined`, `left`, `file` or `file_error`. `trust.state` is named as the IDN Node names it: `pending` (show `trust.code` for the administrator to compare), `confirm` (`trust.code` to check against the Site Manager's), `waiting`, `enrolled` (`trust.connected`), `code_needed`, `code_accepted`, `wrong_code` (`trust.left`), `code_expired`, `denied`, `revoked`, `no_authority`, `starting` or `error` (`trust.error`). `joined: "token"` (with the link's status in `link`) and `left: true` say the device joined or left; `file` (`{id, name, path}`) means a file arrived in the media cache, `file_error` (a text) that one couldn't be stored. |
+
+## A screen on its side
+
+The screen's `rotation` setting turns the picture 90, 180 or 270 degrees clockwise, for a
+screen hung on its side or upside down. It is set with the other `settings`
+(`docs/MEDIA-API.md` §9), as on a desktop display.
+
+- **The feed's picture** is turned by the hardware decoder on its way to the SurfaceView
+  (MediaCodec's `rotation-degrees`). Your app only lays the view out as `place` says. For
+  a quarter turn, `picture` has the picture's width and height swapped: a landscape
+  picture on a portrait screen fills it. Fit, fill, overscan and wall tiles apply to the
+  turned picture.
+- **A new turn** takes effect at the feed's next keyframe, usually within a second or
+  two. The decoder starts again there, so the picture pauses briefly. Until then the
+  picture and its `place` stay as they were; the next `place` comes with the turned
+  picture.
+- **What your app draws** follows the `show` event's `rotation`, which changes at once.
+  Turn the logo, the slides and the test pattern by it, as a desktop display does. The
+  identify lines and your own cards are up to you.
+- **Thumbnails** show the picture turned. PixelCopy reads the view as laid out, and the
+  library's own thumbnail from the latest keyframe is turned the same way.
+- **Android's own orientation** is separate. Keep your activity in the display's own
+  orientation (TV devices are landscape). The screen's size stays the display mode's,
+  and the `rotation` setting alone turns the picture.
 
 ## Joining a site
 
@@ -108,7 +137,13 @@ These calls are on the `IdnDisplay` object:
   administrator approves it there; show them the `site` event's `trust.code` to compare.
 - `joinWithToken("IDNJ1-…")` joins with a join token made at the Site Manager. It works
   on the network or off-site, with no approval step.
-- `leave()` leaves the site. `state()` returns `{site, service, status}`.
+- `leave()` leaves the site.
+- `state()` returns `{site, service, status}`:
+  - `site`: `trust` (as the `site` event's), `link` (the link's status: `enrolled`,
+    `connected`, `site` (the site CA's fingerprint), `transport`, `address`,
+    `last_error` …) and `fingerprint` (the device's key);
+  - `service`: the display service's state, as `GET /api/v1/state` gives it;
+  - `status`: the screen's status, as the `status` event's.
 
 Once in a site, the device:
 - **appears in the Site Manager's machine list** with its display service, its health
@@ -134,6 +169,33 @@ idn.command("label", JSONObject().put("screen", 1).put("label", "Lobby left"))
 ```
 
 The device has one screen, `1`, named `HDMI`.
+
+## The rest of the API
+
+- `IdnConfig`:
+  - `cacheDir`: the media cache, where the site's files go (`stateDir/media` when null);
+  - `codecs`: the decoders to offer, preferred first (`hevc`, `h264`); null: what
+    `IdnDisplay.hardwareCodecs()` finds;
+  - `discoveryServer`: the site's Discovery Server, `host:port`; null: looked for on the
+    network;
+  - `lanPort`, `localPort`: as above.
+- `IdnDisplay.version()`: the native library's version.
+- `IdnDisplay.hardwareCodecs()`: the codecs this device decodes in hardware, preferred
+  first. Software decoders don't count.
+- `IdnDisplay.multicastLock(context)`: a Wi-Fi multicast lock, already held. Release it
+  when the display stops. It isn't needed on Ethernet.
+- `idn.detach()`: no Surface any more. The decoder closes, the feed is still received and
+  its sound plays on.
+- `idn.identify(seconds)`: the `identify` event, as the site's API sends it.
+
+**Logo and slideshow files.** A name given in `settings` (`"logo": "church.png"`) is looked
+up in the media cache, then in `stateDir`. A full path is taken only inside those
+folders. The `show` event always gives the full path.
+
+**When the Surface goes and comes back** (sleep, another app in front): the decoder lets
+go of the Surface. The feed is still received and its sound keeps playing; stop the sound
+yourself with `feed("")` if you want silence. When the Surface is back, the picture
+returns at the feed's next keyframe (usually within a second or two).
 
 ## Off-site
 
@@ -167,3 +229,7 @@ building, a hotspot). Nothing changes in your app: the feed names are the same
   `sync/1` across the link).
 - **Key storage:** the device key is a file in your app's private storage, not in the
   Android Keystore.
+- **The site's name** isn't given, only its CA's fingerprint (`state().site.link.site`).
+- **The site's sources** can't be listed from the device; the Site Manager lists them.
+- **Starting at boot, HDMI-CEC:** left to your app. Android's CEC control is for system
+  apps only.

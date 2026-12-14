@@ -45,7 +45,7 @@ fn open(ident: Option<&str>) -> io::Result<Card<openpgp_card::state::Open>> {
         Some(i) => Card::open_by_ident(cards, i).map_err(err),
         None => {
             // OpenPGP cards only: another smart card (a PIV or bank card in a laptop's
-            // reader) is not one to choose from (bug run 2026-12).
+            // reader) is not one to choose from.
             let mut all: Vec<_> = cards.flatten().filter_map(|b| Card::new(b).ok()).collect();
             if all.len() != 1 {
                 return Err(err(if all.is_empty() {
@@ -128,7 +128,7 @@ pub fn status(ident: Option<&str>) -> io::Result<String> {
 }
 
 /// Firmware 5.2.3 or later (Ed25519 in the OpenPGP card). One not said (fewer than 3
-/// numbers) is refused too: the key would be replaced unchecked (bug run 2026-12).
+/// numbers) is refused too: the key would be replaced unchecked.
 fn check_firmware(fw: &[u8]) -> io::Result<()> {
     if fw.len() < 3 {
         return Err(err(

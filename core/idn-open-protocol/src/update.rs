@@ -311,8 +311,7 @@ pub fn spawn_detached(
 /// (`--pipe`: `carrier.log`), itself in the scope `name` (`--scope`: out of the Node's
 /// control group, so stopping the service, as an install may, doesn't end the wait and
 /// read as the install failing). Without them `systemd-run` ended once the unit started:
-/// a failing install was never noticed, and its output went to the journal (bug run
-/// 2026-12).
+/// a failing install was never noticed, and its output went to the journal.
 fn in_unit(name: &str, program: &str, args: &[String]) -> Command {
     let mut c = Command::new("systemd-run");
     c.args(["--scope", "--quiet", "--collect"])
@@ -517,7 +516,7 @@ fn keep(state: &Path, version: &str, package: &Path, proof: &Value) -> io::Resul
         .file_name()
         .ok_or_else(|| bad("the package has no file name"))?;
     // Never the record's own name: the record was written over the package, and the
-    // install handed the record (bug run 2026-12).
+    // install handed the record.
     let name = if name
         .to_str()
         .is_some_and(|n| n.eq_ignore_ascii_case("release.json"))
@@ -761,7 +760,7 @@ mod tests {
     use idn_common::testing::TempDir;
 
     /// An install in a unit of its own is waited for, its exit status and output its own,
-    /// the wait out of the Node's control group (bug run 2026-12).
+    /// the wait out of the Node's control group.
     #[test]
     fn an_install_in_a_unit_is_waited_for_with_its_output() {
         let c = in_unit("idn-carrier-update-1-2-3", "/opt/app/install", &["a b".into()]);

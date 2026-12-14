@@ -49,7 +49,7 @@ impl Engine for Console {
     fn run_for(&self, who: &Who, cmd: &str, body: &Value) -> Result<Value, Refusal> {
         // Plugins looked for again: the list answered (§M.6).
         // (Written in the audit as every other command: it was answered before the
-        // record; consistency round 2026-12-02.)
+        // record.)
         if cmd == "plugins_scan" {
             let done = self.plugin_list(true);
             self.audit

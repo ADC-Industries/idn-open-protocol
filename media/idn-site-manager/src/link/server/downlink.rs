@@ -14,7 +14,7 @@ fn down_range(fp: &str) -> (Vec<u8>, Vec<u8>) {
     (from, to)
 }
 
-/// What one try of an item sent down came to (code review 2026-12).
+/// What one try of an item sent down came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tried {
     /// Taken (or a repeat the machine had taken already): done.

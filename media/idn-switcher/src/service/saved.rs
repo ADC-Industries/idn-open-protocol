@@ -231,7 +231,7 @@ impl Service {
     /// (a luma wipe's pattern by label too: one whose pattern isn't here comes back as a mix).
     pub(super) fn restore_mixes(&self) {
         // A file that can't be read or parsed is set aside and said so, not saved over
-        // at the next change (deep bug run 2026-11-09).
+        // at the next change.
         let saved = match load_saved_list(MIXES_FILE) {
             Some(v) => v,
             None => return,
@@ -449,7 +449,7 @@ impl Service {
     /// Puts the screens back as they were.
     pub(super) fn restore_screens(&self) {
         // A file that can't be read or parsed is set aside and said so, not saved over
-        // at the next change (deep bug run 2026-11-09).
+        // at the next change.
         let list = match load_saved_list(SCREENS_FILE) {
             Some(v) => v,
             None => return,
@@ -559,7 +559,7 @@ impl Service {
     /// Brings the saved timers back, stopped at their start.
     pub(super) fn restore_timers(&self) {
         // A file that can't be read or parsed is set aside and said so, not saved over
-        // at the next change (deep bug run 2026-11-09).
+        // at the next change.
         let saved = match load_saved_list(TIMERS_FILE) {
             Some(v) => v,
             None => return,
@@ -585,7 +585,7 @@ impl Service {
     /// Brings the saved titles and slideshows back under their labels.
     pub(super) fn restore_sources(&self) {
         // A file that can't be read or parsed is set aside and said so, not saved over
-        // at the next change (deep bug run 2026-11-09).
+        // at the next change.
         let saved = match load_saved_list(SOURCES_FILE) {
             Some(v) => v,
             None => return,
@@ -606,7 +606,7 @@ impl Service {
     /// inputs found by label (an item whose input isn't there is left out).
     pub(super) fn restore_scenes(&self) {
         // A file that can't be read or parsed is set aside and said so, not saved over
-        // at the next change (deep bug run 2026-11-09).
+        // at the next change.
         let saved = match load_saved_list(SCENES_FILE) {
             Some(v) => v,
             None => return,

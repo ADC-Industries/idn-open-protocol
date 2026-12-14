@@ -132,7 +132,7 @@ impl NodeCore {
         let back_after = match auto_back_after() {
             Ok(d) => d,
             Err(e) => {
-                // Said once; the default kept (bug run 2026-12b B8: 0 went back and bridged
+                // Said once; the default kept (0 went back and bridged
                 // again every second).
                 static SAID: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
@@ -201,7 +201,7 @@ impl NodeCore {
         let e = match (&c.0, &c.2) {
             (Some(clock), _) => {
                 let st = clock.status();
-                // Said in the log once each way (a bug run: it was a `log` line nothing
+                // Said in the log once each way (it was a `log` line nothing
                 // showed).
                 static TWO: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
@@ -220,7 +220,6 @@ impl NodeCore {
                 let now = (st.state.usable(), st.grandmaster);
                 let before = LAST.lock_ok().replace(now);
                 // Lines spaced: a flapping pair said once in 30 s, then the state it's in
-                // (a bug run).
                 static SAID: std::sync::Mutex<Option<std::time::Instant>> =
                     std::sync::Mutex::new(None);
                 let spaced = || {
@@ -250,7 +249,7 @@ impl NodeCore {
                     // A lock won is always said (the line people look for); losses and
                     // takeovers spaced.
                     // A change held back by the spacing: the state it's in said once the
-                    // 30 s are up (a bug run: the log's last word was "locked" while
+                    // 30 s are up (the log's last word was "locked" while
                     // unlocked).
                     static HIDDEN: std::sync::atomic::AtomicBool =
                         std::sync::atomic::AtomicBool::new(false);
@@ -274,7 +273,7 @@ impl NodeCore {
                                 "site clock: leading".to_owned()
                             }
                             (true, _) => format!("site clock: locked to {leader} (offset {off})"),
-                            // It led, and now another does (not a lost lock; a bug run).
+                            // It led, and now another does (not a lost lock).
                             (false, idn_open_protocol::ptp::State::Slave { .. })
                                 if gm != now.1 =>
                             {
@@ -313,7 +312,7 @@ impl NodeCore {
             .with_attr("protocol", s.clock.protocol.name())
             .with_attr("enabled", if s.clock.on { "true" } else { "false" });
         // The domain set, also with no PTP running (a form filled from a state without it
-        // put the machine on domain 0: a bug run).
+        // put the machine on domain 0).
         if e.attr("domain").is_none() {
             e.with_attr("domain", &s.clock.domain.to_string())
         } else {
@@ -483,7 +482,7 @@ mod auto_tests {
     }
 
     /// `IDN_CLOCK_AUTO_BACK_S` within its range only: 0 sent a bridge back to v2 at every
-    /// tick, to bridge again the next (bug run 2026-12b B8).
+    /// tick, to bridge again the next.
     #[test]
     fn the_time_before_going_back_has_a_range() {
         assert_eq!(auto_back_of(None), Ok(AUTO_BACK));

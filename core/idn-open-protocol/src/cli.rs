@@ -229,8 +229,7 @@ impl SecureArgs {
         let h = match &self.node {
             Some(h) => h.clone(),
             None => {
-                // (`args_os`: `args` panics on a program name that isn't UTF-8; bug run
-                // 2026-12.)
+                // (`args_os`: `args` panics on a program name that isn't UTF-8.)
                 let app = std::env::args_os()
                     .next()
                     .map(|a| {

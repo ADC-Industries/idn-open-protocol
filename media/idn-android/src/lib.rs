@@ -539,9 +539,10 @@ mod host {
         fn frame(&mut self, _: &CompressedVideo) -> std::io::Result<()> {
             Ok(())
         }
-        fn poll(&mut self) -> Option<(u32, u32)> {
+        fn poll(&mut self) -> Option<((u32, u32), u16)> {
             None
         }
+        fn rotate(&mut self, _: u16) {}
         fn reset(&mut self) {}
         fn counts(&self) -> (u64, u64, u64) {
             (0, 0, 0)

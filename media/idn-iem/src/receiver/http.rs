@@ -72,7 +72,6 @@ pub(crate) struct Endpoint {
 /// `HOST[:PORT]` (`[v6]:PORT` for IPv6; a bare IPv6 address is all host) as host and
 /// port; `None` for no port, or an empty one (`host:`), as `idn_common::net::split_host`
 /// reads it (this crate depends on nothing of IDN's own but idn-pin). An empty host is refused
-/// (consistency round 2026-12-02).
 pub(crate) fn split_host(desk: &str) -> Result<(String, Option<u16>), Error> {
     let desk = desk.trim();
     let bad = || Error::Config(format!("desk {desk:?}: HOST[:PORT]"));
@@ -373,7 +372,7 @@ mod tests {
         assert_eq!(split_host("fe80::1").unwrap(), ("fe80::1".into(), None));
         assert!(split_host("a:b").is_err());
         assert!(split_host("").is_err());
-        // An empty port is none; an empty host is refused (consistency round 2026-12-02).
+        // An empty port is none; an empty host is refused.
         assert_eq!(split_host("desk:").unwrap(), ("desk".into(), None));
         assert_eq!(split_host("[::1]").unwrap(), ("::1".into(), None));
         assert!(split_host(":29215").is_err());

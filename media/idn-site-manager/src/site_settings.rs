@@ -378,7 +378,7 @@ impl OptionsStore for SiteSettings {
         // Each kept as it reads back: an option at a scope its text can't say (a device,
         // output or input with no name, or one with a tab or line break), or a name that
         // can't be one, is refused before anything is written (it was taken and pushed,
-        // then gone at the next start: bug run 2026-12-08-2a-3).
+        // then gone at the next start).
         for (scope, name, _) in doc.entries() {
             let text = Scope::of_option(&scope).text();
             if Scope::parse(&text).is_none() || text.contains(['\n', '\r']) {

@@ -225,7 +225,7 @@ impl Group {
         st.next_n = n.wrapping_add(1);
         // Not later than two delays after the first change asked for: receivers leaving
         // one after another put the switch off for ever, the ones gone still holding the
-        // key in use (deep bug run 2026-11-09).
+        // key in use.
         let now = Instant::now();
         let at = match st.pending.as_ref() {
             // (The fresh key given out for at least a quarter of the delay, when it can.)
@@ -328,7 +328,7 @@ impl Group {
     /// Seals one §6.3.3 packet under the current key (§E.17.3).
     pub fn seal(&self, stream: u8, packet: &[u8]) -> Vec<u8> {
         // Only the packet number is taken under the lock; the sealing runs after, so
-        // sign_message and key_messages don't wait on it (bug run 2026-12).
+        // sign_message and key_messages don't wait on it.
         let (n, pn, key) = {
             let mut st = self.state.lock_ok();
             let k = &mut st.current;

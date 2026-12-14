@@ -118,7 +118,7 @@ fn run(
                         })
                         .collect();
                     // (Not taken (the outbox full): forgotten, so sent again next time;
-                    // kept as sent, it went up only once it changed; a bug run.)
+                    // kept as sent, it went up only once it changed.)
                     if !send.is_empty() && node.send_values(&send).is_err() {
                         for v in &send {
                             last.remove(&v.name);

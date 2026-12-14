@@ -215,7 +215,7 @@ pub fn keep(
                     None => ahead.wrapping_sub(crate::clock::ms() as usize),
                     // A step back, or forward more than a quarter ring (a stall, a clock
                     // step): everything the reader can still reach, from 100 ms behind
-                    // the new time (a bug run: a step back replayed the last second;
+                    // the new time (a step back replayed the last second;
                     // only one block was cleared). A packet written in the last
                     // millisecond may go with it.
                     Some(_) => (now as usize).wrapping_sub(crate::clock::rate() as usize / 10),

@@ -75,7 +75,7 @@ fn record_h264(ff: &Arc<Ffmpeg>, path: &Path) {
                 .saturating_duration_since(Instant::now()),
         );
     }
-    // Live, else the test fails (bug run 2026-12: a recording failed for good, or ended,
+    // Live, else the test fails (a recording failed for good, or ended,
     // kept this waiting for ever).
     let end = Instant::now() + Duration::from_secs(20);
     loop {
@@ -385,7 +385,7 @@ fn a_looped_file_keeps_sound_with_pictures_across_the_seam() {
     let rx = input(player.output().port(), None);
     let (mut flashes, mut beeps, mut bright, mut quiet) = (Vec::new(), Vec::new(), true, 0usize);
     // (By timecode too: the file's own time, exact; the timestamps are when each was handed
-    // over, which a loaded machine moves by a few ms: a bug run.)
+    // over, which a loaded machine moves by a few ms.)
     let (mut flashes_tc, mut beeps_tc) = (Vec::new(), Vec::new());
     let end = Instant::now() + Duration::from_secs(8);
     while Instant::now() < end {

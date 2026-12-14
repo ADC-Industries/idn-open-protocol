@@ -5,15 +5,18 @@ use crate::link::streams::*;
 use idn_link::stream;
 use std::io;
 
-/// The local API's `GET /streams/{service}` (idn-link.md §L.9.3): the service opened, then
-/// the WebSocket's binary messages carry the bytes both ways.
+/// The local API's `GET /streams/{service}` (idn-link.md §L.9.3): the service opened in
+/// `class`, then the WebSocket's binary messages carry the bytes both ways; a text message
+/// `{"class": "realtime"|"normal"|"bulk"}` sends the program's bytes after it in that class
+/// (the site's side keeps its own, [`stream::splice_ws`]).
 pub async fn websocket(
     node: LinkClient,
     service: String,
+    class: stream::Class,
     ws: axum::extract::WebSocketUpgrade,
 ) -> axum::response::Response {
     use axum::http::StatusCode;
-    let mut st = match node.open_stream(&service, stream::Class::Normal).await {
+    let mut st = match node.open_stream(&service, class).await {
         Ok(s) => s,
         Err(e) => {
             let code = match e.kind() {
@@ -28,8 +31,7 @@ pub async fn websocket(
         }
     };
     ws.on_upgrade(move |socket| async move {
-        let mut io = idn_link::transport::axum_bytes(socket);
-        let r = stream::splice(&mut st, &mut io).await;
+        let r = stream::splice_ws(&mut st, socket, &service).await;
         ended(&service, r);
     })
 }

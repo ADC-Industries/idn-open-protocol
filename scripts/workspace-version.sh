@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Prints the workspace's version: `[workspace.package] version` in Cargo.toml, which every
-# crate takes (`version.workspace = true`; code review 2026-12).
+# crate takes (`version.workspace = true`).
 #
 # --check: also fails when a copy that must name it doesn't: the napi package.json, the
 # AAR in docs/ANDROID.md, the release line in README.md and docs/INTEGRATION.md
@@ -14,7 +14,8 @@ if [ "${1:-}" = --check ]; then
   missing=()
   grep -q "\"version\": *\"$VER\"" "$IMPL/media/idn-site-manager-napi/package.json" \
     || missing+=("media/idn-site-manager-napi/package.json")
-  grep -qF "idn-android-$VER.aar" "$IMPL/docs/ANDROID.md" || missing+=("docs/ANDROID.md")
+  # (The release asset: idn-android-VER-TAG.aar.)
+  grep -qE "idn-android-${VER//./\\.}-[A-Za-z0-9]+\\.aar" "$IMPL/docs/ANDROID.md" || missing+=("docs/ANDROID.md")
   grep -qF "v$VER-" "$IMPL/README.md" || missing+=("README.md")
   grep -qF "v$VER-" "$IMPL/docs/INTEGRATION.md" || missing+=("docs/INTEGRATION.md")
   if [ ${#missing[@]} -gt 0 ]; then

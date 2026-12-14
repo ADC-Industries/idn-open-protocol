@@ -135,7 +135,7 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
                 // meanwhile; four at most at once, more answered here. A device's settings
                 // (R.32 stage 2: a rate change holds its place ~27 s, a read 4-6 s) have
                 // two places of their own, so they never make the matrix's subscriptions
-                // and the pool's routes "busy" (bug run 2026-11-26).
+                // and the pool's routes "busy".
                 let op = m
                     .children_named("netaudio_do")
                     .next()
@@ -152,14 +152,14 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
                     };
                 if slow && places.fetch_add(1, Ordering::Relaxed) < most {
                     let (core2, e2) = (core.clone(), e.clone());
-                    // (Kept here too: answered "busy" when no thread starts; a bug run:
+                    // (Kept here too: answered "busy" when no thread starts;
                     // moved into the closure, no answer at all.)
                     let id = m.attr("id").unwrap_or("0").to_owned();
                     let given_back = places.clone();
                     let spawned = std::thread::Builder::new()
                         .name("idn-node-netaudio".into())
                         .spawn(move || {
-                            // Given back however it ends (a bug run: a panic kept the
+                            // Given back however it ends (a panic kept the
                             // place; after four, every change was "busy" until a restart).
                             struct Done(Arc<std::sync::atomic::AtomicUsize>);
                             impl Drop for Done {
@@ -186,7 +186,7 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
                 }
                 // On to the report, alerts and crash reports all the same: a Site Manager
                 // asking every 250 ms (an open matrix's levels) kept the wait above from
-                // ever running out, and this Node's reports stopped (a bug run).
+                // ever running out, and this Node's reports stopped.
             }
             let connected = matches!(e.state(), TrustState::Enrolled { connected: true });
             // (The report made only when it may be due: at most every 2 s.)
@@ -194,7 +194,7 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
                 let r = core.report();
                 // (The routes' "sound arriving" counts as a change only while a matrix
                 // watches: with speech it came and went every few seconds, and every Node
-                // resent its whole report every 2 s, bug round 2026-11-09.)
+                // resent its whole report every 2 s.)
                 // (And the site clock's running numbers (its offset, delay, jitter and the
                 // map of site time, new at every read) count as a change only while a
                 // matrix watches: with them an idle Node sent its whole report, ~3.8 KB,
@@ -348,7 +348,7 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
         (String::new(), 0u64, String::new(), String::new());
     let mut last_clock: Option<(idn_open_protocol::node::clock::ClockInfo, Instant)> = None;
     // A clock that couldn't start (no network yet, no multicast route) tried again: after
-    // 10 s, then twice as long each time up to 5 min (a bug run: it waited for a change
+    // 10 s, then twice as long each time up to 5 min (it waited for a change
     // of settings).
     let mut clock_retry: Option<(Instant, Duration)> = None;
     let mut clock_waits =
@@ -417,7 +417,7 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
                     || at.elapsed() >= Duration::from_secs(10)
             }
         };
-        // (Not once it is stopping: its end clears the clock, bug run.)
+        // (Not once it is stopping: its end clears the clock.)
         if send && !core.stop.load(Ordering::Relaxed) {
             // Senders and receivers in this process (a host's, the Node's own routers):
             // site time without a connection to itself.

@@ -339,7 +339,7 @@ fn a_hung_worker_is_started_again_a_slow_one_kept() {
 }
 
 /// A worker started again that says nothing to its load is waited for no longer than
-/// the timeout: stopped, and started again on the back-off (bug run 2026-12: it stayed
+/// the timeout: stopped, and started again on the back-off (it stayed
 /// loading for good).
 #[test]
 fn a_worker_stuck_loading_is_started_again() {

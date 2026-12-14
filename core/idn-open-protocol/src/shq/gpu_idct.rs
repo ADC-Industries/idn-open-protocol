@@ -200,7 +200,7 @@ impl Upload {
         hand: &crate::gpu::GpuHandIn,
     ) -> std::io::Result<(&wgpu::Buffer, Vec<PlaneJob>)> {
         let bytes = (self.len.max(1) * 4) as u64;
-        // Within the GPU's limits, as the samples' buffer is (a bug run: a dense picture
+        // Within the GPU's limits, as the samples' buffer is (a dense picture
         // past them raised a validation error, and the input left the GPU for good): that
         // picture only refused, its own kind.
         let limits = hand.device.limits();
@@ -373,7 +373,7 @@ impl Recon {
         }
         // One uniform buffer and one bind group for all the jobs, each job at its own
         // aligned offset (one of each was made for every plane of every picture, every
-        // frame; bug run 2026-12).
+        // frame).
         let align = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
         let stride = JOB_BYTES.next_multiple_of(align);
         let mut u = vec![0u8; stride as usize * jobs.len()];

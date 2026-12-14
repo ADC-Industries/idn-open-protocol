@@ -41,9 +41,9 @@ thread_local! {
 /// Pages read for one list at most (64k channels in pages of 16).
 const MOST_PAGES: usize = 4096;
 /// Channels each way listed at most: a device saying more is listed without its channels
-/// (a bug run: one device of 65535 channels emptied every machine's report).
+/// (one device of 65535 channels emptied every machine's report).
 const MOST_CHANNELS: u16 = 1024;
-/// One device's channels read within this, else listed without them (a bug run: a
+/// One device's channels read within this, else listed without them (a
 /// device answering each page just in time held the only reader for hours).
 const READ_WITHIN: Duration = Duration::from_secs(20);
 
@@ -71,7 +71,7 @@ pub(crate) struct Entry {
     seen: Option<Seen>,
     last_seen: Option<Instant>,
     /// When it last answered a read (it is there: kept without mDNS answers, which the
-    /// known answers hold back; a bug run).
+    /// known answers hold back).
     answered_at: Option<Instant>,
     /// Its settings as its 0x1100 reply gives them (R.32 stage 2, shown read only); and
     /// when it last failed to give them (asked again after [`SETTINGS_AGAIN`]: each failed
@@ -101,7 +101,7 @@ const MOST_ANNOUNCED: usize = 512;
 /// Starts finding and reading devices on the interface `ip` (this device, `own`, is
 /// listed too, marked), writing `devices.xml` in `dir` as it changes.
 /// `arc_port`: this device's own control port (it is known by its address and port, not
-/// only by `own`, which a controller's rename changes; a bug run).
+/// only by `own`, which a controller's rename changes).
 pub fn start(ip: Ipv4Addr, own: String, arc_port: u16, dir: PathBuf, heard: Option<mdns::Heard>) {
     let own_arc = SocketAddr::from((ip, arc_port));
     let devices: Arc<Mutex<BTreeMap<String, Entry>>> = Arc::default();

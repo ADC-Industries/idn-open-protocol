@@ -183,7 +183,7 @@ fn target<'a>(parts: &[&'a str]) -> Result<Target<'a>, String> {
 /// The value a setting takes from an argument, by the setting's type now.
 fn value_for(now: &Value, arg: &Arg, travel: bool) -> Result<Value, String> {
     // (Not NaN or infinite: JSON has no such number, it became null, and the merge then
-    // dropped the setting — a fader back at unity; deep bug run 2026-11-09.)
+    // dropped the setting — a fader back at unity.)
     let num = || {
         match arg {
             Arg::Int(i) => Some(*i as f64),
@@ -338,7 +338,7 @@ pub fn command_for(msg: &Message, settings: &Value) -> Result<Option<(String, Va
             let cmd = text()?;
             // OSC has no password and any sender on the network may reach it: only what
             // an operator at a console sends; the rest from the desk's panel or API
-            // (consistency round 2026-12-02; it was every command but two).
+            // (it was every command but two).
             if !OSC_COMMANDS.contains(&cmd.as_str()) {
                 return Err(format!("/cmd {cmd}: from the desk's panel only"));
             }
@@ -349,7 +349,7 @@ pub fn command_for(msg: &Message, settings: &Value) -> Result<Option<(String, Va
                 _ => json!({}),
             };
             // A strip's patch may carry its plugin inserts: from the panel only (§M.16;
-            // bug run 2026-12-02: `/cmd bus {"inserts": …}` loaded any plugin).
+            // `/cmd bus {"inserts": …}` loaded any plugin).
             if carries_inserts(&body) {
                 return Err(format!(
                     "/cmd {cmd}: plugin inserts from the desk's panel only"
@@ -501,7 +501,7 @@ fn changes(before: &Flat, now: &Flat) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// What the out thread keeps between rounds (code review). The settings are flattened
+/// What the out thread keeps between rounds. The settings are flattened
 /// again only when the desk's version moved; what changed waits for each subscriber in a
 /// list of its own, the newest value of each address, until it is sent: changes made
 /// faster than the push interval go together, and a push held back by the address's
@@ -527,7 +527,7 @@ impl Pusher {
 
     /// `to` subscribed and was sent the desk whole, `settings` and `preamps`: the next
     /// round sends it what changed since (the first round took the desk as it found it,
-    /// and a change made between the two went to no one; bug run 2026-12).
+    /// and a change made between the two went to no one).
     fn welcome(&mut self, to: SocketAddr, settings: Arc<Value>, preamps: Flat) {
         self.welcomes.push((to, settings, preamps));
     }
@@ -633,7 +633,7 @@ fn listened_to(allow: &[IpAddr], ip: IpAddr) -> bool {
 impl Shared {
     /// Messages to `to` within its address's budget (`ANSWER_BYTES_PER_S`): answers and
     /// pushes to subscribers alike, so a subscription from a forged address can't make
-    /// the desk flood it either (code review). Whether they were sent.
+    /// the desk flood it either. Whether they were sent.
     fn send(&self, to: SocketAddr, msgs: &[Message], now: Instant) -> bool {
         let p = packets(msgs);
         let bytes = p.iter().map(Vec::len).sum();
@@ -692,7 +692,7 @@ impl Shared {
                 }
                 // A new subscriber gets everything, so it starts in step: the desk read
                 // with the list held, and listed with it, so the out thread's first
-                // changes for it count from what it was sent (bug run 2026-12). A renewal
+                // changes for it count from what it was sent. A renewal
                 // keeps one not taken yet.
                 let welcome = if fresh {
                     let pre: Flat = self.console.preamp_osc().into_iter().collect();
@@ -721,7 +721,7 @@ impl Shared {
                     && !self.send(from, &all, Instant::now())
                 {
                     // Not sent (its address's budget spent): the out thread sends it all,
-                    // as changes from nothing, once the budget is back (bug run 2026-12:
+                    // as changes from nothing, once the budget is back (
                     // it was never sent, only later changes).
                     if let Some(s) = self
                         .subscribers
@@ -1025,8 +1025,8 @@ mod tests {
     }
 
     /// The first subscriber's first push counts from the desk it was sent when it
-    /// subscribed: a mute made before the out thread's first look reaches it (bug run
-    /// 2026-12: that look took the desk as it found it, and the mute went to no one).
+    /// subscribed: a mute made before the out thread's first look reaches it (
+    /// that look took the desk as it found it, and the mute went to no one).
     #[test]
     fn a_change_just_after_the_first_subscription_is_pushed() {
         let mut s = crate::desk::Settings::new(4);
@@ -1053,7 +1053,7 @@ mod tests {
     }
 
     /// A new subscriber its address's budget kept the desk from (welcomed with nothing
-    /// sent) is pushed the desk whole, kept until it goes (bug run 2026-12: it was never
+    /// sent) is pushed the desk whole, kept until it goes (it was never
     /// sent, the values that don't change left at its defaults).
     #[test]
     fn a_desk_not_sent_on_subscribing_is_pushed_whole() {
@@ -1155,7 +1155,7 @@ mod tests {
         let err = |addr: &str| command_for(&Message::new(addr, vec![Arg::Int(1)]), &s).is_err();
         assert!(err("/ch/0/fader") && err("/nothing") && err("/ch/1/inserts") && err("/ch/1/eq"));
         assert!(err("/ch/1/mute/travel") && err("/desk/channels"));
-        // `/cmd`: an operator's commands only (consistency round 2026-12-02).
+        // `/cmd`: an operator's commands only.
         let cmd_err =
             |c: &str| command_for(&Message::new("/cmd", vec![Arg::Str(c.into())]), &s).is_err();
         for c in [
@@ -1187,7 +1187,7 @@ mod tests {
         ] {
             assert!(!cmd_err(c), "{c}");
         }
-        // A strip's patch never reaches its plugin inserts (bug run 2026-12-02).
+        // A strip's patch never reaches its plugin inserts.
         let with = |c: &str, b: &str| {
             command_for(
                 &Message::new("/cmd", vec![Arg::Str(c.into()), Arg::Str(b.into())]),

@@ -22,7 +22,7 @@ impl Desk {
         // The keys (§M.28): the channels another's gate or compressor listens to, as they
         // are before any processing this block.
         // (A key channel not on the desk, or resting, is silence: its buffer holds an old
-        // block, which a ducker went on hearing; a bug run.)
+        // block, which a ducker went on hearing.)
         for c in s.channels.iter().filter(|_| take_keys) {
             for k in [c.gate.key, c.comp.key] {
                 if let Some(src) = self.at.get(k.wrapping_sub(1))

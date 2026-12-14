@@ -33,7 +33,7 @@ impl NodeCore {
         }
         // A site this machine ran before (its Site Manager off since): set aside, not
         // reused — its devices, users and denials would carry over into the "new" site,
-        // and one that had denied this machine refused it for good (bug round 2026-11-09).
+        // and one that had denied this machine refused it for good.
         let old = self.site_manager_dir();
         if old.join("ca.key").exists() {
             let secs = idn_common::epoch::secs();
@@ -60,7 +60,7 @@ impl NodeCore {
         };
         // In a slot of its own (§N.43), found by its server below: a slot of a site this
         // machine ran before goes first (its Site Manager set aside above), or the server
-        // found that one and the machine came up with the old CA (bug run 2026-12-02).
+        // found that one and the machine came up with the old CA.
         for old in self.slots() {
             if self.record(&old).server == OWN_SERVER {
                 self.drop_slot(&old);
@@ -97,6 +97,137 @@ impl NodeCore {
 }
 
 impl NodeCore {
+    /// The Site Manager the program hosting this Node runs beside it (`dir`, its folder;
+    /// `server`, the address its machines reach its Discovery Server on, `HOST[:PORT]`),
+    /// started with this machine as its host (its `Config::host`: [`Self::device_spki_hex`]
+    /// and a name); `None`: none. This machine is then that site's own: the certificate
+    /// that Site Manager issues it (at a start where this machine isn't in the site, or
+    /// from a restored backup's keys) is taken in and its site made the active one, with
+    /// no code or approval ([`Self::take_own_issued`], at once and at every pass of the
+    /// Node's loop). Not kept: the host says it at each start.
+    pub fn set_own_site_manager(&self, sm: Option<(PathBuf, String)>) {
+        *self.own_site_manager.lock_ok() = sm.map(|(d, s)| (d, s.trim().to_owned()));
+        self.take_own_issued();
+        self.follow_own_address();
+    }
+
+    /// The address given by [`Self::set_own_site_manager`] taken for its site when this
+    /// machine is in it already (no new certificate): found by the site's CA the Site
+    /// Manager leaves beside it. A Site Manager on another port at this start is then
+    /// reached there. Nothing when the address is the same, or none is given.
+    fn follow_own_address(&self) {
+        let Some((dir, server)) = self.own_site_manager.lock_ok().clone() else {
+            return;
+        };
+        if server.is_empty() {
+            return;
+        }
+        let Ok(ca) = std::fs::read(dir.join(idn_open_protocol::backup::HOST_CA)) else {
+            return;
+        };
+        let Ok(id) = idn_open_protocol::trust::pki::Anchor::new(ca).map(|a| a.ca_id().to_owned())
+        else {
+            return;
+        };
+        let Some(slot) = self.slots().into_iter().find(|s| self.record(s).id == id) else {
+            return;
+        };
+        if self.record(&slot).server == server {
+            return;
+        }
+        match self.own_address(&slot, &server) {
+            Ok(_) => self.log(&format!(
+                "site: the Site Manager it runs beside is at {server} at this start"
+            )),
+            Err(e) => self.log(&format!(
+                "site: the Site Manager it runs beside is at {server}, but that couldn't be kept: {e}"
+            )),
+        }
+    }
+
+    /// Site `slot`'s address set to `server` (none: as it is), its record saved; the active
+    /// site's settings made from it again, so its membership runs there (its record alone
+    /// was written back with the address the settings held). Whether the membership was
+    /// started again for it.
+    fn own_address(&self, slot: &str, server: &str) -> io::Result<bool> {
+        let _one_at_a_time = self.changing.lock_ok();
+        let mut rec = self.record(slot);
+        if !server.is_empty() && rec.server != server {
+            rec.server = server.to_owned();
+            self.keep_record(slot, &rec)?;
+        }
+        let now = self.settings();
+        if now.site.as_deref() != Some(slot) {
+            return Ok(false);
+        }
+        let s = self.compose(&now, Some(slot));
+        if s.server == now.server {
+            return Ok(false);
+        }
+        self.commit(&now, s, Commit::default())?;
+        Ok(true)
+    }
+
+    /// A certificate the hosting program's Site Manager issued to this machine
+    /// ([`Self::set_own_site_manager`]), taken in: into the slot of that site if this
+    /// machine has one (joined before), else a new one, which then names the Site
+    /// Manager's address; that site made the active one. Nothing when there is none.
+    pub(crate) fn take_own_issued(&self) {
+        use idn_open_protocol::backup::{HOST_CA, HOST_CERT};
+        let Some((dir, server)) = self.own_site_manager.lock_ok().clone() else {
+            return;
+        };
+        let (ca_p, cert_p) = (dir.join(HOST_CA), dir.join(HOST_CERT));
+        if !cert_p.exists() {
+            return;
+        }
+        let r = (|| -> io::Result<String> {
+            let ca = std::fs::read(&ca_p)?;
+            let cert = std::fs::read(&cert_p)?;
+            let id = idn_open_protocol::trust::pki::Anchor::new(ca.clone())
+                .map(|a| a.ca_id().to_owned())?;
+            let slot = match self
+                .slots()
+                .into_iter()
+                .find(|s| self.record(s).id == id)
+            {
+                Some(slot) => slot,
+                None => self.new_slot()?,
+            };
+            idn_open_protocol::trust::install_issued(&self.slot_dir(&slot), &ca, &cert)?;
+            let mut rec = self.record(&slot);
+            rec.id = id;
+            if rec.name.is_empty() {
+                rec.name = idn_open_protocol::discovery::hostname();
+            }
+            self.save_record(&slot, &rec);
+            Ok(slot)
+        })();
+        // (The CA stays: the site is found by it at the next start.)
+        let _ = std::fs::remove_file(&cert_p);
+        let taken = "site: this machine's certificate from the Site Manager it runs beside";
+        match r {
+            Ok(slot) if self.settings().site.as_deref() == Some(slot.as_str()) => {
+                self.log(taken);
+                // (Its address, if another, through the settings: else written back.)
+                if !matches!(self.own_address(&slot, &server), Ok(true)) {
+                    self.rebuild_member();
+                }
+            }
+            Ok(slot) => match self
+                .own_address(&slot, &server)
+                .map_err(|e| e.to_string())
+                .and_then(|_| self.switch_site(&slot, false))
+            {
+                Ok(()) => self.log(&format!("{taken}; its site is the active one")),
+                Err(e) => self.log(&format!("{taken}; making it the active site: {e}")),
+            },
+            Err(e) => self.log(&format!(
+                "site: the certificate from the Site Manager this machine runs beside couldn't be taken in: {e}"
+            )),
+        }
+    }
+
     /// This machine's key (its SPKI, hex), for the Site Manager it runs.
     pub fn device_spki_hex(&self) -> String {
         idn_common::hex::hex(&self.device_key.spki())
@@ -117,7 +248,7 @@ impl NodeCore {
             let cert = std::fs::read(&cert_p)?;
             // Into the slot of the site this machine runs (§N.43): the active one when it
             // is that site's, else one remembered there, else a new one. Never another
-            // site's: its certificate written over broke that membership (bug run 2026-12).
+            // site's: its certificate written over broke that membership.
             let own = |slot: &String| self.record(slot).server == OWN_SERVER;
             let slot = match active.clone().filter(own) {
                 Some(slot) => slot,

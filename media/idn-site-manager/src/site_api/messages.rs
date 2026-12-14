@@ -1,6 +1,6 @@
 //! The machines' messages through the Site Manager (idn-site-manager.md §SM.6, §SM.11):
 //! the inbox, machines' requests, dead letters, held commands, commands and what waits to
-//! go down to a machine. Each operation is written once here (code review 2026-12): a
+//! go down to a machine. Each operation is written once here: a
 //! handler checks its caller's role, reads its request, calls one of these with the name
 //! the caller is audited under, and writes the answer or [`ApiError`]. Their store work
 //! runs off the runtime's workers ([`off_workers`]); their audit lines are written where

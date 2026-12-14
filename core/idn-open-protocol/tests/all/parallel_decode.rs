@@ -56,7 +56,7 @@ fn pictures_arrive_in_order_and_all_of_them() {
     // 2 s (a loaded machine was still decoding at 6 s: they counted as lost).
     let mut last_got = Instant::now();
     // Each switch made once, whenever the loop gets there: a pass longer than a 100 ms
-    // window on a loaded machine skipped it unnoticed (bug run 2026-12).
+    // window on a loaded machine skipped it unnoticed.
     let (mut switched_off, mut switched_on) = (false, false);
     while start.elapsed() < Duration::from_secs(6)
         || (last_got.elapsed() < Duration::from_secs(2)

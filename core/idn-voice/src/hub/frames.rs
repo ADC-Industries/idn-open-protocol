@@ -259,7 +259,7 @@ mod tests {
     }
 
     /// Frames past their window are dropped when taken and when moved to a resumed
-    /// connection, not only when another is queued (bug run: stale sound on resume).
+    /// connection, not only when another is queued (stale sound on resume).
     #[test]
     fn past_their_window_frames_are_never_sent() {
         let b = Arc::new(Budget::new(1 << 20));

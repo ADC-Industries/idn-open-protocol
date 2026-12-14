@@ -219,7 +219,7 @@ fn a_source_without_the_encoder_reserves_what_it_sends() {
 }
 
 /// A camera's reservation counts its sound beside its pictures: the pictures get what is
-/// left after it (the sound was left out once the encoder opened; bug run 2026-12).
+/// left after it (the sound was left out once the encoder opened).
 #[test]
 fn a_video_source_reserves_its_sound_too() {
     let two_s = Duration::from_secs(2);

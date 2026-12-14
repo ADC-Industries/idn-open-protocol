@@ -60,9 +60,12 @@ pub enum SiteCommand {
     Logs { fingerprint: String },
     /// Changes the machine `fingerprint`'s settings: `name`, `interface`, `require`,
     /// `site_lock`, `video_<key>`, `clock`, `clock_domain`, `clock_protocol`,
-    /// `clock_priority`, `pin`/`pin_off`/`pin_site_only`, `lan_password`/`lan_off` (only
-    /// those given change; `pin` "none": no PIN, empty: unchanged; the yes/no ones a
-    /// boolean or "true"/"on"/"false"/"off").
+    /// `clock_priority`, `audio_rate` (44100, 48000 or 96000; empty: the site's),
+    /// `pin`/`pin_off`/`pin_site_only`, `lan_password`/`lan_off` (only those given change;
+    /// `pin` "none": no PIN, empty: unchanged; the yes/no ones a boolean or
+    /// "true"/"on"/"false"/"off"; any other key refused). Sent on its trust connection,
+    /// else on the link (a machine that reaches the site on the link alone); a value the
+    /// machine refuses is the command's error.
     Node {
         fingerprint: String,
         #[serde(flatten)]

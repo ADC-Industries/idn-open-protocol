@@ -221,7 +221,7 @@ pub(super) fn title_value(sh: &Shared, now: &crate::clock::LocalTime, key: &str)
 
 /// Draws a title on its input ([`render_title`]) and shows it, unless by then it is no
 /// longer the input's title: one replaced while it was drawn is left to the new one's
-/// drawing, not drawn over it (bug run 2026-12).
+/// drawing, not drawn over it.
 pub(super) fn draw_title(
     sh: &Shared,
     slot: &Slot,
@@ -315,7 +315,7 @@ pub(super) fn render_title(
 
 /// A moving title that couldn't be drawn (a picture that can't be read) is tried again
 /// this long after, not at every tick (its texts never shown, it was read again four
-/// times a second; bug run 2026-12).
+/// times a second).
 const TITLE_RETRY: Duration = Duration::from_secs(5);
 
 /// Timers reaching their end (their trigger events), and titles showing a clock or a
@@ -429,7 +429,7 @@ const FEED_ROUTE_LOG_EVERY: Duration = Duration::from_secs(60);
 
 /// When the desks' feeds are routed: on news from a desk, when this switcher's outputs
 /// change (a mix made after the desk spoke), and while one failed, every
-/// [`FEED_ROUTE_RETRY`] (bug run 2026-12: one that failed once, or a mix made later, was
+/// [`FEED_ROUTE_RETRY`] (one that failed once, or a mix made later, was
 /// never routed).
 #[derive(Default)]
 pub(super) struct FeedsDue {

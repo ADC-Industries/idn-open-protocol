@@ -154,7 +154,7 @@ impl<J: Send + 'static, T: Send + 'static> Downloads<J, T> {
                             return;
                         };
                         // A helper going down says so for its job, then ends: the others
-                        // stay, so waiting for that job never ended (bug run 2026-12).
+                        // stay, so waiting for that job never ended.
                         let w = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             work(frame, key, extra)
                         }));
@@ -433,7 +433,7 @@ mod tests {
     }
 
     /// One helper of several going down: its picture is said, the others' come, and
-    /// waiting doesn't hang (bug run 2026-12: the others kept the pool open, and the wait
+    /// waiting doesn't hang (the others kept the pool open, and the wait
     /// for the lost picture never ended).
     #[test]
     fn one_helper_gone_of_several_is_said() {

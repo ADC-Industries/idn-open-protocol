@@ -93,8 +93,8 @@ pub fn mean_up(a: u8, b: u8) -> u8 {
 ///
 /// Its Y, Cb and Cr are one shared set in the library's own shape (`PlanarFrame::planes`),
 /// so a picture passed through unchanged (an input's newest straight to the program, a mix
-/// or the preview) is sent with no copy ([`planes_shared`](Frame::planes_shared); code review
-/// 2026-12: each such picture was copied whole for each output). A copy
+/// or the preview) is sent with no copy ([`planes_shared`](Frame::planes_shared);
+/// each such picture was copied whole for each output). A copy
 /// ([`Clone`]) shares them; they are copied, once, when a picture whose set is shared is
 /// written to ([`y_mut`](Frame::y_mut), [`planes_mut`](Frame::planes_mut), ...), so a copy
 /// costs what it did only when it is changed. The alpha is the frame's own.
@@ -939,7 +939,7 @@ impl Frame {
     /// taken to `want` ([`into_sampling`](Self::into_sampling)) then
     /// [`into_planes`](Self::into_planes), made with one copy: the luma copied once, the
     /// chroma copied or converted straight into its plane, the alpha (dropped) not copied
-    /// at all (code review).
+    /// at all.
     ///
     /// `None` when there is nothing here to copy that way (coefficients, a picture kept on
     /// the GPU, sizes only, too few chroma samples): the caller makes those as before.
@@ -1267,7 +1267,7 @@ mod tests {
 
     /// A picture whose planes have their sizes and no samples (one kept on a GPU that is
     /// gone, taken as a memory picture) comes out black with every sample, not as a frame
-    /// with empty planes that the CPU compositor would slice (code review 2026-12).
+    /// with empty planes that the CPU compositor would slice.
     #[test]
     fn a_picture_without_samples_comes_out_black() {
         let (w, h) = (64usize, 36usize);
@@ -1763,7 +1763,7 @@ mod tests {
 
     /// SpeedHQ 4:2:0 coefficients reconstructed on the CPU (§S.2a): asked for 4:2:0, the
     /// picture keeps its own chroma rows, as a whole decode gives them; asked for 4:2:2,
-    /// each of those rows twice (code review 2026-12: only pictures in memory were
+    /// each of those rows twice (only pictures in memory were
     /// tested).
     #[test]
     fn coefficients_in_420_come_out_with_their_own_rows() {

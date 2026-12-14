@@ -199,7 +199,7 @@ pub fn services(
     // In the user's session: their sound cards (ASIO among them) and the GPU's display.
     // Listed always: switched on from the panel, they run in the background; `auto`
     // is the start when someone logs on (the Services page).
-    // Not the machine's rate in their command (a bug run: a new one changed the
+    // Not the machine's rate in their command (a new one changed the
     // command, and the supervisor killed both, mid-recording, even with a rate of their
     // own): they ask the Node, and the desk follows a change itself, after a recording.
     for (auto, id, title) in [
@@ -289,7 +289,7 @@ pub fn services(
 /// The services of a Node's status (its `<audio>`, `<capture>`, `<sitelink>`, `<aes67>`,
 /// `<listen>`, `<data>` and `<services>`).
 pub fn services_of(status: &Element) -> Vec<Service> {
-    // That machine's host name (its report says it), not this one's (a bug run: the
+    // That machine's host name (its report says it), not this one's (the
     // Site Manager titled another machine's device with its own).
     let host = status
         .attr("host")

@@ -114,7 +114,7 @@ fn a_ducker_brings_the_music_down_while_someone_speaks() {
 }
 
 /// A send turned off by a recall's fade: its aux bus keeps its processing while the send
-/// fades out (bug run 2026-12: the bus went out without it, here its compressor's 6 dB of
+/// fades out (the bus went out without it, here its compressor's 6 dB of
 /// makeup, until the fade ended).
 #[test]
 fn a_send_fading_out_keeps_its_bus_processing() {
@@ -265,7 +265,7 @@ fn levels_out_of_range_are_held_to_the_desks() {
 }
 
 /// A channel's send to the stream bus is held to the desk's range as its other sends are:
-/// a level of 1000 (an API call) put infinity and NaN on the stream bus (bug run 2026-12).
+/// a level of 1000 (an API call) put infinity and NaN on the stream bus.
 #[test]
 fn a_stream_send_out_of_range_is_held_to_the_desks() {
     let mut d = Desk::new(1);
@@ -411,7 +411,7 @@ fn a_channel_coming_on_fades_in() {
 }
 
 /// A mute made by hand while a recall fades the levels over 10 s takes a block, as any
-/// mute; the level the recall moves keeps fading (bug run 2026-12: the mute took the rest
+/// mute; the level the recall moves keeps fading (the mute took the rest
 /// of the fade, a channel feeding back sounded for seconds).
 #[test]
 fn a_mute_during_a_slow_recall_is_quick() {
@@ -444,7 +444,7 @@ fn a_mute_during_a_slow_recall_is_quick() {
 }
 
 /// A channel parked (its input unrouted) and brought back plays nothing of what it
-/// carried before: its delay line starts silent (bug run 2026-12: the last 5 ms before it
+/// carried before: its delay line starts silent (the last 5 ms before it
 /// was parked came out first, at full level).
 #[test]
 fn a_parked_channel_comes_back_without_its_old_sound() {

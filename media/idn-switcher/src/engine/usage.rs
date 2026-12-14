@@ -1,4 +1,4 @@
-//! What is in use this frame (code review 2026-12): one [`Usage`], made once per tick
+//! What is in use this frame: one [`Usage`], made once per tick
 //! from the state, the scenes and the inputs, for tally, the compositor's chroma choice,
 //! the multiview and the virtual shots' workers. The one rule for "on air" (by
 //! design): everything visible is on air. That is the program with what it shows; the

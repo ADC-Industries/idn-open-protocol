@@ -174,7 +174,7 @@ impl Console {
                 "latency_ms": plugin_latency as f64 * 1000.0 / f64::from(rate_hz()),
                 "errors": sh.plugins.errors(),
                 "restarts": plugin_restarts,
-                // What the host was in when it last crashed (code review).
+                // What the host was in when it last crashed.
                 "last_crash": sh.plugins.last_crash(),
             }),
             snapshots,
@@ -251,8 +251,7 @@ impl Console {
     /// blocks, gain reduction and loudness where metered. Typed: [`Console::meters_view`].
     pub fn meters(&self) -> Value {
         // Copied out: the JSON is made with the desk let go (20 times a second a panel).
-        // (The guard was kept to the end, the desk held while the JSON was made: deep
-        // bug run 2026-11-09.)
+        // (The guard was kept to the end, the desk held while the JSON was made.)
         let m = self.shared.desk.lock_ok().meters().clone();
         let r = |v: f32| (v * 10.0).round() / 10.0;
         let ch: Vec<Value> = (0..m.channel_in.len())

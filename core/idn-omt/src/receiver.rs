@@ -95,14 +95,14 @@ struct Shared {
     /// The video connection, for sending tally and metadata.
     video_out: Mutex<Option<TcpStream>>,
     /// The audio connection, shut down when the receiver is dropped (its thread waits in a
-    /// read for up to 10 s, the connection kept that long; bug run 2026-12).
+    /// read for up to 10 s, the connection kept that long).
     audio_in: Mutex<Option<TcpStream>>,
     tally: Mutex<(bool, bool)>,
     /// Previews asked for ([`Receiver::set_preview`]).
     preview: AtomicBool,
     stop: AtomicBool,
     /// Decoded pictures waiting to be taken: at most [`PICTURES_WAITING`] (16 of 8K
-    /// pictures was gigabytes; a bug round).
+    /// pictures was gigabytes).
     pictures: std::sync::atomic::AtomicUsize,
 }
 
@@ -273,7 +273,7 @@ impl Lookup {
     }
 
     /// A lookup's answer, if one finished (its helper then done with). One older than
-    /// [`LOOKUP_FRESH`] is not taken as the answer (bug run 2026-12: it could sit through a
+    /// [`LOOKUP_FRESH`] is not taken as the answer (it could sit through a
     /// connection or a backoff and then be used as found now): an address in it becomes
     /// the one found last, and a fresh lookup is made.
     fn answer_in(&mut self) -> Option<io::Result<SocketAddr>> {
@@ -394,7 +394,7 @@ impl Receiver {
     /// Tells the source whether it is on program and/or preview (its tally light).
     pub fn set_tally(&self, program: bool, preview: bool) {
         // (The connection held while the value changes: one being made reads the values
-        // under the same lock, so a change in between isn't lost; bug run 2026-11-25.)
+        // under the same lock, so a change in between isn't lost.)
         let mut out = self.sh.video_out.lock_ok();
         let mut t = self.sh.tally.lock_ok();
         if *t != (program, preview) {
@@ -473,7 +473,7 @@ fn run(sh: &Arc<Shared>, video: bool) {
     let mut lookup = Lookup::new(&sh.source, resolve);
     while !sh.stop.load(Ordering::Relaxed) {
         // From the connection, not before the lookup: a named source's lookup takes its
-        // 2 s whatever happens (a bug run: such receivers never backed off), and a
+        // 2 s whatever happens (such receivers never backed off), and a
         // source that is down (no connection) is tried every second as before.
         let mut connected: Option<std::time::Instant> = None;
         let r = (|| -> io::Result<()> {
@@ -513,7 +513,7 @@ fn run(sh: &Arc<Shared>, video: bool) {
                 // Quiet between frames is no failure: OMT has no keepalive message, so a
                 // live source sending no pictures or metadata (video), or no sound (audio),
                 // sends nothing at all; such connections were ended and made again every
-                // 11 s (bug run 2026-12). A source gone without closing is noticed by TCP
+                // 11 s. A source gone without closing is noticed by TCP
                 // keepalive (set above); audio stays only while the video connection is up.
                 // Waited for without reading: no frame is half read when a wait ends, and
                 // a frame that stops midway still ends the connection (in Frame::read).
@@ -639,7 +639,7 @@ fn run(sh: &Arc<Shared>, video: bool) {
         } else {
             0
         };
-        // In short steps, ending when the receiver is dropped (a bug run: up to 16 s
+        // In short steps, ending when the receiver is dropped (up to 16 s
         // with its threads and connection state kept).
         let until = std::time::Instant::now() + Duration::from_secs(1 << quick.saturating_sub(1));
         while !sh.stop.load(Ordering::Relaxed) && std::time::Instant::now() < until {

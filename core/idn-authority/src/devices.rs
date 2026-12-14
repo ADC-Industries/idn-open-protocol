@@ -25,7 +25,7 @@ impl Authority {
     }
 
     /// Closes the pairing window if it is still the one that ends at `until`: one opened
-    /// again meanwhile (an administrator's "Add device") stays open (bug run 2026-12).
+    /// again meanwhile (an administrator's "Add device") stays open.
     pub fn close_pairing_opened(&self, until: Instant) {
         let mut st = self.0.joins.lock_ok();
         if st.pairing_until == Some(until) {
@@ -152,7 +152,7 @@ impl Authority {
                     "no such enrolled device",
                 ));
             };
-            // A relay no more (its pairing code gone with it: code review 2026-12).
+            // A relay no more (its pairing code gone with it).
             st.unrelay(fingerprint, &mut self.0.keys.lock_ok());
             // Revoked devices may not simply join again (with the passphrase) (§E.10.6).
             st.denied.insert(fingerprint.to_owned());

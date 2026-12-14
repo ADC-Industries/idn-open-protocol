@@ -128,8 +128,8 @@ fn paced(url: &str) -> bool {
 }
 
 /// How long an RTMP server waits for a push to finish opening before it listens again (a
-/// pusher that connected and said nothing held it until the ingest stopped; bug run
-/// 2026-12). The port is closed for a moment between rounds.
+/// pusher that connected and said nothing held it until the ingest stopped).
+/// The port is closed for a moment between rounds.
 const LISTEN_ROUND: Duration = Duration::from_secs(60);
 
 /// FFmpeg's options for a live input at `url`.
@@ -203,7 +203,7 @@ impl Ingest {
                     let mut first = true;
                     // (Longer after each try that showed nothing, up to a minute; a stream
                     // that ran starts again at 2 s: a dead address was asked every 2 s for
-                    // good; a bug run.)
+                    // good.)
                     let mut backoff = idn_common::backoff::Backoff::new(
                         Duration::from_secs(2),
                         Duration::from_secs(60),
@@ -276,8 +276,8 @@ fn run(
     let o: Vec<(&str, &str)> = opts.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let listen = rtmp_listen(url);
     // An RTMP server's reads have no timeout of their own: a pusher gone without a word
-    // (a laptop asleep) held the read for good and nothing listened again (bug run
-    // 2026-12), its first reads (the streams found) too. Waiting for the pusher goes in
+    // (a laptop asleep) held the read for good and nothing listened again,
+    // its first reads (the streams found) too. Waiting for the pusher goes in
     // rounds: one that connected and said nothing held the server too. A round with no
     // push is no reconnect: it listens again at once, quietly.
     let mut demux = match &listen {
@@ -554,7 +554,7 @@ impl Pacer {
                     self.zero = Some((us, now));
                 } else {
                     // In steps, so a stop is seen (a dropped ingest waited up to 5 s, past
-                    // its Drop's wait: bug run 2026-12).
+                    // its Drop's wait).
                     while !stop.load(Ordering::Relaxed) {
                         let left = self.clock.until(due);
                         if left.is_zero() {
@@ -842,8 +842,8 @@ mod clock_tests {
 
     /// A caller that connects to an RTMP server and says nothing holds it only until the
     /// round ends; the server listens again by itself (no reconnect counted) and the next
-    /// push comes through (it waited on the silent one until the ingest stopped; bug run
-    /// 2026-12). Uses the ffmpeg program (skipped without it).
+    /// push comes through (it waited on the silent one until the ingest stopped).
+    /// Uses the ffmpeg program (skipped without it).
     #[test]
     fn an_rtmp_server_listens_again_after_a_silent_caller() {
         if !have_ffmpeg() {

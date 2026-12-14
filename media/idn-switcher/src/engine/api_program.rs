@@ -195,7 +195,7 @@ impl Switcher {
         trial.insert(id, items.clone());
         crate::scene::check_nesting(&trial)?;
         // A layer gone (or its visibility set here) stops fading: one kept fading the
-        // other way showed on, then popped (bug run 2026-12).
+        // other way showed on, then popped.
         self.shared
             .layers
             .layer_fades
@@ -339,7 +339,7 @@ impl Switcher {
         if def.id == 0 {
             let next = sh.layers.next_global.fetch_add(1, Ordering::Relaxed);
             // Past the highest id (one was given as it): the lowest free one, else this
-            // one could never be named again (bug run 2026-12).
+            // one could never be named again.
             def.id = if next <= u64::from(crate::scene::MAX_LAYER_ID) {
                 next as u32
             } else {
@@ -447,7 +447,7 @@ impl Switcher {
         let mut old = None;
         if on && sh.mv.multiview_out.lock_ok().is_none() {
             // Made (its network set-up) outside the lock, which the frame clock takes
-            // every frame; one made by a call at the same time is kept (bug run 2026-12).
+            // every frame; one made by a call at the same time is kept.
             let o = Output::new(
                 &sh.outs.publisher,
                 OutputConfig::new(&format!("{} (Multiview)", sh.cfg.name)),
@@ -463,7 +463,7 @@ impl Switcher {
         } else if !on {
             // Taken out under the lock and dropped (withdrawn from the network, its
             // receivers told) after it: the frame clock takes the lock every frame, and
-            // the departures and the worker's join stalled it (bug run 2026-12).
+            // the departures and the worker's join stalled it.
             old = sh.mv.multiview_out.lock_ok().take();
         }
         if let Some(o) = &old {
@@ -543,7 +543,7 @@ impl Switcher {
         let ticks = &self.shared.titling.timer_ticks;
         let s = self.shared.state.lock_ok();
         // (A poisoned lock taken as it is, as everywhere: a panic elsewhere doesn't
-        // take every long poll down with it; consistency round 2026-12-02.)
+        // take every long poll down with it.)
         let (s, _) = self.shared.changed.wait_timeout_while_ok(s, timeout, |s| {
             s.version + ticks.load(Ordering::Relaxed) <= after
         });

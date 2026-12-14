@@ -13,7 +13,7 @@ use idn_open_protocol::xml::Element;
 use serde_json::Value;
 
 /// The machines whose network audio device can run the pool for `device`, in a fixed order
-/// (by fingerprint; a bug run: the reports' order was a hash's): each one's own list has
+/// (by fingerprint; the reports' order was a hash's): each one's own list has
 /// it, its own device read too (or only the one named). For an output (`out`), not a
 /// machine whose desk works in its device (its outputs are the desk's).
 fn pool_machines(reports: &[NodeReport], device: &str, machine: &str, out: bool) -> Vec<String> {
@@ -47,7 +47,7 @@ fn pool_machine(reports: &[NodeReport], device: &str, machine: &str) -> Result<S
 /// Asks the Node `fp` for a pool change: its answer's attributes, or why not.
 /// Why a machine didn't do it, and whether another machine may (it refused); a machine
 /// not answering in time may still be doing it, and an IDN route that failed fails on
-/// any (a bug run: the next machine took the same channel, or another pool
+/// any (the next machine took the same channel, or another pool
 /// channel each).
 struct Failed(String, bool);
 
@@ -205,14 +205,14 @@ fn request_on(a: &Authority, v: &Value, fp: &str, device: &str) -> Result<String
         other => return Err(Failed(format!("dir {other:?}: in or out"), false)),
     };
     // (No sweep here: the reports don't carry the new route for a moment, and the channel
-    // just used could go with it (a bug run); the watch thread's every 30 s does.)
+    // just used could go with it; the watch thread's every 30 s does.)
     Ok(did)
 }
 
-/// Each machine's routes from the pools' sources, kept a while after it goes (a bug run:
+/// Each machine's routes from the pools' sources, kept a while after it goes (
 /// a machine offline for 30 s lost its pool channels, its routes then silent or on
 /// another device's sound when it came back).
-/// Kept on disk (`pool-routes.json`) until the machine reports again (a bug run: a PC off
+/// Kept on disk (`pool-routes.json`) until the machine reports again (a PC off
 /// for 30 min, or the Site Manager restarted, and its pool inputs were let go).
 type Remembered = std::collections::BTreeMap<String, (u64, Vec<(String, u16)>)>;
 static REMEMBERED: std::sync::Mutex<Option<Remembered>> = std::sync::Mutex::new(None);
@@ -221,7 +221,7 @@ const REMEMBER_S: u64 = 90 * 24 * 3600;
 const ROUTES_FILE: &str = "pool-routes.json";
 
 /// (One that can't be read is set aside and said: read as none, the next sweep wrote it
-/// over and released the pool channels of machines briefly away; a bug run.)
+/// over and released the pool channels of machines briefly away.)
 fn load_remembered(dir: &std::path::Path) -> Remembered {
     match idn_common::fsutil::load_saved(&dir.join(ROUTES_FILE), |b| {
         serde_json::from_slice::<Remembered>(b).ok()
@@ -237,10 +237,10 @@ fn load_remembered(dir: &std::path::Path) -> Remembered {
 const SETTLE: Duration = Duration::from_secs(180);
 static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// [`sweep`] on a thread of its own, one at a time (a bug run: a Node that didn't answer
+/// [`sweep`] on a thread of its own, one at a time (a Node that didn't answer
 /// held the watch thread up to 8 s a machine).
 /// `dir`: the Site Manager's folder (routes remembered there); `held`: the saved routing
-/// presets' routes (source, channel from 0), which count as in use (a bug run).
+/// presets' routes (source, channel from 0), which count as in use.
 pub(super) fn sweep_later(a: &Authority, dir: &std::path::Path, held: Vec<(String, u16)>) {
     use std::sync::atomic::Ordering;
     // (Counted from this Site Manager's start, not the program's: one started again in
@@ -253,7 +253,7 @@ pub(super) fn sweep_later(a: &Authority, dir: &std::path::Path, held: Vec<(Strin
         .name("idn-site-pool-sweep".into())
         .spawn(move || {
             // Let go however the sweep ends: a panic in it left every later sweep
-            // refused (bug run 2026-12).
+            // refused.
             struct Done;
             impl Drop for Done {
                 fn drop(&mut self) {
@@ -348,7 +348,7 @@ fn routes_of(r: &NodeReport) -> Vec<(String, u16)> {
 
 /// The channels (from 1) of `source` some receiver routes from. (A report's channel
 /// 65535 has no number from 1: left out, not wrapped to 0 or a panic that left the
-/// sweep marked running for good; bug run 2026-12.)
+/// sweep marked running for good.)
 fn in_use(routes: &[(String, u16)], source: &str) -> Vec<u16> {
     let mut v: Vec<u16> = routes
         .iter()

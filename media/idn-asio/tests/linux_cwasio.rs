@@ -86,7 +86,7 @@ fn a_cwasio_host_makes_and_calls_the_driver_object() {
 /// cwASIO's instances: the host names the instance before `init`, and the driver says
 /// that name back; a null or empty name only asks; too long is refused. The driver is
 /// made again with the instance's own settings (its channels from the state folder's
-/// asio.json; bug run 2026-12: nothing told the two drivers apart).
+/// asio.json; nothing told the two drivers apart).
 #[test]
 fn the_host_names_the_instance_before_init() {
     let state = idn_common::testing::TempDir::new("idn-asio-instance");

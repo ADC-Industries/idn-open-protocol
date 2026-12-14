@@ -454,7 +454,7 @@ impl Site {
                     e.send_to_authority(&self.node_set(&m));
                 }
                 // (Built only once [`REPORT_MIN`] has passed: none goes sooner, and it
-                // was built at every turn to be compared; bug run 2026-12.)
+                // was built at every turn to be compared.)
                 let may = st
                     .report_at
                     .is_none_or(|t| now.duration_since(t) >= REPORT_MIN);
@@ -707,7 +707,7 @@ fn run(site: std::sync::Weak<Site>) {
 /// happened (its uptime, the health values and when they were read, the display's frame
 /// rate and dropped frames), as the Node and the Site Manager's status leave theirs out.
 /// Those go with the report every [`REPORT_EVERY`], or with a change; compared whole, the
-/// report went every 2 s (bug run 2026-12).
+/// report went every 2 s.
 fn steady(r: &Element) -> String {
     let mut r = r.clone();
     r.attrs.retain(|(k, _)| k != "uptime_s");
@@ -810,7 +810,7 @@ mod tests {
     }
 
     /// Two reports that differ only in their running numbers are the same report; a
-    /// change in anything else isn't (bug run 2026-12: it was sent every 2 s).
+    /// change in anything else isn't (it was sent every 2 s).
     #[test]
     fn a_report_changes_only_with_more_than_its_running_numbers() {
         let report = |up: &str, cpu: &str, fps: &str, state: &str| {

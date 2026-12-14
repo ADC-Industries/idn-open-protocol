@@ -11,7 +11,7 @@
 
 // 32-bit Windows: the driver's methods are C++ member functions there (thiscall), which
 // `extern "system"` (stdcall) is not; a driver or host built so would crash in every
-// call. Only 64-bit Windows, where the two are one, is supported (code review).
+// call. Only 64-bit Windows, where the two are one, is supported.
 #[cfg(all(windows, target_pointer_width = "32"))]
 compile_error!("the ASIO interface is built for 64-bit Windows only (32-bit ASIO calls use thiscall)");
 

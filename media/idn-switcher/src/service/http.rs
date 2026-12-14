@@ -21,7 +21,7 @@ impl Service {
     /// a push channel's `?token=`) checked and its holder, with its scope (a read-only
     /// token stays read-only on this machine too); a token that doesn't hold refused
     /// (401); none: `local`, everything (idn-site-manager.md §SM.3.5, as the display service).
-    /// (Consistency round 2026-12-02: a carried token was ignored and the request ran as
+    /// (a carried token was ignored and the request ran as
     /// `local`.)
     pub fn local_caller(&self, r: &Request) -> Result<Who, Response> {
         match self.tokens.as_ref().and_then(|t| t.who(r)) {
@@ -172,7 +172,7 @@ impl idn_web::engine::Engine for Service {
     /// switcher connects or who may drive it from outside ([`ADMIN_COMMANDS`]) only from
     /// this machine, the hosting program or the switcher's own password, never with a
     /// site token (whose `control` is an operator's: in the Site Manager such settings
-    /// are an admin's; consistency round 2026-12-02).
+    /// are an admin's).
     fn permits(&self, who: &Who, cmd: &str, _body: &Value) -> Result<(), String> {
         who.may_change().map_err(str::to_owned)?;
         admin_permits(who, cmd)

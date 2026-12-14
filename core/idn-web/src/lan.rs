@@ -161,7 +161,7 @@ pub fn front(
     }
     match gate.who(&r) {
         Ok(who) => {
-            // A WebSocket goes on only while its session (or token) does (a bug run).
+            // A WebSocket goes on only while its session (or token) does.
             let still = gate.still_allowed_for(&r, &who);
             then(r, who).while_allowed(still)
         }
@@ -227,7 +227,7 @@ pub fn start_when(
 }
 
 /// [`start_when`], taking the larger bodies of `large` (an upload's pieces) from requests
-/// carrying a valid token (consistency round 2026-12-02: the network's uploads to IDN
+/// carrying a valid token (the network's uploads to IDN
 /// Data were held to 64 KiB).
 #[allow(clippy::too_many_arguments)]
 pub fn start_when_large(
@@ -244,8 +244,7 @@ pub fn start_when_large(
     let _ = std::thread::Builder::new()
         .name("idn-lan-start".into())
         .spawn(move || {
-            // (One failed start was the end: off the network until the program restarted;
-            // bug run 2026-12.)
+            // (One failed start was the end: off the network until the program restarted.)
             let mut retry = START_RETRY_FIRST;
             let mut next = std::time::Instant::now();
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -399,8 +398,7 @@ mod tests {
     use idn_open_protocol::trust::pki::KeyFile;
     use idn_open_protocol::trust::token::{self, Claims, Scope};
 
-    /// The larger bodies only from a request carrying a valid token (consistency round
-    /// 2026-12-02).
+    /// The larger bodies only from a request carrying a valid token.
     #[test]
     fn large_bodies_need_a_valid_token() {
         let key = KeyFile::generate().unwrap();

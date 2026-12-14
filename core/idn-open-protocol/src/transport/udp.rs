@@ -333,7 +333,7 @@ impl Group {
     /// present (§6.3.3).
     fn recover(&mut self) -> Option<usize> {
         // Everything checked before anything is allocated or copied: while a packet is
-        // missing this runs for every datagram (bug run 2026-12).
+        // missing this runs for every datagram.
         let parity = self.parity.as_ref()?;
         let mut missing = (0..GROUP_DATA as usize).filter(|&i| self.data[i].is_none());
         let (Some(slot), None) = (missing.next(), missing.next()) else {

@@ -8,7 +8,7 @@ impl NodeCore {
     /// A line for the log (the panel shows the last 200; also on standard error, for the
     /// service manager's journal).
     pub fn log(&self, m: &str) {
-        // One line: names read from the network are in some (a bug run: a device named
+        // One line: names read from the network are in some (a device named
         // with a line break wrote lines of its own into the log).
         let m: String = m
             .chars()
@@ -47,7 +47,7 @@ impl NodeCore {
         let (_, p) = self.program_logs().into_iter().find(|(a, _)| a == app)?;
         // (Opened as `diag::tail` does: not through a link, a regular file, the program's
         // own; it followed links, and a link swapped in after the checks was read with the
-        // Node's rights; a bug run.)
+        // Node's rights.)
         // (A cut first line is left out there.)
         let owner = self.log_owner(&p);
         // (On Windows only with its account known.)
@@ -101,7 +101,7 @@ impl NodeCore {
     }
 
     /// `uid`: the asking program's account, where known: the file must be its own (any
-    /// user's log was read with the Node's rights and sent to the Site Manager; bug round
+    /// user's log was read with the Node's rights and sent to the Site Manager
     /// F).
     pub(super) fn remember_log_file(&self, app: &str, path: &str, owner: Option<Owner>) {
         // A program's own log only: `…/logs/<name>.log` (or `.log.1`), as programs keep
@@ -123,7 +123,7 @@ impl NodeCore {
             .is_some_and(|d| d == "logs");
         // On Windows a drive's path only (not `\\.\pipe\…`, a device or another machine's
         // share: a pipe named like a log hung the reads, a share made the machine
-        // authenticate to it; bug run 2026-11-25).
+        // authenticate to it).
         #[cfg(windows)]
         let on_disk = matches!(
             p.components().next(),
@@ -133,7 +133,7 @@ impl NodeCore {
         #[cfg(not(windows))]
         let on_disk = true;
         // (One line a log in `log-files.txt`, `APP<tab>PATH`: a tab or line break in
-        // either made another entry, past every check here; a bug review.)
+        // either made another entry, past every check here.)
         let plain = |t: &str| !t.chars().any(char::is_control);
         let one_line = plain(app) && app.chars().count() <= 64 && plain(path);
         let refuse = |why: &str| {
@@ -160,7 +160,7 @@ impl NodeCore {
         // There, and its own: on Unix its account (as before: a path not there yet passed,
         // for another user's file made there later); on Windows its SIDs on the file as
         // opened, and refused when the program's account isn't known (any path was read
-        // with the Node's rights; bug run 2026-11-25).
+        // with the Node's rights).
         #[cfg(unix)]
         let its_own = owner.as_ref().is_none_or(|o| {
             use std::os::unix::fs::MetadataExt;

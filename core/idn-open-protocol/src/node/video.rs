@@ -480,7 +480,7 @@ mod tests {
     }
 
     /// `<video>` as it was written before its values' texts came from their accessors
-    /// (code review 2026-12), kept to hold the element to the same bytes.
+    ///, kept to hold the element to the same bytes.
     fn old_element(v: &VideoSettings) -> Element {
         let mut e = Element::new("video");
         if let Some(n) = v.threads {

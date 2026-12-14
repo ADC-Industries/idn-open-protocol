@@ -29,7 +29,7 @@ fn the_starters_set_up_a_desk() {
     assert_eq!(ch[2]["name"], "Vocal 1");
     assert_eq!(ch[8]["name"], "Bass");
     assert_eq!(ch[8]["hpf"], 30.0);
-    // Its stereo pairs start on odd-numbered channels (a bug run: on 10 and 14
+    // Its stereo pairs start on odd-numbered channels (on 10 and 14
     // they were never pairs); the second keeps its name, given the rest.
     for (first, second) in [(10, "Keys R"), (14, "Overhead R")] {
         assert_eq!(ch[first]["link"], true, "{second}");

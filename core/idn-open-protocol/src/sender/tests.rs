@@ -252,7 +252,7 @@ fn a_busy_encoder_drops_pictures_not_audio_blocks() {
 }
 
 /// The sound of a picture a receiver's queue drops still goes through this machine's
-/// sound ring (§E.26; bug run 2026-12): never numbered, it counted as written there by
+/// sound ring (§E.26): never numbered, it counted as written there by
 /// another receiver's thread, and was neither written nor sent.
 #[test]
 fn the_sound_of_a_dropped_picture_goes_through_the_rings() {
@@ -288,7 +288,7 @@ fn the_sound_of_a_dropped_picture_goes_through_the_rings() {
 }
 
 /// Changed regions over QUIC (§E.15.3): once the driver skipped a picture, updates against
-/// it are skipped too until a whole picture goes (bug run 2026-12: they went, against a
+/// it are skipped too until a whole picture goes (they went, against a
 /// picture the receiver never had).
 #[test]
 fn quic_skips_region_updates_after_a_skipped_picture_until_a_whole_one() {
@@ -700,7 +700,7 @@ fn udp_unanswered_by_an_idn_receiver_is_not_used() {
 }
 
 /// A receiver far behind on a shared encoder's HX, its queue cut with no keyframe left in
-/// it, asks the encoder for one (bug run 2026-12): nothing asked, and its picture waited
+/// it, asks the encoder for one: nothing asked, and its picture waited
 /// for the encoder's own interval, or a file's next keyframe.
 #[test]
 fn an_hx_cut_asks_the_shared_encoder_for_a_keyframe() {
@@ -737,7 +737,7 @@ fn an_hx_cut_asks_the_shared_encoder_for_a_keyframe() {
 }
 
 /// A sound block that comes twice (straight, then from a shared encoder the receiver just
-/// joined, out of its input) is taken once (bug run 2026-12: heard twice).
+/// joined, out of its input) is taken once (heard twice).
 #[test]
 fn a_sound_block_is_taken_once() {
     use super::session::sound_sent_before;
@@ -758,8 +758,8 @@ fn a_sound_block_is_taken_once() {
 }
 
 /// A receiver taking its sound from this machine's rings (§E.26) gets no bundling, whatever
-/// `x_idn_audio_ms` it asks: every block goes into the sound ring as it was made (bug run
-/// 2026-12: a joined block isn't numbered, counted as there already, and was lost). One
+/// `x_idn_audio_ms` it asks: every block goes into the sound ring as it was made (
+/// a joined block isn't numbered, counted as there already, and was lost). One
 /// over the network asking the same still gets bundles.
 #[test]
 fn a_receiver_on_the_rings_gets_every_sound_block_unjoined() {
@@ -796,8 +796,8 @@ fn a_receiver_on_the_rings_gets_every_sound_block_unjoined() {
 }
 
 /// A receiver on this machine that can take the rings (§E.26) gets its sound unjoined from
-/// before they are offered until it answers, whatever `x_idn_audio_ms` it asks (bug run
-/// 2026-12: a sound-only output's blocks were all joined, none was one the rings numbered,
+/// before they are offered until it answers, whatever `x_idn_audio_ms` it asks (
+/// a sound-only output's blocks were all joined, none was one the rings numbered,
 /// and the rings were never offered). It said no, or didn't answer in time: joined as asked.
 #[test]
 fn a_receiver_that_can_take_the_rings_is_offered_them_before_any_joining() {
@@ -855,7 +855,7 @@ fn a_receiver_that_can_take_the_rings_is_offered_them_before_any_joining() {
 }
 
 /// A receiver on multicast has nothing made for it: it is credited with what the stream put
-/// on the wire while it was on it (bug run 2026-12: a message was made for it alone, thrown
+/// on the wire while it was on it (a message was made for it alone, thrown
 /// away, and counted), the full picture or the proxy and the sound. Its first look only
 /// notes where the streams are.
 #[test]

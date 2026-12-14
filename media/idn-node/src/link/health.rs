@@ -139,7 +139,7 @@ fn readings(node: LinkClient, cfg: HealthConfig, stop: Arc<AtomicBool>, run: u64
         {
             idn_open_protocol::log::log(&format!("health: {e}"));
             // Not taken (the outbox full, the link stopping): forgotten, so sent again
-            // next time, not only once changed or 10 minutes on (bug run 2026-12).
+            // next time, not only once changed or 10 minutes on.
             for v in &send {
                 last.remove(&v.name);
             }
@@ -150,7 +150,7 @@ fn readings(node: LinkClient, cfg: HealthConfig, stop: Arc<AtomicBool>, run: u64
 }
 
 /// The wait before the next reading: [`readings`]' `every`; the first within a minute
-/// (`every_s` above 60 was taken as 60 for every reading; bug run 2026-12).
+/// (`every_s` above 60 was taken as 60 for every reading).
 fn next_wait(first: bool, every: Duration) -> Duration {
     if first {
         every.min(Duration::from_secs(60))
@@ -311,7 +311,7 @@ fn read_slow(cfg: &HealthConfig) -> Vec<(String, serde_json::Value)> {
 }
 
 fn quiet(cmd: &str, args: &[&str]) -> Option<std::process::Output> {
-    // Windows' own programs by full path: the service runs them as SYSTEM (code review).
+    // Windows' own programs by full path: the service runs them as SYSTEM.
     #[cfg(windows)]
     let mut c = std::process::Command::new(match cmd {
         "powershell.exe" => crate::service::powershell(),
@@ -400,7 +400,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// `every_s` above 60 is kept after the first reading (bug run 2026-12).
+    /// `every_s` above 60 is kept after the first reading.
     #[test]
     fn readings_follow_every_s_after_the_first() {
         let ten_min = Duration::from_secs(600);

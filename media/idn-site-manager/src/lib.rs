@@ -18,6 +18,7 @@ use std::time::Duration;
 
 mod attention;
 mod backups;
+mod cloud;
 pub mod machines;
 mod machine_ops;
 mod matrix;
@@ -114,7 +115,7 @@ fn machine_settings(
             "pin" => {
                 let p = v.trim();
                 // Empty: unchanged (a UI posting its whole form with the PIN field blank
-                // cleared every machine's PIN: a bug run).
+                // cleared every machine's PIN).
                 if p.is_empty() {
                     continue;
                 }
@@ -132,7 +133,7 @@ fn machine_settings(
                 out.insert(k.clone(), v.into());
             }
             // Empty (a template's form with no value): left out, not sent to every Node
-            // (which refused the whole message: a bug run).
+            // (which refused the whole message).
             "clock_protocol" if v.is_empty() => {}
             "clock_protocol" if idn_open_protocol::ptp::Protocol::parse(&v).is_none() => {
                 return Err("clock_protocol: auto, v2, v1 or both".into());
@@ -226,14 +227,25 @@ pub const BACKUP_SKIP: &[&str] = &[
     idn_open_protocol::backup::STAGED,
     // The scheduled backups themselves (§N.42).
     backups::DEFAULT_FOLDER,
+    // Backup to the cloud: rclone's own files, and this machine's key its sign-ins are
+    // sealed with (a restore to another machine signs in again).
+    cloud::CLOUD_WORK,
+    idn_cloud::sealed::KEY_FILE,
     // Voice's recordings (§SM.12): large, and written while they are made.
     "voice/rec",
     // The link's large-file store (idn-link.md §L.9.2): transfers between machines, never
     // the site's state, and up to gigabytes (a backup past 512 MB is refused).
     "files",
     // A password reset's choice for the administrator's tokens still to be acted on: for
-    // that one change, never one a restore brings back (bug run 2026-12b).
+    // that one change, never one a restore brings back.
     ADMIN_TOKENS_CHOICE,
+    // This machine's own members of the site (a restore's check): of the machine, not
+    // the site.
+    backups::THIS_MACHINE,
+    backups::OWN_SERVICES,
+    // This machine's certificate waiting for its Node: this machine's, not the site's.
+    idn_open_protocol::backup::HOST_CA,
+    idn_open_protocol::backup::HOST_CERT,
 ];
 
 /// The panel's default port (idn-site-manager.md §SM.3.8).
@@ -384,8 +396,8 @@ fn choice_text(hash: &str, keep_tokens: bool) -> String {
 
 /// A file the command line wrote into the Site Manager's folder `dir` given the folder's
 /// owner, when the command runs as root and the folder isn't root's (the service's own
-/// user, `DynamicUser`; a container's): else the service can't read it (bug run 2026-12b
-/// B3). Nothing otherwise, nor where there are no owners to give.
+/// user, `DynamicUser`; a container's): else the service can't read it.
+/// Nothing otherwise, nor where there are no owners to give.
 pub(crate) fn give_dir_owner(dir: &Path, file: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -494,7 +506,7 @@ pub struct SiteManagerPanel {
     /// The port it listens on.
     pub port: u16,
     /// Its server's accept thread: dropped, the panel waits for it (the port free, the
-    /// push channels ended; a bug run).
+    /// push channels ended).
     served: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -624,6 +636,7 @@ impl SiteManagerPanel {
             voice: Mutex::new(None),
             revoker: Mutex::new(None),
             link_side: Mutex::new(None),
+            cloud: Mutex::default(),
         });
         // The Site Manager's own typed events (§N.41) into the site's log, with the
         // machines' alerts (a minute apart at most per event and subject).
@@ -714,7 +727,7 @@ impl SiteManagerPanel {
                         s.watch.tick(&s.authority);
                         // What the command line left while it runs (`admin-password`,
                         // `revoke-token`): followed here, not only at a request to the
-                        // panel (bug run 2026-12b B2).
+                        // panel.
                         s.follow_command_line();
                         // The network audio pools' unused channels let go (K.12), every 30 s.
                         rounds = rounds.wrapping_add(1);
@@ -723,6 +736,7 @@ impl SiteManagerPanel {
                         // long as the folder takes.)
                         if rounds.is_multiple_of(12) && !s.authority.closing() {
                             s.backup_tick();
+                            s.cloud_tick();
                         }
                         if rounds.is_multiple_of(6) {
                             // Saved presets' routes count as in use.
@@ -739,7 +753,7 @@ impl SiteManagerPanel {
                         // The site's machines on its MQTT broker (idn-site-manager.md §SM.6), where they changed
                         // (while the broker listens, or the link component takes them),
                         // and the trust connection's `online` / `offline` events either
-                        // way: the only ones a machine on the LAN only gets (lab round 2026-12).
+                        // way: the only ones a machine on the LAN only gets (a lab round).
                         // (The machine list as last made, not the whole status.)
                         if let Some(m) = &s.mqtt {
                             m.publish_machines(&serde_json::json!({ "machines": s.machines_json() }));
@@ -776,7 +790,7 @@ struct State {
     ds_port: u16,
     sessions: Sessions,
     /// When the password file was last seen changed: the Node sets the site password in
-    /// it too (its settings), and the sessions went on (deep bug run 2026-11-09).
+    /// it too (its settings), and the sessions went on.
     password_seen: Mutex<Option<Vec<u8>>>,
     /// What went wrong at the last look at what the command line left
     /// ([`State::follow_command_line`]), as said.
@@ -816,6 +830,8 @@ struct State {
     /// With the link component: its side of the machines for the commands
     /// ([`machine_ops`]: a machine reached only on the link is sent them there).
     link_side: Mutex<Option<Arc<dyn machine_ops::LinkSide>>>,
+    /// Backup to the cloud: what runs ([`cloud`]).
+    cloud: Mutex<cloud::Running>,
 }
 
 fn ok() -> Response {
@@ -861,7 +877,7 @@ fn field(body: &[u8], k: &str) -> Option<String> {
 }
 
 /// The JSON body's yes/no field: a boolean, or a form's text value (on/off, true/false,
-/// yes/no, 1/0; a bug run).
+/// yes/no, 1/0).
 fn field_bool(body: &[u8], k: &str) -> Option<bool> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
     match v.get(k)? {
@@ -873,7 +889,7 @@ fn field_bool(body: &[u8], k: &str) -> Option<bool> {
 
 impl State {
     fn log(&self, line: &str) {
-        // One line (names read from the network are in some; a bug run).
+        // One line (names read from the network are in some).
         let line: String = line
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
@@ -1130,7 +1146,7 @@ mod tests {
 
     /// A "keep" choice holds for the one password it was written with: left behind (its
     /// password never written, or another change made since), it keeps nothing; read, it
-    /// goes (bug run 2026-12b).
+    /// goes.
     #[test]
     fn a_keep_choice_holds_for_its_own_password_only() {
         let d = idn_common::testing::TempDir::new("idn-sm-choice-once");

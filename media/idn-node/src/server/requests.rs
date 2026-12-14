@@ -16,8 +16,7 @@ enum Access {
     Approved,
     /// As `Approved`; and while programs need approval, from the Node's own command-line
     /// tools only for an administrator: linking and joining (a waiting program read a
-    /// link's code with `idn-node link`, then had `idn-node link accept CODE` answer it;
-    /// a bug run).
+    /// link's code with `idn-node link`, then had `idn-node link accept CODE` answer it).
     ApprovedLinking,
     /// As `Approved`; and while programs need approval, from the Node's own tools only for
     /// an administrator: an API session.
@@ -25,7 +24,7 @@ enum Access {
     /// As `Approved`; and while programs need approval, from any program only for root or
     /// an elevated administrator (the panel does it otherwise): leaving, switching and
     /// forgetting sites, as setting the site's address. (A check of its own in each
-    /// handler let a blocked program run by an administrator leave; code review 2026-12.)
+    /// handler let a blocked program run by an administrator leave.)
     AdminWhileApproving,
 }
 
@@ -133,7 +132,7 @@ const REQUESTS: &[Request] = &[
     Request { name: "pair_remove", access: ApprovedLinking, run: NodeCore::req_pair_remove },
     Request { name: "pair_find", access: Open, run: NodeCore::req_pair_find },
     // Joining and leaving (node_core.rs).
-    // (As joining: "the codes match" is the join's last step, code review 2026-12.)
+    // (As joining: "the codes match" is the join's last step.)
     Request { name: "site_confirm", access: ApprovedLinking, run: NodeCore::req_site_confirm },
     Request { name: "site_join", access: ApprovedLinking, run: NodeCore::req_site_join },
     Request { name: "site_leave", access: AdminWhileApproving, run: NodeCore::req_site_leave },
@@ -189,7 +188,7 @@ impl NodeCore {
         // Linking and joining through the Node's own tools (allowed without asking:
         // any program may run them) are for an administrator while programs need
         // approval: a waiting program read a link's code with `idn-node link`, then
-        // had `idn-node link accept CODE` answer it (a bug run).
+        // had `idn-node link accept CODE` answer it.
         let own_tool = installed_with_node(&exe)
             && !s.programs.iter().any(|r| super::same_path(&r.path, &exe));
         if own_tool && approving && access == ApprovedLinking && !admin {
@@ -629,7 +628,7 @@ impl NodeCore {
             // and for the machine: each goes into the Node's status and its report
             // to the Site Manager, which a few large ones pushed past a message's
             // size, the Node's status failing for every program and the machine
-            // falling off its site (deep bug run 2026-11-09).
+            // falling off its site.
             const PER_PROGRAM: usize = 64 * 1024;
             const PER_MACHINE: usize = 512 * 1024;
             let size = |r: &Reg| {
@@ -642,7 +641,7 @@ impl NodeCore {
             };
             let mut clients = self.clients.lock_ok();
             // One program per receiver name on the machine: looked at under the same hold
-            // as the insert below (two registering at once both passed; bug run 2026-12).
+            // as the insert below (two registering at once both passed).
             if kind == "audio_rx" {
                 let taken = clients.iter().find_map(|(c, cl)| {
                     cl.regs

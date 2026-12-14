@@ -1,11 +1,11 @@
 //! The Node's status (§N.4.2) in typed parts: the XML status ([`StatusParts::element`],
 //! what `idn-node status` and the programs read) and the panel's JSON
-//! (`panel/status_json.rs`) are both made from one [`StatusParts`] (code review 2026-12:
+//! (`panel/status_json.rs`) are both made from one [`StatusParts`] (
 //! the JSON was made by reading the XML back, attribute by attribute).
 //!
 //! The settings are held typed: each settings section is written by its own type, the XML's
 //! element by its `to_element` and the JSON's values by the accessors that `to_element`
-//! writes with (code review 2026-12), so the two can't say a value differently. Parts
+//! writes with, so the two can't say a value differently. Parts
 //! another module makes as its own element stay elements here: the clock's, the update's,
 //! the links to other computers', the session agent's displays and encoders as it sent
 //! them, and the routing matrix's `audio_tx` and `audio_rx`.
@@ -171,7 +171,7 @@ impl NodeCore {
             host: idn_open_protocol::discovery::hostname(),
             fp: self.fingerprint(),
             build: idn_open_protocol::build_line(),
-            // No panel served: port 0 and no LAN panel (bug run: a hosted Node without
+            // No panel served: port 0 and no LAN panel (a hosted Node without
             // one reported the settings' ports).
             panel_port: if panel { settings.panel_port } else { 0 },
             lan_panel: panel && settings.lan_password.is_some(),

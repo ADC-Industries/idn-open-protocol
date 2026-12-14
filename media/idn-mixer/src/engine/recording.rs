@@ -3,7 +3,7 @@
 use super::*;
 
 /// Recording starts take turns on it; a rate restart holds it from its check to its end, so
-/// no recording starts in between (a bug run: one started then was cut by the exit).
+/// no recording starts in between (one started then was cut by the exit).
 pub(super) static STARTING: Mutex<()> = Mutex::new(());
 
 impl Console {
@@ -111,7 +111,7 @@ impl Console {
         let sc = match name {
             None => None,
             Some(n) => {
-                // (Nor `:`: on Windows "C:" named a drive's folder; a bug run.)
+                // (Nor `:`: on Windows "C:" named a drive's folder.)
                 if n.is_empty() || n.contains(['/', '\\', ':']) || n.starts_with('.') {
                     return Err("a recording's folder name".into());
                 }

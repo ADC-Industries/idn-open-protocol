@@ -95,7 +95,7 @@ fn every_trust_state_round_trips_through_its_name() {
     assert_eq!(TrustState::from_name("waiting_for_pairing", |_| None), None);
 }
 
-/// State changes nobody takes are bounded (bug run 2026-12): the holders that only read
+/// State changes nobody takes are bounded: the holders that only read
 /// `state` let the queue grow for as long as the process ran.
 #[test]
 fn unread_state_changes_are_bounded() {

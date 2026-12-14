@@ -227,7 +227,7 @@ pub fn group_taken(ip: Ipv4Addr, group: Ipv4Addr) -> bool {
 /// A socket on the mDNS port (shared), the group joined on the interface `ip` (the
 /// responder engine's socket): for a browser without a responder in its program.
 pub fn listener(ip: Ipv4Addr) -> io::Result<UdpSocket> {
-    // Only the group joined here, on `ip`'s interface (a bug run).
+    // Only the group joined here, on `ip`'s interface.
     let s = engine::socket(ip, true)?;
     s.join_multicast_v4(&GROUP, &ip)?;
     Ok(s)

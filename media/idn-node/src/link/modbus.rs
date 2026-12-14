@@ -160,7 +160,7 @@ pub async fn read_point(c: &mut Client, p: &Point) -> Answer<serde_json::Value> 
         Kind::Coil => timed(c.0.read_coils(p.address, 1))
             .await?
             // (An answer with no bits: an error, not a panic that ended the device's
-            // polling; a bug round.)
+            // polling.)
             .and_then(|b| {
                 b.first()
                     .map(|v| serde_json::json!(v))
@@ -169,7 +169,7 @@ pub async fn read_point(c: &mut Client, p: &Point) -> Answer<serde_json::Value> 
         Kind::Discrete => timed(c.0.read_discrete_inputs(p.address, 1))
             .await?
             // (An answer with no bits: an error, not a panic that ended the device's
-            // polling; a bug round.)
+            // polling.)
             .and_then(|b| {
                 b.first()
                     .map(|v| serde_json::json!(v))
@@ -187,7 +187,7 @@ pub async fn read_point(c: &mut Client, p: &Point) -> Answer<serde_json::Value> 
                 }
                 let v = p.decode(&r);
                 // NaN or infinity (a float32 sensor failed): a bad reading, not a "good"
-                // null (bug run 2026-12).
+                // null.
                 if !v.is_finite() {
                     return Err("not a number".to_owned());
                 }
@@ -325,7 +325,7 @@ async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<Atom
             let n = node.clone();
             let r = tokio::task::spawn_blocking(move || n.send_values(&send)).await;
             // Not taken (the outbox full, the link stopping): forgotten, so sent again next
-            // time, not only once changed or 10 minutes on (bug run 2026-12).
+            // time, not only once changed or 10 minutes on.
             if !matches!(r, Ok(Ok(_))) {
                 for i in sent {
                     last[i] = None;
@@ -333,7 +333,7 @@ async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<Atom
             }
         }
         // No answer (a gateway up, the device behind it silent): its points go bad once,
-        // as when it can't be reached, and it is tried again after a moment (a bug run:
+        // as when it can't be reached, and it is tried again after a moment (
         // connected, timed out, connected again for good, its last values still "good").
         if failed {
             client = None;
@@ -474,7 +474,7 @@ pub mod sim {
                 return;
             }
             let len = u16::from_be_bytes([h[4], h[5]]) as usize;
-            // (A length under 6 underflowed or read past the request; bug run 2026-11-25.)
+            // (A length under 6 underflowed or read past the request.)
             if len < 6 {
                 return;
             }
@@ -644,7 +644,7 @@ mod tests {
     }
 
     /// A float32 register reading NaN (a failed sensor) is a bad reading, not a "good"
-    /// null (bug run 2026-12).
+    /// null.
     #[tokio::test]
     async fn a_float_that_is_not_a_number_reads_bad() {
         let s = Arc::new(sim::Sim::default());

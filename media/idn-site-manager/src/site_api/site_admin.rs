@@ -1,7 +1,7 @@
 //! The site's own administration through the link's API (idn-site-manager.md §SM.11):
 //! enrolment tokens (§SM.4.1), module settings pushed to machines (idn-node.md §N.44)
 //! and the site's settings (the hold, §SM.6.3; unattended remote support, §SM.10.2).
-//! Each operation is written once here (code review 2026-12): a handler checks its
+//! Each operation is written once here: a handler checks its
 //! caller's role, reads its request, calls one of these with the name the caller is
 //! audited under, and writes the answer or [`ApiError`]. Their store commits run off the
 //! runtime's workers ([`off_workers`]); their audit lines are written where the handler

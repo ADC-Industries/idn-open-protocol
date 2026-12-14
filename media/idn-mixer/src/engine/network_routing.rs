@@ -82,7 +82,7 @@ impl Console {
             return Err("receiver: a receiver's name".into());
         }
         let changes = v["changes"].as_array().ok_or("changes: a list")?;
-        // Only the desk's own routes (a bug run): onto its receiver, or from its
+        // Only the desk's own routes: onto its receiver, or from its
         // transmitter onto another; the rest is the Node's and the Site Manager's.
         let ours = receiver == self.shared.cfg.name;
         let current = if ours {
@@ -103,7 +103,7 @@ impl Console {
             if !ours {
                 // Set: from the desk, over nothing or the desk's own; cleared: a route that
                 // is from the desk now (another source's route on that channel isn't the
-                // desk's to replace, bug round 2026-11-09).
+                // desk's to replace).
                 let now_from = current
                     .as_ref()
                     .and_then(|r| r.iter().find(|(c, _)| *c == ch))
@@ -144,8 +144,7 @@ impl Console {
     }
 
     /// Whether `tx` names this desk's transmitter: by itself, or with this machine's
-    /// name (`HOST (Mixer)`; any machine's desk called "Mixer" passed before, bug round
-    /// 2026-11-09).
+    /// name (`HOST (Mixer)`; any machine's desk called "Mixer" passed before).
     fn is_desks_transmitter(&self, tx: &str) -> bool {
         let own = self.shared.out.name();
         let host = idn_open_protocol::discovery::hostname().to_uppercase();

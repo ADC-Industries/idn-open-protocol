@@ -1,4 +1,4 @@
-//! The Site Manager's own small state in the site's one store (code review 2026-12):
+//! The Site Manager's own small state in the site's one store:
 //! what were JSON files beside the store. The link's settings (`settings.json`), the
 //! pinned machines (`updates.json`) and the DDNS updater's last address (`ddns.json`) are
 //! rows of the `site_state` table under the name their file had, each the same JSON; the

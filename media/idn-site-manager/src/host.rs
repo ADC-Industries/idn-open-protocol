@@ -68,9 +68,13 @@ pub struct Config {
     /// A backup restored just before (its folder replaced): this machine's certificate is
     /// made from the restored keys for its Node.
     pub restored: bool,
-    /// This machine, for that certificate after a restore: its device key's SPKI (hex) and
-    /// its name (`NodeCore::device_spki_hex`); `None`: from `IDN_SITE_HOST_SPKI` /
-    /// `IDN_SITE_HOST_NAME` (as the Node sets them for the Site Manager it runs).
+    /// This machine: its device key's SPKI (hex) and its name
+    /// (`NodeCore::device_spki_hex`), for its certificate after a restore, and (given here)
+    /// at a start where the site never had it, so its Node is in the site with no code or
+    /// approval (the Node told this Site Manager's folder: `idn_node::host::Handle::
+    /// set_own_site_manager`). Its own members never stop a restore. `None`: from
+    /// `IDN_SITE_HOST_SPKI` / `IDN_SITE_HOST_NAME` (as the Node sets them for the Site
+    /// Manager it runs), after a restore only.
     pub host: Option<(String, String)>,
     /// IDN Voice (§SM.12): one per Site Manager, its HTTPS on `IDN_VOICE_HTTPS` (29203;
     /// `off`: none) and at `/voice` on the link component's HTTP port when that runs.
@@ -461,7 +465,7 @@ impl Handle {
         // (Its request needs the window for machines open: opened for this, closed again.)
         let was_open = a.pairing_open();
         // When the window it opened ends: only that one is closed again, not one an
-        // administrator opened meanwhile (bug run 2026-12).
+        // administrator opened meanwhile.
         let mut opened = None;
         let mut approved = false;
         let r = loop {
@@ -490,7 +494,11 @@ impl Handle {
         if let Some(until) = opened {
             a.close_pairing_opened(until);
         }
-        r.map(|()| e)
+        r?;
+        // This machine's own: it doesn't stop a restore (its service joins the restored
+        // site anew, above).
+        crate::backups::note_own_service(&self.dir, &fp)?;
+        Ok(e)
     }
 
     /// The pairings other machines relay for their clients (a client app at a box
@@ -656,7 +664,7 @@ impl Handle {
         keep_login_tokens: bool,
     ) -> io::Result<idn_open_protocol::backup::Manifest> {
         crate::backups::only_on_redb(&self.dir, "restore")?;
-        if crate::backups::machines_joined(&self.authority) {
+        if crate::backups::machines_joined(&self.authority, &self.dir) {
             return Err(io::Error::other(crate::backups::MACHINES_JOINED));
         }
         let m = crate::backups::stage(
@@ -798,7 +806,7 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
     // API keys switched off): the folder's mark says so until it is, over restarts and
     // whichever way the backup came (the panel's staged one, `--restore`, `--setup`; kept
     // in memory alone, a renewal that failed once was never tried again, and one restored
-    // with `--setup` never renewed at all; bug run 2026-12).
+    // with `--setup` never renewed at all).
     if cfg.restored && idn_open_protocol::backup::renew_pending(&cfg.dir).is_none() {
         idn_open_protocol::backup::mark_renew(&cfg.dir, "")?;
     }
@@ -819,7 +827,7 @@ pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::R
     // before the settings and the site authority below write their first rows there. The
     // move only happens into a store with no rows, so done later (by the link component)
     // it found the new site's options there and never ran: the site started with no
-    // machines and an empty revocation list (bug run 2026-12).
+    // machines and an empty revocation list.
     match crate::link::server::sidecar::move_redb_into(&store, &cfg.dir) {
         Ok(Some(rows)) => say(format!(
             "the site's store moved into Postgres ({rows} rows)"
@@ -1134,7 +1142,7 @@ pub(crate) fn follow_password(
 /// Postgres its note put in the folder first, [`crate::take_password_note`]), and login
 /// tokens chosen to be revoked (the folder's file, `tokens::apply_pending_revokes`; the
 /// notes in Postgres, `tokens::apply_revoke_notes`). With the panel, its own look does
-/// this and ends the sessions too (`State::follow_command_line`). Bug run 2026-12b B2:
+/// this and ends the sessions too (`State::follow_command_line`). Before,
 /// nothing followed until a panel request, or the next start.
 #[derive(Default)]
 pub(crate) struct CommandLineFollow {
@@ -1240,7 +1248,7 @@ fn start_settings(
     // A password refused (too short) is said, not a reason to stop: a service would only
     // start again and again (a bug run; the program said so and kept serving). Set the
     // one way: a changed password withdraws the administrator's tokens, the same one given
-    // again nothing (§SM.3.5; bug run 2026-12).
+    // again nothing (§SM.3.5).
     if let Some(p) = &cfg.password {
         let replaced = crate::users::replaces_another(&cfg.dir, p);
         match crate::users::set_site_password(a, &cfg.dir, store, p) {
@@ -1590,10 +1598,10 @@ pub(crate) fn open_authority(
     }
     // A new site takes machines by code or approval (extensions §E.10.10); a site made
     // before keeps what it has. New: no options kept in the settings store yet (not "no
-    // CA key": a Node that makes a site makes its keys first, bug run 2026-12-08-2a-2).
+    // CA key": a Node that makes a site makes its keys first).
     let new_site = idn_open_protocol::trust::OptionsStore::load(settings)?.is_none();
     // Its options in the site's one settings store (E6, §SM.5.4), never a file of its own.
-    // Its lists there too, each change one transaction (code review 2026-12).
+    // Its lists there too, each change one transaction.
     let lists = crate::site_lists::SiteLists::open(settings.store(), dir)?;
     let a = Authority::open_with_stores(
         AuthorityConfig {
@@ -1620,14 +1628,38 @@ pub(crate) fn open_authority(
         },
         None => idn_open_protocol::backup::site_host(),
     };
-    if restored && let Some((spki, name)) = machine {
-        let (cert, _) = a.enrol_approved(&spki, &name, "app")?;
+    // (For a restore later: this machine, in the site already, doesn't stop it.)
+    crate::backups::note_this_machine(
+        dir,
+        machine
+            .as_ref()
+            .map(|(spki, _)| idn_open_protocol::trust::pki::fingerprint(spki))
+            .as_deref(),
+    )?;
+    // A host that named this machine: in the site from its first start, as the site's
+    // own (never again by itself once it was in: one that left or was revoked stays so).
+    let first = host.is_some()
+        && machine.as_ref().is_some_and(|(spki, _)| {
+            !a.ever_enrolled(&idn_open_protocol::trust::pki::fingerprint(spki))
+        });
+    // The site's CA beside it at every start of a host that named this machine: its Node
+    // finds the site by it, and takes this start's address for it.
+    if machine.is_some() && (host.is_some() || restored) {
         idn_common::fsutil::write_private(
             &dir.join(idn_open_protocol::backup::HOST_CA),
             &a.ca_der(),
         )?;
+    }
+    if (restored || first)
+        && let Some((spki, name)) = machine
+    {
+        let (cert, _) = a.enrol_approved(&spki, &name, "app")?;
         idn_common::fsutil::write_private(&dir.join(idn_open_protocol::backup::HOST_CERT), &cert)?;
-        say("restored: this machine's certificate from the restored keys, for its Node".into());
+        say(if restored {
+            "restored: this machine's certificate from the restored keys, for its Node".into()
+        } else {
+            "this machine's certificate, for its Node: in the site as its own".into()
+        });
     }
     Ok(a)
 }

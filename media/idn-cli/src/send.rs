@@ -463,7 +463,7 @@ fn fourcc_option(args: &mut Cli) -> Fourcc {
     }
 }
 
-/// `--mc-key-interval SECS`: a number of seconds over 0 (-1 or NaN panicked; bug round
+/// `--mc-key-interval SECS`: a number of seconds over 0 (-1 or NaN panicked
 /// E).
 fn key_interval_option(args: &mut Cli) -> Duration {
     let v: f64 = args.value("--mc-key-interval");
@@ -847,7 +847,7 @@ fn send_hx(sender: &Sender, hx: Hx, report_status: &dyn Fn(u64)) -> std::io::Res
         }
         if std::mem::take(&mut paused) {
             // A P frame after the gap can't be decoded, and this loop answers no keyframe
-            // requests: resume on the next keyframe (bug run 2026-12).
+            // requests: resume on the next keyframe.
             let i = (n as usize + skip) % aus.len();
             let ahead = (0..aus.len())
                 .find(|d| aus[(i + d) % aus.len()].keyframe)

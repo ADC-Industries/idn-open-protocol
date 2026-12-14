@@ -29,7 +29,7 @@ pub(super) struct Rt {
 /// The switch's state while running (one driver in the program), and its run's gate:
 /// the switches in progress (stopping waits for them before the state goes) and one
 /// switch at a time. A gate per run, never freed (a few bytes a run): a switch stuck past
-/// a stop keeps its own, and the next runs aren't held by it (bug run 2026-11-25).
+/// a stop keeps its own, and the next runs aren't held by it.
 pub(super) static RT: AtomicPtr<Rt> = AtomicPtr::new(std::ptr::null_mut());
 pub(super) static GATE: AtomicPtr<Gate> = AtomicPtr::new(std::ptr::null_mut());
 

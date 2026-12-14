@@ -347,7 +347,7 @@ fn main() -> ExitCode {
             };
         }
         // A folder command's path and flags, or its usage: never a Site Manager started
-        // in its place (bug run 2026-12b B7).
+        // in its place.
         [cmd, rest @ ..] if cmd == "backup" || cmd == "restore" => {
             let (usage, allowed) = if cmd == "backup" {
                 ("backup FILE", NO_FLAGS)
@@ -378,7 +378,7 @@ fn main() -> ExitCode {
         // The site password (the administrator's), once (an installer's step): from
         // IDN_SITE_PASSWORD, else the first line typed.
         // A flag not understood, or one without its value: the usage, never a Site Manager
-        // started in its place (bug run 2026-12b B7).
+        // started in its place.
         [cmd, rest @ ..] if cmd == "admin-password" => {
             let Some((keep, remove, revoke)) = admin_password_flags(rest) else {
                 eprintln!(
@@ -556,7 +556,7 @@ fn main() -> ExitCode {
                 }
                 // Restored by root into a service's folder: the files (the marks too)
                 // belong to the folder's owner, so the service can open them, as `restore`
-                // gives them (bug run 2026-12b B3).
+                // gives them.
                 #[cfg(unix)]
                 same_owner_as_dir(&data)?;
                 Ok((n, off, !keep_logins))

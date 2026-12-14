@@ -1,0 +1,19 @@
+[package]
+name = "idn-cloud"
+description = "Backup to cloud storage through rclone (shipped with IDN, run as its own program): destinations, the nightly copy, sign-ins"
+license = "MIT OR Apache-2.0"
+authors = ["ADC Industries"]
+version.workspace = true
+edition = "2024"
+# Never published to crates.io.
+publish = false
+
+[dependencies]
+idn-common = { path = "../idn-common" }
+idn-open-protocol = { path = "../idn-open-protocol" }
+# (rclone's remote-control API over HTTP on this machine.)
+idn-web = { path = "../idn-web", features = ["http-client"] }
+# (Sign-ins sealed with this machine's key.)
+ring = "0.17"
+serde_json = "1"
+sha2 = "0.11"

@@ -151,8 +151,7 @@ pub(super) fn health(d: &idn_ffmpeg::gateway::DestinationStatus) -> (&'static st
             ),
         ),
         // Nothing written for seconds while live: its mix or input was removed (a mix's
-        // stream or an ISO recording then stopped with nothing said, deep bug run
-        // 2026-11-09).
+        // stream or an ISO recording then stopped with nothing said).
         State::Live if !d.paused && d.bytes > 0 && d.sent_kbps == 0 => {
             ("error", "nothing to send: its mix or input is gone".into())
         }
@@ -198,7 +197,7 @@ pub(super) fn hide_password(url: &str) -> String {
         }
         None => url.to_owned(),
     };
-    // Every one, in any case, however often (bug run 2026-12: only the first lowercase
+    // Every one, in any case, however often (only the first lowercase
     // `passphrase=` and `password=` were hidden, and every client sees the state).
     if let Some(q) = out.find('?') {
         let query = out[q + 1..]

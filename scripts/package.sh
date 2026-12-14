@@ -78,7 +78,7 @@ while :; do
   esac
 done
 TAG="${1:?usage: scripts/package.sh [--lab|--lab-windows] [--sidecar] [--android] TAG}"
-# Letters and digits only: a '-' split the hash lists' names (a bug round).
+# Letters and digits only: a '-' split the hash lists' names.
 case "$TAG" in *[!A-Za-z0-9]*|"") echo "TAG: letters and digits only (Alpha67)" >&2; exit 1 ;; esac
 IMPL="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT="$(cd "$IMPL/.." && pwd)"
@@ -100,7 +100,7 @@ if [ "$CAP" = none ]; then
 fi
 [ -d "$K/h264" ] || { echo "no Windows kit at $K (scripts/setup-windows-kit.sh)" >&2; exit 1; }
 # The OBS plugin's two builds (OBS 32's FFmpeg 7, OBS 33's FFmpeg 8) and FFmpeg 8.1:
-# checked up front, not by a link error later (a bug run).
+# checked up front, not by a link error later.
 if [ "$LAB" != linux ]; then
   for d in ffmpeg8-dl ffmpeg/lib ffmpeg-obs33/lib obs33-dll; do
     [ -d "$K/$d" ] || { echo "the Windows kit has no $d: run scripts/setup-windows-kit.sh" >&2; exit 1; }
@@ -122,7 +122,7 @@ cd "$IMPL"
 # (A Windows lab build's own: the same TAG may have a Linux one beside it.)
 STATE="$ROOT/build-kit/package-state/$TAG"; [ "$LAB" = windows ] && STATE="$STATE-windows"
 # The untracked files by their contents too, not only their names: a new module edited
-# between two runs is another source (code review 2026-12). (Not a file: a folder that
+# between two runs is another source. (Not a file: a folder that
 # is a repository of its own, or a file that can't be read: listed by name only.)
 untracked_sums() {
   git ls-files -o --exclude-standard -z | while IFS= read -r -d '' f; do
@@ -146,7 +146,7 @@ todo() { [ ! -e "$STATE/done/$1" ]; }
 done_step() { touch "$STATE/done/$1"; }
 # The errors and cargo's exit, shown; fails unless cargo said "cargo exit 0" (a failed
 # build packaged the old binaries under the new tag, and head could cut grep off under
-# pipefail: review 2026-11-01 F13).
+# pipefail).
 quiet() {
   local out
   out="$(grep -E "^error|cargo exit" || true)"
@@ -210,6 +210,22 @@ fi
 done_step b-windows
 fi # (not a Linux lab build)
 
+# rclone (MIT) as released, for cloud backup (idn-cloud): its zip checked against rclone's
+# signed SHA256SUMS, the program against the SHA-256 idn-cloud pins (it runs no other).
+RC="$ROOT/build-kit/rclone/v1.76.1"
+rclone_into() { # PLATFORM DIR
+  local z="rclone-v1.76.1-$1.zip" exe=rclone t
+  [ "$1" = windows-amd64 ] && exe=rclone.exe
+  (cd "$RC" && grep -E " $z\$" SHA256SUMS | sha256sum -c --quiet) \
+    || { echo "rclone: $z isn't the one rclone signed" >&2; exit 1; }
+  t=$(mktemp -d)
+  unzip -q -j -o "$RC/$z" "rclone-v1.76.1-$1/$exe" -d "$t"
+  grep -q "$(sha256sum "$t/$exe" | cut -c1-64)" core/idn-cloud/src/lib.rs \
+    || { echo "rclone: $1's program isn't the one idn-cloud pins" >&2; rm -rf "$t"; exit 1; }
+  install -m 755 "$t/$exe" "$2/$exe"
+  rm -rf "$t"
+}
+
 # ---- The lab's handoff (the Linux programs built on this host)
 H="$ROOT/handoff/$TAG"
 [ "$LAB" = windows ] && H="$ROOT/handoff/$TAG-windows"
@@ -218,6 +234,7 @@ rm -rf "$H"; mkdir -p "$H"
 for b in "${HANDOFF_PROGRAMS[@]}"; do
   [ -f "$LB/$b" ] && cp "$LB/$b" "$H/"
 done
+rclone_into linux-amd64 "$H"
 # FFmpeg's libraries beside them (the programs look in $ORIGIN/lib too).
 mkdir -p "$H/lib"
 for so in libavcodec libavformat libavutil libswscale libswresample libavdevice libavfilter; do
@@ -270,6 +287,8 @@ licences() { # DIR
     cat vendor/libvmx/LICENSE.txt
     printf '\n\n======================================== cwASIO (the ASIO interface definitions), MIT License\n\n'
     sed -n '/^MIT License/,$p' core/idn-asio-abi/NOTICE-cwASIO.txt
+    printf '\n\n======================================== rclone (cloud backup), MIT License\n\n'
+    cat core/idn-cloud/NOTICE-rclone.txt
   } > "$1/LICENSE.txt"
   cp LICENSE-MIT LICENSE-APACHE NOTICE "$1/"
   echo "$LINE" > "$1/BUILD.txt"
@@ -316,6 +335,7 @@ cp $W/idn_asio.dll $W/idn_camera.dll "$B/"
 # which couldn't compile the SpeedHQ encoder. Not dxil.dll: wgpu's DXC doesn't need it.
 cp "$K/dxc/x/bin/x64/dxcompiler.dll" "$B/"
 cp "$K/dxc/x/LICENSE-LLVM.txt" "$B/dxcompiler-LICENSE.txt"
+rclone_into windows-amd64 "$B"
 # VirtualDrivers' Virtual Display Driver and Virtual Audio Driver, MIT, signed by the
 # SignPath Foundation, as released: the Node installs them from beside itself (§N.37).
 VDD="$K/vdd/x"; VAD="$K/vad/x"
@@ -375,6 +395,7 @@ mkdir -p "$LD/bin" "$LD/lib" "$LD/plugins/clap" "$LD/plugins/vst3/IDN.vst3/Conte
 for b in "${PROGRAMS[@]}"; do
   install -m 755 "$LB/$b" "$LD/bin/$b"
 done
+rclone_into linux-amd64 "$LD/bin"
 # FFmpeg's libraries the programs load, under their sonames (the programs' run path is
 # $ORIGIN/../lib), and its licence. libavdevice (screens and webcams) and its libavfilter too.
 for so in libavcodec libavformat libavutil libswscale libswresample libavdevice libavfilter; do
@@ -389,7 +410,7 @@ cp installer/linux/idn-site-manager.service installer/linux/idn-site-manager.env
 cp "$LB/DEPENDS.txt" "$LD/"
 licences "$LD"
 LS="$STAGE/$LN-symbols"
-split_symbols "" "$LS" "$LD"/bin/* "$LD/plugins/clap/IDN.clap" "$LD/plugins/cwASIO/libidn_asio.so"
+split_symbols "" "$LS" "$LD"/bin/idn* "$LD/plugins/clap/IDN.clap" "$LD/plugins/cwASIO/libidn_asio.so"
 install -m 644 "$LD/plugins/clap/IDN.clap" "$LD/plugins/vst3/IDN.vst3/Contents/x86_64-linux/IDN.so"
 rm -f "$OUT/$LN.zip" "$OUT/$LN-symbols.zip"
 (cd "$STAGE" && zip -q -r -X -y "$OUT/$LN.zip" "$LN" && zip -q -r -X "$OUT/$LN-symbols.zip" "$LN-symbols")
@@ -428,7 +449,7 @@ fi
 # The Android display library (AAR) and its test app (the lab's, in the handoff).
 if [ -n "${ANDROID:-}" ] && todo android; then
   # A failed build stops the run (it was hidden, and an older AAR left in the stage could
-  # be shipped: code review 2026-12); build-android.sh removes its earlier AAR first.
+  # be shipped); build-android.sh removes its earlier AAR first.
   ANDROID_OUT="$STAGE/android" IDN_BUILD="$TAG" IDN_HEAVY_LOCK_HELD=1 scripts/build-android.sh \
     | grep -E "^build-android: /|error" \
     || { echo "package: the Android build failed" >&2; exit 1; }

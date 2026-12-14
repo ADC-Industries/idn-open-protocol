@@ -167,15 +167,12 @@ pub(super) async fn receive_media(
                     return;
                 };
                 let n = rs.id().index();
-                let fresh = {
-                    let mut nw = newest.lock_ok();
-                    let fresh = nw.is_none_or(|x| n > x);
-                    if fresh {
-                        *nw = Some(n);
-                    }
-                    fresh
-                };
-                if fresh {
+                // Given on with the newest held: two frames done at once were each found
+                // newer in order, then given on in the other order (an older frame shown
+                // after a newer one).
+                let mut nw = newest.lock_ok();
+                if nw.is_none_or(|x| n > x) {
+                    *nw = Some(n);
                     sink(kind, "link", f);
                 } else {
                     late.fetch_add(1, Ordering::Relaxed); // a newer frame was already shown
@@ -328,7 +325,7 @@ pub(super) fn queueing(rtt_us: u64, min_rtt_us: u64) -> u64 {
 
 /// How long a round trip stays in the path's floor: the floor is the lowest of this
 /// window and the last, so a path whose base delay rose (a migrated connection, another
-/// route) isn't taken for queueing for good (bug run 2026-12: the floor only ever fell,
+/// route) isn't taken for queueing for good (the floor only ever fell,
 /// and all video was skipped until the session was rebuilt). Queueing drains within it:
 /// video is skipped meanwhile.
 pub(super) const FLOOR_WINDOW: Duration = Duration::from_secs(10);

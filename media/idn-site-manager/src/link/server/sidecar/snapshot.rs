@@ -45,7 +45,7 @@ impl SiteManager {
     /// Manager can't write isn't taken for a path the caller may not use.
     pub fn snapshot(&self, path: &Path) -> io::Result<serde_json::Value> {
         // The audit's lines written before it in the table it copies (they are committed
-        // by the audit's own thread: code review 2026-12).
+        // by the audit's own thread).
         self.audit_settled();
         let roots = self.0.cfg.snapshot_dirs.clone();
         if roots.is_empty() {
@@ -203,7 +203,7 @@ const SNAPSHOT_TABLES: &[&dyn snap::AnyTable] = &[
     &RECENT,
     &RECENT_IDS,
     &INBOX_TAGS,
-    // The inbox by machine, for its limit (code review 2026-12).
+    // The inbox by machine, for its limit.
     &INBOX_BY,
     &AUDIT,
     &COUNTS,
@@ -211,12 +211,12 @@ const SNAPSHOT_TABLES: &[&dyn snap::AnyTable] = &[
     &STREAM_META,
     &STREAM_RETRIES,
     &REVOKED,
-    // The rollout under way (code review 2026-12).
+    // The rollout under way.
     &crate::updates::JOB,
-    // The site authority's lists (code review 2026-12).
+    // The site authority's lists.
     &crate::site_lists::AUTHORITY_LISTS,
     // The Site Manager's own small state and the releases offered over the link, which
-    // were files beside the store (code review 2026-12).
+    // were files beside the store.
     &crate::site_state::SITE_STATE,
     &crate::site_state::UPDATE_OFFERS,
     // The record of login tokens issued, to revoke one by one (§SM.3.5): never the

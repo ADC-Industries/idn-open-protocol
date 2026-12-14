@@ -329,7 +329,7 @@ pub(super) async fn machine_restart(
     body: axum::body::Bytes,
 ) -> Response {
     // The role first, then the body (a `Json` extractor answered a bad body with 415/422
-    // before the role was looked at: bug run 2026-12-08-2a-5; the caller is found before
+    // before the role was looked at; the caller is found before
     // the body is read).
     if let Err(e) = c.need(&app, Role::Admin) {
         return e;

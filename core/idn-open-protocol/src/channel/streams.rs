@@ -151,7 +151,7 @@ pub(super) async fn on_bi(
         }
         OP_REQUEST => {
             // (Under way while its handler runs: a long one isn't reaped as idle and its
-            // answer lost; bug run 2026-12.)
+            // answer lost.)
             let _busy = ch.transfer(&peer.fingerprint, &conn);
             let (status, body) = match kind.as_str() {
                 "idn.status" => (ST_OK, ch.status_xml().into_bytes()),
@@ -175,7 +175,7 @@ pub(super) async fn on_bi(
             let _ = send.finish().await;
         }
         OP_FETCH => {
-            // (Under way: the connection isn't idle, bug run 2026-12.)
+            // (Under way: the connection isn't idle.)
             let _busy = ch.transfer(&peer.fingerprint, &conn);
             serve_fetch(&ch, &peer, send, rs, &payload).await?
         }
@@ -333,7 +333,7 @@ async fn serve_file(
     let Ok(_permit) = ch.serving.clone().try_acquire_owned() else {
         return Err(answer(send, "busy: too many transfers").await);
     };
-    // Opened first, and the very file offered (bug run 2026-11-24: its path was opened
+    // Opened first, and the very file offered (its path was opened
     // again at the fetch, after a folder on the way could have become a link). On a
     // blocking thread: a slow disk or a NAS must not stall the runtime.
     let p2 = path.clone();
@@ -461,7 +461,7 @@ pub(super) async fn fetch_into(
     let info = parse_one(&text)
         .and_then(|e| parse_file(&e, Some(id)))
         .ok_or_else(|| bad("bad file description"))?;
-    // A push: the file offered, not another (bug run 2026-11-24: the offer's size was
+    // A push: the file offered, not another (the offer's size was
     // checked for room and its version kept as the file's SHA-256, while the bytes
     // fetched followed the fetch's own description).
     if let Some(o) = offered

@@ -63,7 +63,7 @@ impl GpuPicture {
             })
         });
         // Only as far as the planes reach: a pool's buffer is the whole slot, often more
-        // than the picture takes (bug run 2026-12).
+        // than the picture takes.
         let used = self
             .planes
             .iter()

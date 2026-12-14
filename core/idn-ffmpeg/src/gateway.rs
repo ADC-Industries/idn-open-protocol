@@ -256,7 +256,7 @@ pub struct Gateway {
     /// The output attached sends HDR (R.24): its transfer, for 10-bit encoders.
     hdr: Arc<Mutex<Option<idn_open_protocol::color::Transfer>>>,
     /// The rate the sound came at last (0: none yet): streams and recordings share an
-    /// encode at 48 kHz, and a group opens its AAC encoder at it (a bug run).
+    /// encode at 48 kHz, and a group opens its AAC encoder at it.
     rate: Arc<AtomicU32>,
 }
 
@@ -354,9 +354,9 @@ impl Gateway {
         let sdr_only = settings.codec == Codec::H264 && matches!(dest, Destination::Rtmp(_));
         let streams = !dest.is_file();
         // Streams and recordings share one encode at 48 kHz; at another rate the streams'
-        // sound is converted to 48 kHz and the recordings' isn't, so they don't (a bug run:
+        // sound is converted to 48 kHz and the recordings' isn't, so they don't (
         // they were once split always, two video encodes for one setting).
-        // (Apart too while the rate isn't known: a bug run.)
+        // (Apart too while the rate isn't known.)
         let apart = self.sound_rate() != Some(48_000);
         let d = Dest::new(dest, adaptive, opts.via, target);
         let id = d.id;
@@ -567,7 +567,7 @@ impl Gateway {
             return;
         }
         // One copy, shared by every encode: its sound and captions copied once, not once
-        // per group (code review).
+        // per group.
         let f = Arc::new(f.clone());
         for g in groups.iter() {
             g.push(f.clone());
@@ -678,7 +678,7 @@ struct Group {
     settings: StreamSettings,
     own: bool,
     /// It has streams (sound at 48 kHz, §N.40) and/or recordings (sound at the session's
-    /// rate): both only while the sound is at 48 kHz (a bug run: a stream starting
+    /// rate): both only while the sound is at 48 kHz (a stream starting
     /// during a recording flipped the group's rate and split the file).
     streams: AtomicBool,
     files: AtomicBool,

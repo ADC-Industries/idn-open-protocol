@@ -35,7 +35,7 @@ fn passwords_are_hidden() {
         super::hide_password("rtmp://0.0.0.0:1935/live/key"),
         "rtmp://0.0.0.0:1935/live/key"
     );
-    // Other secret keys, any case, each of them (bug run 2026-12).
+    // Other secret keys, any case, each of them.
     assert_eq!(
         super::hide_password("rtsp://10.0.0.5/live?token=abc123"),
         "rtsp://10.0.0.5/live?token=***"
@@ -61,7 +61,6 @@ fn formats() {
 
 /// Local files and folders only inside the allowed folders (§S.17a): a file or folder
 /// there, one not there yet below a folder there; outside, by `..` or by a link, refused
-/// (consistency round 2026-12-02).
 #[test]
 fn local_paths_only_in_the_allowed_folders() {
     let root = idn_common::testing::TempDir::new("switcher-roots-in");
@@ -114,7 +113,7 @@ fn file_inputs_take_network_addresses_only() {
 }
 
 /// A recording only inside the allowed folders, its folder existing there; a name taken
-/// gets " (2)" (consistency round 2026-12-02).
+/// gets " (2)".
 #[cfg(feature = "ffmpeg")]
 #[test]
 fn recordings_only_in_the_allowed_folders() {
@@ -140,7 +139,7 @@ fn recordings_only_in_the_allowed_folders() {
 
 /// The settings that say where the switcher connects (destinations, Planning Center):
 /// this machine and the switcher's password, never a site token; other
-/// commands as before (consistency round 2026-12-02).
+/// commands as before.
 #[test]
 fn admin_settings_need_more_than_a_token() {
     use idn_web::{Request, Via, Who};

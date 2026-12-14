@@ -69,7 +69,7 @@ impl LinkConn {
                     // the newer frame. Opened by each frame's own task, frames waiting for
                     // stream credit got their numbers in any order when it came back, and
                     // the receiver showed older frames after newer ones or dropped newer
-                    // ones as late (bug run 2026-12). Frames arriving meanwhile wait in the
+                    // ones as late. Frames arriving meanwhile wait in the
                     // channel, or are skipped when it is full.
                     let s = match tokio::time::timeout_at(end, conn.open_uni()).await {
                         Ok(Ok(s)) => s,
@@ -297,8 +297,7 @@ impl LinkServer {
                 // takes a place: made-up first packets from forged addresses filled every
                 // place for the 10 s of a handshake and real receivers were refused. The
                 // receiver's quinn follows the Retry by itself; without pressure, no extra
-                // round trip. The Retry key is the endpoint's, kept for its life (bug run
-                // 2026-12).
+                // round trip. The Retry key is the endpoint's, kept for its life.
                 let proven = incoming.remote_address_validated();
                 if !proven && unproven.load(Ordering::Relaxed) >= PROVE_FROM {
                     let _ = incoming.retry();

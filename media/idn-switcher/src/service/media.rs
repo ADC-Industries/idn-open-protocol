@@ -37,7 +37,7 @@ impl Media {
     /// library's item, fetched into the media folder at the same place the first time (or
     /// when the library's copy has another size) and played from there, the network not
     /// needed while it plays. A local path is checked again each time it is read (a link
-    /// made meanwhile can't lead out). (Consistency round 2026-12-02: any full path, and
+    /// made meanwhile can't lead out). (any full path, and
     /// `file://` addresses, were read.)
     pub(super) fn resolve(&self, name: &str) -> Result<String, String> {
         if name.contains("://") {
@@ -293,7 +293,7 @@ impl Media {
 
 /// A file input's network address (§S.17a): any host, as before, but only a network
 /// protocol FFmpeg reads from the network (`file://` and the like would read this
-/// machine's files past the allowed folders; consistency round 2026-12-02).
+/// machine's files past the allowed folders).
 pub(super) fn network_address(url: &str) -> Result<(), String> {
     const SCHEMES: &[&str] = &[
         "http", "https", "rtsp", "rtsps", "rtmp", "rtmps", "srt", "rist", "udp", "rtp", "tcp",

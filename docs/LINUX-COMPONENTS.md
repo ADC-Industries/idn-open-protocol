@@ -19,6 +19,8 @@ idn-linux-x64-VER-TAG/
   bin/        idn  idn-node  idn-session  idn-codec  idn-switcher  idn-display
               idn-plugin-host  idn-aoip  idn-site-manager
               idn-release (signs your releases, section 6: a build-machine tool)
+              rclone (v1.76.1 as released, MIT: cloud backup; the programs run only
+              this exact file, checked by its SHA-256)
   lib/        FFmpeg 8.1's libraries (BtbN's LGPL build), under their sonames
   plugins/    clap/IDN.clap
               vst3/IDN.vst3/Contents/x86_64-linux/IDN.so

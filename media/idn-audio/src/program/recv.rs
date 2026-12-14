@@ -27,7 +27,7 @@ pub(super) fn recv_routable(
     let fail = |m: String| -> ! {
         eprintln!("idn-audio: {m}");
         // The stop hooks first: a virtual device made for it (mic's microphone) is taken
-        // out of the sound server, not left there recording silence (bug run 2026-12).
+        // out of the sound server, not left there recording silence.
         idn_open_protocol::shutdown::run_hooks();
         std::process::exit(1)
     };

@@ -29,7 +29,7 @@ impl Sync {
         let mut keep = std::collections::BTreeSet::new();
         // Machines that didn't answer this tick: their other receivers wait for the next
         // (2 s for each, one after another, held every other machine's rise up for
-        // seconds; bug round 2026-11-09).
+        // seconds).
         let mut stalled = std::collections::BTreeSet::new();
         for (m, want) in members.iter().zip(floors) {
             let key = (m.fingerprint.clone(), m.receiver.clone());

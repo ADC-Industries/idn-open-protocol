@@ -8,8 +8,7 @@ edition = "2024"
 # Never published to crates.io.
 publish = false
 
-# Above the protocol library (until 2026-12-09 its `web` module, code review 2026-12 section
-# 5): a media-only program (a receiver, the Android library's player) builds without it.
+# Above the protocol library (until 2026-12-09 its `web` module): a media-only program (a receiver, the Android library's player) builds without it.
 [dependencies]
 idn-common = { path = "../idn-common" }
 idn-open-protocol = { path = "../idn-open-protocol" }

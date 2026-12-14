@@ -20,7 +20,7 @@ impl Worker {
             self.collect_ahead(true); // earlier pictures first
         }
         if let Some(codec) = Codec::from_fourcc(vh.fourcc) {
-            // The size limit as for SpeedHQ (bug run 2026-11-24: compressed pictures had
+            // The size limit as for SpeedHQ (compressed pictures had
             // none; the decoder's own limit is set too, as the stream's own size counts).
             let l = self.cfg.max_picture;
             if vh.width > l.max_width
@@ -404,7 +404,7 @@ impl Worker {
                 // Only that access unit's header: a decoder that reorders pictures
                 // (B-frames) hands them over in another order than they were decoded, and
                 // the headers before it in the queue may still have pictures to come (they
-                // were all dropped, and with them one picture in three; bug run 2026-12).
+                // were all dropped, and with them one picture in three).
                 // Headers whose pictures never come go with the queue's limit.
                 Some(pts) => self
                     .codec_meta
@@ -845,7 +845,7 @@ impl Worker {
     pub(super) fn finish_ahead(&mut self, p: AheadPicture, d: AheadDone) {
         // One of an ended session (still decoding as the route moved) isn't handed over:
         // it set the never-back-in-time mark from the last sender's clock, and the next
-        // sender's pictures were dropped for up to 2 s (bug run 2026-12).
+        // sender's pictures were dropped for up to 2 s.
         if p.epoch != self.media_epoch.load(Ordering::Relaxed) {
             return;
         }

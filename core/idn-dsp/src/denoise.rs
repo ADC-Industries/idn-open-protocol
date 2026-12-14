@@ -86,7 +86,7 @@ impl Denoiser {
 pub const NETWORK_RATE: u32 = 48_000;
 
 /// Samples converted at a time (2.9 ms at 44.1 kHz, 1.3 at 96: a chunk is taken whole, so
-/// its length is part of the delay; a bug run: 480 added up to 10.9 ms).
+/// its length is part of the delay; 480 added up to 10.9 ms).
 const CONV_CHUNK: usize = 128;
 
 /// Noise suppression at any of IDN's rates (44.1, 48 or 96 kHz; `idn-node.md` §N.40):
@@ -128,7 +128,7 @@ impl Conv {
     }
 
     /// `x` through: down, `net` (any mono process at 48 kHz), up; in place.
-    /// No allocation once warm: the input and the middle kept with their room (a bug run:
+    /// No allocation once warm: the input and the middle kept with their room (
     /// two a channel a block on the clock thread, `to_vec` and `take`).
     fn run(&mut self, x: &mut [f32], net: &mut dyn FnMut(&mut [f32])) {
         self.input[0].clear();

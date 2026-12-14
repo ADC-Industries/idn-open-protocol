@@ -5,7 +5,7 @@ use super::*;
 impl Service {
     /// The shows saved by name (`shows.json`).
     /// (One that can't be read is set aside and said, not saved over with the one show
-    /// saved next; a bug review.)
+    /// saved next.)
     pub(super) fn saved_shows(&self) -> serde_json::Map<String, Value> {
         super::saved::load_saved_value(SHOWS_FILE)
             .and_then(|v| v.as_object().cloned())
@@ -176,7 +176,7 @@ impl Service {
 
     /// A cue's switcher command: `input` or `camera` given by label become the `id`, and
     /// that input's number in their own place too (`monitor_solo` and `iso_add` take it as
-    /// `input`: they failed with "input: a number"; bug run 2026-12).
+    /// `input`: they failed with "input: a number").
     pub(super) fn run_switcher_action(&self, command: &str, mut body: Value) -> Result<(), String> {
         for key in ["input", "camera"] {
             if let Some(label) = body[key].as_str().map(str::to_owned) {

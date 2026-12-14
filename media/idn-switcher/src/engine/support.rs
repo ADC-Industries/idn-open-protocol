@@ -157,7 +157,7 @@ pub(super) fn make_gpu(sh: &Shared) -> Result<crate::gpu::Gpu, String> {
 
 /// The compositor as the clock makes it: the first run's device again (`seed`), still on
 /// the CPU if the GPU failed before, else a new one (on the device given, else the best).
-/// Apart from `Shared`, so the tests take the engine's own path (a bug run).
+/// Apart from `Shared`, so the tests take the engine's own path.
 #[cfg(feature = "gpu")]
 pub(crate) fn gpu_from(
     seed: Option<&Result<crate::gpu::GpuSeed, String>>,
@@ -183,7 +183,7 @@ pub(super) fn multiview_rate(fps: (u32, u32)) -> (u32, u32) {
 
 /// The program frames to one of the multiview's ([`multiview_rate`]): by the program's
 /// whole frames a second, rounded (29.97 as 30, not 29: every frame drawn, twice the
-/// work; bug run 2026-12).
+/// work).
 pub(super) fn multiview_every(fps: (u32, u32)) -> u32 {
     let den = u64::from(fps.1.max(1));
     ((u64::from(fps.0) + den / 2) / den / 15).max(1) as u32

@@ -196,7 +196,7 @@ struct Talk {
     up_streamed: u32,
     /// An all-call's channels: those it started in (whose floors, recordings and talker
     /// lists it has), less those left or with the talk right taken since. A channel joined
-    /// during it isn't reached (bug run 2026-12). Empty for any other talk.
+    /// during it isn't reached. Empty for any other talk.
     reach: BTreeSet<u32>,
 }
 
@@ -342,12 +342,12 @@ pub struct Hub {
     /// under `st` or `hs`.
     messages: Mutex<()>,
     /// Held by a channel or settings change from its store write through the running
-    /// hub's update, so two at once leave the store and the hub agreeing (bug run
-    /// 2026-12). Taken before `hs` and `st`, never under them.
+    /// hub's update, so two at once leave the store and the hub agreeing.
+    /// Taken before `hs` and `st`, never under them.
     admin: Mutex<()>,
     /// Held by the API's channel and settings changes from reading the record to writing
-    /// it: each writes the whole record, and two at once lost one's change (bug run
-    /// 2026-12). Taken before `admin`, `hs` and `st`, never under them.
+    /// it: each writes the whole record, and two at once lost one's change.
+    /// Taken before `admin`, `hs` and `st`, never under them.
     pub(crate) edits: Mutex<()>,
     pub dir: PathBuf,
     pub host: Arc<dyn Host>,

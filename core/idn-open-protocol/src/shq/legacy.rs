@@ -53,7 +53,7 @@ pub(super) fn decode_legacy(
         fields.push(canvas.finish());
     }
     // Woven to the picture's plane sizes: a 4:2:0 field of odd height has a chroma row
-    // over half of it, so two had a row more than the picture (bug run 2026-12).
+    // over half of it, so two had a row more than the picture.
     let sizes = fourcc.plane_sizes(w, h);
     let weave = |a: &[Plane], b: &[Plane]| -> Vec<Plane> {
         a.iter()

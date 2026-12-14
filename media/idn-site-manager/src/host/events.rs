@@ -167,7 +167,7 @@ pub(super) fn online_now(a: &Authority) -> std::collections::BTreeMap<String, (S
 /// `device_offline` on the push channel (not the log: the link and the trust connection's
 /// `online` / `offline` say it there). Each named as the machine list names it
 /// (`crate::machines::name_now`: its Node's report, else `record_name`, its link record's,
-/// else as enrolled), not by the name it was enrolled by (lab round 2026-12).
+/// else as enrolled), not by the name it was enrolled by (a lab round).
 pub(super) fn online_events(
     a: &Authority,
     ev: &crate::journal::Journal,
@@ -458,7 +458,7 @@ impl EventsThread {
         } = self;
         // Without the panel (`--no-panel`, or it didn't start), what the command line
         // leaves while it runs is followed here, every 5 s (the panel's own look does it
-        // otherwise; bug run 2026-12b B2).
+        // otherwise).
         let mut follow = super::CommandLineFollow::default();
         let mut followed = std::time::Instant::now();
         let mut online = online_now(&a);
@@ -516,7 +516,7 @@ impl EventsThread {
             // Relayed pairings past their life: their relays told, the host too.
             a.expire_key_requests();
             // Keys made for pairings taken back as they were sent: nobody holds
-            // them, so they go (bug run 2026-11-24).
+            // them, so they go.
             for key in a.take_unclaimed_keys() {
                 if let Some(p) = &api {
                     let r = p.state.api_key_revoke(&serde_json::json!({"id": key}));

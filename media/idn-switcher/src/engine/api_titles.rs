@@ -47,15 +47,14 @@ impl Switcher {
             }
         };
         // One title's change at a time from here to letting go of unused pictures: one
-        // can't drop a picture another has read for its drawing (bug run 2026-12).
+        // can't drop a picture another has read for its drawing.
         let setting = sh.titling.title_set.lock_ok();
         // Shown and put in its place together: a drawing of the old one that lands later
-        // isn't shown (bug run 2026-12).
+        // isn't shown.
         let drawn = match render_title(sh, &slot, &title) {
             Ok(d) => d,
             Err(e) => {
                 // Refused (a picture that can't be read): the title on air keeps its data
-                // (bug run 2026-12).
                 if let Some(old) = replaced {
                     let mut data = sh.titling.title_data.lock_ok();
                     match old {
@@ -121,7 +120,7 @@ impl Switcher {
 
     /// Changes a title's fields with `change` and draws it: read, changed, drawn, and put
     /// back only if the title is still the one read, else done again from the new one. Two
-    /// changes at once both count, and new layers set meanwhile are kept (bug run 2026-12).
+    /// changes at once both count, and new layers set meanwhile are kept.
     fn change_title_fields<T>(
         &self,
         id: u32,

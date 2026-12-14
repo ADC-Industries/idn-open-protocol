@@ -57,7 +57,7 @@ pub fn stream_reason(error: &str) -> Option<&'static str> {
         "expired",
     ];
     // The HTTP codes only as numbers of their own: not inside a port, a size or a file's
-    // name (Sunday_1403.mp4 was typed a refused key; bug run 2026-12).
+    // name (Sunday_1403.mp4 was typed a refused key).
     let word = |b: Option<char>| b.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
     let code = |c: &str| {
         e.match_indices(c).any(|(i, _)| {
@@ -663,7 +663,7 @@ mod tests {
         );
         assert_eq!(stream_reason("Connection timed out"), None);
         assert_eq!(stream_reason("Broken pipe"), None);
-        // The codes only as numbers of their own (bug run 2026-12).
+        // The codes only as numbers of their own.
         assert_eq!(stream_reason("HTTP/1.1 401"), Some("auth_expired"));
         assert_eq!(stream_reason("Permission denied: /rec/Sunday_1403.mp4"), None);
         assert_eq!(stream_reason("rtmp://host:14031/live: Connection refused"), None);

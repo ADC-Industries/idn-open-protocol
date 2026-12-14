@@ -263,7 +263,7 @@ impl PasswordGate {
         cookie: &'static str,
         header: &'static str,
     ) -> io::Result<Self> {
-        // A new password meets the one minimum (consistency round 2026-12-02).
+        // A new password meets the one minimum.
         check_password_rules(password)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         Ok(PasswordGate {
@@ -415,7 +415,7 @@ impl PasswordGate {
 
 /// The fewest characters a new password may have: an engine's LAN password (the Node's,
 /// the switcher's, the desk's), the Site Manager's site password and its users'. One
-/// minimum for all (consistency round 2026-12-02; it was 6 in places, none in others).
+/// minimum for all (it was 6 in places, none in others).
 /// Hashes already stored keep working: only a password being set is checked.
 pub const MIN_PASSWORD: usize = 8;
 

@@ -17,7 +17,7 @@ pub(super) fn desk_as_saved(
     outputs: usize,
 ) -> (Desk, usize) {
     // (Unreadable or not this build's: set aside and said, not saved over by the
-    // fresh desk a second later, bug round 2026-11-09.)
+    // fresh desk a second later.)
     let saved = cfg.state_dir.as_ref().and_then(|d| {
         idn_common::fsutil::load_saved(&d.join(DESK_FILE), |b| {
             serde_json::from_slice::<Settings>(b).ok()
@@ -49,7 +49,7 @@ pub(super) fn desk_as_saved(
         .unwrap_or(idn_open_protocol::node::rate::DEFAULT);
     crate::desk::set_rate(rate);
     // The suppression's delay at this rate measured now, not on the clock thread the
-    // first time a channel turns it on (a bug run).
+    // first time a channel turns it on.
     let _ = idn_dsp::denoise::latency(rate);
     let mut desk = Desk::with_block(n, inputs, outputs, block);
     if let Some(mut saved) = saved {

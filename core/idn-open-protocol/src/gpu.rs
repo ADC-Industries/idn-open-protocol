@@ -207,7 +207,7 @@ mod tests {
     }
 
     /// A device without `VK_KHR_external_memory_fd` enabled: no exportable buffer, an
-    /// error rather than a panic (bug run 2026-12).
+    /// error rather than a panic.
     #[test]
     fn no_exportable_buffer_without_the_extension() {
         let Some((a, _)) = two_devices() else {
@@ -225,7 +225,7 @@ mod tests {
     }
 
     /// Shared memory larger than the device binds as one storage buffer isn't imported (the
-    /// CPU copies instead): bound whole, it was a validation error (bug run 2026-12).
+    /// CPU copies instead): bound whole, it was a validation error.
     #[test]
     fn no_import_past_the_storage_binding_limit() {
         let Some(hand) = open_device("test", true) else {

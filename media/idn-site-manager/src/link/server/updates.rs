@@ -124,10 +124,7 @@ pub(super) fn sweep_release_parts(data_dir: &std::path::Path) {
 impl SiteManager {
     /// A machine's values: its carrier kept when `node/carrier` says another (the record
     /// then offers it that application's releases).
-    pub(super) fn note_carrier(&self, fp: &str, payload: &[u8]) {
-        let Ok(vals) = serde_json::from_slice::<Vec<idn_link::Value>>(payload) else {
-            return;
-        };
+    pub(super) fn note_carrier(&self, fp: &str, vals: &[idn_link::Value]) {
         let Some(v) = vals
             .iter()
             .rev()
@@ -183,7 +180,7 @@ impl SiteManager {
             ));
         }
         // (The Site Manager's copy of the store's offers: no store read or parse for each
-        // piece, code review 2026-12.)
+        // piece.)
         let offered = self.0.update_offers.lock_ok().get(fp).is_some_and(|o| {
             o.product == product && o.version == version && wire::now_ms() < o.until_ms
         });
@@ -200,7 +197,7 @@ impl SiteManager {
     /// that can't be written leaves both as they were (said). Always off the runtime's
     /// workers (every [`crate::updates::UpdateWay`] call is). The store's error returned
     /// too: an offer sent though not kept here had every piece refused, and its send was
-    /// counted done (bug run 2026-12).
+    /// counted done.
     fn set_offer(&self, fp: &str, offer: Option<(&str, &str)>) -> io::Result<()> {
         let mut all = self.0.update_offers.lock_ok();
         let now = wire::now_ms();
@@ -249,12 +246,12 @@ impl SiteManager {
 
     /// Holds a command of the Site Manager's own for a machine (no response topic: its
     /// answer goes to the audit): held here and now, so a withdraw or a newer offer after
-    /// this call finds it (held on a task, one could come first and miss it: bug run
-    /// 2026-12-08-2b-6); only its run is spawned. Always on the caller's thread, which is
+    /// this call finds it (held on a task, one could come first and miss it);
+    /// only its run is spawned. Always on the caller's thread, which is
     /// never one of the runtime's workers: every [`crate::updates::UpdateWay`] call is made
     /// off them (a thread of a rollout, the APIs' blocking work). The check this replaces
     /// (`Handle::try_current`) took a `spawn_blocking` thread for a worker and held it on a
-    /// task after all (code review 2026-12).
+    /// task after all.
     fn hold_own(&self, m: &Machine, kind: &str, payload: Vec<u8>, for_ms: i64) -> io::Result<()> {
         let held = broker_side::Held::own(
             m,

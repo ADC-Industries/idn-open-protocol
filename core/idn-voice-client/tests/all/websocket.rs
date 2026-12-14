@@ -541,7 +541,7 @@ fn a_latency_change_during_a_talk_applies_from_the_next_talk() {
 
 /// `close` called from inside the event callback, a talk just started and let go: the
 /// `bye` still goes, so the server ends the session at once (the other member sees it
-/// leave) rather than holding it for a resume (bug run 2026-12).
+/// leave) rather than holding it for a resume.
 #[test]
 fn a_close_from_the_callback_still_signs_off() {
     use crate::common::Events;

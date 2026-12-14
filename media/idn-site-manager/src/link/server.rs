@@ -61,7 +61,7 @@ pub(crate) const RECENT_IDS: Table<[u8], u64> = Table::new("recent_ids");
 /// The machine's tags when an inbox item arrived (`plant=PD,role=batch`), by its sequence:
 /// stamped on its MQTT messages (idn-site-manager.md §SM.6.2), so a re-tag doesn't change items already queued.
 pub(crate) const INBOX_TAGS: Table<u64, str> = Table::new("inbox_tags");
-/// The inbox by machine, for its limit per machine (code review 2026-12): fingerprint
+/// The inbox by machine, for its limit per machine: fingerprint
 /// (64 bytes), then the item's inbox sequence (u64 BE) → the inbox record's size in
 /// bytes. Each machine's items and bytes are counted in [`COUNTS`] (`inbox_items/<fp>`,
 /// `inbox_bytes/<fp>`), kept with it in the same writes.
@@ -136,7 +136,7 @@ pub fn tags_text(tags: &BTreeMap<String, String>) -> String {
 /// The append-only audit (idn-site-manager.md §SM.10.6): a sequence → one JSON record.
 pub(crate) const AUDIT: Table<u64, [u8]> = Table::new("audit");
 /// Counters: `inbox`, `outbound` (the last sequence numbers given), the journal's
-/// (one table, declared once: code review 2026-12).
+/// (one table, declared once).
 pub(crate) use crate::journal::COUNTS;
 
 /// How long item ids are remembered for repeats (idn-link.md §L.6.3).
@@ -151,8 +151,7 @@ const DOWNLINK_RETRY: Duration = Duration::from_secs(30);
 pub const DOWNLINK_TRIES: u32 = 10;
 
 // The wire kinds of the Site Manager's own items (idn-link.md), each written once on this
-// side. (The Node writes its own copies; shared constants belong in `idn-link`: code review
-// 2026-12.)
+// side. (The Node writes its own copies; shared constants belong in `idn-link`.)
 /// A message on (or from) a machine's own MQTT broker (§SM.6.4).
 pub(crate) const KIND_MQTT: &str = idn_link::mqtt::KIND;
 /// A release offered to a machine (§SM.9.3).
@@ -266,7 +265,7 @@ pub struct Config {
     pub file_rate: Option<u64>,
     /// Fetches at once per machine's link each way (`IDN_FILE_FETCHES`, 4).
     pub file_fetches: usize,
-    /// The file store's index (side note N161): how long the folder must have been still
+    /// The file store's index: how long the folder must have been still
     /// before its modified time alone is trusted (`IDN_FILE_INDEX_STILL_MS`, 2000 ms).
     pub file_index_still: Duration,
     /// The index made again from a full walk at most this far apart
@@ -289,14 +288,14 @@ pub struct Config {
     /// (`IDN_INBOX_MAX_ITEMS`, default [`INBOX_MAX_ITEMS`]). Past it (or past
     /// [`inbox_max_bytes`](Self::inbox_max_bytes)) the machine's oldest items leave the
     /// inbox as dead letters (`inbox_full`, the item not kept), so a stopped application
-    /// or a hold of 0 can't fill the disk (code review 2026-12).
+    /// or a hold of 0 can't fill the disk.
     pub inbox_max_items: u64,
     /// The most bytes one machine has in the inbox (`IDN_INBOX_MAX_MB`, default
     /// [`INBOX_MAX_MB`] MiB); as [`inbox_max_items`](Self::inbox_max_items).
     pub inbox_max_bytes: u64,
     /// The most dead letters kept for one machine (`IDN_DEAD_MAX_PER_MACHINE`, default
     /// [`DEAD_MAX_PER_MACHINE`]): past it its oldest are dropped, so the dead letters a
-    /// full inbox makes can't fill the disk instead (bug run 2026-12).
+    /// full inbox makes can't fill the disk instead.
     pub dead_max_per_machine: u64,
     /// How long a dead letter is kept after it was last refused (`IDN_DEAD_MAX_DAYS`,
     /// default [`DEAD_MAX_DAYS`] days); older ones are dropped.
@@ -704,7 +703,7 @@ struct Shared {
     settings: crate::site_settings::SiteSettings,
     /// The link's own settings as kept in the site's store ([`SavedSettings`]): read here,
     /// changed only by [`SiteManager::update_settings`], which keeps this copy in step with
-    /// the store (code review 2026-12).
+    /// the store.
     link_settings: Mutex<SavedSettings>,
     /// The release last offered to each machine over the link, as kept in the store's
     /// `update_offers` (§SM.9.3): a piece's check reads this copy; changed together with
@@ -713,7 +712,6 @@ struct Shared {
     /// The site's users and roles (§SM.3.1), shared with the rest of the Site Manager.
     users: Arc<crate::users::Users>,
     /// The audit's lines on their way into the store, committed by a thread of their own
-    /// (code review 2026-12).
     audit_writer: users_audit::AuditWriter,
     /// Told when a named API key is used on the API (the Site Manager's list keeps its
     /// `last_used`); at most once a minute a key.
@@ -840,7 +838,7 @@ struct Shared {
 }
 
 /// What every Site Manager keeps for its life, whatever its mode (they were the sidecar's
-/// state: code review 2026-12).
+/// state).
 struct Life {
     /// Stopping: no new links, no new stream.
     stopping: std::sync::atomic::AtomicBool,
@@ -851,7 +849,7 @@ struct Life {
     /// Its other end, taken by the journal's task at the start.
     journal_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Event>>>,
     /// Events sent to the journal's task and not yet written: a stop waits for none to be
-    /// left before it ends the task (bug run 2026-12: they were lost).
+    /// left before it ends the task (they were lost).
     journal_queued: std::sync::atomic::AtomicUsize,
     /// Machine links online whose end (the machine's `Offline`) hasn't run yet: a stop
     /// waits for them too.
@@ -893,7 +891,7 @@ pub const HOLD_DAYS: u32 = 7;
 
 /// The link's own settings, set through the API: a row of the site's store
 /// ([`crate::site_state::SITE_STATE`], [`SETTINGS_ROW`]; the file `settings.json` on the
-/// volume until 2026-12-09, code review). (Not the site's settings store,
+/// volume until 2026-12-09). (Not the site's settings store,
 /// [`crate::site_settings::SiteSettings`]: named apart.)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SavedSettings {
@@ -1044,7 +1042,7 @@ impl WeakSiteManager {
 
 /// A [`SiteManager::start`] under way: dropped while it holds the Site Manager (a step
 /// failed, the QUIC port taken), the tasks begun are ended, so nothing keeps a Site
-/// Manager that never started running (bug run 2026-12: its store, broker, DDNS and
+/// Manager that never started running (its store, broker, DDNS and
 /// tunnel ran on, and a retry found the store held open).
 struct StartGuard(Option<SiteManager>);
 
@@ -1081,7 +1079,7 @@ impl SiteManager {
         };
         // A `site.redb` moved into Postgres by whoever opened the store: the Site Manager
         // this is part of did it (and said why not, when not) before its site authority
-        // (`crate::host`); done here again, its "not moved" line came twice (lab round 2026-12).
+        // (`crate::host`); done here again, its "not moved" line came twice (a lab round).
         if opened_here {
             sidecar::move_redb_into(&store, &cfg.data_dir)?;
         }
@@ -1127,7 +1125,7 @@ impl SiteManager {
             None => {
                 let dir = cfg.data_dir.join("authority");
                 std::fs::create_dir_all(&dir)?;
-                // Its lists in the store too (code review 2026-12).
+                // Its lists in the store too.
                 let lists = crate::site_lists::SiteLists::open(&store, &dir)?;
                 Authority::open_with_stores(
                     AuthorityConfig {
@@ -1149,14 +1147,14 @@ impl SiteManager {
             crate::host::follow_password(&authority, &cfg.data_dir, &store, &say);
             // A restore (`restore`, `restore-snapshot`) that didn't keep the backup's login
             // tokens: every person's withdrawn now, before anything is served (§SM.8), as
-            // `host::start` does (bug run 2026-12b B1: a sidecar or tenant never did).
+            // `host::start` does (a sidecar or tenant never did).
             crate::tokens::switch_off_logins_at_start(&authority, &cfg.data_dir, &say);
             // Login tokens chosen at the command line (`revoke-token`; in the folder while
             // it was stopped, or notes in a Postgres store): revoked now, before anything
             // is served (§SM.3.5).
             crate::tokens::revoke_pending_at_start(&authority, &cfg.data_dir, &store, &say);
         }
-        // The link's own state in the store (code review 2026-12): its settings, the
+        // The link's own state in the store: its settings, the
         // releases offered over it, the DDNS updater's last address; the files a Site
         // Manager from before kept for them moved in once.
         let saved = load_settings(&store, &cfg.data_dir)?;
@@ -1294,6 +1292,8 @@ impl SiteManager {
         ));
         // Remote support to machines on the LAN with no link (§SM.10.7).
         sm.take_node_traffic();
+        // Settings for a Node on the link alone (its name, the site's values) go there.
+        sm.0.authority.set_node_link(Some(sm.node_link()));
         if let Some(addr) = cfg.mqtt {
             sm.serve_mqtt_tcp(addr).await?;
         }
@@ -1627,7 +1627,7 @@ fn storable(op: u8) -> bool {
 mod tests {
     use super::*;
 
-    /// The link's settings live in the site's store (code review 2026-12): the
+    /// The link's settings live in the site's store: the
     /// `settings.json` a Site Manager from before kept is moved in once and removed, a
     /// change lands in the store, the next start reads it back; a damaged file is set
     /// aside and the defaults taken, as before.
@@ -1668,7 +1668,7 @@ mod tests {
 
     /// The releases offered over the link live in the site's store, one row a machine:
     /// the `update-offers.json` a Site Manager from before kept is moved in once and
-    /// removed, and the next start reads them back (code review 2026-12).
+    /// removed, and the next start reads them back.
     #[test]
     fn the_update_offers_move_into_the_store() {
         let dir = idn_common::testing::TempDir::new("idn-sm-update-offers");
@@ -1699,8 +1699,8 @@ mod tests {
     }
 
     /// A start that fails after its tasks began (its QUIC port taken) ends them: nothing
-    /// holds the Site Manager that never started, and its store is let go (bug run
-    /// 2026-12: the tasks held it, and its store, for ever).
+    /// holds the Site Manager that never started, and its store is let go (
+    /// the tasks held it, and its store, for ever).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_start_lets_go_of_what_it_began() {
         let d = idn_common::testing::TempDir::new("idn-sm-start-fails");

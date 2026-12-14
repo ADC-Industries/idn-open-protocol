@@ -361,7 +361,7 @@ fn settings_are_checked_and_kept() {
         "slideshow"
     );
     // A screen unplugged keeps its settings (listed as not connected), until forgotten
-    // (bug run 2026-12: neither was checked).
+    // (neither was checked).
     shared2.lock_ok().unplugged.insert("HDMI-A-1".into());
     svc2.inner.lock_ok().list_soon();
     svc2.tend();
@@ -386,7 +386,7 @@ fn settings_are_checked_and_kept() {
 }
 
 /// A feed, label or settings set to what a screen with nothing saved has already (none,
-/// the defaults) saves no empty entry for it (bug run 2026-12: one was added, and written
+/// the defaults) saves no empty entry for it (one was added, and written
 /// with the next change).
 #[test]
 fn the_same_feed_or_label_saves_nothing() {
@@ -410,7 +410,7 @@ fn the_same_feed_or_label_saves_nothing() {
 }
 
 /// A change that can't be saved (the disk full, the folder read-only) is refused and not
-/// made: never answered OK and then gone after a restart (bug run 2026-12).
+/// made: never answered OK and then gone after a restart.
 #[test]
 fn a_change_that_cant_be_saved_is_refused() {
     let d = dir("unsaved");
@@ -440,8 +440,8 @@ fn a_change_that_cant_be_saved_is_refused() {
     assert!(!svc.lan_off());
 }
 
-/// Identify over moves the state's version, so a long poll hears it at once (bug run
-/// 2026-12: on a screen playing its feed nothing else moved it, and the poll waited 20 s).
+/// Identify over moves the state's version, so a long poll hears it at once (
+/// on a screen playing its feed nothing else moved it, and the poll waited 20 s).
 #[test]
 fn identify_ending_moves_the_state() {
     let d = dir("identify-ends");
@@ -465,7 +465,7 @@ fn identify_ending_moves_the_state() {
 }
 
 /// A screen whose process failed while it ran only for identify isn't listed as failing
-/// once identify is over (bug run 2026-12: `screen_failed` stayed for good).
+/// once identify is over (`screen_failed` stayed for good).
 #[test]
 fn a_screen_no_longer_wanted_isnt_failing() {
     let d = dir("failed-idle");
@@ -500,7 +500,7 @@ fn a_screen_no_longer_wanted_isnt_failing() {
 
 /// A feed lost, then its screen's process started again (it ended, or a person restarted
 /// it): the feed coming back is `recovered` (to the Site Manager's log), not `playing`; a
-/// new feed's first picture is `playing` (bug run 2026-12).
+/// new feed's first picture is `playing`.
 #[test]
 fn a_feed_back_after_its_process_restarted_is_recovered() {
     let d = dir("recovered-after-restart");
@@ -573,7 +573,7 @@ fn a_feed_back_after_its_process_restarted_is_recovered() {
 }
 
 /// A saved logo removed from the media folder since doesn't block a change to another
-/// setting; a fallback given is still checked (bug run 2026-12).
+/// setting; a fallback given is still checked.
 #[test]
 fn a_saved_logo_gone_doesnt_block_other_settings() {
     let d = dir("logo-gone");
@@ -593,7 +593,7 @@ fn a_saved_logo_gone_doesnt_block_other_settings() {
 }
 
 /// A screen's settings are resolved (their files looked for) again when they change, not
-/// at every look (bug run 2026-12: each look checked every path on the disk).
+/// at every look (each look checked every path on the disk).
 #[test]
 fn settings_are_resolved_again_only_when_changed() {
     let d = dir("resolve-once");
@@ -780,8 +780,8 @@ fn the_thumbnail_is_a_jpeg() {
 }
 
 /// Thumbnails are limited per screen: one out at a time and one a second; an asker over
-/// that gets the last one, or "busy" with none yet, and the screen isn't asked (bug run
-/// 2026-12: a loop of askers kept the screen's drawing thread on readbacks).
+/// that gets the last one, or "busy" with none yet, and the screen isn't asked (
+/// a loop of askers kept the screen's drawing thread on readbacks).
 #[test]
 fn thumbnails_are_limited_per_screen() {
     let d = dir("thumb-limit");

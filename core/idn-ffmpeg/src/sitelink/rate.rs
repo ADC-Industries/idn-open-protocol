@@ -109,7 +109,7 @@ impl Session {
 
 /// A picture's bit rate: what it wants, within what the link has left after the other
 /// sources' reservations and this one's own sound (`beside`), at least [`MIN_VIDEO`]. (A
-/// source's sound was left out of its reservation: bug run 2026-12.)
+/// source's sound was left out of its reservation.)
 pub(super) fn video_share(want: u64, limit: u64, others: u64, beside: u64) -> u64 {
     want.min(limit.saturating_sub(others).saturating_sub(beside)).max(MIN_VIDEO)
 }
@@ -124,7 +124,6 @@ pub(super) fn beside_reserve(bytes: u64, dt: Duration) -> u64 {
 /// The reservation of a source that never opens the link's encoder (sound alone, NDI|HX
 /// as it came): `bytes` sent over `dt`, with headroom, at least [`MIN_CARRIED`]. Only the
 /// encoder's opening set it before, so such a source kept the first 8 Mbit/s for good
-/// (bug run 2026-12).
 pub(super) fn carried_reserve(bytes: u64, dt: Duration) -> u64 {
     beside_reserve(bytes, dt).max(MIN_CARRIED)
 }

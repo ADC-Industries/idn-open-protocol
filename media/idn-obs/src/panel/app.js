@@ -13,7 +13,7 @@ function render(s) {
     $('server').value = st.server; $('trust_dir').value = st.trust_dir;
   }
   // (Set from the state even with the focus, unless a change is on its way: a failed
-  // toggle left the box ticked with the plugin off; a bug round.)
+  // toggle left the box ticked with the plugin off.)
   if (!applying) {
     $('enabled').checked = st.enabled;
     $('preview_enabled').checked = !!st.preview_enabled;

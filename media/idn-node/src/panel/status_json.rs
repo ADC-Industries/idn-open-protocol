@@ -122,8 +122,8 @@ fn at_of(e: &Element) -> Option<u64> {
 fn node_status(p: &StatusParts, x: Outside) -> ps::NodeStatus {
     let s = &p.settings;
     let t = &p.trust;
-    // Each setting's values as text, from what its type writes its element with (code review
-    // 2026-12): a switch or a plain text as it is held, a name by its type's own
+    // Each setting's values as text, from what its type writes its element with:
+    // a switch or a plain text as it is held, a name by its type's own
     // `name`, anything else by the type's accessor; "" where unset.
     let (video, audio, sitelink, listen) = (&s.video, &s.audio, &s.sitelink, &s.listen);
     let (captions, netaudio) = (&s.captions, &s.netaudio);
@@ -501,7 +501,7 @@ mod tests {
     use super::*;
 
     /// The JSON from typed parts is the JSON read back out of the XML status as it was
-    /// made before (code review 2026-12): every key, value and type the same, for a
+    /// made before: every key, value and type the same, for a
     /// status with every part filled.
     #[test]
     fn the_json_from_parts_is_the_json_read_from_the_xml() {
@@ -583,7 +583,7 @@ mod tests {
         assert_eq!(rate_ppm(&Element::new("clock")), None);
     }
 
-    /// The JSON's settings sections, taken from their types (code review 2026-12), are
+    /// The JSON's settings sections, taken from their types, are
     /// what was read out of their elements before: with every section unset, and with
     /// every value of every section set.
     #[test]

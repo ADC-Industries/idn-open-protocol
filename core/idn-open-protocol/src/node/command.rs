@@ -16,6 +16,10 @@ pub const LINK_IDENTIFY: &str = "idn.identify";
 pub const LINK_RESTART: &str = "idn.restart";
 /// The link item asking for its recent logs.
 pub const LINK_LOGS: &str = "idn.logs";
+/// The link item carrying the site's settings for a Node with no trust connection: the
+/// payload is the `idn_node_set` (settings as attributes, idn-node.md §N.11.2) as XML
+/// text, the answer its `idn_node_set_result`.
+pub const LINK_NODE_SET: &str = "idn.node_set";
 
 /// A command for a machine's Node.
 #[derive(Debug, Clone, PartialEq, Eq)]

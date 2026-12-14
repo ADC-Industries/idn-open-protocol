@@ -38,7 +38,7 @@ impl SendConfig {
     }
 }
 
-/// The packet time for a rate (a bug run): 48 frames a packet at every rate, the
+/// The packet time for a rate: 48 frames a packet at every rate, the
 /// AES67 packet size, within the MTU for 8 channels of 24 bits: 1 ms at 48 kHz, 1.088 ms
 /// (`ptime:1.088`) at 44.1 kHz, 0.5 ms at 96 kHz (1 ms there was 2304 bytes at 8 channels,
 /// fragmented).
@@ -90,7 +90,7 @@ pub struct Aes67Sender {
 const PTP_LOST_GRACE: Duration = Duration::from_secs(10);
 
 /// How often the sender looks whether the site clock times it, for its stats (not per
-/// packet: the clock's lock and a copy of its grandmaster's name; bug run 2026-12).
+/// packet: the clock's lock and a copy of its grandmaster's name).
 const PTP_STAT_EVERY: Duration = Duration::from_secs(1);
 
 impl Aes67Sender {

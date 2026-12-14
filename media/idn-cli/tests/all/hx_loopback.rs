@@ -578,7 +578,7 @@ fn hx_keyframes_carry_parameter_sets_in_band() {
 
 /// `idn send --hx --pause`: the first frame after the pause is a keyframe. A P frame
 /// there can't be decoded by a receiver that kept its decoder, and the file loop answers
-/// no keyframe requests (bug run 2026-12).
+/// no keyframe requests.
 #[test]
 fn hx_resumes_on_a_keyframe_after_a_pause() {
     let dir = idn_common::testing::TempDir::new("idn-hxpause");

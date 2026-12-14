@@ -336,7 +336,7 @@ pub(crate) fn complete(ev: Value) -> Value {
     };
     ev["msg"] = "event".into();
     // `type: "event"` on every entry (§SM.7.5): on the push channel `type` says what a
-    // message is. A request's own kind is its `item_type` (bug run 2026-12-08-2b-2); one
+    // message is. A request's own kind is its `item_type`; one
     // still given as `type` moves there.
     if let Some(t) = ev
         .get("type")

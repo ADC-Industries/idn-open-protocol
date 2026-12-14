@@ -17,7 +17,7 @@
 //! sessions: their start, list and end), [`site_admin`] (enrolment tokens, module
 //! settings, the site's settings) and [`files`] (large files: uploads, the list, a file
 //! opened, deleted, offered to a machine): each of its handlers checks the caller's role,
-//! reads its request and calls one (code review 2026-12). What is HTTP's alone stays
+//! reads its request and calls one. What is HTTP's alone stays
 //! in the handler: an upload's body as a stream and its length, a file served with its
 //! ranges, a screen session's viewer ticket and the shape of a machine's refusal.
 
@@ -379,7 +379,6 @@ pub(crate) fn revoke(side: &dyn SiteSide, fp: &str, by: &str) -> Result<(), ApiE
 /// `POST /api/v1/rollback {"fingerprint"}` and `POST /api/machines/{fp}/rollback`
 /// (admins): the machine asked to go back to its previous version, whichever way it is
 /// reached. No such machine: 404; refused: 400; not reached: 503; no answer in time: 504
-/// (bug run 2026-12-08-2b-8).
 pub(crate) fn rollback(
     updates: &crate::updates::Updates,
     fp: &str,

@@ -279,7 +279,7 @@ fn keyed_ducker_expander_hold_and_parallel_compression() {
     let back = peak(&run(&mut d, 100, |b| vec![music(b), voice(b, false)])[0]);
     assert!((to_db(back) - to_db(quiet)).abs() < 0.5, "back up after");
     // The voice's channel parked while it talks: its key is silence, not its last block
-    // heard again and again (a bug run).
+    // heard again and again.
     run(&mut d, 60, |b| vec![music(b), voice(b, true)]);
     let mut s = d.settings().clone();
     s.channels[1].shown = Some(false);

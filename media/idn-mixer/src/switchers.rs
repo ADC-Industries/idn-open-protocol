@@ -167,7 +167,7 @@ mod tests {
         assert_eq!(bus_pair("group:1"), Some(36));
         assert_eq!(bus_pair("matrix:1"), Some(52));
         assert_eq!(bus_pair("matrix:4"), Some(58));
-        // Numbered in the processing's order (code review: the buses added 2026-11-08
+        // Numbered in the processing's order (the buses added 2026-11-08
         // were numbered after the 52 there were).
         assert_eq!(bus_pair("aux:9"), Some(18));
         assert_eq!(bus_pair("aux:16"), Some(32));

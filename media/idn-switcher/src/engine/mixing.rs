@@ -425,7 +425,7 @@ impl SceneDrawer {
             let keep = std::mem::take(&mut self.keep) || (self.keep_scenes && opaque);
             // The GPU's scenes read 4:2:2: a 4:2:0 picture (kept so on the CPU after the
             // compositor's GPU failed, §S.2a) goes up first, else its chroma rows were
-            // read twice as far apart (bug run 2026-12-08-1 B4).
+            // read twice as far apart.
             let pic422 = |k: u32| {
                 pic(k).map(|p| {
                     if p.sampling == crate::frame::Sampling::S420 {

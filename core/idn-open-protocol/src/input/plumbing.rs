@@ -182,7 +182,7 @@ pub(super) fn send_text(sock: &mut TcpStream, k: u16, xml: &str) -> io::Result<(
     if r.is_err() {
         // Part of a frame may have gone (the write timeout): the next would be read from
         // its middle. Ended here instead: the reader sees the loss and reconnects (as the
-        // sender does; bug run 2026-11-24).
+        // sender does).
         let _ = sock.shutdown(std::net::Shutdown::Both);
     }
     r

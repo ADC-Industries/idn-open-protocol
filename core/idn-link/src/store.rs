@@ -95,8 +95,7 @@ type Answer = std::sync::mpsc::SyncSender<io::Result<u64>>;
 pub const OUTBOX_MAX_BYTES: u64 = 1 << 30;
 
 /// A trim goes this share of the limit below it (1/32: 32 MB of 1 GB), so the pushes
-/// after it don't each scan the whole queue again (they did, at the limit; bug run
-/// 2026-12).
+/// after it don't each scan the whole queue again (they did, at the limit).
 const TRIM_SLACK: u64 = 32;
 
 impl Outbox {
@@ -232,7 +231,7 @@ impl Outbox {
     /// The oldest items after `after`, in order: at most `n`, and no more than
     /// `max_bytes` of them (each counted as its stored length and 32), at least one however
     /// large. Read one at a time, no further than that: a batch's [`peek`](Self::peek) read
-    /// all `n` whole (each up to 16 MiB) to keep the few within the bytes (code review 2026-12).
+    /// all `n` whole (each up to 16 MiB) to keep the few within the bytes.
     pub fn peek_within(
         &self,
         after: u64,

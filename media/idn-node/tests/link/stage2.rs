@@ -540,8 +540,7 @@ fn actions_polls_and_webhooks() {
         st
     };
     let post = |token: &str| post_to("scale", token);
-    // A webhook whose token is empty takes no empty `?token=` (consistency round
-    // 2026-12-02).
+    // A webhook whose token is empty takes no empty `?token=`.
     assert_ne!(post_to("blank", ""), 200);
     assert_eq!(post("wrong"), 401);
     assert_eq!(post("scale-secret"), 200);

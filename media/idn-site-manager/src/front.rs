@@ -47,7 +47,7 @@ impl State {
         let who = Who::session(&r, &user, may_change);
         // A push channel opened with a session goes on only while that session does
         // (logged out, or the site password changed: it went on running the admin's
-        // commands; a bug run).
+        // commands).
         let sid = r.cookie(idn_web::guard::SITE.session()).map(str::to_owned);
         let resp = web::engine::handle_as(self, r, who);
         if user.is_empty() {
@@ -167,7 +167,7 @@ impl Engine for State {
     }
 
     /// The site's typed events (§N.41) and the machines' as their Nodes pass them on.
-    /// A request's payload only to an operator (§SM.3.2; bug run 2026-12-08-2b-1).
+    /// A request's payload only to an operator (§SM.3.2).
     fn pushed_events(&self, who: &Who, seen: &mut u64) -> Vec<String> {
         let payloads = self
             .role_of(who)

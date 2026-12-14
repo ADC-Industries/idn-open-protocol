@@ -786,7 +786,7 @@ impl Renderer {
     /// Draws: black, the picture (if there is one yet) placed on it, the overlay.
     pub fn draw(&mut self) -> Result<(), String> {
         // Outdated or lost: configured again and drawn on that at once, not left undrawn
-        // (bug run 2026-12: a still, the logo or the test pattern asks for no other draw,
+        // (a still, the logo or the test pattern asks for no other draw,
         // and the screen stayed black).
         let mut again = true;
         let frame = loop {
@@ -813,7 +813,7 @@ impl Renderer {
     /// What the screen shows, drawn again `width` pixels wide (the screen's shape kept,
     /// 16 to 1920), for thumbnail `id`: on its way back from the GPU, read with
     /// [`Renderer::thumbnail_read`] (the event loop isn't held up while the GPU is busy;
-    /// bug run 2026-12: it waited here up to 2 s, live video not drawn meanwhile).
+    /// it waited here up to 2 s, live video not drawn meanwhile).
     pub fn thumbnail(&mut self, id: u64, width: u32) -> Result<ThumbRead, String> {
         let (sw, sh) = (self.config.width.max(1), self.config.height.max(1));
         let w = width.clamp(16, 1920).min(sw.max(16));

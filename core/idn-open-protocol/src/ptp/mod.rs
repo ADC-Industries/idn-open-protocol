@@ -146,7 +146,7 @@ pub struct Status {
     /// Monotonic time to site time, now.
     pub mapping: Mapping,
     /// A bridge (`both`) next to a v1 leader that won't follow the v2 grandmaster: its v1
-    /// port left passive, the v1 equipment on its own time (idn-clock.md §C.7; a bug run).
+    /// port left passive, the v1 equipment on its own time (idn-clock.md §C.7).
     pub two_domains: bool,
     /// The grandmaster's priority1 (this clock's own while it leads): 128 or less is
     /// real equipment or a bridge relaying one, above it an IDN machine on its own time.
@@ -250,7 +250,7 @@ pub struct ClockConfig {
 impl ClockConfig {
     /// The group v1 speaks on: IEEE 1588-2002 gives each subdomain its own address,
     /// _DFLT 224.0.1.129 and _ALT1–_ALT3 224.0.1.130–132 (domains 1–3 here; others are
-    /// _DFLT). (A bug run: _ALT1–3 were sent on .129, where equipment on them never heard
+    /// _DFLT). (_ALT1–3 were sent on .129, where equipment on them never heard
     /// them.) Another group set (tests) is used as it is.
     pub fn v1_group(&self) -> Ipv4Addr {
         match self.domain {
@@ -391,7 +391,7 @@ impl Clock {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<Packet>();
         // Made before its threads: an error starting one drops it, which stops and joins
-        // those already started (they ran on, holding the ports: a bug run).
+        // those already started (they ran on, holding the ports).
         let v1_heard = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let v1_any = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let mut this = Clock {

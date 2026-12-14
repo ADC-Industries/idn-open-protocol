@@ -47,7 +47,7 @@ struct Built {
     latency: u32,
     /// Plugins whose state was read from them (a knob turned) and isn't in the settings
     /// yet: an edit meanwhile doesn't load the settings' older state into them (the knob
-    /// went back; a bug round).
+    /// went back).
     fresh: BTreeSet<usize>,
 }
 
@@ -89,7 +89,7 @@ const GIVEN_UP: &str = "the plugin host crashed 3 times within a minute: the plu
 /// kept, to tell which plugin of several did it).
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
 
-/// A plugin that crashed the plugin host while it processed sound (code review): built
+/// A plugin that crashed the plugin host while it processed sound: built
 /// bypassed (loaded, not run) while it stays in its chain and the strip doesn't bypass it
 /// itself; the strip's other plugins run.
 #[derive(Clone, Debug, PartialEq)]
@@ -152,7 +152,7 @@ fn blamed_note(list: &[Blamed]) -> String {
     )
 }
 
-/// What crashes of the host are put down to (code review): the plugins blamed, and the
+/// What crashes of the host are put down to: the plugins blamed, and the
 /// suspects of the last crash that couldn't be put down to one plugin (several were
 /// processing at once).
 #[derive(Default)]
@@ -270,7 +270,7 @@ pub struct Plugins {
     pub(crate) restarts: Mutex<u64>,
     /// Chains that failed to build, with what they were (their signature) and why: not
     /// tried again until they change. Every desk edit loaded a refused or crashing plugin
-    /// again (a bug round/2).
+    /// again.
     failed: Mutex<BTreeMap<u32, (u64, String)>>,
     /// The host's crashes in the last minute; three, and the plugins stay off until the
     /// desk's plugins change (`given_up`: what they were). A crashing plugin restarted the
@@ -279,9 +279,9 @@ pub struct Plugins {
     given_up: Mutex<Option<u64>>,
     /// Chains stuck (a plugin not answering), since when: ten seconds and the chain is
     /// set aside and the host started again without it (a hung plugin kept a real-time
-    /// thread spinning for good; a bug round).
+    /// thread spinning for good).
     stuck_since: Arc<Mutex<BTreeMap<u32, std::time::Instant>>>,
-    /// Crashes put down to plugins, and those plugins (code review). A crash put down to
+    /// Crashes put down to plugins, and those plugins. A crash put down to
     /// one plugin sets that plugin aside (bypassed) and doesn't count toward `crashes`.
     blame: Mutex<Blame>,
     /// What strips show with their errors for plugins set aside after crashing the host
@@ -582,7 +582,7 @@ impl Plugins {
 
     /// Whether the host was running and has stopped (crashed). (Also with nothing built
     /// in it: a crash while the first chains were being built leaves the others to be
-    /// built in a new host; code review.)
+    /// built in a new host.)
     pub fn stopped(&self) -> bool {
         self.host.lock_ok().as_ref().is_some_and(|h| !h.alive())
     }
@@ -603,9 +603,9 @@ impl Plugins {
     /// Builds, changes and removes chains in the host to match `s`; what the desk is to
     /// send to (`None` when there are no chains) and the chains built, with their latency.
     /// `recall`: a whole-desk load (snapshot, preset): its plugin states are loaded even over
-    /// one just read from a plugin's window (a bug round).
+    /// one just read from a plugin's window.
     ///
-    /// How it shares `built` (code review). Requests to the host take up to 30 s a chain (a
+    /// How it shares `built`. Requests to the host take up to 30 s a chain (a
     /// big plugin loads its samples), and the panel's calls (`check`, `chains`, `levels`,
     /// `set`) and the desk's own (`refresh`, `poll_latency`, `set_aside`) read and change
     /// `built` meanwhile. So applies take turns on `applying` instead, and `built` is
@@ -621,7 +621,7 @@ impl Plugins {
     ) -> (Option<Arc<dyn Inserts>>, BTreeMap<u32, u32>) {
         let _turn = self.applying.lock_ok();
         // A host that crashed: its crash put down to a plugin (or counted) first, so that a
-        // plugin blamed now is built bypassed already (code review).
+        // plugin blamed now is built bypassed already.
         let reaped = self.reap();
         let mut want = wanted(s);
         *self.notes.lock_ok() = self.blame.lock_ok().apply_to(&mut want);
@@ -730,7 +730,7 @@ impl Plugins {
                     // noted: as before, this chain). A crash elsewhere (another chain's
                     // sound) is the next apply's to put down (`reap`), and this chain and
                     // those after it are built in the new host, not set aside with it
-                    // (code review: every chain after a crash while loading stayed off).
+                    // (every chain after a crash while loading stayed off).
                     Err(e) if !h.alive() => {
                         let loading = !h.shared_memory()
                             || h.running_plugins().iter().any(|r| r.main && r.chain == id);
@@ -848,8 +848,8 @@ impl Plugins {
         self.built.lock_ok().remove(&id);
         self.windows_gone(id);
         if let Some(p) = inserts.iter().find(|p| !self.allowed(&p.key)) {
-            // The chain it had is no longer the desk's: removed in the host too (bug run
-            // 2026-12: it stayed loaded, its audio thread and window with it, until the
+            // The chain it had is no longer the desk's: removed in the host too (
+            // it stayed loaded, its audio thread and window with it, until the
             // host ended), as after a failed request below.
             if had {
                 h.tell(json!({"cmd": "remove", "chain": id}));
@@ -870,7 +870,7 @@ impl Plugins {
             )
             .inspect_err(|_| {
                 // Not built, as far as the desk knows; the host may still finish building
-                // it (past the wait): removed there too once it has (code review: left
+                // it (past the wait): removed there too once it has (left
                 // loaded, its audio thread running, until the host ended).
                 h.tell(json!({"cmd": "remove", "chain": id}));
             })?;
@@ -891,7 +891,7 @@ impl Plugins {
     }
 
     /// Why chains couldn't be built (chain 0: the host itself), and the plugins set aside
-    /// after crashing the host (code review), by strip.
+    /// after crashing the host, by strip.
     pub fn errors(&self) -> Vec<Value> {
         let mut all = self.errors.lock_ok().clone();
         for (id, note) in self.notes.lock_ok().iter() {
@@ -1065,7 +1065,7 @@ impl Plugins {
     }
 
     /// Chain `id` dropped or built afresh: the host closed its plugins' windows without a
-    /// word, and a toggle took them for open (bug run 2026-12).
+    /// word, and a toggle took them for open.
     fn windows_gone(&self, id: u32) {
         self.windows.lock_ok().retain(|&(c, _)| c != id);
     }
@@ -1517,7 +1517,7 @@ mod tests {
     }
 
     /// A chain dropped takes its windows with it: a plugin's window toggled after isn't
-    /// taken for open (bug run 2026-12: the toggle closed a window that wasn't there).
+    /// taken for open (the toggle closed a window that wasn't there).
     #[test]
     fn a_dropped_chains_windows_are_forgotten() {
         let p = Plugins::new(PathBuf::from("/nonexistent/idn-plugin-host"));

@@ -97,7 +97,7 @@ pub(crate) fn relevel_step(
             // second's mean, a part of what was just set right read as still there. A
             // lane 1.8 ms off, padded by 1 ms, read 1.3 the next second with nothing to
             // explain it: a fix against the clocks, 1.3 ms the wrong way, and the next
-            // after it; lab round 2026-12.)
+            // after it; a lab round.)
             *late_sum = 0.0;
             *late_n = 0;
             shared.fill_sum.store(0, Ordering::Relaxed);
@@ -224,7 +224,7 @@ pub(crate) fn servo_second(
                             let cut = cut_front(&mut ring, cut, rw, fade);
                             ring.cut += cut as u64;
                             // (The stats after the ring is let go: a device callback
-                            // never waits behind a status reader, bug run 2026-12.)
+                            // never waits behind a status reader.)
                             drop(ring);
                             let gone = cut as f64 / per_ms;
                             stats.lock_ok().dropped_ms += gone;
@@ -248,7 +248,7 @@ pub(crate) fn servo_second(
                         // of the source's sound against its stamps, not a clock's drift:
                         // the proportional part pulls it in. Learned as drift, a 2 ms
                         // step put the drift at the limit, and the correction swung to
-                        // ±1000 ppm, lab round 2026-12. Passing through there is no
+                        // ±1000 ppm, a lab round. Passing through there is no
                         // correction to learn for: what is filtered next starts from
                         // none, as the calm that let it through measured.)
                         if rate.is_through() {

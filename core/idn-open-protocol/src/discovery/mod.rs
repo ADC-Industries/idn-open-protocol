@@ -292,7 +292,7 @@ pub fn parse_listing(xml: &str, addr: Option<IpAddr>) -> Vec<Source> {
 
 /// Connects to a host's listing port and reads its source list (§5.2), all of it within
 /// `timeout` after connecting (a host sending a byte now and then held the caller for as
-/// long as it liked; bug run 2026-12).
+/// long as it liked).
 #[doc(hidden)]
 pub fn query_listing(addr: SocketAddr, timeout: Duration) -> io::Result<Vec<Source>> {
     let mut s = TcpStream::connect_timeout(&addr, timeout)?;

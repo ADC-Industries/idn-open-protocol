@@ -44,7 +44,7 @@ pub(super) static ACTIVE: Mutex<Option<DriverId>> = Mutex::new(None);
 
 /// Whether driver `name` runs in this program now (a probe of it answers from what it
 /// offers instead of opening a stream: that set its buffers up again twice, two dropouts
-/// in the live stream; bug run 2026-11-25).
+/// in the live stream).
 pub fn is_running(name: &str) -> bool {
     let Some(id) = ACTIVE.lock_ok().clone() else {
         return false;

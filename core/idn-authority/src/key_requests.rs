@@ -12,8 +12,7 @@ type Writer = Arc<Mutex<TcpStream>>;
 /// How long a relayed request waits for its answer.
 pub const KEY_REQUEST_LIFE: Duration = Duration::from_secs(600);
 /// At most this many wait at once (and this many from one device, over all its
-/// connections: counted by connection, eight connections filled every place; bug run
-/// 2026-12).
+/// connections: counted by connection, eight connections filled every place).
 const MAX_WAITING: usize = 64;
 const MAX_PER_DEVICE: usize = 8;
 
@@ -242,7 +241,7 @@ impl Authority {
         })?;
         proto::send(&mut *w.lock_ok(), &grant.element(&p.req).to_xml())?;
         // Kept a while: its client may have taken the request back as it went (then the
-        // key is nobody's; bug run 2026-11-24).
+        // key is nobody's).
         if grant.approved && !grant.id.is_empty() {
             let mut st = self.0.keys.lock_ok();
             st.key_answered
@@ -378,8 +377,7 @@ impl Authority {
                 ));
             };
             // Every certificate it holds (one from an earlier join beside its newest), as revoking does: the one it left with alone left the
-            // other working, and the machine no longer listed to revoke it (bug run
-            // 2026-11-25).
+            // other working, and the machine no longer listed to revoke it.
             for r in st
                 .devices
                 .iter_mut()
@@ -399,7 +397,7 @@ impl Authority {
         let crl = self.reissue_crl();
         // Its live sessions end now: asked over the machine's link, it stayed online,
         // listed in the directory and served
-        // until it hung up by itself (code review 2026-12).
+        // until it hung up by itself.
         self.end_sessions(&info_fp, None);
         self.event(AuthorityEvent::Left {
             name,

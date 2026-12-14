@@ -332,6 +332,29 @@ pub struct DeviceService {
 
 impl DeviceService {
     /// The services in a Node's report (its `service` elements).
+    /// The services a machine's Node sends on the link (`node/services`: `[{"id",
+    /// "title", "state"}]`), read as [`DeviceService::from_report`] reads its report's.
+    pub(crate) fn from_link(l: &crate::machines::LinkSide) -> Vec<DeviceService> {
+        l.values
+            .get("node/services")
+            .and_then(|v| v["value"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|x| {
+                let id = x["id"].as_str().filter(|v| !v.is_empty())?;
+                Some(DeviceService {
+                    id: id.to_owned(),
+                    name: x["title"]
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or(id)
+                        .to_owned(),
+                    state: x["state"].as_str().unwrap_or("").to_owned(),
+                })
+            })
+            .collect()
+    }
+
     pub(crate) fn from_report(r: &idn_open_protocol::xml::Element) -> Vec<DeviceService> {
         r.children_named("service")
             .filter_map(|x| {
@@ -453,7 +476,7 @@ impl LastSeen {
         let now = idn_common::epoch::now();
         let mut g = self.0.lock_ok();
         for r in reports {
-            // (Its arrival, rounded once: the same at every look; bug run 2026-11-24.)
+            // (Its arrival, rounded once: the same at every look.)
             let at = now.saturating_sub(r.age).as_secs();
             g.insert(r.fingerprint.clone(), (at, r.report.clone()));
         }
@@ -490,7 +513,12 @@ impl LastSeen {
                         .filter(|v| !v.is_empty())
                         .map(str::to_owned)
                 };
-                let services = rep.map_or_else(Vec::new, DeviceService::from_report);
+                let side = linked.get(&d.fingerprint);
+                // A machine on the link alone: its services as its Node sends them there.
+                let services = match rep {
+                    Some(r) => DeviceService::from_report(r),
+                    None => side.map_or_else(Vec::new, DeviceService::from_link),
+                };
                 let restarting = services
                     .iter()
                     .filter(|s| s.state == "restarting")
@@ -528,7 +556,6 @@ impl LastSeen {
                     let up = r.attr("uptime_s")?.parse::<u64>().ok()?;
                     Some(at.saturating_sub(up))
                 });
-                let side = linked.get(&d.fingerprint);
                 let health =
                     crate::machines::under(&crate::machines::values_of(rep, side), "health");
                 DeviceHealth {
@@ -544,10 +571,17 @@ impl LastSeen {
                     online: d.online || side.is_some_and(|l| l.online),
                     connections: crate::machines::connections(d.online, side),
                     health,
-                    version: attr("build"),
+                    // (On the link alone: the version its hello said, and when the link
+                    // last heard from it.)
+                    version: attr("build").or_else(|| {
+                        side.map(|l| l.version.clone()).filter(|v| !v.is_empty())
+                    }),
                     node_started,
                     machine: rep.and_then(DeviceMachine::from_report),
-                    last_seen: last.map(|(at, _)| *at),
+                    last_seen: last.map(|(at, _)| *at).or_else(|| {
+                        let ms = side?.record["last_seen_ms"].as_u64()?;
+                        (ms > 0).then_some(ms / 1000)
+                    }),
                     fingerprint: d.fingerprint,
                     kind: d.kind,
                     relay: d.relay,

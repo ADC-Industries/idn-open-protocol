@@ -78,7 +78,7 @@ impl SiteLinkSetting {
                 }
             }
             "groups" => {
-                // (Nor one that reads as an option after `--groups`; bug run 2026-12.)
+                // (Nor one that reads as an option after `--groups`.)
                 if v.contains(['"', '\0']) || option_like(v) {
                     return Err("sitelink.groups: names separated by commas".into());
                 }

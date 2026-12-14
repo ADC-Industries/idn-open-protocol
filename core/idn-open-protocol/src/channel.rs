@@ -81,7 +81,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const ALIVE_WAIT: Duration = Duration::from_secs(2);
 /// An announced endpoint that didn't answer isn't tried again for this long while the
 /// device's other endpoints are connected (each call waited [`CONNECT_TIMEOUT`] for it
-/// first, bug run 2026-11-24).
+/// first).
 const OPEN_RETRY: Duration = Duration::from_secs(30);
 /// File data is read and sent in pieces of this size.
 const CHUNK: usize = 64 << 10;

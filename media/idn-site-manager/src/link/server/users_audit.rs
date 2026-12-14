@@ -254,7 +254,7 @@ const AUDIT_BATCH: usize = 256;
 /// file instead (a store far behind doesn't fill the memory).
 const AUDIT_QUEUE_MAX: usize = 10_000;
 
-/// The audit's writer (code review 2026-12): lines handed over by whoever audits (a
+/// The audit's writer: lines handed over by whoever audits (a
 /// request's handler on a runtime worker, a machine's batch, the LAN API) and committed
 /// in order by one thread of its own, up to [`AUDIT_BATCH`] in one commit, so no runtime
 /// worker waits on the store's disk sync or on Postgres. Lines are never lost: a commit
@@ -431,7 +431,7 @@ impl AuditQueue {
 /// Audit lines the table didn't take, appended to the folder's audit file (as
 /// `web::audit` keeps a line no sink took), trimmed when it grows past its size: one at a
 /// time with the audit's own appends and trims (this thread's trim lost lines the audit
-/// appended meanwhile; bug run 2026-12).
+/// appended meanwhile).
 fn keep_in_file(file: &std::path::Path, lines: &[serde_json::Value]) {
     idn_web::audit::append(file, lines);
 }
@@ -493,7 +493,7 @@ fn table_write_all(store: &Store, lines: &[Vec<u8>]) -> io::Result<()> {
 type AuditPage = (Vec<(u64, serde_json::Value)>, u64);
 
 /// Audit entries after sequence `after`, newest first, at most `n`; and how many entries
-/// after `after` were left out, older than those given (code review 2026-12: a
+/// after `after` were left out, older than those given (a
 /// poller more than `n` behind is told, not left to skip lines without knowing).
 fn table_read(store: &Store, after: u64, n: usize) -> io::Result<AuditPage> {
     // From the newest back, stopping at `n`: the table holds two years.
@@ -566,7 +566,7 @@ fn numbered(lines: Vec<(u64, serde_json::Value)>) -> Vec<serde_json::Value> {
 
 /// [`numbered`] for a read after a line (`?after=`): when lines after it were left out
 /// (more than `n` were there), the oldest line given carries how many as `skipped`, so a
-/// poller that fell behind knows (code review 2026-12).
+/// poller that fell behind knows.
 fn numbered_after((lines, skipped): AuditPage) -> Vec<serde_json::Value> {
     let mut out = numbered(lines);
     if skipped > 0
@@ -607,7 +607,7 @@ mod tests {
     use super::*;
 
     /// A read after a line gives the newest `n` after it and says how many older ones it
-    /// left out; one that gives them all says none (code review 2026-12).
+    /// left out; one that gives them all says none.
     #[test]
     fn a_reader_behind_is_told_what_it_skipped() {
         let dir = idn_common::testing::TempDir::new("idn-sm-audit-read");
@@ -644,7 +644,6 @@ mod tests {
     /// The audit's writer commits the lines handed to it in order, on its own thread, many
     /// in one commit; a reader after them finds them all; a commit that fails keeps its
     /// lines in the folder's file; the close commits what is left and takes no more
-    /// (code review 2026-12).
     #[test]
     fn the_audit_writer_keeps_the_order_and_loses_nothing() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -657,7 +656,7 @@ mod tests {
         let fail = Arc::new(AtomicBool::new(false));
         let commits = Arc::new(AtomicUsize::new(0));
         // The largest commit seen: the bound below alone held for a writer that ignored
-        // the batch's size (bug run 2026-12).
+        // the batch's size.
         let largest = Arc::new(AtomicUsize::new(0));
         let (db2, fail2, commits2) = (db.clone(), fail.clone(), commits.clone());
         let largest2 = largest.clone();

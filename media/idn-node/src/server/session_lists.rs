@@ -180,8 +180,7 @@ impl NodeCore {
             })
             .collect();
         // `here="false"`: the runner stopped them (its session not the one in front): its
-        // last states go, or they hid those of the runner that has them now (bug run
-        // 2026-12).
+        // last states go, or they hid those of the runner that has them now.
         let here = m.attr("here") != Some("false");
         if let Some(c) = self.clients.lock_ok().get_mut(&cid) {
             c.services = here.then_some(states);

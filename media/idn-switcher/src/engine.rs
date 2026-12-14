@@ -686,7 +686,7 @@ struct TitleParts {
     title_pictures: Mutex<BTreeMap<String, Arc<crate::title::Picture>>>,
     /// Held by a title's change from its drawing to letting go of unused pictures: another
     /// change's letting go doesn't drop a picture this one has read but not yet put in
-    /// `titles` (bug run 2026-12).
+    /// `titles`.
     title_set: Mutex<()>,
     /// Titles' data, by the title's id (§S.20).
     title_data: Mutex<BTreeMap<u32, DataRun>>,

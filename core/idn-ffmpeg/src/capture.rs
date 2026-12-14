@@ -839,7 +839,6 @@ impl OnGpu {
         }
         // A second sink for the same output (the direct stream failed: the screen share
         // instead) takes the device the first gave it: no second device opened and given
-        // (bug run 2026-12).
         let hand = match output.gpu() {
             Some(hand) => hand,
             None => {
@@ -980,7 +979,7 @@ impl Drop for Capture {
         self.stop.store(true, Ordering::Relaxed);
         // Waited for 3 s at most, as `Ingest`: a device that stopped giving pictures (a
         // capture card that lost its signal) holds its read for ever, and whoever stopped
-        // or replaced the capture hung with it (a bug review). Left then; it ends when
+        // or replaced the capture hung with it. Left then; it ends when
         // the read does.
         if let Some(t) = self.thread.take()
             && t.thread().id() != std::thread::current().id()

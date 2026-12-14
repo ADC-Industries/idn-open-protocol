@@ -181,8 +181,8 @@ async fn on_device(
 
 /// Renews a mapping on the service that made it: the same outside port, the outside
 /// address asked again. Not when this host's LAN address changed since: a renewal kept
-/// forwarding to the old one (a SOAP request isn't bound to it, so nothing else noticed;
-/// bug run 2026-12), and a fresh ask maps the new one.
+/// forwarding to the old one (a SOAP request isn't bound to it, so nothing else noticed),
+/// and a fresh ask maps the new one.
 pub(super) async fn renew(s: &Service, want: &Want, h: &Mapping) -> io::Result<Mapping> {
     let now = super::internal_ip(want, s.device)?;
     if now != *h.internal.ip() {

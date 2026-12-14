@@ -247,7 +247,7 @@ impl Station for LogStation {
     }
     fn chat(&self, from: &str, text: &str) {
         // (Kept for a helper not connected yet: the newest 100, 4000 characters each; it
-        // grew with every message, up to 2 MB each; a bug review.)
+        // grew with every message, up to 2 MB each.)
         let text: String = text.chars().take(4000).collect();
         idn_open_protocol::log::log(&format!("remote: chat from {from}: {text}"));
         let mut pending = self.pending.lock_ok();
@@ -276,7 +276,7 @@ pub struct Remote {
     /// on screen, the capture opening): a start sent again meanwhile is refused.
     starting: Mutex<std::collections::HashSet<String>>,
     /// Sessions stopped while still starting: their start ends refused (it went on and
-    /// opened the session for a viewer already gone; bug run 2026-12). Taken after
+    /// opened the session for a viewer already gone). Taken after
     /// `starting` when both are held.
     cancelled: Mutex<std::collections::HashSet<String>>,
     /// The in-session helper, when one is connected (idn-node.md §N.48.2): it does the capture and
@@ -444,7 +444,7 @@ impl Remote {
     /// replaced it): the sessions it was serving wait [`WORKER_RETURN_WAIT`] for the next
     /// one, and end unless one connected by then. On a desktop switch the old helper
     /// exits before the service launches the new one, so ending them at once left the new
-    /// helper nothing to resume (bug run 2026-12).
+    /// helper nothing to resume.
     pub fn detach_worker(self: &Arc<Self>, conn: &Arc<crate::link::worker::WorkerConn>) {
         let mut w = self.worker.lock_ok();
         if w.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn)) {
@@ -698,7 +698,7 @@ impl Remote {
             }
         }
         let _starting = Starting(self, session.clone());
-        // Stopped meanwhile (bug run 2026-12).
+        // Stopped meanwhile.
         let stopped_early = || self.cancelled.lock_ok().contains(&session);
         let early = "stopped before it started";
         let user = if b.user.is_empty() {
@@ -909,7 +909,7 @@ impl Remote {
             h.end();
         }
         // Still starting (its question on screen, its capture opening): its start ends
-        // refused, the question taken off the screen (bug run 2026-12).
+        // refused, the question taken off the screen.
         let starting = {
             let starting = self.starting.lock_ok();
             starting.contains(&b.session) && self.cancelled.lock_ok().insert(b.session.clone())
@@ -955,7 +955,7 @@ impl Remote {
         let worker = self.worker();
         match self.sessions.lock_ok().get(&b.session) {
             // Ended (its pump still closing; a worker session's capture already let go):
-            // nothing is injected for it any more, by the helper or the Node (bug run 2026-12).
+            // nothing is injected for it any more, by the helper or the Node.
             Some(h) if h.stop.load(Ordering::Relaxed) => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -1261,7 +1261,7 @@ mod tests {
     }
 
     /// A worker session stopped while its helper is away (its pump still closing) takes no
-    /// more input: none reaches the Node's own injector (bug run 2026-12).
+    /// more input: none reaches the Node's own injector.
     #[test]
     fn an_ended_session_takes_no_input_from_the_node() {
         let d = idn_common::testing::TempDir::new("remote-ended-input");
@@ -1312,7 +1312,7 @@ mod tests {
 
     /// A stop that comes while the person at the machine is asked ends the start refused,
     /// the question taken off the screen (it went on, and opened the session for a viewer
-    /// already gone; bug run 2026-12).
+    /// already gone).
     #[test]
     fn a_stop_while_the_person_is_asked_ends_the_start() {
         let d = idn_common::testing::TempDir::new("remote-stop-asking");

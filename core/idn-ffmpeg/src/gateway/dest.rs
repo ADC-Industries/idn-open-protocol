@@ -57,7 +57,7 @@ impl Dest {
     pub(super) fn offer(&self, p: Arc<Pkt>) -> bool {
         // Ended: nothing reads its queue. Not connected: its queue is cleared when it
         // connects, so an overflow there isn't slowness and asks the shared encoder for no
-        // keyframe (bug run 2026-12: a platform down for an hour forced one on the healthy
+        // keyframe (a platform down for an hour forced one on the healthy
         // streams beside it every 3 s).
         let live = match self.status.lock_ok().state {
             State::Live => true,
@@ -310,7 +310,7 @@ impl Dest {
                     None => {
                         let mut q = self.queue.lock_ok();
                         if q.is_empty() {
-                            // A poisoned lock waits on (consistency round 2026-12-02).
+                            // A poisoned lock waits on.
                             q = idn_common::sync::CondvarOk::wait_timeout_ok(
                                 &self.ready,
                                 q,
@@ -449,7 +449,7 @@ mod offer_tests {
     use super::*;
 
     /// Only a connected destination's overflow asks the group for a keyframe and counts as
-    /// dropped; an ended one queues nothing (bug run 2026-12).
+    /// dropped; an ended one queues nothing.
     #[test]
     fn only_a_live_destinations_overflow_asks_for_a_keyframe() {
         let pkt = || {

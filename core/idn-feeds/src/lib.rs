@@ -131,7 +131,7 @@ pub fn read_table_with(
 const MAX_FILE: u64 = 16 << 20;
 
 /// A plain file, at most [`MAX_FILE`]: read whole, a device or a pipe named as the source
-/// (`/dev/zero`) filled memory without end (deep bug run 2026-11-09).
+/// (`/dev/zero`) filled memory without end.
 fn read_file(path: &str) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let f = std::fs::File::open(path)?;
@@ -279,7 +279,7 @@ fn delimited(text: &str, sep: char) -> (Vec<Row>, Vec<String>) {
     };
     // At most MAX_COLUMNS columns, names of at most 64 characters: every row is filled to
     // every column, and a header of a million commas made rows × columns entries enough
-    // to run the program out of memory (a bug round).
+    // to run the program out of memory.
     let names: Vec<String> = head
         .iter()
         .take(MAX_COLUMNS)
@@ -295,7 +295,7 @@ fn delimited(text: &str, sep: char) -> (Vec<Row>, Vec<String>) {
         .collect();
     // Each name once, a later repeat named "Name 2", "Name 3", …: a row is a map by name,
     // and a repeated one (two long names cut alike, a colN in the header) took the other's
-    // value (bug run 2026-12).
+    // value.
     let mut seen = std::collections::BTreeSet::new();
     let names: Vec<String> = names
         .into_iter()

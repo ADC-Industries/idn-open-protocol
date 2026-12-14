@@ -153,6 +153,19 @@ impl crate::link::sites::SiteStore for NodeCore {
             .ok_or_else(|| io::Error::other("the Node is stopping"))?;
         me.do_command(c).map(drop).map_err(io::Error::other)
     }
+
+    fn node_report(&self) -> Option<Element> {
+        Some(self.report())
+    }
+
+    fn node_set(&self, m: &Element) -> io::Result<Element> {
+        let me = self
+            .me
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| io::Error::other("the Node is stopping"))?;
+        Ok(me.apply_link_node_set(m))
+    }
 }
 
 impl NodeCore {

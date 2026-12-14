@@ -3,7 +3,7 @@
 use super::requests::Req;
 use super::*;
 
-/// The settings' one table: their names in each notation (code review 2026-12).
+/// The settings' one table: their names in each notation.
 pub(super) mod table;
 
 /// A change of settings checked, its slow parts done (the Argon2 hashes, the passphrase
@@ -44,10 +44,10 @@ impl Prepared {
             (None, None) => None,
         };
         // Argon2id takes a moment: before the lock. (The slow hashes made before the
-        // settings are locked: every status waited behind them, deep bug run 2026-11-09.)
+        // settings are locked: every status waited behind them.)
         let lan_hash = match (c.lan_password.take(), c.lan_password_hash.take()) {
             (Some(Some(p)), _) if !p.is_empty() => {
-                // The one minimum for a new password (consistency round 2026-12-02); a
+                // The one minimum for a new password; a
                 // hash already set keeps working.
                 idn_web::PasswordGate::check_password_rules(&p)
                     .map_err(idn_common::err::invalid_input)?;
@@ -77,8 +77,7 @@ impl Prepared {
     fn keys(&self) -> Vec<String> {
         let c = &self.c;
         let mut k = table::pushed_keys(self);
-        // A service switched here: the site's word on that service only (kept per service,
-        // code review 2026-12).
+        // A service switched here: the site's word on that service only (kept per service).
         for (id, _) in c.service.iter().chain(c.service_auto.iter()) {
             k.push(super::sites::pushed_service_key(id));
         }
@@ -186,7 +185,7 @@ pub(crate) fn apply_to(s: &mut Settings, p: &Prepared) -> io::Result<bool> {
     // Leaving the site this machine runs (its server its own Site Manager, §N.11.7) for
     // another or none: that site's credentials let go and its Site Manager off (kept, the
     // other site was never joined, its CA not the pinned one, and the old site went on
-    // announcing itself; bug round 2026-11-09).
+    // announcing itself).
     if s.server != before.server
         && before.server.as_deref() == Some(super::site_here::OWN_SERVER)
         && before.sitemanager.on
@@ -281,7 +280,7 @@ pub(crate) fn apply_to(s: &mut Settings, p: &Prepared) -> io::Result<bool> {
     if let Some((action, path, app)) = &c.program {
         // Kept one a line, `action TAB path TAB name`: a line break or tab in either would
         // add a rule of its own after a restart (a program waiting for approval named
-        // itself so; bug run 2026-11-24).
+        // itself so).
         if path.chars().chain(app.chars()).any(char::is_control) {
             return Err(idn_common::err::invalid_input(
                 "program: no control characters in its path or name",
@@ -289,7 +288,6 @@ pub(crate) fn apply_to(s: &mut Settings, p: &Prepared) -> io::Result<bool> {
         }
         // The program's rule however its path is written, as the approval finds it
         // (Windows: any letter case): an old allow kept ahead of a new block still decided
-        // (bug run 2026-12).
         s.programs.retain(|r| !same_path(&r.path, path));
         match action.as_str() {
             "allow" | "block" => s.programs.push(ProgramRule {
@@ -350,7 +348,7 @@ impl NodeCore {
         let from_site = c.from_site;
         // The services this change switches: counted once it is made (a restart's "on
         // again" skipped for any change, of any service or refused, left the restarted one
-        // off for good; bug run 2026-12).
+        // off for good).
         let switched: Vec<String> = [&c.service, &c.service_auto, &c.service_now]
             .into_iter()
             .filter_map(|x| x.as_ref().map(|(id, _)| id.clone()))
@@ -369,7 +367,7 @@ impl NodeCore {
             _ => (before.clone(), None),
         };
         // A change that fails from here: the slot just made for it goes (it stayed listed
-        // as an unjoined site for good; bug run 2026-12-02). Only that one: a slot made at
+        // as an unjoined site for good). Only that one: a slot made at
         // the same moment by the site search or a site here isn't this change's.
         let undo_slots = |e: io::Error| {
             if let Some(slot) = &made_slot {
@@ -381,7 +379,7 @@ impl NodeCore {
         // Leaving the site this machine runs (its server its own Site Manager, §N.11.7) for
         // another or none: that site's membership let go and its Site Manager off. (Judged
         // here: `apply_to` no longer sees the server change, taken out above, so this never
-        // ran; bug run 2026-12-02.)
+        // ran.)
         let leaving_own = base.server != before.server
             && before.server.as_deref() == Some(super::site_here::OWN_SERVER)
             && before.sitemanager.on
@@ -391,8 +389,7 @@ impl NodeCore {
         }
         let s = base;
         // Its folder, and the password in it, before the save: failing after it left a
-        // site running with none, and the panel's retry skipped making it (bug round
-        // 2026-11-09).
+        // site running with none, and the panel's retry skipped making it.
         if s.sitemanager.on || sitemanager_hash.is_some() {
             let dir = self.make_site_manager_dir().map_err(undo_slots)?;
             if let Some(h) = &sitemanager_hash {
@@ -406,7 +403,7 @@ impl NodeCore {
         // The machine's own settings (§N.43.1): a change made here is its own too, and the
         // active site's pushed values for it give way. (One from the site is the site's.)
         // Both as they were kept, to put back if the save below fails (the change said
-        // to have failed took effect at the next site switch; bug run 2026-12).
+        // to have failed took effect at the next site switch).
         let mut own_before = None;
         let mut pushed_before = None;
         if !from_site {
@@ -471,7 +468,7 @@ impl NodeCore {
 
     /// Puts new settings in place, `changing` held: `node.toml` saved, the settings
     /// held swapped; then what the difference from `before` calls for, the same way for
-    /// every change (four copies of this went their own ways, code review 2026-12): a
+    /// every change (four copies of this went their own ways): a
     /// site being asked ends once a site or server is set or the search is off; the
     /// membership restarts when the name, server, active site or passphrase changed (or
     /// the site being asked ended); then the slots
@@ -563,13 +560,13 @@ impl NodeCore {
     /// A service restarted from the site: off, then on, a second later.
     fn restart_service(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let id = id.to_owned();
-        // Only one that runs (a restart switched on a service that was off; a bug run).
+        // Only one that runs (a restart switched on a service that was off).
         match self.settings().services().into_iter().find(|x| x.id == id) {
             None => return Err(format!("no service {id:?}")),
             Some(x) if !x.on => return Err(format!("{id} isn't on: nothing to restart")),
             Some(_) => {}
         }
-        // (From the site: a machine the site locked takes it too; bug run 2026-11-24.)
+        // (From the site: a machine the site locked takes it too.)
         self.set(super::Change {
             service_now: Some((id.clone(), false)),
             from_site: true,
@@ -658,7 +655,7 @@ impl NodeCore {
         }
         if m.children_named("rollback").next().is_some() {
             // Not while one downloads or installs, on either path: it went on and installed
-            // after the rollback (bug run 2026-11-24). Rolled back once it is in.
+            // after the rollback. Rolled back once it is in.
             let _busy = match idn_open_protocol::update::take_busy(&self.dir) {
                 Ok(b) => b,
                 Err(_) => {
@@ -721,7 +718,7 @@ impl NodeCore {
         // then put in, then the routes and latencies together (one save) and the floors.
         // What can still fail after the settings are in is a save of `routes.xml`: the
         // answer then says the settings were applied (it said only "failed" with them in
-        // force and kept; code review 2026-12).
+        // force and kept).
         let parsed = (|| -> io::Result<_> {
             let routes: Vec<RouteChange> = m
                 .children_named("route")
@@ -743,8 +740,7 @@ impl NodeCore {
         let r = parsed.and_then(|(routes, latencies)| {
             // Only from the active site, checked and applied under one hold of `changing`:
             // a message from a site switched away from while it waited was applied to the
-            // new one, and its values kept as the new site's pushed ones (bug run
-            // 2026-12-02).
+            // new one, and its values kept as the new site's pushed ones.
             let _one_at_a_time = self.changing.lock_ok();
             if self.enrollment().is_none_or(|e| !Arc::ptr_eq(&e, from)) {
                 return Err(io::Error::other(
@@ -795,6 +791,63 @@ impl NodeCore {
         reply
     }
 
+    /// The site's settings sent over the link to a Node with no trust connection
+    /// (`idn.node_set`): taken as [`Self::apply_node_set`] takes them, settings only (the
+    /// site's other changes have their own link items). The link is the active site's:
+    /// it connects to the active slot's Site Manager.
+    pub(crate) fn apply_link_node_set(self: &Arc<Self>, m: &Element) -> Element {
+        let reply =
+            || Element::new("idn_node_set_result").with_attr("id", m.attr("id").unwrap_or("0"));
+        let ok = || reply().with_attr("ok", "true");
+        let no = |e: &str| reply().with_attr("ok", "false").with_attr("error", e);
+        if m.name != "idn_node_set" {
+            return no("not an idn_node_set");
+        }
+        if !m.children.is_empty() {
+            return no("over the link, settings only");
+        }
+        if let Err(e) = table::refused(m) {
+            return no(e);
+        }
+        if let Some(v) = m.attr("update_available") {
+            self.take_update_available(v);
+            return ok();
+        }
+        if let Some(v) = m.attr(super::sites::SITE_SETTINGS) {
+            return match serde_json::from_str::<serde_json::Value>(v) {
+                Ok(cfg) if cfg.is_object() => {
+                    if self.take_site_settings(cfg) {
+                        ok()
+                    } else {
+                        no("the Node's modules aren't running here")
+                    }
+                }
+                _ => no("site_settings: a JSON object"),
+            };
+        }
+        if !m.attrs.iter().any(|(k, _)| k != "id") {
+            return ok();
+        }
+        let r = (|| -> io::Result<()> {
+            let _one_at_a_time = self.changing.lock_ok();
+            let c = change_from_message(m);
+            // (On a copy first: a value refused here leaves everything as it was.)
+            let mut trial = self.settings();
+            let p = Prepared::new(c.clone(), &trial)?;
+            apply_to(&mut trial, &p)?;
+            self.set_held(c)?;
+            self.keep_pushed(m);
+            Ok(())
+        })();
+        match r {
+            Ok(()) => {
+                self.log("settings changed by the Site Manager over the link");
+                ok()
+            }
+            Err(e) => no(&e.to_string()),
+        }
+    }
+
     pub(super) fn req_set(&self, rq: &Req<'_>) -> Element {
         let (cid, m) = (rq.cid, rq.m);
         // Who may use the Node (§N.8.1) is changed from the panel, or by root or an
@@ -804,8 +857,8 @@ impl NodeCore {
         // (While programs need approval, also the LAN password, the site and its
         // passphrase: with the LAN password set, a pending program logged in to the
         // LAN panel and turned approval off.)
-        // (And the site's Site Manager: its password is the site administrator's;
-        // a bug review.) The settings' table says which (its gates).
+        // (And the site's Site Manager: its password is the site administrator's.)
+        // The settings' table says which (its gates).
         let approvals = table::needs_admin(m, || self.settings().approve_programs);
         if approvals && !self.clients.lock_ok().get(&cid).is_some_and(|c| c.admin) {
             return rq.error(
@@ -941,7 +994,7 @@ impl NodeCore {
 
 /// `changes` tried in turn on a copy of `now` (one refused: its error), each as it is to
 /// be made then: a new LAN password or PIN given in clear as the hash just made, not
-/// hashed with Argon2 again when it is made (bug run 2026-12).
+/// hashed with Argon2 again when it is made.
 fn tried(now: Settings, changes: Vec<Change>) -> io::Result<Vec<Change>> {
     let mut trial = now;
     let mut out = Vec::with_capacity(changes.len());
@@ -985,7 +1038,7 @@ mod lan_password_tests {
     }
 
     /// A document's new LAN password and PIN, tried first, are made with the hashes the
-    /// try made (each was hashed twice; bug run 2026-12); one too short still refused.
+    /// try made (each was hashed twice); one too short still refused.
     #[test]
     fn a_documents_password_is_hashed_once() {
         let now = Settings::defaults();

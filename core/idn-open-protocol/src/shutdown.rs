@@ -188,7 +188,7 @@ pub fn install() -> Vec<i32> {
                     }
                     // A second Ctrl+C or SIGTERM now ends the process at once, whatever
                     // the hooks are doing (only those handled here: the application's own
-                    // handler of the other stays; bug run 2026-12).
+                    // handler of the other stays).
                     default_if_ours(&[libc::SIGINT, libc::SIGTERM]);
                     // The hooks get at most HOOK_TIME; one that stalls or panics doesn't
                     // keep the process alive.

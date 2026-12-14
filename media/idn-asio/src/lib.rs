@@ -45,7 +45,7 @@ pub mod linux;
 mod object;
 
 /// The rates offered: IDN's own (88.2 kHz, which nothing else in IDN runs at, is not:
-/// a program that chose it got a rate the desk can't give; code review).
+/// a program that chose it got a rate the desk can't give).
 pub const RATES: [u32; 3] = idn_open_protocol::node::rate::RATES;
 /// Buffer sizes: smallest, largest, preferred (frames; powers of two between).
 pub const BUFFER: (u32, u32, u32) = (32, 2048, 256);
@@ -153,7 +153,7 @@ struct DeskClock {
 impl DeskClock {
     /// A change of (frames, at, rate), as one: the count odd while it is written (one
     /// writer: the `tx` lock is held). Read as three atomics, a new time could come with
-    /// the old count: the clock off by a block now and then (bug run 2026-11-25).
+    /// the old count: the clock off by a block now and then.
     fn write(&self, f: impl FnOnce()) {
         self.seq.fetch_add(1, Ordering::Relaxed);
         // (A fence: the odd count seen before any of the new values, on every CPU.)
@@ -214,7 +214,7 @@ impl DeskClock {
 /// Samples since start and the time they were reached (ns since `epoch`), as one: the
 /// count odd while they are written (one writer, the clock's thread), as the desk
 /// clock's. Read as two atomics between the writes, a host could get the new count with
-/// the old time, a buffer off (code review).
+/// the old time, a buffer off.
 #[derive(Default)]
 struct Position {
     seq: AtomicU64,
@@ -273,7 +273,7 @@ struct Buffers {
 thread_local! {
     /// The clock this thread is (its number, 0: none): the program's callback runs on it.
     /// Per clock, not just "a clock": a program holding two IDN drivers may stop one from
-    /// the other's callback (bug run 2026-11-25).
+    /// the other's callback.
     static ON_CLOCK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -337,17 +337,16 @@ pub struct Driver {
     /// The last clock's number (its thread's `ON_CLOCK`), kept until its sender is joined.
     clock_id: AtomicU64,
     /// The lanes' largest latency target now (ms; 0: none yet), kept by the router so a
-    /// host asking from its time-critical callback reads it without a lock (bug run
-    /// 2026-11-25).
+    /// host asking from its time-critical callback reads it without a lock.
     target_ms: Arc<AtomicU32>,
     /// Start, stop, buffers made or let go, the rate: one at a time (registered "Both",
-    /// a program may call them from several threads at once; bug run 2026-11-25). Never
+    /// a program may call them from several threads at once). Never
     /// taken on the clock's own thread.
     control: Mutex<()>,
     epoch: Instant,
     /// The system's time at `epoch` (Windows: `timeGetTime`; Linux: the monotonic clock;
     /// in ns), so the positions' times are on the clock hosts compare them with: they were
-    /// from the driver's start (deep bug run 2026-11-09).
+    /// from the driver's start.
     base_ns: u64,
 }
 
@@ -553,7 +552,7 @@ impl Driver {
         // Made again while running (a host after a reset request, without stopping): the
         // clock first, or it keeps writing the old buffers the host no longer has, sized
         // for the old frame count. Also when refused below: the host's callbacks are gone,
-        // and a clock left running sent its last buffers on and on (bug run 2026-11-25).
+        // and a clock left running sent its last buffers on and on.
         self.stop_locked();
         if !(BUFFER.0..=BUFFER.1).contains(&frames) {
             return Err(format!("buffer of {frames}: {} to {}", BUFFER.0, BUFFER.1));
@@ -591,8 +590,7 @@ impl Driver {
     pub fn latencies(&self) -> (u32, u32) {
         let frames = self.frames.load(Ordering::Relaxed);
         // The lanes' target as they run (a desk on this machine, a latency the site set,
-        // adapting), not the configured one: hosts line recordings up by it (deep bug run
-        // 2026-11-09).
+        // adapting), not the configured one: hosts line recordings up by it.
         // (Atomics only: a host may ask from its time-critical callback.)
         let ms = self.target_ms.load(Ordering::Relaxed);
         let ms = if ms > 0 { ms } else { self.config.latency_ms };
@@ -653,7 +651,7 @@ impl Driver {
         // blocks rather than the machine its memory (12 MB/s grew).
         // (The clock thread fills buffers handed to it by the sender, which makes them: it
         // allocated one per channel each buffer, ~1500 a second at 32 frames, on the
-        // raised-priority thread; bug run 2026-11-25.)
+        // raised-priority thread.)
         let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, Vec<Vec<f32>>, i64)>(64);
         let (spare_tx, spare_rx) = std::sync::mpsc::sync_channel::<Vec<Vec<f32>>>(64);
         // Blocks made now, for the clock to fill (it never allocates): about 100 ms of
@@ -907,7 +905,7 @@ impl Driver {
         }
         // Not from the clock's own thread, even when the clock was already taken (a second
         // stop from the callback): the sender ends only when the clock's thread does, so
-        // joining it there waited for ever (deep bug run 2026-11-09).
+        // joining it there waited for ever.
         if self.on_my_clock() {
             return;
         }
@@ -1038,7 +1036,7 @@ pub unsafe extern "C" fn idn_asio_free(p: *mut c_void) {
         // SAFETY: `p` came from `Box::into_raw` in `idn_asio_new`; freed once, last.
         let d = unsafe { Box::from_raw(p as *mut Driver) };
         // The last release from inside the program's callback: the network let go on a
-        // thread of its own, not on the time-critical one (bug run 2026-11-25).
+        // thread of its own, not on the time-critical one.
         if on_a_clock() {
             let d = SendDriver { _d: d };
             let _ = std::thread::Builder::new()
@@ -1166,7 +1164,7 @@ pub unsafe extern "C" fn idn_asio_buffer(
     // SAFETY: as above.
     let drv = unsafe { dr(p) };
     // A channel or half that doesn't exist: none (two entries sharing channel 0's
-    // buffers, bug run 2026-11-25).
+    // buffers).
     if ch < 0 || !(0..=1).contains(&half) {
         return std::ptr::null_mut();
     }
@@ -1256,8 +1254,7 @@ fn to_send(
 const TIME_GET_TIME_WRAP_NS: u64 = (1 << 32) * 1_000_000;
 
 /// The system time (as [`system_time_ns`]) `elapsed` after `base_ns`: on Windows wrapped as
-/// `timeGetTime` wraps, so it stays the clock hosts compare it with past the wrap (bug run
-/// 2026-12).
+/// `timeGetTime` wraps, so it stays the clock hosts compare it with past the wrap.
 fn system_time_after(base_ns: u64, elapsed: std::time::Duration) -> u64 {
     let ns = base_ns + elapsed.as_nanos() as u64;
     if cfg!(windows) {
@@ -1328,7 +1325,7 @@ mod position_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A position read while the clock writes it is always one write's count and time
-    /// (code review: the new count with the old time).
+    /// (the new count with the old time).
     #[test]
     fn a_position_is_read_whole() {
         let p = Arc::new(Position::default());

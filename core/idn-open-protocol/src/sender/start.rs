@@ -191,7 +191,7 @@ impl Sender {
                     {
                         // Ended sessions' slots go here too: only sending a frame took
                         // them out, so a router or a paused output kept every one a
-                        // reconnecting display ever made (a bug review).
+                        // reconnecting display ever made.
                         let mut held = clients.lock_ok();
                         held.retain(|c| !c.tx.is_closed());
                         held.push(ClientSlot {

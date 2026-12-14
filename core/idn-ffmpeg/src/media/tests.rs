@@ -578,7 +578,7 @@ fn an_interlaced_file_deinterlaced_and_a_cancel() {
 
 /// A file whose trailer fails (here `+faststart`'s second pass can't read the part back)
 /// is a failed conversion: an error, no file put in place, no part left. Its errors were
-/// thrown away and the broken MP4 renamed into place (bug run 2026-12).
+/// thrown away and the broken MP4 renamed into place.
 #[cfg(unix)]
 #[test]
 fn a_file_that_cant_be_finished_is_a_failed_conversion() {

@@ -13,7 +13,7 @@ use std::sync::Mutex;
 #[derive(Default)]
 struct Kept {
     /// The latency the device was started with (the Node's setting): a saved latency is
-    /// taken only while that setting is the one it was saved under (a bug run: a new
+    /// taken only while that setting is the one it was saved under (a new
     /// setting was overwritten by the saved one at every start).
     started_latency_ns: Option<u32>,
     /// Saved channels past the ones it has now (fewer channels set): kept for when they
@@ -108,7 +108,7 @@ pub fn origin(d: &Device) -> idn_open_protocol::node::routing::AudioOrigin {
 /// Saved state onto `d` (what fits: more channels saved than it has are left out).
 /// Subscriptions come back unresolved (§7.1).
 pub fn apply(d: &mut Device, v: &Value) {
-    // Sixteen hex digits (a bug run: 16 bytes with a multi-byte character were cut
+    // Sixteen hex digits (16 bytes with a multi-byte character were cut
     // inside it, a panic at every start).
     if let Some(id) = v["device_id"]
         .as_str()
@@ -196,9 +196,9 @@ pub fn apply(d: &mut Device, v: &Value) {
             .filter(|&c| usize::from(c) <= d.tx.len())
             .collect();
         // A group, a port, at most 8 channels (a corrupt file's port 0 made every packet
-        // fail, a bug run).
+        // fail).
         // (And a group a controller may ask for: an edited file's 224.0.0.x or port 5353
-        // flooded the network or its mDNS; a bug review.)
+        // flooded the network or its mDNS.)
         if chans.is_empty()
             || chans.len() > 8
             || p == 0
@@ -217,7 +217,7 @@ pub fn apply(d: &mut Device, v: &Value) {
 
 pub fn load(file: &Path, d: &mut Device) {
     // One that can't be read (bad JSON, or a read error) is said and set aside under a
-    // name of its own before a new one is saved over it (a bug run: replaced silently;
+    // name of its own before a new one is saved over it (replaced silently;
     // later a read error replaced it, and a second bad start overwrote the first's copy).
     match idn_common::fsutil::load_saved(file, |b| serde_json::from_slice::<Value>(b).ok()) {
         Ok(Some(v)) => apply(d, &v),
@@ -262,7 +262,7 @@ pub fn follow_rename(dir: &Path, name: &str, ports: Option<u16>) -> Option<Strin
     moved
 }
 
-/// What was loaded or imported, made to keep the device's own rules (a bug run):
+/// What was loaded or imported, made to keep the device's own rules:
 /// an output name that another output has (any case), or another's default or factory
 /// name, back to its default; a subscription to a name no request could make dropped.
 /// How many were changed.
@@ -308,7 +308,7 @@ mod tests {
     use super::*;
     use idn_aoip_device::device::Identity;
 
-    /// Renamed in the Node: its folder moved to the new name (a bug run); a name with a
+    /// Renamed in the Node: its folder moved to the new name; a name with a
     /// state of its own keeps it; another port block is another device.
     #[test]
     fn a_renamed_device_keeps_its_state() {

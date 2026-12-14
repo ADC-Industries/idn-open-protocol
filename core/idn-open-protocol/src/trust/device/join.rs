@@ -28,7 +28,6 @@ impl Enrollment {
 
     /// As [`Enrollment::start_with_site_key`], with [`Enrollment::confirm_codes`] on from
     /// the start: set after, the join's thread could take a quick approval before it was
-    /// (a bug round).
     pub fn start_confirming(
         cfg: EnrollmentConfig,
         site: Option<Arc<SiteKey>>,
@@ -125,7 +124,7 @@ impl Enrollment {
     /// its files gets newer ones from the link. A newer one counts as one from the trust
     /// connection does: live sessions with peers it revokes are closed, and this device's
     /// own serial in it ends the membership ([`TrustState::Revoked`]); it was only kept
-    /// for later handshakes (bug run 2026-12).
+    /// for later handshakes.
     pub fn reload_crl(&self) {
         let Some(c) = self.creds() else { return };
         if let Ok(der) = std::fs::read(self.path("crl.der"))
@@ -184,7 +183,7 @@ impl Enrollment {
     /// approval with the code gone). Not once a code challenge was answered: the code was
     /// tried then, and an authority that ended each join there had it tried against four
     /// new guesses every few seconds, without end, a right guess joining the device to its
-    /// site with nobody asked (bug run 2026-12). The person types the code again.
+    /// site with nobody asked. The person types the code again.
     fn join_once(&self, server: SocketAddr) -> io::Result<JoinOutcome> {
         self.code_tried.store(false, Ordering::Relaxed);
         let r = self.join(server);
@@ -306,7 +305,7 @@ fn run(weak: std::sync::Weak<Enrollment>, server: SocketAddr) {
                 }
                 Ok(JoinOutcome::CodeLimited(secs)) => {
                     // (The authority's number, not yet trusted: one past what a clock
-                    // can add stopped this thread for good; bug run 2026-12.)
+                    // can add stopped this thread for good.)
                     let secs = secs.clamp(1, CODE_LIMITED_MOST.as_secs());
                     e.set(TrustState::Error(format!(
                         "too many wrong join codes from this computer: wait {} minutes",

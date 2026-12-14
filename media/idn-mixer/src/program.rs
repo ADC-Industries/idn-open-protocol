@@ -89,7 +89,7 @@ const SESSION: Duration = Duration::from_secs(12 * 3600);
 
 /// Where snapshots and the network API's certificate are kept. A desk in a network audio
 /// device's channels (the Node's network desk) keeps its own, beside the session desk's
-/// (a bug run: run under one account, each saved over the other's desk).
+/// (run under one account, each saved over the other's desk).
 fn state_dir(network: bool) -> std::path::PathBuf {
     let root = idn_common::paths::program_dir("mixer");
     if network { root.join("network") } else { root }
@@ -181,7 +181,7 @@ fn parse_args() -> Option<Args> {
                     (d != "default").then_some(d);
             }
             // (A bad count printed the usage as every number does: it was taken as all the
-            // card's channels without a word; bug run 2026-12.)
+            // card's channels without a word.)
             "--card-in-channels" => {
                 cfg.card_in.get_or_insert_with(Default::default).channels =
                     Some(it.value::<u16>(&arg))
@@ -255,7 +255,7 @@ fn parse_args() -> Option<Args> {
             }
             "--lan-password-env" => {
                 let var = it.value::<String>(&arg);
-                // Said when it isn't there (bug run 2026-12: the desk started without a
+                // Said when it isn't there (the desk started without a
                 // password, the network port closed, and nothing said why). Its value is
                 // never printed.
                 a.lan_password = match std::env::var(&var) {
@@ -403,7 +403,7 @@ fn complete_config(a: &mut Args) {
 }
 
 /// The control surface, kept for as long as the program runs, opened again while it is
-/// missing or gone (a bug run: a surface not plugged in at the start, or unplugged and
+/// missing or gone (a surface not plugged in at the start, or unplugged and
 /// back, stayed dead until the desk started again).
 fn keep_surface(console: Arc<Console>, name: String) {
     let _ = std::thread::Builder::new()
@@ -472,7 +472,7 @@ fn network_front(console: &Console, lan_password: Option<String>, no_lan: bool) 
     let local_tokens = console.token_check();
     let tokens = local_tokens.clone().filter(|_| !no_lan);
     // A password under the minimum is refused, but the program runs on (a service that
-    // stopped would be restarted again and again; bug run 2026-12-02): the network then
+    // stopped would be restarted again and again): the network then
     // takes only site tokens.
     let password = lan_password
         .filter(|p| !p.is_empty() && !no_lan)
@@ -617,7 +617,7 @@ impl Api {
 
     /// A request on this machine: everything allowed, audited as `local`; a token, if it
     /// carries one, is checked and the request runs as its holder, with its scope (as the
-    /// display's; consistency round 2026-12-02).
+    /// display's).
     fn handle(&self, r: Request) -> Response {
         let who = match self.tokens.as_ref().and_then(|t| t.who(&r)) {
             Some(Ok(w)) => w,

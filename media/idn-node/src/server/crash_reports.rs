@@ -28,7 +28,7 @@ impl NodeCore {
             self.crash_kept.store(true, Ordering::Relaxed);
         }
         // At most the newest 200, by when they were written (by name, the alphabetically
-        // first programs' went first, a new report deleted at once; bug run 2026-11-25).
+        // first programs' went first, a new report deleted at once).
         let mut all: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)?
             .flatten()
             .map(|e| {
@@ -138,8 +138,7 @@ impl NodeCore {
     pub(super) fn log_snapshot(&self) -> Vec<Element> {
         let own = idn_open_protocol::diag::current();
         // Checked again now, as they are (the file or its folder made a link to the
-        // Node's key since it was named: read with the Node's rights, deep bug run
-        // 2026-11-09).
+        // Node's key since it was named: read with the Node's rights).
         let programs: Vec<(String, PathBuf)> = self
             .log_files()
             .into_iter()
@@ -196,7 +195,7 @@ impl NodeCore {
 
 /// The order a log snapshot reads the logs in, each taking from what is left of its
 /// budget: the Node's own first (it was read last, and three large program logs left it
-/// nothing; bug run 2026-12), then the programs', the last to name its log first.
+/// nothing), then the programs', the last to name its log first.
 fn snapshot_order(
     own: Option<(String, PathBuf)>,
     programs: Vec<(String, PathBuf)>,

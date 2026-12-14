@@ -60,7 +60,7 @@ impl Switcher {
                 return Ok(());
             }
             // The new card opens before the old one is swapped out: one that won't open
-            // leaves the old one playing and the state naming it (bug run 2026-12).
+            // leaves the old one playing and the state naming it.
             let new = match device {
                 Some(d) => {
                     // The frame clock gives it a frame's sound at a time: a frame and 20 ms
@@ -194,7 +194,7 @@ impl Switcher {
                             // open (unplugged, busy) leaves the working one playing and
                             // the state naming it. Another pair of the same card stops it
                             // first (a device may open only once) and is opened again if
-                            // the new pair fails (bug run 2026-12).
+                            // the new pair fails.
                             let same = card.as_ref().is_some_and(|c| c.device == *device);
                             let before = card
                                 .take_if(|_| same)

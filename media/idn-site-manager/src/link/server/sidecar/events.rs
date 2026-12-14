@@ -161,7 +161,7 @@ impl SiteManager {
 
     /// The application refuses inbox item `seq`: it becomes a dead letter (idn-site-manager.md §SM.6.5, the
     /// item kept with it), leaves the inbox in the same write (a stop between the two no
-    /// longer leaves both: code review 2026-12), and the journal says so. Returns the
+    /// longer leaves both), and the journal says so. Returns the
     /// dead letter's number.
     pub fn reject_item(
         &self,
@@ -251,7 +251,7 @@ impl SiteManager {
         let m = self.machine(fp);
         // Its name by the machine list's one rule (`crate::machines::name_now`): its Node's
         // as it reports on the LAN, else its record's, else as enrolled; every event about
-        // a machine names it so (lab round 2026-12: a renamed machine's events mixed its names).
+        // a machine names it so (a lab round: a renamed machine's events mixed its names).
         let name = if fp.is_empty() {
             None
         } else {

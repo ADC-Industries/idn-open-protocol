@@ -64,7 +64,7 @@ pub fn run_with(opts: &Options, progress: impl FnMut(Progress<'_>)) -> Report {
     // enrolled site lists its sources there, not on mDNS. The Node also has the clock.
     if opts.use_node {
         // Probed, not connected: dropping it at the end must not take the LAN-certificate
-        // membership from a program the doctor runs in (bug run 2026-11-28).
+        // membership from a program the doctor runs in.
         let node = match &opts.node {
             Some(n) => Ok(n.clone()),
             None => idn_open_protocol::node::Node::probe(&opts.app_name).map(Arc::new),
@@ -697,7 +697,7 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
             match self.find_sources() {
                 Ok(v) => v.into_iter().map(|s| s.name).collect(),
                 // Said, not taken for "none found": the discovery group (which says it
-                // too) may not run (bug run 2026-12).
+                // too) may not run.
                 Err(e) => {
                     let sv = self.server.clone().unwrap_or_default();
                     self.add(
@@ -1082,7 +1082,7 @@ fn firewall() -> Option<FirewallFact> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
-        // Group Policy's setting overrides the machine's own (bug run 2026-11-28: only the
+        // Group Policy's setting overrides the machine's own (only the
         // local one was read).
         const POLICY: &str = r"SOFTWARE\Policies\Microsoft\WindowsFirewall";
         const LOCAL: &str =

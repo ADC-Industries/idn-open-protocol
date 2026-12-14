@@ -194,7 +194,7 @@ pub(in crate::server) fn make_own_settings(dir: &Path, s: &Settings) -> io::Resu
     own.site = None;
     own.saved_ports = None;
     // A site's lock is that site's, not the machine's own: kept in own.toml it locked
-    // every later site (§N.43.3; bug run 2026-12-02).
+    // every later site (§N.43.3).
     own.site_lock = false;
     own.panel_site_only = false;
     own.save(&dir.join(OWN))

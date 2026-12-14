@@ -42,7 +42,7 @@ pub const SECRET: &[&str] = &[
     "pin",
     "lan_password",
     "sitemanager_password",
-    // (A join code typed in the Node's panel, live for 10 minutes; a bug run.)
+    // (A join code typed in the Node's panel, live for 10 minutes.)
     "code",
     "data",
     "token",
@@ -50,7 +50,7 @@ pub const SECRET: &[&str] = &[
 
 /// Whether body field `k` is a secret: one of [`SECRET`], or named as one (`panel_pin`,
 /// `pairing_code`, `site_password`, `api_token`: the Node panel's simple-mode PIN was
-/// written in clear; a bug review).
+/// written in clear).
 fn secret(k: &str) -> bool {
     SECRET.contains(&k)
         || ["_pin", "password", "passphrase", "_code", "token", "secret"]
@@ -97,7 +97,7 @@ fn redact_at(v: &Value, depth: usize) -> Value {
         ),
         // An address keeps only its scheme and host: a stream key is in its path
         // (`rtmp://…/live2/KEY`), a camera's password in `user:pass@` or the query (the
-        // switcher's audit kept them, readable with a read token; bug run 2026-11-25).
+        // switcher's audit kept them, readable with a read token).
         Value::String(s) if s.contains("://") => Value::String(url_host_only(s)),
         Value::String(s) if s.chars().count() > 200 => {
             Value::String(s.chars().take(200).chain(['…']).collect())
@@ -440,12 +440,10 @@ static FILES: Mutex<()> = Mutex::new(());
 /// Appends `lines` to the audit file `path` (an error logged), trimmed when it has grown
 /// past its size. One at a time with every other append and trim in the program: a line
 /// appended during a trim was lost with the file it replaces (the Site Manager keeps the
-/// lines its store didn't take in the audit's file from a thread of its own; bug run
-/// 2026-12).
+/// lines its store didn't take in the audit's file from a thread of its own).
 pub fn append(path: &Path, lines: &[Value]) {
     let _one = FILES.lock_ok();
-    // (Its length from the file just written, not looked up by its path again; bug run
-    // 2026-12.)
+    // (Its length from the file just written, not looked up by its path again.)
     let r = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -576,7 +574,7 @@ mod tests {
         assert_eq!(l.len(), 2);
         assert_eq!(l[0]["ok"], false);
         assert_eq!(l[1]["detail"]["lan_password"], "…");
-        // Named as secrets: the panel's PIN, an admin code (a bug review).
+        // Named as secrets: the panel's PIN, an admin code.
         assert_eq!(l[1]["detail"]["machine"]["panel_pin"], "…");
         assert_eq!(l[1]["detail"]["admin_code"], "…");
         assert_eq!(l[1]["detail"]["code"], "…");

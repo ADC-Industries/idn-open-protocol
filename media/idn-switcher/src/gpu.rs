@@ -256,7 +256,7 @@ pub struct Gpu {
     /// program goes out from the 16-bit picture, and the multiview is idle). Its frame
     /// comes out with its sizes and no samples, as with `gpu_only`. A frame whose 16-bit
     /// pass doesn't run (too large for it) is read as `gpu_only` says: the CPU makes it
-    /// HDR from those samples (code review: each 2160p frame was read back and dropped).
+    /// HDR from those samples (each 2160p frame was read back and dropped).
     pub hdr_skips_8bit: bool,
     /// Only receivers reading this machine's shared memory want the program's samples
     /// (set by the switcher each frame): its frames come out with their sizes and no
@@ -671,7 +671,7 @@ impl Gpu {
             // work (an earlier submission on the queue).
             let hand = self.hand_in();
             let (coef_buf, jobs) = self.coefs.upload(&hand).map_err(|e| {
-                // Too large for its buffers: that frame alone (a bug run).
+                // Too large for its buffers: that frame alone.
                 if e.kind() == std::io::ErrorKind::FileTooLarge {
                     format!("{}{e}", crate::TOO_LARGE)
                 } else {

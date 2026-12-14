@@ -51,7 +51,7 @@ impl Frame {
 
 /// An AUDIO packet made ready for the buffer before its lock is taken: its Opus frames
 /// moved out of the packet, so nothing is copied while the buffer is held (the audio
-/// thread takes the same lock for every frame it plays; code review).
+/// thread takes the same lock for every frame it plays).
 #[derive(Debug, Clone)]
 pub(crate) struct Part {
     pub seq: u32,
@@ -152,7 +152,7 @@ pub(crate) struct Jitter {
 impl Jitter {
     /// `start_ms` to start with (and the target), adapting within `min_ms`..`max_ms`;
     /// `max_ms` at most what it keeps (`MAX_SLOTS` frames): a target past that would
-    /// never start (bug run 2026-12).
+    /// never start.
     pub fn new(frame_ms: f32, start_ms: f32, min_ms: f32, max_ms: f32) -> Jitter {
         let max_ms = max_ms.min(MAX_SLOTS as f32 * frame_ms).max(frame_ms * 2.0);
         let min_ms = min_ms.clamp(frame_ms, max_ms);
@@ -523,8 +523,7 @@ mod tests {
         assert_eq!(j.counters.skips, 77);
     }
 
-    /// A target past what the buffer keeps (5 s) is held to it: playing starts (bug run
-    /// 2026-12).
+    /// A target past what the buffer keeps (5 s) is held to it: playing starts.
     #[test]
     fn a_target_past_what_it_keeps_still_starts() {
         let mut j = Jitter::new(5.0, 6000.0, 10.0, 8000.0);

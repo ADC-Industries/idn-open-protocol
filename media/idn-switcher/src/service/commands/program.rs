@@ -53,8 +53,7 @@ impl Service {
         let v = c.v;
         let n = v["n"].as_u64().ok_or("n: 1 to 8")? as usize;
         // By id or label, as the other commands take an input (a cue's label comes as the
-        // `id`); one that names no input is an error, not an emptied slot (bug run
-        // 2026-12).
+        // `id`); one that names no input is an error, not an emptied slot.
         let input = match &v["input"] {
             Value::Null if v["id"].is_null() => None,
             Value::Number(_) => Some(c.id("input")?),
@@ -84,7 +83,7 @@ impl Service {
         let (sw, v) = (c.sw, c.v);
         // The visible captions with them (one CC button): a global layer
         // shown or hidden in every scene as the closed captions go on or off. Checked
-        // first: a bad one changes nothing (bug run 2026-12).
+        // first: a bad one changes nothing.
         let layer = match (v["on"].as_bool(), v["layer"].as_u64()) {
             (Some(on), Some(g)) => {
                 let g = u32::try_from(g).map_err(|_| "layer: a global layer's id")?;

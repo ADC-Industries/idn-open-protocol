@@ -220,8 +220,8 @@ pub(crate) struct Outbox {
     talks: VecDeque<(TalkId, String)>,
     next_talk: TalkId,
     /// Talk waiting kept at most, ms (`hold_mic_s`): a time, whatever the length of the
-    /// packets held (a frame length changed with packets of the old one waiting; bug run
-    /// 2026-12); packets waiting and unconfirmed, and the time of those waiting, ms.
+    /// packets held (a frame length changed with packets of the old one waiting);
+    /// packets waiting and unconfirmed, and the time of those waiting, ms.
     max_ms: u64,
     /// A packet's length (ms), and the limits in packets of that length.
     frame_ms: u32,
@@ -1089,8 +1089,7 @@ mod tests {
     }
 
     /// The hold is a time across a change of frame length: 10 ms packets held, then a
-    /// 20 ms talk; none of the held goes, and the hold fills to the same time (bug run
-    /// 2026-12).
+    /// 20 ms talk; none of the held goes, and the hold fills to the same time.
     #[test]
     fn a_frame_length_change_keeps_the_held_time() {
         let mut o = Outbox::new(1, 10);

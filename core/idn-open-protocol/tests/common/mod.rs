@@ -29,7 +29,7 @@ pub fn udp_relay(target: SocketAddr) -> (SocketAddr, Arc<AtomicBool>) {
         let mut client: Option<SocketAddr> = None;
         let mut buf = vec![0u8; 65536];
         // Until the test drops its flag (each relay's thread ran for the life of the
-        // process; bug run 2026-12).
+        // process).
         while Arc::strong_count(&c) > 1 {
             while let Ok((n, from)) = front.recv_from(&mut buf) {
                 client = Some(from);

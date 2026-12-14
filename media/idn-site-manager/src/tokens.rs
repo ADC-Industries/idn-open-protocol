@@ -26,7 +26,7 @@ pub(crate) fn key_expires(k: &Value) -> u64 {
 
 /// Whether a listed key's tokens may still be taken at `now`: until its end and the clock
 /// skew a token is taken with past it (`token::verify`). A revoked key's "not before" kept
-/// only to its end let it work again for that minute (bug run 2026-12).
+/// only to its end let it work again for that minute.
 fn key_holds(k: &Value, now: u64) -> bool {
     key_expires(k).saturating_add(token::SKEW) > now
 }
@@ -236,7 +236,7 @@ impl KeyUse {
 
 /// `user`'s tokens issued until now withdrawn on `authority` (whose folder is `dir`):
 /// their "not before" set to a second on (a token issued in this same second stopped
-/// too, as a revoked key's; bug run 2026-11-24), a site option every machine gets. `Err`:
+/// too, as a revoked key's), a site option every machine gets. `Err`:
 /// not written, the tokens still good.
 pub(crate) fn withdraw_on(
     authority: &idn_authority::Authority,
@@ -305,7 +305,7 @@ fn withdraw_before(
 /// The named API keys in the folder `dir`: `[{id, name, aud, scope, created, by,
 /// revoked}]`; none when there is no file yet, an error when it can't be read (left in
 /// place: its revoked keys must stay revoked, so nothing is written over it and no "not
-/// before" of a revoked key is dropped meanwhile; a bug review).
+/// before" of a revoked key is dropped meanwhile).
 const API_KEYS_FILE: &str = "api_keys.json";
 
 fn api_keys_in(dir: &std::path::Path) -> Result<Vec<Value>, String> {
@@ -341,7 +341,7 @@ fn key_stopped(authority: &idn_authority::Authority, id: &str) -> bool {
 /// `authority`: one whose "not before" is missing gets it now. The two are written one
 /// after the other and kept in two places (the list a file, the option in the store), so
 /// a backup taken between the two writes, or a store put back from before the revoke,
-/// holds a key listed as revoked that still works (bug run 2026-12). Done at each
+/// holds a key listed as revoked that still works. Done at each
 /// start. Returns how many were stopped.
 pub(crate) fn mend_revoked_keys(
     authority: &idn_authority::Authority,
@@ -373,7 +373,7 @@ pub const KEEP_API_KEYS: &str = "keep-api-keys";
 /// After a restore into the stopped Site Manager's folder `dir`: every named API key the
 /// backup lists as working is listed as revoked (the next start stops each,
 /// [`mend_revoked_keys`]). A backup knows nothing of the keys revoked after it was made,
-/// and those came back working, a leaked administrator key among them (bug run 2026-12);
+/// and those came back working, a leaked administrator key among them;
 /// which those were can't be told from the backup, so all go unless the person restoring
 /// keeps them ([`KEEP_API_KEYS`]). Paired devices and users aren't keys: nothing is paired
 /// again. Returns how many were switched off.
@@ -549,7 +549,7 @@ pub const MAX_ISSUED: u64 = 10_000;
 
 /// The most login tokens of one user the record keeps (`IDN_TOKENS_PER_USER`, default):
 /// past it, that user's own that end soonest go from the record, so one user issuing
-/// many can't push other people's out of it (bug run 2026-12b B6).
+/// many can't push other people's out of it.
 pub const PER_USER: u64 = 200;
 
 /// `IDN_TOKENS_PER_USER`'s range: at least a few pages' engines for one person, at most
@@ -1447,7 +1447,7 @@ impl State {
         let _one = self.keys_lock.lock_ok();
         let mut list = self.api_keys_checked()?;
         // (One listed as revoked that isn't stopped can be revoked again: it answered
-        // "no API key" while the key went on working; bug run 2026-12.)
+        // "no API key" while the key went on working.)
         let i = list
             .iter()
             .position(|k| {
@@ -1621,8 +1621,8 @@ mod tests {
 
     /// One user issuing many can't push other people's tokens out of the record: past
     /// their share, or with the record full, their own that end soonest go; only a user
-    /// with none other there pushes out the soonest ending of anyone's (bug run 2026-12b
-    /// B6). The share as a setting: its range.
+    /// with none other there pushes out the soonest ending of anyone's.
+    /// The share as a setting: its range.
     #[test]
     fn one_user_cannot_push_others_out_of_the_record() {
         let dir = idn_common::testing::TempDir::new("sm-issued-per-user");
@@ -1866,7 +1866,7 @@ mod tests {
     }
 
     /// A revoked key's "not before" is kept while its tokens are still taken: to its end
-    /// and the clock skew past it, not only to its end (bug run 2026-12).
+    /// and the clock skew past it, not only to its end.
     #[test]
     fn a_revoked_keys_stop_outlasts_its_end_by_the_skew() {
         let dir = idn_common::testing::TempDir::new("sm-key-skew");

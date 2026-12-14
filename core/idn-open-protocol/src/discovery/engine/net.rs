@@ -96,7 +96,7 @@ pub fn socket(iface: Ipv4Addr, own_groups_only: bool) -> io::Result<UdpSocket> {
     s.set_reuse_address(true)?;
     #[cfg(unix)]
     s.set_reuse_port(true)?;
-    // Only the groups joined on this socket, on its interfaces (a bug run: on Linux
+    // Only the groups joined on this socket, on its interfaces (on Linux
     // every interface's mDNS came in where any program had joined it, and devices'
     // addresses flipped between networks).
     #[cfg(target_os = "linux")]

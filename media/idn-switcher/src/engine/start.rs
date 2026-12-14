@@ -222,7 +222,7 @@ impl Switcher {
         }
         // A thread that can't start after the clock: the clock and the others started are
         // stopped (else the clock ran on for the life of the process, its output on the
-        // network; bug run 2026-12).
+        // network).
         let mut started = StopOnDrop(Some(shared.clone()));
         let clock = {
             let shared = shared.clone();
@@ -386,7 +386,7 @@ fn start_routing(
                 // its other sources; a stream delay is held on top of that (the site's
                 // latency, too, plus the delay). (Held at the switcher's buffer plus the
                 // delay, 80 ms of delay added 51–60: the lane had adapted to more than
-                // the buffer; lab round 2026-12.)
+                // the buffer; a lab round.)
                 let d = delay.load(Ordering::Relaxed);
                 let lane = l.entry(b.tx.to_owned()).or_insert_with(|| {
                     mixer.lane(&LaneConfig {

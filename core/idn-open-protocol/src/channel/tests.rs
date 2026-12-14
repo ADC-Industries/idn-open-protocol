@@ -53,7 +53,7 @@ fn the_cap_holds_and_trouble_slows_the_right_transfers() {
     });
     let took = t.elapsed().as_secs_f64();
     // (Above only by a stall: the bucket makes up for late wake-ups, up to a second's
-    // worth each, so a loaded host stretches it by its last one alone; bug run 2026-12:
+    // worth each, so a loaded host stretches it by its last one alone;
     // 2.6 s was a wall-clock bound such a host could miss.)
     assert!((1.6..6.0).contains(&took), "{took}");
 
@@ -65,7 +65,7 @@ fn the_cap_holds_and_trouble_slows_the_right_transfers() {
 
     // A transfer slowed by trouble runs at half the speed it had: here 4 MB in its last
     // second, so 2 MB/s. (The speed it had is set, not timed with sleeps a loaded host
-    // stretches; bug run 2026-12.)
+    // stretches.)
     let mut p = Pace {
         started: Instant::now() - Duration::from_secs(1),
         sent: 4_000_000,
@@ -129,7 +129,7 @@ fn a_request_goes_again_only_to_endpoints_it_never_reached() {
 
 #[test]
 fn a_connection_moving_a_file_is_not_idle() {
-    // Used longer ago than the idle close: a transfer over 5 minutes (bug run 2026-12).
+    // Used longer ago than the idle close: a transfer over 5 minutes.
     let Some(long_ago) = Instant::now().checked_sub(IDLE_CLOSE + Duration::from_secs(1)) else {
         return; // (A machine up for less than that: nothing to show.)
     };

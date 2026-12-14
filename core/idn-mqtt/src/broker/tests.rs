@@ -500,7 +500,7 @@ async fn a_local_brokers_will_goes_up_the_link() {
 }
 
 /// A session holds at most MAX_SUBS filters: more in one SUBSCRIBE are refused (Quota
-/// exceeded), one it holds may be subscribed again (bug run 2026-12).
+/// exceeded), one it holds may be subscribed again.
 #[tokio::test]
 async fn a_session_holds_a_limited_number_of_filters() {
     use rumqttc::v5::mqttbytes::v5::{Filter, Subscribe};
@@ -528,7 +528,7 @@ async fn a_session_holds_a_limited_number_of_filters() {
 }
 
 /// A connection taken over, its kick not read yet, changes nothing in the session (the
-/// new connection's) with a SUBSCRIBE: it is ended as the kick would (bug run 2026-12).
+/// new connection's) with a SUBSCRIBE: it is ended as the kick would.
 #[tokio::test]
 async fn a_connection_taken_over_leaves_the_session_alone() {
     use rumqttc::v5::mqttbytes::v5::{Filter, Subscribe};
@@ -561,7 +561,7 @@ async fn a_connection_taken_over_leaves_the_session_alone() {
 }
 
 /// A SUBSCRIBE's retained messages are read no further than its limit, not the whole
-/// retained store first (bug run 2026-12).
+/// retained store first.
 #[tokio::test]
 async fn retained_messages_are_read_no_further_than_the_limit() {
     let d = idn_common::testing::TempDir::new("mqtt-retained-limit");
@@ -616,7 +616,7 @@ async fn a_v311_publish_not_kept_closes_the_connection_unacked() {
 }
 
 /// Clients gone from the QoS 1 resend memory are let go, but over 1024 of them the whole
-/// map is swept at most every `RECENT_SWEEP`, not on every message (bug run 2026-12).
+/// map is swept at most every `RECENT_SWEEP`, not on every message.
 #[test]
 fn clients_gone_are_swept_now_and_then() {
     let Some(old) = std::time::Instant::now().checked_sub(Duration::from_secs(700)) else {
@@ -645,7 +645,7 @@ fn clients_gone_are_swept_now_and_then() {
 }
 
 /// A broker let go of closes its store, so the file opens again: the expiry task held it
-/// (and mqtt.redb stayed open after a stop or a failed start; bug run 2026-12).
+/// (and mqtt.redb stayed open after a stop or a failed start).
 #[test]
 fn a_broker_let_go_of_closes_its_store() {
     let d = idn_common::testing::TempDir::new("mqtt-let-go");

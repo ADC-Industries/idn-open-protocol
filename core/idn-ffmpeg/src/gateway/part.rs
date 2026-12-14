@@ -113,7 +113,7 @@ impl Part {
     pub(super) fn pause(&mut self) {
         if self.base.is_some() && self.wrote {
             // A stream nothing was written on yet (a part started on the pictures, its
-            // sound not come) carries on from the other's time (bug run 2026-12: from
+            // sound not come) carries on from the other's time (from
             // i64::MIN, and the sound after the pause was lost).
             let at = |i: usize| (self.last[i] != i64::MIN).then(|| self.last[i] + self.dur[i]);
             let (v, a) = (at(0), at(1));
@@ -200,7 +200,6 @@ impl Part {
                     // The sound after it that came before the keyframe. The later tracks'
                     // packets of its time came before it (they are handed out first):
                     // kept, or those tracks started a frame or two after the first
-                    // (bug run 2026-12).
                     let held: Vec<Arc<Pkt>> = self
                         .held_audio
                         .drain(..)
@@ -444,7 +443,7 @@ mod tests {
     }
 
     /// Paused before any sound was written (the part started on the pictures): after the
-    /// pause the sound carries on from the pictures' time (bug run 2026-12: its time was
+    /// pause the sound carries on from the pictures' time (its time was
     /// i64::MIN + 1024, and the sound was lost to the end of the file).
     #[test]
     fn a_part_paused_before_its_sound_carries_on_with_sound() {

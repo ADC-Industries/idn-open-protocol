@@ -131,7 +131,7 @@ impl Core {
         }
         // Made ready before the buffer is locked (its Opus frames moved, not copied), and
         // a packet it didn't keep let go after: the audio thread takes this lock for each
-        // frame it plays (code review).
+        // frame it plays.
         let part = super::jitter::Part::from(a);
         let unkept = self.jitter.lock_ok().insert(part);
         drop(unkept);
@@ -158,11 +158,11 @@ impl Core {
                     // completes it only as the answer to a SUBSCRIBE sent since the last
                     // change (new flags, a new token); one while a KEEPALIVE from before
                     // is unanswered is taken as that one's (replies come in order), and
-                    // the SUBSCRIBE goes again (bug run 2026-12).
+                    // the SUBSCRIBE goes again.
                     let keepalive_due = n.keepalive_sent.is_some();
                     // (No round trip taken while the session is being made: the OK may be
                     // the SUBSCRIBE's, the KEEPALIVE's lost, and timed from the KEEPALIVE
-                    // it was far too long; bug run 2026-12.)
+                    // it was far too long.)
                     if let Some(t) = n.keepalive_sent.take()
                         && n.session == Session::Ok
                     {
@@ -215,7 +215,7 @@ impl Core {
                     n.next_subscribe = now + Duration::from_secs(3);
                     // Auto, fallen back to unicast for want of multicast audio, and the
                     // desk has no room for another unicast phone: back to the group, whose
-                    // audio may be back (bug run 2026-12: it stayed refused, out of the
+                    // audio may be back (it stayed refused, out of the
                     // group, for good). Asked at the refusal's pace; its audio waited for
                     // afresh, and with none unicast is tried again.
                     if full
@@ -676,7 +676,7 @@ pub(super) fn push_loop(core: Arc<Core>) {
         let r = w.read();
         // (Anything from the desk, its pings included, is a sign of life: none for 40 s
         // (it pings every 15) and the channel is taken as gone, connected again; a desk
-        // that lost power left this side waiting for good; a bug run.)
+        // that lost power left this side waiting for good.)
         if r.is_ok() {
             heard = Instant::now();
         } else if heard.elapsed() > Duration::from_secs(40) {

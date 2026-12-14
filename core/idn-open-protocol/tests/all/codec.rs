@@ -654,8 +654,8 @@ fn encoders_are_shared_by_size_and_new_receivers_start_on_a_keyframe() {
     assert!(got_a[0].len() > 30 && got[0].len() > 60);
 }
 
-/// The sound of pictures held back until a receiver's keyframe still goes (bug run
-/// 2026-12): the whole frame went, and the receiver heard nothing until the keyframe.
+/// The sound of pictures held back until a receiver's keyframe still goes:
+/// the whole frame went, and the receiver heard nothing until the keyframe.
 #[test]
 fn sound_goes_while_a_receiver_waits_for_its_keyframe() {
     let r = rig(CodecPolicy::Offer);

@@ -15,7 +15,7 @@ pub fn start(link: Arc<Link>) {
         .name("idn-display-pads".into())
         .spawn(move || {
             // Whether it went: one not sent (control off for a moment) is sent again, not
-            // taken as said (a trigger held stayed held there; a bug round).
+            // taken as said (a trigger held stayed held there).
             let send = |id: usize, buttons: u32, axes: [i16; 6]| -> bool {
                 if link.controllable.load(Ordering::Relaxed)
                     && let Some(i) = link.input.lock_ok().as_ref()

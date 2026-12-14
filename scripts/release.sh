@@ -31,7 +31,7 @@ done
 # tag (its package/BUILD.txt): an earlier build's is refused, not attached. The one
 # package.sh --sidecar put in OUT (checked above) is kept when it is this tag's: only
 # without it is target/napi's taken, which may have been cleaned or rebuilt for another
-# tag since (code review 2026-12).
+# tag since.
 NAPI_NAME="adc-industries-idn-site-manager-$VER.tgz"
 NAPI="${NAPI_OUT:-$IMPL/target/napi}/$NAPI_NAME"
 napi_build() { tar -xzOf "$1" package/BUILD.txt 2>/dev/null || true; }

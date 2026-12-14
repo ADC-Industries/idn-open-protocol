@@ -208,7 +208,6 @@ fn run(
     let latency_ms = latency.load(Ordering::Relaxed);
     // The Node not there yet (OBS started first at log-on, the Node restarting): tried
     // again every 5 s, said once; the source stayed silent until its settings changed
-    // (deep bug run 2026-11-09).
     let mut said = false;
     let (node, rx) = loop {
         if stop.load(Ordering::Relaxed) {

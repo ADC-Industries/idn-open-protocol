@@ -58,7 +58,7 @@ pub const BLOCKS: [usize; 4] = [32, 64, 128, 256];
 /// For a desk with none saved (its Setup, `--block` win).
 pub fn default_block() -> usize {
     // The tests' desks are the built-in block whatever the machine sets (a lab's 32
-    // failed twenty of them; a bug run); one wanting another says so
+    // failed twenty of them); one wanting another says so
     // (`Desk::with_block`).
     if cfg!(test) {
         return BLOCK;
@@ -99,7 +99,7 @@ pub const MONITOR: usize = 2 + 2 * AUX;
 /// Output channels: main L/R, each aux L/R (a mono aux on both), monitor L/R, then each
 /// group's L/R, each matrix's L/R, each FX return's L/R and the stream bus's L/R. The
 /// output patch's `bus:J` numbers them so, from 0 (the numbers of before 2026-11-08 are
-/// no longer kept: code review).
+/// no longer kept).
 pub const OUTPUTS: usize = MONITOR + 2 + 2 * GROUPS + 2 * MATRIX + 2 * FX + 2;
 /// The stream bus's first internal channel (a dedicated stereo bus for
 /// the livestream, beside main; its own channel sends, EQ, dynamics and limiter): after
@@ -156,7 +156,7 @@ pub trait Inserts: Send + Sync {
     /// Block `seq`'s results, waiting up to `wait` for them.
     fn take(&self, seq: u64, wait: Duration) -> Option<Vec<ChainAudio>>;
     /// A block's results, done with, handed back to be filled again (the clock thread
-    /// frees nothing; bug run 2026-12). Dropped where nothing takes them back.
+    /// frees nothing). Dropped where nothing takes them back.
     fn recycle(&self, _results: Vec<ChainAudio>) {}
 }
 
@@ -174,7 +174,7 @@ pub struct PluginAsk {
 }
 
 impl PluginAsk {
-    /// Waits for the results, with the desk let go (code review): them, for
+    /// Waits for the results, with the desk let go: them, for
     /// [`Desk::process_fetched`], and the host, to hand back with [`Desk::give_back`].
     pub fn wait(self) -> (Fetched, Arc<dyn Inserts>) {
         let results = self.host.take(self.seq, self.wait);
@@ -198,7 +198,7 @@ pub struct Fetched {
     results: Option<Vec<ChainAudio>>,
 }
 
-/// What a settings change needs that can be made with the desk let go (code review):
+/// What a settings change needs that can be made with the desk let go:
 /// noise suppressors, effect units, the output patch and the IEM lanes. Empty (the
 /// default): all made under the desk's lock, as before.
 #[derive(Default)]
@@ -314,7 +314,7 @@ fn channel_fade() -> u32 {
 /// Samples a channel waits, silent, when its noise suppression comes in: what the
 /// suppressor still holds from before (its whole delay at the desk's rate: a bug run,
 /// at 44.1 and 96 kHz that is more than the network's 30 ms) and a frame more. One
-/// figure for every channel (code review): a pair waking with two would comb.
+/// figure for every channel: a pair waking with two would comb.
 fn denoise_wait() -> usize {
     idn_dsp::denoise::latency(rate_hz()) + idn_dsp::denoise::FRAME * rate_hz() as usize / 48_000
 }
@@ -446,7 +446,7 @@ struct Strip {
     /// check later, at full level.
     fade_in: u32,
     /// The trim (with its polarity) as it plays now, ramped to the settings (a step was a
-    /// click; a bug round). `None` until the first block.
+    /// click). `None` until the first block.
     trim_now: Option<f32>,
     /// The gate's, compressor's and limiter's share of the signal: 1 on, 0 off,
     /// faded between.
@@ -462,7 +462,7 @@ impl Strip {
     /// Back to [`fresh_strip`] for `c` (silent, its filters set from its settings), on the
     /// clock thread: its gains' list and delay lines kept and cleared, its suppressor kept
     /// as it is; nothing made or freed (a strip waking from rest made a strip and freed
-    /// one; code review).
+    /// one).
     fn start_afresh(&mut self, c: &Channel) {
         let mut gains = std::mem::take(&mut self.gains);
         gains.clear();
@@ -487,7 +487,7 @@ struct BusState {
     lim: Dynamics,
     gain: f32,
     /// The main's dim gain and mono amount (0 stereo, 1 mono) as they play now, ramped to
-    /// the settings (a 20 dB step on air clicked; a bug round).
+    /// the settings (a 20 dB step on air clicked).
     dim: f32,
     mono: f32,
     /// A matrix mix's sources' gains as they play now.
@@ -525,8 +525,7 @@ impl BusState {
 }
 
 /// Chains' latencies as the desk takes them: at most a second (a plugin saying -1 as
-/// 4 294 967 295 samples had the clock thread ask for a 16 GiB delay line; bug run
-/// 2026-11-24).
+/// 4 294 967 295 samples had the clock thread ask for a 16 GiB delay line).
 fn bounded_latency(mut chains: BTreeMap<u32, u32>) -> BTreeMap<u32, u32> {
     let most = rate_hz();
     for l in chains.values_mut() {
@@ -538,12 +537,12 @@ fn bounded_latency(mut chains: BTreeMap<u32, u32>) -> BTreeMap<u32, u32> {
 /// A delay line of a settable length (latency compensation, the input delay). A new
 /// length crossfades from the old over [`Delay::FADE`] samples: taken at once it left a
 /// gap of silence (longer) or skipped sound (shorter), a click on every bus, e.g. every
-/// channel's line-up when noise suppression went on anywhere (a bug round).
+/// channel's line-up when noise suppression went on anywhere.
 ///
 /// Its ring may be made ready longer than the delay has grown to ([`Delay::with_room`],
 /// [`Delay::reserve`], off the clock thread): it then plays exactly what a ring grown as
 /// it went would (what lies further back than that reads as silence), with nothing made
-/// or freed on the clock thread (code review).
+/// or freed on the clock thread.
 #[derive(Clone, Default)]
 struct Delay {
     /// A ring of the last samples, `buf.len()` a power of two (or empty).
@@ -559,7 +558,7 @@ struct Delay {
 }
 
 impl Delay {
-    /// 2 ms at the desk's rate (a bug run: 96 samples at every rate).
+    /// 2 ms at the desk's rate (96 samples at every rate).
     fn fade_len() -> usize {
         (rate_hz() / 500) as usize
     }
@@ -567,7 +566,7 @@ impl Delay {
     /// The ring a delay of up to `need - 1` samples grows to.
     fn ring_for(need: usize) -> usize {
         // At least the suppression's line-up at the desk's rate from the first block, so
-        // turning it on doesn't grow every channel's ring on the clock thread (a bug run:
+        // turning it on doesn't grow every channel's ring on the clock thread (
         // 960 fit 1024 at 48 kHz, not 1370 at 44.1 or 2400 at 96).
         let least = (idn_dsp::denoise::latency(rate_hz()) + 1)
             .next_power_of_two()
@@ -683,7 +682,7 @@ struct Lag(Vec<Delay>);
 
 impl Lag {
     /// For `chans` channels, their delay lines made now (they run every block: made on
-    /// the clock thread's first before; code review).
+    /// the clock thread's first before).
     fn for_chans(chans: usize) -> Lag {
         Lag(vec![Delay::with_room(0); chans])
     }
@@ -754,7 +753,7 @@ pub struct Desk {
     ramp: usize,
     /// While a recall's fade runs: blocks the levels a change made since moved are ramped
     /// over now (about 2 ms; the strips `taken`, and talkback with `talk_taken`). A mute
-    /// took the rest of the fade, up to 10 s (bug run 2026-12).
+    /// took the rest of the fade, up to 10 s.
     quick: usize,
     talk_taken: bool,
     /// The next slow change's ramp, seconds (a snapshot's `fade_s`; 0.2 s when none).
@@ -1199,8 +1198,8 @@ impl Desk {
     }
 
     /// [`Desk::set_normalised`] with what could be made with the desk let go made already
-    /// (a bug run: suppressors made under the desk's lock, a snapshot turning it on for
-    /// 16 channels at 96 kHz held the clock thread 10–20 ms; code review: effect units, the
+    /// (suppressors made under the desk's lock, a snapshot turning it on for
+    /// 16 channels at 96 kHz held the clock thread 10–20 ms; effect units, the
     /// output patch and the IEM lanes too). What it replaced comes back, for the caller to
     /// free with the desk let go.
     pub fn set_normalised_with(&mut self, s: Settings, slow: bool, made: Prepared) -> Replaced {
@@ -1222,18 +1221,18 @@ impl Desk {
         // round).
         for (i, st) in self.strips.iter_mut().enumerate().take(s.channels.len()) {
             let c = &s.channels[s.lead_of(i)];
-            // Its noise suppression made here, not on the clock thread (a bug run: at
+            // Its noise suppression made here, not on the clock thread (at
             // 44.1 and 96 kHz it makes two resamplers); mostly made already.
             if c.denoise && st.denoise.is_none() {
                 st.denoise = Some(idn_dsp::denoise::RateDenoiser::new(rate_hz()));
                 // Its delay at this rate measured here too, once (the clock thread's
-                // first ask measured it there, with a converter made for it; code review).
+                // first ask measured it there, with a converter made for it).
                 let _ = denoise_wait();
             }
             st.hpf.tune(Shape::HighPass, rate(), c.hpf, c.hpf_slope);
             st.lpf.tune(Shape::LowPass, rate(), c.lpf, c.lpf_slope);
             // Room in its delay lines for what the settings ask, made here (the clock
-            // thread grew them as it came to them; code review).
+            // thread grew them as it came to them).
             st.delay.reserve(strip_delay_room(c));
             if c.denoise {
                 st.nr_dry.reserve(idn_dsp::denoise::latency(rate_hz()));
@@ -1256,7 +1255,7 @@ impl Desk {
             if self.ramp > short {
                 // A recall's fade runs (§M.28): the levels this change moves go over the
                 // short ramp, the rest keep fading (a mute took the rest of a 10 s fade,
-                // the feedback with it; bug run 2026-12).
+                // the feedback with it).
                 self.take_levels(Some(&s));
             }
             self.ramp = self.ramp.max(short);
@@ -1285,7 +1284,7 @@ impl Desk {
         };
         self.iem_talkback = talkback;
         // The output patch read here, with the desk's lock (not on the clock thread, where
-        // it was parsed into a new list after every change; a bug round); read by
+        // it was parsed into a new list after every change); read by
         // the caller with the desk let go where it could.
         let patch = match made_patch {
             Some(p) if p.len() == self.outputs => p,
@@ -1371,7 +1370,7 @@ impl Desk {
 
     /// What the next block waits for from the plugin host, if anything (the last block's
     /// results): waited for by the clock thread with the desk let go ([`PluginAsk::wait`]),
-    /// then handed to [`Desk::process_fetched`] (code review).
+    /// then handed to [`Desk::process_fetched`].
     pub fn plugin_ask(&self) -> Option<PluginAsk> {
         let host = self.plugins.as_ref().filter(|_| self.sent && !self.chains.is_empty())?;
         Some(PluginAsk {
@@ -1405,7 +1404,7 @@ impl Desk {
 
     /// The line-up delays' room and the bus stages' buffers for the chains now, made here
     /// with the chains set (the clock thread made them, and grew them, as it came to
-    /// them; code review). As much as each will delay by, no more.
+    /// them). As much as each will delay by, no more.
     fn make_room_for_chains(&mut self) {
         let block = self.block;
         // The channels' stage: each its chain's latency, or the rest of the longest.
@@ -1415,14 +1414,13 @@ impl Desk {
             }
         } else {
             // No channel has plugins now: its delay lines stop here, and start silent when
-            // plugins come back (they replayed the sound from when they last ran; bug run
-            // 2026-12).
+            // plugins come back (they replayed the sound from when they last ran).
             for d in self.delay.iter_mut().chain(&mut self.dry) {
                 d.restart();
             }
         }
         // The bus stages, and the buses lagged to line up with each; a stage with no
-        // plugins now set to start afresh, as the channels' (bug run 2026-12).
+        // plugins now set to start afresh, as the channels'.
         let (groups, mains, last) = stage_strips();
         if let Some(longest) = stage_longest(&groups, &self.chains).map(|l| l as usize) {
             stage_room(&mut self.group_stage, groups.len(), block, longest);

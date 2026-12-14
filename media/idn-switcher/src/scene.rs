@@ -18,7 +18,7 @@ pub const MAX_FADE: f32 = 10.0;
 pub const MAX_DEPTH: usize = 4;
 /// A layer's rect (x, y, width, height, fractions of the canvas) is kept within these, as
 /// a title layer's is: a layer at most twice the canvas, not one whose picture can't be
-/// made (bug run 2026-12).
+/// made.
 pub const RECT_MIN: f32 = -1.0;
 pub const RECT_MAX: f32 = 2.0;
 
@@ -399,8 +399,8 @@ pub fn members(
     out: &mut std::collections::BTreeSet<u32>,
 ) {
     // `seen`: each scene walked, at the least depth it was walked at. A scene shown by
-    // several layers is walked once (it was walked once a layer: fanout^depth; bug run
-    // 2026-12), again only when reached less deep (it may then reach further).
+    // several layers is walked once (it was walked once a layer: fanout^depth),
+    // again only when reached less deep (it may then reach further).
     fn walk(
         id: u32,
         defs: &std::collections::BTreeMap<u32, Vec<Item>>,
@@ -472,7 +472,7 @@ pub fn pass_through(items: &[Item]) -> Option<u32> {
                 && it.opacity >= 1.0
                 && it.blend == Blend::Normal
                 && it.border == 0
-                // (Rounded corners and `key: none` are drawn: bug run 2026-12.)
+                // (Rounded corners and `key: none` are drawn.)
                 && it.radius <= 0.0
                 && it.keyed
                 && it.rotation.rem_euclid(360.0) == 0.0 =>
@@ -756,7 +756,7 @@ fn draw(
         }
         // Only the part on the canvas is scaled (the crop cut to match, the same taps): a
         // layer far past the right or bottom edge must not ask for a picture that can't
-        // be made (bug run 2026-12).
+        // be made.
         let (vw, vh) = (wi.min(c.width - xi), hi.min(c.height - yi));
         let part = |a: f64, b: f64, v: usize, n: usize| {
             if v == n {
@@ -1167,7 +1167,7 @@ mod tests {
     }
 
     /// Scenes whose every layer shows the next, eight deep, are refused at once: each
-    /// scene's depth is worked out once (bug run 2026-12: 16^7 walks, minutes under the
+    /// scene's depth is worked out once (16^7 walks, minutes under the
     /// scenes' lock).
     #[test]
     fn a_wide_deep_nesting_is_refused_at_once() {

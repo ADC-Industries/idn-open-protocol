@@ -34,6 +34,8 @@ pub struct SiteStatus {
     pub rollout: serde_json::Value,
     /// Scheduled backups (§N.42; never the passphrase).
     pub backups: serde_json::Value,
+    /// Backup to the cloud (§SM.8.2).
+    pub cloud: serde_json::Value,
     /// The panel's log, newest last.
     pub log: Vec<String>,
 }
@@ -613,7 +615,7 @@ impl State {
             },
             audio: self.audio_value(&reports),
             // (A template's PIN as "pin_set", never its hash: the status is any role's,
-            // and a short PIN's hash falls to an offline search; bug run 2026-11-25.)
+            // and a short PIN's hash falls to an offline search.)
             templates: serde_json::Value::Array(
                 self.templates()
                     .into_iter()
@@ -648,6 +650,7 @@ impl State {
             versions: attention["versions"].clone(),
             rollout: attention["rollout"].clone(),
             backups: self.backups_state(),
+            cloud: self.cloud_state(),
             log: self.log.lock_ok().iter().cloned().collect(),
             version: 0,
             me: Me {
@@ -672,7 +675,7 @@ impl State {
     /// The Discovery Server's sources, asked for at most every 5 s. Once older than that,
     /// they are given as they were while a thread of its own asks again: the status is
     /// made under its lock, and every push channel and long poll waited on the query (up
-    /// to 0.5 s; bug run 2026-12). Only the first ask is waited for.
+    /// to 0.5 s). Only the first ask is waited for.
     pub(super) fn ds_sources(&self) -> Vec<String> {
         let old = {
             let c = self.sources.names.lock_ok();

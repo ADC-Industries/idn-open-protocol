@@ -140,7 +140,7 @@ fn target_with(dir: &Path, name: &str, replace: bool, busy: &dyn Fn(&Path) -> bo
 }
 
 /// Whether `path` is a file inside `dir` (after resolving links and `..`; a relative
-/// path is refused). The shared check since the consistency round 2026-12-02.
+/// path is refused). The shared check.
 pub fn inside(dir: &Path, path: &Path) -> bool {
     idn_common::fsutil::file_inside(&[dir.to_path_buf()], path, None).is_some()
 }
@@ -236,7 +236,7 @@ pub struct Media {
     /// The links' port once their server runs.
     link_port: Mutex<Option<u16>>,
     /// Set by [`Media::stop`]: the links' server ends and its port is free (a hosted
-    /// Node stopped; a bug run).
+    /// Node stopped).
     link_stop: Arc<AtomicBool>,
     /// The library's index and requests (media library v2) while the library is on.
     server: Mutex<Option<Arc<lib::server::LibraryServer>>>,
@@ -425,7 +425,7 @@ impl Media {
             None => (0, size.saturating_sub(1)),
         };
         let end = end.min(start + LINK_CHUNK - 1);
-        // (A HEAD answers without the bytes: no room made for them; bug run 2026-12.)
+        // (A HEAD answers without the bytes: no room made for them.)
         let mut body = vec![
             0u8;
             if size == 0 || r.method == "HEAD" {
@@ -459,7 +459,7 @@ impl Media {
         }
         // Not this machine's own (or a link-local) address: asked from another machine, a
         // download of `http://127.0.0.1:<an engine's port>/…` reached this machine's
-        // engines as if from itself (a bug run).
+        // engines as if from itself.
         if !public_host(url) {
             return Err("url: not this machine's own or a link-local address".into());
         }
@@ -558,8 +558,8 @@ impl Media {
     }
 
     /// Sets the state of the transfer whose count is `done` (that one, not a newer one of
-    /// the same offer: a resumed transfer was marked by the old attempt's end; bug run
-    /// 2026-12), only while it still says "receiving".
+    /// the same offer: a resumed transfer was marked by the old attempt's end),
+    /// only while it still says "receiving".
     fn set_state_if_receiving(&self, done: &Arc<AtomicU64>, state: String) {
         if let Some(t) = self
             .transfers
@@ -763,7 +763,7 @@ impl Handler for Media {
         // only once complete and its SHA-256 checked; a failed transfer leaves it.)
         // The name picked and noted under one hold of the transfers: not one another
         // transfer is still coming in under (two machines' files of one name wrote into
-        // one .part; bug run 2026-12). The same offer resumed keeps its own.
+        // one .part). The same offer resumed keeps its own.
         let done = Arc::new(AtomicU64::new(0));
         let path = {
             let mut l = self.transfers.lock_ok();
@@ -829,8 +829,8 @@ impl Handler for Media {
 
 /// Whether `url`'s host is neither this machine (`localhost`, a loopback or unspecified
 /// address, an address held here) nor link-local. A host name is looked up and every
-/// address it gives must pass: IDN Data's yt-dlp makes its own lookup (consistency round
-/// 2026-12-02). A name that doesn't resolve is refused.
+/// address it gives must pass: IDN Data's yt-dlp makes its own lookup.
+/// A name that doesn't resolve is refused.
 fn public_host(url: &str) -> bool {
     public_host_with(
         url,
@@ -1012,8 +1012,7 @@ mod tests {
     }
 
     /// Two machines' files of one name coming in at once go to two files; an offer
-    /// resumed keeps its own, and the old attempt's end marks only itself (bug run
-    /// 2026-12).
+    /// resumed keeps its own, and the old attempt's end marks only itself.
     #[test]
     fn transfers_in_flight_keep_their_own_names_and_states() {
         let tmp = idn_common::testing::TempDir::new("idn-media-inflight");

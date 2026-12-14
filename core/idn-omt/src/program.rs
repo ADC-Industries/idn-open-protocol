@@ -126,7 +126,7 @@ fn recv(src: &str, name: &str, node: Option<&idn_open_protocol::node::Node>, unt
     let mut rate_seen: Option<((u32, u32), u32)> = None;
     let mut tally_at = Instant::now();
     // A picture the output refuses is refused every frame: logged at most once per period,
-    // with a count, as `send` does (bug run 2026-12).
+    // with a count, as `send` does.
     let mut failed = idn_open_protocol::log::Throttle::new(SEND_ERROR_EVERY);
     // Pictures and sound stamped with the sender's timing on this machine's clock, both
     // on one anchor (made afresh at each connection); each one's stamps never go back.
@@ -146,7 +146,7 @@ fn recv(src: &str, name: &str, node: Option<&idn_open_protocol::node::Node>, unt
                 let stamp = anchor.stamp(p.timestamp, p.arrived).max(last_picture);
                 last_picture = stamp;
                 // A new rate taken after 3 pictures at it, not at every wobble (each new
-                // output disconnected every IDN receiver; a bug round).
+                // output disconnected every IDN receiver).
                 let changed = out.as_ref().is_some_and(|(_, r, _)| *r != p.rate);
                 if changed {
                     rate_seen = match rate_seen {
@@ -169,7 +169,7 @@ fn recv(src: &str, name: &str, node: Option<&idn_open_protocol::node::Node>, unt
                     out = Some((o, p.rate, p.alpha));
                 }
                 // A new rate (after 3 pictures at it) or alpha coming or going: the same
-                // output changed, its receivers kept (bug run 2026-11-25: an output made
+                // output changed, its receivers kept (an output made
                 // with the first sound kept "no alpha" for good, and a new rate made a new
                 // output, every IDN receiver disconnected).
                 let (o, rate, has_alpha) = out.as_mut().expect("made above");
@@ -396,7 +396,7 @@ fn send(
     );
     let mut tally_at = Instant::now();
     // A picture OMT can't carry fails every frame: logged at most once per period, with a
-    // count (bug run 2026-12).
+    // count.
     let mut failed = idn_open_protocol::log::Throttle::new(SEND_ERROR_EVERY);
     while Instant::now() < until {
         match input.recv(Duration::from_millis(200)) {

@@ -47,7 +47,7 @@ fn open_w<'t, K: KeyCodec + ?Sized, V: Codec + ?Sized>(
 }
 
 /// The tables a write transaction has been seen to hold, so a table's reads in it list the
-/// file's tables once, not at every read (bug run 2026-12). Only grows: the store removes
+/// file's tables once, not at every read. Only grows: the store removes
 /// no table.
 pub(super) type Made = std::sync::Mutex<std::collections::HashSet<&'static str>>;
 

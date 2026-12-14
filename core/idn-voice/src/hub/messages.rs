@@ -254,7 +254,7 @@ impl Hub {
             }
         };
         // (Gone meanwhile: its mark taken off too; a session given its number again was
-        // refused every replay; a bug review.)
+        // refused every replay.)
         let Some(tx) = self.st.lock_ok().sessions.get(&id).map(|s| s.tx.clone()) else {
             self.st.lock_ok().replaying.remove(&id);
             return Err("gone".into());

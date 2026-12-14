@@ -60,7 +60,7 @@ impl Desk {
                 }
             }
             // So does a gate's or a compressor's key (§M.28): a muted kick keying a gate
-            // went silent with its bank after half a second (code review).
+            // went silent with its bank after half a second.
             for c in &self.settings.channels {
                 for (on, key) in [(c.gate.on, c.gate.key), (c.comp.on, c.comp.key)] {
                     if on && let Some(x) = t.get_mut(key.wrapping_sub(1)) {
@@ -121,12 +121,11 @@ impl Desk {
                 } else if self.resting[i] && (self.rest_stale[i] || self.ch_muted[i] > 0) {
                     // Waking with old sound in its strip, or muted (its gains, frozen at
                     // rest, would let the first moment through): afresh, faded in.
-                    // (In place: its lists and delay lines kept, nothing made or freed here;
-                    // code review.)
+                    // (In place: its lists and delay lines kept, nothing made or freed here.)
                     let st = &mut self.strips[i];
                     st.start_afresh(&s.channels[s.lead_of(i)]);
                     st.fade_in = channel_fade();
-                    // Its suppressor kept, not made again on the clock thread (a bug run:
+                    // Its suppressor kept, not made again on the clock thread (
                     // two sinc converters and the suppressor's state a channel, in
                     // one block); what it still holds is waited out, silent.
                     if st.nr_on && st.denoise.is_some() {

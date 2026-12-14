@@ -23,6 +23,7 @@ pub mod health;
 pub mod local_api;
 pub mod modbus;
 pub mod modules;
+pub mod node_services;
 pub mod notice;
 pub mod peer;
 pub mod poll;

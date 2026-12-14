@@ -89,7 +89,7 @@ pub trait Processor: Send {
 /// Parameter changes waiting for a plugin's audio side, from the desk and from the
 /// plugin's own window (both formats). The newest value of each parameter only: a
 /// bypassed plugin isn't processed, and its queue grew with every change until the
-/// bypass ended, then all came in one block (code review).
+/// bypass ended, then all came in one block.
 #[derive(Clone, Default)]
 pub struct ToAudio(Arc<Mutex<Vec<(u32, f64)>>>);
 
@@ -113,7 +113,7 @@ impl ToAudio {
 }
 
 /// The chain's `chans` channels onto a plugin's inputs: a mono chain feeds every input
-/// of a stereo plugin. One rule for both formats (code review).
+/// of a stereo plugin. One rule for both formats.
 pub fn copy_in(io: &[Vec<f32>], chans: usize, inbuf: &mut [Vec<f32>], frames: usize) {
     for (j, b) in inbuf.iter_mut().enumerate() {
         b[..frames].copy_from_slice(&io[j % chans][..frames]);
@@ -186,7 +186,7 @@ type Levels = Arc<Mutex<Vec<f32>>>;
 
 /// Where one of a chain's threads notes the plugin it is in, in the desk's shared memory
 /// (`protocol::shm_busy`): the desk reads it when the host crashes, to tell which plugin
-/// did it (code review).
+/// did it.
 struct Note {
     region: Arc<idn_common::shm::Region>,
     at: usize,
@@ -290,7 +290,7 @@ fn process(
     // Each plugin's output peak, kept until read (never waiting for the reader: a busy
     // lock skips this block's). Taken after each plugin, never held while one runs: a
     // plugin hung in its processing held it, and the chain's main thread waited for it
-    // for good at the next "levels" (bug run 2026-12).
+    // for good at the next "levels".
     for (i, (p, bypass)) in procs.iter_mut().enumerate() {
         if !*bypass {
             mark_busy(cell, busy_mark(chain, Some(i), false));
@@ -523,7 +523,7 @@ fn main() {
     // A scan, in a process of its own.
     let args: Vec<String> = std::env::args().skip(1).collect();
     // (The pipe taken first in a scan too: plugins' own printing went into its lines, and
-    // a plugin was lost or reported as crashed; a bug round.)
+    // a plugin was lost or reported as crashed.)
     let pipe = protocol_out();
     if args.first().is_some_and(|a| a == "--scan") {
         scan::run(&args[1..], pipe);
@@ -548,7 +548,7 @@ fn main() {
     // The desk's shared memory for the audio, once it offers one (`shm`).
     let mut shm: Option<Arc<idn_common::shm::Region>> = None;
     // Each place for notes in it (`Note`), free once no chain's thread holds its token: a
-    // removed chain's threads keep it until they end (bug run 2026-12: it went to the next
+    // removed chain's threads keep it until they end (it went to the next
     // chain at once, and the old threads' last notes wrote over the new one's).
     let lanes: Vec<Arc<()>> = (0..SHM_BUSY_CHAINS).map(|_| Arc::new(())).collect();
     // Chains that missed a block's limit, with that block: sent nothing until it's back.
@@ -693,7 +693,7 @@ thread_local! {
 
 /// Chain `chain` removed, or made again under its number: what the desk was told of it
 /// forgotten, so the next chain of that number that hangs is told "stuck" (it was never
-/// told while the old one's "stuck" was remembered; bug run 2026-12).
+/// told while the old one's "stuck" was remembered).
 fn forget_told(chain: u32) {
     TOLD.with(|t| t.borrow_mut().remove(&chain));
     SAID_STUCK.with(|s| s.borrow_mut().remove(&chain));
@@ -735,9 +735,9 @@ fn run_block(
     }
     // The answer goes when the desk needs it (a block's time, and a little more): a chain
     // not done by then is left out of this block alone (dry on its own strip), not every
-    // chain held up to the 50 ms limit and the whole desk dry (a bug round).
+    // chain held up to the 50 ms limit and the whole desk dry.
     let frames = blocks.iter().map(|b| b.frames).max().unwrap_or(0);
-    // In the desk's own rate (a bug run: in 48 kHz frames, at 96 kHz it waited past the
+    // In the desk's own rate (in 48 kHz frames, at 96 kHz it waited past the
     // desk's own wait and the whole desk played dry).
     let rate = f64::from(RATE.load(std::sync::atomic::Ordering::Relaxed).max(8_000));
     let deadline = BLOCK_LIMIT
@@ -756,7 +756,7 @@ fn run_block(
             continue;
         }
         // Its audio thread ended (a plugin panicked in it): left out from now on, and
-        // the desk told once, as for a chain that stopped answering (code review: left
+        // the desk told once, as for a chain that stopped answering (left
         // out of every block with no word, the panel showing it running).
         stuck.insert(chain, seq);
         if SAID_STUCK.with(|s| s.borrow_mut().insert(chain)) {
@@ -788,8 +788,7 @@ fn run_block(
     }
     // Every chain left out and not told of yet: told now, or once the last "stuck" told
     // of it is a second old (only a chain just left out was looked at: one that answered
-    // and hung again within the second was left out for good with no word; bug run
-    // 2026-12).
+    // and hung again within the second was left out for good with no word).
     for (&chain, &since) in stuck.iter() {
         if !SAID_STUCK.with(|s| s.borrow().contains(&chain)) && tell_stuck(chain) {
             SAID_STUCK.with(|s| s.borrow_mut().insert(chain));
@@ -1020,7 +1019,7 @@ mod tests {
     use super::*;
 
     /// Changes for a plugin that isn't processed (bypassed) keep one value a parameter,
-    /// the newest, not every change (code review).
+    /// the newest, not every change.
     #[test]
     fn a_waiting_parameter_keeps_its_newest_value_only() {
         let q = ToAudio::default();
@@ -1036,7 +1035,7 @@ mod tests {
     }
 
     /// The levels aren't held while a plugin processes: one hung in its processing kept
-    /// them, and the chain's main thread waited for them for good (bug run 2026-12).
+    /// them, and the chain's main thread waited for them for good.
     #[test]
     fn the_levels_are_free_while_a_plugin_processes() {
         struct Waits(std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>);
@@ -1085,7 +1084,7 @@ mod tests {
 
     /// A chain that answers once and hangs again within the second is told "stuck" once
     /// the second is up; one removed while told "stuck" and made again under its number
-    /// is told "stuck" when it hangs (bug run 2026-12: both left out for good, no word).
+    /// is told "stuck" when it hangs (both left out for good, no word).
     #[test]
     fn a_hung_chain_is_always_told_stuck() {
         let (done_tx, done_rx) = channel::<(u64, ChainAudio)>();

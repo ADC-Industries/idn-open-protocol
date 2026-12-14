@@ -43,7 +43,7 @@ impl SimpleMode {
     pub fn open(dir: &Path, node: Option<Arc<Node>>) -> SimpleMode {
         let file = dir.join("simple.json");
         // (Unreadable: set aside and said, and simple mode ON — a volunteer's station isn't
-        // opened up by a file it can't read, bug round 2026-11-09.)
+        // opened up by a file it can't read.)
         let v: Value = match idn_common::fsutil::load_saved(&file, |b| {
             serde_json::from_slice::<Value>(b).ok()
         }) {
@@ -172,7 +172,7 @@ impl SimpleMode {
     fn save(&self) -> io::Result<()> {
         // Written whole (a cut-off file read as simple mode on with no PIN: anyone could
         // leave it), with the state held across: two changes at once could land in the
-        // other order and the file say the opposite of what holds (a bug review).
+        // other order and the file say the opposite of what holds.
         let l = self.local.lock_ok();
         let v = json!({"on": l.on, "pin": l.pin});
         if let Some(d) = self.file.parent() {
@@ -189,7 +189,7 @@ fn lock_answer(r: io::Result<NodeLock>) -> Result<Option<NodeLock>, String> {
         // Answered, without a PIN of its own (an older Node): the program's own.
         Err(e) if e.kind() == io::ErrorKind::Other => Ok(None),
         // Not reached (down, restarting, too slow): whether it holds a PIN is unknown, so
-        // nothing goes by the program's own (bug run 2026-12: read as "no PIN", leaving
+        // nothing goes by the program's own (read as "no PIN", leaving
         // needed none).
         Err(e) => Err(format!(
             "the IDN Node can't be asked for the simple-mode PIN ({e}): try again"

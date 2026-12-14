@@ -26,7 +26,7 @@ pub struct Settings {
     pub panel_port: u16,
     /// The panel and LAN panel ports as `node.toml` has them, while a command line's
     /// override is in effect: saved instead of the override (any settings change made
-    /// that run's ports permanent, deep bug run 2026-11-09).
+    /// that run's ports permanent).
     pub saved_ports: Option<(u16, u16)>,
     /// The LAN panel's password, as an Argon2id hash; `None`: the LAN panel is off
     /// (§N.11.3).
@@ -143,7 +143,7 @@ pub(super) fn installed_with_node(exe: &str) -> bool {
 }
 
 /// Two program paths the same: letter case aside on Windows (the same program started as
-/// `C:\Program Files\…` and `c:\program files\…` didn't match its rule; a bug run).
+/// `C:\Program Files\…` and `c:\program files\…` didn't match its rule).
 pub(crate) fn same_path(a: &str, b: &str) -> bool {
     if cfg!(windows) {
         a.to_lowercase() == b.to_lowercase()

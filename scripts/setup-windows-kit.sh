@@ -89,7 +89,7 @@ pinned obs33-win.zip
 pinned ffmpeg812-src.tar.gz
 # Done once all of it is made (a stamp written last: the first import library, the old
 # test, was written in the loop's first pass, so a failed or stopped run left it half made
-# and was skipped from then on: a bug run).
+# and was skipped from then on).
 if [ ! -f ffmpeg-obs33/.complete ]; then
   rm -rf ffmpeg-obs33 obs33-dll && mkdir -p ffmpeg-obs33/include ffmpeg-obs33/lib ffmpeg-obs33/dll obs33-dll
   tar -xzf ffmpeg812-src.tar.gz --strip-components=1 -C ffmpeg-obs33/include --wildcards \

@@ -130,7 +130,7 @@ impl Geq {
 /// A graphic EQ playing: a bell a band a side, only the bands not at 0 dB run. Each band
 /// glides to its setting (1 dB a block at most), and switching the EQ off glides every
 /// band to 0 dB: a step was a click, and each change rebuilt the band list on the clock
-/// thread (a bug round).
+/// thread.
 #[derive(Clone)]
 pub struct GeqState {
     /// Each band's gain as it plays now, dB.
@@ -451,7 +451,7 @@ impl FxState {
     }
 
     /// Makes (or drops) the unit for `e`'s kind now, off the clock thread: made in `run`,
-    /// a reverb's buffers were allocated (and the old freed) on it (a bug round).
+    /// a reverb's buffers were allocated (and the old freed) on it.
     pub fn prepare(&mut self, e: &Effect, rate: f32) {
         if self.unit.as_ref().map(FxUnit::kind) != Some(e.kind) {
             self.unit = FxUnit::new(e.kind, rate);
@@ -466,7 +466,7 @@ impl FxState {
     }
 
     /// As [`FxState::prepare`], with a unit made ahead for `e` with the desk's lock let go
-    /// (code review): swapped in when it is the kind needed, `made` then holding the unit
+    ///: swapped in when it is the kind needed, `made` then holding the unit
     /// it replaced, for the caller to free with the lock let go. Without one (or of
     /// another kind), as [`FxState::prepare`].
     pub fn prepare_with(&mut self, e: &Effect, rate: f32, made: Option<&mut MadeFx>) {
@@ -517,7 +517,7 @@ mod tests {
     use super::*;
 
     /// A unit made ahead is swapped in for a change of kind (the old one handed back),
-    /// left alone when the kind stays, and one of another kind isn't used (code review).
+    /// left alone when the kind stays, and one of another kind isn't used.
     #[test]
     fn a_unit_made_ahead_is_swapped_in_and_the_old_handed_back() {
         let rate = 48_000.0;

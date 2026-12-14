@@ -148,8 +148,7 @@ impl Msg {
 
     /// The bytes it takes while it waits for a connection, as counted against
     /// [`MAX_BEHIND`]: its topic, payload and properties, and [`MSG_OVERHEAD`] (its
-    /// payload alone let empty messages with long topics pile up without limit; bug run
-    /// 2026-12).
+    /// payload alone let empty messages with long topics pile up without limit).
     fn cost(&self) -> usize {
         let p = &self.props;
         MSG_OVERHEAD
@@ -235,7 +234,7 @@ struct SessionRec {
     #[serde(default)]
     next_seq: u64,
     /// The login that made it: another login's client with the same id may not take it
-    /// over, nor its messages (a bug round). `None`: an open (loopback) client's.
+    /// over, nor its messages. `None`: an open (loopback) client's.
     #[serde(default)]
     user: Option<String>,
 }
@@ -261,7 +260,7 @@ struct Live {
     conn: u64,
     /// Bytes handed to it and not yet written ([`Msg::cost`]): past [`MAX_BEHIND`], it is
     /// disconnected (a client reading slower than its subscriptions arrive grew the broker
-    /// without limit; a bug round).
+    /// without limit).
     queued: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -291,14 +290,14 @@ struct State {
     sessions: HashMap<String, SessionRec>,
     /// QoS 1 messages each client sent lately: (packet id, topic and payload's hash,
     /// when). One sent again (DUP: its PUBACK was lost with the connection) is acked, not
-    /// acted on twice — a command to a machine was run twice (deep bug run 2026-11-09).
+    /// acted on twice — a command to a machine was run twice.
     recent: HashMap<String, std::collections::VecDeque<(u16, u64, std::time::Instant)>>,
     /// When `recent` was last swept of clients gone ([`RECENT_SWEEP`]).
     swept: Option<std::time::Instant>,
 }
 
 /// Over 1024 clients in `State::recent`, those gone for good are let go at most this
-/// often (bug run 2026-12: on every QoS 1 message, the whole map under the state's lock).
+/// often (on every QoS 1 message, the whole map under the state's lock).
 const RECENT_SWEEP: Duration = Duration::from_secs(60);
 
 impl State {
@@ -377,7 +376,7 @@ pub enum Hook {
 
 /// Told when what a hook carries is safely kept, so the publisher's PUBACK says so only
 /// then: acked first, a Site Manager or a Node stopping in between lost a command or a
-/// device's message the device thought delivered (deep bug run 2026-11-09). Dropped
+/// device's message the device thought delivered. Dropped
 /// without a word: taken as kept (as before).
 #[derive(Debug)]
 pub struct Saved(Option<tokio::sync::oneshot::Sender<bool>>);
@@ -524,7 +523,6 @@ impl Broker {
 const MAX_QUEUED: u64 = 10_000;
 /// Filters one session may hold: more are refused (Quota exceeded). Every publish matches
 /// every session's filters under the broker's lock, and one SUBSCRIBE could add a million
-/// (bug run 2026-12).
 const MAX_SUBS: usize = 1_000;
 /// The longest a session is kept after its client goes: 7 days (a 3.1.1 client's
 /// persistent session was kept for 136 years; MQTT 5's asked for were taken as given).
@@ -626,7 +624,7 @@ impl Broker {
         }));
         // Sessions whose expiry passed are forgotten, with their queues. Held weakly: a
         // broker let go of (stopped, or a start that failed after this) closes its store
-        // and the task ends; it kept the file open for good (bug run 2026-12).
+        // and the task ends; it kept the file open for good.
         let me = Arc::downgrade(&b.0);
         tokio::spawn(async move {
             loop {
@@ -762,7 +760,7 @@ impl Broker {
                 w.insert(QUEUE, queue_key(client, *seq).as_slice(), m.as_slice())?;
                 // The newest MAX_QUEUED kept for a session (its numbers follow on, so the
                 // one that many back goes): an application gone for good grew the store
-                // until the disk filled (a bug round).
+                // until the disk filled.
                 if let Some(old) = seq.checked_sub(MAX_QUEUED) {
                     w.remove(QUEUE, queue_key(client, old).as_slice())?;
                 }
@@ -785,7 +783,7 @@ impl Broker {
     fn hook(&self, m: &Msg) -> Option<tokio::sync::oneshot::Receiver<bool>> {
         if self.0.role == Role::Local {
             let (saved, rx) = Saved::new();
-            // (Nobody taking them: the device is told it failed, not acked; a bug run.)
+            // (Nobody taking them: the device is told it failed, not acked.)
             if let Err(tokio::sync::mpsc::error::SendError(Hook::Local { saved, .. })) =
                 self.0.hooks.send(Hook::Local {
                     msg: m.clone(),

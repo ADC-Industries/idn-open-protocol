@@ -127,8 +127,7 @@ impl Enrollment {
                 // (One per join: each commitment answered gives a new comparison code, and
                 // an authority sending commitment after commitment would try codes until
                 // one matched the code a real authority shows for a join of its own;
-                // §E.10.4 counts on one chance in a million for each join a person sees.
-                // Bug run 2026-12-09.)
+                // §E.10.4 counts on one chance in a million for each join a person sees.)
                 "idn_commit" => {
                     if code.is_some() {
                         return Err(err(
@@ -285,7 +284,7 @@ impl Enrollment {
                             if left.is_zero() {
                                 break;
                             }
-                            // A poisoned lock waits on (consistency round 2026-12-02).
+                            // A poisoned lock waits on.
                             a = idn_common::sync::CondvarOk::wait_timeout_ok(
                                 cv,
                                 a,

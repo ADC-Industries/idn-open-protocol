@@ -416,7 +416,7 @@ impl SiteManager {
 
     /// [`stop_screen`](Self::stop_screen) asked by `user`: another's session only when
     /// `others` (an operator; a viewer listed every session and ended an operator's control
-    /// session mid-work; a bug review).
+    /// session mid-work).
     pub async fn stop_screen_as(&self, session: &str, user: &str, others: bool) -> io::Result<()> {
         let sess = {
             let mut screens = self.0.screens.lock_ok();
@@ -445,8 +445,7 @@ impl SiteManager {
 
     /// Ends a screen session no person stopped (its last viewer left, none came, the
     /// machine's stream ended): audited under the session's own user, with `reason` (it
-    /// was audited with the reason as the user, and who held the session lost; bug run
-    /// 2026-12).
+    /// was audited with the reason as the user, and who held the session lost).
     async fn end_screen(&self, session: &str, reason: &str) {
         let sess = self.0.screens.lock_ok().remove(session);
         let Some(sess) = sess else {
@@ -523,7 +522,7 @@ impl SiteManager {
     /// The running sessions (`GET /api/screens`).
     pub fn screens(&self) -> Vec<serde_json::Value> {
         // Each machine's topic read once the lock is let go: every picture relayed waits
-        // on it (bug run 2026-12).
+        // on it.
         let listed: Vec<(String, serde_json::Value)> = self
             .0
             .screens
@@ -697,7 +696,7 @@ mod tests {
     use super::*;
 
     /// A session no person stopped (its last viewer left) is audited under its own user,
-    /// with the reason beside it (bug run 2026-12: the reason stood in for the user).
+    /// with the reason beside it (the reason stood in for the user).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_no_one_stopped_is_audited_under_its_user() {
         let d = idn_common::testing::TempDir::new("idn-sm-screen-end");

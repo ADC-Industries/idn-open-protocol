@@ -159,7 +159,7 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             // Ctrl+Alt+Q: closes it, full screen and controlling too (every other key goes
-            // to the source's machine then, Esc included; a bug run).
+            // to the source's machine then, Esc included).
             WindowEvent::KeyboardInput { event, .. }
                 if event.state == ElementState::Pressed
                     && self.mods.control_key()

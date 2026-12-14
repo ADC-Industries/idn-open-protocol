@@ -40,7 +40,7 @@ programs_dir, place, … })`, then the services it names run from IDN's programs
 - Node `Config::service`: true only when the host runs as the machine's `idn-node` service (normally `place.system`).
 - Node `Config::product`, `Config::release_key` and `Config::product_version`: the host's release product, its signing key and its own version; the host carries the Node and installs its own releases (`host::on_host_release`; an install not returned when the process ended is decided at the next start by `product_version`; idn-site-manager.md §SM.9).
 - Node `Config::diagnostics`: false keeps the host's own stderr and panic hook (true: copied into the Node's log, crash reports written).
-- Site Manager `Config::host`: `Some((spki_hex, name))`, this machine for its certificate after a restore; `None`: `IDN_SITE_HOST_SPKI` / `IDN_SITE_HOST_NAME`.
+- Site Manager `Config::host`: `Some((spki_hex, name))`, this machine for its certificate after a restore, and at a start where the site never had it (its Node in the site with no code or approval: the Node's `Handle::set_own_site_manager`); `None`: `IDN_SITE_HOST_SPKI` / `IDN_SITE_HOST_NAME`, after a restore only.
 
 ## 2. Conventions
 
@@ -802,6 +802,22 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     moves an item with its id kept, refused while held in use unless `confirm` types back
     its file's name or id, like a delete. Every catalog item has its lasting id and its
     `path`; a catalog's `version` is the index's place, not a time.
+  - `Library::upload(path, folder, progress)` puts a file into the library, checked by
+    its SHA-256. A push cut part way (a connection lost or stalled) is sent again after a
+    short wait (1 s, doubling up to 8 s), from the bytes the library already holds, up to
+    5 times (`Library::set_upload_retries`); a refusal (no room, not allowed, a bad name)
+    is not tried again. The same file uploaded into the same folder again within 15
+    minutes of a cut also goes on from there.
+  - Sets, copies, kinds and revisions (idn-extensions.md §E.12.11.3): `Library::sets`,
+    `set_make`, `set_change`, `set_items`, `set_delete` (ordered, nested lists of items,
+    with rights and an optional owning program); `Library::duplicates` and `merge` (keep
+    one copy, the others' ids answer as it for ever) and `restore_as(id, "new" |
+    "unmerge")`; `attach`, `detach`, `item_data` (your program's own JSON on an item, up
+    to 8 KB), `fonts`, and every item's `kind`. Pass the `rev` you last saw
+    (`set_info_rev`, `move_item_rev`, `delete_rev`): a change made elsewhere since is
+    refused as `changed_elsewhere` with the item as it is now; send it again with
+    `overwrite` to replace it. `Library::set_share(name, write, all_files)` sets an
+    indexed folder's switches (admins).
   - Show boxes use `Library::find(member)` and `library::cache::Cache` (pin what the box
     must keep; item states; a size cap). In a site with more than one library (the host's
     box and an IDN Node's media folder), `Library::find_on(member, fingerprint, timeout)`
@@ -996,7 +1012,9 @@ What a UI needs worked out, served (the page's logic once):
   PIN and an empty one is unchanged (left out).
 - `POST node {fingerprint, …}`: its yes/no fields (`require`, `site_lock`, `clock`,
   `pin_off`, `pin_site_only`, `lan_off`) take a boolean or `"true"`/`"on"`/`"false"`/
-  `"off"`. `user {action: "set", name, role?, password?}`: no `role` keeps the user's
+  `"off"`; `audio_rate` is 44100, 48000 or 96000 (empty: the site's); a key that is no
+  setting of `node` is refused, and so is a value the machine refuses (on the link too).
+  `user {action: "set", name, role?, password?}`: no `role` keeps the user's
   (a new user: viewer). `mqtt {on?, listen?}`: either left out stays as it is.
 
 **Added 2026-11-18.** `POST api_key {name, aud: {engine, machine?}, scope}` (admin) →
@@ -1100,12 +1118,17 @@ WebSocket or protocol, unchanged. Nothing is stored; a link that drops ends its 
   service, class).await` → a `LinkStream` (`AsyncRead + AsyncWrite`), or over HTTP the
   WebSocket `GET /api/machines/{fp}/streams/{service}?class=realtime|normal|bulk` (port
   8080, the API key or an Operator's token; `class` normal when left out, 400 for another
-  word; binary messages carry the bytes).
+  word; binary messages carry the bytes; a text message `{"class": "realtime"|"normal"|"bulk"}`
+  changes the class of the application's bytes after it, any other text message is
+  ignored).
 - **Classes** (`idn_link::stream::Class`: `Realtime`, `Normal`, `Bulk`): a stream's place
   on a busy link, realtime before normal before bulk (files are bulk), so a live preview
   isn't held behind a file. Both sides send in the opener's class (it goes along in the
-  stream's opening item); idn-link.md §L.9.3. Refusals before the upgrade: 404 no such
-  service, 403 refused (too many streams), 503 not linked, 502 its target unreachable.
+  stream's opening item); idn-link.md §L.9.3. Either side may change its own sending class
+  mid-stream (`LinkStream::set_class`; on the WebSockets above, the text message), the
+  bytes keeping their order; the other side keeps its own. Refusals before the upgrade:
+  404 no such service, 403 refused (too many streams), 503 not linked, 502 its target
+  unreachable.
 - **Limits:** `IDN_LINK_STREAMS` (64 open streams per machine's link, both ways; more are
   refused, "too many streams"), `IDN_STREAM_IDLE_S` (1800: a stream with no bytes either
   way that long is ended). Each open and refusal is logged; the audit has `stream.open` and
@@ -1186,7 +1209,13 @@ Leaving the site, or cancelling a join still waiting (idn-node.md §N.42):
 
 Scheduled backups (§N.42): the Site Manager's `backup_schedule {on, every_hours, keep,
 folder, passphrase}` and `backup_now` (admins); the status's `backups` (never the
-passphrase). The desk, the switcher and the display service also copy their settings
+passphrase). Backup to the cloud (idn-site-manager.md §SM.8.2): `cloud_backup {on,
+remote, folder, from_hour, to_hour, limit, keep_days, site, library, recordings}`,
+`cloud_backup_now`, and for Google Drive `cloud_drive_start` → `{url}` then
+`cloud_drive_finish {url}` (the address the browser ends on, pasted back); the status's
+`cloud` (never a sign-in). The site's backups, each machine's media library and its
+recordings are copied each night inside the hours set, through the rclone shipped
+beside the programs. The desk, the switcher and the display service also copy their settings
 once a day into `settings-backups/YYYY-MM-DD/` in their folders (14 days kept).
 
 Sending a media file to another machine (§N.25): `<media_send to="FP|NAME" path="…"
@@ -1264,8 +1293,10 @@ if let Some(endpoint) = host::running_node() {
   such service, `PermissionDenied` refused, `ConnectionRefused` its target unreachable);
   `serve_streams(name, class, |Incoming { service, payload, stream }| …)` serves one the
   site opens (`class` as above) (`Incoming::from_machine()`: the machine a relayed stream comes from). Programs on the
-  machine use the local API's WebSocket `GET /streams/{service}` (the API token; binary
-  messages carry the bytes). In `node.toml` (the machine's own files only, not pushed):
+  machine use the local API's WebSocket `GET /streams/{service}?class=realtime|normal|bulk`
+  (the API token; `class` normal when left out, 400 for another word; binary messages
+  carry the bytes; a text message `{"class": ...}` changes the class of the program's
+  bytes after it, the site's side keeping its own). In `node.toml` (the machine's own files only, not pushed):
   `[[service]] name, target` (a loopback `host:port` the site may open),
   `[[forward]] listen, service` (a loopback listener; each TCP connection opens the
   service: a program talks plain HTTP to `127.0.0.1:29280` and the link carries it;
@@ -1322,7 +1353,9 @@ if let Some(endpoint) = host::running_node() {
   a site from `sites_found()`, `search_sites()` to look again), then
   `join_with_code("482 913")` with a code from its Site Manager; `site_status()` says the
   answer (`code_accepted`, `enrolled`, `wrong_code`, `code_expired`). `leave_site()`
-  leaves it or cancels a join still waiting.
+  leaves it or cancels a join still waiting. `set_name("Vestry Desk")` names the machine
+  and `set_settings(&json)` changes its other settings, as an administrator does in the
+  panel (the panel's settings body, only the keys to change).
 - **Several sites** (idn-node.md §N.43): the Node remembers every site it joins, one
   active at a time. `set_site` with another site's address joins that one and keeps the
   active one remembered (it no longer has to leave first); `set_site(None)` leaves every

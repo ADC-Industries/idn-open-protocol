@@ -16,8 +16,10 @@
 //!   the link's), and `tags`, `sql`
 //! - `POST /join` `{"token": "IDNJ1-..."}` or `{"code": "482 913"}`: joins a site, by
 //!   token or by a join code from its Site Manager; `POST /leave`: leaves the active site
-//! - `GET /streams/{service}`: a WebSocket to a site service (idn-link.md §L.9.3), binary
-//!   messages carrying the bytes both ways
+//! - `GET /streams/{service}?class=realtime|normal|bulk`: a WebSocket to a site service
+//!   (idn-link.md §L.9.3), binary messages carrying the bytes both ways; `class` its place
+//!   on the link (normal by default), and a text message `{"class": ...}` changes the
+//!   class of the program's bytes after it
 //! - the settings (§N.45): `GET /settings`, `PUT|DELETE /settings/files/{name}` (JSON, or
 //!   the file's TOML as given with any other content type; `node`, the settings document,
 //!   takes the Node's settings in it through the Node), `PUT /settings/node` (the Node's
@@ -297,7 +299,7 @@ struct MessageBody {
 async fn message(State(api): State<Api>, Json(b): Json<MessageBody>) -> Response {
     // `audit.*` messages are the Node's own records (Modbus writes, actions, remote
     // support), which the Site Manager stores as the machine's audit: a program sending
-    // one would forge them, as `/values` refuses `node/` names (bug run 2026-12).
+    // one would forge them, as `/values` refuses `node/` names.
     if b.kind.starts_with("audit.") {
         return err(
             StatusCode::FORBIDDEN,
@@ -509,7 +511,7 @@ async fn webhook(
         return err(StatusCode::NOT_FOUND, "no such webhook");
     };
     let bearer = web::bearer(&h).map(str::to_owned);
-    // An empty token is none: the API's (bug run 2026-12-02: it matched nothing).
+    // An empty token is none: the API's (it matched nothing).
     let own = hook.token.as_deref().filter(|t| !t.is_empty());
     let ok = match own {
         Some(t) => [q.token, bearer]
@@ -848,7 +850,7 @@ async fn settings_restore(State(api): State<Api>, Json(b): Json<RestoreBody>) ->
         Err(r) => return r,
     };
     // (Off the runtime, as `settings_put`: the Node takes its part, and a reload reads
-    // files and writes the outbox, a disk sync; a bug run.)
+    // files and writes the outbox, a disk sync.)
     let s2 = sup.clone();
     let sites = api.node.sites();
     let r = tokio::task::spawn_blocking(move || {
@@ -887,7 +889,7 @@ async fn secret_put(
         Ok(()) => {
             // The modules take the new value at once.
             // (Off the runtime, as `settings_put`: a reload reads files and writes the
-            // outbox, a disk sync; a bug run.)
+            // outbox, a disk sync.)
             let s2 = sup.clone();
             let _ = tokio::task::spawn_blocking(move || s2.reload()).await;
             StatusCode::NO_CONTENT.into_response()
@@ -904,7 +906,7 @@ async fn secret_delete(State(api): State<Api>, Path(name): Path<String>) -> Resp
     match crate::link::settings::set_secret(sup.state(), &name, None) {
         Ok(()) => {
             // (Off the runtime, as `settings_put`: a reload reads files and writes the
-            // outbox, a disk sync; a bug run.)
+            // outbox, a disk sync.)
             let s2 = sup.clone();
             let _ = tokio::task::spawn_blocking(move || s2.reload()).await;
             StatusCode::NO_CONTENT.into_response()
@@ -913,19 +915,31 @@ async fn secret_delete(State(api): State<Api>, Path(name): Path<String>) -> Resp
     }
 }
 
-// ---- the carrier (idn-node.md §N.12)
+// ---- streams over the link (idn-link.md §L.9.3)
 
-/// The carrier registered: `{product, key, run, version}`, or `{}` for none.
-/// `GET /streams/{service}` (idn-link.md §L.9.3): the site's service opened over the link,
-/// then the WebSocket's binary messages are its bytes.
+/// `GET /streams/{service}?class=realtime|normal|bulk` (idn-link.md §L.9.3): the site's
+/// service opened over the link in `class` (normal when left out, 400 for another word),
+/// then the WebSocket's binary messages are its bytes; a text message `{"class": ...}`
+/// sends the program's bytes after it in that class (the site's side keeps its own).
 async fn stream_ws(
     State(api): State<Api>,
     Path(service): Path<String>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    crate::link::streams_ws::websocket(api.node.clone(), service, ws).await
+    let class = match q.get("class") {
+        None => idn_link::stream::Class::Normal,
+        Some(c) => match idn_link::stream::class_from(c) {
+            Some(c) => c,
+            None => return err(StatusCode::BAD_REQUEST, "class: realtime, normal or bulk"),
+        },
+    };
+    crate::link::streams_ws::websocket(api.node.clone(), service, class, ws).await
 }
 
+// ---- the carrier (idn-node.md §N.12)
+
+/// The carrier registered: `{product, key, run, version}`, or `{}` for none.
 async fn carrier_get(State(api): State<Api>) -> Response {
     let sup = match settings_sup(&api) {
         Ok(s) => s,

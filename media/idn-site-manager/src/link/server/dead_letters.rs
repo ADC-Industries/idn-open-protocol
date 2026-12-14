@@ -86,8 +86,8 @@ struct Dead {
     times: u32,
     retries: u32,
     resolved: Option<Resolved>,
-    /// An item that was going down to its machine and wasn't taken there (code review
-    /// 2026-12): sent again, it goes down again.
+    /// An item that was going down to its machine and wasn't taken there:
+    /// sent again, it goes down again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     down: bool,
 }
@@ -108,7 +108,7 @@ fn not_kept() -> io::Error {
 
 impl Dead {
     /// The item as it was (its id and time kept) and its machine, to send again: the one
-    /// way both a sidecar's retry and the broker's build it back (code review 2026-12).
+    /// way both a sidecar's retry and the broker's build it back.
     fn to_item(&self) -> io::Result<(String, Item)> {
         let (Some(fp), Some(payload), Some(op)) = (
             self.fingerprint.clone(),
@@ -153,7 +153,7 @@ struct DeadOpen {
 }
 
 /// How many dead letters are open (not resolved), each read for that alone, not decoded
-/// whole into a list of them all (bug run 2026-12).
+/// whole into a list of them all.
 fn dead_open(r: &idn_store::Read<'_>) -> io::Result<usize> {
     let mut open = 0;
     r.scan(DEAD, .., false, |_, v| {
@@ -217,7 +217,7 @@ fn dead_new(w: &idn_store::Write<'_>, d: &Dead) -> io::Result<u64> {
 }
 
 /// The code of a dead letter made of an item the inbox's limit for its machine pushed
-/// out (code review 2026-12).
+/// out.
 pub(crate) const INBOX_FULL: &str = "inbox_full";
 
 /// What a machine over the inbox's limit `most` is brought down to: the limit less 1%,
@@ -422,7 +422,7 @@ impl SiteManager {
     /// [`DEAD_DROP_PER_WRITE`]: each machine's beyond its newest
     /// [`Config::dead_max_per_machine`], and each last refused longer than
     /// [`Config::dead_max_age`] ago (one refused again meanwhile stays). Each counted in
-    /// [`COUNTS`]. How many were dropped. (Bug run 2026-12: none ever was, and a machine's
+    /// [`COUNTS`]. How many were dropped. (none ever was, and a machine's
     /// full inbox made them without end, filling the disk all the same.)
     pub(super) fn dead_prune(&self) -> io::Result<u64> {
         let before_ms = wire::now_ms() - self.0.cfg.dead_max_age.as_millis() as i64;
@@ -557,7 +557,7 @@ impl SiteManager {
 
     /// An item going down to machine `fp` (its queue's `key`) that won't be taken there:
     /// out of the queue and kept as a dead letter (`down`), in one write, so it no longer
-    /// holds up the items behind it (code review 2026-12); sent again from there by
+    /// holds up the items behind it; sent again from there by
     /// hand ([`retry_dead`](Self::retry_dead)). `None`: it had left the queue meanwhile
     /// (dropped through the API).
     pub(crate) fn down_to_dead(
@@ -592,7 +592,7 @@ impl SiteManager {
     /// Machine `fp`'s oldest items out of the inbox, in the write `w`, when it has more
     /// there than the inbox's limit for one machine ([`Config::inbox_max_items`],
     /// [`Config::inbox_max_bytes`]; a stopped application, or a hold of 0, would otherwise
-    /// fill the disk: code review 2026-12), until it is 1% under it. Each is kept as a
+    /// fill the disk), until it is 1% under it. Each is kept as a
     /// dead letter by `site manager`, code `inbox_full`, the reason saying so, without
     /// its item (kept, the items would fill the disk all the same). The dead letters'
     /// numbers, to be told once the write is done ([`inbox_trimmed`](Self::inbox_trimmed)).
@@ -840,7 +840,7 @@ mod tests {
 
     /// A machine over the inbox's limit loses its oldest items, down to 1% under it, its
     /// counts following; another machine's items stay; an item taken twice is counted off
-    /// once (code review 2026-12).
+    /// once.
     #[test]
     fn the_inbox_keeps_a_machine_under_its_limit() {
         let dir = idn_common::testing::TempDir::new("idn-sm-inbox-limit");
@@ -945,7 +945,6 @@ mod tests {
     }
 
     /// Each machine keeps its newest dead letters up to its limit; any past its age goes
-    /// (bug run 2026-12).
     #[test]
     fn the_oldest_dead_letters_past_the_limits_go() {
         let (a, b) = (Some("a".to_owned()), Some("b".to_owned()));
@@ -968,7 +967,7 @@ mod tests {
     }
 
     /// An item sent again and then taken over HTTP (`POST /api/inbox/{seq}/done`, not the
-    /// stream's ack) leaves no retry count behind (bug run 2026-12).
+    /// stream's ack) leaves no retry count behind.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_item_taken_over_http_leaves_no_retry_count() {
         let d = idn_common::testing::TempDir::new("idn-sm-retry-done");
@@ -997,7 +996,7 @@ mod tests {
 
     /// A Site Manager prunes its dead letters: a machine's beyond its limit, the oldest
     /// first, and one past its age; counted, the count in what is retained on
-    /// `idn/site/dead-letters` (bug run 2026-12: a full inbox made them without end).
+    /// `idn/site/dead-letters` (a full inbox made them without end).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dead_letters_past_their_limits_are_dropped() {
         let d = idn_common::testing::TempDir::new("idn-sm-dead-prune");

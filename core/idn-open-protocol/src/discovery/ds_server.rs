@@ -158,7 +158,7 @@ const FIRST_MAX: usize = 64 << 10;
 /// Advertisements one connection may make (NDI apps make one per device), and the
 /// largest one kept.
 const MAX_ADVERTS: usize = 64;
-/// Adverts kept in all (bug run 2026-11-25).
+/// Adverts kept in all.
 const MAX_ADVERTS_ALL: usize = 8192;
 /// A full list sent to one connection at most this often.
 const LIST_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
@@ -452,7 +452,7 @@ fn receiver_protocol(
                     }
                 } else if e.name == "monitor_events" {
                     // Route to the listener named inside (§8.3.6): only about the devices
-                    // this connection advertises (bug run 2026-11-25: any client told the
+                    // this connection advertises (any client told the
                     // Site Manager's monitor anything about any device, real ones too).
                     let own: Vec<String> = s
                         .adverts
@@ -505,7 +505,7 @@ fn receiver_protocol(
                     let is_monitor = e.name == "monitor_request";
                     // To every connection holding the id: a device that reconnected with
                     // the same ids (§8.3.9) is on the newer one while the older, dead one
-                    // is not yet noticed gone (bug run 2026-12).
+                    // is not yet noticed gone.
                     for a in s.adverts.values_mut().filter(|a| {
                         a.subject == subject && a.items.iter().any(|x| id_of(x, subject) == target)
                     }) {

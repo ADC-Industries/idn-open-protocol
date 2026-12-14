@@ -294,8 +294,7 @@ impl HdrPath {
             _ => 0.0,
         };
         // One uniform buffer and one bind group for the frame's lifts, each job at its own
-        // aligned offset (one of each was made per lifted picture, so per camera per frame;
-        // bug run 2026-12).
+        // aligned offset (one of each was made per lifted picture, so per camera per frame).
         let align = (device.limits().min_uniform_buffer_offset_alignment as u64).max(1);
         let stride = JOB_BYTES.next_multiple_of(align);
         let mut u = vec![0u8; (stride as usize) * self.jobs.len()];

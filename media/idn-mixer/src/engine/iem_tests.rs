@@ -361,8 +361,8 @@ fn phones_need_a_token_and_a_place() {
     let st = c.state();
     assert_eq!(st["iem"]["phones"].as_array().unwrap().len(), 3);
     assert_eq!(st["iem"]["unicast"], 2);
-    // The desk no longer allowing control tokens: the control session ends (bug run
-    // 2026-11-24), the others go on.
+    // The desk no longer allowing control tokens: the control session ends,
+    // the others go on.
     c.desk(&serde_json::json!({"iem_control": false})).unwrap();
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(c.state()["iem"]["phones"].as_array().unwrap().len(), 2);
@@ -431,7 +431,7 @@ fn phones_need_a_token_and_a_place() {
 }
 
 /// Every refusal of a subscribe is in the audit (idn-iem.md §I.5), those before the caller
-/// is known too: a bad request, no token, a token on a desk in no site (bug run 2026-12:
+/// is known too: a bad request, no token, a token on a desk in no site (
 /// none of these was).
 #[test]
 fn refusals_before_the_caller_is_known_are_audited() {

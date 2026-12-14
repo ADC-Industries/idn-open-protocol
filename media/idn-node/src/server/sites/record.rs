@@ -104,7 +104,7 @@ fn unchanged(then: &Stamp, now: &Stamp) -> bool {
     then == now && then.as_ref().is_none_or(|(at, _, _)| at.is_some())
 }
 
-/// The slots' records as last read (code review 2026-12: every look read and parsed
+/// The slots' records as last read (every look read and parsed
 /// `site.xml`, and the CA too while a record had no id, several times a second while a
 /// panel was open, every slot every 2 s in the site loop). An entry is used while its
 /// files look as they did when they were read ([`stamp`], taken before the read): a
@@ -315,7 +315,7 @@ impl NodeCore {
 
     /// A slot left behind without its site's approval (a join that never finished) goes.
     /// Not a site that approved once and revoked this machine (its certificate gone, its
-    /// record kept: shown as revoked, forgotten by hand; bug run 2026-12-02).
+    /// record kept: shown as revoked, forgotten by hand).
     pub(in crate::server) fn let_go_unjoined(&self, slot: Option<&str>) {
         if let Some(slot) = slot
             && !self.slot_joined(slot)

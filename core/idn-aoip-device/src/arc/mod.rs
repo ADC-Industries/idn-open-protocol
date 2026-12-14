@@ -662,7 +662,7 @@ mod tests {
         );
         assert_eq!(d.identity.name, "Main-Hall");
         // An output named as another one is (any case), or as another's default name:
-        // refused, nothing changed (a bug run); its own default name is taken.
+        // refused, nothing changed; its own default name is taken.
         for clash in [&b"lectern\0"[..], b"TX 2\0"] {
             let mut b = vec![0x02, 0x01, 0, 0, 0, 1, 0, 24, 0, 0, 0, 0, 0, 0];
             b.extend_from_slice(clash);

@@ -106,7 +106,7 @@ fn sound_after_a_gap_starts_whole() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
 fn a_restarted_source_keeps_its_target_and_level() {
-    // (A lane playing in real time: one such test at a time; bug run 2026-12.)
+    // (A lane playing in real time: one such test at a time.)
     let _turn = REAL_TIME.lock_ok();
     let (shared, mut inner, cfg, stats) = rig(60);
     let (block, dev_block) = (1024usize, 720usize);

@@ -41,7 +41,7 @@ fn samples(from: i64, n: i64, beep_frames: &[i64]) -> Vec<Vec<f32>> {
                 .find(|&&f| (f * PER_FRAME..f * PER_FRAME + RATE / 10).contains(&s));
             if let Some(&f) = on {
                 // 1 kHz, −12 dBFS, phase 0 at the beep's first sample (from the beep's
-                // start, not each frame's: a jump at every frame; bug run 2026-12).
+                // start, not each frame's: a jump at every frame).
                 let t = (s - f * PER_FRAME) as f64 / RATE as f64;
                 (0.25 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()) as f32
             } else {

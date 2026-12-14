@@ -210,7 +210,7 @@ impl Folder {
     /// SHA-256 the new description's): the description put beside them. Not (it stopped
     /// before they came): the description goes, and the old bytes too, whose description
     /// it had removed. Without this, bytes left with no description were answered "being
-    /// put in place" on every fetch, for good (code review 2026-12). Blocking (it may
+    /// put in place" on every fetch, for good. Blocking (it may
     /// read the file through, once).
     fn mend(&self, id: &str) {
         let Some(path) = self.path(id) else {
@@ -337,7 +337,7 @@ impl Folder {
         };
         // Id → whether a new description is there. (A file whose put was cut short has
         // only its new description: mended first. Only those: no look for one beside
-        // every file; bug run 2026-12.)
+        // every file.)
         let mut ids: std::collections::BTreeMap<String, bool> = Default::default();
         for e in rd.flatten() {
             let name = e.file_name();
@@ -960,7 +960,7 @@ pub async fn serve(
     };
     // The lookup blocks (Folder::open may mend a file cut short, reading it through once):
     // on a multi-threaded runtime the worker says so (`block_in_place`), so the link's other
-    // tasks move to another thread meanwhile (bug run 2026-12). On a single-threaded one
+    // tasks move to another thread meanwhile. On a single-threaded one
     // (the tests) it is simply called.
     let found = if !valid_id(&id) {
         Ok(None)
@@ -1072,7 +1072,7 @@ fn held(part: &Path) -> (Option<String>, u64) {
 /// The holder's last word on a fetch (no such file, refused) or a file too large to take
 /// here, carried in the fetch's error: only these may drop an offer for good. A failure
 /// here (the disk, a folder's permissions) can have the same kind and is worth another
-/// try (it was taken for the holder's refusal; bug run 2026-12).
+/// try (it was taken for the holder's refusal).
 #[derive(Debug)]
 pub struct FinalAnswer(String);
 
@@ -1505,7 +1505,7 @@ mod tests {
     }
 
     /// A failure here (the part can't be written) is not the holder's answer, whatever
-    /// its kind: the offer is tried again, not dropped (bug run 2026-12).
+    /// its kind: the offer is tried again, not dropped.
     #[tokio::test]
     async fn a_failure_here_is_not_the_holders_answer() {
         let d = tmp("here");
@@ -1824,7 +1824,7 @@ mod tests {
     }
 
     /// A put cut short is finished or undone once its new description is old enough to
-    /// be of no put under way (code review 2026-12: bytes left with no description were
+    /// be of no put under way (bytes left with no description were
     /// "being put in place" for good).
     #[test]
     fn a_put_cut_short_is_finished_or_undone() {

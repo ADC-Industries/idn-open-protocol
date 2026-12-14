@@ -42,7 +42,7 @@ fn alerts_are_kept_newest_first_and_trimmed() {
 }
 
 /// Several sessions alerting at once (each device's session is a thread of its own):
-/// no line lost or torn, and the trim counts them all (code review 2026-12).
+/// no line lost or torn, and the trim counts them all.
 #[test]
 fn alerts_from_sessions_at_once_are_all_kept() {
     let dir = idn_common::testing::TempDir::new("auth-alerts-at-once");
@@ -245,7 +245,7 @@ fn huge_pairing_windows_and_unread_events_are_bounded() {
 }
 
 /// A window a caller opened for itself is closed again only while it is still that one: an
-/// administrator's opened meanwhile stays open (bug run 2026-12).
+/// administrator's opened meanwhile stays open.
 #[test]
 fn closing_ones_own_pairing_window_leaves_a_newer_one_open() {
     let dir = idn_common::testing::TempDir::new("auth-own-window");
@@ -673,7 +673,7 @@ fn a_machine_that_leaves_over_its_link_is_not_left_online() {
     let mut session = online_peer(&a, &fp, 7);
     let _other = online_peer(&a, "someone-else", 8);
     // Held here too, as a session's pump holds it: taking it off the list alone doesn't
-    // close it, only the authority's shutdown does (bug run 2026-12).
+    // close it, only the authority's shutdown does.
     let _pump = a.0.sessions.lock_ok().online[0].2.clone();
     a.leave(&fp).unwrap();
     {
@@ -696,7 +696,7 @@ fn a_machine_that_leaves_over_its_link_is_not_left_online() {
 }
 
 /// A command to a Node goes on its newest session: after a reconnect its old one may stay
-/// listed, half open, for a while (bug run 2026-12).
+/// listed, half open, for a while.
 #[test]
 fn a_command_goes_to_a_nodes_newest_session() {
     let dir = idn_common::testing::TempDir::new("auth-newest-session");
@@ -725,7 +725,7 @@ fn a_command_goes_to_a_nodes_newest_session() {
 }
 
 /// A session relayed through a site gateway (a loopback socket here, as the link's relay
-/// hands it on) is listed under the address the gateway vouches for (bug run 2026-12: the
+/// hands it on) is listed under the address the gateway vouches for (the
 /// relay's loopback address went to the directory and the Node reports).
 #[test]
 fn a_relayed_session_is_listed_under_its_vouched_address() {
@@ -776,7 +776,7 @@ fn a_relayed_session_is_listed_under_its_vouched_address() {
 }
 
 /// A device option is labelled with the device's newest name, not the one it first
-/// joined under (bug run 2026-12).
+/// joined under.
 #[test]
 fn a_device_option_carries_the_devices_newest_name() {
     let dir = idn_common::testing::TempDir::new("auth-option-name");
@@ -800,7 +800,7 @@ fn a_device_option_carries_the_devices_newest_name() {
 }
 
 /// Revoking a pairing relay takes its pairing code away too, as every other way of ending
-/// it being one does (code review 2026-12).
+/// it being one does.
 #[test]
 fn a_revoked_relay_keeps_no_pairing_code() {
     let dir = idn_common::testing::TempDir::new("auth-revoke-relay");
@@ -825,7 +825,7 @@ fn a_revoked_relay_keeps_no_pairing_code() {
 
 /// A line of the device list that can't be read stops the authority, naming the line,
 /// and a copy of the file is set aside; the file itself is left for a person to mend
-/// (code review 2026-12: the line was dropped without a word, and a revoked
+/// (the line was dropped without a word, and a revoked
 /// certificate with it from the CRL).
 #[test]
 fn a_damaged_device_list_is_reported_not_dropped() {
@@ -964,4 +964,44 @@ fn a_missing_ca_key_beside_listed_machines_stops_the_authority() {
     let e = Authority::open(cfg()).err().expect("no new CA");
     assert!(e.to_string().contains("CA key is missing"), "{e}");
     assert!(!dir.join("ca.key").exists());
+}
+
+/// Settings for a Node with no trust connection go over the link the application gave;
+/// a Node on neither is said to be offline, and the trust connection's own settings
+/// (`set_node_lan`) never take the link.
+#[test]
+fn settings_for_a_node_on_the_link_alone_go_there() {
+    struct Link(Mutex<Vec<(String, String)>>);
+    impl NodeLink for Link {
+        fn node_set(&self, fp: &str, msg: &Element, _t: Duration) -> io::Result<Element> {
+            if fp != "on-link" {
+                return Err(io::Error::new(io::ErrorKind::NotConnected, "not on the link"));
+            }
+            self.0.lock_ok().push((fp.to_owned(), msg.to_xml()));
+            Ok(Element::new("idn_node_set_result").with_attr("ok", "true"))
+        }
+    }
+    let dir = idn_common::testing::TempDir::new("auth-node-link");
+    let a = Authority::open(AuthorityConfig {
+        state_dir: dir.to_path_buf(),
+        passphrase: None,
+    })
+    .unwrap();
+    let t = Duration::from_millis(200);
+    // No link given: offline, as before.
+    let e = a.set_node("on-link", &[("name", "Desk")], t).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::NotConnected);
+    let link = Arc::new(Link(Mutex::new(Vec::new())));
+    a.set_node_link(Some(link.clone()));
+    let r = a.set_node("on-link", &[("name", "Desk")], t).unwrap();
+    assert_eq!(r.attr("ok"), Some("true"));
+    let sent = link.0.lock_ok().clone();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].1.contains("idn_node_set") && sent[0].1.contains("Desk"), "{sent:?}");
+    // On neither: the trust connection's word.
+    let e = a.set_node("nowhere", &[("name", "Desk")], t).unwrap_err();
+    assert!(e.to_string().contains("isn't online"), "{e}");
+    // The LAN-only call doesn't take the link.
+    assert!(a.set_node_lan("on-link", &[("name", "Desk")], t).is_err());
+    assert_eq!(link.0.lock_ok().len(), 1);
 }

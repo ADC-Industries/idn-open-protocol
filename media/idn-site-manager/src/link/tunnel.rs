@@ -308,7 +308,7 @@ pub(crate) async fn run(
     }
     // Only this run's status: cloudflared's output is read on after its task is ended
     // (turned off, replaced), and its last error line showed a tunnel that was off, or
-    // the old run's error on the new one (bug run 2026-12).
+    // the old run's error on the new one.
     let set = {
         let status = status.clone();
         move |f: &mut dyn FnMut(&mut Status)| set_for(&status, this, f)
@@ -425,7 +425,7 @@ mod tests {
     }
 
     /// An ended run's late lines (cloudflared stopping) neither bring back a status taken
-    /// away nor change the next run's (bug run 2026-12).
+    /// away nor change the next run's.
     #[test]
     fn an_ended_runs_lines_change_no_status() {
         let status = Mutex::new(None);

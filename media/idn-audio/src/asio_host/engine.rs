@@ -122,7 +122,7 @@ pub(super) fn engine_call<T: Send + 'static>(
 /// never lands on the next.
 pub(super) static RUN: AtomicU64 = AtomicU64::new(0);
 /// The notices pending and their run, as one: `run << 3 | bits` (two atomics let a stale
-/// run's bits pass for a new one's, or drop a current one; bug run 2026-11-25).
+/// run's bits pass for a new one's, or drop a current one).
 pub(super) static PENDING: AtomicU64 = AtomicU64::new(0);
 pub(super) const N_RESET: u64 = 1;
 pub(super) const N_RATE: u64 = 2;
@@ -333,7 +333,7 @@ impl State {
                     Err(_) => a.rate = o.rate,
                 }
                 // Took the call but kept its rate: the stream would run at another rate
-                // than it was made for (bug run 2026-12).
+                // than it was made for.
                 if a.rate != o.rate {
                     let msg = format!(
                         "the ASIO driver stays at {} Hz, not {} Hz (an external clock?)",

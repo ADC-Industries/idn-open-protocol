@@ -8,6 +8,7 @@
 
 #[doc(hidden)]
 pub mod awake;
+pub mod cloud;
 #[doc(hidden)]
 pub mod drivers;
 pub mod host;

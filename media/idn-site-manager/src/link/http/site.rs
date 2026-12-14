@@ -53,8 +53,7 @@ pub(super) async fn machine_values(
     let prefix = format!("idn/{}/v/", m.topic);
     let mut out = serde_json::Map::new();
     for msg in app.sm.broker().retained_matching(&format!("{prefix}#")) {
-        // The prefix taken once: a name that itself starts with it keeps it (bug run
-        // 2026-12).
+        // The prefix taken once: a name that itself starts with it keeps it.
         let name = msg
             .topic
             .strip_prefix(prefix.as_str())

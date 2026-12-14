@@ -148,7 +148,7 @@ impl EventPump {
 
     /// Waits until something may be due: a new inbox item, a journal event, room in the
     /// window. The other items stored meanwhile are taken with it: a burst of N wakes the
-    /// next [`due`](Self::due) once, not N times (code review 2026-12).
+    /// next [`due`](Self::due) once, not N times.
     pub async fn changed(&mut self) {
         tokio::select! {
             _ = self.stored.recv() => {}

@@ -31,7 +31,7 @@ pub fn answer(
 
 /// How the device's responder runs: on its one interface, with a host name of its own,
 /// each change announced twice a second apart, answering as it always did
-/// (`engine::Rules::DEVICE`) and hearing only its own interface's group (a bug run).
+/// (`engine::Rules::DEVICE`) and hearing only its own interface's group.
 fn config(ip: Ipv4Addr) -> engine::Config {
     engine::Config {
         interfaces: engine::Interfaces::One(ip),
@@ -60,7 +60,7 @@ impl Responder {
         })
     }
 
-    /// The responses heard on its socket, from now on, and the socket (a bug run).
+    /// The responses heard on its socket, from now on, and the socket.
     pub fn tap(&self) -> Heard {
         self.engine.tap()
     }
@@ -68,7 +68,7 @@ impl Responder {
     /// The services now (a rename, a channel renamed, a flow): goodbyes for the instances
     /// that went, the new and changed ones announced (their SRV and TXT flush the old),
     /// twice a second apart (RFC 6762 §8.3). An instance whose TXT changed (a channel
-    /// joining a multicast flow) isn't said goodbye to (a bug run: controllers saw the
+    /// joining a multicast flow) isn't said goodbye to (controllers saw the
     /// channel go and come back).
     pub fn set(&self, services: Vec<Service>, host: String) {
         self.engine.set(entries(&services), host);

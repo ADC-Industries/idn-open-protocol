@@ -128,7 +128,7 @@ fn busy_by_client_engine() -> Option<Busy> {
 }
 
 /// `drm-engine-NAME: N ns` lines; each engine named with its GPU (`drm-pdev`) where the
-/// driver says which: two GPUs' engines of one name are not one engine (bug run 2026-12).
+/// driver says which: two GPUs' engines of one name are not one engine.
 // Used on Linux only; kept everywhere for its tests.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_engines(text: &str) -> Vec<(String, u64)> {

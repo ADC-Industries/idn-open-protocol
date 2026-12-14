@@ -347,7 +347,7 @@ const MAX_CONNECTIONS: usize = 2 * MAX_RECEIVERS;
 
 fn start_conn(s: TcpStream, sh: &Arc<Shared>) -> io::Result<()> {
     // Bounded, and read with a timeout: every connection took two threads, none was ever
-    // refused or timed out (a bug round). A
+    // refused or timed out. A
     // receiver that says nothing within 10 s of connecting is let go (one that has spoken
     // may then stay quiet).
     {
@@ -399,7 +399,7 @@ fn start_conn(s: TcpStream, sh: &Arc<Shared>) -> io::Result<()> {
     }
     // The combined tally, as every receiver has it (OMT 1.0, "Tally Commands").
     // (Under `told` until it is listed: a change in between went to the others only and
-    // this one kept the old tally; bug run 2026-11-25.)
+    // this one kept the old tally.)
     let told = sh.told.lock_ok();
     queue(
         &c,
@@ -438,7 +438,7 @@ fn start_conn(s: TcpStream, sh: &Arc<Shared>) -> io::Result<()> {
 /// The combined tally of the receivers connected, told to every receiver when it changes.
 fn retell(sh: &Shared) {
     // (Worked out under `told`: two receivers' changes at once could store the older
-    // result last, the tally lamps left wrong; bug run 2026-11-25.)
+    // result last, the tally lamps left wrong.)
     let mut told = sh.told.lock_ok();
     let all = sh
         .conns

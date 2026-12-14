@@ -268,12 +268,11 @@ impl SiteManager {
     /// any part is wrong), kept in one write of the settings to the site's store (the
     /// tokens in their own private file first); each part takes effect at once, once kept.
     /// A DDNS or tunnel token left out keeps the one there is. (It was applied part by
-    /// part: a write error half way left some parts changed and the caller told it failed,
-    /// code review 2026-12.)
+    /// part: a write error half way left some parts changed and the caller told it failed.)
     pub fn set_remote_access(&self, mut ra: RemoteAccess) -> io::Result<()> {
         // One change at a time, from the tokens there are read to the change taken up: two
         // at once kept one's tokens beside the other's settings, and a token then went to
-        // another provider (bug run 2026-12).
+        // another provider.
         static ONE: Mutex<()> = Mutex::new(());
         let _one = ONE.lock_ok();
         let saved = self.saved_settings();

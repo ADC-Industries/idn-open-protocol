@@ -1,12 +1,15 @@
 //! Android's own parts: MediaCodec decoding H.264/HEVC straight to the app's Surface,
 //! each picture released at its moment (`releaseOutputBufferAtTime`), and AAudio playing
-//! the sound on the device's output (HDMI), timed against the same clock.
+//! the sound on the device's output (HDMI), timed against the same clock. A screen
+//! turned on its side gets the picture turned by the decoder itself (`rotation-degrees`,
+//! for Surface output), from the next keyframe after the turn changes.
 
 use crate::clock;
 // (`DECODE_AHEAD`: how long before its moment a synced access unit goes to the decoder,
 // the player's one value, also told to the wall's sync as its decode allowance.)
 use crate::player::{AudioOut, DECODE_AHEAD, VideoOut};
 use crate::sound::{self, Fit};
+use crate::thumb::Planes420;
 use idn_common::sync::LockOk as _;
 use idn_open_protocol::codec::Codec;
 use idn_open_protocol::input::CompressedVideo;
@@ -69,6 +72,8 @@ struct Open {
     codec: MediaCodec,
     which: Codec,
     size: (u32, u32),
+    /// The turn it was configured with (clockwise degrees).
+    rotation: u16,
     /// Access units in the decoder, in decode order: their presentation time (µs, as
     /// queued) and the moment they should be on screen (monotonic ns), if synced. Output
     /// comes in presentation order (B-pictures): each is found by its exact time.
@@ -109,6 +114,9 @@ struct Inner {
     /// The feed's latest keyframe (its codec, size, access unit): a thumbnail's picture
     /// where the screen can't be read back.
     last_key: Option<(Codec, (u32, u32), Vec<u8>)>,
+    /// The turn asked for (clockwise: 0, 90, 180, 270): a decoder opened with another
+    /// one is opened again at the next keyframe.
+    rotation: u16,
 }
 
 // SAFETY: an AMediaCodec may be called from any thread, one call at a time (Android's
@@ -203,8 +211,13 @@ fn queue(
     }
 }
 
-fn open(window: &NativeWindow, which: Codec, size: (u32, u32)) -> io::Result<Open> {
+/// A decoder on `window`, its pictures turned `rotation` degrees clockwise.
+fn open(window: &NativeWindow, which: Codec, size: (u32, u32), rotation: u16) -> io::Result<Open> {
     let (codec, mut f) = decoder(which, size)?;
+    // Turned on the way to the Surface (the decoder's own output stays as received).
+    if rotation != 0 {
+        f.set_i32("rotation-degrees", rotation as i32);
+    }
     // Real time, and pictures out as soon as decoded.
     f.set_i32("priority", 0);
     f.set_i32("low-latency", 1);
@@ -224,6 +237,7 @@ fn open(window: &NativeWindow, which: Codec, size: (u32, u32)) -> io::Result<Ope
         codec,
         which,
         size,
+        rotation,
         pending: VecDeque::new(),
     })
 }
@@ -259,10 +273,12 @@ impl Inner {
                 self.waiting.clear();
                 return Ok(());
             };
-            let fits = self
-                .open
-                .as_ref()
-                .is_some_and(|o| o.which == w.codec && o.size == w.size);
+            // (A new turn waits for a keyframe: the pictures up to it stay as they were.)
+            let fits = self.open.as_ref().is_some_and(|o| {
+                o.which == w.codec
+                    && o.size == w.size
+                    && (!w.keyframe || o.rotation == self.rotation)
+            });
             if !fits {
                 if !w.keyframe {
                     // Nothing to start on: dropped up to the next keyframe.
@@ -272,7 +288,7 @@ impl Inner {
                 }
                 self.open = None;
                 let (codec, size) = (w.codec, w.size);
-                match open(&window, codec, size) {
+                match open(&window, codec, size, self.rotation) {
                     Ok(o) => self.open = Some(o),
                     Err(e) => {
                         self.waiting.pop_front();
@@ -413,12 +429,17 @@ impl VideoOut for Video {
         r
     }
 
-    fn poll(&mut self) -> Option<(u32, u32)> {
+    fn poll(&mut self) -> Option<((u32, u32), u16)> {
         let mut g = self.0.lock_ok();
         let _ = g.feed();
         g.drain();
         let size = g.out_size.or(g.open.as_ref().map(|o| o.size))?;
-        std::mem::take(&mut g.shown_since).then_some(size)
+        let turn = g.open.as_ref().map_or(g.rotation, |o| o.rotation);
+        std::mem::take(&mut g.shown_since).then_some((size, turn))
+    }
+
+    fn rotate(&mut self, degrees: u16) {
+        self.0.lock_ok().rotation = degrees;
     }
 
     fn reset(&mut self) {
@@ -443,22 +464,21 @@ const END_OF_STREAM: u32 = 4;
 
 impl Video {
     /// A JPEG `width` pixels wide of the feed's latest keyframe, decoded once on the
-    /// side (where the screen can't be read back: PixelCopy refused). `Err`: no keyframe
-    /// yet, or the device's decoder wouldn't give it.
+    /// side (where the screen can't be read back: PixelCopy refused), turned as the
+    /// screen shows it. `Err`: no keyframe yet, or the device's decoder wouldn't give it.
     pub fn snapshot(&self, width: u32) -> io::Result<Vec<u8>> {
-        let (which, size, data) = self
-            .0
-            .lock_ok()
-            .last_key
-            .clone()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no picture yet"))?;
-        let (w, h, y, u, v) = decode_once(which, size, &data)?;
+        let ((which, size, data), turn) = {
+            let g = self.0.lock_ok();
+            let key = g
+                .last_key
+                .clone()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no picture yet"))?;
+            (key, g.open.as_ref().map_or(g.rotation, |o| o.rotation))
+        };
+        let (w, h, y, u, v) = crate::thumb::turn_420(decode_once(which, size, &data)?, turn);
         Ok(crate::thumb::jpeg_420(w, h, &y, &u, &v, width))
     }
 }
-
-/// A decoded picture's 4:2:0 planes: width, height, Y, Cb, Cr.
-type Planes420 = (usize, usize, Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// Decodes one keyframe to 4:2:0 planes.
 fn decode_once(which: Codec, size: (u32, u32), data: &[u8]) -> io::Result<Planes420> {

@@ -178,7 +178,7 @@ pub(crate) fn compile(mix: Option<&Mix>, channels: &[Channel]) -> Compiled {
 }
 
 /// A new mix on its way to the audio thread with its channels' decoders, so that thread
-/// neither makes nor frees any (bug run 2026-12: a change of the mix's channels made Opus
+/// neither makes nor frees any (a change of the mix's channels made Opus
 /// decoders, and freed them and the mix played, in the audio callback). Offered by the
 /// thread that compiles the mix, taken by [`Engine::take`].
 #[derive(Default)]
@@ -410,7 +410,7 @@ impl Engine {
                 self.now.insert(id, (tl, tr));
             }
         }
-        // Held under full scale softly, as a Voice handset's speaker mix (code review: hard
+        // Held under full scale softly, as a Voice handset's speaker mix (hard
         // clipped, a loud mix distorted harshly, straight into the ear).
         idn_voice_audio::soft_clip(out);
     }
@@ -420,7 +420,7 @@ impl Engine {
 mod tests {
     use super::*;
 
-    /// A mix over full scale is bent softly under it, not cut flat (code review); one
+    /// A mix over full scale is bent softly under it, not cut flat; one
     /// under the knee passes unchanged.
     #[test]
     fn a_loud_mix_is_held_under_full_scale_softly() {
@@ -453,7 +453,7 @@ mod tests {
     }
 
     /// A mix's decoders are made when it is offered and those of channels gone are left
-    /// to be freed there, not on the audio thread (bug run 2026-12); a decoder the engine
+    /// to be freed there, not on the audio thread; a decoder the engine
     /// has is kept (its state goes on), and a mix it never took lends its new ones.
     #[test]
     fn decoders_are_made_and_freed_off_the_audio_thread() {

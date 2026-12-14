@@ -246,9 +246,8 @@ impl Hub {
     /// signed in with a site token, or the site program's key, has that asked about again
     /// instead: one that no longer holds (expired, withdrawn, changed, its user gone)
     /// closes it. A socket kept its admin and roles from its start for good, whatever the
-    /// site did (a bug round), and outlasted a password change (wide run
-    /// 2026-12-03); one with the program's key, its rights after the key changed (code review
-    /// 2026-12).
+    /// site did, and outlasted a password change (wide run
+    /// 2026-12-03); one with the program's key, its rights after the key changed.
     pub(super) fn follow_users(&self) {
         {
             let mut t = self.users_checked.lock_ok();
@@ -373,7 +372,7 @@ impl Hub {
         let mine: Vec<u32> = s.channels.keys().copied().collect();
         // Each channel it is in, as put_channel does: in a password channel it came in
         // with the password (kept while that stays), and talking there is what its roles
-        // allow now (bug run 2026-11-24: a role change kicked password members, and a
+        // allow now (a role change kicked password members, and a
         // talk right taken away stayed).
         for c in mine {
             let now = st.channels.get(&c).and_then(|ch| may(&who, ch, true));
@@ -451,7 +450,7 @@ impl Hub {
         if let Some(t) = s.talk.as_mut() {
             t.reach.remove(&channel);
             // Its recording there ends now (it kept the talk's frames after the caller
-            // left; bug run 2026-12), the others going on.
+            // left), the others going on.
             let k = t.recordings.iter().position(|r| r.channel == Some(channel));
             if let Some(k) = k
                 && let Some(file) = t.rec.as_mut().and_then(|r| r.finish_one(t.recordings[k].id))
@@ -472,7 +471,7 @@ impl Hub {
         let all_call = could_talk && s.talk.as_ref().is_some_and(|t| t.target == Target::All);
         Self::members_changed(st, channel);
         // An all-call that reached this channel goes on elsewhere: its members are told
-        // their talkers now, as its end won't reach them (bug run 2026-12).
+        // their talkers now, as its end won't reach them.
         if all_call {
             let talkers = Self::talkers(st, channel);
             let m = json!({"t": "talkers", "channel": channel, "talkers": talkers});
@@ -556,7 +555,7 @@ mod tests {
     }
 
     /// A settings save writes the store only once a change under way is done, so two at
-    /// once leave the store and the running hub with the same one (bug run 2026-12).
+    /// once leave the store and the running hub with the same one.
     #[test]
     fn a_settings_save_waits_for_one_under_way_before_writing_the_store() {
         let d = idn_common::testing::TempDir::new("voice-admin");

@@ -202,7 +202,7 @@ pub(super) fn devices_text(s: &Settings) -> Result<String, String> {
 }
 
 /// `device` in a device list: by its mDNS instance (unique), else by its name when only
-/// one has it (a bug run: two of one name, the first was changed); with where to reach
+/// one has it (two of one name, the first was changed); with where to reach
 /// it.
 pub(super) fn find_device<'a>(
     doc: &'a Element,
@@ -252,7 +252,7 @@ pub(super) fn target_of(d: &Element) -> Result<Target, String> {
 }
 
 /// Sends the write `req` to `to` once from `from`'s interface (writes aren't sent again,
-/// §6.1.5) and waits up to 2 s for its reply ([`control::exchange`]; a bug run).
+/// §6.1.5) and waits up to 2 s for its reply ([`control::exchange`]).
 pub(super) fn ask(from: Ipv4Addr, to: SocketAddr, req: &[u8]) -> Result<Vec<u8>, String> {
     let s = UdpSocket::bind((from, 0))
         .or_else(|_| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)))

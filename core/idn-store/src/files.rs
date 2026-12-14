@@ -88,7 +88,7 @@ fn rel_ok(rel: &str) -> bool {
 
 /// The folder's files kept here, by their `/`-separated path under it. The folder itself
 /// missing (moved aside, its volume gone) is an error, not an empty folder: a sync would
-/// take every file out of the database (bug run 2026-12).
+/// take every file out of the database.
 fn walk(dir: &Path) -> io::Result<HashMap<String, (PathBuf, std::fs::Metadata)>> {
     let mut out = HashMap::new();
     let mut stack = vec![(dir.to_path_buf(), String::new())];
@@ -156,7 +156,7 @@ fn mode_of(_: &std::fs::Metadata) -> i32 {
 
 /// A file modified less than this before it was read may be written again within the same
 /// file-time tick at the same size: its time isn't trusted, and the next sync reads it
-/// again (bug run 2026-12: such a second write never reached the database).
+/// again (such a second write never reached the database).
 const RACY: Duration = Duration::from_secs(2);
 
 fn seen_of(m: &std::fs::Metadata, sha: Vec<u8>) -> FileSeen {
@@ -444,7 +444,7 @@ mod tests {
     }
 
     /// A state folder that is gone is not an empty one: a sync then removed every file
-    /// from the database (bug run 2026-12).
+    /// from the database.
     #[test]
     fn a_missing_folder_is_not_an_empty_one() {
         let d = idn_common::testing::TempDir::new("kv-files-gone");
@@ -455,7 +455,7 @@ mod tests {
     }
 
     /// A file written just now isn't taken as unchanged by its size and time at the next
-    /// sync: a second write in the same file-time tick has both the same (bug run 2026-12).
+    /// sync: a second write in the same file-time tick has both the same.
     #[test]
     fn a_file_just_written_is_read_again_at_the_next_sync() {
         let d = idn_common::testing::TempDir::new("kv-files-racy");

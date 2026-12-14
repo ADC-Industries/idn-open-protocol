@@ -222,7 +222,6 @@ pub(super) fn aes67(mut args: idn_open_protocol::cli::Args) {
                         clock_at = Instant::now();
                         // Announced again with other media (group, port, format): the
                         // receiver starts over on it; it went on with the old one, silent
-                        // (deep bug run 2026-11-09).
                         // (This stream's own announcements: another of the same name
                         // isn't followed.)
                         if let Some(a) = listener.as_ref().and_then(|l| l.newest_of(&sdp))
@@ -319,7 +318,7 @@ pub(super) fn aes67(mut args: idn_open_protocol::cli::Args) {
                 ttl,
                 latency_ms: latency,
                 announce: sap,
-                // 48 kHz unless asked (AES67's rate; a bug run: it followed the machine's).
+                // 48 kHz unless asked (AES67's rate; it followed the machine's).
                 rate: rate.unwrap_or(idn_open_protocol::node::rate::DEFAULT),
                 ..SendConfig::new(&name)
             };

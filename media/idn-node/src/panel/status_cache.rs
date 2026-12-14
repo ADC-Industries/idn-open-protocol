@@ -1,6 +1,6 @@
 //! The panel's status as last made, shared by every caller (the push channels, the long
 //! polls, `GET /api/v1/state`): made by one caller at a time, outside the hold, the others
-//! waiting for that one (code review 2026-12: the status was made with the hold taken,
+//! waiting for that one (the status was made with the hold taken,
 //! and every caller, a version asked for included, waited behind it).
 
 use idn_common::sync::{CondvarOk as _, LockOk as _};

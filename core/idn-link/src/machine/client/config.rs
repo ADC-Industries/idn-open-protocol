@@ -39,7 +39,7 @@ impl LinkClient {
         };
         // On a thread of its own, the latest settings, one at a time: a reload restarts
         // modules and waits for the outbox's disk, and ran on one of the link's two
-        // runtime threads (bug run 2026-11-25).
+        // runtime threads.
         let me = self.0.clone();
         let _ = std::thread::Builder::new()
             .name("idn-config".into())
@@ -162,8 +162,7 @@ impl LinkClient {
             if let Some(slot) = slot {
                 // Off the runtime's threads as the addresses are (it writes to disk and
                 // takes the Node's settings and member locks); one at a time, each keeping
-                // the newest list held then, so an older one can't land last (bug run
-                // 2026-12).
+                // the newest list held then, so an older one can't land last.
                 let me = self.0.clone();
                 // (Not awaited: it finishes on its own.)
                 drop(runtime().spawn_blocking(move || {

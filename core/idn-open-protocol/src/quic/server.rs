@@ -24,7 +24,7 @@ const MAX_CONNECTIONS: usize = 16;
 const MAX_PER_ADDRESS: usize = 4;
 /// Handshakes from one address at once beyond its open connections. A handshake's source
 /// address isn't proven until it finishes (Initials can be forged): only a connection
-/// that opened closes its address's oldest for room (bug run 2026-12: forged Initials
+/// that opened closes its address's oldest for room (forged Initials
 /// closed the real sender's connection, then kept it out until they went idle).
 const MAX_HANDSHAKES_PER_ADDRESS: usize = 4;
 /// A handshake not finished by then is given up, and its place freed.
@@ -103,7 +103,7 @@ pub enum Event {
     /// A stream's framing was invalid; the stream is abandoned.
     StreamError(MediaKind, String),
     /// A connection ended; "idle timeout" when the sender went silent. The last event
-    /// for that peer: its streams' messages come before it (bug run 2026-12-02).
+    /// for that peer: its streams' messages come before it.
     Closed(SocketAddr, String),
 }
 
@@ -331,7 +331,7 @@ async fn serve(
     let peer = conn.remote_address();
     let _ = tx.send(Event::Connected(peer)).await;
     // Its streams' readers, so `Closed` comes after the last message they had (a reader
-    // could still be reading a large frame quinn had taken in; bug run 2026-12-02).
+    // could still be reading a large frame quinn had taken in).
     let mut readers = tokio::task::JoinSet::new();
     let why = loop {
         match conn.accept_bi().await {
@@ -452,7 +452,7 @@ mod tests {
             .map(|_| super::super::client::Client::connect(addr, t).expect("within the cap"))
             .collect();
         // A fifth from the same address (a sender restarted, its old connection not yet
-        // idle) is taken, and the address's oldest closed for it (a bug round): the
+        // idle) is taken, and the address's oldest closed for it: the
         // address still holds no more than its share.
         let _fifth = super::super::client::Client::connect(addr, t).expect("the newest is taken");
         let end = Instant::now() + Duration::from_secs(5);
@@ -467,7 +467,7 @@ mod tests {
     }
 
     /// Handshakes that never finish (their source address may be forged) neither close
-    /// the address's open connection nor keep its sender out (bug run 2026-12).
+    /// the address's open connection nor keep its sender out.
     #[test]
     fn unfinished_handshakes_close_nothing() {
         use super::super::client::Client;

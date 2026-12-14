@@ -33,8 +33,7 @@ impl Console {
         let num = |k: &str| v[k].as_u64().map(|n| n as usize);
         match cmd {
             // A starter (G6, §M.20): names, colours, filters and groups, by commands. (Not
-            // while the desk is locked: it renames and regroups channels, deep bug run
-            // 2026-11-09.)
+            // while the desk is locked: it renames and regroups channels.)
             "starter" if self.locked() => Err("the desk is locked".into()),
             "starter" => self.starter(v["name"].as_str().unwrap_or("")),
             // Plugins looked for again (§M.6); the list is `plugin_list`.
@@ -120,7 +119,7 @@ impl Console {
                         return Err("output: a source and/or a delay (ms)".into());
                     }
                     // The source checked before the delay is set: a refused one changes
-                    // nothing (bug run 2026-12: the delay stayed, with an error).
+                    // nothing (the delay stayed, with an error).
                     let src = match v.get("source") {
                         Some(src) => {
                             let src = src.as_str().ok_or("source: text")?;
@@ -471,7 +470,7 @@ impl Console {
         let patch = &desk_without_nulls(patch);
         // The desk's own output, its IEM flow's and its endpoints' (the full names
         // receivers see, published or not): following them would be the desk following
-        // itself (the IEM flow's was missing; bug run 2026-12).
+        // itself (the IEM flow's was missing).
         let own: Vec<String> = if patch.get("clock_device").is_some() {
             let desk = &self.shared.cfg.name;
             std::iter::once(self.shared.out.name().to_string())

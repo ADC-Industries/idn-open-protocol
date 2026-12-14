@@ -14,11 +14,11 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 /// The most a reply or announcement datagram carries (RFC 6762 §17: an mDNS packet fits
-/// the link's MTU unless it can't be split; a bug run: one datagram of every record was
+/// the link's MTU unless it can't be split; one datagram of every record was
 /// 21 KB at 64 channels and over 64 KB, never sent, at 128).
 pub const PACKET_MOST: usize = 1400;
-/// Questions of one query looked at, under every [`Questions`] rule (a bug run: a 9 KB
-/// query repeating one question 1300 times made megabyte replies; bug run 2026-12: under
+/// Questions of one query looked at, under every [`Questions`] rule (a 9 KB
+/// query repeating one question 1300 times made megabyte replies; under
 /// [`Questions::All`] too).
 pub const QUESTIONS_MOST: usize = 64;
 /// The largest [`OneShot::Flat`] reply datagram (RFC 6762 §17).
@@ -29,10 +29,10 @@ pub const LEGACY_DATAGRAMS: usize = 4;
 /// run: a spoofed 45-byte query brought 21 KB to anyone, as often as asked).
 pub const UNICAST_MOST_PER_SECOND: usize = 64;
 /// [`UnicastLimit::Shared`]: the most bytes of unicast replies a second, all askers
-/// together (a bug run).
+/// together.
 pub const UNICAST_BYTES_PER_SECOND: usize = 256 << 10;
 /// [`UnicastLimit::Shared`]: replies to one asker for the same questions a second (a
-/// lookup asks again when an answer is lost: a bug run).
+/// lookup asks again when an answer is lost).
 pub const UNICAST_REPEATS_PER_SECOND: usize = 3;
 /// The TTL of the host's address record (RFC 6762 §10: 120 s for host names).
 pub const HOST_TTL: u32 = 120;
@@ -48,7 +48,7 @@ const SECOND: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Questions {
     /// Each question once, at most [`QUESTIONS_MOST`], each record once in the answer; a
-    /// question counts when it added a record. The device (a bug run).
+    /// question counts when it added a record. The device.
     EachOnce,
     /// Every question as asked (but one asked again is answered once, and at most
     /// [`QUESTIONS_MOST`]); a question counts when a record matched it, even one the asker
@@ -125,7 +125,6 @@ pub enum UnicastLimit {
 pub enum MulticastLimit {
     /// A question answered by multicast isn't answered by multicast again within the
     /// second (its query's other questions are); a QU query isn't held back. The device
-    /// (a bug run).
     PerQuestion,
     /// A record (name, type and data) isn't multicast again on an interface within the second
     /// (RFC 6762 §6), and a query all of whose questions were so answered costs nothing.
@@ -466,7 +465,7 @@ pub fn answer(q: &Message, set: &RecordSet, rules: &Rules) -> Answer {
         RData::Ptr(t) => format!("{} {t:?}", r.rtype),
         _ => format!("{} {:?}", r.rtype, r.name),
     };
-    // Each question once, under every rule (bug run 2026-12: a query repeating one
+    // Each question once, under every rule (a query repeating one
     // question 1365 times held the responder for seconds; All answered every copy).
     for (name, qtype, qclass) in q.questions.iter().take(QUESTIONS_MOST) {
         let key = format!("{name:?}/{qtype}").to_ascii_lowercase();
@@ -581,8 +580,7 @@ pub fn answer_held(q: &Message, held: &[Group]) -> Option<(Vec<u8>, bool)> {
             for r in &g.records {
                 if dns::name_eq(name, &r.name) && (*qtype == r.rtype || *qtype == dns::TYPE_ANY) {
                     // Each record once: a query repeating one question (a few bytes each
-                    // with name compression) no longer multiplies the answer (bug run
-                    // 2026-12).
+                    // with name compression) no longer multiplies the answer.
                     if !answers.contains(r) {
                         answers.push(r.clone());
                     }
@@ -721,9 +719,9 @@ pub fn announcement(
 }
 
 /// The [`OneShot::Flat`] reply to the one-shot query `q`, from the multicast-form
-/// datagrams `packets`: its ID and first question echoed (a bug run: 64 long ones
+/// datagrams `packets`: its ID and first question echoed (64 long ones
 /// repeated in every datagram), every record once, without the cache-flush bit and with a
-/// TTL of at most 10 s, in as few datagrams as fit [`LEGACY_MOST`] bytes (a bug run:
+/// TTL of at most 10 s, in as few datagrams as fit [`LEGACY_MOST`] bytes (
 /// one datagram of 50–100 KB, past RFC 6762 §17's 9000, or not sent at all), at most
 /// [`LEGACY_DATAGRAMS`].
 pub fn legacy_flat(q: &Message, packets: &[Vec<u8>]) -> Vec<Vec<u8>> {
@@ -777,7 +775,7 @@ pub fn datagrams(q: &Message, a: Answer, legacy: bool, rules: &Rules) -> Vec<Vec
         } => {
             // As the NDI responder had it: an additional record that is an answer too
             // only once, as an answer; repeats in a row once. (Looked up in a set: a
-            // search of the answers for each was quadratic, bug run 2026-12.)
+            // search of the answers for each was quadratic.)
             let answered: HashSet<&Record> = answers.iter().collect();
             additional.retain(|r| !answered.contains(r));
             additional.dedup();
@@ -849,7 +847,7 @@ pub struct Sent {
 impl Sent {
     /// The key a record is remembered under with [`MulticastLimit::PerRecord`]: its data
     /// too, as RFC 6762 §6 counts it (a service type's instances' PTRs share a name and a
-    /// type: one sent held back the others for a second; bug run 2026-12).
+    /// type: one sent held back the others for a second).
     fn key(r: &Record, iface: Ipv4Addr) -> (String, u16, Ipv4Addr) {
         let name = r.name.join(".").to_ascii_lowercase();
         (format!("{name}\0{:?}", r.data), r.rtype, iface)
@@ -924,7 +922,7 @@ pub type Out = (Vec<u8>, Option<SocketAddr>);
 /// set on `iface`, called only once the asker may get a reply; `held` are the records the
 /// responder holds for itself, answered first, in a datagram of their own
 /// ([`answer_held`]). One-shot queries (from another port than 5353) are answered every
-/// time within the unicast limit (a bug run).
+/// time within the unicast limit.
 #[allow(clippy::too_many_arguments)]
 pub fn reply(
     q: &Message,

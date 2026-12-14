@@ -1,7 +1,7 @@
 //! Large files through the link's API (idn-link.md §L.9.2, idn-site-manager.md §SM.11):
 //! an application's uploads, the files kept, one opened to be served, one deleted, one
 //! offered to a machine. An operator's, as the inbox and what goes down to machines are.
-//! Each operation is written once here (code review 2026-12): a handler checks its
+//! Each operation is written once here: a handler checks its
 //! caller's role, reads its request, calls one of these with the name the caller is
 //! audited under, and writes the answer or [`ApiError`]. What is HTTP's stays in the
 //! handler: an upload's body as a stream and its length, and a file served with the

@@ -246,8 +246,7 @@ impl Events {
     /// caller then reads the whole state again).
     ///
     /// A place past the newest (from before this program restarted, its count from 0
-    /// again): all the events kept, and lost (missed silently otherwise; bug run
-    /// 2026-12-02).
+    /// again): all the events kept, and lost (missed silently otherwise).
     pub fn since_numbered(&self, seq: u64) -> (Vec<(u64, Value)>, u64, bool) {
         let g = self.inner.lock_ok();
         if seq > g.seq {
@@ -361,7 +360,7 @@ pub fn loss_cause(reason: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     /// A client's place from before a restart (past the newest now): every event kept,
-    /// and told lost, at once (bug run 2026-12-02).
+    /// and told lost, at once.
     #[test]
     fn a_place_from_before_a_restart_is_lost_not_silent() {
         let p = super::Events::new();

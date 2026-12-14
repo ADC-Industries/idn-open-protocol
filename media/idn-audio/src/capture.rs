@@ -352,7 +352,7 @@ impl Capture {
             let err_state = state.clone();
             // The first error said, then at most one line every 10 s with the count, as
             // playback's: a card overrunning at 128 frames (about 30 a second) wrote a
-            // line each time from the stream's own thread (bug run 2026-12).
+            // line each time from the stream's own thread.
             let mut said =
                 idn_open_protocol::log::Throttle::new(std::time::Duration::from_secs(10));
             let on_err = move |e: cpal::Error| {
@@ -799,7 +799,7 @@ impl Work {
                     .get_or_insert(if n > 0 { sum / n as f64 } else { lead_ms });
             if (lead_ms - base).abs() > RESYNC_MS {
                 // The timecodes moved on by the sound lost (or back by what came late),
-                // so they stay with the clock (code review: behind it by every gap, for
+                // so they stay with the clock (behind it by every gap, for
                 // as long as the capture ran).
                 if let Some(tc) = &mut self.base_tc {
                     *tc += ((base - lead_ms) * 10_000.0) as i64;
@@ -1042,7 +1042,7 @@ mod tests {
     }
 
     /// Input lost for 200 ms (a stalled device): the timecodes after it move on by that
-    /// much, so they stay with the clock (code review: 200 ms behind from then on).
+    /// much, so they stay with the clock (200 ms behind from then on).
     #[test]
     fn timecodes_move_on_by_lost_input() {
         let (tx, rx) = mpsc::channel();

@@ -261,7 +261,7 @@ impl TrustedProxies {
 /// `X-Forwarded-Proto` (its last entry: the one the nearest proxy set; trimmed, any
 /// case) or, with none, Cloudflare's `CF-Visitor` (`{"scheme":"https"}`). The headers of
 /// anyone else are not believed (anyone can send them). Gives a yes or no only: never
-/// put a header's own value into a URL (consistency round 2026-12-02).
+/// put a header's own value into a URL.
 pub fn came_by_https<H: Headers + ?Sized>(
     h: &H,
     peer: IpAddr,
@@ -322,7 +322,7 @@ fn origin_is_host<H: Headers + ?Sized>(h: &H, scheme: Option<&str>) -> bool {
         return false;
     }
     // `https://h` is `h:443`; behind a proxy that rewrites Host, the host the browser
-    // asked for is in `X-Forwarded-Host` (bug run 2026-12-02: a Site Manager UI's changes
+    // asked for is in `X-Forwarded-Host` (a Site Manager UI's changes
     // failed through its tunnel). Taken from anyone: a page elsewhere can't send it, nor
     // the change header this guards, without a CORS preflight that is never approved.
     let norm = |a: &str| {
@@ -525,7 +525,7 @@ mod tests {
         assert!(!same_origin(&map(&[("origin", "null"), ("host", "site")])));
         // An Origin with no Host: not this server's.
         assert!(!same_origin(&map(&[("origin", "http://site")])));
-        // A default port on either side; a proxy's X-Forwarded-Host (bug run 2026-12-02).
+        // A default port on either side; a proxy's X-Forwarded-Host.
         assert!(same_origin(&map(&[
             ("origin", "https://sm.example"),
             ("host", "sm.example:443")

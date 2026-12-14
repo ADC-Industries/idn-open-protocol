@@ -248,7 +248,7 @@ impl Channel {
             }
             let (used, port) = (conn.clone(), conn.port());
             // (Under way: the connection isn't idle while the answer is awaited, however
-            // long the caller allows; bug run 2026-12.)
+            // long the caller allows.)
             let busy = self.transfer(to, &used);
             let r = request_on(conn, &req, left);
             drop(busy);
@@ -378,14 +378,14 @@ impl Channel {
         }
         let info = self.file_info(id, path)?;
         // The file as it is now: a fetch must get this one, not what its path leads to
-        // by then (a folder on the way swapped for a link; bug run 2026-11-24).
+        // by then (a folder on the way swapped for a link).
         let ident = file_identity(path);
         let mut offers = self.offers.lock_ok();
         offers.retain(|_, (_, at, _)| at.elapsed() < OFFER_LIFE);
         offers.insert(id.to_owned(), (path.to_owned(), Instant::now(), ident));
         drop(offers);
         let xml = file_element(&info).to_xml();
-        // A device's endpoints in turn until one takes it (bug run 2026-11-24: the Node's
+        // A device's endpoints in turn until one takes it (the Node's
         // refusal ended it, and a program beside it was never offered the file).
         self.request_any(to, "idn.file.push", xml.as_bytes(), timeout, true)
     }

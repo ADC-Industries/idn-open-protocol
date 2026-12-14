@@ -148,7 +148,7 @@ impl Node {
             .with_attr("reason", reason);
         self.request(e.clone())?;
         // Sent again after a reconnect, as registrations are: a Node that restarted knew
-        // no hold, and the program never heard (bug run 2026-12-02).
+        // no hold, and the program never heard.
         self.conn.regs.lock_ok().insert(HOLD_KEY.to_owned(), e);
         Ok(())
     }

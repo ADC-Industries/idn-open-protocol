@@ -146,7 +146,7 @@ impl Streams {
         let t = target.split_once("://").map_or(target, |x| x.1);
         let host = t.split(['/', '?']).next().unwrap_or(t);
         // No login in a name (the state reaches every client); `[v6]:port` and a bare
-        // IPv6 address read as hosts (consistency round 2026-12-02).
+        // IPv6 address read as hosts.
         let host = host.rsplit_once('@').map_or(host, |x| x.1);
         let host = idn_common::net::split_host(host).0;
         if target.contains("://") {
@@ -495,7 +495,7 @@ impl Streams {
             return Err("at most 7 input tracks".into());
         }
         let gateway = Arc::new(Gateway::new(self.ff.clone()));
-        // The program's sound, at the switcher's rate (a bug run).
+        // The program's sound, at the switcher's rate.
         gateway.set_rate(sw.rate());
         let id = gateway
             .add_with(
@@ -590,7 +590,7 @@ impl Streams {
     ) -> Result<u64, String> {
         use idn_ffmpeg::gateway::Gateway;
         let gateway = Arc::new(Gateway::new(self.ff.clone()));
-        // A mix's sound is at the switcher's rate (a bug run).
+        // A mix's sound is at the switcher's rate.
         gateway.set_rate(sw.rate());
         let settings = settings_of(gateway.default_settings(), v)?;
         let id = gateway
@@ -628,7 +628,7 @@ impl Streams {
 
     /// Mixes' streams and recordings whose mix is gone, fed again by the mix now of the
     /// same name (a setup loaded makes its mixes again under new ids): they stopped
-    /// writing for good, with nothing said (deep bug run 2026-11-09). One whose mix
+    /// writing for good, with nothing said. One whose mix
     /// doesn't come back is shown by the health watch ("nothing to send").
     #[cfg(feature = "ffmpeg")]
     pub(super) fn reattach_mixes(&self, sw: &Switcher) {
@@ -687,7 +687,7 @@ impl Streams {
         #[cfg(feature = "ffmpeg")]
         {
             use idn_ffmpeg::gateway::{Container, Destination, Gateway};
-            // (Out of range is an error, not another input: bug run 2026-12.)
+            // (Out of range is an error, not another input.)
             let input = u32::try_from(v["input"].as_u64().ok_or("input: an input id")?)
                 .map_err(|_| "input: no such input")?;
             let f = v["file"].as_str().ok_or("file: a .mp4 or .mkv path")?;

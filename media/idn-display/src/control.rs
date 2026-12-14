@@ -220,7 +220,7 @@ static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 
 /// Ten latency probes, 200 ms apart (R.25 stage 2): each answered after the source's next
 /// picture; the median and worst round trip on the console. One run at a time: whether
-/// this one started (bug run 2026-12: a second run cleared the first's answers, and the
+/// this one started (a second run cleared the first's answers, and the
 /// first's end the second's probes).
 fn probe(link: Arc<receive::Link>) -> bool {
     if PROBING.swap(true, Ordering::AcqRel) {
@@ -283,7 +283,7 @@ mod tests {
     use super::*;
 
     /// A second run while one is under way isn't started; once it is over, one is
-    /// (bug run 2026-12: overlapping runs spoiled each other's numbers).
+    /// (overlapping runs spoiled each other's numbers).
     #[test]
     fn one_probe_run_at_a_time() {
         let link = Arc::new(receive::Link::default());

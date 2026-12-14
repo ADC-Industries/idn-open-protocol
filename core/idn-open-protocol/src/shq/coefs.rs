@@ -400,7 +400,7 @@ pub fn reconstruct(c: &CoefPicture) -> Picture {
 /// One row of 8 × 8 blocks of plane `p` reconstructed into `rows` (its rows from the
 /// block row's top).
 pub(super) fn reconstruct_row(p: &CoefPlane, by: usize, rows: &mut [u8]) {
-    // Looked up once for the row, not for each block (bug run 2026-12).
+    // Looked up once for the row, not for each block.
     let precision = idct::idct_precision();
     for bx in 0..p.bw {
         let b = &p.blocks[3 * (by * p.bw + bx)..][..3];

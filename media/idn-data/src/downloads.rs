@@ -292,7 +292,7 @@ impl Downloads {
         let prog = self.inner.tool.program()?;
         let out = Command::new(prog)
             // (No config file read: one planted in the folder or the account's config
-            // could add `--exec`; a bug round.)
+            // could add `--exec`.)
             .args(["--ignore-config", "-J", "--no-playlist", "--no-warnings", "--no-colors"])
             .arg(url)
             .stdin(Stdio::null())
@@ -332,7 +332,7 @@ impl Downloads {
         {
             let mut jobs = self.inner.jobs.lock_ok();
             // Two of the same would write the same file (not yet started counts: it went
-            // through before yt-dlp was running; a bug round).
+            // through before yt-dlp was running).
             if jobs
                 .iter()
                 .any(|j| !j.state.finished() && j.url == url && j.choice == choice && j.folder == out)
@@ -506,7 +506,7 @@ impl Downloads {
 pub fn folder_in(media: &std::path::Path, folder: &str) -> Result<PathBuf, String> {
     let mut p = media.to_path_buf();
     // A folder already there (made in a file manager: "Aux", "Songs.") is still reached
-    // when it is merely not Windows-safe; a new one must be (bug run 2026-12-02).
+    // when it is merely not Windows-safe; a new one must be.
     let there = |p: &std::path::Path, part: &str| {
         !part.starts_with('.')
             && !part.contains(['\\', ':'])
@@ -538,7 +538,7 @@ fn check_url(url: &str) -> Result<(), String> {
 
 /// An address a download may come from: not this machine, and not IPv4 link-local
 /// (`169.254/16`, a cloud's metadata service among them) either, as the Node's
-/// `request_download` (a bug run: the two differed). Feeds keep the LAN rule.
+/// `request_download` (the two differed). Feeds keep the LAN rule.
 fn download_host_ok(ip: std::net::IpAddr) -> bool {
     let link_local = match ip.to_canonical() {
         std::net::IpAddr::V4(a) => a.is_link_local(),
@@ -550,7 +550,7 @@ fn download_host_ok(ip: std::net::IpAddr) -> bool {
 /// The link's host is looked up and every address it gives must pass `ok`: yt-dlp makes
 /// its own lookup, so any one of them could be the one it uses. Off with `--local-feeds`
 /// ([`crate::LOCAL_FEEDS`]), as for feeds. A redirect yt-dlp follows by itself (to this
-/// machine among others) isn't seen here (consistency round 2026-12-02).
+/// machine among others) isn't seen here.
 fn check_host(u: &str, ok: fn(std::net::IpAddr) -> bool) -> Result<(), String> {
     let (rest, port) = match u.split_once("://") {
         Some(("https", r)) => (r, 443),
@@ -643,7 +643,7 @@ fn progress(line: &str) -> Option<Progress> {
 
 /// yt-dlp's output template: [`FILE_NAME`] in folder `out`, a `%` in the folder's path
 /// written `%%` (yt-dlp reads the whole as a template: "Easter 50%" failed, a folder
-/// named `%(id)s` became a field; bug run 2026-12). A path that isn't UTF-8 goes as it is.
+/// named `%(id)s` became a field). A path that isn't UTF-8 goes as it is.
 fn out_template(out: &std::path::Path) -> std::ffi::OsString {
     let dir: std::ffi::OsString = match out.to_str() {
         Some(s) => s.replace('%', "%%").into(),
@@ -712,7 +712,7 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
                 drop(jobs);
                 let mut c = child.lock_ok();
                 stop(&mut c);
-                // Reaped, or it stays a zombie until the Node ends (bug run 2026-12).
+                // Reaped, or it stays a zombie until the Node ends.
                 let _ = c.wait();
                 return;
             }
@@ -764,8 +764,7 @@ fn run(inner: &Arc<Inner>, id: u64, url: &str, sel: Vec<String>, out: &std::path
         }
     }
     // Waited for a look at a time, its lock not held across the wait: a cancel takes it
-    // under the jobs' lock, and a yt-dlp that outlived its output held both up (bug run
-    // 2026-12).
+    // under the jobs' lock, and a yt-dlp that outlived its output held both up.
     let status = loop {
         let r = child.lock_ok().try_wait();
         match r {
@@ -928,7 +927,7 @@ mod tests {
     }
 
     /// A yt-dlp that closed its output but runs on doesn't hold up a cancel (nor, the
-    /// jobs' lock held meanwhile, every other call; bug run 2026-12).
+    /// jobs' lock held meanwhile, every other call).
     #[cfg(unix)]
     #[test]
     fn a_cancel_isnt_held_up_by_the_wait() {

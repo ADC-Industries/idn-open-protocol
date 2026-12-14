@@ -24,7 +24,7 @@ impl Route {
     pub(super) fn wait(&self, seen: u64, timeout: Duration) -> (Option<(String, SocketAddr)>, u64) {
         use idn_common::sync::CondvarOk as _;
         let now = self.now.lock_ok();
-        // A poisoned lock waits on rather than panicking (consistency round 2026-12-02).
+        // A poisoned lock waits on rather than panicking.
         let (now, _) = self
             .changed
             .wait_timeout_while_ok(now, timeout, |n| n.1 == seen);
@@ -85,7 +85,7 @@ impl TallyHub {
     pub(super) fn update(self: &Arc<Self>) {
         {
             // (Worked out under `sent`: two receivers' changes at once could store the
-            // older combination last; bug run 2026-11-25.)
+            // older combination last.)
             let mut sent = self.sent.lock_ok();
             let (combined, _) = self.members_now();
             if sent.0 == combined {
@@ -154,7 +154,7 @@ impl TallyHub {
 /// A text message on a receiver's connection, with timecode 0 as senders write it (§1.2).
 /// A write that fails (or times out part way)
 /// leaves the stream cut mid-message: the connection is shut, not written on after it (the
-/// receiver read the next message from the middle of this one; a bug round).
+/// receiver read the next message from the middle of this one).
 pub(super) fn send_text(s: &Mutex<TcpStream>, k: u16, xml: &str) -> io::Result<()> {
     let mut w = s.lock_ok();
     let r = w.write_all(&Frame::text(k, 0, xml).encode());
@@ -193,7 +193,7 @@ pub(super) fn tell_refused_later(s: TcpStream, why: String) {
             .spawn(move || {
                 for (mut s, why) in rx {
                     // Accepted from a non-blocking listener: on Windows and macOS the
-                    // socket is non-blocking too, and the timeout did nothing (a bug run:
+                    // socket is non-blocking too, and the timeout did nothing (
                     // the receiver's first message was rarely there yet).
                     let _ = s.set_nonblocking(false);
                     // A second for the whole first message, and 64 KB of it at most (a bug

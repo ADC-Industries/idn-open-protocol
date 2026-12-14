@@ -158,8 +158,7 @@ mod imp {
             std::mem::forget(state);
             *hwnd_out.lock_ok() = Some(hwnd as usize);
             ShowWindow(hwnd, SW_SHOW);
-            // What `show` queued before the window existed (it had no window to post to;
-            // bug run 2026-12).
+            // What `show` queued before the window existed (it had no window to post to).
             PostMessageW(hwnd, WM_CHAT_INCOMING, 0, 0);
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -204,8 +203,7 @@ mod imp {
                     0
                 }
                 // Closed by the operator: hidden, not destroyed, so the next message brings
-                // it up again (destroyed, every later message went nowhere; bug run
-                // 2026-12).
+                // it up again (destroyed, every later message went nowhere).
                 WM_CLOSE => {
                     ShowWindow(hwnd, SW_HIDE);
                     0

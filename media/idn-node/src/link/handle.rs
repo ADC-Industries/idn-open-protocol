@@ -229,7 +229,7 @@ impl LinkHandle {
             .taking
             .store(true, std::sync::atomic::Ordering::Relaxed);
         // The wait counted from here, the turn behind another caller's included (it waited
-        // that caller's whole wait first; bug run 2026-12).
+        // that caller's whole wait first).
         let deadline = tokio::time::Instant::now() + wait;
         let Ok(mut rx) = tokio::time::timeout_at(deadline, commands.rx.lock()).await else {
             return Ok(None);

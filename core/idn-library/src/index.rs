@@ -5,9 +5,23 @@
 //!
 //! An item keeps its id when it is renamed or moved: a file that appears where one went
 //! away, with the same size and time (a move keeps both), or the same SHA-256 once known,
-//! is that item. Ids are 16 hex digits, random.
+//! is that item. Also when it comes back after a look found it gone (moved away by hand
+//! and back, a sync tool's or an editor's save by rename): an item removed that way is
+//! kept aside for [`GONE_KEPT_S`], and a file that appears meanwhile with its size and
+//! time (at its old path first), or later its SHA-256, is that item again. Ids are 16 hex
+//! digits, random.
+//!
+//! Written as a snapshot (`index.json`) and a journal of changes beside it
+//! ([`journal::JOURNAL_FILE`]): a change writes a line, not the whole index; the journal is
+//! folded into the snapshot now and then. Beside items: sets ([`Set`]), aliases (an id merged
+//! into another answers as that one), and each item's kind, attachments, programs' data and
+//! revision.
 
-use super::{META_DIR, kind_of, shown};
+mod journal;
+
+pub use journal::JOURNAL_FILE;
+
+use super::META_DIR;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
@@ -20,12 +34,17 @@ pub const INDEX_FILE: &str = "index.json";
 pub const TRASH_DIR: &str = "trash";
 /// Changes kept for catching up (an older place answers `missed`).
 pub const CHANGES_KEPT: usize = 1000;
+/// How long an item whose file went away is kept aside, to be that item again when its
+/// file comes back (seconds; [`Index::set_gone_kept_s`]).
+pub const GONE_KEPT_S: u64 = 24 * 3600;
+/// At most this many items kept aside so (the oldest let go first).
+pub const GONE_KEPT_MAX: usize = 10_000;
 /// How long a deleted item stays in the trash, unless the library says otherwise
 /// ([`Index::set_trash_days`], 1–365).
 pub const TRASH_DAYS: u64 = 30;
 
 /// One item as the index keeps it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Entry {
     /// Its lasting id (16 hex digits).
     pub id: String,
@@ -44,6 +63,104 @@ pub struct Entry {
     pub title: String,
     /// Words to find it by ("intro", "Christmas").
     pub tags: Vec<String>,
+    /// What it is: `video`, `picture`, `sound`, `font`, `document`, `subtitle`, `package`
+    /// or `other` (by its file's ending when it came in, unless given).
+    pub kind: String,
+    /// The item this one goes with (a video's subtitles), if any: it follows that item
+    /// (sets, pins, backup, delete and restore), with its `role` there (`subtitle`).
+    pub attached_to: Option<String>,
+    pub role: String,
+    /// Programs' own data on it, by holder: JSON text, at most [`MAX_DATA`] bytes each.
+    pub data: BTreeMap<String, String>,
+    /// Goes up with every change to the item told on the changes feed: a change made
+    /// against an older one was made without seeing the newer.
+    pub rev: u64,
+    /// A font's names, read from its file.
+    pub font: Option<FontNames>,
+}
+
+/// A font's names as its file gives them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FontNames {
+    /// "Open Sans".
+    pub family: String,
+    /// "Bold Italic".
+    pub style: String,
+    /// 100–900 (400 regular, 700 bold).
+    pub weight: u16,
+}
+
+/// A set: a named, ordered list of items, in a tree of sets (one parent each). No file is
+/// copied or moved by being in a set; an item may be in any number.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Set {
+    /// Its lasting id (16 hex digits).
+    pub id: String,
+    pub name: String,
+    /// Its parent set; `None`: top level.
+    pub parent: Option<String>,
+    /// The holder that owns it (`show-app`): only a caller giving that holder, or an
+    /// administrator, changes it. `None`: anyone allowed.
+    pub holder: Option<String>,
+    /// Its items, in order (an id in the trash kept, not listed; an alias listed as the
+    /// item it is now).
+    pub items: Vec<String>,
+    /// Its child sets, in order.
+    pub children: Vec<String>,
+    /// Who may see and change it (a top-level set's; its children follow it). `None`:
+    /// everyone who may use the library sees it, whoever may upload changes it.
+    pub rights: Option<Rights>,
+    /// Goes up with every change to it.
+    pub rev: u64,
+}
+
+/// Who may see and change a top-level set: roles (`admin`, `operator`, `viewer`) and user
+/// names.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Rights {
+    pub see: Vec<String>,
+    pub edit: Vec<String>,
+}
+
+/// A folder indexed in place (a NAS share) and its switches.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Root {
+    /// Its full path.
+    pub path: PathBuf,
+    /// The library may write there (moves, deletes, merges, uploads into it). Off: read-only
+    /// to the library.
+    pub write: bool,
+    /// Every file taken in, not only media.
+    pub all_files: bool,
+    /// Its items, sets and aliases kept in the share's own `.library/`, so every server
+    /// indexing it sees the same ids.
+    pub shared_index: bool,
+}
+
+/// At most this many bytes of a holder's data on an item.
+pub const MAX_DATA: usize = 8 * 1024;
+/// At most this many sets.
+pub const MAX_SETS: usize = 10_000;
+/// Sets at most this many levels deep.
+pub const MAX_SET_DEPTH: usize = 16;
+/// At most this many items in one set.
+pub const MAX_SET_ITEMS: usize = 50_000;
+
+/// The start of a refusal for a change sent against an older revision: then a space and
+/// the thing as it is now, as JSON ([`changed_elsewhere`]).
+pub const CHANGED_ELSEWHERE: &str = "changed_elsewhere";
+
+/// The refusal for a change sent with revision `sent` of a thing now at `now` (an item's
+/// or a set's JSON, with its `rev`): [`CHANGED_ELSEWHERE`], a space and `now`. The person
+/// chooses: load that copy, or send again with `"overwrite": true`.
+pub fn changed_elsewhere(now: &Value) -> String {
+    format!("{CHANGED_ELSEWHERE} {now}")
+}
+
+/// Whether a change carrying request `v`'s `rev` may go ahead on a thing at revision
+/// `now`: no `rev` given (latest wins), the same one, or `"overwrite": true`.
+pub fn rev_ok(v: &Value, now: u64) -> bool {
+    v["overwrite"] == true || v["rev"].as_u64().is_none_or(|r| r == now)
 }
 
 /// A deleted item waiting in the trash.
@@ -55,19 +172,25 @@ pub struct Trashed {
     pub at: u64,
     /// By whom (a machine's name).
     pub by: String,
+    /// Merged into another item, not deleted: `{"into", …}` as the merge kept it (what an
+    /// unmerge puts back).
+    pub merged: Option<Value>,
 }
 
-/// What happened to an item ([`Index::changes`]).
+/// What happened to an item or a set ([`Index::changes`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     /// Its place (ask from here next).
     pub seq: u64,
     /// `added`, `removed`, `changed` (renamed, moved, rewritten, hashed), or
     /// `removed_in_use`: deleted although held in use, its holders overridden on purpose
-    /// ([`Index::delete_in_use`]).
+    /// ([`Index::delete_in_use`]); `set_changed`, `merged`, `unmerged`, `data_changed`.
     pub kind: &'static str,
-    /// The item's id.
+    /// The item's id (a set's for `set_changed`).
     pub id: String,
+    /// More about it, as fields beside `seq`, `kind` and `id` on the feed (`merged`:
+    /// `{"into"}`; `set_changed`: `{"what", "rev", …}`).
+    pub detail: Option<Value>,
 }
 
 /// A title's most characters ([`Index::set_info`]).
@@ -87,25 +210,44 @@ pub const MAX_HOLDER_NAME: usize = 64;
 /// The index.
 #[derive(Debug, Default)]
 pub struct Index {
-    items: BTreeMap<String, Entry>,
-    trash: BTreeMap<String, Trashed>,
+    pub(crate) items: BTreeMap<String, Entry>,
+    pub(crate) trash: BTreeMap<String, Trashed>,
     /// Holder → the ids it holds in use.
-    marks: BTreeMap<String, BTreeSet<String>>,
-    changes: VecDeque<Change>,
-    seq: u64,
-    dir: PathBuf,
+    pub(crate) marks: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) changes: VecDeque<Change>,
+    pub(crate) seq: u64,
+    pub(crate) dir: PathBuf,
     /// Days a deleted item stays in the trash (0 in a fresh index: [`TRASH_DAYS`]).
-    trash_days: u64,
-    /// Folders indexed in place (a NAS share), by name: read-only to the library, their
+    pub(crate) trash_days: u64,
+    /// Items whose files a look found gone, with when (Unix seconds), oldest first: one
+    /// whose file comes back is that item again ([`GONE_KEPT_S`]).
+    pub(crate) gone: VecDeque<(Entry, u64)>,
+    /// How long those are kept (0: [`GONE_KEPT_S`]).
+    pub(crate) gone_kept_s: u64,
+    /// Items a look found new, until their SHA-256 is worked out (not kept in the file):
+    /// only such a one can be an item kept aside again by its SHA-256.
+    pub(crate) fresh: BTreeSet<String>,
+    /// Folders indexed in place (a NAS share), by name, with their switches: their
     /// items' paths `@NAME/…`.
-    roots: BTreeMap<String, PathBuf>,
+    pub(crate) roots: BTreeMap<String, Root>,
     /// The library's folders as last looked at (not kept in the file).
-    folders: Vec<String>,
+    pub(crate) folders: Vec<String>,
     /// Path → ids and SHA-256 → ids, kept with `items` (through [`Index::put`] and
-    /// [`Index::take`]) so a lookup doesn't scan every item (bug run 2026-12; not kept in
+    /// [`Index::take`]) so a lookup doesn't scan every item (not kept in
     /// the file).
-    paths: HashMap<String, BTreeSet<String>>,
-    shas: HashMap<String, BTreeSet<String>>,
+    pub(crate) paths: HashMap<String, BTreeSet<String>>,
+    pub(crate) shas: HashMap<String, BTreeSet<String>>,
+    /// An item's id → the ids attached to it (kept with `items`; not kept in the file).
+    pub(crate) attached: HashMap<String, BTreeSet<String>>,
+    /// Aliases: an id merged into another → the id it answers as now (kept for ever).
+    pub(crate) aliases: BTreeMap<String, String>,
+    /// The other way: an item's id → its aliases (kept with `aliases`; not in the file).
+    pub(crate) alias_of: HashMap<String, BTreeSet<String>>,
+    /// The sets, by id, and the top-level ones in order.
+    pub(crate) sets: BTreeMap<String, Set>,
+    pub(crate) top_sets: Vec<String>,
+    /// What the files on disk hold now ([`journal`]).
+    pub(crate) written: std::cell::RefCell<journal::Written>,
 }
 
 /// An indexed folder's name ([`Index::add_root`]): 1–32 letters, digits, `-`, `_`.
@@ -131,27 +273,171 @@ fn new_id() -> String {
     idn_common::hex::hex(&idn_open_protocol::random::secure_random::<8>())
 }
 
+/// The strings of JSON array `v` (others left out).
+fn strings(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// What a file is by its name's ending, for an item ([`Entry::kind`]):
+/// [`crate::filekinds::kind_by_name`].
+pub fn kind_for(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    crate::filekinds::kind_by_name(name).to_owned()
+}
+
 impl Entry {
-    fn to_json(&self) -> Value {
-        json!({"id": self.id, "path": self.path, "size": self.size, "mtime": self.mtime,
-            "sha256": self.sha256, "added": self.added, "title": self.title, "tags": self.tags})
+    /// A new item with id `id` for the file at `path` with `size` and `mtime`, come in now.
+    pub fn new(id: String, path: String, size: u64, mtime: u64) -> Entry {
+        Entry {
+            kind: kind_for(&path),
+            id,
+            path,
+            size,
+            mtime,
+            added: idn_common::epoch::secs(),
+            ..Default::default()
+        }
     }
 
-    fn from_json(v: &Value) -> Option<Entry> {
+    /// Its data of `holder`, as JSON.
+    pub fn data_of(&self, holder: &str) -> Option<Value> {
+        self.data
+            .get(holder)
+            .and_then(|t| serde_json::from_str(t).ok())
+    }
+
+    pub(crate) fn to_json(&self) -> Value {
+        let mut v = json!({"id": self.id, "path": self.path, "size": self.size, "mtime": self.mtime,
+            "sha256": self.sha256, "added": self.added, "title": self.title, "tags": self.tags,
+            "kind": self.kind, "rev": self.rev});
+        if let Some(a) = &self.attached_to {
+            v["attached_to"] = json!(a);
+            v["role"] = json!(self.role);
+        }
+        if !self.data.is_empty() {
+            v["data"] = Value::Object(
+                self.data
+                    .keys()
+                    .filter_map(|h| Some((h.clone(), self.data_of(h)?)))
+                    .collect(),
+            );
+        }
+        if let Some(f) = &self.font {
+            v["font"] = json!({"family": f.family, "style": f.style, "weight": f.weight});
+        }
+        v
+    }
+
+    pub(crate) fn from_json(v: &Value) -> Option<Entry> {
+        let path = v["path"].as_str()?.to_owned();
         Some(Entry {
             id: v["id"].as_str()?.to_owned(),
-            path: v["path"].as_str()?.to_owned(),
             size: v["size"].as_u64().unwrap_or(0),
             mtime: v["mtime"].as_u64().unwrap_or(0),
             sha256: v["sha256"].as_str().map(str::to_owned),
             added: v["added"].as_u64().unwrap_or(0),
             title: v["title"].as_str().unwrap_or("").to_owned(),
-            tags: v["tags"]
-                .as_array()
+            tags: strings(&v["tags"]),
+            kind: v["kind"]
+                .as_str()
+                .map_or_else(|| kind_for(&path), str::to_owned),
+            attached_to: v["attached_to"].as_str().map(str::to_owned),
+            role: v["role"].as_str().unwrap_or("").to_owned(),
+            data: v["data"]
+                .as_object()
                 .into_iter()
                 .flatten()
-                .filter_map(|t| t.as_str().map(str::to_owned))
+                .map(|(h, d)| (h.clone(), d.to_string()))
                 .collect(),
+            rev: v["rev"].as_u64().unwrap_or(0),
+            font: v["font"].as_object().map(|f| FontNames {
+                family: f["family"].as_str().unwrap_or("").to_owned(),
+                style: f["style"].as_str().unwrap_or("").to_owned(),
+                weight: f["weight"].as_u64().unwrap_or(400).min(1000) as u16,
+            }),
+            path,
+        })
+    }
+}
+
+impl Trashed {
+    pub(crate) fn to_json(&self) -> Value {
+        let mut v = json!({"entry": self.entry.to_json(), "at": self.at, "by": self.by});
+        if let Some(m) = &self.merged {
+            v["merged"] = m.clone();
+        }
+        v
+    }
+
+    pub(crate) fn from_json(v: &Value) -> Option<Trashed> {
+        Some(Trashed {
+            entry: Entry::from_json(&v["entry"])?,
+            at: v["at"].as_u64().unwrap_or(0),
+            by: v["by"].as_str().unwrap_or("").to_owned(),
+            merged: (!v["merged"].is_null()).then(|| v["merged"].clone()),
+        })
+    }
+}
+
+impl Rights {
+    pub(crate) fn to_json(&self) -> Value {
+        json!({"see": self.see, "edit": self.edit})
+    }
+
+    pub(crate) fn from_json(v: &Value) -> Option<Rights> {
+        v.is_object().then(|| Rights {
+            see: strings(&v["see"]),
+            edit: strings(&v["edit"]),
+        })
+    }
+}
+
+impl Set {
+    /// As the library answers and keeps it (the items as kept: the answers list them as
+    /// they are now).
+    pub fn to_json(&self) -> Value {
+        json!({"id": self.id, "name": self.name, "parent": self.parent, "holder": self.holder,
+            "items": self.items, "children": self.children,
+            "rights": self.rights.as_ref().map(Rights::to_json), "rev": self.rev})
+    }
+
+    pub fn from_json(v: &Value) -> Option<Set> {
+        Some(Set {
+            id: v["id"].as_str()?.to_owned(),
+            name: v["name"].as_str().unwrap_or("").to_owned(),
+            parent: v["parent"].as_str().map(str::to_owned),
+            holder: v["holder"].as_str().map(str::to_owned),
+            items: strings(&v["items"]),
+            children: strings(&v["children"]),
+            rights: Rights::from_json(&v["rights"]),
+            rev: v["rev"].as_u64().unwrap_or(0),
+        })
+    }
+}
+
+impl Root {
+    pub(crate) fn to_json(&self) -> Value {
+        json!({"path": self.path.to_string_lossy(), "write": self.write,
+            "all_files": self.all_files, "shared_index": self.shared_index})
+    }
+
+    /// As kept: an object, or (before the switches) the path alone.
+    pub(crate) fn from_json(v: &Value) -> Option<Root> {
+        if let Some(p) = v.as_str() {
+            return Some(Root {
+                path: PathBuf::from(p),
+                ..Default::default()
+            });
+        }
+        Some(Root {
+            path: PathBuf::from(v["path"].as_str()?),
+            write: v["write"] == true,
+            all_files: v["all_files"] == true,
+            shared_index: v["shared_index"] == true,
         })
     }
 }
@@ -175,7 +461,7 @@ impl Index {
     }
 
     /// The index of the library at `dir` (empty when there is none yet); an error when
-    /// its file is there but can't be read (a bug run: read as empty, every item got a new
+    /// its file is there but can't be read (read as empty, every item got a new
     /// id, and marks, the trash and the indexed folders were lost at the next save).
     pub fn load(dir: &Path) -> io::Result<Index> {
         let mut ix = Index {
@@ -201,68 +487,191 @@ impl Index {
                 ),
             )
         })?;
-        ix.seq = v["seq"].as_u64().unwrap_or(0);
-        ix.trash_days = v["trash_days"].as_u64().unwrap_or(0);
-        if let Some(r) = v["roots"].as_object() {
-            for (name, p) in r {
-                if let Some(p) = p.as_str() {
-                    ix.roots.insert(name.clone(), PathBuf::from(p));
-                }
-            }
-        }
+        ix.take_meta(&v);
         for e in v["items"].as_array().into_iter().flatten() {
             if let Some(e) = Entry::from_json(e) {
                 ix.put(e);
             }
         }
         for t in v["trash"].as_array().into_iter().flatten() {
-            if let Some(entry) = Entry::from_json(&t["entry"]) {
-                ix.trash.insert(
-                    entry.id.clone(),
-                    Trashed {
-                        entry,
-                        at: t["at"].as_u64().unwrap_or(0),
-                        by: t["by"].as_str().unwrap_or("").to_owned(),
-                    },
-                );
+            if let Some(t) = Trashed::from_json(t) {
+                ix.trash.insert(t.entry.id.clone(), t);
             }
         }
+        ix.take_gone(&v["gone"]);
         if let Some(m) = v["marks"].as_object() {
             for (holder, ids) in m {
-                let set: BTreeSet<String> = ids
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|x| x.as_str().map(str::to_owned))
-                    .collect();
-                ix.marks.insert(holder.clone(), set);
+                ix.marks
+                    .insert(holder.clone(), strings(ids).into_iter().collect());
             }
         }
+        for s in v["sets"].as_array().into_iter().flatten() {
+            if let Some(s) = Set::from_json(s) {
+                ix.sets.insert(s.id.clone(), s);
+            }
+        }
+        if let Some(a) = v["aliases"].as_object() {
+            for (from, to) in a {
+                if let Some(to) = to.as_str() {
+                    ix.put_alias(from, to);
+                }
+            }
+        }
+        // The changes since the snapshot, from the journal.
+        journal::replay(&mut ix)?;
         Ok(ix)
+    }
+
+    /// The settings and counters kept beside the items ("meta" in the file and journal).
+    fn meta_json(&self) -> Value {
+        json!({
+            "seq": self.seq,
+            "trash_days": self.trash_days,
+            "roots": self.roots.iter().map(|(n, r)| (n.clone(), r.to_json())).collect::<serde_json::Map<_, _>>(),
+            "top_sets": self.top_sets,
+        })
+    }
+
+    fn take_meta(&mut self, v: &Value) {
+        self.seq = v["seq"].as_u64().unwrap_or(0);
+        self.trash_days = v["trash_days"].as_u64().unwrap_or(0);
+        self.roots = v["roots"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(n, r)| Some((n.clone(), Root::from_json(r)?)))
+            .collect();
+        self.top_sets = strings(&v["top_sets"]);
+    }
+
+    fn gone_json(&self) -> Value {
+        json!(
+            self.gone
+                .iter()
+                .map(|(e, at)| json!({"entry": e.to_json(), "at": at}))
+                .collect::<Vec<_>>()
+        )
+    }
+
+    fn take_gone(&mut self, v: &Value) {
+        self.gone = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|g| {
+                Some((
+                    Entry::from_json(&g["entry"])?,
+                    g["at"].as_u64().unwrap_or(0),
+                ))
+            })
+            .collect();
+    }
+
+    /// The whole index as its snapshot file holds it.
+    fn snapshot(&self) -> Value {
+        let mut v = self.meta_json();
+        v["items"] = json!(self.items.values().map(Entry::to_json).collect::<Vec<_>>());
+        v["trash"] = json!(
+            self.trash
+                .values()
+                .map(Trashed::to_json)
+                .collect::<Vec<_>>()
+        );
+        v["marks"] = json!(self.marks);
+        v["gone"] = self.gone_json();
+        v["sets"] = json!(self.sets.values().map(Set::to_json).collect::<Vec<_>>());
+        v["aliases"] = json!(self.aliases);
+        v
     }
 
     fn file(&self) -> PathBuf {
         self.dir.join(META_DIR).join(INDEX_FILE)
     }
 
-    /// Writes the index (whole, through a temporary file).
+    /// Writes what changed since the last write: a line in the journal for each item, set,
+    /// alias or setting changed; the whole index once the journal is long (or at the
+    /// first write), the journal then emptied.
     pub fn save(&self) -> io::Result<()> {
-        let v = json!({
-            "seq": self.seq,
-            "trash_days": self.trash_days(),
-            "roots": self.roots.iter().map(|(n, p)| (n.clone(), json!(p.to_string_lossy()))).collect::<serde_json::Map<_, _>>(),
-            "items": self.items.values().map(Entry::to_json).collect::<Vec<_>>(),
-            "trash": self.trash.values().map(|t| json!({"entry": t.entry.to_json(),
-                "at": t.at, "by": t.by})).collect::<Vec<_>>(),
-            "marks": self.marks.iter().map(|(h, s)| (h.clone(), json!(s))).collect::<serde_json::Map<_, _>>(),
-        });
-        std::fs::create_dir_all(self.dir.join(META_DIR))?;
-        idn_common::fsutil::write_private(&self.file(), v.to_string().as_bytes())
+        journal::save(self, false)
+    }
+
+    /// Writes the whole index, the journal folded into it.
+    pub fn save_whole(&self) -> io::Result<()> {
+        journal::save(self, true)
+    }
+
+    /// How many lines the journal holds (not yet folded into the snapshot).
+    pub(crate) fn journal_lines(&self) -> usize {
+        journal::lines(self)
+    }
+
+    /// What id `id` answers as: the item an alias was merged into, else itself.
+    pub fn resolve<'a>(&'a self, id: &'a str) -> &'a str {
+        self.aliases.get(id).map_or(id, String::as_str)
+    }
+
+    /// Makes `from` an alias of item `to` (kept for ever; aliases of `from` follow it to
+    /// `to`).
+    pub(crate) fn put_alias(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        self.remove_alias(from);
+        let followers: Vec<String> = self
+            .alias_of
+            .remove(from)
+            .map(|s| s.into_iter().collect())
+            .unwrap_or_default();
+        for f in followers {
+            self.aliases.insert(f.clone(), to.to_owned());
+            self.alias_of.entry(to.to_owned()).or_default().insert(f);
+        }
+        self.aliases.insert(from.to_owned(), to.to_owned());
+        self.alias_of
+            .entry(to.to_owned())
+            .or_default()
+            .insert(from.to_owned());
+    }
+
+    /// `from` no longer an alias.
+    pub(crate) fn remove_alias(&mut self, from: &str) {
+        if let Some(to) = self.aliases.remove(from) {
+            unlink(&mut self.alias_of, &to, from);
+        }
+    }
+
+    /// Item `id`'s aliases (ids merged into it).
+    pub fn aliases_of(&self, id: &str) -> Vec<String> {
+        self.alias_of
+            .get(id)
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The items attached to item `id`, with their roles.
+    pub fn attachments_of(&self, id: &str) -> Vec<(String, String)> {
+        self.attached
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter_map(|a| Some((a.clone(), self.items.get(a)?.role.clone())))
+            .collect()
+    }
+
+    /// The sets, by id.
+    pub fn sets(&self) -> &BTreeMap<String, Set> {
+        &self.sets
     }
 
     /// Puts `e` among the items (in place of one with its id) and in the lookups.
-    fn put(&mut self, e: Entry) {
+    pub(crate) fn put(&mut self, e: Entry) {
         self.take(&e.id);
+        if let Some(to) = &e.attached_to {
+            self.attached
+                .entry(to.clone())
+                .or_default()
+                .insert(e.id.clone());
+        }
         self.paths
             .entry(e.path.clone())
             .or_default()
@@ -277,8 +686,12 @@ impl Index {
     }
 
     /// Takes item `id` out of the items and the lookups.
-    fn take(&mut self, id: &str) -> Option<Entry> {
+    pub(crate) fn take(&mut self, id: &str) -> Option<Entry> {
         let e = self.items.remove(id)?;
+        self.fresh.remove(id);
+        if let Some(to) = &e.attached_to {
+            unlink(&mut self.attached, to, id);
+        }
         unlink(&mut self.paths, &e.path, id);
         if let Some(sha) = &e.sha256 {
             unlink(&mut self.shas, sha, id);
@@ -286,12 +699,24 @@ impl Index {
         Some(e)
     }
 
-    fn note(&mut self, kind: &'static str, id: &str) {
+    pub(crate) fn note(&mut self, kind: &'static str, id: &str) {
+        self.note_with(kind, id, None);
+    }
+
+    /// A change told on the feed with more about it ([`Change::detail`]). An item's
+    /// `added`, `changed` and `data_changed` raise its [`Entry::rev`].
+    pub(crate) fn note_with(&mut self, kind: &'static str, id: &str, detail: Option<Value>) {
+        if matches!(kind, "added" | "changed" | "data_changed")
+            && let Some(e) = self.items.get_mut(id)
+        {
+            e.rev += 1;
+        }
         self.seq += 1;
         self.changes.push_back(Change {
             seq: self.seq,
             kind,
             id: id.to_owned(),
+            detail,
         });
         while self.changes.len() > CHANGES_KEPT {
             self.changes.pop_front();
@@ -333,14 +758,14 @@ impl Index {
         self.items.values()
     }
 
-    /// The item `id`.
+    /// The item `id` (an alias: the item it answers as).
     pub fn get(&self, id: &str) -> Option<&Entry> {
-        self.items.get(id)
+        self.items.get(self.resolve(id))
     }
 
-    /// Whether `id` is an item here or in the trash.
+    /// Whether `id` is an item here or in the trash, or an alias.
     pub(crate) fn known(&self, id: &str) -> bool {
-        self.items.contains_key(id) || self.trash.contains_key(id)
+        self.items.contains_key(id) || self.trash.contains_key(id) || self.aliases.contains_key(id)
     }
 
     /// The item at `path`.
@@ -392,6 +817,8 @@ impl Index {
         }
         let here = |ix: &Index, path: &str| ix.full(path).is_some_and(|f| f.is_file());
         let mut changed = false;
+        let now = idn_common::epoch::secs();
+        self.let_go_of_gone(now);
         // Gone: their paths no longer there (kept aside to match a move, by size and time).
         let gone_ids: Vec<String> = self
             .items
@@ -409,7 +836,7 @@ impl Index {
         }
         for (path, (size, mtime)) in found {
             // (By the path lookup kept with the items: a map of every item was made here
-            // at each rescan; bug run 2026-12.)
+            // at each rescan.)
             let id = self.paths.get(&path).and_then(|ids| ids.first()).cloned();
             if let Some(e) = id.and_then(|id| self.items.get_mut(&id)) {
                 if (e.size, e.mtime) != (size, mtime) {
@@ -418,6 +845,8 @@ impl Index {
                     if let Some(sha) = e.sha256.take() {
                         unlink(&mut self.shas, &sha, &id);
                     }
+                    // (Rewritten in place: itself, never an item come back by its bytes.)
+                    self.fresh.remove(&id);
                     self.note("changed", &id);
                     changed = true;
                 }
@@ -436,29 +865,72 @@ impl Index {
                 let id = e.id.clone();
                 self.put(e);
                 self.note("changed", &id);
+            } else if let Some(mut e) = self.back_from_gone(&path, size, mtime) {
+                // An item a look found gone before: its file back (its old place first).
+                e.path = path;
+                let id = e.id.clone();
+                self.put(e);
+                self.note("added", &id);
             } else {
                 let id = new_id();
-                self.put(Entry {
-                    id: id.clone(),
-                    path,
-                    size,
-                    mtime,
-                    sha256: None,
-                    added: idn_common::epoch::secs(),
-                    title: String::new(),
-                    tags: Vec::new(),
-                });
+                self.put(Entry::new(id.clone(), path, size, mtime));
+                if self.fresh.len() < GONE_KEPT_MAX {
+                    self.fresh.insert(id.clone());
+                }
                 self.note("added", &id);
             }
             changed = true;
         }
-        // The rest gone for good (told in the order they were found gone).
-        let left: BTreeSet<String> = gone.into_values().flatten().map(|e| e.id).collect();
-        for id in gone_order.into_iter().filter(|id| left.contains(id)) {
-            self.note("removed", &id);
-            changed = true;
+        // The rest gone (told in the order they were found gone), kept aside a while: a
+        // file that comes back is that item again.
+        let mut left: HashMap<String, Entry> = gone
+            .into_values()
+            .flatten()
+            .map(|e| (e.id.clone(), e))
+            .collect();
+        for id in gone_order {
+            if let Some(e) = left.remove(&id) {
+                self.note("removed", &id);
+                self.gone.push_back((e, now));
+                changed = true;
+            }
+        }
+        while self.gone.len() > GONE_KEPT_MAX {
+            self.gone.pop_front();
         }
         changed
+    }
+
+    /// How long an item whose file went away is kept aside ([`GONE_KEPT_S`]); 0: that.
+    pub fn set_gone_kept_s(&mut self, s: u64) {
+        self.gone_kept_s = s;
+    }
+
+    /// Items kept aside longer than [`Self::set_gone_kept_s`] let go of (at `now`).
+    fn let_go_of_gone(&mut self, now: u64) {
+        let keep = if self.gone_kept_s == 0 {
+            GONE_KEPT_S
+        } else {
+            self.gone_kept_s
+        };
+        self.gone.retain(|(_, at)| now.saturating_sub(*at) < keep);
+    }
+
+    /// The item kept aside that a file at `path` with `size` and `mtime` is: the same
+    /// size and time at that path first, else anywhere (the latest gone first); taken out
+    /// of those kept aside. Never one whose id is an item now.
+    fn back_from_gone(&mut self, path: &str, size: u64, mtime: u64) -> Option<Entry> {
+        let fits = |e: &Entry| (e.size, e.mtime) == (size, mtime);
+        let i = self
+            .gone
+            .iter()
+            .rposition(|(e, _)| fits(e) && e.path == path && !self.items.contains_key(&e.id))
+            .or_else(|| {
+                self.gone
+                    .iter()
+                    .rposition(|(e, _)| fits(e) && !self.items.contains_key(&e.id))
+            })?;
+        self.gone.remove(i).map(|(e, _)| e)
     }
 
     /// The library's folders as last looked at ("Sunday", "Backgrounds/Easter"; not the
@@ -469,7 +941,7 @@ impl Index {
 
     /// The library's folder and its indexed folders, for [`look`] taken without the index
     /// held.
-    pub fn look_at(&self) -> (PathBuf, BTreeMap<String, PathBuf>) {
+    pub fn look_at(&self) -> (PathBuf, BTreeMap<String, Root>) {
         (self.dir.clone(), self.roots.clone())
     }
 
@@ -485,11 +957,37 @@ impl Index {
     /// Item `id`'s SHA-256, worked out for the file at size and time `(size, mtime)` (not
     /// taken if the file changed since). Another item with it already: this one is the
     /// same file again (a copy), kept as its own item.
+    ///
+    /// A file that came in after an item went away (kept aside, [`GONE_KEPT_S`]) with
+    /// that item's SHA-256 is that item again (copied back with another time): its new
+    /// id is removed and the old one added at its place. Not one held in use.
     pub fn set_sha(&mut self, id: &str, at: (u64, u64), sha: String) {
-        if let Some(e) = self.items.get_mut(id)
-            && (e.size, e.mtime) == at
-            && e.sha256.is_none()
+        let Some(e) = self.items.get(id) else {
+            return;
+        };
+        if (e.size, e.mtime) != at || e.sha256.is_some() {
+            return;
+        }
+        let back = if self.fresh.remove(id) && self.holders(id).is_empty() {
+            self.gone.iter().rposition(|(g, _)| {
+                g.sha256.as_deref() == Some(sha.as_str()) && !self.items.contains_key(&g.id)
+            })
+        } else {
+            None
+        };
+        if let Some(i) = back
+            && let Some((mut old, _)) = self.gone.remove(i)
+            && let Some(new) = self.take(id)
         {
+            (old.path, old.size, old.mtime) = (new.path, new.size, new.mtime);
+            old.sha256 = Some(sha);
+            let old_id = old.id.clone();
+            self.put(old);
+            self.note("removed", id);
+            self.note("added", &old_id);
+            return;
+        }
+        if let Some(e) = self.items.get_mut(id) {
             self.shas
                 .entry(sha.clone())
                 .or_default()
@@ -502,16 +1000,13 @@ impl Index {
     /// A file just put in the library (an upload, an import): its item, given its
     /// SHA-256 at once.
     pub fn add(&mut self, path: &str, sha: String) -> io::Result<Entry> {
-        let m = std::fs::metadata(self.dir.join(path))?;
+        let full = self
+            .full(path)
+            .ok_or_else(|| idn_common::err::invalid_input("no such folder"))?;
+        let m = std::fs::metadata(full)?;
         let e = Entry {
-            id: new_id(),
-            path: path.to_owned(),
-            size: m.len(),
-            mtime: mtime_of(&m),
             sha256: Some(sha),
-            added: idn_common::epoch::secs(),
-            title: String::new(),
-            tags: Vec::new(),
+            ..Entry::new(new_id(), path.to_owned(), m.len(), mtime_of(&m))
         };
         self.put(e.clone());
         self.note("added", &e.id);
@@ -521,6 +1016,7 @@ impl Index {
     /// Gives item `id` a title (empty: its file's name) and tags (empty ones dropped; at
     /// most [`MAX_TAGS`] of [`MAX_TAG`] characters, a title [`MAX_TITLE`]). Its entry now.
     pub fn set_info(&mut self, id: &str, title: &str, tags: &[String]) -> Result<Entry, String> {
+        let id = &self.resolve(id).to_owned();
         let e = self.items.get_mut(id).ok_or("no such item")?;
         e.title = title.trim().chars().take(MAX_TITLE).collect();
         e.tags = tags
@@ -534,20 +1030,22 @@ impl Index {
         Ok(e)
     }
 
-    /// Moves item `id` into the library's folder `folder` ("" the top; made if missing),
-    /// its id kept: "NAME (2)" beside one of the same name. Refused while anyone holds it
-    /// in use (a link playing it reads its old place) unless `confirm` types back its
-    /// file's name or id, and for an indexed folder's item (read-only). Its entry now.
+    /// Moves item `id` into folder `folder` ("" the library's top, `@NAME/…` an indexed
+    /// folder with its write switch on; made if missing), its id kept: "NAME (2)" beside
+    /// one of the same name. Refused while anyone holds it in use (a link playing it reads
+    /// its old place) unless `confirm` types back its file's name or id, and for an item of
+    /// an indexed folder read-only to the library. Its entry now.
     pub fn move_to(
         &mut self,
         id: &str,
         folder: &str,
         confirm: Option<&str>,
     ) -> Result<Entry, String> {
-        let folder = super::server::safe_folder(folder).ok_or(super::server::FOLDER_RULE)?;
+        let (into, folder) = self.folder_place(folder)?;
+        let id = &self.resolve(id).to_owned();
         let e = self.items.get(id).cloned().ok_or("no such item")?;
-        if e.path.starts_with('@') {
-            return Err("in an indexed folder (read-only to the library): move it there".into());
+        if !self.may_write(&e.path) {
+            return Err(READ_ONLY_SHARE.to_owned() + ": move it there");
         }
         let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
         let holders = self.holders(id);
@@ -561,11 +1059,11 @@ impl Index {
         if e.path.rsplit_once('/').map_or("", |(f, _)| f) == folder {
             return Ok(e);
         }
-        let into = self.dir.join(&folder);
         std::fs::create_dir_all(&into).map_err(|x| x.to_string())?;
         let to = free_place(&into, &name);
-        std::fs::rename(self.dir.join(&e.path), &to).map_err(|x| x.to_string())?;
-        let path = rel(&self.dir, &to).ok_or("moved outside the library")?;
+        let from = self.full(&e.path).ok_or("no such folder")?;
+        crate::merge::move_file(&from, &to).map_err(|x| x.to_string())?;
+        let path = in_folder(&folder, &to);
         let Some(mut e) = self.take(id) else {
             return Err("no such item".into());
         };
@@ -577,6 +1075,7 @@ impl Index {
 
     /// Who holds item `id` in use.
     pub fn holders(&self, id: &str) -> Vec<String> {
+        let id = self.resolve(id);
         self.marks
             .iter()
             .filter(|(_, s)| s.contains(id))
@@ -587,7 +1086,7 @@ impl Index {
     /// `holder`'s marks: `set` replaces them all (re-synced after a restart), `add` and
     /// `remove` change some. The holder's marks now.
     ///
-    /// Bounded (bug run 2026-11-24: any machine could grow them without end): only ids of
+    /// Bounded (any machine could grow them without end): only ids of
     /// items here or in the trash are kept, at most [`MAX_MARKS`] a holder and
     /// [`MAX_HOLDERS`] holders.
     pub fn mark(&mut self, holder: &str, how: &str, ids: &[String]) -> Result<usize, String> {
@@ -599,12 +1098,14 @@ impl Index {
         if !self.marks.contains_key(holder) && self.marks.len() >= MAX_HOLDERS && how != "remove" {
             return Err(format!("at most {MAX_HOLDERS} holders"));
         }
+        // (An alias marks the item it answers as.)
         let known: Vec<String> = ids
             .iter()
+            .map(|id| self.resolve(id))
             .filter(|id| self.items.contains_key(*id) || self.trash.contains_key(*id))
-            .cloned()
+            .map(str::to_owned)
             .collect();
-        // Checked before the holder is made (bug run 2026-11-25: a refused request left an
+        // Checked before the holder is made (a refused request left an
         // empty holder, and 256 of them shut real holders out).
         let room = {
             let empty = BTreeSet::new();
@@ -625,6 +1126,9 @@ impl Index {
             "add" => set.extend(known),
             _ => {
                 for id in ids {
+                    set.remove(id);
+                }
+                for id in &known {
                     set.remove(id);
                 }
             }
@@ -650,14 +1154,60 @@ impl Index {
         match path.strip_prefix('@') {
             Some(rest) => {
                 let (name, rel) = rest.split_once('/')?;
-                Some(self.roots.get(name)?.join(rel))
+                Some(self.roots.get(name)?.path.join(rel))
             }
             None => Some(self.dir.join(path)),
         }
     }
 
+    /// Where folder `folder` is (its place on disk, its library path): the library's own
+    /// (made safe), or `@NAME/…` in an indexed folder with its write switch on.
+    pub(crate) fn folder_place(&self, folder: &str) -> Result<(PathBuf, String), String> {
+        use super::server::{FOLDER_RULE, safe_folder};
+        let folder = folder.trim_start_matches('/');
+        let Some(rest) = folder.strip_prefix('@') else {
+            let f = safe_folder(folder).ok_or(FOLDER_RULE)?;
+            return Ok((self.dir.join(&f), f));
+        };
+        let (n, sub) = rest.split_once('/').unwrap_or((rest, ""));
+        let r = self
+            .roots
+            .get(n)
+            .ok_or_else(|| format!("no indexed folder {n}"))?;
+        if !r.write {
+            return Err(READ_ONLY_SHARE.into());
+        }
+        let sub = safe_folder(sub).ok_or(FOLDER_RULE)?;
+        let lib = if sub.is_empty() {
+            format!("@{n}")
+        } else {
+            format!("@{n}/{sub}")
+        };
+        Ok((r.path.join(&sub), lib))
+    }
+
+    /// Sets indexed folder `name`'s switches (those given): `write` (the library may
+    /// move, delete, merge and upload there) and `all_files` (every file an item, not
+    /// only media; looked at again at once). Whether the folder needs looking at again.
+    pub fn set_share(
+        &mut self,
+        name: &str,
+        write: Option<bool>,
+        all_files: Option<bool>,
+    ) -> Result<bool, String> {
+        let r = self.roots.get_mut(name).ok_or("no such indexed folder")?;
+        if let Some(w) = write {
+            r.write = w;
+        }
+        let rescan = all_files.is_some_and(|a| a != r.all_files);
+        if let Some(a) = all_files {
+            r.all_files = a;
+        }
+        Ok(rescan)
+    }
+
     /// The folders indexed in place, by name.
-    pub fn roots(&self) -> &BTreeMap<String, PathBuf> {
+    pub fn roots(&self) -> &BTreeMap<String, Root> {
         &self.roots
     }
 
@@ -674,7 +1224,13 @@ impl Index {
         if path.starts_with(&self.dir) || self.dir.starts_with(path) {
             return Err("an indexed folder can't hold the library or be inside it".into());
         }
-        self.roots.insert(name.to_owned(), path.to_owned());
+        self.roots.insert(
+            name.to_owned(),
+            Root {
+                path: path.to_owned(),
+                ..Default::default()
+            },
+        );
         Ok(())
     }
 
@@ -716,6 +1272,7 @@ impl Index {
     /// Deletes item `id` (by `by`) into the trash: refused while anyone holds it in use
     /// (named in the error; [`delete_in_use`](Self::delete_in_use) overrides that).
     pub fn delete(&mut self, id: &str, by: &str) -> Result<(), String> {
+        let id = &self.resolve(id).to_owned();
         let holders = self.holders(id);
         if !holders.is_empty() {
             return Err(format!(
@@ -723,7 +1280,9 @@ impl Index {
                 holders.join(", ")
             ));
         }
-        self.move_to_trash(id, by, "removed")
+        self.move_to_trash(id, by, "removed")?;
+        crate::filekinds::after_delete(self, id, by);
+        Ok(())
     }
 
     /// Deletes item `id` although it is held in use (overriding
@@ -736,6 +1295,7 @@ impl Index {
         by: &str,
         confirm: &str,
     ) -> Result<Vec<String>, String> {
+        let id = &self.resolve(id).to_owned();
         let e = self.items.get(id).ok_or("no such item")?;
         let name = e.path.rsplit('/').next().unwrap_or(&e.path);
         let typed = confirm.trim();
@@ -751,18 +1311,25 @@ impl Index {
             "removed_in_use"
         };
         self.move_to_trash(id, by, kind)?;
+        crate::filekinds::after_delete(self, id, by);
         Ok(holders)
     }
 
-    fn move_to_trash(&mut self, id: &str, by: &str, kind: &'static str) -> Result<(), String> {
+    pub(crate) fn move_to_trash(
+        &mut self,
+        id: &str,
+        by: &str,
+        kind: &'static str,
+    ) -> Result<(), String> {
         let e = self.items.get(id).cloned().ok_or("no such item")?;
-        if e.path.starts_with('@') {
-            return Err("in an indexed folder (read-only to the library): delete it there".into());
+        if !self.may_write(&e.path) {
+            return Err(READ_ONLY_SHARE.to_owned() + ": delete it there");
         }
         let into = self.dir.join(META_DIR).join(TRASH_DIR).join(id);
         std::fs::create_dir_all(&into).map_err(|x| x.to_string())?;
         let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_owned();
-        std::fs::rename(self.dir.join(&e.path), into.join(name)).map_err(|x| x.to_string())?;
+        let from = self.full(&e.path).ok_or("no such folder")?;
+        crate::merge::move_file(&from, &into.join(name)).map_err(|x| x.to_string())?;
         self.take(id);
         self.trash.insert(
             id.to_owned(),
@@ -770,6 +1337,7 @@ impl Index {
                 entry: e,
                 at: idn_common::epoch::secs(),
                 by: by.to_owned(),
+                merged: None,
             },
         );
         self.note(kind, id);
@@ -787,29 +1355,15 @@ impl Index {
     /// with its id.
     pub fn restore(&mut self, id: &str) -> Result<Entry, String> {
         let t = self.trash.get(id).cloned().ok_or("not in the trash")?;
-        let name = t
-            .entry
-            .path
-            .rsplit('/')
-            .next()
-            .unwrap_or(&t.entry.path)
-            .to_owned();
-        let folder = t
-            .entry
-            .path
-            .rsplit_once('/')
-            .map_or("", |(f, _)| f)
-            .to_owned();
-        let from = self.dir.join(META_DIR).join(TRASH_DIR).join(id).join(&name);
-        std::fs::create_dir_all(self.dir.join(&folder)).map_err(|x| x.to_string())?;
-        let to = free_place(&self.dir.join(&folder), &name);
-        std::fs::rename(&from, &to).map_err(|x| x.to_string())?;
-        let _ = std::fs::remove_dir(from.parent().unwrap_or(&from));
+        // (An indexed folder's item goes back there while its write switch is on, else
+        // into the library's own folder.)
+        let path = self.put_back(&t)?;
         let mut e = t.entry;
-        e.path = rel(&self.dir, &to).ok_or("restored outside the library")?;
+        e.path = path;
         self.trash.remove(id);
         self.put(e.clone());
         self.note("added", id);
+        crate::filekinds::after_restore(self, id);
         Ok(e)
     }
 
@@ -864,7 +1418,7 @@ impl Look {
 /// a big folder or a slow share takes a while). None when the library's own folder is out
 /// of reach (a drive not mounted yet): nothing changed then, not every item gone (their
 /// ids and marks would be lost).
-pub fn look(dir: &Path, roots: &BTreeMap<String, PathBuf>) -> Option<Look> {
+pub fn look(dir: &Path, roots: &BTreeMap<String, Root>) -> Option<Look> {
     if !dir.is_dir() {
         return None;
     }
@@ -876,20 +1430,45 @@ pub fn look(dir: &Path, roots: &BTreeMap<String, PathBuf>) -> Option<Look> {
         Some(&mut l.folders),
         "",
         &mut l.unreachable,
+        crate::filekinds::OWN_FOLDER_ALL_FILES,
     );
     for (name, root) in roots {
+        let all = root.all_files;
+        let root = &root.path;
         if !root.is_dir() {
             l.unreachable.push(format!("@{name}/"));
             continue;
         }
         let mut here = BTreeMap::new();
         let prefix = format!("@{name}/");
-        walk(root, root, &mut here, None, &prefix, &mut l.unreachable);
+        walk(
+            root,
+            root,
+            &mut here,
+            None,
+            &prefix,
+            &mut l.unreachable,
+            all,
+        );
         l.found
             .extend(here.into_iter().map(|(p, v)| (format!("@{name}/{p}"), v)));
     }
     l.folders.sort();
     Some(l)
+}
+
+/// What an indexed folder read-only to the library is refused with.
+pub(crate) const READ_ONLY_SHARE: &str =
+    "in an indexed folder read-only to the library (its write switch is off)";
+
+/// The library path of file `to` put in folder `folder` (a library path, "" the top).
+pub(crate) fn in_folder(folder: &str, to: &Path) -> String {
+    let name = to.file_name().unwrap_or_default().to_string_lossy();
+    if folder.is_empty() {
+        name.into_owned()
+    } else {
+        format!("{folder}/{name}")
+    }
 }
 
 /// `path` as a library path (`/` between folders), if inside `dir`.
@@ -925,11 +1504,12 @@ pub(crate) fn mtime_of(m: &std::fs::Metadata) -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The library's media files under `at` (shown names only; not the metadata folder):
-/// path → (size, time); its folders into `folders` when given. (Links are not followed.)
+/// The library's files under `at` (shown names only; not the metadata folder; media only
+/// unless `all_files`, [`crate::filekinds::taken`]): path → (size, time); its folders
+/// into `folders` when given. (Links are not followed.)
 /// What can't be read now goes into `unreachable`, each path after `prefix` ([`Look`]):
 /// a folder that failed to list was taken as empty, and every item in it removed with
-/// its id, for a share's error of a moment (bug run 2026-12).
+/// its id, for a share's error of a moment.
 fn walk(
     root: &Path,
     at: &Path,
@@ -937,6 +1517,7 @@ fn walk(
     mut folders: Option<&mut Vec<String>>,
     prefix: &str,
     unreachable: &mut Vec<String>,
+    all_files: bool,
 ) {
     let this = match rel(root, at) {
         Some(p) => format!("{prefix}{p}/"),
@@ -953,7 +1534,7 @@ fn walk(
             continue;
         };
         let name = e.file_name().to_string_lossy().into_owned();
-        if !shown(&name) {
+        if !crate::filekinds::shown_name(&name) {
             continue;
         }
         let Ok(m) = e.metadata() else {
@@ -977,9 +1558,10 @@ fn walk(
                 folders.as_deref_mut(),
                 prefix,
                 unreachable,
+                all_files,
             );
         } else if m.is_file()
-            && kind_of(&name).is_some()
+            && crate::filekinds::taken(&name, all_files)
             && let Some(p) = rel(root, &e.path())
         {
             out.insert(p, (m.len(), mtime_of(&m)));
@@ -1065,6 +1647,101 @@ mod tests {
         assert_eq!(ix2.get(&id).unwrap().path, "Sunday/Welcome.mp4");
     }
 
+    /// A file moved away and back after a look found it gone (out of the folder, or to a
+    /// name the library doesn't take): the same item again, at its place, removed and
+    /// added; also after the index was saved and opened between; not after the time kept.
+    #[test]
+    fn a_file_back_after_a_look_found_it_gone_keeps_its_id() {
+        let d = dir("gone-back");
+        std::fs::write(d.join("a.mp4"), b"aaaa").unwrap();
+        let out = idn_common::testing::TempDir::new("lib-index-gone-out");
+        let mut ix = Index::open(&d);
+        assert!(ix.rescan());
+        let id = ix.by_path("a.mp4").unwrap().id.clone();
+        let away = || std::fs::rename(d.join("a.mp4"), out.join("a.mp4")).unwrap();
+        let back = || std::fs::rename(out.join("a.mp4"), d.join("a.mp4")).unwrap();
+        away();
+        assert!(ix.rescan());
+        assert!(ix.get(&id).is_none());
+        back();
+        assert!(ix.rescan());
+        assert_eq!(ix.by_path("a.mp4").unwrap().id, id);
+        let (ch, _, _) = ix.changes(0);
+        assert_eq!(
+            ch.iter().map(|c| c.kind).collect::<Vec<_>>(),
+            ["added", "removed", "added"]
+        );
+        assert!(ch.iter().all(|c| c.id == id));
+        // Saved and opened between the two looks: the same.
+        away();
+        assert!(ix.rescan());
+        ix.save().unwrap();
+        let mut ix = Index::open(&d);
+        back();
+        assert!(ix.rescan());
+        assert_eq!(ix.by_path("a.mp4").unwrap().id, id);
+        // Back at another name, same size and time: that item too.
+        std::fs::rename(d.join("a.mp4"), d.join("a.txt-away")).unwrap();
+        assert!(ix.rescan() || ix.get(&id).is_none());
+        std::fs::rename(d.join("a.txt-away"), d.join("b.mp4")).unwrap();
+        ix.rescan();
+        assert_eq!(ix.by_path("b.mp4").unwrap().id, id);
+        // Kept no longer: a new item.
+        ix.set_gone_kept_s(1);
+        away_b(&d, &out);
+        assert!(ix.rescan());
+        ix.gone.iter_mut().for_each(|(_, at)| *at = 0);
+        std::fs::rename(out.join("b.mp4"), d.join("b.mp4")).unwrap();
+        assert!(ix.rescan());
+        assert_ne!(ix.by_path("b.mp4").unwrap().id, id);
+    }
+
+    fn away_b(d: &Path, out: &Path) {
+        std::fs::rename(d.join("b.mp4"), out.join("b.mp4")).unwrap();
+    }
+
+    /// A file copied back with another time after its item went away: by its SHA-256,
+    /// once worked out, that item again (the new id removed). A file rewritten in place
+    /// to the same bytes as one gone stays itself.
+    #[test]
+    fn a_file_back_with_another_time_is_its_item_by_sha() {
+        let d = dir("gone-sha");
+        std::fs::write(d.join("a.mp4"), b"aaaa").unwrap();
+        std::fs::write(d.join("keep.mp4"), b"kkkkkk").unwrap();
+        let mut ix = Index::open(&d);
+        assert!(ix.rescan());
+        let a = ix.by_path("a.mp4").unwrap().clone();
+        let keep = ix.by_path("keep.mp4").unwrap().id.clone();
+        let sha = sha256_of(&d.join("a.mp4"), 0).unwrap();
+        ix.set_sha(&a.id, (a.size, a.mtime), sha.clone());
+        std::fs::remove_file(d.join("a.mp4")).unwrap();
+        assert!(ix.rescan());
+        // (Another time: a size the move match can't take.)
+        std::fs::write(d.join("copy.mp4"), b"aaaa").unwrap();
+        let f = std::fs::File::options()
+            .write(true)
+            .open(d.join("copy.mp4"))
+            .unwrap();
+        f.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+            .unwrap();
+        drop(f);
+        assert!(ix.rescan());
+        let new = ix.by_path("copy.mp4").unwrap().clone();
+        assert_ne!(new.id, a.id);
+        ix.set_sha(&new.id, (new.size, new.mtime), sha.clone());
+        assert_eq!(ix.by_path("copy.mp4").unwrap().id, a.id);
+        assert!(ix.get(&new.id).is_none());
+        assert_eq!(ix.by_sha(&sha).unwrap().id, a.id);
+        // Rewritten in place to the bytes of one gone: itself still.
+        std::fs::remove_file(d.join("copy.mp4")).unwrap();
+        assert!(ix.rescan());
+        std::fs::write(d.join("keep.mp4"), b"aaaa").unwrap();
+        assert!(ix.rescan());
+        let k = ix.by_path("keep.mp4").unwrap().clone();
+        ix.set_sha(&k.id, (k.size, k.mtime), sha);
+        assert_eq!(ix.by_path("keep.mp4").unwrap().id, keep);
+    }
+
     /// A NAS share indexed in place: its files get ids (`@NAME/…`), read-only; a share
     /// down a moment keeps its items; removed, they leave.
     #[test]
@@ -1092,6 +1769,53 @@ mod tests {
         std::fs::rename(nas.with_extension("away"), &nas).unwrap();
         ix.remove_root("NAS").unwrap();
         assert!(ix.get(&e.id).is_none());
+        let _ = std::fs::remove_dir_all(&nas);
+    }
+
+    /// An indexed folder with its write switch on: its items move, go to the trash and
+    /// come back there, and move into the library's own folder; off again: refused. Its
+    /// `all_files` switch takes in every file at once.
+    #[test]
+    fn a_shares_switches_open_it_to_the_library() {
+        let d = dir("share-write");
+        let nas = dir("share-write-nas");
+        std::fs::create_dir_all(nas.join("Videos")).unwrap();
+        std::fs::write(nas.join("Videos/Easter.mp4"), b"easter").unwrap();
+        std::fs::write(nas.join("Videos/notes.txt"), b"notes").unwrap();
+        let mut ix = Index::open(&d);
+        ix.add_root("NAS", &nas).unwrap();
+        ix.rescan();
+        let id = ix.by_path("@NAS/Videos/Easter.mp4").unwrap().id.clone();
+        assert!(ix.by_path("@NAS/Videos/notes.txt").is_none());
+        assert!(ix.folder_place("@NAS/Old").is_err());
+        assert!(ix.set_share("Nope", Some(true), None).is_err());
+        assert!(!ix.set_share("NAS", Some(true), None).unwrap());
+
+        let e = ix.move_to(&id, "@NAS/Old", None).unwrap();
+        assert_eq!(e.path, "@NAS/Old/Easter.mp4");
+        assert!(nas.join("Old/Easter.mp4").exists());
+        ix.delete(&id, "x").unwrap();
+        assert!(!nas.join("Old/Easter.mp4").exists());
+        let e = ix.restore(&id).unwrap();
+        assert_eq!(e.path, "@NAS/Old/Easter.mp4");
+        assert!(nas.join("Old/Easter.mp4").exists());
+        let e = ix.move_to(&id, "Moved", None).unwrap();
+        assert_eq!(e.path, "Moved/Easter.mp4");
+        assert!(d.join("Moved/Easter.mp4").exists());
+        let e = ix.move_to(&id, "@NAS", None).unwrap();
+        assert_eq!(e.path, "@NAS/Easter.mp4");
+
+        assert!(ix.set_share("NAS", None, Some(true)).unwrap());
+        ix.rescan();
+        assert!(ix.by_path("@NAS/Videos/notes.txt").is_some());
+        ix.save().unwrap();
+        let again = Index::open(&d);
+        assert!(again.roots()["NAS"].write && again.roots()["NAS"].all_files);
+
+        ix.set_share("NAS", Some(false), None).unwrap();
+        let err = ix.move_to(&id, "", None).unwrap_err();
+        assert!(err.contains("write switch"), "{err}");
+        assert!(ix.delete(&id, "x").is_err());
         let _ = std::fs::remove_dir_all(&nas);
     }
 
@@ -1148,7 +1872,7 @@ mod tests {
         let id = ix.by_path("b.mp3").unwrap().id.clone();
         ix.mark("mylibrary", "set", std::slice::from_ref(&id))
             .unwrap();
-        // Only ids of items here are kept (bug run 2026-11-24: any id, without end).
+        // Only ids of items here are kept (any id, without end).
         assert_eq!(
             ix.mark("mylibrary", "add", &["made-up".into(), id.clone()])
                 .unwrap(),
@@ -1233,7 +1957,7 @@ mod tests {
     }
 
     /// `by_path` and `by_sha` answer as a look through every item would, through hashes,
-    /// copies, moves, rewrites, deletes and restores (bug run 2026-12: kept in lookups
+    /// copies, moves, rewrites, deletes and restores (kept in lookups
     /// instead of a scan).
     #[test]
     fn lookups_follow_every_change() {

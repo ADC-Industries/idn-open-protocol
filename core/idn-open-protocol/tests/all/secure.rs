@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 /// `squic::simulate_udp_blocked` is process-wide: tests that use secure QUIC hold this,
 /// in this file and the others (`trust`, `size_at_start`; under a runner of threads they
-/// fell back to inline media while it was set; bug run 2026-12).
+/// fell back to inline media while it was set).
 pub(crate) static SQUIC: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Src {
@@ -364,8 +364,7 @@ fn sticky_refusal_is_held_and_not_counted() {
     assert!(videos(&rx, 2) > 5);
     drop(rx);
     std::thread::sleep(Duration::from_millis(300));
-    // The library's own name for this machine, on every system (/proc read on Linux only;
-    // bug run 2026-12).
+    // The library's own name for this machine, on every system (/proc read on Linux only).
     let host = idn_open_protocol::discovery::hostname();
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     for x in [

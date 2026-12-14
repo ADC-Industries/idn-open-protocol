@@ -74,7 +74,7 @@ pub fn vst3_dirs() -> Vec<PathBuf> {
 /// loading a library runs its code.
 ///
 /// A plugin is a file or a folder (a bundle: a VST3 on Linux, both on macOS). A relative
-/// path is refused (consistency round 2026-12-02: the shared check in
+/// path is refused (the shared check in
 /// `idn_common::fsutil`; it was taken against the working folder). A network path stays
 /// refused even when a plugin folder is on the network.
 pub fn in_plugin_folders(path: &str) -> bool {
@@ -204,7 +204,7 @@ pub struct Host {
     events: Arc<Mutex<Option<Sender<Value>>>>,
     /// The audio's shared memory, once the host has it mapped (else blocks go on the
     /// pipe). Set once, as the host starts: read with no lock by the desk's clock thread
-    /// and the reader (code review).
+    /// and the reader.
     shm: Arc<OnceLock<idn_common::shm::Region>>,
     /// The bytes of the block being submitted, kept: no allocation per block.
     block: Mutex<Vec<u8>>,
@@ -219,12 +219,12 @@ type Results = Arc<(Mutex<BTreeMap<u64, Vec<ChainAudio>>>, Condvar)>;
 const SPENT_BLOCKS: usize = 4;
 
 /// Messages waiting for the host's input at most, their room made once: an unbounded
-/// queue made more on the desk's clock thread every 31 blocks (bug run 2026-12). Full,
+/// queue made more on the desk's clock thread every 31 blocks. Full,
 /// the host isn't reading: a block is dropped (late, as any), a request refused.
 const OUT_MSGS: usize = 1024;
 
 /// Keeps a block's results (the last few). Those too old are freed after the lock is let
-/// go: the desk's clock thread waits on it (code review).
+/// go: the desk's clock thread waits on it.
 fn keep(results: &Results, seq: u64, chains: Vec<ChainAudio>) {
     let stale = {
         let mut res = results.0.lock_ok();
@@ -317,7 +317,7 @@ impl Host {
                                 {
                                     // Into a block's results the desk handed back, if any
                                     // (made new each block, they were freed on its clock
-                                    // thread; bug run 2026-12).
+                                    // thread).
                                     let mut chains = spent_rx.try_recv().unwrap_or_default();
                                     if protocol::parse_chains_into(&b, &mut chains)
                                         .is_ok_and(|s| s == seq)
@@ -378,7 +378,7 @@ impl Host {
 
     /// The plugins the host's chain threads are in now, as they noted them in the shared
     /// memory ([`protocol::shm_busy`]). Read once the host has stopped: what was running
-    /// when it crashed (code review). Empty without shared memory.
+    /// when it crashed. Empty without shared memory.
     pub fn running_plugins(&self) -> Vec<protocol::Running> {
         let Some(r) = self.shm.get() else {
             return Vec::new();
@@ -486,7 +486,7 @@ impl Host {
     }
 
     /// A block's results, read and done with, handed back: the reader fills them again
-    /// with a later block's, so the desk's clock thread frees nothing (bug run 2026-12).
+    /// with a later block's, so the desk's clock thread frees nothing.
     /// Never blocks; dropped here only if enough wait already (or without shared memory,
     /// where the reader takes none).
     pub fn recycle(&self, results: Vec<ChainAudio>) {
@@ -574,7 +574,6 @@ mod results_tests {
 #[cfg(test)]
 mod folder_tests {
     /// Only paths inside the plugin folders: not relative, not the network, not elsewhere
-    /// (consistency round 2026-12-02).
     #[test]
     fn plugin_paths_outside_the_folders_are_refused() {
         use super::in_plugin_folders;

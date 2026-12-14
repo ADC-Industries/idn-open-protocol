@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A program's exit status asking to be started again at once (a desk moved to a new
-/// sample rate, §N.40). EX_TEMPFAIL: no IDN program ends with it otherwise (a bug run:
+/// sample rate, §N.40). EX_TEMPFAIL: no IDN program ends with it otherwise (
 /// 4 was idn-codec's "failed", which then restarted every 2 s).
 pub const AGAIN_NOW: i32 = 75;
 /// The exit status "can't run here" (no sound server): not started again for
@@ -53,7 +53,7 @@ pub const QUICK_FAILURE: Duration = Duration::from_secs(15);
 pub const RESTART_FIRST: Duration = Duration::from_secs(5);
 pub const RESTART_MOST: Duration = Duration::from_secs(60);
 /// After status 5 ("can't run here"), tried again this much later (a sound server not up
-/// yet gave up a wanted bridge until it was set again; a bug run).
+/// yet gave up a wanted bridge until it was set again).
 pub const NOT_HERE_WAIT: Duration = Duration::from_secs(60);
 /// A program that couldn't be started at all (not there) is tried again this often.
 pub const NOT_STARTED_WAIT: Duration = Duration::from_secs(60);
@@ -158,7 +158,6 @@ fn read_lines(
             let mut r = std::io::BufReader::new(from);
             // Cut at \n and \r alike as the bytes come, each part kept to LINE_MAX: \r
             // status lines with no \n are seen as they come and can't fill the memory
-            // (bug run 2026-12).
             let mut buf = Vec::new();
             let mut emit = |buf: &mut Vec<u8>| {
                 {

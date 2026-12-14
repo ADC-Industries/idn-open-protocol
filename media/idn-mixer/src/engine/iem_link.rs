@@ -85,7 +85,7 @@ impl Sessions {
     }
 
     /// Whether a refused token is written to the audit now: [`REFUSED_AUDITS_PER_S`] a
-    /// second at most (every one was, up to 50 a second; code review).
+    /// second at most (every one was, up to 50 a second).
     fn audit_refused(&mut self, now: Instant) -> bool {
         let r = self.refused_audits.get_or_insert((now, 0));
         if now.duration_since(r.0) >= Duration::from_secs(1) {
@@ -97,10 +97,10 @@ impl Sessions {
 
     /// Whether a subscribe from `ip` is taken now: [`SUBSCRIBES_PER_IP`] a second from
     /// one address, [`SUBSCRIBES_ALL`] in all. One address's refused requests don't use
-    /// the budget of all (code review: one machine sending 50 a second kept every phone
+    /// the budget of all (one machine sending 50 a second kept every phone
     /// out); a new address with the table full is refused before the table is touched
     /// (it is pruned by the sweep, not at each packet: a flood from many addresses walked
-    /// it under this lock at each one; bug run 2026-11-24).
+    /// it under this lock at each one).
     fn admit(&mut self, ip: IpAddr, now: Instant) -> bool {
         let second = Duration::from_secs(1);
         let all = self.all.get_or_insert((now, 0));
@@ -129,8 +129,7 @@ impl Sessions {
 /// Where the flow's frames go: the phones taking them by unicast, and how many take the
 /// multicast copy. Built again only when a session comes, goes or changes its address or
 /// what it wants, and swapped in whole; the flow thread takes it once a block (it built a
-/// new list under the sessions' lock for every frame, and took that lock twice a block;
-/// code review).
+/// new list under the sessions' lock for every frame, and took that lock twice a block).
 #[derive(Default)]
 struct Ready {
     unicast: Vec<SocketAddr>,
@@ -314,8 +313,7 @@ impl Hub {
         let flow = (r as u32).max(1);
         let group = (socket.is_some() && cfg.multicast).then(|| {
             let (a, b) = ((r >> 32) as u8, (r >> 40) as u8);
-            // (Not 239.255.255.x, where well-known groups are: SSDP's .250, SLP's .253;
-            // code review.)
+            // (Not 239.255.255.x, where well-known groups are: SSDP's .250, SLP's .253.)
             SocketAddrV4::new(
                 Ipv4Addr::new(239, 255, a.clamp(1, 254), b.max(1)),
                 idn_common::ports::MCAST_IEM,
@@ -578,7 +576,7 @@ impl Flow {
         if !same_ids {
             // Encoders and frames afresh for the new list (a frame's channels together).
             // (All or none: one missing, no frame was ever encoded and the waiting
-            // samples grew a block every period for as long as anyone listened; bug review
+            // samples grew a block every period for as long as anyone listened
             // 3.)
             let enc: Vec<_> = (0..ids.len())
                 .filter_map(|_| {
@@ -595,7 +593,7 @@ impl Flow {
                 self.acc = Vec::new();
             }
             // (None made at another rate: the phones get nothing, not the desk's rate
-            // played as 48 kHz, its pitch and speed wrong; code review.)
+            // played as 48 kHz, its pitch and speed wrong.)
             self.conv = None;
             if rate != idn_iem::RATE && !ids.is_empty() {
                 match idn_open_protocol::audio::resample::Rate::new(
@@ -660,7 +658,7 @@ const FLOW_BLOCKS: usize = 8;
 /// samples, here on the flow thread: those in it reshaped, then as many new ones as it
 /// holds. (The clock thread made a buffer's channels as it tapped them, and the pool
 /// began with four empty ones: a stall of this thread, or a channel marked, allocated
-/// there; bug run 2026-12.)
+/// there.)
 fn ready_spares(
     pool: &Mutex<Receiver<Vec<Vec<f32>>>>,
     back: &SyncSender<Vec<Vec<f32>>>,
@@ -1018,7 +1016,7 @@ fn subscribe(sh: &Arc<Shared>, sock: &UdpSocket, req: wire::Subscribe, from: Soc
         hub.reply(sock, from, client, status, msg);
     };
     // A refusal before the caller is known: in the audit too, as every refusal
-    // (idn-iem.md §I.5), a few a second at most (bug run 2026-12: these weren't).
+    // (idn-iem.md §I.5), a few a second at most (these weren't).
     let unknown = |status: Status, msg: &str| {
         if hub.sessions.lock_ok().audit_refused(Instant::now()) {
             let mut w = Who::host("?");
@@ -1238,7 +1236,7 @@ mod admit_tests {
     use super::{Instant, IpAddr, SUBSCRIBES_ALL, SUBSCRIBES_PER_IP, Sessions};
 
     /// One address flooding subscribes is held to its own limit and leaves the budget of
-    /// all for the others (code review: it used it up, and no phone could join).
+    /// all for the others (it used it up, and no phone could join).
     #[test]
     fn one_address_does_not_use_up_the_budget_of_all() {
         let mut s = Sessions::default();
@@ -1307,7 +1305,7 @@ mod spare_tests {
 
     /// A new list of channels: the pool of spare buffers made ready for it on the flow
     /// thread, full, each with its channels and room for a block, the old list's among
-    /// them reshaped (the clock thread made them as it tapped; bug run 2026-12).
+    /// them reshaped (the clock thread made them as it tapped).
     #[test]
     fn spares_are_made_ready_for_a_new_list() {
         let (back, pool) = std::sync::mpsc::sync_channel(FLOW_BLOCKS);

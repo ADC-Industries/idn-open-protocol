@@ -124,7 +124,7 @@ impl Service {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        // Each once: a repeat started the same key or file again (bug run 2026-12).
+        // Each once: a repeat started the same key or file again.
         let mut seen = std::collections::BTreeSet::new();
         ids.retain(|id| seen.insert(*id));
         let list = load();

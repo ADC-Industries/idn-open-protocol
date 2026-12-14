@@ -22,3 +22,12 @@ CXX_x86_64_pc_windows_gnu = "x86_64-w64-mingw32-g++"
 # Rust refuses it); no binding needs an intrinsic.
 BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu = "--target=x86_64-pc-windows-gnu -D__X86INTRIN_H"
 
+
+# Android: the 64-bit libraries' segments aligned to 16 KB, so they load on devices with
+# 16 KB pages (Android 15 on) and meet Google Play's rule from targetSdk 35 (the NDK r27
+# links at 4 KB). 32-bit devices keep 4 KB pages.
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
+
+[target.x86_64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]

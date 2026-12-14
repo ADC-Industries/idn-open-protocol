@@ -1,6 +1,6 @@
 //! Remote support through the link's API (idn-site-manager.md §SM.10): chat with the
 //! person at a machine, the screen sessions' start, list and end. Each operation is
-//! written once here (code review 2026-12): a handler checks its caller's role, reads
+//! written once here: a handler checks its caller's role, reads
 //! its request, calls one of these, and writes the answer or [`ApiError`]. Of a session's
 //! start the handler keeps what is the link API's: the viewer's one-time ticket and page
 //! address, and a machine's refusal answered in a shape of its own (`refused`, `reason`).

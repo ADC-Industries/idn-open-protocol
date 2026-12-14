@@ -545,7 +545,7 @@ impl IParamValueQueueTrait for Queue {
 
 /// The parameter changes for the next block: the first `used` of `queues`. The queues
 /// are kept from block to block, so a change makes no new object on the audio thread
-/// (code review) once as many parameters have changed in one block before.
+/// once as many parameters have changed in one block before.
 #[derive(Default)]
 pub(super) struct Changes {
     queues: RefCell<Vec<(ComWrapper<Queue>, ComPtr<IParamValueQueue>)>>,
@@ -564,7 +564,7 @@ fn new_queue(id: ParamID) -> (ComWrapper<Queue>, ComPtr<IParamValueQueue>) {
 
 impl Changes {
     /// With `n` queues made now, as the plugin is set up: changes to up to `n` parameters
-    /// in a block make nothing on the audio thread, the first time too (code review).
+    /// in a block make nothing on the audio thread, the first time too.
     pub(super) fn with_queues(n: usize) -> Changes {
         Changes {
             queues: RefCell::new((0..n).map(|_| new_queue(0)).collect()),

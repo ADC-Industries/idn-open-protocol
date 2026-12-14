@@ -184,7 +184,7 @@ pub(super) fn bus_fader(
 }
 
 /// A stage's share of the signal (0 off, 1 on) one sample on toward `on`: a stage
-/// switched on or off fades over [`ramp_samples`] (a bug round). The share now.
+/// switched on or off fades over [`ramp_samples`]. The share now.
 #[inline(always)]
 pub(super) fn wet(mix: &mut f32, on: bool) -> f32 {
     // 2 ms at the desk's rate.
@@ -198,8 +198,8 @@ pub(super) fn wet(mix: &mut f32, on: bool) -> f32 {
 }
 
 /// The fewest samples a gain change (a fader, a mute) is spread over: 2 ms at the desk's
-/// rate (it was 96 samples, 1 ms at 96 kHz; a bug run). Within one block, a change at
-/// 32 samples took 0.67 ms and clicked (a bug run).
+/// rate (it was 96 samples, 1 ms at 96 kHz). Within one block, a change at
+/// 32 samples took 0.67 ms and clicked.
 pub(super) fn ramp_samples() -> usize {
     (super::rate_hz() / 500) as usize
 }
@@ -236,7 +236,7 @@ pub(super) fn stage_longest(strips: &[usize], chains: &BTreeMap<u32, u32>) -> Op
 
 /// A stage's buffers and delay lines for `strips` strips of `block` samples, and room in
 /// them for its line-up of up to `most` samples, as [`run_stage`] takes them: made where
-/// the chains are set, not on the clock thread (code review). Nothing kept is changed.
+/// the chains are set, not on the clock thread. Nothing kept is changed.
 pub(super) fn stage_room(stage: &mut Stage, strips: usize, block: usize, most: usize) {
     let slots = 2 * strips;
     if stage.prev.len() != slots || stage.prev.first().is_some_and(|p| p.len() != block) {
@@ -253,7 +253,7 @@ pub(super) fn stage_room(stage: &mut Stage, strips: usize, block: usize, most: u
 
 /// A stage none of whose buses has plugins now (it isn't run): its last block silenced
 /// and its delay lines set to start afresh, so that when plugins come back its first
-/// blocks are silence, not the sound from when it last ran (bug run 2026-12). Nothing
+/// blocks are silence, not the sound from when it last ran. Nothing
 /// made or freed.
 pub(super) fn stage_rest(stage: &mut Stage) {
     for p in &mut stage.prev {
@@ -282,7 +282,7 @@ pub(super) fn run_stage<'r>(
     let slots = 2 * strips.len();
     let block = buses.first().map_or(0, Vec::len);
     // (Only when the stage's shape changes: the `vec!` given to `resize` was made, and
-    // freed, every block on the clock thread; a bug round.)
+    // freed, every block on the clock thread.)
     if stage.prev.len() != slots || stage.prev.first().is_some_and(|p| p.len() != block) {
         stage.prev = vec![vec![0.0; block]; slots];
     }

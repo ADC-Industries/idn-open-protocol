@@ -243,7 +243,7 @@ impl web::engine::Engine for Service {
 }
 
 /// A query value percent-decoded (`%5C%5C.%5CDISPLAY1`, `+` a space); `None` for a bad
-/// escape (consistency round 2026-12-02: the shared decoder; a bad escape was kept as
+/// escape (the shared decoder; a bad escape was kept as
 /// typed).
 fn decode(v: &str) -> Option<String> {
     idn_common::text::percent_decode(v, true)

@@ -6,7 +6,7 @@ pub const LEVEL_MIN: f32 = -144.0;
 pub const LEVEL_MAX: f32 = 10.0;
 
 /// dB as a gain ([`LEVEL_MIN`] and below: off), on the desk and the phones alike (the
-/// desk's was off from −120 dB; code review).
+/// desk's was off from −120 dB).
 #[inline]
 pub fn gain(db: f32) -> f32 {
     if !db.is_finite() || db <= LEVEL_MIN {
@@ -46,7 +46,7 @@ pub fn meter_fall(secs: f32, time_s: f32) -> f32 {
 /// (averaged), linear; `fall` is what each keeps of itself over the block
 /// ([`meter_fall`]). A sample not a number is left out, a wild one clamped
 /// ([`METER_SAMPLE_MAX`]): the levels stay finite. The desk's meters for the phones and
-/// the phone's own output meter (idn-iem.md §I.7.1), one rule (code review).
+/// the phone's own output meter (idn-iem.md §I.7.1), one rule.
 pub fn measure(peak: &mut f32, mean_square: &mut f32, samples: impl Iterator<Item = f32>, fall: f32) {
     let (mut top, mut sum, mut n) = (0f32, 0f32, 0usize);
     for v in samples {

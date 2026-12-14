@@ -295,7 +295,7 @@ fn routers_are_listed_and_switched_and_run_by_the_node_itself() {
     assert_eq!(r.routers[1], ("Stage".into(), "CAM-2 (Main)".into()));
     for (k, v) in [
         ("list", "A=X (1); a=Y (2)"),
-        // The same name to the router set, which lower-cases any letter (bug run 2026-12).
+        // The same name to the router set, which lower-cases any letter.
         ("list", "É=X (1); é=Y (2)"),
         ("list", "A (B)=X (1)"),
         ("list", "-x=X (1)"),
@@ -306,7 +306,7 @@ fn routers_are_listed_and_switched_and_run_by_the_node_itself() {
         assert!(r.set(k, v).is_err(), "{k}={v} refused");
     }
     assert_eq!(r.routers.len(), 3, "a refused list leaves it as it was");
-    // Switched by its name in any letter's case, as the list's check (bug run 2026-12).
+    // Switched by its name in any letter's case, as the list's check.
     let mut e = RoutersSetting::default();
     e.set("list", "Église=X (1)").unwrap();
     e.set("route", "ÉGLISE=Y (2)").unwrap();
@@ -790,8 +790,8 @@ fn every_netaudio() -> NetAudioSetting {
     )
 }
 
-/// The writers as they were before each value's text came from one accessor (code review
-/// 2026-12), kept to hold the elements to the same bytes.
+/// The writers as they were before each value's text came from one accessor,
+/// kept to hold the elements to the same bytes.
 fn old_capture(c: &CaptureBridges) -> Element {
     let mut e = Element::new("capture");
     if !c.screens.is_empty() {
@@ -891,7 +891,7 @@ fn old_netaudio(n: &NetAudioSetting) -> Element {
 }
 
 /// Each section whose values' texts now come from its accessors writes the same element,
-/// byte for byte, as before: all unset and all set (code review 2026-12).
+/// byte for byte, as before: all unset and all set.
 #[test]
 fn the_sections_write_what_they_wrote_before() {
     let xml = |e: Element| e.to_xml();

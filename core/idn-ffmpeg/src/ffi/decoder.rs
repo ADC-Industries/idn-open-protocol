@@ -92,7 +92,7 @@ impl Decoder {
             c.thread_count = 0;
             // No picture larger than 8K (8192x4320) from the stream's own description:
             // a header saying 1080p could carry parameters of 16000x16000, gigabytes a
-            // picture (bug run 2026-11-24).
+            // picture.
             c.max_pixels = 8192 * 4320;
             if let Some(hw) = device {
                 hw.attach(ctx);
@@ -169,7 +169,7 @@ pub fn picture_of<T>(fr: &Frame, sw: &Frame, f: impl FnOnce(Picture) -> T) -> io
                 ff::av_frame_unref(sw.0);
                 check(ff::av_hwframe_transfer_data(sw.0, fr, 0), "download")?;
                 // The pixels only: its range and colour description too, or a full-range
-                // or BT.601 picture is read as limited BT.709 (bug run 2026-12).
+                // or BT.601 picture is read as limited BT.709.
                 let _ = ff::av_frame_copy_props(sw.0, fr);
                 fr = sw.0;
             }

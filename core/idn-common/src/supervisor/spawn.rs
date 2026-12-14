@@ -119,7 +119,7 @@ fn start(mut cmd: Command) -> io::Result<Child> {
 
 /// Children end with this process, a crash included (Windows: a job that kills its
 /// processes when its last handle closes). They outlived a crashed Node and held their
-/// ports, the next Node's own failing (deep bug run 2026-11-09). [`spawn_owned`] puts every
+/// ports, the next Node's own failing. [`spawn_owned`] puts every
 /// child it starts in it.
 #[cfg(windows)]
 pub fn in_job(c: &Child) {

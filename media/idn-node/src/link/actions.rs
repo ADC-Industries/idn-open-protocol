@@ -28,7 +28,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// The Linux service's actions file (a bug round): the service
+/// The Linux service's actions file: the service
 /// runs as its own user, `idn-node`, and takes its actions only from this file,
 /// root's alone (`/etc/idn-node/actions.toml`, set by the service unit through
 /// `IDN_ACTIONS`). Its own settings files stay editable through its local API,
@@ -62,7 +62,7 @@ pub fn load_root_file(path: &Path) -> Result<Vec<Action>, String> {
 /// The file's text, checked on the file opened (not a link; owner root, not writable by
 /// its group or others) and on every folder above it (root's, not writable by others):
 /// checked by name and then read, it could be swapped in between, or sit in a folder the
-/// service's user could change (a bug round).
+/// service's user could change.
 fn read_root_file(path: &Path) -> io::Result<String> {
     #[cfg(unix)]
     {
@@ -124,7 +124,7 @@ pub fn allowed(actions: &[Action], what: &str, unit: Option<&str>) -> bool {
 
 /// As [`allowed`], a service named in the file also matched by its unit's own name
 /// (`canonical`: e.g. systemd's `Id` of an alias; polkit names the unit itself, so an
-/// action `sshd` (an alias of `ssh.service`) was refused; a bug round).
+/// action `sshd` (an alias of `ssh.service`) was refused).
 pub fn allowed_with(
     actions: &[Action],
     what: &str,
@@ -217,7 +217,7 @@ pub fn run(actions: &[Action], body: &serde_json::Value) -> io::Result<serde_jso
         cmd.creation_flags(idn_common::supervisor::CREATE_NO_WINDOW);
     }
     // (In a group of its own: a timeout stops what it started too, and a program it left
-    // running with the pipes held no longer kept the answer from coming; a bug review.)
+    // running with the pipes held no longer kept the answer from coming.)
     idn_common::cmd::own_group(&mut cmd);
     let mut child = cmd
         .spawn()
@@ -287,7 +287,7 @@ fn restart_argv(svc: &str) -> Vec<String> {
     #[cfg(windows)]
     {
         // The service name as a quoted PowerShell string (quotes doubled). Windows' own
-        // programs by full path (code review).
+        // programs by full path.
         vec![
             crate::service::powershell().to_string_lossy().into_owned(),
             "-NoProfile".into(),

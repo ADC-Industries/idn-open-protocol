@@ -539,7 +539,7 @@ fn bus_channels_are_numbered_in_order() {
 }
 
 /// A matrix mix saved with its sources' names in another layout (a desk of fewer aux) has
-/// each level put back on the source of that name (a bug run).
+/// each level put back on the source of that name.
 #[test]
 fn matrix_sources_come_back_by_name() {
     let mut s = Desk::new(2).settings().clone();

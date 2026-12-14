@@ -15,8 +15,7 @@ pub fn open_browser(url: &str) -> bool {
     } else {
         // The system's xdg-open by its full path, without a `BROWSER` or library
         // preloading handed down: a program waiting for approval ran `idn-session --open`
-        // with its own `xdg-open` first on PATH and caught the panel's address (bug run
-        // 2026-11-25).
+        // with its own `xdg-open` first on PATH and caught the panel's address.
         let xdg = [
             "/usr/bin/xdg-open",
             "/bin/xdg-open",
@@ -113,11 +112,11 @@ pub(crate) fn panel_cert(dir: &Path, name: &str) -> io::Result<(Vec<u8>, Vec<u8>
 
 /// A Host header a page open to the network without a password may answer (DNS
 /// rebinding: a web site whose name was pointed at this machine's address would be its
-/// own origin to the browser, and read the page and its pictures; deep bug run
-/// 2026-11-09): an address, `localhost`, a `.local` name, a name with no dots, this
+/// own origin to the browser, and read the page and its pictures):
+/// an address, `localhost`, a `.local` name, a name with no dots, this
 /// machine's name in one of the system's search domains (`/etc/resolv.conf`; not any
-/// domain: `booth.attacker.example` passed for a machine named `booth`, bug run
-/// 2026-11-24), or a name listed in `IDN_VIEW_HOSTS` (comma-separated).
+/// domain: `booth.attacker.example` passed for a machine named `booth`),
+/// or a name listed in `IDN_VIEW_HOSTS` (comma-separated).
 pub fn lan_host_ok(host: Option<&str>) -> bool {
     let Some(h) = host.map(|h| h.trim().to_ascii_lowercase()) else {
         return false;

@@ -207,7 +207,7 @@ pub fn same(a: &[u8], b: &[u8]) -> bool {
 
 /// A secret given (`given`) against the one set (`want`), in constant time ([`same`]):
 /// never equal when either is empty, so a token set to "" (or none given) opens nothing
-/// (consistency round 2026-12-02: a link module's webhook whose token was "" took
+/// (a link module's webhook whose token was "" took
 /// `?token=`). Every token, key and credential check uses this; [`same`] is for MACs and
 /// hashes of fixed length (moved here from the link's modules, refactor 2026-12-02).
 pub fn same_secret(given: &[u8], want: &[u8]) -> bool {

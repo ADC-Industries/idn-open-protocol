@@ -34,7 +34,7 @@ pub const MAX_FLOW_CHANNELS: usize = 8;
 pub const MAX_PAYLOAD: usize = 1500 - 28 - 9;
 
 /// Whether a flow of these channels, sample bytes and frames per packet is one this
-/// device sends (§9; a bug run: 990 slots of 256 frames each were taken, a datagram
+/// device sends (§9; 990 slots of 256 frames each were taken, a datagram
 /// that could never be sent and a send thread far behind).
 pub fn flow_fits(channels: usize, bytes: usize, fpp: u16) -> bool {
     (1..=MAX_FLOW_CHANNELS).contains(&channels)
@@ -193,7 +193,7 @@ pub struct TxFlow {
     /// no keepalives; with the name the controller gave it, if any (D6 §6.2.2).
     pub multicast: bool,
     pub name: Option<String>,
-    /// A multicast flow's group checked and held (§2.6): only then announced (a bug run:
+    /// A multicast flow's group checked and held (§2.6): only then announced (
     /// restored or new flows were announced with an unchecked group).
     pub held: bool,
 }
@@ -233,7 +233,7 @@ impl TxFlows {
     }
 
     /// [`answer`](Self::answer) for a request from `from`: a flow is set up only to the
-    /// address it came from (a bug run: anyone could point 32 flows at a third host;
+    /// address it came from (anyone could point 32 flows at a third host;
     /// loopback excepted, for a receiver on this machine).
     pub fn answer_from(
         &mut self,
@@ -360,7 +360,7 @@ impl TxFlows {
     }
 
     /// [`find`](Self::find), for a request from `from`: only the flow's own receiver
-    /// (or this machine) changes or stops it (a bug run: anyone could, by handle).
+    /// (or this machine) changes or stops it (anyone could, by handle).
     fn find_from(&self, handle: &[u8], from: Option<Ipv4Addr>) -> Option<usize> {
         self.find(handle).filter(|&i| {
             from.is_none_or(|f| {
@@ -392,7 +392,7 @@ impl TxFlows {
         if s.rate != rate {
             return (r(result::RATE, &[]), None);
         }
-        // One host to send to (a bug run: port 0 or a broadcast address made every
+        // One host to send to (port 0 or a broadcast address made every
         // packet fail).
         let host =
             !(s.ip.is_unspecified() || s.ip.is_broadcast() || s.ip.is_multicast() || s.port == 0);
@@ -464,7 +464,7 @@ fn repeats(channels: &[u16]) -> bool {
 /// A flow's latency (§6.5): the larger of the transmitter's and the receiver's minimum.
 pub fn flow_latency_ns(tx_latency_ns: u32, own_min_ns: u32) -> u32 {
     // At most the largest latency a device offers (40 ms): another device's TXT is not
-    // trusted past it (a bug run: past half the ring the sound was cleared before it
+    // trusted past it (past half the ring the sound was cleared before it
     // played, past a whole one it wrapped).
     tx_latency_ns.max(own_min_ns).min(FLOW_LATENCY_MOST_NS)
 }

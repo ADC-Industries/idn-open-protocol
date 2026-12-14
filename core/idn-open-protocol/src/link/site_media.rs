@@ -418,7 +418,7 @@ struct Inner {
     conn: SiteConn,
     ctl: Mutex<Option<SiteSend>>,
     /// Held from deciding a change of subscription to sending it, so the changes go in
-    /// the order decided (bug run 2026-12: a Subscribe decided first could follow an
+    /// the order decided (a Subscribe decided first could follow an
     /// Unsubscribe, and the far side sent a source nobody wanted until the link ended).
     order: Mutex<()>,
     wants: Mutex<Wants>,
@@ -671,7 +671,7 @@ impl Inner {
         // Dropping pictures until a keyframe (the reader fell behind).
         let mut skipping = false;
         // A keyframe that found no room either: another is asked for once there is room,
-        // not left to the encoder's next periodic one (bug run 2026-12).
+        // not left to the encoder's next periodic one.
         let mut ask_on_room = false;
         while let Ok(Some(m)) = r.recv() {
             if !self.wanted_is(&source) {

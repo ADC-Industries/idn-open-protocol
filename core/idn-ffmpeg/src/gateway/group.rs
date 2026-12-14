@@ -139,7 +139,7 @@ impl Group {
     /// Ends a while after the last destination was removed (decided under the `dests`
     /// lock, where destinations join: none can join a group that ended). Every
     /// destination ended (a recording failed, its disk full) but not removed: nothing
-    /// encoded for it (the encoder ran on for nobody, deep bug run 2026-11-09); one added
+    /// encoded for it (the encoder ran on for nobody); one added
     /// later starts on a keyframe.
     fn live_dests(&self, idle_since: &mut Option<Instant>) -> Option<bool> {
         let ds = self.dests.lock_ok();
@@ -160,7 +160,7 @@ impl Group {
     fn next_frame(&self) -> Option<Arc<TappedFrame>> {
         let mut q = self.input.lock_ok();
         if q.is_empty() {
-            // A poisoned lock waits on (consistency round 2026-12-02).
+            // A poisoned lock waits on.
             q = idn_common::sync::CondvarOk::wait_timeout_ok(
                 &self.ready,
                 q,
@@ -183,7 +183,7 @@ impl Group {
         if self.streams.load(Ordering::Relaxed) && f.sample_rate != 48_000 && f.sample_rate > 0 {
             if !f.audio.is_empty() {
                 // The block out starts where its sound was taken: before the input's end by
-                // what the converter holds and its filter's delay (a bug run: stamped as
+                // what the converter holds and its filter's delay (stamped as
                 // the input, 0–480 frames read as drift, eased, and the sound settled ~5 ms
                 // late).
                 let (out, shift) = st.to_48k.convert(&f.audio, f.sample_rate);
@@ -196,7 +196,7 @@ impl Group {
     }
 
     /// The rate the sound comes at: a picture's own (48 kHz when it has no sound) says
-    /// nothing, so pictures and silence keep the sound's (a bug run: the first picture
+    /// nothing, so pictures and silence keep the sound's (the first picture
     /// opened AAC at 48 kHz and the first sound reopened both encoders; a silence split a
     /// 96 kHz recording at 48 and back).
     fn sound_rate(&self, st: &mut EncodeState, sound: &Sound<'_>) -> u32 {
@@ -208,7 +208,7 @@ impl Group {
                 48_000
             } else {
                 // Not the machine's: an input's recording comes at the input's rate,
-                // mostly 48 kHz (a bug run: opened at the machine's 96, both
+                // mostly 48 kHz (opened at the machine's 96, both
                 // encoders reopened at the first sound); a program's gateway is told.
                 match self.rate.load(Ordering::Relaxed) {
                     0 => 48_000,
@@ -281,7 +281,7 @@ impl Group {
             // silence too. (The clock jumped over it instead: a hole of a second in
             // the sound's timestamps, which a file doesn't keep. An input's own
             // recording had its sound 0.98 s ahead of its pictures from a loss of the
-            // input to the file's end: lab round 2026-12.) A longer hole (the
+            // input to the file's end: a lab round.) A longer hole (the
             // pictures stopped too, and their stamps went on) is jumped as before.
             let missed = gap_to_fill(a.synced(), a.drift(pts), rate);
             if missed == 0 {
@@ -291,7 +291,7 @@ impl Group {
                 }
             }
             silence = vec![0f32; missed + silence_len(rate, fps, a.drift(pts) + missed as i64)];
-            // The 48 kHz conversion started again with the sound (a bug run: what
+            // The 48 kHz conversion started again with the sound (what
             // it held came out ahead of the sound's new start).
             st.to_48k.reset();
             st.realign = true;
@@ -1037,7 +1037,7 @@ impl EncodeState {
     /// pictures' stamps step back by over [`STEP_BACK`] (the site clock came or went, the
     /// system clock was set back) so that the output's time carries on a picture after
     /// the last. Kept, the next pictures were squeezed into a few ms and the sound
-    /// dropped until the old time was passed again (bug run 2026-12). Sound alone moves
+    /// dropped until the old time was passed again. Sound alone moves
     /// nothing: it may come well behind the pictures (a writer holding it back).
     ///
     /// A step forward by over [`STEP_FORWARD`] (pictures or sound):
@@ -1211,7 +1211,7 @@ mod tests {
 
     /// A picture dropped from a group's queue (the encoder behind) keeps its sound, its
     /// rate and its times; a frame shared with another group is left as it is for that
-    /// group (code review: one frame shared by every group).
+    /// group (one frame shared by every group).
     #[test]
     fn a_dropped_picture_keeps_its_sound_and_spares_other_groups() {
         // Only this group has it: changed in place.

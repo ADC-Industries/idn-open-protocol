@@ -111,7 +111,7 @@ impl SiteManager {
     /// Every stored module file: (scope, name, text), by scope then name; scope `site`,
     /// `machine:<fp>` or `tag:<key>=<value>`. The scopes in the order they apply, each
     /// overriding the ones before for a name: the site's, the tags', the machines'
-    /// (by their text they came machine, site, tag; lab round 2026-12).
+    /// (by their text they came machine, site, tag; a lab round).
     pub fn module_files(&self) -> io::Result<Vec<(String, String, String)>> {
         let mut v: Vec<(String, String, String)> = self
             .0
@@ -184,7 +184,7 @@ impl SiteManager {
                     .into(),
             );
         }
-        // (The store's commit off the runtime's workers: code review 2026-12.)
+        // (The store's commit off the runtime's workers.)
         let (sc, n, t) = (scope.clone(), name.to_owned(), text.to_owned());
         sidecar::blocking(self, move |sm| sm.0.settings.put(Kind::Module, &sc, &n, &t)).await?;
         let sent = self.push_settings(&scope).await;
@@ -527,7 +527,7 @@ impl SiteManager {
         match self
             .0
             .authority
-            .set_node(fp, &[(LAN_SETTINGS, text.as_str())], PUSH_WAIT)
+            .set_node_lan(fp, &[(LAN_SETTINGS, text.as_str())], PUSH_WAIT)
         {
             Ok(_) => Tried::Taken(()),
             Err(e) => crate::reach::no_answer(&e),

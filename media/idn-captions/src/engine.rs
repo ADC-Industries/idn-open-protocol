@@ -125,7 +125,7 @@ fn pass_params(cfg: &EngineConfig, previous: &str) -> PassParams {
     PassParams {
         threads: cfg.threads,
         // whisper knows its codes only exactly, in lower case; " EN " passes the model
-        // check, so it must reach whisper as "en" (bug run 2026-12).
+        // check, so it must reach whisper as "en".
         lang: cfg.lang.trim().to_ascii_lowercase(),
         prompt: [cfg.words.trim(), previous.trim()]
             .iter()
@@ -298,7 +298,7 @@ pub struct Engine {
 impl Engine {
     /// Loads the model at `path`.
     /// An English-only model (`ggml-*.en.bin`) with another language is refused
-    /// ([`model_speaks`]; a bug run: it gave English, or nothing, without a word).
+    /// ([`model_speaks`]; it gave English, or nothing, without a word).
     pub fn new(path: &Path, cfg: EngineConfig) -> Result<Engine, String> {
         let english_only = path
             .file_name()

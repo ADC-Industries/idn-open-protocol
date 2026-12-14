@@ -149,7 +149,7 @@ mod imp {
                 });
         }
         // Kept here too: a box that can't be shown (no thread for it) is still answered,
-        // refused (bug run 2026-12).
+        // refused.
         let answer = Arc::new(std::sync::Mutex::new(Some(answer)));
         let for_box = answer.clone();
         let r = std::thread::Builder::new()
@@ -255,7 +255,7 @@ mod imp {
             Ok(c) => {
                 *child.lock_ok() = Some(c);
                 // Kept here too: with no thread to wait for the box, it is taken off and
-                // the question refused, not left unanswered (bug run 2026-12).
+                // the question refused, not left unanswered.
                 let answer = Arc::new(std::sync::Mutex::new(Some(answer)));
                 let for_waiter = answer.clone();
                 let waiter = std::thread::Builder::new()

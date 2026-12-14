@@ -544,7 +544,7 @@ impl Receiving {
         self.say_format(cx.cfg, &v, (w, h));
         // The GPU source draws the planes as they are, an HDR picture tone-mapped in its
         // effect: nothing tone-mapped here (OBS's matrix and range then the picture's own,
-        // not the RGBA's; bug run 2026-12: BT.2100 drawn as full-range sRGB, and a CPU tone
+        // not the RGBA's; BT.2100 drawn as full-range sRGB, and a CPU tone
         // map of every picture thrown away).
         let tone_here = cx.cfg.hdr_in_plugin && cx.gpu.is_none();
         let ff = frame_for(

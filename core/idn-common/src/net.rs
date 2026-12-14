@@ -222,7 +222,7 @@ fn linux() -> Vec<Link> {
             let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
                 .to_string_lossy()
                 .into_owned();
-            // An address's label (`eth0:1`) has no folder in /sys: its card's (a bug run).
+            // An address's label (`eth0:1`) has no folder in /sys: its card's.
             let card = name.split(':').next().unwrap_or(&name).to_owned();
             // The kernel's speed (Mbit/s); -1 or missing where it doesn't know.
             let speed_mbps = std::fs::read_to_string(format!("/sys/class/net/{card}/speed"))
@@ -315,7 +315,7 @@ fn windows() -> Vec<Link> {
             if a.IfType == LOOPBACK {
                 continue;
             }
-            // Every IPv4 address of the card, each a link with its MAC (a bug run: only
+            // Every IPv4 address of the card, each a link with its MAC (only
             // the first; a second address on the audio network had none).
             let mut u = a.FirstUnicastAddress;
             let mut addrs = Vec::new();
@@ -370,7 +370,7 @@ fn windows() -> Vec<Link> {
                     addr,
                     up: a.OperStatus == UP,
                     speed_mbps: (bits > 0 && bits != u64::MAX).then_some(bits / 1_000_000),
-                    // Each address of a network card is one (as Linux's aliases; a bug run:
+                    // Each address of a network card is one (as Linux's aliases;
                     // the second shown "virtual" in the panel, last).
                     physical,
                     // IEEE 802.11 (71).
@@ -412,7 +412,7 @@ pub fn accept_or_wait(
 
 /// Whether an accept error passes on its own: [`crate::backoff::retry_at_once`]'s, and a
 /// queued connection that died before it was taken (ECONNABORTED, WSAECONNABORTED): one
-/// connection's, so a flood of them doesn't cost a wait each (bug run 2026-12).
+/// connection's, so a flood of them doesn't cost a wait each.
 fn accept_retries_at_once(e: &std::io::Error) -> bool {
     crate::backoff::retry_at_once(e) || e.kind() == std::io::ErrorKind::ConnectionAborted
 }
@@ -554,7 +554,7 @@ mod tests {
     fn hosts_and_ports() {
         use super::{resolve_with_default, split_host, with_default_port};
         assert_eq!(split_host("a.org:80"), ("a.org", Some(80)));
-        // A zone stays with the address (bug run 2026-12-02: it lost the default port).
+        // A zone stays with the address (it lost the default port).
         assert_eq!(with_default_port("[fe80::1%3]", 5959), "[fe80::1%3]:5959");
         assert_eq!(with_default_port("fe80::1%3", 5959), "[fe80::1%3]:5959");
         assert_eq!(with_default_port("[fe80::1%3]:7", 5959), "[fe80::1%3]:7");

@@ -56,7 +56,7 @@ impl Service {
             ));
             // Streams and recordings started since the check above (another client, a cue)
             // are finished, not cut off by the exit: an mp4 without its index can't be
-            // played (bug run 2026-12).
+            // played.
             #[cfg(feature = "ffmpeg")]
             let gateway = self.streams.gateway.clone();
             // (After the answer has gone.)

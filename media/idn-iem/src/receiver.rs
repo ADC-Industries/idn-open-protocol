@@ -352,7 +352,7 @@ impl Drop for Life {
         for t in self.threads.lock_ok().drain(..) {
             // The push channel's thread may sit in a blocking connect or request to a desk
             // gone away (5 s and more): let go, not waited for (a phone's UI thread froze
-            // that long); it ends by itself at its next look at `stop` (bug run 2026-12).
+            // that long); it ends by itself at its next look at `stop`.
             if t.thread().name() == Some(PUSH_THREAD) {
                 continue;
             }
@@ -365,7 +365,7 @@ impl Drop for Life {
 const PUSH_THREAD: &str = "idn-iem-push";
 
 /// The time to `end`; no end (a wait too long to add to now, e.g. `Duration::MAX`) is
-/// waiting for good, not a panic (bug run 2026-12).
+/// waiting for good, not a panic.
 fn time_left(end: Option<Instant>) -> Duration {
     end.map_or(Duration::MAX, |end| end.saturating_duration_since(Instant::now()))
 }
@@ -1175,7 +1175,7 @@ mod tests {
         }
     }
 
-    /// A wait too long to add to now waits for good, not a panic (bug run 2026-12).
+    /// A wait too long to add to now waits for good, not a panic.
     #[test]
     fn a_wait_without_end_does_not_panic() {
         let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1246,7 +1246,7 @@ mod tests {
 
     /// A KEEPALIVE whose OK was lost before a change (a new token): the next SUBSCRIBE's
     /// OK, taken as that KEEPALIVE's, makes no round trip from the KEEPALIVE's time (one
-    /// sample far too long; bug run 2026-12).
+    /// sample far too long).
     #[test]
     fn a_lost_keepalive_ok_makes_no_round_trip() {
         let desk = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1282,8 +1282,7 @@ mod tests {
     }
 
     /// Auto, fallen back to unicast when multicast audio stopped, and the desk has no room
-    /// for another unicast phone: back to the group, not refused for good (bug run
-    /// 2026-12).
+    /// for another unicast phone: back to the group, not refused for good.
     #[test]
     fn auto_goes_back_to_multicast_when_unicast_is_full() {
         let desk = UdpSocket::bind("127.0.0.1:0").unwrap();

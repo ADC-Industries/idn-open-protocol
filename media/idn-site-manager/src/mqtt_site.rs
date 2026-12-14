@@ -68,7 +68,7 @@ pub struct SiteMqtt {
     said: Mutex<BTreeMap<String, String>>,
     /// The machines' reports the broker kept from before this start read back into `said`
     /// (at the first publish): a machine removed or renamed while the Site Manager was
-    /// down has its old report cleared too (bug run 2026-12: it stayed for good).
+    /// down has its old report cleared too (it stayed for good).
     read_back: std::sync::atomic::AtomicBool,
     online: Mutex<BTreeMap<String, bool>>,
     /// The topic level each machine has, by fingerprint and the name it had: a machine
@@ -159,7 +159,7 @@ impl SiteMqtt {
         })?;
         // On already at that address: nothing to do. Elsewhere on the same port: the old
         // listener let go first (bound first, the new one found the port in use, and "On"
-        // failed while the broker was on; a bug round), and taken again if the new
+        // failed while the broker was on), and taken again if the new
         // address can't be.
         let old = {
             let mut r = self.running.lock_ok();
@@ -292,7 +292,7 @@ impl SiteMqtt {
     /// changed (while [`publishes`](Self::publishes)), and an event for each machine that
     /// came or went on the trust connection, or left. The trust connection's `online` /
     /// `offline` are the only ones a machine with no link record gets (the roll-up's
-    /// `offline` is no event of its own: lab round 2026-12), so they are told whether or not
+    /// `offline` is no event of its own: a lab round), so they are told whether or not
     /// the machines are published; `left` only with them (it is told of a topic that was).
     pub fn publish_machines(&self, status: &Value) {
         let publishing = self.publishes();
@@ -437,7 +437,7 @@ impl SiteMqtt {
             publish(&format!("idn/{topic}/report"), Vec::new(), true);
             if let Some(text) = said.remove(&topic) {
                 // Renamed (its fingerprint still here, under another topic): it hasn't
-                // left the site (bug run 2026-12).
+                // left the site.
                 let m: Value = serde_json::from_str(&text).unwrap_or_default();
                 if !on_site.contains(fp_of(&m)) {
                     events.push(event("left", &topic, &text));
@@ -615,7 +615,7 @@ mod tests {
     }
 
     /// A machine removed while the Site Manager was down: its retained report is cleared
-    /// at the next start too, not left showing it for good (bug run 2026-12).
+    /// at the next start too, not left showing it for good.
     #[test]
     fn a_report_kept_from_before_a_start_goes_with_its_machine() {
         use std::sync::Arc;
@@ -769,7 +769,7 @@ mod tests {
 
     /// With nothing published (no broker listening, no link component) the trust
     /// connection's `offline` and `online` are still told, once each: a machine on the LAN
-    /// only has no others (lab round 2026-12).
+    /// only has no others (a lab round).
     #[test]
     fn trust_events_without_publishing() {
         let dir = idn_common::testing::TempDir::new("idn-site-mqtt-unpublished");

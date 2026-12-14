@@ -43,7 +43,7 @@ impl LinkClient {
         }
         // The new site's settings arrive at its hello, whatever the last site's were:
         // cleared in the same take of the site's lock that makes it the active one, so its
-        // hello, which may come at once, is never cleared after (bug run 2026-12: cleared
+        // hello, which may come at once, is never cleared after (cleared
         // after the outbox was followed, the new site's settings could be wiped). Under
         // `config.one`, taken first and held until `on_site` is told: a hand-over of the
         // last site's settings running now ends first; one waiting, or the new site's,
@@ -99,7 +99,7 @@ impl LinkClient {
     /// no site was active go to the next one. When they can't be deleted (the outbox's
     /// store fails), the note keeps the old site and nothing is sent from the outbox
     /// (`outbox_foreign`) until a later try empties it: noted as the new site's all the
-    /// same, the old site's items went to the new site's Site Manager (code review 2026-12).
+    /// same, the old site's items went to the new site's Site Manager.
     pub(super) fn follow_outbox(&self, site: Option<&LinkSite>) {
         use std::sync::atomic::Ordering::Relaxed;
         let id = site
@@ -215,7 +215,7 @@ impl LinkClient {
             serde_json::to_vec(&body).map_err(err)?,
         );
         // A Site Manager that takes the connection and never answers (the link's keep-alive
-        // holds it up) doesn't hold the join for ever (code review 2026-12).
+        // holds it up) doesn't hold the join for ever.
         let answered = ask(&link, &it, wait).await;
         link.close(if answered.is_ok() {
             "joined"

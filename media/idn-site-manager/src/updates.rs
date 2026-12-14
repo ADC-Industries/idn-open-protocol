@@ -39,7 +39,7 @@ const TOKEN_FOR: Duration = Duration::from_secs(24 * 3600);
 const SEEN_WAIT: Duration = Duration::from_secs(120);
 /// The pinned machines (`{"pinned": [fp]}`): a row of the site's store
 /// ([`crate::site_state::SITE_STATE`]) under the name its file had in the Site Manager's
-/// folder until 2026-12-09 (code review).
+/// folder until 2026-12-09.
 const PINS: &str = "updates.json";
 
 /// The pins' file a Site Manager from before kept in its folder `dir`, moved into the
@@ -53,7 +53,7 @@ fn move_pins(store: &idn_store::Store, dir: &Path) -> io::Result<bool> {
     })
 }
 /// The rollout under way, kept in the site's store (`job` → its JSON), so a staged one
-/// goes on after a restart (code review 2026-12).
+/// goes on after a restart.
 pub(crate) const JOB: idn_store::Table<str, [u8]> = idn_store::Table::new("update_job");
 /// Machines sent a release at once by default (`IDN_UPDATE_SENDS`): each waits on its
 /// machine's answer on a thread of its own.
@@ -74,7 +74,7 @@ fn now_ms() -> i64 {
 }
 
 /// The value a machine's carrier reports its update by (`{"state", "version", "error"}`),
-/// written once on this side (code review 2026-12; the Node writes its own copy until a
+/// written once on this side (the Node writes its own copy until a
 /// shared one is in `idn-mqtt`).
 pub(crate) const UPDATE_VALUE: &str = idn_mqtt::topic::NODE_UPDATE;
 /// The value a machine names the application carrying its IDN Node by.
@@ -146,7 +146,7 @@ pub struct Offered {
     /// report says (a lab check: "refused" though one installed it).
     pub unanswered: Vec<String>,
     /// Those of `machines` it is held for, by name: gone to the link, which doesn't
-    /// reach them now; they get it when they connect (lab round 2026-12: the answer said
+    /// reach them now; they get it when they connect (a lab round: the answer said
     /// `link` for a machine connected and for one away alike).
     pub held: Vec<String>,
     /// The machines of its scope it didn't go to: (name, why).
@@ -218,8 +218,7 @@ pub struct Updates {
 
 /// What is left at `now_ms` of the pieces' token of a rollout started at `started_ms` (ms
 /// since 1970): `None` once its [`TOKEN_FOR`] is over. Each start gave it a fresh day, so
-/// a Site Manager restarted daily kept an old rollout's token working for good (bug run
-/// 2026-12).
+/// a Site Manager restarted daily kept an old rollout's token working for good.
 fn token_left(started_ms: i64, now_ms: i64) -> Option<Duration> {
     let left = started_ms.saturating_add(TOKEN_FOR.as_millis() as i64) - now_ms;
     // (At most a day: a clock set back doesn't lengthen it.)
@@ -546,7 +545,7 @@ impl Updates {
     /// The pinned machines, from the site's store; an error when they can't be read there,
     /// or when the file a Site Manager from before kept them in is still there and can't
     /// be read (left in place: an offer to a tag or every machine then waits, rather than
-    /// reaching the machines held back, and no pin is written over the others; bug review
+    /// reaching the machines held back, and no pin is written over the others
     /// 3). Such a file is moved in as soon as it can be read.
     pub fn pins(&self) -> io::Result<Vec<String>> {
         let row = || {
@@ -600,7 +599,7 @@ impl Updates {
                 w.withdraw(fp, by);
             }
             // Nor is it sent the release later by a staged rollout waiting on its first
-            // machine (§SM.9.4; bug run 2026-12: the rest went to it all the same).
+            // machine (§SM.9.4; the rest went to it all the same).
             let mut g = self.job.lock_ok();
             if let Some(job) = g.as_mut()
                 && job.rest.iter().any(|x| x == fp)
@@ -1078,7 +1077,7 @@ impl Updates {
         if version == job.version && state == "done" {
             job.first = None;
             // The rest stay listed until each is sent (kept so: a stop in the middle goes
-            // on at the next start; bug run 2026-12).
+            // on at the next start).
             job.state = SENDING.into();
             self.keep_job(Some(&*job));
             drop(g);
@@ -1169,7 +1168,7 @@ impl Updates {
 
     /// The rest of staged rollout `token` sent (as `census` reaches them), a group at a
     /// time, without the job locked (the status waits on it: else up to 10 s a machine).
-    /// Each machine leaves `rest` only as its result is kept in `sent` (bug run 2026-12:
+    /// Each machine leaves `rest` only as its result is kept in `sent` (
     /// the job was kept "sent" with no rest before any was sent, and a stop lost them).
     fn send_rest(&self, token: &str, census: &[Reach]) {
         let Some((rest, product, version, when, by)) = self
@@ -1228,8 +1227,7 @@ impl Updates {
             .map(|fp| (fp.clone(), Err("no longer reachable".to_owned())))
             .collect();
         // Just after a restart a LAN machine isn't listed until it reports again: left
-        // waiting (the job still sending, a later tick sends it), not said gone (bug run
-        // 2026-12).
+        // waiting (the job still sending, a later tick sends it), not said gone.
         if !gone.is_empty() && self.made.elapsed() < SEEN_WAIT {
             return;
         }
@@ -1658,7 +1656,7 @@ mod tests {
     }
 
     /// A machine reached both ways is offered by its link record's tag (the LAN's facts
-    /// have none: bug run 2026-12-08-2b-4), and rolled back on the LAN with what the link
+    /// have none), and rolled back on the LAN with what the link
     /// held for it withdrawn (2b-5).
     #[test]
     fn tags_and_rollback_across_the_ways() {
@@ -1982,7 +1980,7 @@ mod tests {
     }
 
     /// A rollout taken up again after a restart keeps only the life its pieces' token had
-    /// left, not a fresh day each start (bug run 2026-12).
+    /// left, not a fresh day each start.
     #[test]
     fn a_rollouts_token_keeps_only_the_life_it_had_left() {
         let start = 1_765_000_000_000;
@@ -1997,7 +1995,7 @@ mod tests {
     }
 
     /// A machine pinned while a staged rollout waits on its first machine isn't sent the
-    /// release once the first is done (bug run 2026-12).
+    /// release once the first is done.
     #[test]
     fn a_machine_pinned_during_a_staged_rollout_is_held_back() {
         let dir = idn_common::testing::TempDir::new("idn-site-updates-pin-staged");
@@ -2021,7 +2019,7 @@ mod tests {
     }
 
     /// While the rest are sent, the kept rollout still lists each not yet sent: a stop then
-    /// (the kept job as it was) goes on at the next start and sends them (bug run 2026-12:
+    /// (the kept job as it was) goes on at the next start and sends them (
     /// it was kept "sent" with none waiting before any was sent).
     #[test]
     fn a_stop_while_the_rest_are_sent_goes_on_after_a_restart() {
@@ -2093,7 +2091,7 @@ mod tests {
 
     /// A rollout taken up after a restart waits for a machine of its rest that hasn't
     /// reported yet (the LAN lists one once it reports) and sends it then: it was said "no
-    /// longer reachable" at the first tick (bug run 2026-12).
+    /// longer reachable" at the first tick.
     #[test]
     fn a_rollout_after_a_restart_waits_for_machines_not_listed_yet() {
         let dir = idn_common::testing::TempDir::new("idn-site-updates-not-listed");
@@ -2139,7 +2137,7 @@ mod tests {
         assert_eq!(again.job()["waiting"], json!([]));
     }
 
-    /// The pins live in the site's store (code review 2026-12): the file a Site Manager
+    /// The pins live in the site's store: the file a Site Manager
     /// from before kept is moved in once and removed, a pin lands in the store, a restart
     /// reads it back; a file that can't be read stays an error, left in place.
     #[test]

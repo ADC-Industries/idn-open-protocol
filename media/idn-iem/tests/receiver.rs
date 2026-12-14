@@ -860,7 +860,7 @@ fn multicast_and_auto() {
     eprintln!("auto: {:?}", st.transport);
     assert_eq!(st.asked, Transport::Auto);
     // The phone picks unicast now: a switch only from multicast (auto already fell back
-    // to unicast here would make the switch a no-op that tests nothing; bug run 2026-12).
+    // to unicast here would make the switch a no-op that tests nothing).
     if st.transport != Transport::Multicast {
         eprintln!("auto fell back to unicast on this host; the switch to unicast skipped");
         return;

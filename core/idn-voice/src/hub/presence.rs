@@ -42,7 +42,7 @@ impl Hub {
         let p = Self::presence(st);
         let h = Self::handsets_on(st);
         // Signed-in sessions only: a guest (no account) learnt the site's account names
-        // as they came and went (bug run 2026-11-25; the HTTP lists are admins' already).
+        // as they came and went (the HTTP lists are admins' already).
         for s in st.sessions.values().filter(|s| s.who.user) {
             send(s, json!({"t": "presence", "users": p, "handsets": h}));
         }

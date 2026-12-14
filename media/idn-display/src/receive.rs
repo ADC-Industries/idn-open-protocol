@@ -203,7 +203,7 @@ impl Latest {
     pub fn wait(&self, timeout: Duration) -> Option<Picture> {
         use idn_common::sync::CondvarOk as _;
         let g = self.slot.lock_ok();
-        // A poisoned lock waits on rather than panicking (consistency round 2026-12-02).
+        // A poisoned lock waits on rather than panicking.
         let (mut g, _) = self
             .ready
             .wait_timeout_while_ok(g, timeout, |p| p.is_none());
@@ -811,7 +811,7 @@ fn block_index(c: u16, have: Option<&[u16]>) -> Option<usize> {
 /// The chosen channels in a block of `n` holding `have` (as [`block_index`]): each
 /// one there as (its index in the block, the card output it plays on), in the order
 /// chosen. A chosen channel the block lacks leaves its output silent; the ones after it
-/// keep theirs (bug run 2026-12: they moved one output down).
+/// keep theirs (they moved one output down).
 fn picks(chosen: &[u16], have: Option<&[u16]>, n: usize) -> Vec<(usize, u16)> {
     chosen
         .iter()
@@ -834,7 +834,7 @@ fn sound_stopped(last_block: Option<Instant>, now: Instant) -> bool {
 mod tests {
     use super::*;
 
-    /// The sound's figures go about 2 s after its last block (bug run 2026-12: they stayed
+    /// The sound's figures go about 2 s after its last block (they stayed
     /// for the rest of the feed, a lane shown locked and playing that wasn't there).
     #[test]
     fn the_sound_counts_as_stopped_2_s_after_its_last_block() {

@@ -92,7 +92,7 @@ impl Channel {
     }
 
     /// Notes connection `conn` to device `fp` as just used (for the idle close and the
-    /// most-recently-used order; bug run 2026-11-24: only the announced endpoint's was).
+    /// most-recently-used order; only the announced endpoint's was).
     pub(super) fn touch(&self, fp: &str, conn: &Wire) {
         let id = conn.id();
         if let Some(c) = self
@@ -106,8 +106,8 @@ impl Channel {
     }
 
     /// A file transfer (or a request) on connection `conn` to device `fp`, counted while
-    /// the guard lives: the reaper doesn't close a connection with one under way (bug run
-    /// 2026-12: one longer than [`IDLE_CLOSE`] was cut). `None` for a connection no longer
+    /// the guard lives: the reaper doesn't close a connection with one under way (
+    /// one longer than [`IDLE_CLOSE`] was cut). `None` for a connection no longer
     /// kept.
     pub(super) fn transfer(&self, fp: &str, conn: &Wire) -> Option<Transfer> {
         let id = conn.id();
@@ -491,7 +491,7 @@ impl Drop for Channel {
                 c.conn.close(0, b"closed");
             }
         }
-        // Its endpoint out of the site's directory (a bug run).
+        // Its endpoint out of the site's directory.
         if let Some(p) = self.announced {
             self.enrollment.withdraw_endpoint(p);
         }

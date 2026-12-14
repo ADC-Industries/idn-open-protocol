@@ -155,7 +155,7 @@ impl Panel {
                         Some(user) if r.same_origin() => {
                             let who = local_who(&r, &user);
                             // Open only while its session is (ended, the channel went on
-                            // with full control; a bug run).
+                            // with full control).
                             let w = Arc::downgrade(&s2);
                             let still: web::StillAllowed = Arc::new(move || {
                                 w.upgrade()
@@ -164,7 +164,7 @@ impl Panel {
                             web::engine::handle_as(&s2, r, who).while_allowed(still)
                         }
                         // (Logged in, but from another site's page: not allowed, not "log
-                        // in again"; bug run 2026-12-02.)
+                        // in again".)
                         Some(_) => Response::json_err("403 Forbidden", "another site's page"),
                         None => Response::json_err("401 Unauthorized", "not logged in"),
                     };
@@ -326,7 +326,7 @@ fn start_lan(st: &Arc<State>) -> io::Result<(Arc<AtomicBool>, std::thread::JoinH
                     Some(Err(e)) => return web::auth::refused(&e),
                     None if s2.lan.valid(r.cookie(web::guard::NODE.session())) => {
                         // Open only while its login is (the LAN password changed, its
-                        // sessions ended, and the channel went on; a bug run).
+                        // sessions ended, and the channel went on).
                         let cookie = r.cookie(web::guard::NODE.session()).map(str::to_owned);
                         let w = Arc::downgrade(&s2);
                         let still: web::StillAllowed = Arc::new(move || {
@@ -519,7 +519,7 @@ impl State {
         let mut b = self.browser.lock_ok();
         // Made again for new settings, and a while after one failed to start (the network
         // not up yet at boot, the Discovery Server away): its error stayed until the
-        // settings changed or the Node restarted (bug run 2026-12).
+        // settings changed or the Node restarted.
         if b.as_ref().is_none_or(|(k, v, at)| {
             *k != key || (v.iter().any(Result::is_err) && at.elapsed() >= BROWSER_RETRY)
         }) {

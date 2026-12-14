@@ -58,7 +58,7 @@ impl Desk {
             // Where it sits: a pair's sides hard left and right, by the balance.
             let place = |p: f32| {
                 // Kept within the range (a pair's balance from OSC or the API at 50 made
-                // a gain of −49; NaN made silence of NaN; deep bug run 2026-11-09).
+                // a gain of −49; NaN made silence of NaN).
                 let p = if p.is_finite() {
                     p.clamp(-1.0, 1.0)
                 } else {

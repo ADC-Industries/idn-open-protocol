@@ -107,7 +107,7 @@ impl Drop for Shared {
         // SAFETY: objects `shared` made on `dev`, destroyed once, after our own copy is
         // done: only `cmd` uses them, and its fence says when. (Not the whole device
         // idle: that needs every queue of FFmpeg's device, shared with other encoders'
-        // threads submitting, locked; bug run 2026-12.)
+        // threads submitting, locked.)
         unsafe {
             if self.pending {
                 let _ = self.dev.wait_for_fences(&[self.fence], true, u64::MAX);

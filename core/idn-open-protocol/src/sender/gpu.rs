@@ -99,7 +99,7 @@ impl Sender {
             return Err("a receiver's session");
         }
         // (The GPU taps copied first, never held with `taps`: `samples_wanted_but` takes
-        // them in the other order; a bug run.)
+        // them in the other order.)
         let gpu = self.gpu_taps.lock_ok().clone();
         let taps = self.taps.lock_ok();
         if taps.is_empty() {

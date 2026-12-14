@@ -121,7 +121,7 @@ fn inserts_run_in_the_plugin_host_and_survive_it() {
     assert!(!plugins.editor_open(channel_chain(0), 0));
     assert!(settles(&mut desk, 1.0), "still gain 2");
     // Turned down in its window and read (not stored yet), then the settings loaded as a
-    // snapshot: the snapshot's state (gain 2) goes back in (a bug round: the state just
+    // snapshot: the snapshot's state (gain 2) goes back in (the state just
     // read was kept over the recall).
     plugins.set(channel_chain(0), 0, 1, 0.5).unwrap();
     assert!(settles(&mut desk, 0.25), "gain 0.5");
@@ -233,8 +233,8 @@ fn a_plugin_outside_the_plugin_folders_is_not_loaded() {
 }
 
 /// A plugin added to a strip whose other plugin can't be loaded stays (the strip's error
-/// is the other's, as before): it was taken out again, with the other's error (bug run
-/// 2026-12). One that can't be loaded itself is still taken out.
+/// is the other's, as before): it was taken out again, with the other's error.
+/// One that can't be loaded itself is still taken out.
 #[test]
 fn a_plugin_added_beside_one_that_cant_load_stays() {
     use idn_mixer::{Console, ConsoleConfig};

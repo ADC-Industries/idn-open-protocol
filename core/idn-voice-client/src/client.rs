@@ -476,7 +476,7 @@ impl Client {
         // The runtime stops on a thread of its own: this may be one of its threads (the
         // callback), or a thread inside another runtime, where it can't be dropped. From
         // the callback, that thread waits for the `bye` first (stopped at once, the
-        // session was cut before it; bug run 2026-12).
+        // session was cut before it).
         let done = self.done.lock_ok().take();
         if let Some(rt) = self.rt.lock_ok().take() {
             let _ = std::thread::Builder::new()
@@ -499,7 +499,7 @@ impl Drop for Client {
 
 /// A talk's target as the server reads it: an integer channel, a text user, `all` true or
 /// an integer call. (One it can't read is never answered: its talk would stay awaited and
-/// every later answer go to the talk before; bug run 2026-12.)
+/// every later answer go to the talk before.)
 fn talk_target_ok(v: &Value) -> bool {
     v["channel"].as_u64().is_some()
         || v["user"].is_string()

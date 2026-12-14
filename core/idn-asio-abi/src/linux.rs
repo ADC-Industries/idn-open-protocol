@@ -87,7 +87,7 @@ fn line(path: &Path) -> Option<String> {
 
 /// The `driver` file's line as a path, its bytes as they are: a path that isn't UTF-8
 /// still names the library (made text, it named nothing, and registering again was
-/// refused as another library's; bug run 2026-12).
+/// refused as another library's).
 fn library_line(path: &Path) -> Option<PathBuf> {
     line_bytes(path).map(|b| PathBuf::from(std::ffi::OsString::from_vec(b)))
 }
@@ -493,7 +493,7 @@ mod tests {
     }
 
     /// A library path that isn't UTF-8 is listed as it is, and registering it again is
-    /// fine (bug run 2026-12).
+    /// fine.
     #[test]
     fn a_path_that_isnt_utf8_is_kept_as_it_is() {
         use std::ffi::OsStr;

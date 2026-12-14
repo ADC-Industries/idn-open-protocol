@@ -70,7 +70,7 @@ pub fn exportable_buffer(
     use wgpu::hal::api::Vulkan;
     let e = |m: &str| std::io::Error::other(format!("an exportable buffer: {m}"));
     // The device must have the export's extension enabled: without it its calls aren't
-    // loaded, and ash's stand-in panics (bug run 2026-12).
+    // loaded, and ash's stand-in panics.
     if !vk_share::extension_enabled(&hand.device) {
         return Err(unsupported(
             "an exportable buffer: this GPU device can't export memory \

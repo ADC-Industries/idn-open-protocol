@@ -139,7 +139,7 @@ impl Broker {
             let s = st.sessions.get_mut(&client_id).unwrap();
             // A kept session taken up again with no expiry: what was kept for it is
             // delivered on this connection, and forgotten when it ends (it was dropped at
-            // once, undelivered; a bug round).
+            // once, undelivered).
             let keep_while_on = present && s.expiry_s > 0 && expiry_s == 0;
             if !keep_while_on {
                 s.expiry_s = expiry_s;
@@ -248,8 +248,7 @@ impl Broker {
                             }
                             Packet::Disconnect(d) => {
                                 // A normal end: no will. Any other reason (0x04 "with will",
-                                // an error) publishes it (it was skipped for every DISCONNECT;
-                                // a bug round).
+                                // an error) publishes it (it was skipped for every DISCONNECT).
                                 let normal = self.on_disconnect(c, d);
                                 if normal {
                                     will = None;
@@ -306,7 +305,7 @@ impl Broker {
             if mb::valid_topic(&topic) && !self.0.role.reserves(&topic) {
                 let m = Msg::new(&topic, w.message.clone(), (w.qos as u8).min(1), w.retain);
                 // On a Node's local broker the will goes up the link as any publish does
-                // (it reached local subscribers only; bug run 2026-12). Not on the site's:
+                // (it reached local subscribers only). Not on the site's:
                 // a will isn't a command.
                 if self.0.role == Role::Local {
                     let _ = self.hook(&m);
@@ -372,7 +371,7 @@ impl Conn<'_> {
 
     /// Whether `m` as a PUBLISH is larger than the client takes: MQTT 5 has the server
     /// drop it unsent, as if it had been sent (MQTT-3.1.2-25). Sent anyway, the client
-    /// disconnected, and a stored one went first again at each reconnect (bug run 2026-12).
+    /// disconnected, and a stored one went first again at each reconnect.
     fn too_large(&self, m: &Msg) -> bool {
         self.max_packet.is_some_and(|max| {
             let pkid = if m.qos >= 1 { 1 } else { 0 };
@@ -443,7 +442,7 @@ impl Broker {
         };
         // 3.1.1 has no failure PUBACK: its plain one told the client a message not kept
         // was delivered, and the client dropped it. The connection is closed instead,
-        // unacknowledged, so the client sends it again (bug run 2026-12). No will: the
+        // unacknowledged, so the client sends it again. No will: the
         // client hasn't gone. A topic the client may not publish to is still acknowledged
         // (MQTT-3.3.5-2 allows either): it is refused every time, so closing would have
         // the client reconnect and resend it for ever.
@@ -481,7 +480,7 @@ impl Broker {
         'mine: {
             let mut st = self.0.state.lock_ok();
             // Taken over, its kick not read yet: the session is the new connection's (or
-            // gone with it), not changed nor made again from here (bug run 2026-12).
+            // gone with it), not changed nor made again from here.
             if !st.live.get(c.client_id).is_some_and(|l| l.conn == c.conn) {
                 gone = true;
                 break 'mine;
@@ -543,7 +542,7 @@ impl Broker {
         }
         // Each filter's retained messages once a packet, counted as any delivery is: past
         // MAX_BEHIND the client is too far behind (one SUBSCRIBE naming `#` a thousand
-        // times copied the whole retained store a thousand times; a bug review).
+        // times copied the whole retained store a thousand times).
         let mut seen = std::collections::BTreeSet::new();
         let mut behind = false;
         'filters: for (filter, qos) in send_retained {
@@ -656,7 +655,7 @@ impl Broker {
         let normal = d.reason_code == DisconnectReasonCode::NormalDisconnection;
         // (Not for a session that began with expiry 0: MQTT 5 makes that a protocol error,
         // and a clean session made lasting here kept up to 10 000 messages for a week, each
-        // time; bug run 2026-11-25.)
+        // time.)
         if let Some(e) = d.properties.and_then(|p| p.session_expiry_interval)
             && c.persistent
             && let Some(s) = self.0.state.lock_ok().sessions.get_mut(c.client_id)
@@ -668,7 +667,7 @@ impl Broker {
 
     /// The next stored messages, as many as the client's window has room for. Read until
     /// the window is full or the queue is at its end: a batch that had all expired put
-    /// nothing in flight, so no PUBACK asked for the rest (bug run 2026-12).
+    /// nothing in flight, so no PUBACK asked for the rest.
     async fn send_queued<W: AsyncWrite + Unpin>(&self, c: &mut Conn<'_>, wr: &mut W) -> End {
         if !c.persistent {
             return None;

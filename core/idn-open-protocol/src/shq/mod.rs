@@ -727,8 +727,8 @@ mod tests {
         }
     }
 
-    /// Two legacy 4:2:0 fields of odd height weave to the picture's plane sizes (bug run
-    /// 2026-12: the chroma planes had a row more than `plane_sizes` says).
+    /// Two legacy 4:2:0 fields of odd height weave to the picture's plane sizes (
+    /// the chroma planes had a row more than `plane_sizes` says).
     #[test]
     fn two_legacy_420_fields_of_odd_height_weave_to_the_pictures_size() {
         let (w, fh) = (16, 9);

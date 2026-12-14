@@ -22,7 +22,7 @@ impl NodeCore {
     /// on a copy of the table, saved once, then in force and told to the programs offering
     /// the receivers. A save that fails leaves all of them out (a save that failed left
     /// changes in force while the answer said they failed: a bug round; and a
-    /// message's latencies were put in one by one, code review 2026-12).
+    /// message's latencies were put in one by one).
     pub(super) fn put_routes(
         &self,
         changes: &[RouteChange],
@@ -247,7 +247,7 @@ impl NodeCore {
         let rx = m.attr("receiver").unwrap_or("");
         // Only channels a route can name, and a state no longer than a real one: each
         // goes into the status and the report, which any u16 and any length pushed past
-        // a message's size (bug run 2026-12).
+        // a message's size.
         let n_of = |c: &Element| -> Option<u16> {
             c.attr("n")?
                 .parse::<u16>()
@@ -344,7 +344,7 @@ impl NodeCore {
     }
 
     /// Several at once, all or none (§A.4: a matrix's drag run from a program, as
-    /// the Site Manager's batches are; bug round 2026-11-09).
+    /// the Site Manager's batches are).
     pub(super) fn req_routes(&self, rq: &Req<'_>) -> Element {
         let m = rq.m;
         match m

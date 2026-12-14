@@ -39,7 +39,7 @@ fn sound_only(f: &MediaFrame) -> bool {
         && f.content_id.is_none()
         && f.captions.is_empty()
         // No metadata, or only the site clock's tag (every block in a site carries it:
-        // none was ever joined there, bug round 2026-11-09).
+        // none was ever joined there).
         && f.metadata.as_deref().is_none_or(clock_tag_only)
         && f.audio.first().is_some_and(|c| !c.is_empty())
 }
@@ -101,7 +101,7 @@ impl Bundle {
         // paused, blocks dropped on a slow path) isn't closed up. The time is the
         // sample-counted timecode or the timestamp: one taken as each block was
         // sent is off by the sender's scheduling, far more than two samples, and nothing
-        // was joined (bug run 2026-12).
+        // was joined.
         let follows = self.held.as_ref().is_some_and(|h| {
             let (n, rate) = (h.audio[0].len(), h.sample_rate);
             h.sample_rate == f.sample_rate
@@ -221,7 +221,7 @@ mod tests {
     }
 
     /// Blocks stamped as they were sent (off by the sender's scheduling) are joined by
-    /// their sample-counted timecode (bug run 2026-12: only exact timestamps were).
+    /// their sample-counted timecode (only exact timestamps were).
     #[test]
     fn blocks_sent_late_are_joined_by_their_timecode() {
         let mut b = Bundle::default();

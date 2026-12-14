@@ -89,8 +89,7 @@ impl Service {
             return Err("not a list".into());
         }
         // Resolved (library files fetched) before the lists are locked: the lock held
-        // through a download froze the state and its long poll (deep bug run
-        // 2026-11-09).
+        // through a download froze the state and its long poll.
         let (items, made_items) = (
             list_items(v, &self.media)?,
             list_made(v, &self.media)?["items"].clone(),
@@ -197,7 +196,7 @@ impl Service {
             Source::Slideshow(slideshow_from_json(&v["slideshow"], &self.media)?)
         } else if v["ptz"].is_object() {
             Source::Ptz {
-                // (Out of range is an error, not another input: bug run 2026-12.)
+                // (Out of range is an error, not another input.)
                 camera: u32::try_from(
                     v["ptz"]["camera"]
                         .as_u64()

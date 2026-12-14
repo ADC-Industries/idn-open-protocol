@@ -23,8 +23,7 @@ pub fn write(path: impl AsRef<Path>, data: impl AsRef<[u8]>) -> io::Result<()> {
 /// access), is set aside as `NAME.bad-SECS-PID-N` so the program's next save can't write
 /// over it — the person's setup kept to look at or put back — and `Err` says so, for the
 /// caller to log. (Each of these files read as "none" on any error before: the program
-/// started fresh and saved that over the setup, with no line anywhere; bug round
-/// 2026-11-09.)
+/// started fresh and saved that over the setup, with no line anywhere.)
 ///
 /// Set aside only when it is still the file that was read (its length, modified time and,
 /// on Unix, inode the same just before the move): one another program saved meanwhile is
@@ -912,7 +911,7 @@ pub fn daily_settings_copy(dir: &Path, keep: usize) -> io::Result<Option<PathBuf
     }
     let part = root.join(format!(".{}.part", utc_date(crate::epoch::now().as_secs())));
     // A copy that failed on an earlier day left its working folder, private copies in it;
-    // the day's name changed since, so every one goes, not only today's (bug run 2026-12).
+    // the day's name changed since, so every one goes, not only today's.
     if let Ok(rd) = std::fs::read_dir(&root) {
         for e in rd.flatten() {
             let n = e.file_name();
@@ -1009,7 +1008,7 @@ fn inside(roots: &[PathBuf], path: &Path, base: Option<&Path>) -> Option<PathBuf
         base?.join(path)
     };
     // Refused before anything touches it: opening a network path connects (and on
-    // Windows offers the user's credentials) to that machine (bug run 2026-12-02).
+    // Windows offers the user's credentials) to that machine.
     if on_network(&p) && !roots.iter().any(|r| on_network(r)) {
         return None;
     }
@@ -1070,7 +1069,7 @@ pub const NAME_MAX: usize = 255;
 /// trailing dot or space (Windows drops them: `a.` would be `a`, another file), and not a
 /// Windows device name ([`windows_device`]: `con.txt` is the console there, not a file).
 /// One rule for every name a person or a peer gives that becomes a file or a folder
-/// (consistency round 2026-12-02: each program had its own, one let `x.` through).
+/// (each program had its own, one let `x.` through).
 /// A caller with a tighter limit (fewer characters, a narrower alphabet) checks that too.
 pub fn safe_name(name: &str) -> bool {
     !name.is_empty()

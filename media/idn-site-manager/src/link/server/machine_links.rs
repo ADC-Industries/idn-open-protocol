@@ -53,7 +53,7 @@ impl SiteManager {
     /// A WebSocket the HTTP side upgraded, from `remote`: counted for its address from
     /// here on, before the TLS inside it, and then served as a link. (Counted only once
     /// the TLS was done, any number of upgraded sockets from one address each sat for
-    /// the handshake's whole timeout: lab round 2026-12.)
+    /// the handshake's whole timeout: a lab round.)
     pub async fn link_ws(&self, ws: axum::extract::ws::WebSocket, remote: String) {
         if self.stopping() {
             return;
@@ -128,7 +128,7 @@ impl SiteManager {
             return;
         }
         // Admitted, and its record read or made at this first link (a commit and its
-        // audit line), off the runtime's workers (code review 2026-12).
+        // audit line), off the runtime's workers.
         let (fp2, h2) = (fp.clone(), h.clone());
         let admitted = sidecar::blocking(self, move |sm| {
             Ok(match sm.admit_machine(&fp2) {
@@ -181,7 +181,7 @@ impl SiteManager {
         // everywhere, as on the LAN; a token's name stays the enrolment's label
         // (`enrolled_as`). Its topic stays as made.
         let own_name = super::enrol::hello_name(&h);
-        // (A commit: off the runtime's workers, code review 2026-12.)
+        // (A commit: off the runtime's workers.)
         let fp2 = fp.clone();
         let updated = sidecar::blocking(self, move |sm| {
             sm.update_machine(&fp2, |r| {
@@ -210,7 +210,7 @@ impl SiteManager {
         }
         // A version this Site Manager doesn't work with is shown (API, journal, log), not
         // refused: the machine's update comes over this same link. (A sidecar's journal
-        // commit: off the runtime's workers, code review 2026-12.)
+        // commit: off the runtime's workers.)
         let (m2, was) = (m.clone(), was_version.clone());
         let _ = sidecar::blocking(self, move |sm| {
             sm.version_linked(&m2, &was);
@@ -256,7 +256,7 @@ impl SiteManager {
             let mut on = self.0.online.lock_ok();
             // Checked again under the lock: a revoke (or the stop) between the admission
             // above and here would otherwise leave a revoked machine linked, its link
-            // missed by the revoke's own closing (a bug run).
+            // missed by the revoke's own closing.
             if let Err(why) = self.still_admitted(&fp) {
                 drop(on);
                 link.close(why);
@@ -470,7 +470,7 @@ impl SiteManager {
             let gone = w.remove(INBOX, seq)?;
             w.remove(INBOX_TAGS, seq)?;
             // Its retry count too, however it was taken (`POST /api/inbox/{seq}/done` left
-            // it for good, and every stream ack after made a commit more; bug run 2026-12).
+            // it for good, and every stream ack after made a commit more).
             // (Looked at first: a removal would make the table where there is none.)
             if w.get(sidecar::STREAM_RETRIES, seq)?.is_some() {
                 w.remove(sidecar::STREAM_RETRIES, seq)?;
@@ -627,8 +627,8 @@ impl SiteManager {
             Ok(seqs) => {
                 // The machine's carrier, when its values say it changed (`node/carrier`,
                 // idn-site-manager.md §SM.9): the record then offers it that application's
-                // releases. (A commit when it changed, and the record read: off the
-                // runtime's workers, code review 2026-12.)
+                // releases. Its name likewise (`node/name`). (A commit when it changed,
+                // and the record read: off the runtime's workers.)
                 let values: Vec<Vec<u8>> = after
                     .iter()
                     .filter(|a| a.values)
@@ -637,7 +637,16 @@ impl SiteManager {
                 let fp2 = fp.to_owned();
                 let machine = sidecar::blocking(self, move |sm| {
                     for v in &values {
-                        sm.note_carrier(&fp2, v);
+                        // (Read only when they name a Node's value: most items are a
+                        // machine's own values, read for nothing twice before.)
+                        if !mentions_node_value(v) {
+                            continue;
+                        }
+                        let Ok(vals) = serde_json::from_slice::<Vec<idn_link::Value>>(v) else {
+                            continue;
+                        };
+                        sm.note_carrier(&fp2, &vals);
+                        sm.note_name(&fp2, &vals);
                     }
                     Ok(sm.machine(&fp2).map(|m| m.topic).unwrap_or_default())
                 })
@@ -751,7 +760,53 @@ impl crate::machine_ops::LinkSide for LinkCommands {
     }
 }
 
+/// Settings for a Node with no trust connection go over the link
+/// (`idn_authority::Authority::set_node`): the `idn_node_set` as a request item, its
+/// answer read back.
+impl idn_authority::NodeLink for LinkCommands {
+    fn node_set(
+        &self,
+        fp: &str,
+        msg: &idn_open_protocol::xml::Element,
+        timeout: Duration,
+    ) -> io::Result<idn_open_protocol::xml::Element> {
+        let sm = self
+            .sm
+            .upgrade()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the link isn't running"))?;
+        // (Waited for on this thread, run on the link's runtime: a caller inside another
+        // runtime blocks rather than panics.)
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (fp, payload) = (fp.to_owned(), msg.to_xml().into_bytes());
+        self.rt.spawn(async move {
+            let kind = idn_open_protocol::node::command::LINK_NODE_SET;
+            let _ = tx.send(sm.command(&fp, kind, payload, timeout).await);
+        });
+        let (st, body) = rx
+            .recv_timeout(timeout + Duration::from_secs(1))
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer in time"))??;
+        let text = String::from_utf8_lossy(&body);
+        if st != wire::ST_OK {
+            return Err(io::Error::other(if text.is_empty() {
+                "the machine refused".to_owned()
+            } else {
+                text.into_owned()
+            }));
+        }
+        idn_open_protocol::xml::parse(&text)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the machine's answer"))
+    }
+}
+
 impl SiteManager {
+    /// The link's way to the Nodes for settings (`idn_authority::NodeLink`), held weakly.
+    pub(crate) fn node_link(&self) -> Arc<dyn idn_authority::NodeLink> {
+        Arc::new(LinkCommands {
+            sm: self.downgrade(),
+            rt: self.0.rt.clone(),
+        })
+    }
+
     /// The link's side of the machines for the site's commands (`crate::machine_ops`):
     /// who it reaches now, and a request to one, waited for on a thread outside the
     /// link's runtime.
@@ -836,8 +891,8 @@ impl SiteManager {
     /// changed by `change` and written whole in one transaction, one change at a time; the
     /// copy the Site Manager reads ([`Self::saved_settings`]) replaced only once the store
     /// has it. Returns them as written. Each setter read, changed and wrote by itself: two
-    /// changes at once (two administrators, or one and a background save) lost one of them
-    /// (code review 2026-12). A commit: never on the runtime's worker threads.
+    /// changes at once (two administrators, or one and a background save) lost one of them.
+    /// A commit: never on the runtime's worker threads.
     pub(super) fn update_settings(
         &self,
         change: impl FnOnce(&mut SavedSettings),
@@ -1333,7 +1388,7 @@ impl SiteManager {
 }
 
 /// The address link `l` comes from (canonical: an IPv4 address mapped into IPv6 as
-/// IPv4), the one rule for it (code review 2026-12): a QUIC link's remote is `IP:port`,
+/// IPv4), the one rule for it: a QUIC link's remote is `IP:port`,
 /// a WebSocket's the client's IP alone (a trusted proxy's forwarded address taken).
 fn peer_ip(l: &Link) -> Option<std::net::IpAddr> {
     l.remote
@@ -1720,4 +1775,11 @@ mod tests {
         let e = from_link_source(None, ip("198.51.100.7")).unwrap_err();
         assert!(e.contains("isn't known"), "{e}");
     }
+}
+
+/// Whether a values item's payload names a Node's value (`"node/…`), the only ones the
+/// Site Manager reads for itself (its carrier, its name).
+fn mentions_node_value(payload: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"\"node/";
+    payload.windows(NEEDLE.len()).any(|w| w == NEEDLE)
 }

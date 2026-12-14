@@ -60,7 +60,7 @@ fn wheel_notches(v: i32) -> i32 {
 
 /// What viewers have held down on this machine (keys, mouse buttons, gamepads), to let go
 /// of when they go: a viewer whose connection dropped while holding Backspace or Ctrl left
-/// it held here, the key repeating or every click a shortcut (a bug round).
+/// it held here, the key repeating or every click a shortcut.
 #[derive(Debug, Default)]
 pub struct Held {
     keys: std::collections::BTreeSet<String>,
@@ -73,7 +73,7 @@ impl Held {
     pub fn note(&mut self, e: &Event) {
         match e {
             // (At most 256 held: a viewer's ever-new codes grew the set, and the release
-            // at its end; bug run 2026-11-25.)
+            // at its end.)
             Event::Key { code, down: true } => {
                 if self.keys.len() < 256 && code.len() <= 64 {
                     self.keys.insert(code.clone());
@@ -170,7 +170,7 @@ pub trait Injector: Send {
 /// The injector for this machine: `SendInput` on Windows, a uinput device on Linux, else
 /// a recording backend. If the real one can't open (no `/dev/uinput`, no permission),
 /// every event answers an error saying so (the viewer is told; it went nowhere without a
-/// word before; a bug round), and the rest of remote support still works.
+/// word before), and the rest of remote support still works.
 pub fn injector() -> Box<dyn Injector> {
     // (Tests: recorded, whatever this machine has.)
     if idn_common::switches::on("IDN_INPUT_RECORD") {

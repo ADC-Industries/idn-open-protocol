@@ -113,7 +113,7 @@ impl NodeCore {
         let named = !name.is_empty() && confirm == name;
         let value = a("value");
         // Whether anything reached the device: then it is read again however this ends
-        // (bug run 2026-11-26: only a full success had it read again).
+        // (only a full success had it read again).
         let mut sent = false;
         let result = if c == Command::Latency {
             self.set_latency(dev, &t, &name, &value, &mut sent)
@@ -310,8 +310,8 @@ impl NodeCore {
 
     /// The interface to reach `ip` from: the setting; else the address the system sends
     /// from toward it; else the one idn-aoip takes with no setting (HostInfo::local). Its
-    /// MAC goes in the messages and the notification group is joined on it (bug run
-    /// 2026-11-26: unset, the fallback MAC was sent and the group joined on 0.0.0.0).
+    /// MAC goes in the messages and the notification group is joined on it (
+    /// unset, the fallback MAC was sent and the group joined on 0.0.0.0).
     fn interface_toward(&self, ip: Ipv4Addr) -> Ipv4Addr {
         let set = self.netaudio_interface();
         if !set.is_unspecified() {
@@ -685,7 +685,7 @@ mod tests {
         assert!(yes_no("maybe").is_err());
     }
 
-    /// Word clock on (bug run 2026-11-26): never with no input or one missing; "valid"
+    /// Word clock on: never with no input or one missing; "valid"
     /// always; unknown or invalid only with the device's name.
     #[test]
     fn word_clock_only_with_an_input() {

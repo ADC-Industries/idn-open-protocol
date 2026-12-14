@@ -124,7 +124,7 @@ fn agent(a: &Args) {
     // remote support has no worker on this machine (sessions are refused unless the site
     // allows unattended support, and the Node captures itself). The token is read again
     // before each connect: the Node may write it after this log-on, or a new one at its
-    // next start (bug run 2026-12).
+    // next start.
     #[cfg(not(windows))]
     {
         let (node, state) = (a.node.clone(), a.state.clone());

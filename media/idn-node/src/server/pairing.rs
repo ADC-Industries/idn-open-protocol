@@ -35,10 +35,10 @@ impl NodeCore {
     /// Whether program `cid` may relay pairings with the site's code: the program that
     /// hosts this Node (the same process, as the system tells it) or an
     /// administrator. Any other program here gets no code, and its relayed requests wait
-    /// for a person (bug run 2026-11-25: on a relay machine any program read the code and
+    /// for a person (on a relay machine any program read the code and
     /// verified its own request). By process, not by executable path: paths compared after
     /// `canonicalize` never matched on Windows (`\\?\`), nor on Linux after an upgrade
-    /// replaced the running file (a bug run).
+    /// replaced the running file.
     fn may_relay(&self, cid: u64) -> bool {
         self.clients.lock_ok().get(&cid).is_some_and(|c| {
             // (The executable known means the system gave the process too, not the
@@ -59,8 +59,7 @@ impl NodeCore {
     /// Whether relayed pairing `ticket` was asked by the program on connection `cid`: the
     /// same program file run by the same account (a reconnect still collects its
     /// answer); one whose file or account the system didn't say, by its connection.
-    /// (By the file alone, another account running the same program took the site key;
-    /// bug run 2026-12.)
+    /// (By the file alone, another account running the same program took the site key.)
     pub(super) fn asked_by(&self, ticket: u64, cid: u64) -> bool {
         let (exe, owner) = self.who(cid);
         self.key_tickets
@@ -172,7 +171,7 @@ impl NodeCore {
                     rq.error("bad", "no such pairing")
                 } else {
                     // (Kept while its answer is still to collect: a key that came
-                    // just before is the program's; bug run 2026-11-24.)
+                    // just before is the program's.)
                     match e.withdraw_key_request(t) {
                         Ok(()) => {
                             self.key_tickets.lock_ok().remove(&t);

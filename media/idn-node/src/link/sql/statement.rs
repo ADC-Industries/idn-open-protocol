@@ -115,7 +115,7 @@ fn tokens(sql: &str) -> (Vec<String>, Vec<char>) {
 pub fn read_only(sql: &str) -> Result<(), String> {
     // MySQL's dialect reads more as code than this does: `/*! … */` runs, `#` starts a
     // comment, `\'` doesn't end a string; with them a write could hide in what looks
-    // like a comment or a string here (a bug round). Refused.
+    // like a comment or a string here. Refused.
     if sql.contains("/*!") || sql.contains('\\') {
         return Err("`/*!` and backslashes aren't allowed in a read-only query".into());
     }

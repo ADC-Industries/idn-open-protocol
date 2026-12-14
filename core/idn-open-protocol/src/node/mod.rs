@@ -1017,7 +1017,7 @@ pub(crate) fn register_element(
         Err(err) => {
             conn.regs.lock_ok().remove(&handle);
             // No answer in time: a slow Node may still register it, a registration no one
-            // holds (its name then refused to a retry). Taken back (bug run 2026-12).
+            // holds (its name then refused to a retry). Taken back.
             if err.kind() == io::ErrorKind::TimedOut {
                 conn.send(Element::new("unregister").with_attr("handle", &handle));
             }
@@ -1122,7 +1122,7 @@ mod tests {
     }
 
     /// A register request the Node doesn't answer in time is taken back: an `unregister`
-    /// for its handle follows it (bug run 2026-12: a ghost registration blocked the name).
+    /// for its handle follows it (a ghost registration blocked the name).
     #[test]
     fn a_register_not_answered_in_time_is_taken_back() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();

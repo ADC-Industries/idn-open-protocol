@@ -157,7 +157,7 @@ impl SiteManager {
         // persistent sessions: set when a session subscribed (one that may take what is
         // held), cleared once that reading is through. Only then is a held item published
         // again: a fallback reading lets go of the items past the hold and publishes
-        // nothing again (code review 2026-12).
+        // nothing again.
         let mut again_upto = 0u64;
         // The held items are read again from the start when a session subscribes; and, as
         // a fallback, every [`RESCAN_EVERY`] while a persistent session exists, else every
@@ -211,7 +211,6 @@ impl SiteManager {
             }
             // The batch handed over off the runtime's threads: its reads, the broker's
             // commits for what persistent sessions keep, and the one commit of those done
-            // (code review 2026-12).
             let me = self.clone();
             let handed = tokio::task::spawn_blocking(move || {
                 me.deliver_batch(batch, cursor, published_upto, again_upto)
@@ -244,8 +243,8 @@ impl SiteManager {
         again_upto: u64,
     ) -> (u64, u64) {
         let mut done = Vec::new();
-        // Each machine's record read once a batch, not for each of its items (bug run
-        // 2026-12); one not found is looked for again at its next item, as before.
+        // Each machine's record read once a batch, not for each of its items;
+        // one not found is looked for again at its next item, as before.
         let mut machines: HashMap<String, Machine> = HashMap::new();
         for (seq, fp, at, it) in batch {
             cursor = seq;
@@ -316,7 +315,7 @@ impl SiteManager {
                     msg,
                 } => {
                     // (Its reads and its commit off the runtime's workers, one after
-                    // another as they came: code review 2026-12.)
+                    // another as they came.)
                     let me = self.clone();
                     let _ =
                         tokio::task::spawn_blocking(move || me.bridge_down(&machine, topic, msg))
@@ -429,7 +428,6 @@ impl SiteManager {
         let me = self.clone();
         let h = held.clone();
         // Not held (the volume full or failing): answered so, not left without an answer
-        // (deep bug run 2026-11-09).
         let r = tokio::task::spawn_blocking(move || me.hold_command(&h)).await;
         // The publisher's PUBACK goes once the command is held (on the volume).
         saved.done(matches!(r, Ok(Ok(()))));
@@ -487,7 +485,7 @@ impl SiteManager {
             }
         }
         // (Kept for its life: a start that fails, or a stop, ends them; they stay held in
-        // the store for the next start. Bug run 2026-12.)
+        // the store for the next start.)
         for h in held {
             self.keep_task(tokio::spawn(self.clone().run_held(h)));
         }
@@ -622,7 +620,7 @@ impl SiteManager {
     async fn run_held(self, h: Held) {
         let id = h.id();
         let Some(it) = h.item() else {
-            // (The commit off the runtime's workers: code review 2026-12.)
+            // (The commit off the runtime's workers.)
             let me = self.clone();
             let _ = tokio::task::spawn_blocking(move || me.release_command(&id)).await;
             return;
@@ -642,7 +640,7 @@ impl SiteManager {
             let let_go = self.0.commands_let_go.notified();
             // Stopping (a stop wakes the wait below too): it stays held for the next start,
             // and this task lets go of the Site Manager and its store now, not at the
-            // deadline (bug run 2026-12).
+            // deadline.
             if self.stopping() {
                 return;
             }
@@ -654,7 +652,7 @@ impl SiteManager {
             if !online {
                 // Until it links, a held command is let go, or the deadline: the store
                 // isn't read meanwhile (it was every 500 ms, for a day for an update
-                // offer: code review 2026-12).
+                // offer).
                 self.wait_linked(&h.fingerprint, &mut linked, let_go, left)
                     .await;
                 continue;
@@ -868,7 +866,7 @@ const HELD_AGAIN_AFTER: Duration = Duration::from_secs(1);
 /// the pause given: always, but when the machine's answer, or the item itself, can't be
 /// read (then answered as an error). Only "not connected" and "timed out" were: a link
 /// cut mid-exchange (end of stream, reset, "link ended") answered the command with an
-/// error and dropped it (bug run 2026-12).
+/// error and dropped it.
 fn held_again(e: &io::Error) -> Option<Duration> {
     match e.kind() {
         io::ErrorKind::InvalidData => None,
@@ -895,7 +893,7 @@ fn fallback_rescan(persistent: bool, since_last: Duration) -> bool {
 /// Whether inbox item `seq` is published as it is read: not published yet (to everyone),
 /// or published already (`published_upto`) and a session subscribed since, when
 /// `again_upto` was the newest published (to the persistent sessions, again). A held item
-/// a fallback reading comes to is only looked at for the hold (code review 2026-12).
+/// a fallback reading comes to is only looked at for the hold.
 fn publish_now(seq: u64, published_upto: u64, again_upto: u64) -> bool {
     seq > published_upto || seq <= again_upto
 }
@@ -958,7 +956,7 @@ mod rescan_tests {
 
     /// A held command waiting for an offline machine ends with a stop: it held the Site
     /// Manager and its store until its deadline, a day for an update offer, though a
-    /// removed tenant's database is to be let go (bug run 2026-12).
+    /// removed tenant's database is to be let go.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stop_ends_the_waits_of_held_commands() {
         let d = idn_common::testing::TempDir::new("idn-sm-stop-held");
@@ -1006,7 +1004,7 @@ mod rescan_tests {
     }
 
     /// A held item is published again only in the reading after a session subscribed,
-    /// never at each fallback reading (code review 2026-12).
+    /// never at each fallback reading.
     #[test]
     fn a_held_item_is_published_again_only_after_a_subscription() {
         // Not published yet: published.

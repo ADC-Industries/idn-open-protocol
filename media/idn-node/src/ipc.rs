@@ -186,7 +186,7 @@ pub struct Listener {
 /// (FILE_APPEND_DATA's bit on a pipe), WRITE_DAC or WRITE_OWNER. With GENERIC_ALL a
 /// standard user could make server instances of this pipe's name (the owner check still
 /// passing: instances share the descriptor) and take connections meant for the Node, a
-/// passphrase or the Site Manager's password with them (bug round 2026-11-09).
+/// passphrase or the Site Manager's password with them.
 #[cfg(windows)]
 const SDDL: &str = "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;IU)";
 
@@ -194,7 +194,7 @@ const SDDL: &str = "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;IU)";
 /// owner) all rights, SYSTEM too, nobody else. Under [`SDDL`] it couldn't make its own
 /// next pipe instance (a standard user has no FILE_CREATE_PIPE_INSTANCE there, and an
 /// administrators' entry is deny-only unelevated), so it served one program and no more;
-/// and every other user logged on could drive this user's Node (a bug run).
+/// and every other user logged on could drive this user's Node.
 #[cfg(windows)]
 const USER_SDDL: &str = "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;OW)";
 

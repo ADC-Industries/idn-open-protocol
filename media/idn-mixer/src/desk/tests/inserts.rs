@@ -180,7 +180,7 @@ fn inserts_before_or_after_the_processing() {
 
 /// The insert point switched (§M.28): no block goes through the processing twice or
 /// without it. A plugin doubling the level and a compressor's 6 dB of makeup (under its
-/// threshold) come out at one level every block, before or after (bug run 2026-12: the
+/// threshold) come out at one level every block, before or after (the
 /// block after a switch came out 6 dB over, or 6 dB under).
 #[test]
 fn switching_the_insert_point_processes_every_block_once() {
@@ -264,7 +264,7 @@ fn the_round_trip_is_measured_through_a_loop() {
     assert!(d.start_round_trip(1, 999).is_err());
 }
 
-/// A second round trip asked for while one runs is refused (bug run 2026-12: it took the
+/// A second round trip asked for while one runs is refused (it took the
 /// first's place, and both callers got its result); once the first ends, it may start.
 #[test]
 fn a_second_round_trip_waits_for_the_first() {
@@ -290,7 +290,7 @@ fn a_second_round_trip_waits_for_the_first() {
     assert!(d.start_round_trip(2, 1).is_ok());
 }
 
-/// The last block's plugin results waited for with the desk let go (code review): the same
+/// The last block's plugin results waited for with the desk let go: the same
 /// sound, sample for sample, as a block that waits for them itself.
 #[test]
 fn results_waited_for_with_the_desk_let_go_sound_the_same() {
@@ -328,7 +328,7 @@ fn results_waited_for_with_the_desk_let_go_sound_the_same() {
 }
 
 /// Each block's plugin results, done with, go back to the host to be filled again, not
-/// freed on the clock thread with the desk's lock held (bug run 2026-12).
+/// freed on the clock thread with the desk's lock held.
 #[test]
 fn plugin_results_go_back_to_the_host() {
     let mut d = Desk::new(1);
@@ -360,7 +360,7 @@ fn room_for_the_chains_blocks_is_made_with_the_chains() {
     assert_eq!(now, data);
 }
 
-/// A plugin change while the clock thread waits on the host (code review): the results of
+/// A plugin change while the clock thread waits on the host: the results of
 /// the host let go of aren't used, and that host is kept by the desk (its last drop, which
 /// stops its process, isn't on the clock thread) until the next change hands it back.
 #[test]
@@ -395,7 +395,7 @@ fn a_host_let_go_of_during_the_wait_is_handed_back_later() {
     assert_eq!(Arc::strong_count(&first), 1);
 }
 
-/// A settings change with its parts made with the desk let go (code review): the same
+/// A settings change with its parts made with the desk let go: the same
 /// sound, sample for sample, as one made under the lock, through changes of an FX bus's
 /// effect (a unit made only for a new kind) and of the IEM flow's channels.
 #[test]
@@ -440,8 +440,8 @@ fn a_change_made_ahead_sounds_the_same() {
 }
 
 /// Plugins on the channels taken off, then put on again minutes later: the channels'
-/// line-up delays start silent, not with the sound from when they last ran (bug run
-/// 2026-12: every channel without the plugin played its old sound first).
+/// line-up delays start silent, not with the sound from when they last ran (
+/// every channel without the plugin played its old sound first).
 #[test]
 fn channel_inserts_back_again_replay_nothing_old() {
     let mut d = Desk::new(2);
@@ -469,7 +469,7 @@ fn channel_inserts_back_again_replay_nothing_old() {
 }
 
 /// A bus stage's plugins taken off, then put on again: its buses' last block and delay
-/// lines start silent, not with the sound from when the stage last ran (bug run 2026-12).
+/// lines start silent, not with the sound from when the stage last ran.
 #[test]
 fn bus_inserts_back_again_replay_nothing_old() {
     let mut d = Desk::new(1);

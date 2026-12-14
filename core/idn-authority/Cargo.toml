@@ -8,7 +8,7 @@ edition = "2024"
 # Never published to crates.io.
 publish = false
 
-# Above the protocol library (until 2026-12-09 its `trust::authority` module, code review
+# Above the protocol library (until 2026-12-09 its `trust::authority` module
 # 2026-12 section 5): a program that only joins a site builds without it.
 [dependencies]
 idn-common = { path = "../idn-common" }

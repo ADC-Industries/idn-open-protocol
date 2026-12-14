@@ -161,7 +161,7 @@ impl Response {
                 .with("Sec-WebSocket-Version", "13");
         }
         // A WebSocket can't carry the API's change header: the page's own origin is its
-        // check (a bug run: any web site's page took the switcher and the desk).
+        // check (any web site's page took the switcher and the desk).
         if !r.same_origin() {
             return Response::json_err("403 Forbidden", "another site's page");
         }
@@ -178,7 +178,7 @@ impl Response {
     }
 
     /// An upgrade that goes on only while `still` says so (a session checked again about
-    /// once a second; a bug run: a logged-out client kept its WebSocket).
+    /// once a second; a logged-out client kept its WebSocket).
     pub fn while_allowed(mut self, still: StillAllowed) -> Response {
         if let Some(u) = &mut self.upgrade {
             u.1 = Some(still);
@@ -226,7 +226,7 @@ impl Response {
     }
 
     /// A header added. (Control characters in either part are made spaces: a value
-    /// taken from a request split the answer's head; a bug run.)
+    /// taken from a request split the answer's head.)
     pub fn with(mut self, k: &str, v: &str) -> Self {
         let clean = |t: &str| -> String {
             t.chars()

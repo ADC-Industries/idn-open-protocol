@@ -52,7 +52,7 @@ pub fn report(node: &LinkClient, state: &Path, p: &up::Progress) {
         quality: "good".into(),
     }]);
     // Taken as said once queued, as the carrier's product is: one not queued is said again
-    // at the next look (bug run 2026-12: taken as said before, it never was).
+    // at the next look (taken as said before, it never was).
     if sent.is_ok() {
         said.insert(state.to_owned(), p.clone());
     }

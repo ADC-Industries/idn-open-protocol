@@ -298,7 +298,7 @@ pub(super) fn rotated(pf: PlanarFrame, ccw: u16) -> PlanarFrame {
     };
     let chroma = |c: &idn_open_protocol::shq::Plane| {
         let t = turn(c, q);
-        // (Only 4:2:2's: 4:4:4's chroma was halved as if it were; bug run 2026-12.)
+        // (Only 4:2:2's: 4:4:4's chroma was halved as if it were.)
         if q == 2 || !matches!(pf.layout, Fourcc::Shq2 | Fourcc::Shq7) {
             return t;
         }
@@ -318,7 +318,7 @@ pub(super) fn rotated(pf: PlanarFrame, ccw: u16) -> PlanarFrame {
         }
     };
     // The planes on the shared worker pool (luma is two thirds of the work): no threads
-    // started for each picture (bug run 2026-12).
+    // started for each picture.
     let mut out: [Option<idn_open_protocol::shq::Plane>; 3] = [None, None, None];
     idn_open_protocol::pool::for_each(out.iter_mut().collect(), |i, slot| {
         *slot = Some(if i == 0 {
@@ -328,7 +328,7 @@ pub(super) fn rotated(pf: PlanarFrame, ccw: u16) -> PlanarFrame {
         });
     });
     let mut planes: Vec<_> = out.into_iter().map(|p| p.expect("turned")).collect();
-    // Alpha (SHQ7) turns as luma does (bug run 2026-12: it was left out, the layout
+    // Alpha (SHQ7) turns as luma does (it was left out, the layout
     // still SHQ7's four planes, and every picture was refused).
     planes.extend(pf.planes.get(3).map(|a| turn(a, q)));
     PlanarFrame {

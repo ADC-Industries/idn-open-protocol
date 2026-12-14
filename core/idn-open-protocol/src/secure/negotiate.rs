@@ -46,7 +46,7 @@ pub(super) fn read_until(
 const FRAME_COMPLETION: std::time::Duration = std::time::Duration::from_secs(5);
 /// The longest the plain-text start may take, all its frames together (and the transcript
 /// inside TLS its own as long): a peer trickling a byte every few seconds held a sender's
-/// session place for days, each byte starting a new wait (bug run 2026-12; as the TLS
+/// session place for days, each byte starting a new wait (as the TLS
 /// handshake's deadline).
 const PLAIN_START_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 

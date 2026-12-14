@@ -48,7 +48,7 @@ impl Service {
             // A sound card: {"card": DEVICE or null (the default), "first": 1…}.
             x if x.get("card").is_some() => AudioSource::Card {
                 device: x["card"].as_str().filter(|d| !d.is_empty() && *d != "default").map(str::to_owned),
-                // (Out of range is an error, not another channel or input: bug run 2026-12.)
+                // (Out of range is an error, not another channel or input.)
                 first: u16::try_from(x["first"].as_u64().unwrap_or(1).max(1) - 1)
                     .map_err(|_| "first: a channel, from 1")?,
             },

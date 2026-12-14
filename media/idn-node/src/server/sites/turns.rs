@@ -48,7 +48,7 @@ impl NodeCore {
     pub(in crate::server) fn settle_site(&self) {
         // Not while the settings change: they and the membership are put in place one
         // after the other, and a round between them paired one site's enrollment with
-        // another's slot (bug run 2026-12-02). A busy round is skipped.
+        // another's slot. A busy round is skipped.
         let Ok(_one_at_a_time) = self.changing.try_lock() else {
             return;
         };
@@ -91,7 +91,7 @@ impl NodeCore {
             // The same site in an older slot (joined again by another address): one slot
             // per site, its pushed values carried over when this one has none. (Every
             // round: the id may have been noted from the CA above already, which skipped
-            // this; bug run 2026-12-02.)
+            // this.)
             for other in self.slots() {
                 if other != slot && self.record(&other).id == id {
                     let o = self.record(&other);

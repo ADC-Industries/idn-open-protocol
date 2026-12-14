@@ -372,15 +372,33 @@ where
 pub fn axum_bytes(
     ws: axum::extract::ws::WebSocket,
 ) -> impl AsyncRead + AsyncWrite + std::marker::Send + Unpin {
+    axum_bytes_with_text(ws, |_, _| {})
+}
+
+/// [`axum_bytes`], each text message given to `text` as it comes, with how many bytes the
+/// binary messages before it carried (where it falls among the bytes).
+pub fn axum_bytes_with_text(
+    ws: axum::extract::ws::WebSocket,
+    mut text: impl FnMut(u64, &str) + std::marker::Send + 'static,
+) -> impl AsyncRead + AsyncWrite + std::marker::Send + Unpin {
     use axum::extract::ws::Message;
     let (sink, stream) = ws.split();
+    let mut seen = 0u64;
     let stream = stream
         .take_while(|m| {
             futures::future::ready(matches!(m, Ok(m) if !matches!(m, Message::Close(_))))
         })
-        .filter_map(|m| {
+        .filter_map(move |m| {
             futures::future::ready(match m {
-                Ok(Message::Binary(b)) => Some(Ok(b)),
+                Ok(Message::Binary(b)) => {
+                    seen += b.len() as u64;
+                    Some(Ok(b))
+                }
+                Ok(Message::Text(t)) => {
+                    let t: &str = &t;
+                    text(seen, t);
+                    None
+                }
                 _ => None,
             })
         });

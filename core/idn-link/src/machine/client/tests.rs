@@ -21,7 +21,7 @@ fn client(name: &str) -> (LinkClient, idn_common::testing::TempDir) {
 
 /// Items queued for a site that is no longer the active one, which can't be deleted: the
 /// outbox keeps the old site's note and nothing is sent from it until they are gone
-/// (code review 2026-12: noted as the new site's, they went to its Site Manager).
+/// (noted as the new site's, they went to its Site Manager).
 #[test]
 fn another_sites_items_are_not_sent_while_they_cant_be_deleted() {
     let (c, dir) = client("link-outbox-foreign");
@@ -43,7 +43,7 @@ fn another_sites_items_are_not_sent_while_they_cant_be_deleted() {
 }
 
 /// A Site Manager that takes the join and never answers: the join gives up after its
-/// wait (code review 2026-12: it waited for ever, and the Node's join call with it).
+/// wait (it waited for ever, and the Node's join call with it).
 #[test]
 fn a_join_never_answered_gives_up() {
     let (c, dir) = client("link-join-silent");
@@ -86,7 +86,7 @@ fn a_join_never_answered_gives_up() {
 }
 
 /// The same command arriving twice at once (sent again after a reconnect) runs once, and
-/// both get its answer (code review 2026-12: the second could be answered "may have
+/// both get its answer (the second could be answered "may have
 /// run" while the first ran).
 #[test]
 fn a_command_sent_twice_at_once_runs_once() {
@@ -141,7 +141,7 @@ impl SiteStore for TestSites {
 }
 
 /// The new site's hello coming as soon as the site is the active one, while the switch
-/// is still under way: its settings are kept (bug run 2026-12: the switch cleared them
+/// is still under way: its settings are kept (the switch cleared them
 /// after following the outbox, so a hello in between lost them until the next one).
 #[test]
 fn a_new_sites_settings_from_a_hello_during_the_switch_are_kept() {
@@ -206,7 +206,7 @@ fn a_new_sites_settings_from_a_hello_during_the_switch_are_kept() {
 }
 
 /// A command the program's queue had no room for is run when sent again once there is
-/// room (bug run 2026-12: the "not taken" answer was kept as the command's for good).
+/// room (the "not taken" answer was kept as the command's for good).
 #[test]
 fn a_command_refused_for_a_full_queue_runs_when_sent_again() {
     let (c, _dir) = client("link-command-full");

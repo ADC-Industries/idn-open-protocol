@@ -7,7 +7,7 @@ pub const BURST_EVERY: Duration = Duration::from_millis(250);
 
 /// Announcements waiting: each instance named is announced as it is when sent (one renamed
 /// again meanwhile isn't brought back), `repeats` times a second apart; at most a burst
-/// every [`BURST_EVERY`] (a bug run: a thread a rename, each sending what was
+/// every [`BURST_EVERY`] (a thread a rename, each sending what was
 /// current a second before; no limit). Names are compared without case.
 #[derive(Debug, Clone)]
 pub struct Schedule {
@@ -17,7 +17,7 @@ pub struct Schedule {
     now: Vec<String>,
     /// Names to announce again, with how many more times after the next, and when: each
     /// its own second after it went (one merged with older names' repeat went again
-    /// within the second; bug run 2026-12).
+    /// within the second).
     later: Vec<(String, u32, Instant)>,
     /// When the last burst went.
     last_burst: Option<Instant>,

@@ -143,7 +143,7 @@ impl Session {
         // The encoder opened (its bit rate reserved), and since when `carried` counts.
         let (mut fitted, mut window) = (false, Instant::now());
         // The encoder's share, and what is sent beside it (sound) as last measured: both
-        // reserved (the sound was left out once the encoder opened: bug run 2026-12).
+        // reserved (the sound was left out once the encoder opened).
         let (mut video_res, mut beside) = (0u64, 0u64);
         while !stop.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed) {
             // What the far receivers send the source (tally lights, PTZ).
@@ -154,7 +154,7 @@ impl Session {
                 }
             }
             // A source the encoder never opened for (sound alone, NDI|HX): reserved what
-            // it sends (it kept the first reservation for good: bug run 2026-12); one it
+            // it sends (it kept the first reservation for good); one it
             // opened for, its share and its sound.
             if window.elapsed() >= RESERVE_EVERY {
                 let (bytes, dt) = (carried.take(), window.elapsed());

@@ -108,7 +108,10 @@ struct ClassInner {
 }
 
 impl ClassHandle {
-    /// This stream's frames from now on in class `c`.
+    /// This stream's frames from now on in class `c`. The stream's frames keep their
+    /// order: after a change to a higher class, its new frames wait behind its frames
+    /// still queued in the lower class, and the new class takes effect once those have
+    /// gone.
     pub fn set(&self, c: Class) {
         let mut m = self.0.classes.lock_ok();
         if c == Class::Normal {
@@ -311,7 +314,7 @@ impl<T> Prio<T> {
     /// earlier frames still wait. yamux has no sequence numbers, so a stream's frames must
     /// go in order: a bulk stream whose class handle went (it finished writing) had its
     /// last frames and its FIN classed normal, sent ahead of its queued data, and the file
-    /// arrived cut or the stream reset (bug run 2026-12). Likewise for a class changed
+    /// arrived cut or the stream reset. Likewise for a class changed
     /// while frames wait.
     fn class_of(&mut self, frame: &[u8]) -> usize {
         let id = stream_id(frame);
@@ -505,8 +508,8 @@ mod tests {
         assert_eq!(p.queues[Class::Bulk as usize][0].len(), HEADER + 40);
     }
 
-    /// A stream's frames go in order even when its class goes while some wait (bug run
-    /// 2026-12): a bulk stream's last data and FIN, classed normal once its handle was
+    /// A stream's frames go in order even when its class goes while some wait:
+    /// a bulk stream's last data and FIN, classed normal once its handle was
     /// dropped, went ahead of its queued data.
     #[test]
     fn a_streams_frames_keep_their_order_when_its_class_goes() {

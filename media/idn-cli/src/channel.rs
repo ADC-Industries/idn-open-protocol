@@ -330,7 +330,7 @@ pub fn main() -> io::Result<()> {
                             "-> fetch {id} failed after {:.1} s: {e} (run again with the same OUT-PATH to resume)",
                             t0.elapsed().as_secs_f64()
                         );
-                        // Like a failed send: the exit code tells a script (bug run 2026-12).
+                        // Like a failed send: the exit code tells a script.
                         if !keep_going {
                             return Err(e);
                         }

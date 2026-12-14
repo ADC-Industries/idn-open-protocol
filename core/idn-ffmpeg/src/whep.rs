@@ -149,7 +149,7 @@ enum Wake {
 
 /// The viewers' and listeners' one UDP socket on a local address, the media port they all
 /// share (each session had a port of its own, and 500 listeners took all 200 of the
-/// machine's: bug run 2026-12). What it receives goes to the session it is for
+/// machine's). What it receives goes to the session it is for
 /// ([`Routes`]); each session sends from it.
 struct SharedUdp {
     socket: UdpSocket,
@@ -217,14 +217,14 @@ impl Routes {
         };
         let r = self.sessions.get_mut(ufrag)?;
         // The ufrag travels in clear: only a request signed with the session's password
-        // adds or moves an address (bug run 2026-12: anyone on the network filled a
+        // adds or moves an address (anyone on the network filled a
         // session's addresses or took a viewer's). One that isn't goes nowhere (str0m
         // would refuse it too).
         if !stun_signed(data, &r.key) {
             return None;
         }
         // A request seen before, from an address not the session's: one captured and sent
-        // again from elsewhere (bug run 2026-12: it filled a session's addresses or took
+        // again from elsewhere (it filled a session's addresses or took
         // another session's). Each check has a new transaction id and a retransmission
         // comes from where the first did, so a viewer's own new address is never refused.
         // (`stun_request_ufrag` saw the 20-byte header: the id is bytes 8 to 20.)
@@ -596,8 +596,8 @@ fn install_crypto() {
 
 /// A path segment as the page encoded it (`encodeURIComponent`): `%XX` escapes only, a
 /// `+` stays a plus (a path, not a form; the page writes a space as `%20` and a plus as
-/// `%2B`). `None` for a bad escape or bytes that aren't UTF-8 (consistency round
-/// 2026-12-02: the shared decoder; a bad escape was kept as typed).
+/// `%2B`). `None` for a bad escape or bytes that aren't UTF-8 (
+/// the shared decoder; a bad escape was kept as typed).
 fn percent_decode(s: &str) -> Option<String> {
     idn_common::text::percent_decode(s, false)
 }
@@ -608,7 +608,7 @@ fn cross_origin_path(path: &str) -> bool {
     path == "/api/v1/state" || path == "/api/v1/report" || path.starts_with("/whep/")
 }
 
-/// CORS for a page on another origin (a bug run): with no password the server is open to
+/// CORS for a page on another origin: with no password the server is open to
 /// anyone on the network anyway, so the asking page's origin is allowed (its `Origin`
 /// echoed; the preflight `OPTIONS` answered). With a password the login's cookie is the
 /// gate: same-origin only (no CORS), the page served from this server's address.
@@ -697,7 +697,7 @@ fn handle_request(st: &Arc<State>, r: Request) -> Response {
         }
         ("POST", p) if p.starts_with("/whep/") && !p.starts_with("/whep/session/") => {
             // (No control characters: a `%0A` in the name wrote lines of the caller's
-            // choosing into the log; a bug run.)
+            // choosing into the log.)
             let Some(source) = percent_decode(&p["/whep/".len()..]) else {
                 return err("400 Bad Request", "the source's name is badly encoded");
             };
@@ -951,7 +951,7 @@ fn start_session(
 
 /// A session's place (`id`, ended by `stop`) taken among `sessions` if fewer than `most`
 /// run: counted and taken under one lock, so offers that come together can't all pass the
-/// count (bug run 2026-12: counted, then added later under another).
+/// count (counted, then added later under another).
 fn take_place(
     sessions: &Mutex<HashMap<String, Arc<AtomicBool>>>,
     most: usize,
@@ -1121,7 +1121,7 @@ fn run_session(
 
 /// The feed for `source` with `viewer` among its viewers, started if no one watches it
 /// yet. The viewer is added under the feeds' lock: the pass that lets idle feeds go holds
-/// it, so it can't stop the feed between the two (bug run 2026-12: a viewer given a feed
+/// it, so it can't stop the feed between the two (a viewer given a feed
 /// just let go got its answer and then nothing). A new one over [`MAX_FEEDS`]: refused.
 fn feed_for(st: &Arc<State>, source: &str, viewer: SyncSender<Wake>) -> io::Result<Arc<Feed>> {
     let mut feeds = st.feeds.lock_ok();
@@ -1133,8 +1133,8 @@ fn feed_for(st: &Arc<State>, source: &str, viewer: SyncSender<Wake>) -> io::Resu
         *f.last_viewer.lock_ok() = Instant::now();
         return Ok(f.clone());
     }
-    // The sources watched counted under the lock the new one is added under (bug run
-    // 2026-12: offers for new sources that came together all passed the count before).
+    // The sources watched counted under the lock the new one is added under (
+    // offers for new sources that came together all passed the count before).
     let live = feeds
         .values()
         .filter(|f| !f.stop.load(Ordering::Relaxed))
@@ -1315,8 +1315,8 @@ const OPUS_FRAME_MS: u32 = 20;
 mod tests {
     use super::*;
 
-    /// Offers that come together never take more places than the most allowed (bug run
-    /// 2026-12: each counted, then added later, and all passed).
+    /// Offers that come together never take more places than the most allowed (
+    /// each counted, then added later, and all passed).
     #[test]
     fn sessions_together_stay_under_the_most() {
         let sessions: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::default();

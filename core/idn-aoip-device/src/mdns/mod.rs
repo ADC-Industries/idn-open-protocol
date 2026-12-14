@@ -4,7 +4,7 @@
 //!
 //! Built on IDN's own mDNS pieces: the DNS messages (`idn_open_protocol::discovery::dns`),
 //! the group and port, and the responder engine every IDN responder runs on
-//! (`idn_open_protocol::discovery::engine`, consolidation F3e, code review): answers with
+//! (`idn_open_protocol::discovery::engine`, consolidation F3e): answers with
 //! known-answer suppression, unicast to QU and one-shot askers, the rates kept to,
 //! announcements and goodbyes. What is the device's own: its services and their TXT
 //! (§2.2–§2.5), one interface, a host name of its own (its address record unique), the
@@ -153,7 +153,7 @@ mod tests {
         assert_eq!(host_label("Booth IDN!"), "Booth-IDN-");
     }
 
-    /// A bug run: 128 renamed channels each way and a query repeating one
+    /// 128 renamed channels each way and a query repeating one
     /// question: every answer there once, each datagram within PACKET_MOST.
     #[test]
     fn big_answers_split_and_questions_once() {

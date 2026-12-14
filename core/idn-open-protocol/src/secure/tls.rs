@@ -142,7 +142,7 @@ pub fn wrap_with_peer(
         .map(|c| c.as_ref().to_vec());
     // What the peer sent right after its last handshake flight may have come in the same
     // read, decrypted by rustls already: handed on first, or it waited for the peer's next
-    // bytes (bug run 2026-12). `Ok(0)`: its close_notify came too.
+    // bytes. `Ok(0)`: its close_notify came too.
     let (mut early, mut early_closed) = (Vec::new(), false);
     {
         let mut tmp = [0u8; 16 * 1024];

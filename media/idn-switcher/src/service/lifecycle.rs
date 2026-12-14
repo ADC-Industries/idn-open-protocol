@@ -33,7 +33,7 @@ impl Service {
             machine_rate,
         } = sc;
         // The folder (none given: the default) is set once the start can no longer fail
-        // (a bug run: a failed first start kept its folder for good, and a later one
+        // (a failed first start kept its folder for good, and a later one
         // with none given took it silently).
         let dir = dir.unwrap_or_else(|| idn_common::paths::program_dir("switcher"));
         if STATE_DIR.get().is_some_and(|had| *had != dir) {
@@ -171,7 +171,7 @@ impl Service {
                 while let Some(api) = api.upgrade() {
                     // The cue it follows on to, fired only if it is still the next one:
                     // a Go pressed meanwhile fired it already, and this fired the one
-                    // after at once (deep bug run 2026-11-09).
+                    // after at once.
                     let due = {
                         let r = api.show.lock_ok();
                         r.follow_due().then_some(r.next).flatten()
@@ -281,7 +281,7 @@ fn prepare(
         cfg.node = Some(n.clone());
     }
     // Titles' own data files (§S.20): in its files folder or the machine's media folder
-    // only, as IDN Data's feeds (bug run 2026-12-02).
+    // only, as IDN Data's feeds.
     let files = super::files_dir_in(dir);
     let _ = std::fs::create_dir_all(&files);
     cfg.data_access.dirs.push(files);
@@ -289,7 +289,7 @@ fn prepare(
         cfg.data_access.dirs.push(m);
     }
     // Local files and folders (inputs, lists, slideshows, pictures, recordings): those
-    // folders and the recordings folder (§S.17a; consistency round 2026-12-02).
+    // folders and the recordings folder (§S.17a).
     let roots = {
         let mut r = cfg.data_access.dirs.clone();
         r.extend(recordings_dir());
@@ -298,7 +298,7 @@ fn prepare(
     cfg.rate = rate
         .or(node.map(|n| idn_open_protocol::node::rate::ask(n)))
         .unwrap_or(idn_open_protocol::node::rate::DEFAULT);
-    // The stream sound's suppression delay at this rate, measured now (a bug run).
+    // The stream sound's suppression delay at this rate, measured now.
     let _ = idn_dsp::denoise::latency(cfg.rate);
     roots
 }
@@ -384,7 +384,7 @@ impl Streams {
     fn make(sw: &Switcher, mk: &Makings, events: Arc<idn_web::problems::Events>) -> Streams {
         #[cfg(feature = "ffmpeg")]
         let gateway = Arc::new(idn_ffmpeg::gateway::Gateway::new(mk.ff.clone()));
-        // The program's sound rate, known before its first sound (a bug run).
+        // The program's sound rate, known before its first sound.
         #[cfg(feature = "ffmpeg")]
         gateway.set_rate(sw.rate());
         #[cfg(feature = "ffmpeg")]

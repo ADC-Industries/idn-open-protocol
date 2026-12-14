@@ -164,8 +164,8 @@ impl Enrollment {
             *cur = st.clone();
             let (q, cv) = &self.events;
             let mut q = q.lock_ok();
-            // Most holders only read `state` and never take these: the oldest go (bug run
-            // 2026-12: a link that dropped and came back grew the queue for good).
+            // Most holders only read `state` and never take these: the oldest go (
+            // a link that dropped and came back grew the queue for good).
             if q.len() >= EVENTS_KEPT {
                 q.pop_front();
             }
@@ -193,7 +193,7 @@ impl Enrollment {
                 .is_ok_and(|me| crl.serials.contains(&me.serial))
         {
             // Revoked while it was off (the list came by the link, which has no other
-            // way to say so): no credentials (bug run 2026-12: it started as enrolled).
+            // way to say so): no credentials (it started as enrolled).
             self.forget_creds();
             self.set(TrustState::Revoked);
             return;

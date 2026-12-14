@@ -538,8 +538,7 @@ mod tests {
         );
         // With a refusal of its own: that, not webpki's error, whether webpki found the
         // issuer by name (a bad signature) or not at all (an unknown issuer). The default
-        // refusal is webpki's UnknownIssuer too, so only this shows the swap (bug run
-        // 2026-12).
+        // refusal is webpki's UnknownIssuer too, so only this shows the swap.
         let refusal = rustls::Error::General("enrol again".into());
         let mine = Pin::new(provider())
             .certificate(ca)

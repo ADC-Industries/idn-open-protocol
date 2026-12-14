@@ -193,7 +193,7 @@ pub const HTTPS_PER_ADDRESS: usize = 32;
 pub const HTTPS_HANDSHAKE: Duration = Duration::from_secs(10);
 /// A connection with no byte read or written for this long is closed, its slot free
 /// again: one that finished TLS and then sent nothing, or sat idle between requests, held
-/// it for ever (bug run 2026-12). A WebSocket leaves this watch once upgraded, so a live
+/// it for ever. A WebSocket leaves this watch once upgraded, so a live
 /// session is never cut by it.
 pub const HTTPS_IDLE: Duration = Duration::from_secs(60);
 
@@ -432,7 +432,7 @@ impl Voice {
                 let (tcp, peer) = match l.accept().await {
                     Ok(x) => x,
                     Err(_) => {
-                        // (Out of descriptors: no busy spin, deep bug run 2026-11-09.)
+                        // (Out of descriptors: no busy spin.)
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     }

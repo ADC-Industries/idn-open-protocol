@@ -93,7 +93,7 @@ fn udp_loop(
         };
         // (Not held to the session sender's address, as multi-TCP is: a sender with more
         // than one address sends its datagrams from another than its control connection's
-        // (this was tried, code review 2026-12, and lost every picture between two
+        // (this was tried, and lost every picture between two
         // addresses of one machine). The session's random identifier is the check.)
         let d = &buf[..n];
         // A new control session: its sequence starts again (§6.5); nothing of the last
@@ -263,7 +263,7 @@ pub fn start_multicast(
     let mut endpoint = Endpoint::new();
     let stop = endpoint.stop.clone();
     // One stream of each kind at most: the sender's announcement could list any number,
-    // a socket and a thread each (deep bug run 2026-11-09).
+    // a socket and a thread each.
     let (mut have_video, mut have_audio) = (false, false);
     for s in streams {
         let kind = match s.kind.as_str() {
@@ -464,7 +464,7 @@ fn serve_pair(
                 };
                 // Handed on under the lock: a message the other connection finished just
                 // after could otherwise go first (an HX frame before its reference, sound
-                // blocks swapped, deep bug run 2026-11-09). The sink only queues.
+                // blocks swapped). The sink only queues.
                 let mut g = asm.lock_ok();
                 if let Err(e) = g.push(c, &mut out) {
                     return end(Err(e));

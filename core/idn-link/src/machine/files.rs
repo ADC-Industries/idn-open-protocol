@@ -195,7 +195,7 @@ impl NodeFiles {
             .ok_or_else(|| idn_common::err::invalid_input("not a file id"))?;
         if info.size <= lf::INLINE_MAX {
             // The copy goes either way: inside the item once queued, of no use if not (it
-            // was kept against the budget until the next start; bug run 2026-12).
+            // was kept against the budget until the next start).
             let r = std::fs::read(&path).and_then(|bytes| node.send_file(&info.name, bytes));
             let _ = self.out.remove(&info.id);
             return r;

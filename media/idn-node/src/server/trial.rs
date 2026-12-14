@@ -11,7 +11,7 @@ impl NodeCore {
     /// Asks the site found at `server` to join, without keeping its address: kept once it
     /// approves and this machine joins ([`NodeCore::follow_trial_site`]). Not once a site
     /// or a server is set, or the search is off (a change made while the network was
-    /// looked at: its trial and slot stayed behind; code review 2026-12).
+    /// looked at: its trial and slot stayed behind).
     pub fn try_site(&self, server: String, name: String) {
         let _one_at_a_time = self.changing.lock_ok();
         let now = self.settings();
@@ -85,7 +85,7 @@ impl NodeCore {
                 // Kept as it is: the membership already runs on it (restarting it would
                 // drop the connection the site just approved). The site being asked ends
                 // only once saved: a save that failed left the machine enrolled in no
-                // site, with nothing to try again (code review 2026-12); it is tried
+                // site, with nothing to try again; it is tried
                 // again at the next round.
                 let kept = self.commit(
                     &now,

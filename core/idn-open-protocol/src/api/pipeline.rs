@@ -262,7 +262,7 @@ pub(super) fn codec_property(shared: &Shared) -> String {
 
 /// Audio the wire can carry: 1–256 channels of equal length, 1 sample to 1 s (at most
 /// [`crate::media::MAX_AUDIO_SAMPLES`], which receivers accept), a rate receivers play
-/// ([`crate::media::AUDIO_RATES`]; bug run 2026-11-24: any rate but 0 was sent, and every
+/// ([`crate::media::AUDIO_RATES`]; any rate but 0 was sent, and every
 /// IDN receiver dropped it without the sender knowing), and no more samples in all than
 /// receivers decode ([`crate::media::MAX_AUDIO_TOTAL`]): a bigger block would be dropped
 /// by every receiver as a bad length, and the sender would never know.

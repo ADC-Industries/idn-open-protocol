@@ -674,7 +674,7 @@ impl Default for Loudness {
     }
 }
 
-/// BS.1770's K-weighting at `rate` Hz (a bug run: the 48 kHz coefficients were used at
+/// BS.1770's K-weighting at `rate` Hz (the 48 kHz coefficients were used at
 /// every rate): the high shelf and the high-pass from their analogue prototypes (the
 /// standard's frequencies, gains and Qs), bilinear; at 48 kHz the standard's own values.
 pub fn k_weight(rate: u32) -> [[f64; 5]; 2] {

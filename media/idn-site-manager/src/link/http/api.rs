@@ -101,7 +101,7 @@ fn engine_token_for(app: &App, c: Caller, h: &HeaderMap, peer: &str, body: &[u8]
 
 /// `GET /api/tokens` (admins): [`crate::site_api::site_admin::tokens_list`].
 pub(super) async fn tokens(State(app): State<App>, h: HeaderMap) -> Response {
-    // Tokens are admin's (Was any signed-in user, a viewer too: deep bug run 2026-11-09.)
+    // Tokens are admin's (Was any signed-in user, a viewer too.)
     if let Err(e) = require(&app, &h, Role::Admin) {
         return e;
     }
@@ -169,7 +169,7 @@ pub(super) async fn revoke(
     // a restore, which the site CA's own list doesn't hold, is revoked as well (sidecar
     // §SC.5). A revoke done is audited where it is done; one refused here.
     let by = c.name;
-    // (Its commits off the runtime's workers: code review 2026-12.)
+    // (Its commits off the runtime's workers.)
     let (sm, f2, b2) = (app.sm.clone(), fp.clone(), by.clone());
     let revoked = tokio::task::spawn_blocking(move || crate::site_api::revoke(&sm, &f2, &b2))
         .await
@@ -279,8 +279,8 @@ pub(super) async fn down_list(
 }
 
 /// `DELETE /api/machines/{fp}/to/{id}` (admins, as cancelling a held command is): one item
-/// waiting to go down dropped (one the machine won't take, before its tries run out;
-/// code review 2026-12). 204, or 404 when it isn't waiting. Audited.
+/// waiting to go down dropped (one the machine won't take, before its tries run out).
+/// 204, or 404 when it isn't waiting. Audited.
 pub(super) async fn down_drop(
     State(app): State<App>,
     h: HeaderMap,
@@ -309,7 +309,7 @@ pub(super) async fn inbox(
     h: HeaderMap,
     Query(q): Query<InboxQuery>,
 ) -> Response {
-    // The plant's data: operators (Was any signed-in user, a viewer too: deep bug run 2026-11-09.)
+    // The plant's data: operators (Was any signed-in user, a viewer too.)
     if let Err(e) = require(&app, &h, Role::Operator) {
         return e;
     }

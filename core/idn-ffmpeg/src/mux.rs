@@ -460,7 +460,7 @@ impl Muxer {
     /// Writes the trailer and closes the file, waiting at most `timeout` (an MP4's index is
     /// written here, and `+faststart` rewrites the whole file), and says whether the file
     /// was finished. Dropping a muxer does the same in 3 s but can't say: a file that must
-    /// be whole is finished with this (bug run 2026-12).
+    /// be whole is finished with this.
     pub fn finish(mut self, timeout: Duration) -> io::Result<()> {
         if !self.header {
             return Err(io::Error::other("finishing a file whose header wasn't written"));

@@ -298,7 +298,7 @@ impl Decoder {
     }
 
     /// [`decode`](Self::decode) for an audio thread: a packet it can't decode is `None`,
-    /// no error made (its text was allocated there; bug run 2026-12).
+    /// no error made (its text was allocated there).
     pub fn decode_quiet(
         &mut self,
         packet: Option<&[u8]>,
@@ -505,7 +505,7 @@ mod tests {
     }
 
     /// The audio thread's decode: a packet Opus can't take is `None` (no error made), a
-    /// good one its samples, as `decode` gives them (bug run 2026-12).
+    /// good one its samples, as `decode` gives them.
     #[test]
     fn a_quiet_decode_gives_none_for_a_bad_packet() {
         let mut enc = Encoder::new(EncoderConfig::handset(48_000, 10)).unwrap();

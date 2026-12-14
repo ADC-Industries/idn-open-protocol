@@ -41,7 +41,7 @@ const SAVE_EVERY: Duration = Duration::from_secs(5);
 const HASH_RETRY: Duration = Duration::from_secs(600);
 /// An upload offered and not sent, or stopped, ends after this long without a byte
 /// arriving, its room on the disk and its place among the uploads given back (an offer
-/// whose push never came held both for a day; bug run 2026-12).
+/// whose push never came held both for a day).
 const UPLOAD_IDLE: Duration = Duration::from_secs(15 * 60);
 
 /// An upload, from its offer to its item.
@@ -52,7 +52,8 @@ struct Upload {
     folder: String,
     name: String,
     size: u64,
-    /// `waiting`, `receiving`, `done` or `failed`.
+    /// `waiting`, `receiving`, `cut` (stopped part way: what arrived is kept, and a push
+    /// again goes on after it), `done` or `failed`.
     state: &'static str,
     done: Arc<AtomicU64>,
     item: Option<String>,
@@ -64,6 +65,10 @@ struct Upload {
     /// push begun, a byte more since the look before): [`UPLOAD_IDLE`].
     seen: u64,
     active: Instant,
+    /// Its pushes under way, and the newest one's number: a push still going when a newer
+    /// began writes nothing more, and its end says nothing of the upload.
+    pushes: u32,
+    latest: Arc<Mutex<u64>>,
 }
 
 /// What a host knows of a media file ([`LibraryServer::set_prober`]): `{"duration",
@@ -71,9 +76,10 @@ struct Upload {
 /// when it can't read it. `idn_ffmpeg::media::library_facts` is one.
 pub type Prober = Arc<dyn Fn(&Path) -> Option<Value> + Send + Sync>;
 
-/// Index entry `e` as the catalog lists it: its title and tags, what IDN Data found of
-/// it (`meta`, by id) and the prober's facts where IDN Data hasn't them.
-fn entry_item(
+/// Index `ix`'s entry `e` as the catalog lists it: its title and tags, what IDN Data
+/// found of it (`meta`, by id) and the prober's facts where IDN Data hasn't them.
+pub(crate) fn entry_item(
+    ix: &Index,
     e: &Entry,
     meta: &BTreeMap<String, Value>,
     facts: &BTreeMap<String, (u64, u64, Value)>,
@@ -83,7 +89,22 @@ fn entry_item(
         id: e.id.clone(),
         path: e.path.clone(),
         sha256: e.sha256.clone(),
-        kind: super::kind_of(name)?.to_owned(),
+        kind: e.kind.clone(),
+        attached_to: e.attached_to.clone(),
+        role: e.role.clone(),
+        attachments: ix
+            .attachments_of(&e.id)
+            .into_iter()
+            .map(|(id, role)| super::Attachment { id, role })
+            .collect(),
+        data: e
+            .data
+            .keys()
+            .filter_map(|h| Some((h.clone(), e.data_of(h)?)))
+            .collect(),
+        rev: e.rev,
+        aliases: ix.aliases_of(&e.id),
+        font: e.font.clone(),
         title: if e.title.is_empty() {
             name.rsplit_once('.').map_or(name, |(s, _)| s).to_owned()
         } else {
@@ -113,21 +134,57 @@ fn entry_item(
 /// IDN Node's, which a Site Manager gives with `control` to its administrators only.
 pub const ADMIN_ENGINE: &str = "node";
 
+/// Who a request comes from: for sets' owners and rights.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Caller {
+    /// The machine it came over the site from ("" a program on the library's machine).
+    pub machine: String,
+    /// The user its site token names ("" none).
+    pub user: String,
+    /// `admin` (a site token with `control`; a program on the library's machine unless it
+    /// says otherwise), `viewer` (a read-only token), else `operator`.
+    pub role: String,
+}
+
+impl Caller {
+    /// Whether it may do what an administrator may.
+    pub fn admin(&self) -> bool {
+        self.role == "admin"
+    }
+
+    /// A program on the library's machine ([`LibraryServer::local`]): who it says it acts
+    /// for (`"as": {"role", "user"}`), trusted (it checked its own users); an
+    /// administrator unless it says.
+    pub fn local(v: &Value) -> Caller {
+        let a = &v["as"];
+        Caller {
+            machine: String::new(),
+            user: a["user"].as_str().unwrap_or("").to_owned(),
+            role: match a["role"].as_str() {
+                Some("operator") => "operator",
+                Some("viewer") => "viewer",
+                _ => "admin",
+            }
+            .to_owned(),
+        }
+    }
+}
+
 /// The library's machine side; dropping it stops its background work.
 pub struct LibraryServer {
-    dir: PathBuf,
-    name: Mutex<String>,
-    index: Mutex<Index>,
+    pub(crate) dir: PathBuf,
+    pub(crate) name: Mutex<String>,
+    pub(crate) index: Mutex<Index>,
     /// Told when the index changes (`changes` waiters).
-    changed: Condvar,
+    pub(crate) changed: Condvar,
     uploads: Mutex<BTreeMap<String, Upload>>,
-    stop: Arc<AtomicBool>,
+    pub(crate) stop: Arc<AtomicBool>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
-    prober: Mutex<Option<Prober>>,
+    pub(crate) prober: Mutex<Option<Prober>>,
     /// Facts the prober gave, by id: (size, mtime, facts), kept in `facts.json`.
-    facts: Mutex<BTreeMap<String, (u64, u64, Value)>>,
+    pub(crate) facts: Mutex<BTreeMap<String, (u64, u64, Value)>>,
     /// IDN Data's facts ([`super::read_meta`]) as last read, with their file's stamp then
-    /// (`None`: no file): read again only once the file changed (bug run 2026-12: read
+    /// (`None`: no file): read again only once the file changed (read
     /// and parsed whole for every catalog and every item asked for).
     meta: Mutex<Option<(Option<Stamp>, Arc<BTreeMap<String, Value>>)>>,
     /// The index or the facts changed in the background and aren't written yet; and
@@ -242,7 +299,7 @@ fn catalog_of(
         folders: ix.folders().to_vec(),
         items: ix
             .items()
-            .filter_map(|e| entry_item(e, meta, facts))
+            .filter_map(|e| entry_item(ix, e, meta, facts))
             .collect(),
     }
 }
@@ -276,9 +333,14 @@ impl Drop for LibraryServer {
         {
             let _ = w.join();
         }
-        // What the background changed and hadn't written yet.
-        if self.index_dirty.load(Ordering::Relaxed) {
-            self.saved(&self.index.lock_ok());
+        // What the background changed and hadn't written yet, and the journal folded
+        // into the index's file.
+        {
+            let ix = self.index.lock_ok();
+            let waiting = self.index_dirty.load(Ordering::Relaxed) || ix.journal_lines() > 0;
+            if waiting && let Err(e) = ix.save_whole() {
+                idn_open_protocol::log::log(&format!("library: saving its index: {e}"));
+            }
         }
         self.save_facts();
         // Its folder free for the next instance (all written first).
@@ -287,9 +349,10 @@ impl Drop for LibraryServer {
     }
 }
 
-/// A file name made safe for the library: [`super::safe_file_name`], and a media file.
+/// A file name made safe for the library: [`super::safe_file_name`], and one the library
+/// takes ([`crate::filekinds::upload_name_ok`]).
 fn safe_file_name(name: &str) -> Option<String> {
-    super::safe_file_name(name).filter(|s| super::kind_of(s).is_some())
+    super::safe_file_name(name).filter(|s| crate::filekinds::upload_name_ok(s))
 }
 
 /// What [`safe_folder`] refuses, as said to the person.
@@ -305,7 +368,7 @@ pub(crate) fn safe_folder(folder: &str) -> Option<String> {
         .filter(|p| !p.is_empty())
         .collect();
     // (Nor `:` on any system, as the shared rule: on Windows "C:/…" or "D:x" joined to
-    // the library's folder replaced it, and an upload landed anywhere; a bug run. Each
+    // the library's folder replaced it, and an upload landed anywhere. Each
     // part a plain name.)
     if parts
         .iter()
@@ -313,7 +376,8 @@ pub(crate) fn safe_folder(folder: &str) -> Option<String> {
     {
         return None;
     }
-    // (`@NAME` is an indexed folder: read-only, nothing put there.)
+    // (`@NAME` is an indexed folder: only through `Index::folder_place`, which checks its
+    // write switch.)
     if parts.first().is_some_and(|p| p.starts_with('@')) {
         return None;
     }
@@ -354,7 +418,7 @@ impl LibraryServer {
         // Uploads left by an earlier run: their tokens ended with it.
         let _ = std::fs::remove_dir_all(dir.join(META_DIR).join(INCOMING_DIR));
         // (An index that can't be read stops the library, rather than every item getting
-        // a new id; a bug run.)
+        // a new id.)
         let mut ix = Index::load(dir)?;
         if ix.rescan() {
             ix.save()?;
@@ -447,7 +511,7 @@ impl LibraryServer {
         *self.name.lock_ok() = name.to_owned();
     }
 
-    fn saved(&self, ix: &Index) {
+    pub(crate) fn saved(&self, ix: &Index) {
         self.index_dirty.store(false, Ordering::Relaxed);
         *self.saved_at.lock_ok() = Instant::now();
         if let Err(e) = ix.save() {
@@ -458,7 +522,7 @@ impl LibraryServer {
 
     /// A background change (a hash): told to waiters at once, written at most every
     /// [`SAVE_EVERY`] (and when the work is done, and at the end).
-    fn touched(&self, ix: &Index) {
+    pub(crate) fn touched(&self, ix: &Index) {
         self.index_dirty.store(true, Ordering::Relaxed);
         if self.saved_at.lock_ok().elapsed() >= SAVE_EVERY {
             self.saved(ix);
@@ -522,11 +586,11 @@ impl LibraryServer {
         let meta = self.meta();
         let facts = self.facts.lock_ok();
         let ix = self.index.lock_ok();
-        entry_item(ix.get(id)?, &meta, &facts)
+        entry_item(&ix, ix.get(id)?, &meta, &facts)
     }
 
     /// IDN Data's facts ([`super::read_meta`]): as last read while their file is the same.
-    fn meta(&self) -> Arc<BTreeMap<String, Value>> {
+    pub(crate) fn meta(&self) -> Arc<BTreeMap<String, Value>> {
         // (Stamped before it is read: a file replaced meanwhile is only read again.)
         let now = stamp(&self.dir.join(META_DIR).join(META_FILE));
         if let Some((at, m)) = &*self.meta.lock_ok()
@@ -543,7 +607,7 @@ impl LibraryServer {
     }
 
     /// The prober's facts of items gone for good (removed, or out of the trash) dropped,
-    /// in `facts.json` too at its next write (bug run 2026-12: kept for ever).
+    /// in `facts.json` too at its next write (kept for ever).
     fn drop_stale_facts(&self) {
         // (The facts locked before the index, as everywhere.)
         let mut facts = self.facts.lock_ok();
@@ -615,7 +679,7 @@ impl LibraryServer {
             .uploads
             .lock_ok()
             .values()
-            .filter(|u| matches!(u.state, "waiting" | "receiving"))
+            .filter(|u| matches!(u.state, "waiting" | "receiving" | "cut"))
             .map(|u| u.size.saturating_sub(u.done.load(Ordering::Relaxed)))
             .sum();
         let size = size.saturating_add(coming);
@@ -637,7 +701,7 @@ impl LibraryServer {
     pub fn import(&self, path: &Path, folder: &str, copy: bool) -> io::Result<Entry> {
         use idn_common::err::invalid_input as bad;
         let name = safe_file_name(&path.file_name().unwrap_or_default().to_string_lossy())
-            .ok_or_else(|| bad("not a media file name the library takes"))?;
+            .ok_or_else(|| bad("not a file name the library takes"))?;
         let folder = safe_folder(folder).ok_or_else(|| bad(FOLDER_RULE))?;
         let sha = index::sha256_of(path, 0)?;
         if let Some(e) = self.index.lock_ok().by_sha(&sha).cloned() {
@@ -684,7 +748,24 @@ impl LibraryServer {
     /// Deletes item `id` (`by`: who, for the trash): refused while held in use, unless
     /// `confirm` types back its name or id. The holders overridden.
     pub fn delete(&self, id: &str, by: &str, confirm: Option<&str>) -> Result<Vec<String>, String> {
+        self.delete_rev(id, by, confirm, crate::merge::Rev::default())
+    }
+
+    /// [`delete`](Self::delete) made against revision `seen` of the item: refused with
+    /// [`index::changed_elsewhere`] when it changed since (unless `seen` overwrites).
+    pub fn delete_rev(
+        &self,
+        id: &str,
+        by: &str,
+        confirm: Option<&str>,
+        seen: crate::merge::Rev,
+    ) -> Result<Vec<String>, String> {
+        // (The facts before the index, as everywhere: for the refusal's item.)
+        let held = seen.checks().then(|| (self.meta(), self.facts.lock_ok()));
         let mut ix = self.index.lock_ok();
+        if let Some((meta, facts)) = &held {
+            crate::merge::check_rev(&ix, id, seen, meta, facts)?;
+        }
         let r = match confirm {
             Some(c) => ix.delete_in_use(id, by, c),
             None => ix.delete(id, by).map(|()| Vec::new()),
@@ -697,10 +778,27 @@ impl LibraryServer {
 
     /// Gives item `id` a title (empty: its file's name) and tags. The item now.
     pub fn set_info(&self, id: &str, title: &str, tags: &[String]) -> Result<super::Item, String> {
-        let mut ix = self.index.lock_ok();
-        ix.set_info(id, title, tags)?;
-        self.saved(&ix);
-        drop(ix);
+        self.set_info_rev(id, title, tags, crate::merge::Rev::default())
+    }
+
+    /// [`set_info`](Self::set_info) made against revision `seen` of the item: refused with
+    /// [`index::changed_elsewhere`] when it changed since (unless `seen` overwrites).
+    pub fn set_info_rev(
+        &self,
+        id: &str,
+        title: &str,
+        tags: &[String],
+        seen: crate::merge::Rev,
+    ) -> Result<super::Item, String> {
+        {
+            let held = seen.checks().then(|| (self.meta(), self.facts.lock_ok()));
+            let mut ix = self.index.lock_ok();
+            if let Some((meta, facts)) = &held {
+                crate::merge::check_rev(&ix, id, seen, meta, facts)?;
+            }
+            ix.set_info(id, title, tags)?;
+            self.saved(&ix);
+        }
         self.item(id).ok_or_else(|| "no such item".into())
     }
 
@@ -712,7 +810,23 @@ impl LibraryServer {
         folder: &str,
         confirm: Option<&str>,
     ) -> Result<Entry, String> {
+        self.move_item_rev(id, folder, confirm, crate::merge::Rev::default())
+    }
+
+    /// [`move_item`](Self::move_item) made against revision `seen` of the item: refused
+    /// with [`index::changed_elsewhere`] when it changed since (unless `seen` overwrites).
+    pub fn move_item_rev(
+        &self,
+        id: &str,
+        folder: &str,
+        confirm: Option<&str>,
+        seen: crate::merge::Rev,
+    ) -> Result<Entry, String> {
+        let held = seen.checks().then(|| (self.meta(), self.facts.lock_ok()));
         let mut ix = self.index.lock_ok();
+        if let Some((meta, facts)) = &held {
+            crate::merge::check_rev(&ix, id, seen, meta, facts)?;
+        }
         let e = ix.move_to(id, folder, confirm)?;
         self.saved(&ix);
         Ok(e)
@@ -721,25 +835,35 @@ impl LibraryServer {
     /// A request from a program on the library's machine (IDN Data, through the IDN
     /// Node's `library` request, idn-node.md §N.26), `{"op", …}`:
     /// - `rescan`: the folder looked at now → `{"changed"}`;
-    /// - `set` `{id, title, tags}` → the item;
-    /// - `move` `{id, folder, confirm?}` → `{"id", "path"}`;
-    /// - `delete` `{id, by, confirm?, reason?}` → `{"overridden"}` (into the trash);
+    /// - `set` `{id, title, tags, rev?, overwrite?}` → the item;
+    /// - `move` `{id, folder, confirm?, rev?, overwrite?}` → `{"id", "path"}`;
+    /// - `delete` `{id, by, confirm?, reason?, rev?, overwrite?}` → `{"overridden"}` (into
+    ///   the trash);
     /// - `import` `{path, folder}`: a file the program put in [`UPLOADS_DIR`], moved into
     ///   the library (the item already there when it has the same SHA-256) → `{"id",
     ///   "path"}`.
+    ///
+    /// (`rev`: the item's revision the change was made against, refused with
+    /// [`index::changed_elsewhere`] when it changed since, unless `overwrite`.)
     pub fn local(&self, v: &Value) -> Result<Value, String> {
         let s = |k: &str| v[k].as_str().unwrap_or("");
         match s("op") {
             "rescan" => Ok(json!({"changed": self.rescan()})),
             "set" => self
-                .set_info(s("id"), s("title"), &tags_of(v))
+                .set_info_rev(s("id"), s("title"), &tags_of(v), crate::merge::Rev::of(v))
                 .map(|i| i.to_json()),
             "move" => self
-                .move_item(s("id"), s("folder"), v["confirm"].as_str())
+                .move_item_rev(
+                    s("id"),
+                    s("folder"),
+                    v["confirm"].as_str(),
+                    crate::merge::Rev::of(v),
+                )
                 .map(|e| json!({"id": e.id, "path": e.path})),
             "delete" => {
                 let (id, by) = (s("id"), s("by"));
-                self.delete(id, by, v["confirm"].as_str()).map(|held| {
+                let seen = crate::merge::Rev::of(v);
+                self.delete_rev(id, by, v["confirm"].as_str(), seen).map(|held| {
                     if !held.is_empty() {
                         idn_open_protocol::log::log(&format!(
                             "library: {by} deleted {id}, held in use by {}: {}",
@@ -767,8 +891,52 @@ impl LibraryServer {
                     .map(|e| json!({"id": e.id, "path": e.path}))
                     .map_err(|e| e.to_string())
             }
-            other => Err(format!("op {other:?}: rescan, set, move, delete or import")),
+            other => self
+                .extended(&Caller::local(v), &format!("idn.library.{other}"), v)
+                .unwrap_or_else(|| {
+                    Err(format!(
+                        "op {other:?}: rescan, set, move, delete, import or a library request's name (sets, merge…)"
+                    ))
+                }),
         }
+    }
+
+    /// Who request `v` from machine `from` comes from: its site token's user and role
+    /// (`control`: admin; read-only: viewer), else an operator.
+    pub(crate) fn caller(&self, from: &Peer, v: &Value) -> Caller {
+        let mut who = Caller {
+            machine: from.name.clone(),
+            user: String::new(),
+            role: "operator".into(),
+        };
+        let check = self.admins.lock_ok().clone();
+        if let (Some(check), Some(tok)) = (check, v["token"].as_str())
+            && let Ok(c) = check.check(tok)
+        {
+            use idn_open_protocol::trust::token::Scope;
+            who.user = c.sub;
+            who.role = match c.scope {
+                Scope::Control => "admin",
+                Scope::Read => "viewer",
+                _ => "operator",
+            }
+            .into();
+        }
+        who
+    }
+
+    /// The library's requests beyond the items' own: sets ([`crate::sets`]), duplicates
+    /// and merges ([`crate::merge`]), kinds, attachments, programs' data and fonts
+    /// ([`crate::filekinds`]). `None`: not one of those.
+    pub(crate) fn extended(
+        &self,
+        who: &Caller,
+        kind: &str,
+        v: &Value,
+    ) -> Option<Result<Value, String>> {
+        crate::sets::request(self, who, kind, v)
+            .or_else(|| crate::merge::request(self, who, kind, v))
+            .or_else(|| crate::filekinds::request(self, who, kind, v))
     }
 
     /// The items `holder` holds in use, by id (read only).
@@ -808,15 +976,40 @@ impl LibraryServer {
         Ok(())
     }
 
-    /// The folders indexed in place: `{"roots": {name: path}}`.
+    /// Indexed folder `name`'s switches, those `v` gives: `"write"` (the library may move,
+    /// delete, merge and upload there), `"all_files"` (every file an item, not only
+    /// media). `"shared_index"` isn't taken yet: the index stays in the library's folder.
+    pub fn set_share(&self, name: &str, v: &Value) -> Result<(), String> {
+        if v["shared_index"] == true {
+            return Err(
+                "shared_index: not in this version (the share's index stays in the \
+                        library's folder)"
+                    .into(),
+            );
+        }
+        let mut ix = self.index.lock_ok();
+        if ix.set_share(name, v["write"].as_bool(), v["all_files"].as_bool())? {
+            ix.rescan();
+        }
+        self.saved(&ix);
+        Ok(())
+    }
+
+    /// The folders indexed in place: `{"roots": {name: path}, "shares": {name: {"path",
+    /// "write", "all_files", "shared_index"}}}`.
     pub fn roots(&self) -> Value {
         let ix = self.index.lock_ok();
         let roots: serde_json::Map<String, Value> = ix
             .roots()
             .iter()
-            .map(|(n, p)| (n.clone(), json!(p.to_string_lossy())))
+            .map(|(n, r)| (n.clone(), json!(r.path.to_string_lossy())))
             .collect();
-        json!({ "roots": roots })
+        let shares: serde_json::Map<String, Value> = ix
+            .roots()
+            .iter()
+            .map(|(n, r)| (n.clone(), r.to_json()))
+            .collect();
+        json!({ "roots": roots, "shares": shares })
     }
 
     /// The trash, newest first.
@@ -825,14 +1018,27 @@ impl LibraryServer {
         json!({"trash_days": ix.trash_days(), "items": ix.trash().iter().map(|t| json!({
             "id": t.entry.id, "path": t.entry.path, "size": t.entry.size,
             "sha256": t.entry.sha256, "at": t.at, "by": t.by,
-            "holders": ix.holders(&t.entry.id),
+            // (A copy merged into another: its own holders then, not the kept item's
+            // through its old id; `merged` tells a program to ask "new" or "unmerge".)
+            "holders": t.merged.as_ref().map_or_else(|| json!(ix.holders(&t.entry.id)),
+                |m| m["holders"].clone()),
+            "merged": t.merged.as_ref().map(|m| m["into"].clone()),
         })).collect::<Vec<_>>()})
     }
 
-    /// Puts item `id` back from the trash.
+    /// Puts item `id` back from the trash (a copy merged into another needs
+    /// [`restore_as`](Self::restore_as)).
     pub fn restore(&self, id: &str) -> Result<Entry, String> {
+        self.restore_as(id, None)
+    }
+
+    /// Puts item `id` back from the trash. A copy merged into another ([`crate::merge`])
+    /// comes back as `how` says: `"new"` (a new item with a new id; its old id stays the
+    /// kept item's) or `"unmerge"` (its old id back, with its places in sets and its
+    /// holders' marks); without one it is refused, asking which.
+    pub fn restore_as(&self, id: &str, how: Option<&str>) -> Result<Entry, String> {
         let mut ix = self.index.lock_ok();
-        let e = ix.restore(id)?;
+        let e = ix.restore_as(id, how)?;
         self.saved(&ix);
         Ok(e)
     }
@@ -849,11 +1055,31 @@ impl LibraryServer {
     /// good and it fits.
     fn upload_offer(&self, from: &Peer, v: &Value) -> Result<Value, String> {
         let name = safe_file_name(v["name"].as_str().unwrap_or(""))
-            .ok_or("name: a media file's name (video, picture or sound)")?;
-        let folder = safe_folder(v["folder"].as_str().unwrap_or("")).ok_or(FOLDER_RULE)?;
+            .ok_or("name: a file name the library takes (not hidden, not a temp file)")?;
+        // (The library's own folder, or an indexed folder with its write switch on.)
+        let (_, folder) = self
+            .index
+            .lock_ok()
+            .folder_place(v["folder"].as_str().unwrap_or(""))?;
         let size = v["size"].as_u64().ok_or("size: the file's bytes")?;
         // (Before the room is counted: those ended don't count.)
         self.end_old_uploads(Instant::now());
+        // The same file again from the same machine after a cut (its program started the
+        // upload anew): that upload, going on after what arrived (its room counted).
+        {
+            let mut ups = self.uploads.lock_ok();
+            if let Some((token, u)) = ups.iter_mut().find(|(_, u)| {
+                u.state == "cut"
+                    && u.from == from.fingerprint
+                    && u.folder == folder
+                    && u.name == name
+                    && u.size == size
+            }) {
+                (u.state, u.active) = ("waiting", Instant::now());
+                u.error.clear();
+                return Ok(json!({"token": token, "file_id": format!("{UPLOAD_PREFIX}{token}")}));
+            }
+        }
         self.fits(size)?;
         let token = idn_common::hex::hex(&idn_open_protocol::random::secure_random::<12>());
         let mut ups = self.uploads.lock_ok();
@@ -875,6 +1101,8 @@ impl LibraryServer {
                 at: Instant::now(),
                 seen: 0,
                 active: Instant::now(),
+                pushes: 0,
+                latest: Arc::default(),
             },
         );
         Ok(json!({"token": token, "file_id": format!("{UPLOAD_PREFIX}{token}")}))
@@ -885,7 +1113,7 @@ impl LibraryServer {
     /// coming stays, however long it takes.
     fn end_old_uploads(&self, now: Instant) {
         self.uploads.lock_ok().retain(|token, u| {
-            let keep = if matches!(u.state, "waiting" | "receiving") {
+            let keep = if matches!(u.state, "waiting" | "receiving" | "cut") {
                 let done = u.done.load(Ordering::Relaxed);
                 if done != u.seen {
                     (u.seen, u.active) = (done, now);
@@ -935,18 +1163,19 @@ impl LibraryServer {
             .ok_or("no such upload")?;
         let file = self.incoming(token);
         let sha = sha.to_ascii_lowercase();
-        let into = self.dir.join(&u.folder);
-        std::fs::create_dir_all(&into).map_err(|e| e.to_string())?;
         // Placed under the lock: two uploads of one name at once get "NAME (2)", not one
-        // file over the other.
+        // file over the other. (An indexed folder's write switch turned off since the
+        // offer: refused.)
         let mut ix = self.index.lock_ok();
         if let Some(e) = ix.by_sha(&sha).cloned() {
             let _ = std::fs::remove_file(&file);
             return Ok((e.id, true));
         }
+        let (into, folder) = ix.folder_place(&u.folder)?;
+        std::fs::create_dir_all(&into).map_err(|e| e.to_string())?;
         let to = index::free_place(&into, &u.name);
-        std::fs::rename(&file, &to).map_err(|e| e.to_string())?;
-        let rel = index::rel(&self.dir, &to).ok_or("outside the library")?;
+        crate::merge::move_file(&file, &to).map_err(|e| e.to_string())?;
+        let rel = index::in_folder(&folder, &to);
         let e = ix.add(&rel, sha).map_err(|e| e.to_string())?;
         self.saved(&ix);
         Ok((e.id, false))
@@ -964,7 +1193,11 @@ impl LibraryServer {
     /// Whether the request `v` may do what it asks of the folders or settings: listing is
     /// open; a change needs an administrator's token.
     fn admin_for(&self, v: &Value) -> Result<(), String> {
-        if !(v["add"].is_string() || v["remove"].is_string() || !v["trash_days"].is_null()) {
+        if !(v["add"].is_string()
+            || v["remove"].is_string()
+            || v["share"].is_string()
+            || !v["trash_days"].is_null())
+        {
             return Ok(());
         }
         const WHO: &str = "only the site's administrators change the library's folders and \
@@ -1006,7 +1239,15 @@ impl LibraryServer {
                     "version": ix.seq(), "v": 2}),
                 )
             }
-            kinds::CATALOG => return Some(Reply::Ok(self.catalog().to_json_text())),
+            kinds::CATALOG => {
+                let mut c = self.catalog();
+                // (`kinds`: only items of those kinds.)
+                if let Some(k) = v["kinds"].as_array() {
+                    c.items
+                        .retain(|i| k.iter().any(|x| x.as_str() == Some(i.kind.as_str())));
+                }
+                return Some(Reply::Ok(c.to_json_text()));
+            }
             kinds::ITEM => {
                 let id = v["id"].as_str().map_or_else(text, str::to_owned);
                 self.item(&id)
@@ -1018,10 +1259,27 @@ impl LibraryServer {
                     v["since"].as_u64().unwrap_or(0),
                     Duration::from_secs(v["wait_s"].as_u64().unwrap_or(0)),
                 );
-                Ok(
-                    json!({"next": next, "missed": missed, "events": ch.iter().map(|c| json!({
-                    "seq": c.seq, "kind": c.kind, "id": c.id})).collect::<Vec<_>>()}),
-                )
+                // (`kinds`: only events of items of those kinds, and every event that
+                // isn't about an item here now: a removal, a set.)
+                let only: Option<Vec<&str>> = v["kinds"]
+                    .as_array()
+                    .map(|k| k.iter().filter_map(Value::as_str).collect());
+                let who = self.caller(from, &v);
+                let ix = self.index.lock_ok();
+                let events: Vec<Value> = ch
+                    .iter()
+                    // (A set's changes only to those who may see it.)
+                    .filter(|c| c.kind != "set_changed" || ix.may_see_set(&who, &c.id))
+                    .filter(|c| {
+                        only.as_ref().is_none_or(|k| {
+                            ix.items
+                                .get(&c.id)
+                                .is_none_or(|e| k.contains(&e.kind.as_str()))
+                        })
+                    })
+                    .map(event_json)
+                    .collect();
+                Ok(json!({"next": next, "missed": missed, "events": events}))
             }
             kinds::UPLOAD => self.upload_offer(from, &v),
             kinds::UPLOAD_STATE => {
@@ -1030,34 +1288,39 @@ impl LibraryServer {
             kinds::DELETE => {
                 let id = v["id"].as_str().unwrap_or("");
                 let who = format!("{} ({})", from.name, v["by"].as_str().unwrap_or("?"));
-                self.delete(id, &who, v["confirm"].as_str()).map(|held| {
-                    if !held.is_empty() {
-                        idn_open_protocol::log::log(&format!(
-                            "library: {who} deleted {id}, held in use by {}: {}",
-                            held.join(", "),
-                            v["reason"].as_str().unwrap_or("(no reason given)")
-                        ));
-                    }
-                    json!({"ok": true, "overridden": held})
-                })
+                let seen = crate::merge::Rev::of(&v);
+                self.delete_rev(id, &who, v["confirm"].as_str(), seen)
+                    .map(|held| {
+                        if !held.is_empty() {
+                            idn_open_protocol::log::log(&format!(
+                                "library: {who} deleted {id}, held in use by {}: {}",
+                                held.join(", "),
+                                v["reason"].as_str().unwrap_or("(no reason given)")
+                            ));
+                        }
+                        json!({"ok": true, "overridden": held})
+                    })
             }
             kinds::SET => self
-                .set_info(
+                .set_info_rev(
                     v["id"].as_str().unwrap_or(""),
                     v["title"].as_str().unwrap_or(""),
                     &tags_of(&v),
+                    crate::merge::Rev::of(&v),
                 )
                 .map(|i| i.to_json()),
             kinds::MOVE => self
-                .move_item(
+                .move_item_rev(
                     v["id"].as_str().unwrap_or(""),
                     v["folder"].as_str().unwrap_or(""),
                     v["confirm"].as_str(),
+                    crate::merge::Rev::of(&v),
                 )
                 .map(|e| json!({"id": e.id, "path": e.path})),
             kinds::TRASH => Ok(self.trash()),
+            // (`as`: how a copy merged into another comes back, `new` or `unmerge`.)
             kinds::RESTORE => self
-                .restore(v["id"].as_str().unwrap_or(""))
+                .restore_as(v["id"].as_str().unwrap_or(""), v["as"].as_str())
                 .map(|e| json!({"id": e.id, "path": e.path})),
             // (`how: "list"`: read only, the ids too.)
             kinds::MARKS if v["how"] == "list" => {
@@ -1081,15 +1344,23 @@ impl LibraryServer {
                         self.add_root(name, Path::new(v["path"].as_str().unwrap_or("")))
                     }
                     (None, Some(name)) => self.remove_root(name),
-                    _ => Ok(()),
+                    _ => match v["share"].as_str() {
+                        Some(name) => self.set_share(name, &v),
+                        None => Ok(()),
+                    },
                 };
                 r.map(|()| self.roots())
             }),
-            kinds::SETTINGS => self.admin_for(&v).and_then(|()| match v["trash_days"].as_u64() {
-                Some(d) => self.set_trash_days(d).map(|()| self.space()),
-                None => Ok(self.space()),
-            }),
-            _ => return None,
+            kinds::SETTINGS => self
+                .admin_for(&v)
+                .and_then(|()| match v["trash_days"].as_u64() {
+                    Some(d) => self.set_trash_days(d).map(|()| self.space()),
+                    None => Ok(self.space()),
+                }),
+            _ => {
+                let who = self.caller(from, &v);
+                self.extended(&who, kind, &v)?
+            }
         };
         Some(match r {
             Ok(v) => Reply::Ok(v.to_string().into_bytes()),
@@ -1110,29 +1381,53 @@ impl LibraryServer {
         if u.from != from.fingerprint || u.size != offer.size || u.state == "done" {
             return None;
         }
-        u.state = "receiving";
-        u.active = Instant::now();
-        let done = u.done.clone();
         let path = self.incoming(token);
         let _ = std::fs::create_dir_all(path.parent()?);
+        u.state = "receiving";
+        u.active = Instant::now();
+        // (A push again after a cut, the one before perhaps not yet ended: this one
+        // takes over, after the bytes the file holds.)
+        u.pushes += 1;
+        let push = {
+            let mut latest = u.latest.lock_ok();
+            *latest += 1;
+            *latest
+        };
         Some(Box::new(Counting {
             inner: PathSink::new(path),
-            done,
+            done: u.done.clone(),
+            latest: u.latest.clone(),
+            push,
         }))
     }
 
-    /// An upload's file arrived, or failed.
+    /// An upload's file arrived, or failed: cut (bytes stopped coming; a push again goes
+    /// on) or failed for good (the library's own side, a file not the one offered).
     pub fn on_received(&self, offer: &FileInfo, result: io::Result<()>) {
         let Some(token) = offer.id.strip_prefix(UPLOAD_PREFIX) else {
             return;
         };
+        // A push that failed while a newer one goes on, or once the file is in: the
+        // newer one says how the upload went.
+        if let Some(u) = self.uploads.lock_ok().get_mut(token) {
+            u.pushes = u.pushes.saturating_sub(1);
+            if let Err(e) = &result
+                && (u.pushes > 0 || u.state == "done" || is_superseded(e))
+            {
+                return;
+            }
+        }
         let outcome = result
-            .map_err(|e| e.to_string())
-            .and_then(|()| self.upload_arrived(token, &offer.version));
+            .map_err(|e| (is_cut(&e), e.to_string()))
+            .and_then(|()| {
+                self.upload_arrived(token, &offer.version)
+                    .map_err(|e| (false, e))
+            });
         match self.uploads.lock_ok().get_mut(token) {
             Some(u) => match outcome {
                 Ok((id, existing)) => (u.state, u.item, u.existing) = ("done", Some(id), existing),
-                Err(e) => (u.state, u.error) = ("failed", e),
+                Err((true, e)) => (u.state, u.error, u.active) = ("cut", e, Instant::now()),
+                Err((false, e)) => (u.state, u.error) = ("failed", e),
             },
             // Ended meanwhile ([`UPLOAD_IDLE`]): what arrived isn't kept.
             None => self.remove_incoming(token),
@@ -1160,30 +1455,118 @@ impl Handler for LibraryServer {
     }
 }
 
-/// A sink that counts what it writes (an upload's progress).
+/// A sink that counts what it writes (an upload's progress), for one push of the upload:
+/// once a newer push began, it changes nothing more.
 struct Counting {
     inner: PathSink,
     done: Arc<AtomicU64>,
+    /// The upload's newest push ([`Upload::latest`]), and this one's number.
+    latest: Arc<Mutex<u64>>,
+    push: u64,
+}
+
+impl Counting {
+    fn newest(&self) -> io::Result<()> {
+        if *self.latest.lock_ok() == self.push {
+            Ok(())
+        } else {
+            Err(superseded())
+        }
+    }
 }
 
 impl FileSink for Counting {
     fn held(&mut self) -> io::Result<Option<(u64, String)>> {
-        self.inner.held()
+        self.inner.held().map_err(own_side)
     }
     fn restart(&mut self) -> io::Result<()> {
+        let latest = self.latest.lock_ok();
+        if *latest != self.push {
+            return Err(superseded());
+        }
         self.done.store(0, Ordering::Relaxed);
-        self.inner.restart()
+        self.inner.restart().map_err(own_side)
     }
     fn begin(&mut self, info: &FileInfo) -> io::Result<()> {
-        self.inner.begin(info)
+        self.newest()?;
+        self.inner.begin(info).map_err(own_side)
     }
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        // (Held while written: a newer push reads what the file holds after.)
+        let latest = self.latest.lock_ok();
+        if *latest != self.push {
+            return Err(superseded());
+        }
         self.done.fetch_add(data.len() as u64, Ordering::Relaxed);
-        self.inner.write(data)
+        self.inner.write(data).map_err(own_side)
     }
     fn finish(&mut self, info: &FileInfo) -> io::Result<()> {
-        self.inner.finish(info)
+        self.newest()?;
+        self.inner.finish(info).map_err(own_side)
     }
+}
+
+/// A push's error from the library's own side (its disk, the file's check): not a cut.
+#[derive(Debug)]
+struct OwnSide(io::Error);
+
+impl std::fmt::Display for OwnSide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for OwnSide {}
+
+fn own_side(e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), OwnSide(e))
+}
+
+/// A push's error once a newer push of its upload began.
+#[derive(Debug)]
+struct Superseded;
+
+impl std::fmt::Display for Superseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a newer push of this upload took over")
+    }
+}
+
+impl std::error::Error for Superseded {}
+
+fn superseded() -> io::Error {
+    io::Error::other(Superseded)
+}
+
+fn is_superseded(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<Superseded>())
+}
+
+/// Whether a push failed because its bytes stopped coming (a connection lost, a stall):
+/// a push again goes on after those that arrived. Not an error of the library's own side,
+/// a file that isn't the one offered, or a refusal.
+fn is_cut(e: &io::Error) -> bool {
+    !e.get_ref()
+        .is_some_and(|i| i.is::<OwnSide>() || i.is::<Superseded>())
+        && !matches!(
+            e.kind(),
+            io::ErrorKind::InvalidData
+                | io::ErrorKind::InvalidInput
+                | io::ErrorKind::PermissionDenied
+        )
+}
+
+/// A change as the feed sends it: `{"seq", "kind", "id"}` and its detail's fields.
+pub(crate) fn event_json(c: &index::Change) -> Value {
+    let mut v = json!({"seq": c.seq, "kind": c.kind, "id": c.id});
+    if let Some(Value::Object(d)) = &c.detail {
+        for (k, x) in d {
+            if !matches!(k.as_str(), "seq" | "kind" | "id") {
+                v[k] = x.clone();
+            }
+        }
+    }
+    v
 }
 
 /// The background work: the folder looked at again every [`RESCAN_EVERY`], new files
@@ -1223,13 +1606,27 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
             let at = std::fs::metadata(&file)
                 .ok()
                 .map(|m| (m.len(), index::mtime_of(&m)));
+            let font = s.index.lock_ok().get(&id).is_some_and(|e| e.kind == "font");
             drop(s);
             let sha = at.and_then(|_| index::sha256_of_until(&file, HASH_RATE, &stop).ok());
+            // (A font's names read from its file with its hash.)
+            let names = if font && sha.is_some() {
+                crate::filekinds::font_names(&file)
+            } else {
+                None
+            };
             let Some(s) = lib.upgrade() else { return };
             match (at, sha) {
                 (Some(at), Some(sha)) => {
                     let mut ix = s.index.lock_ok();
                     ix.set_sha(&id, at, sha);
+                    if let Some(n) = names
+                        && let Some(e) = ix.items.get_mut(&id)
+                        && e.font.as_ref() != Some(&n)
+                    {
+                        e.font = Some(n);
+                        ix.note("changed", &id);
+                    }
                     s.touched(&ix);
                 }
                 // Gone (the next look at the folder removes it), out of reach or
@@ -1249,9 +1646,11 @@ fn background(lib: std::sync::Weak<LibraryServer>, stop: Arc<AtomicBool>) {
                     .lock_ok()
                     .items()
                     .find(|e| {
-                        facts
-                            .get(&e.id)
-                            .is_none_or(|(sz, mt, _)| (*sz, *mt) != (e.size, e.mtime))
+                        // (Only media is probed.)
+                        matches!(e.kind.as_str(), "video" | "picture" | "sound")
+                            && facts
+                                .get(&e.id)
+                                .is_none_or(|(sz, mt, _)| (*sz, *mt) != (e.size, e.mtime))
                     })
                     .map(|e| (e.id.clone(), e.path.clone(), e.size, e.mtime))
             };
@@ -1339,7 +1738,7 @@ mod tests {
         assert!(dir.join(META_DIR).join(FACTS_FILE).is_file());
     }
 
-    /// Bug review 2026-11-22: the folders and settings only for the site's administrators
+    /// The folders and settings only for the site's administrators
     /// (since 2026-12-09 by a site token for the Node with `control`, not an admin
     /// certificate); a place past the newest answered at once as missed; a move taken in.
     #[test]
@@ -1492,6 +1891,81 @@ mod tests {
         drop(s);
     }
 
+    /// A push cut part way leaves its upload `cut`, its bytes kept: the same file offered
+    /// again by the same machine is that upload, a newer push takes over from one not yet
+    /// ended, and a failure of the library's own side is not a cut.
+    #[test]
+    fn an_upload_cut_part_way_is_taken_up_again() {
+        let base = idn_common::testing::TempDir::new("lib-upload-cut");
+        let s = LibraryServer::open(&base.join("library"), "MyLibrary").unwrap();
+        let peer = |fp: &str| Peer {
+            fingerprint: fp.into(),
+            name: "Presenter".into(),
+            kind: "app".into(),
+        };
+        let offer = |p: &Peer, size: u64| -> String {
+            let v = json!({"name": "Clip.mp4", "folder": "Sunday", "size": size});
+            let Some(Reply::Ok(b)) = s.request(p, kinds::UPLOAD, v.to_string().as_bytes()) else {
+                panic!("an offer refused")
+            };
+            let a: Value = serde_json::from_slice(&b).unwrap();
+            a["token"].as_str().unwrap().to_owned()
+        };
+        let (a, b) = (peer("a"), peer("b"));
+        let token = offer(&a, 1000);
+        let info = FileInfo {
+            id: format!("{UPLOAD_PREFIX}{token}"),
+            name: "Clip.mp4".into(),
+            size: 1000,
+            version: "0".repeat(64),
+        };
+        let state = || s.upload_state(&token).unwrap();
+        let at = || {
+            let v = state();
+            (
+                v["state"].as_str().unwrap_or("").to_owned(),
+                v["done"].as_u64(),
+            )
+        };
+
+        // Cut after 400 bytes.
+        let mut sink = s.on_push(&a, &info).unwrap();
+        sink.begin(&info).unwrap();
+        sink.write(&[7u8; 400]).unwrap();
+        drop(sink);
+        s.on_received(&info, Err(io::Error::from(io::ErrorKind::ConnectionReset)));
+        assert_eq!(at(), ("cut".to_owned(), Some(400)));
+
+        // Another machine's offer, or another size: an upload of its own. The same again:
+        // that upload.
+        assert_ne!(offer(&b, 1000), token);
+        assert_ne!(offer(&a, 999), token);
+        assert_eq!(offer(&a, 1000), token);
+        assert_eq!(state()["state"], "waiting");
+
+        // Two pushes: the newer one goes on after the 400 bytes; the older one writes
+        // nothing more, and its end says nothing.
+        let mut old = s.on_push(&a, &info).unwrap();
+        let mut new = s.on_push(&a, &info).unwrap();
+        assert_eq!(new.held().unwrap(), Some((400, "0".repeat(64))));
+        assert!(old.write(b"late").is_err());
+        new.write(&[7u8; 100]).unwrap();
+        drop(old);
+        s.on_received(&info, Err(io::Error::from(io::ErrorKind::TimedOut)));
+        assert_eq!(at(), ("receiving".to_owned(), Some(500)));
+
+        // The library's own side failing (no room): failed, not cut.
+        let full = || own_side(io::Error::from(io::ErrorKind::StorageFull));
+        assert!(!is_cut(&full()));
+        assert!(is_cut(&io::Error::other("a QUIC stream reset")));
+        s.on_received(&info, Err(full()));
+        assert_eq!(state()["state"], "failed");
+        // A file that isn't the one offered isn't a cut either.
+        assert!(!is_cut(&io::Error::from(io::ErrorKind::InvalidData)));
+        drop(new);
+        drop(s);
+    }
+
     /// Folders an upload or import may name: inside the library only, on every system.
     #[test]
     fn folders_stay_inside() {
@@ -1500,7 +1974,7 @@ mod tests {
             Some("Sunday/Easter")
         );
         assert_eq!(safe_folder("").as_deref(), Some(""));
-        // Each refused outright (bug run 2026-12: the check let any answer without `:` or
+        // Each refused outright (the check let any answer without `:` or
         // a leading `/` pass).
         for bad in [
             "C:/Users/Public",
@@ -1580,7 +2054,7 @@ mod tests {
     }
 
     /// IDN Data's facts read once and kept while their file stays the same, read again once
-    /// it is replaced (bug run 2026-12: read and parsed for every item asked for).
+    /// it is replaced (read and parsed for every item asked for).
     #[test]
     fn data_facts_read_again_only_when_changed() {
         let base = idn_common::testing::TempDir::new("lib-meta");
@@ -1607,7 +2081,7 @@ mod tests {
     }
 
     /// The prober's facts of an item gone for good are dropped; those of items here or in
-    /// the trash kept (bug run 2026-12: they were kept for ever).
+    /// the trash kept (they were kept for ever).
     #[test]
     fn facts_of_items_gone_are_dropped() {
         let base = idn_common::testing::TempDir::new("lib-stale-facts");

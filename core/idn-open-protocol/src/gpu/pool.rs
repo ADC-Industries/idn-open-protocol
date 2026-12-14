@@ -194,7 +194,7 @@ const SIZE_KEPT_CALLS: u64 = 8;
 /// of the size asked for that is free, else a new one; `keep` of each size kept for reuse,
 /// any more (a receiver holding many) made and let go. A size not asked for in 8 calls
 /// lets its buffers go (a new picture size); sizes asked for in turn (one shrink for
-/// receivers of two sizes) keep theirs (bug run 2026-12).
+/// receivers of two sizes) keep theirs.
 pub struct Buffers {
     label: &'static str,
     usage: wgpu::BufferUsages,
@@ -289,7 +289,7 @@ impl Staging {
         let mut k = free(&self.list);
         if k.is_none() && self.list.len() >= 3 {
             // All three in flight: the oldest's mapping waited for, then those too small
-            // let go (three too small in flight failed a larger upload; bug run 2026-12).
+            // let go (three too small in flight failed a larger upload).
             d.poll(wgpu::PollType::Wait {
                 submission_index: None,
                 timeout: Some(WAIT),

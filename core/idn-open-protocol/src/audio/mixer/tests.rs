@@ -104,7 +104,7 @@ fn play_steadily(
     jitter_100us: u64,
     dev_block: usize,
 ) -> (u64, f64, f64, f64) {
-    // (A lane playing in real time: one such test at a time; bug run 2026-12.)
+    // (A lane playing in real time: one such test at a time.)
     let _turn = REAL_TIME.lock_ok();
     let (shared, mut inner, cfg, stats) = rig(target_ms);
     let start = Instant::now();

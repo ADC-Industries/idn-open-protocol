@@ -316,7 +316,7 @@ pub fn rename_rx(protocol: u16, id: u16, channel: u16, name: &str) -> Result<Vec
 }
 
 /// The protocol a rename goes in: 0x2729 for the older family; a modern device's own,
-/// but 0x2809 for 0x280C (§6's table lists 0x2729, 0x2809 and 0x280F only; a bug run
+/// but 0x2809 for 0x280C (§6's table lists 0x2729, 0x2809 and 0x280F only
 /// found it).
 fn rename_protocol(protocol: u16) -> u16 {
     match protocol {
@@ -327,7 +327,7 @@ fn rename_protocol(protocol: u16) -> u16 {
 }
 
 /// A subscription change's reply (§6.1.5): the request's message ID, and
-/// [`write_accepted`] (its opcode, a protocol listed for it, result 0x0001 only; a bug run:
+/// [`write_accepted`] (its opcode, a protocol listed for it, result 0x0001 only;
 /// 0x8112 and any protocol were taken).
 pub fn write_ok(d: &[u8], id: u16, opcode: u16) -> Result<(), String> {
     let h = inv::header(d).ok_or("not a whole reply")?;
@@ -365,7 +365,7 @@ pub fn reply_ok(d: &[u8], id: u16, opcode: u16) -> Result<(), String> {
 /// Sends the request `req` (its ID at bytes 4-5, its opcode at 6-7) to `to` and waits up
 /// to `wait` for the reply: from that address, with that ID and opcode (§0.2); `tries`
 /// times. Another request's or device's reply is passed over; a receive error (Windows: a
-/// stopped device's "connection reset", a bug run) is no answer. One exchange for the
+/// stopped device's "connection reset") is no answer. One exchange for the
 /// device list's reads and the Node's changes.
 pub fn exchange(
     socket: &std::net::UdpSocket,
@@ -387,7 +387,7 @@ pub fn exchange(
             match socket.recv_from(&mut buf) {
                 Ok((n, from)) => {
                     // Only what came (a short datagram after a longer one isn't the
-                    // reply; a bug run).
+                    // reply).
                     let d = &buf[..n];
                     if from.ip() == to.ip()
                         && d.get(4..6) == Some(id)
@@ -397,7 +397,7 @@ pub fn exchange(
                     }
                 }
                 // A timeout, a Windows "connection reset" or any other receive error: no
-                // answer this try (the pool sweep stops at the first; a bug run).
+                // answer this try (the pool sweep stops at the first).
                 Err(_) => break,
             }
         }
@@ -624,7 +624,7 @@ mod tests {
         assert!(write_accepted(&reply(0x27FF, op::REMOVE, 1), op::ADD).is_err());
     }
 
-    /// The exchange (a bug run): another request's reply, a short datagram and a reply
+    /// The exchange: another request's reply, a short datagram and a reply
     /// from another address are passed over; the reply on a second try is taken; one try
     /// with no reply is "no answer".
     #[test]
@@ -659,7 +659,7 @@ mod tests {
         let device = d.join().unwrap();
         // From another address (127.0.0.2 isn't the device's): passed over. Then a short
         // datagram from the device: the other address's ID and opcode are still in the
-        // buffer behind it, and must not make it the reply (bug run 2026-12).
+        // buffer behind it, and must not make it the reply.
         if let Ok(other) = UdpSocket::bind("127.0.0.2:0") {
             let back = ours.local_addr().unwrap();
             other

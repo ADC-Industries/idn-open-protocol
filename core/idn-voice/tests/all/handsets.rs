@@ -644,7 +644,7 @@ async fn the_sites_program_puts_a_driver_on_a_live_handset_and_takes_them_off() 
     )
     .await;
     assert_eq!(st, 200, "{r}");
-    // Every channel the assignment put it in, the Open one too (bug run).
+    // Every channel the assignment put it in, the Open one too.
     let mut left = Vec::new();
     for _ in 0..3 {
         let l = h.wait("left").await;
@@ -661,7 +661,7 @@ async fn the_sites_program_puts_a_driver_on_a_live_handset_and_takes_them_off() 
 
 /// A driver assigned again without a channel keeps only what their roles allow there: in
 /// an Auth channel that lets them listen only, their talk ends and none starts; assigned
-/// it again, they talk there again (bug run 2026-12).
+/// it again, they talk there again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_channel_taken_from_an_assignment_keeps_only_what_the_roles_allow() {
     let (addr, v, _told) = server().await;
@@ -837,7 +837,7 @@ async fn a_dropped_handset_resumes_with_its_token_and_hears_what_came_meanwhile(
     h2.wait("bye").await;
 }
 
-/// Bug run: a driver's name was who they were, so a driver named as a site user got that
+/// A driver's name was who they were, so a driver named as a site user got that
 /// user's Auth channels, direct messages and calls. Now a handset is its key
 /// (`driver:ID`), whatever its name; two drivers of one name are two people.
 #[tokio::test(flavor = "multi_thread")]

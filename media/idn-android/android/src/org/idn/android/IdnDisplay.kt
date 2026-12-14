@@ -77,10 +77,12 @@ data class IdnConfig(
  * list as docs/ANDROID.md's table and the native library's `events::EVENTS`):
  * - `show`: what to show over the picture (`feed`: nothing; `last`; `logo` with its
  *   `logo` path or none for the app's own; `black`; `slideshow` with its folder, each
- *   picture `slide_s`; `test_pattern`), and `reason`;
+ *   picture `slide_s`; `test_pattern`), `rotation` (the screen's turn, clockwise: turn
+ *   the logo, slides and test pattern by it), and `reason`;
  * - `identify`: the screen's number and name (`lines`) to show large, for `seconds`;
  * - `place`: where the picture goes (`picture`, `clip`, `rotation`): lay the
- *   SurfaceView out at `picture`, clipped to `clip` (wall tiles, overscan);
+ *   SurfaceView out at `picture`, clipped to `clip` (wall tiles, overscan); the decoder
+ *   turns the picture itself (`rotation`), so the view is never turned;
  * - `thumbnail_wanted`: answer with [thumbnail];
  * - `status`: the screen's state (`idle`, `connecting`, `playing`, `lost`, `fallback`),
  *   what it shows, and its figures;

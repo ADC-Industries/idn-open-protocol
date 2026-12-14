@@ -107,8 +107,8 @@ impl Aes67Receiver {
                         // One source at a time (another on the same group and port was
                         // mixed in by its numbers); a new one is taken once the one held
                         // has been quiet a second (the sender restarted), from scratch —
-                        // as are numbers far behind 20 times in a row (deep bug run
-                        // 2026-11-09: a restarted sender's packets all dropped as late).
+                        // as are numbers far behind 20 times in a row (
+                        // a restarted sender's packets all dropped as late).
                         macro_rules! start_over {
                             () => {
                                 waiting.clear();

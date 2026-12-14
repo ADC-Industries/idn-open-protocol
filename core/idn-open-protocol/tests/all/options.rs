@@ -70,7 +70,7 @@ fn options_reach_devices() {
         "a bad value is refused"
     );
     // (Changed only at the authority: remote administration over the trust connection
-    // was removed, code review 2026-12.)
+    // was removed.)
 
     // The plain device has version 3 with the device name filled in by the authority.
     let got = plain
@@ -174,7 +174,7 @@ fn apply_site_fills_what_the_site_sets_and_local_values_win() {
     assert!(!mc.signatures);
     // The application's own values: one the site doesn't set is left as it was; one it
     // sets is the site's until the application sets its own after (the test set 92 and
-    // read it straight back, nothing between; bug run 2026-12).
+    // read it straight back, nothing between).
     let mut mine = OutputConfig::new("Program");
     (mine.quality, mine.quality_floor) = (92, 37);
     mine.apply_site(&s.for_output("d1", "Program"));

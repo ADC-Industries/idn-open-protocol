@@ -74,7 +74,7 @@ pub fn checks(ff: &Ffmpeg, fact: &mut Option<GpuFact>) -> Vec<Check> {
 }
 
 /// Where compressed video is decoded, as the decoders open (`Ffmpeg::open_ff`): with the
-/// GPU's decoder `hw` and the machine's `choice` (bug run 2026-12: said software first,
+/// GPU's decoder `hw` and the machine's `choice` (said software first,
 /// the GPU only when software fell behind, the opposite of what they do).
 fn decoding_words(hw: Option<&str>, choice: crate::DecoderChoice) -> String {
     use crate::DecoderChoice;

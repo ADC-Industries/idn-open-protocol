@@ -290,7 +290,7 @@ impl Broker {
 
     /// Retained messages matching `filter`, read no further than the one that takes them
     /// past `max` ([`Msg::cost`]): a subscriber's limit is checked on what is read, not
-    /// after the whole retained store was in memory (bug run 2026-12).
+    /// after the whole retained store was in memory.
     pub(super) fn retained(&self, filter: &str, max: usize) -> Vec<Msg> {
         let mut out = Vec::new();
         let mut cost = 0usize;

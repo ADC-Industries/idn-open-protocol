@@ -16,7 +16,7 @@ impl Service {
                 }
                 let old = g.saved.get(&name).cloned();
                 // (An entry made only for a change: the same value again added an empty
-                // one for a screen that had none; bug run 2026-12.)
+                // one for a screen that had none.)
                 if old.as_ref().map_or("", |o| o.feed.as_str()) != source {
                     let e = g.saved.entry(name.clone()).or_default();
                     e.feed = source.clone();
@@ -30,7 +30,7 @@ impl Service {
                     // A new feed: a screen waiting to be started again starts at once.
                     g.came_up(&name);
                     // An ended process's status was the old feed's: the new feed's first
-                    // picture is `playing`, not `recovered` (bug run 2026-12).
+                    // picture is `playing`, not `recovered`.
                     g.last.remove(&name);
                     g.list_soon();
                     self.bump(&mut g);
@@ -54,7 +54,7 @@ impl Service {
             } => {
                 let name = self.resolve(&g, &screen)?;
                 // Its files checked only when the fallback is given: a saved logo gone
-                // since doesn't block a rotation (bug run 2026-12).
+                // since doesn't block a rotation.
                 let new_fallback = fallback.is_some();
                 let mut s = g
                     .saved
@@ -218,7 +218,7 @@ impl Service {
                 // Its process ended; started again at the next look (its feed and
                 // settings sent to the new one).
                 // (Its last status kept, as for a process that ended: a feed lost before is
-                // `recovered` once the new process plays it; bug run 2026-12.)
+                // `recovered` once the new process plays it.)
                 let was = match g.running.remove(&name) {
                     Some(r) => {
                         if let Some(st) = r.status {
@@ -239,7 +239,7 @@ impl Service {
                 }
                 let body =
                     serde_json::to_vec_pretty(&ServiceFile { lan_off: !on }).unwrap_or_default();
-                // Not saved: not changed, and said (bug run 2026-12: answered OK, and back
+                // Not saved: not changed, and said (answered OK, and back
                 // as it was after a restart).
                 if let Err(e) = idn_common::fsutil::write(self.dir.join(SERVICE_FILE), body) {
                     let e = format!("{}: {e}", self.dir.join(SERVICE_FILE).display());

@@ -376,7 +376,7 @@ impl Hub {
                     self.join_granted(&mut st, sid, &who.granted);
                     // Talk in each channel it is in as the assignment allows now: one no
                     // longer assigned may be listen-only for its roles (its talk there
-                    // ends), one assigned it was already in gets talk (bug run 2026-12).
+                    // ends), one assigned it was already in gets talk.
                     // (A password channel still in, not assigned, was entered with it.)
                     let mine: Vec<u32> = st.sessions[&sid].channels.keys().copied().collect();
                     for c in mine {

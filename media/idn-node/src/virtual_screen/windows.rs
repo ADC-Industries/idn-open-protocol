@@ -71,7 +71,7 @@ pub fn with_mode(xml: &str, (w, h, hz): (u32, u32, u32)) -> Option<String> {
     let mut x = xml.to_owned();
     if modes_of(&x).first() != Some(&(w, h, hz)) {
         // Listed further down: taken out there, so it is listed once, first (it was added
-        // again at every such add; bug run 2026-12).
+        // again at every such add).
         for (a, b, m) in resolutions(&x).into_iter().rev() {
             if m == (w, h, hz) {
                 let start = x[..a].trim_end().len();
@@ -121,7 +121,7 @@ fn settings_file() -> PathBuf {
 /// count 0 until one is added).
 pub fn ensure_settings() -> io::Result<()> {
     // The Node (SYSTEM) writes here, a folder at the drive's root that any user may make
-    // first: not through a link or junction a user put there (deep bug run 2026-11-09).
+    // first: not through a link or junction a user put there.
     for p in [settings_dir(), settings_file()] {
         if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(io::Error::other(format!(
@@ -132,12 +132,12 @@ pub fn ensure_settings() -> io::Result<()> {
     }
     // The folder taken over (owner SYSTEM, full control SYSTEM and administrators, read
     // for users and the driver): one a user made first stayed theirs, and they could swap
-    // what SYSTEM reads and writes there between its check and its write (a bug run).
+    // what SYSTEM reads and writes there between its check and its write.
     #[cfg(windows)]
     {
         std::fs::create_dir_all(settings_dir())?;
         idn_common::fsutil::lock_down_dir(&settings_dir())?;
-        // (Windows' own icacls by full path, at most ten seconds: code review.)
+        // (Windows' own icacls by full path, at most ten seconds.)
         use idn_common::cmd::RunWithin;
         let _ = std::process::Command::new(crate::service::system_tool("icacls.exe"))
             .arg(settings_dir())
@@ -326,7 +326,7 @@ mod tests {
         // Already first: unchanged.
         assert_eq!(with_mode(&x, (3840, 2160, 120)).unwrap(), x);
         assert_eq!(count_of(&x), Some(3));
-        // Listed but not first: moved to the top, not listed twice (bug run 2026-12).
+        // Listed but not first: moved to the top, not listed twice.
         let y = with_mode(&x, (1920, 1080, 60)).unwrap();
         let y = with_mode(&y, (3840, 2160, 120)).unwrap();
         assert_eq!(modes_of(&y), vec![(3840, 2160, 120), (1920, 1080, 60), (800, 600, 30)]);

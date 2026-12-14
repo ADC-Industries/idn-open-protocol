@@ -299,6 +299,21 @@ impl State {
                     Err(e) => Response::json_err("400 Bad Request", &e),
                 }
             }
+            // Backup to the cloud (§SM.8.2): the settings, a copy now, a Google Drive
+            // sign-in (its consent page, then the address pasted back).
+            "cloud_backup" | "cloud_backup_now" | "cloud_drive_start" | "cloud_drive_finish" => {
+                let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+                let r = match cmd {
+                    "cloud_backup" => self.cloud_backup(&v).map(|()| serde_json::json!({"ok": true})),
+                    "cloud_backup_now" => self.cloud_backup_now().map(|()| serde_json::json!({"ok": true})),
+                    "cloud_drive_start" => self.cloud_drive_start(&v),
+                    _ => self.cloud_drive_finish(&v).map(|()| serde_json::json!({"ok": true})),
+                };
+                match r {
+                    Ok(v) => Response::json(v.to_string()),
+                    Err(e) => Response::json_err("400 Bad Request", &e),
+                }
+            }
             "backup_now" => match self.backup_now() {
                 Ok(name) => {
                     Response::json(serde_json::json!({"ok": true, "file": name}).to_string())
@@ -390,8 +405,7 @@ impl State {
                     .map_err(|_| io::Error::other("no request"))?;
                 // Named as it is approved (a client's Site page): the name sent to the machine
                 // once it is in.
-                // (Cleaned as the certificate's: the Node gets the same name; bug run
-                // 2026-11-24.)
+                // (Cleaned as the certificate's: the Node gets the same name.)
                 let named = field(b, "name")
                     .map(|n| idn_authority::Authority::clean_name(&n))
                     .filter(|n| !n.is_empty());
@@ -475,6 +489,16 @@ impl State {
             "clear" => a.clear_denied(&s("fingerprint")),
             "node" => {
                 let fp = s("fingerprint");
+                // A key that is no setting of this command is refused (it was dropped,
+                // and the answer said done).
+                if let Ok(serde_json::Value::Object(o)) = serde_json::from_slice(b)
+                    && let Some(k) = o.keys().find(|k| !node_key(k))
+                {
+                    return Err(format!(
+                        "{k}: not a machine setting here ({})",
+                        NODE_KEYS.join(", ")
+                    ));
+                }
                 let mut attrs: Vec<(String, String)> = Vec::new();
                 for k in ["name", "interface"] {
                     if let Some(v) = field(b, k) {
@@ -516,8 +540,16 @@ impl State {
                         attrs.push((k.into(), v));
                     }
                 }
+                // The machine's own sample rate (idn-node.md §N.40); empty: the site's.
+                if let Some(v) = field(b, "audio_rate") {
+                    let v = v.trim().to_owned();
+                    if !v.is_empty() && idn_open_protocol::node::rate::parse(&v).is_none() {
+                        return Err("audio_rate: 44100, 48000 or 96000 (empty: the site's)".into());
+                    }
+                    attrs.push(("audio_rate".into(), v));
+                }
                 // The panels' simple-mode PIN (idn-node.md §N.20): set, wiped, the site's.
-                // "none" is no PIN, as apply, copy and templates take it (a bug run); empty
+                // "none" is no PIN, as apply, copy and templates take it; empty
                 // is unchanged.
                 let pin = field(b, "pin")
                     .map(|p| p.trim().to_owned())
@@ -542,7 +574,7 @@ impl State {
                 if field_bool(b, "lan_off") == Some(true) {
                     attrs.push(("lan_password".into(), String::new()));
                 } else if let Some(p) = field(b, "lan_password").filter(|p| !p.is_empty()) {
-                    // The one minimum for a new password (consistency round 2026-12-02).
+                    // The one minimum for a new password.
                     web::PasswordGate::check_password_rules(&p)?;
                     attrs.push((
                         "lan_password".into(),
@@ -708,5 +740,47 @@ impl State {
             crate::files::changed(&self.dir);
         }
         r.map_err(|e| e.to_string())
+    }
+}
+
+/// The keys of the `node` command (`SiteCommand::Node`) besides `video_<key>`.
+const NODE_KEYS: &[&str] = &[
+    "fingerprint",
+    "name",
+    "interface",
+    "require",
+    "site_lock",
+    "clock",
+    "clock_protocol",
+    "clock_domain",
+    "clock_priority",
+    "audio_rate",
+    "pin",
+    "pin_off",
+    "pin_site_only",
+    "lan_password",
+    "lan_off",
+];
+
+/// Whether `k` is a key of the `node` command.
+fn node_key(k: &str) -> bool {
+    NODE_KEYS.contains(&k)
+        || k.strip_prefix("video_")
+            .is_some_and(|v| idn_open_protocol::node::video::KEYS.contains(&v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::node_key;
+
+    /// The `node` command's keys: its settings and `video_<key>`; anything else not.
+    #[test]
+    fn node_keys_are_its_settings() {
+        for k in ["fingerprint", "name", "audio_rate", "pin_site_only", "video_threads"] {
+            assert!(node_key(k), "{k}");
+        }
+        for k in ["nonsense_key", "video_", "video_nonsense", "audio.rate"] {
+            assert!(!node_key(k), "{k}");
+        }
     }
 }

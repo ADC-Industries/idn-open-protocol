@@ -41,7 +41,7 @@ pub struct LaneConfig {
     /// Adapting: a delay held on top of the level the path needs, ms (a switcher's
     /// program-sound delay on its routed sound). Held at a set latency of its buffer
     /// plus the delay instead, the delay added only the difference to what the lane had
-    /// adapted to: 80 ms asked gave 51–60 (lab round 2026-12).
+    /// adapted to: 80 ms asked gave 51–60 (a lab round).
     pub extra_ms: u32,
     /// Adapting: how many seconds of the last 30 must have had a block later than the
     /// latency covers before it grows. Default 2: one late second alone (a sender's
@@ -140,7 +140,7 @@ pub struct LaneStats {
     /// minutes) or `measure` (site time came or went); empty if it never has.
     pub through_ended: &'static str,
     /// No block has come from the source for over 2 s ([`Lane::stats`]): what the lane
-    /// last said of its lock is no longer news (lab round 2026-12: a stopped source's
+    /// last said of its lock is no longer news (a lab round: a stopped source's
     /// lane still read `locked`).
     pub source_stopped: bool,
     /// By time: steps of more than 5 ms put right at once (a cut, or silence put in).
@@ -901,7 +901,7 @@ impl Lane {
         paced: bool,
     ) {
         // (The mapping alone: the whole status, strings and all, was copied for every
-        // block; bug run 2026-12.)
+        // block.)
         let mapping = crate::node::clock::usable_mapping();
         let mut inner = self.inner.lock_ok();
         let at = site_ns.zip(mapping);
@@ -946,7 +946,7 @@ impl Lane {
     }
 
     /// [`stats`](Self::stats)' `target_ms` alone, nothing copied: a router's callback asks
-    /// it of every lane each block (bug run 2026-12).
+    /// it of every lane each block.
     pub fn target_ms(&self) -> u32 {
         self.stats.lock_ok().target_ms
     }
@@ -1265,7 +1265,7 @@ impl Mixer {
     /// moment this block was due ([`crate::ptp::mono_ns`]), not the moment the call came.
     /// The lanes by site time measure their lateness against it: measured against the
     /// call, every late start of the consumer's thread read as the sound's lateness
-    /// moving (lab round 2026-12: two desks on one machine and one site clock never
+    /// moving (a lab round: two desks on one machine and one site clock never
     /// stayed locked; a millisecond of scheduling read as a millisecond of drift).
     pub fn fill_planar_at(&self, out: &mut [Vec<f32>], due: i64) {
         self.fill_mix(Mix::Planar(out), Some(due));

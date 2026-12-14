@@ -75,7 +75,7 @@ fn or_end<T>(r: Result<T, String>, stop: &AtomicBool) -> T {
 type Heard = (Vec<f32>, u32, Option<(Vec<f32>, u32)>);
 
 /// `mono` at `rate` added to `h`. Samples still held at another rate are set aside whole
-/// (taken on, they were resampled at the new rate once; bug run 2026-12); of two changes
+/// (taken on, they were resampled at the new rate once); of two changes
 /// before a take, the older one's are dropped.
 fn gather(h: &mut Heard, mono: Vec<f32>, rate: u32) {
     if h.1 != rate && !h.0.is_empty() {

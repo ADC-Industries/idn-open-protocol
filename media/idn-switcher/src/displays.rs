@@ -318,7 +318,7 @@ fn tend(inner: &Inner) {
                 );
             }
             // Showing the output once its feed is set: ours (cleared when dropped) even
-            // when its sound setting then fails (bug run 2026-12).
+            // when its sound setting then fails.
             let showing = done.is_ok();
             let audio = s.service_audio();
             if done.is_ok()

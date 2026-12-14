@@ -69,7 +69,7 @@ impl Decoder {
     }
 
     /// [`decode`](Self::decode) on the audio thread: a frame it can't decode is `None`,
-    /// no error text made there (bug run 2026-12).
+    /// no error text made there.
     pub(crate) fn decode_quiet(&mut self, frame: Option<&[u8]>, samples: usize) -> Option<&[f32]> {
         self.dec.decode_quiet(frame, false, samples)
     }

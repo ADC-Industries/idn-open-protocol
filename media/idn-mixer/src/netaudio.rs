@@ -87,7 +87,7 @@ pub struct NetAudio {
     late_writes: u64,
     extra: usize,
     /// When the lead last grew or came back down: after [`EXTRA_DECAY`] without a late
-    /// block it comes down a step (a bug run: one slow block kept it up for good).
+    /// block it comes down a step (one slow block kept it up for good).
     extra_since: Instant,
     state: &'static str,
     /// The rings' descriptor last refused for its rate, and the desk's rate then.
@@ -182,7 +182,7 @@ impl NetAudio {
             found.set_claim(self.claim);
             self.rings = Some(found);
             // Placed afresh with them: the old writing place would have silenced half a
-            // ring behind the clock, on this thread, in one block (a bug run).
+            // ring behind the clock, on this thread, in one block.
             self.place = Place::new(self.block, margin(), self.place.lead, self.place.packet);
         }
         let rings = self.rings.as_ref()?;
@@ -191,7 +191,7 @@ impl NetAudio {
             return None;
         };
         // The lead for the largest packet asked for so far: a new one moves the writing
-        // only (a bug run: the place started again, the reading too, a click).
+        // only (the place started again, the reading too, a click).
         let packet = rings.packet().max(PACKET);
         let lead = packet + late() + self.extra;
         if lead != self.place.lead {
@@ -284,7 +284,7 @@ impl NetAudio {
     }
 
     /// Its counters as they are, copied (no allocation: taken on the clock thread, the
-    /// JSON made when the state is asked for; a bug run).
+    /// JSON made when the state is asked for).
     pub fn snapshot(&self) -> NetSnapshot {
         let (rx, tx) = self.rings.as_ref().map_or((0, 0), Rings::channels);
         NetSnapshot {
@@ -432,7 +432,7 @@ mod tests {
             (t2.read_at, t2.write_at, t2.resynced),
             (t.read_at + block, t.write_at + block, false)
         );
-        // The reading runs on; the writing moves by the lead's growth (a bug run: it
+        // The reading runs on; the writing moves by the lead's growth (it
         // started both again).
         let lead_was = net.place.lead;
         dev.set_packet(256);

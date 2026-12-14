@@ -300,7 +300,7 @@ impl Enrollment {
                     // Another site's CA (the Node switched sites): live sessions with
                     // the old site's peers end, as when it leaves one (§E.10.6). Kept,
                     // no revocation list could close them any more: the new site's says
-                    // nothing of the old one's machines (bug run 2026-12). The sessions
+                    // nothing of the old one's machines. The sessions
                     // held until the new credentials are in: a session tracked meanwhile
                     // is checked against them, not listed under the old site's.
                     let mut sessions = self.sessions.lock_ok();

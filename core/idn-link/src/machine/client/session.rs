@@ -103,7 +103,7 @@ impl LinkClient {
                     self.0.status.lock_ok().quic_via = None;
                     // A session that ended at once (the Site Manager couldn't store what
                     // was sent, a store error here) waits before the next, growing: it
-                    // was connected again at once, over and over (deep bug run 2026-11-09).
+                    // was connected again at once, over and over.
                     if lasted < Duration::from_secs(10) {
                         self.set_error(why);
                         // (Not cut short by new items: each would start it again; a site
@@ -270,7 +270,7 @@ impl LinkClient {
             // The next batch, within the byte budget (at least one item, however large),
             // read off the runtime's threads: a slow disk held up the pings and the
             // serving, and 64 whole items of up to 16 MiB each were read to keep 4 MiB of
-            // them (code review 2026-12).
+            // them.
             let me = self.clone();
             let peeked = tokio::task::spawn_blocking(move || {
                 me.0.outbox.peek_within(0, BATCH, BATCH_BYTES)

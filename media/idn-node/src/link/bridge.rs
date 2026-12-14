@@ -86,7 +86,7 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
         .clone()
         .unwrap_or_else(|| default_loopback(state).into());
     let l = rt.block_on(tokio::net::TcpListener::bind(&loopback))?;
-    // Everything that can fail before anything runs (a bug run: the loopback endpoint was
+    // Everything that can fail before anything runs (the loopback endpoint was
     // up and acknowledging messages nobody took on when the plant's then failed).
     let plant = match &cfg.listen {
         Some(addr) => {
@@ -105,7 +105,7 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
     rt.spawn(until_stopped(node.clone(), async move {
         // One failed accept (a client reset before it was taken, too many open
         // files) isn't the end of the broker: it stopped for good, the panel still
-        // saying it listened (deep bug run 2026-11-09).
+        // saying it listened.
         loop {
             let (s, from) = match l.accept().await {
                 Ok(x) => x,
@@ -128,7 +128,7 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
         rt.spawn(until_stopped(node.clone(), async move {
             // One failed accept (a client reset before it was taken, too many open
             // files) isn't the end of the broker: it stopped for good, the panel still
-            // saying it listened (deep bug run 2026-11-09).
+            // saying it listened.
             loop {
                 let (s, from) = match l.accept().await {
                     Ok(x) => x,
@@ -171,7 +171,7 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
                 let n = up.clone();
                 let payload = bridge_encode(&m);
                 // The device's PUBACK once the outbox (on disk) has it; one it can't take
-                // is an error to the device and said in the log (deep bug run 2026-11-09).
+                // is an error to the device and said in the log.
                 let topic = m.topic.clone();
                 let r = tokio::task::spawn_blocking(move || n.send(idn_link::mqtt::KIND, payload))
                     .await;
@@ -252,7 +252,7 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
 /// A loopback port to suggest for the endpoint when its address `taken` couldn't be had:
 /// the Node's own (`ports::NODE_MQTT_LOOPBACK`) unless that is the one taken, else one the
 /// system finds free now (the message said to take 1885 when 1885 was the port taken:
-/// lab round 2026-12). `None` when neither can be bound (the message then says how to set one).
+/// a lab round). `None` when neither can be bound (the message then says how to set one).
 pub fn other_loopback(taken: &str) -> Option<u16> {
     let taken = taken.parse::<std::net::SocketAddr>().ok().map(|a| a.port());
     // (Bound and let go at once: free now, not held for the Node.)

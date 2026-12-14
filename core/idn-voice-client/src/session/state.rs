@@ -288,7 +288,6 @@ impl Shared {
         let st = self.state.lock_ok();
         // QUIC turned off by the site: tried again once offered. A QUIC-only client has
         // no WebSocket to hear that on, so it keeps trying QUIC at its back-off
-        // (bug run 2026-12).
         if !st.link.quic && self.cfg.transport != TransportChoice::Quic {
             return None;
         }
@@ -303,7 +302,7 @@ impl Shared {
     }
 
     /// As `quic_target().is_some()`, nothing copied: the session's loop asks it for every
-    /// message it handles (bug run 2026-12).
+    /// message it handles.
     pub(super) fn has_quic_target(&self) -> bool {
         if self.cfg.transport == TransportChoice::WebSocket {
             return false;

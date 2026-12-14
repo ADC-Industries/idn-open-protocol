@@ -300,7 +300,7 @@ impl SourceWatcher {
 pub fn query_sources(server: SocketAddr, timeout: Duration) -> io::Result<Vec<Source>> {
     let mut w = SourceWatcher::connect(server)?;
     // One deadline for the whole answer: a server that keeps sending other messages, or
-    // a byte at a time, can't hold the query past it (bug run 2026-12).
+    // a byte at a time, can't hold the query past it.
     let end = Instant::now() + timeout;
     loop {
         let left = end.saturating_duration_since(Instant::now());
@@ -383,7 +383,7 @@ impl Session {
             r,
             listener_id: None,
         };
-        // The whole reply within `timeout`, not each read of it (bug run 2026-12).
+        // The whole reply within `timeout`, not each read of it.
         let Some(reply) = s.r.read_first(timeout, MAX_MESSAGE)? else {
             return Err(io::ErrorKind::UnexpectedEof.into());
         };

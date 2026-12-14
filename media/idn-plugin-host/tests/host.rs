@@ -450,7 +450,7 @@ fn real_plugin_windows() {
 /// a running Node's endpoint (the plugin host inherits it): found, their "Number", a send
 /// passing its track, state, and a send's sound routed into a return through the Node.
 // (Ignored as the other tests that need a setting: it passed in every run having checked
-// nothing; bug run 2026-12.)
+// nothing.)
 #[test]
 #[ignore = "needs IDN_AUDIO_PLUGINS and IDN_NODE"]
 fn idn_audio_plugins_plugins() {

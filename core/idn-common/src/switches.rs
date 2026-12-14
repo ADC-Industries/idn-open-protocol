@@ -595,6 +595,11 @@ pub const ALL: &[Switch] = &[
         "Site Manager: the host:port forwarded to its QUIC port, offered to machines on the WebSocket (idn-link.md §L.4.4)",
     ),
     s(
+        "IDN_RCLONE",
+        Value,
+        "backup: the rclone program to run (default: beside IDN's programs)",
+    ),
+    s(
         "IDN_REAL_PLUGINS",
         Test,
         "plugin host test: a folder of real plugins",

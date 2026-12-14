@@ -17,7 +17,7 @@ impl Desk {
     }
 
     /// [`Desk::process`] with the last block's plugin results waited for already, with
-    /// the desk let go ([`Desk::plugin_ask`], code review): the same sound, sample for
+    /// the desk let go ([`Desk::plugin_ask`]): the same sound, sample for
     /// sample. Results from another host or for another block (the plugins changed
     /// meanwhile) aren't used: the block asks the host itself, as [`Desk::process`].
     pub fn process_fetched(
@@ -83,7 +83,7 @@ impl Desk {
             b.fill(0.0);
         }
         // Soloed and heard this block (set in `channel_mix`): a soloed channel at rest or
-        // parked put silence on the headphones for good (deep bug run 2026-11-09).
+        // parked put silence on the headphones for good.
         self.solo_heard = false;
         let ramp = self.ramp.max(1) as f32;
         // (The short ramp, for the levels a change moved during a recall's fade.)
@@ -95,7 +95,7 @@ impl Desk {
         self.seq += 1;
         let plugins = self.plugins.clone().filter(|_| !self.chains.is_empty());
         // (Waited for already with the desk let go, when they are this host's for that
-        // block: code review.)
+        // block.)
         let results = match (&plugins, self.sent) {
             (Some(p), true) => match fetched {
                 Some(f) if f.host == host_key(p) && f.seq == seq - 1 => f.results,
@@ -207,8 +207,7 @@ impl Desk {
         // The inserts-first channels' processing, on what came back (their input, sent to
         // the chain, stays in `at` for the next block's dry path). By the insert point the
         // last block went in with: the block after a switch to before was processed already
-        // (it ran twice), and the one after a switch back wasn't (it went out without any;
-        // bug run 2026-12).
+        // (it ran twice), and the one after a switch back wasn't (it went out without any).
         let mut after = std::mem::take(&mut self.post_ins_buf);
         after.clear();
         after.extend((0..n).map(|i| {
@@ -239,7 +238,7 @@ impl Desk {
         );
         // A group, aux bus or matrix mix nothing feeds is skipped (its sum is silence): what
         // feeds them, before the channels are mixed. A send ramping out still feeds its bus
-        // (it went out without its processing; bug run 2026-12).
+        // (it went out without its processing).
         // (One pass over the channels for every bus: each bus looking over every channel
         // and its gains was 32 × 32 scans a block, a fixed cost 1500 times a second at 32
         // samples.)
@@ -494,7 +493,7 @@ impl Desk {
             // Each source's level and on/off ramped as faders are.
             let ramp = if self.matrix[k].taken { quick } else { ramp };
             let gains = &mut self.matrix[k].src_gain;
-            // (A source ramping out still feeds it: bug run 2026-12.)
+            // (A source ramping out still feeds it.)
             let fed = m.sources.iter().any(|f| f.on) || gains.iter().any(|g| *g != 0.0);
             for (j, from) in m.sources.iter().enumerate().take(MATRIX_SOURCES) {
                 let target = if from.on { db(from.level) } else { 0.0 };
@@ -665,7 +664,7 @@ impl Desk {
             self.sent = false;
         }
         // The results' buffers back to the host they came from, to be filled again: not
-        // freed here, on the clock thread with the desk's lock held (bug run 2026-12).
+        // freed here, on the clock thread with the desk's lock held.
         if got && let Some(p) = &plugins {
             p.recycle(results);
         }
@@ -731,7 +730,7 @@ impl Desk {
             if active[i] && !run[i] {
                 self.at[i].fill(0.0);
                 // (Its taps too: a send or an output taken there read the last block it
-                // ran; a bug run, a bug review.)
+                // ran; a bug run.)
                 self.tap_in[i].fill(0.0);
                 self.tap_pre_eq[i].fill(0.0);
                 self.tap_post_eq[i].fill(0.0);
@@ -782,7 +781,7 @@ impl Desk {
                 st.fade_in = channel_fade();
                 // Its delay lines start silent when it comes back, and what its suppressor
                 // still holds is waited out, as a strip waking afresh (they played the
-                // sound from when it was parked, at full level; bug run 2026-12). Nothing
+                // sound from when it was parked, at full level). Nothing
                 // made or freed.
                 st.delay.restart();
                 st.nr_dry.restart();
@@ -944,8 +943,7 @@ impl Desk {
         // The automix: each member's share of the members' (weighted) power, as a gain;
         // all quiet, an equal share each (the number of open mics' attenuation).
         if s.automix {
-            // (Walked twice, not collected: no allocation on the clock each block, deep
-            // bug run 2026-11-09.)
+            // (Walked twice, not collected: no allocation on the clock each block.)
             let members = || {
                 (0..n).filter(|&i| s.lead_of(i) == i).filter(|&i| {
                     let c = &s.channels[i];

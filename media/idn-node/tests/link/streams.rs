@@ -1,9 +1,10 @@
 //! Live streams over the link (idn-link.md §L.9.3, §L.9.4 tests 3 and 4), on the WebSocket link:
 //! a TCP server behind a site service reached through a Node forward, a service refused
 //! for the machine's tags, the stream cap, a site service served in-process, a machine's
-//! service the application opens (in-process and over the API's WebSocket), a stream
-//! relayed from one machine to another, and a machine's display API forwarded over
-//! HTTP with a site token checked by the keys its link gave (§L.4.8, §L.9.5).
+//! service the application opens (in-process and over the API's WebSocket, in a class
+//! asked for and changed mid-stream), a stream relayed from one machine to another, and
+//! a machine's display API forwarded over HTTP with a site token checked by the keys its
+//! link gave (§L.4.8, §L.9.5).
 
 use crate::common;
 use common::{dir, free_tcp, wait};
@@ -313,6 +314,46 @@ fn the_application_and_another_machine_open_a_machines_service() {
             }
         }
         assert_eq!(got, b"over the API");
+        // In the class asked for, changed mid-stream by a text message (another text
+        // message ignored); the bytes keep their order.
+        let mut req = format!(
+            "ws://127.0.0.1:{}/api/machines/{fp}/streams/remote.preview?class=realtime",
+            hub.http
+        )
+        .into_client_request()
+        .unwrap();
+        req.headers_mut()
+            .insert("authorization", "Bearer test-key".parse().unwrap());
+        let (mut ws2, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        ws2.send(Message::binary(b"fast ".to_vec())).await.unwrap();
+        ws2.send(Message::text(r#"{"class": "bulk"}"#.to_string()))
+            .await
+            .unwrap();
+        ws2.send(Message::text("not a class".to_string()))
+            .await
+            .unwrap();
+        ws2.send(Message::binary(b"then slow".to_vec()))
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        while got.len() < 14 {
+            match tokio::time::timeout(Duration::from_secs(10), ws2.next()).await {
+                Ok(Some(Ok(Message::Binary(b)))) => got.extend_from_slice(&b),
+                Ok(Some(Ok(_))) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(got, b"fast then slow");
+        // A class that isn't one: refused before any upgrade.
+        let mut req = format!(
+            "ws://127.0.0.1:{}/api/machines/{fp}/streams/remote.preview?class=fast",
+            hub.http
+        )
+        .into_client_request()
+        .unwrap();
+        req.headers_mut()
+            .insert("authorization", "Bearer test-key".parse().unwrap());
+        assert!(tokio_tungstenite::connect_async(req).await.is_err());
         // Without the key: refused before any upgrade.
         let req = format!(
             "ws://127.0.0.1:{}/api/machines/{fp}/streams/remote.preview",

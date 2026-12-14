@@ -74,7 +74,7 @@ impl Enrollment {
             };
         }
         // Only one still waiting: an answer already here (a key, perhaps) is the
-        // client's to collect (bug run 2026-11-24: it was dropped, the key nobody's).
+        // client's to collect (it was dropped, the key nobody's).
         {
             let mut g = self.key_answers.lock_ok();
             match g.1.get(&ticket) {
@@ -336,7 +336,7 @@ impl Enrollment {
 }
 
 /// The IDN Node's error answer as the error the call gives without a Node: its kind kept
-/// (the Node's `kind`, else from its `code`), not all `Other` (a bug run: a non-relay's
+/// (the Node's `kind`, else from its `code`), not all `Other` (a non-relay's
 /// `PermissionDenied`, an answered request's `AlreadyExists` were lost through the Node).
 fn node_error(r: &Element, default: &str) -> io::Error {
     use io::ErrorKind as K;

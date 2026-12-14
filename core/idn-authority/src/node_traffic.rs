@@ -32,7 +32,7 @@ pub const NODE_MESSAGE_BURST: f64 = 20.0;
 /// The most notices a session's device may send in a second, on average: alerts, crash
 /// reports, update checks and key-use notes together. Each is written to disk or queued
 /// for the host, so without a limit any enrolled device could fill the disk or push the
-/// join prompts out of the host's queue (code review 2026-12).
+/// join prompts out of the host's queue.
 pub const NODE_NOTICES_PER_SEC: f64 = 5.0;
 /// How many notices a session may send at once above [`NODE_NOTICES_PER_SEC`] (a program
 /// starting up with several things to say).

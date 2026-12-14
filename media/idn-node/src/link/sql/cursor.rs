@@ -16,7 +16,7 @@ pub(super) fn safe(s: &str) -> String {
 
 /// The cursor file of the query `name`: its name made safe, and a short hash of the name
 /// as given, as names that differ only in what [`safe`] replaces ("loads.a", "loads_a")
-/// read and wrote one file (bug run 2026-12).
+/// read and wrote one file.
 pub(super) fn cursor_file(name: &str) -> String {
     let h = idn_open_protocol::hash::sha256(name.as_bytes());
     format!(
@@ -39,7 +39,7 @@ struct CursorFile {
 /// Where the cursor is: from its file, else (none yet, or the query's cursor columns
 /// changed) from the query's start. A file that is there but can't be read is an error:
 /// starting over sent the whole history again, and the next save wrote over where it
-/// really was (a bug review).
+/// really was.
 pub(super) fn load_cursor(path: &Path, q: &Query) -> Result<Vec<Json>, String> {
     let start = || {
         if q.start.len() == q.cursor.len() {
@@ -136,8 +136,8 @@ pub(super) fn furthest_cursor(items: &[Json], q: &Query) -> Option<Vec<Json>> {
 /// row sent so far, but only when every row still to come is after it; else none (the
 /// cursor stays). Groups come in the order they first appear, so with groups interleaved
 /// a chunk can hold rows after a later chunk's (ticket 1's lines 1 and 3, then ticket 2's
-/// line 2): saving past them lost them when the later chunk wasn't stored (bug run
-/// 2026-12). The last chunk's is the furthest row of all (deep bug run 2026-11-09).
+/// line 2): saving past them lost them when the later chunk wasn't stored.
+/// The last chunk's is the furthest row of all.
 pub(super) fn chunk_cursors(parts: &[Vec<Json>], q: &Query) -> Vec<Option<Vec<Json>>> {
     // The first row still to come after each chunk.
     let mut first_after: Vec<Option<Vec<Json>>> = vec![None; parts.len()];

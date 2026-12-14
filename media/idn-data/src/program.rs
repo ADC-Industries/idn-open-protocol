@@ -299,7 +299,7 @@ struct App {
 /// directory. Any other path was read as the service's account and its rows shown or
 /// published. The source to use: the address as given, or the file's resolved path (a
 /// relative one taken against the media folder, not the working directory; folders
-/// refused: files only; consistency round 2026-12-02).
+/// refused: files only).
 fn source_allowed(app: &App, from: &str) -> Result<String, String> {
     source_in(app.library.dir(), &app.dir, from)
 }
@@ -336,7 +336,7 @@ const STATE_TABLES: [&str; 6] = ["csv", "tsv", "txt", "json", "xml", "rss"];
 
 /// Whether `p` (resolved, inside the media folder or the state directory) may be a feed's
 /// source: anything in the media folder; in the state directory only a data file, never
-/// the service's own (its panel's private key, its audit, its feed list; bug run 2026-12:
+/// the service's own (its panel's private key, its audit, its feed list;
 /// those could be read back through a preview).
 fn readable_in_state(
     p: &std::path::Path,
@@ -427,8 +427,8 @@ impl App {
 }
 
 /// Query parameter `k`, percent-decoded (folder and file names, item ids); `+` a space.
-/// A bad escape or bytes that aren't UTF-8: the parameter as it came (consistency round
-/// 2026-12-02: the shared decoder).
+/// A bad escape or bytes that aren't UTF-8: the parameter as it came (
+/// the shared decoder).
 fn param(r: &Request, k: &str) -> String {
     let raw = r.param(k).unwrap_or("");
     idn_common::text::percent_decode(raw, true).unwrap_or_else(|| raw.to_owned())
@@ -738,7 +738,7 @@ mod tests {
         ] {
             assert!(ok(bad).is_err(), "{bad}");
         }
-        // The service's own files in the state directory aren't data (bug run 2026-12:
+        // The service's own files in the state directory aren't data (
         // its panel's private key and its audit could be previewed).
         for own in [
             "panel-p256.key",

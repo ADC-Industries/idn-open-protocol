@@ -184,7 +184,7 @@ pub(super) fn watch_switcher_outputs(sh: &Arc<Shared>) {
                 // patched, and a channel is placed the first time its input is routed:
                 // every switcher output went on two channels at 0 dB to main by
                 // itself, and with the switcher taking the desk's mix the sound went
-                // round, to +45 dBFS; lab round 2026-12.)
+                // round, to +45 dBFS; a lab round.)
                 // (One routed to the desk already, its two sides, by routes kept from
                 // before: those are its inputs. It took a second pair; lab round
                 // 2026-12.)
@@ -204,7 +204,7 @@ pub(super) fn watch_switcher_outputs(sh: &Arc<Shared>) {
                         }
                         Err(e) => {
                             unpark(sh, &parked);
-                            // Still new: tried again next round (bug run 2026-12: it was
+                            // Still new: tried again next round (it was
                             // left as if the user had taken it off, for good).
                             if let Some(k) = saved.outputs.get_mut(name) {
                                 k.seen = 0;
@@ -734,7 +734,7 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>) {
             drop(old);
             // Not more than once in 5 s, then 10, 20 … up to a minute (a plugin that
             // crashes as it loads). The rest of the round runs meanwhile: routing, saving,
-            // the failure watch (bug run 2026-12: all waited out the wait).
+            // the failure watch (all waited out the wait).
             if !last_restart.is_some_and(|t| t.elapsed() < restart_wait) {
                 idn_open_protocol::log::log("mixer: the plugin host stopped; starting it again");
                 last_restart = Some(Instant::now());
@@ -834,7 +834,7 @@ fn rate_wanted(sh: &Shared) -> u32 {
 /// A rate other than the one it runs at: under the Node's supervisor (`IDN_SUPERVISED`)
 /// the desk is saved and the program ends with `AGAIN_NOW`, which the supervisor starts
 /// again at once (a second of silence); run by hand, it says so once. Not while it records
-/// (a bug run: the recording's last two seconds were cut): it waits.
+/// (the recording's last two seconds were cut): it waits.
 fn rate_moved(sh: &Shared, saved: &mut SavedDesk, said: &mut u32) {
     let want = rate_wanted(sh);
     if want == crate::desk::rate_hz() || *said == want {
@@ -910,7 +910,7 @@ pub(super) fn save_switchers(sh: &Shared) {
     let Some(dir) = &sh.cfg.state_dir else {
         return;
     };
-    // One writer at a time, the list read inside it, as `save_desk` (bug run 2026-12: a
+    // One writer at a time, the list read inside it, as `save_desk` (a
     // list read before another's save could be written after it).
     static SAVING: Mutex<()> = Mutex::new(());
     let _one = SAVING.lock_ok();
@@ -948,7 +948,7 @@ pub(super) fn sync_plugins(sh: &Shared, recall: bool) {
 /// Changes the desk's settings: `f` on a copy, normalised, then swapped in. Only the swap
 /// holds the desk, which the clock thread takes every block; the clone, the change, the
 /// normalising and freeing the old settings are done with it let go. (The plugins' saved
-/// states, hundreds of kB, are shared between the copies, not copied: code review.)
+/// states, hundreds of kB, are shared between the copies, not copied.)
 /// Changes take turns on `editing`, so none is lost to another made at the same time.
 pub(super) fn change_settings(
     sh: &Shared,
@@ -981,7 +981,7 @@ pub(super) fn change_settings(
 }
 
 /// How late the clock's blocks start, the worst over the last 10 s (µs), in atomics: the
-/// clock thread writes it and the status reads it with no lock between them (code review).
+/// clock thread writes it and the status reads it with no lock between them.
 #[derive(Default)]
 pub(super) struct WorstLate {
     /// The worst over the 10 s just ended, and over the 10 s running.
@@ -1038,13 +1038,13 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
     let mut k: u64 = 0;
     // What it follows and the network-audio device's state, waiting to be handed to the
     // status: put there with `try_lock` each block until taken, so this thread never
-    // waits on a lock a status reader holds (code review).
+    // waits on a lock a status reader holds.
     let (mut source_due, mut net_due) = (false, false);
     // When the 10 s of the worst late start began (`WorstLate`).
     let mut late_since = Instant::now();
     // The desk inputs kept live during a soundcheck, as last read: read again with
     // `try_lock` each block (held by a control thread, the copy before serves one block
-    // more; code review). Room for every input from the start: nothing allocated after.
+    // more). Room for every input from the start: nothing allocated after.
     let mut live: Vec<bool> = sh.live.lock_ok().clone();
     live.reserve(sh.desk.lock_ok().io().0.max(n).saturating_sub(live.len()));
     // (Read once: a lookup in the environment every block or frame otherwise.)
@@ -1059,7 +1059,7 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
     let mut planar = vec![vec![0f32; bs]; n];
     let mut out = vec![vec![0f32; bs]; outputs];
     // The IEM flow's buffer, kept when its thread was too far behind to take a block: the
-    // next block's (it was freed here; bug run 2026-12).
+    // next block's (it was freed here).
     let mut iem_kept: Option<Vec<Vec<f32>>> = None;
     // The outputs leave the clock thread: a block handed to the output thread, which feeds
     // the sound card and sends to the network, and hands back buffers for a block. The
@@ -1070,7 +1070,7 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
     // Nothing is allocated here per block (67 allocations a block, and the card's
     // resampler, on this thread).
     // Blocks in hand: 10 ms or more of them at the desk's rate (4 of 128 and 15 of 32 at 48 kHz;
-    // a bug run: 480 was 5 ms at 96 kHz), whatever the block.
+    // 480 was 5 ms at 96 kHz), whatever the block.
     let depth = ((crate::desk::rate_hz() as usize / 100) / bs).max(4);
     // (Each block with its stamp: the site time it was due, 100 ns.)
     let (to_out, from_clock) = std::sync::mpsc::sync_channel::<(Vec<Vec<f32>>, i64)>(2 * depth);
@@ -1103,7 +1103,7 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
                             paced_by_site,
                             // The moment the block was due, not the moment this thread
                             // got to send it: receivers playing by time measure against
-                            // it (lab round 2026-12: stamped at the send, the clock
+                            // it (a lab round: stamped at the send, the clock
                             // thread's and this thread's late starts read as drift).
                             timestamp: Some(stamp),
                             ..AudioOptions::default()
@@ -1206,8 +1206,7 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
         // Real-time and its blocks' own work more than their period for 100 ms (the desk
         // can't keep up): back to normal priority, so the threads feeding it get their
         // turn. (Counted on the work, not on starting late: catching up after one stall
-        // under 50 ms started every block late and dropped real-time for good; bug run
-        // 2026-11-25.)
+        // under 50 ms started every block late and dropped real-time for good.)
         if behind >= behind_limit && sh.realtime.swap(false, Ordering::Relaxed) {
             idn_common::rt::normal_this_thread();
             idn_open_protocol::log::log(
@@ -1253,7 +1252,7 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
                             p[..k].copy_from_slice(&v[..k]);
                         }
                     }
-                    // (Freed by the soundcheck's reader, not here; code review.)
+                    // (Freed by the soundcheck's reader, not here.)
                     sc.done(block);
                 }
                 None => {
@@ -1266,7 +1265,7 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
             }
         }
         // The plugin host's results for the last block waited for with the desk let go
-        // (code review): a control thread can take the desk meanwhile, and the block waits
+        //: a control thread can take the desk meanwhile, and the block waits
         // for the host alone, not for a control thread that waited for the host.
         let ask = sh.desk.lock_ok().plugin_ask();
         let fetched = ask.map(crate::desk::PluginAsk::wait);
@@ -1288,7 +1287,7 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
             drop(d);
             if let Err(e) = sh.iem.to_flow.try_send(iem_link::Block { ids, audio: buf }) {
                 sh.iem.dropped.fetch_add(1, Ordering::Relaxed);
-                // Its buffer kept for the next block, not freed here (bug run 2026-12).
+                // Its buffer kept for the next block, not freed here.
                 use std::sync::mpsc::TrySendError;
                 let (TrySendError::Full(b) | TrySendError::Disconnected(b)) = e;
                 iem_kept = Some(b.audio);
@@ -1472,7 +1471,7 @@ mod source_tests {
     }
 
     /// A route kept from before, from a switcher's output to the desk: its channels are
-    /// parked, not placed (lab round 2026-12: a desk started anew with the Node's
+    /// parked, not placed (a lab round: a desk started anew with the Node's
     /// routes kept put them on, and the sound went round); another source's go on, and
     /// one the user brought on stays.
     #[test]

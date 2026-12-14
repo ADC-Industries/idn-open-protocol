@@ -41,7 +41,7 @@ sampler=$!
 trap 'kill $sampler 2>/dev/null' EXIT
 # The build runs in the background and is waited for: bash runs a trap only once the
 # foreground command has ended, so with cargo in the foreground a kill of this script
-# left the build running (code review 2026-12). The trap stops the scope; before the
+# left the build running. The trap stops the scope; before the
 # scope exists, the process that is starting it.
 cargo_pid=
 stop_build() {

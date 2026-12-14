@@ -181,7 +181,7 @@ pub fn check(cfg: &SqlConfig) -> Vec<(String, String)> {
 
 /// What runs but may not do what was meant (logged, not refused): a cursor on a local
 /// time without a zone — when the clocks go back an hour, rows written in the repeated
-/// hour sort before the cursor and are never sent (deep bug run 2026-11-09). A rowversion
+/// hour sort before the cursor and are never sent. A rowversion
 /// or an increasing id is safe.
 pub fn advice(cfg: &SqlConfig) -> Vec<(String, String)> {
     let local_time = |v: &Json| {

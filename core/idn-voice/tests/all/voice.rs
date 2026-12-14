@@ -823,7 +823,7 @@ fn names(t: &Value, who: &str) -> bool {
 }
 
 /// An all-caller who leaves a channel while talking is no longer its talker: its members
-/// are told at once (they kept showing the all-caller talking; bug run 2026-12).
+/// are told at once (they kept showing the all-caller talking).
 #[tokio::test(flavor = "multi_thread")]
 async fn an_all_caller_leaving_a_channel_is_no_longer_its_talker() {
     let (addr, _v) = server().await;
@@ -862,7 +862,7 @@ async fn an_all_caller_leaving_a_channel_is_no_longer_its_talker() {
 }
 
 /// An all-caller who leaves a recorded channel while talking: that channel's recording
-/// ends there, the others go on (it kept getting the talk's frames; bug run 2026-12).
+/// ends there, the others go on (it kept getting the talk's frames).
 #[tokio::test(flavor = "multi_thread")]
 async fn an_all_callers_recording_of_a_channel_left_ends_there() {
     let (addr, v) = server().await;
@@ -909,7 +909,6 @@ async fn an_all_callers_recording_of_a_channel_left_ends_there() {
 
 /// An all-call doesn't reach a channel the dispatcher joins during it (it has neither
 /// that channel's floor nor its recording nor its talker list); the next all-call does
-/// (bug run 2026-12).
 #[tokio::test(flavor = "multi_thread")]
 async fn an_all_call_does_not_reach_a_channel_joined_during_it() {
     let (addr, _v) = server().await;
@@ -1226,7 +1225,7 @@ async fn a_site_token_signs_in_until_withdrawn() {
 }
 
 /// The site program's key signs a WebSocket in; withdrawn (or changed), the session ends
-/// at the next check. (Code review 2026-12: it kept its administrator's rights until it
+/// at the next check. (it kept its administrator's rights until it
 /// disconnected.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_s_key_is_followed_until_withdrawn() {
@@ -1295,7 +1294,7 @@ async fn the_latency_mode_is_told_to_clients() {
 }
 
 /// A channel's own jitter maximum below the site's start (or its own start above the
-/// site's maximum): clients are told a maximum no lower than the start (bug run 2026-12).
+/// site's maximum): clients are told a maximum no lower than the start.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_channel_s_jitter_maximum_is_never_below_its_start() {
     let (addr, _v) = server().await;

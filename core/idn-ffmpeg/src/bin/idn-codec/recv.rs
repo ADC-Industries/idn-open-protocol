@@ -24,7 +24,7 @@ pub(super) fn save_y4m(path: &str, p: &idn_open_protocol::shq::Picture) -> std::
 }
 
 /// The Y4M chroma tag for luma `y` and chroma `c` (width, height): a halved plane is
-/// rounded up, so an odd size is still 4:2:0 or 4:2:2 (bug run 2026-12: 961 wide beside
+/// rounded up, so an odd size is still 4:2:0 or 4:2:2 (961 wide beside
 /// 1921 was taken for 4:4:4).
 fn y4m_chroma(y: (usize, usize), c: (usize, usize)) -> &'static str {
     match (c.0 > y.0.div_ceil(2), c.1 > y.1.div_ceil(2)) {

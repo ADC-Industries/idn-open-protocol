@@ -101,7 +101,7 @@ impl Action {
                     .filter(|m| !m.is_empty())
                     .unwrap_or_else(|| "POST".into());
                 // A token only: it goes into the request line as it is (a space or a line
-                // break in it made a request of its own; bug run 2026-12).
+                // break in it made a request of its own).
                 if !method
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
@@ -207,7 +207,7 @@ impl Show {
 
     /// A saved show read back: an action this build can't read (an older build's file
     /// with a newer action, a check added since) is left out of its cue and named in the
-    /// notes, rather than the whole show lost (bug round 2026-11-09).
+    /// notes, rather than the whole show lost.
     pub fn from_saved(v: &Value) -> (Show, Vec<String>) {
         match Show::from_saved_or_err(v) {
             Ok(r) => r,
@@ -458,7 +458,7 @@ pub fn run_external(a: &Action) -> Result<(), String> {
 
 /// A desk's address in a `mixer` action: `http(s)://host[:port]` or `osc://host:port`,
 /// nothing after it (a `/` at most) — the action adds the snapshot command's own path,
-/// so the address can't choose another of the desk's commands (bug run 2026-12-02).
+/// so the address can't choose another of the desk's commands.
 fn desk_address(url: &str) -> Result<(), String> {
     let bad = || format!("a desk's address is http(s)://host[:port] or osc://host:port, not {url}");
     let rest = ["http://", "https://", "osc://"]
@@ -475,7 +475,7 @@ fn desk_address(url: &str) -> Result<(), String> {
 /// Whether a cue's web request or OSC message may go to this machine (`idn-switcher
 /// --local-cue-web`: a presentation program on the same PC). Off by default: any API
 /// client that may change the show could otherwise send requests to this machine's own
-/// services (bug run 2026-12-02; OSC too since the consistency round 2026-12-02).
+/// services (OSC too).
 pub static LOCAL_CUE_WEB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A cue's web request: its address never this machine's unless `local`.
@@ -733,7 +733,7 @@ pub fn show_from_plan(plan: &Value, items: &Value) -> Show {
 mod tests {
 
     /// A desk's snapshot by OSC to an IPv6 address goes out (it was sent from an IPv4
-    /// socket, which can't send there: code review 2026-12).
+    /// socket, which can't send there).
     #[test]
     fn a_desk_snapshot_goes_to_an_ipv6_osc_address() {
         let Ok(desk) = std::net::UdpSocket::bind("[::1]:0") else {
@@ -958,7 +958,7 @@ mod tests {
         assert!(run_external(&a).is_err());
         let by_url = json!({"do": "mixer", "url": "http://10.0.0.5:29214", "snapshot": "Band"});
         assert_eq!(Action::from_json(&by_url).unwrap().to_json(), by_url);
-        // The address only: the action's own path is added (bug run 2026-12-02).
+        // The address only: the action's own path is added.
         for bad in [
             "http://127.0.0.1:29214/api/v1/restart?x=",
             "http://10.0.0.5:29214/x",
@@ -971,7 +971,7 @@ mod tests {
         }
         let ok = json!({"do": "mixer", "url": "http://[fd00::5]:29214/", "snapshot": "Band"});
         assert!(Action::from_json(&ok).is_ok());
-        // A cue can't run an administrator's command (bug run 2026-12-02).
+        // A cue can't run an administrator's command.
         for c in [
             "destination_save",
             "destination_remove",
@@ -1018,7 +1018,7 @@ mod tests {
     }
 
     /// A cue's web request to this machine is refused unless allowed (`--local-cue-web`),
-    /// and the refusal is the action's error (bug run 2026-12-02).
+    /// and the refusal is the action's error.
     #[test]
     fn a_cue_web_request_to_this_machine_needs_local_cue_web() {
         use std::io::{Read, Write};
@@ -1051,8 +1051,7 @@ mod tests {
     }
 
     /// A cue's OSC message to this machine is refused unless allowed (`--local-cue-web`,
-    /// which covers OSC too), nothing sent; allowed, it arrives (consistency round
-    /// 2026-12-02).
+    /// which covers OSC too), nothing sent; allowed, it arrives.
     #[test]
     fn a_cue_osc_message_to_this_machine_needs_local_cue_web() {
         let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

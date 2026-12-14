@@ -175,8 +175,7 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
         use crate::virtual_dev::{VirtualDevice, VirtualKind};
         let unable = |e: String| -> ! {
             eprintln!("idn-audio: one program's sound: {e}");
-            // (The stop hooks first: the capture sink made is taken out again; bug run
-            // 2026-12.)
+            // (The stop hooks first: the capture sink made is taken out again.)
             idn_open_protocol::shutdown::run_hooks();
             std::process::exit(5)
         };
@@ -203,7 +202,7 @@ fn send_with(mut args: idn_open_protocol::cli::Args, speaker: bool) {
         idn_open_protocol::trust::DeviceRole::Output,
     );
     // A failure from here: the stop hooks first, so a speaker or capture sink made above
-    // is taken out of the sound server, not left there (bug run 2026-12).
+    // is taken out of the sound server, not left there.
     let fail = |m: String| -> ! {
         idn_open_protocol::shutdown::run_hooks();
         args.fail(&m)

@@ -44,7 +44,7 @@ pub struct Server {
     notify: Arc<UdpSocket>,
     seq: Arc<Mutex<Seq>>,
     /// Its threads: a dead one is said ([`Server::dead`]), all waited for at shutdown so
-    /// its ports are free when it returns (a bug run).
+    /// its ports are free when it returns.
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
@@ -58,7 +58,7 @@ fn bind(ip: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
     {
         return Err(in_use(port, e));
     }
-    // Every address only when this one isn't the machine's (a bug run: on Windows the
+    // Every address only when this one isn't the machine's (on Windows the
     // fallback after "in use" took the port beside the program holding it, and no request
     // came).
     let s = UdpSocket::bind((ip, port))
@@ -253,7 +253,7 @@ impl Server {
     }
 
     /// The responses its mDNS responder hears, for the network's device list in the same
-    /// program (one socket on 5353 per process, a bug run).
+    /// program (one socket on 5353 per process).
     pub fn mdns_heard(&self) -> Option<mdns::Heard> {
         self.mdns.lock_ok().as_ref().map(|r| r.tap())
     }
@@ -315,7 +315,7 @@ fn serve_arc(
 }
 
 /// Whether an ARC request renames the device to a name another device on the network has:
-/// refused, not taken (a bug run: both answered for it, and the other device renamed
+/// refused, not taken (both answered for it, and the other device renamed
 /// itself; every subscription to it broke). Its own answer is from this address.
 /// (A valid name only, and one check a second at most: a bug run, each
 /// cost this thread 600 ms and a stream of renames held every
@@ -366,14 +366,14 @@ fn arc_changed(
                 notify = true;
             }
             // §4.7: after a TX rename too (controllers read the lists again
-            // on it; a bug run). The mask names RX channels: none here.
+            // on it). The mask names RX channels: none here.
             Change::TxName(_) => {
                 notify = true;
                 announce = true;
             }
             Change::DeviceName(_) | Change::FlowDeleted(_) => announce = true,
             // Announced by the program once its group is checked and held
-            // (§2.6; a bug run: it was advertised before).
+            // (§2.6; it was advertised before).
             Change::FlowCreated(_) | Change::Latency(_) => {}
         }
         let _ = ev.send(Event::Changed(c));
@@ -395,7 +395,7 @@ fn arc_changed(
     if announce {
         // The device as it is once the responder is held (mdns, then the
         // device): an older copy set after a newer one advertised the old
-        // name (a bug run).
+        // name.
         let held = md.lock_ok();
         if let Some(r) = held.as_ref() {
             let d = dev.lock_ok().clone();
@@ -462,7 +462,7 @@ fn serve_settings(
             continue;
         };
         let m = settings::message(&d, settings::SETTINGS, sq.lock_ok().bump(), kind, &content);
-        // To the group at most once a kind every 250 ms (a bug run: each
+        // To the group at most once a kind every 250 ms (each
         // request of a stranger's flood was multicast); the asker always.
         let now = Instant::now();
         let to_group = said
@@ -476,7 +476,7 @@ fn serve_settings(
             );
         }
         // To the asker too for these, and for the others when the group's was
-        // held back (a bug run: a second controller got nothing).
+        // held back (a second controller got nothing).
         if !to_group
             || matches!(
                 asked,
@@ -558,7 +558,7 @@ fn heartbeat(
             std::thread::sleep(w);
         } else if Instant::now().duration_since(next) > Duration::from_secs(1) {
             // A stall (a paused machine, sleep): on from now, not the missed
-            // ones back to back (a bug run).
+            // ones back to back.
             next = Instant::now();
         }
         let d = dev.lock_ok().clone();

@@ -45,7 +45,7 @@ class DemoActivity : Activity() {
         setContentView(root)
 
         val m = resources.displayMetrics
-        val mode = windowManager.defaultDisplay.mode
+        val mode = getDisplay()!!.mode
         lock = IdnDisplay.multicastLock(this)
         val d = try {
             IdnDisplay.start(IdnConfig(
@@ -77,10 +77,13 @@ class DemoActivity : Activity() {
                     val showing = e.optString("showing")
                     card.visibility = if (showing == "feed" || showing == "last") android.view.View.GONE else android.view.View.VISIBLE
                     card.text = if (showing == "logo") "IDN" else ""
+                    // The logo turned as the picture is.
+                    card.rotation = if (showing == "logo") e.optInt("rotation", 0).toFloat() else 0f
                 }
                 "identify" -> {
                     val lines = e.getJSONArray("lines")
                     card.text = (0 until lines.length()).joinToString("\n") { lines.getString(it) }
+                    card.rotation = 0f
                     card.visibility = android.view.View.VISIBLE
                     card.postDelayed({ card.text = "" }, (e.optDouble("seconds", 5.0) * 1000).toLong())
                 }

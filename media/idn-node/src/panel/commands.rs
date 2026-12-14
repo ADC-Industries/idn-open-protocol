@@ -31,8 +31,8 @@ pub(super) const COMMANDS: &[&str] = &[
 ];
 
 /// The commands a session opened by a program (`limited`) is refused: they change the
-/// site, which such a panel can't do otherwise (it set the site and the site password;
-/// a bug run). `site/confirm` stays open to it (by design).
+/// site, which such a panel can't do otherwise (it set the site and the site password).
+/// `site/confirm` stays open to it (by design).
 pub(super) const NOT_FROM_PROGRAMS: &[&str] = &[
     "site/create",
     "site/join",
@@ -42,7 +42,7 @@ pub(super) const NOT_FROM_PROGRAMS: &[&str] = &[
 ];
 
 /// The longest a computer's typed name may take to be looked up (the system's lookup has
-/// no limit of its own, and held the panel's request; bug run 2026-12).
+/// no limit of its own, and held the panel's request).
 const LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// `host` (`name[:port]`, the link's port when none) looked up on a thread of its own, for

@@ -327,7 +327,7 @@ fn title_fields_and_timers() {
     assert!(sw.state()["timers"].as_array().unwrap().is_empty());
 }
 
-/// Score changes sent at the same time each count (bug run 2026-12: each copied the title,
+/// Score changes sent at the same time each count (each copied the title,
 /// changed the copy and put it back, so two at once lost one).
 #[test]
 fn score_changes_at_the_same_time_all_count() {
@@ -392,7 +392,7 @@ fn a_title_shows_its_data_a_row_at_a_time() {
         fps: (30, 1),
         mdns: Some(false),
         gpu: false,
-        // Files are read only from the folders given (bug run 2026-12-02).
+        // Files are read only from the folders given.
         data_access: idn_switcher::data::Access {
             dirs: vec![dir.to_path_buf()],
             local: false,

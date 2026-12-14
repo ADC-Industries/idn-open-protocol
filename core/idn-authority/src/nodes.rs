@@ -3,6 +3,25 @@
 
 use super::*;
 
+/// The application's way to an IDN Node over the site's link (idn-link.md), for settings
+/// sent to one with no trust connection ([`Authority::set_node_link`]).
+pub trait NodeLink: Send + Sync {
+    /// Sends `msg` (an `idn_node_set` of settings) to the Node `fingerprint` over the link
+    /// and waits up to `timeout` for its answer (`idn_node_set_result`: `ok`, `error`).
+    /// `NotConnected` when it isn't on the link either.
+    fn node_set(&self, fingerprint: &str, msg: &Element, timeout: Duration)
+    -> io::Result<Element>;
+}
+
+/// The `idn_node_set` carrying `settings`.
+fn settings_message(settings: &[(&str, &str)]) -> Element {
+    let mut e = Element::new("idn_node_set");
+    for (k, v) in settings {
+        e = e.with_attr(k, v);
+    }
+    e
+}
+
 impl Authority {
     /// The IDN Nodes' latest reports, one per online Node (idn-node.md §N.11.2).
     pub fn node_reports(&self) -> Vec<NodeReport> {
@@ -48,17 +67,50 @@ impl Authority {
     /// `name`, `interface`, `require`, `lan_password` (an Argon2id hash, empty to turn
     /// its LAN panel off)) and waits up to `timeout` for its answer. Fails if the
     /// machine isn't online or isn't a Node.
+    ///
+    /// A Node with no trust connection but on the site's link is sent them there, when the
+    /// application gave the link's way ([`Authority::set_node_link`]).
     pub fn set_node(
         &self,
         fingerprint: &str,
         settings: &[(&str, &str)],
         timeout: Duration,
     ) -> io::Result<Element> {
-        let mut e = Element::new("idn_node_set");
-        for (k, v) in settings {
-            e = e.with_attr(k, v);
+        let e = settings_message(settings);
+        match self.node_set(fingerprint, e.clone(), timeout) {
+            Err(lan) if lan.kind() == io::ErrorKind::NotConnected && !self.closing() => {
+                let link = self.0.node_link.lock_ok().clone();
+                match link {
+                    Some(l) => l.node_set(fingerprint, &e, timeout).map_err(|le| {
+                        // Not on the link either: the trust connection's word.
+                        if le.kind() == io::ErrorKind::NotConnected {
+                            lan
+                        } else {
+                            le
+                        }
+                    }),
+                    None => Err(lan),
+                }
+            }
+            r => r,
         }
-        self.node_set(fingerprint, e, timeout)
+    }
+
+    /// [`Authority::set_node`] on the trust connection only (settings the link carries
+    /// its own way).
+    pub fn set_node_lan(
+        &self,
+        fingerprint: &str,
+        settings: &[(&str, &str)],
+        timeout: Duration,
+    ) -> io::Result<Element> {
+        self.node_set(fingerprint, settings_message(settings), timeout)
+    }
+
+    /// Sets the application's way to the Nodes over the site's link ([`NodeLink`]), for
+    /// settings sent to a Node with no trust connection; `None`: none.
+    pub fn set_node_link(&self, l: Option<Arc<dyn NodeLink>>) {
+        *self.0.node_link.lock_ok() = l;
     }
 
     /// Sends a command to the IDN Node `fingerprint` on its trust connection
@@ -176,7 +228,7 @@ impl Authority {
                 .map(|(c, _)| *c)
                 .collect();
             // Its newest session (the highest id): after a reconnect the old one may stay
-            // listed, half open, until keepalive ends it (bug run 2026-12).
+            // listed, half open, until keepalive ends it.
             let writer = st
                 .online
                 .iter()
@@ -228,7 +280,7 @@ impl Authority {
                 ));
             }
             let g = q.lock_ok();
-            // A poisoned lock waits on (consistency round 2026-12-02).
+            // A poisoned lock waits on.
             drop(idn_common::sync::CondvarOk::wait_timeout_ok(
                 cv,
                 g,
@@ -460,7 +512,7 @@ impl Authority {
 /// `origin_channels`, where the program said); at most 1024.
 pub(super) fn site_transmitters(reports: &[super::NodeReport]) -> Element {
     // Well under a trust message's limit (1 MiB): one machine's long labels made the reply
-    // too long for every machine asking, ending their trust sessions (bug run 2026-11-24).
+    // too long for every machine asking, ending their trust sessions.
     const MAX_REPLY: usize = 512 * 1024;
     const MAX_LABELS: usize = 8 * 1024;
     let cut = |v: &str, n: usize| -> String {

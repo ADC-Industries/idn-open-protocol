@@ -1,4 +1,4 @@
-//! A plug-in library kept loaded until its process ends (deep bug run 2026-11-09).
+//! A plug-in library kept loaded until its process ends.
 //!
 //! The ASIO driver and the DAW plug-ins start threads (QUIC, discovery, the Node's
 //! client) that outlive their last object: a host that unloaded the library while they

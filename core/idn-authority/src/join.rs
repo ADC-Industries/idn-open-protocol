@@ -121,7 +121,7 @@ impl Authority {
             };
             // Only a remote site's link end the site's options name, or a machine marked
             // as a pairing relay, may vouch: any other member could otherwise make a
-            // pending join show a LAN address, or use up a stranger's tries (a bug run).
+            // pending join show a LAN address, or use up a stranger's tries.
             // Without either, relayed joins count against the relayer's own address.
             let may_vouch = relay
                 || self
@@ -139,7 +139,7 @@ impl Authority {
                 .retain(|_, t| t.abs_diff(now) <= 2 * PROOF_WINDOW);
             // Bounded: full, the oldest is let go rather than this one refused (refused,
             // hellos alone through the gateway filled it, and every remote join then
-            // counted against the gateway's address again; a bug run). Replaying a let-go
+            // counted against the gateway's address again). Replaying a let-go
             // one needs it copied on the way, and gains only that address's count.
             while st.relays_seen.len() >= MAX_RELAYS_SEEN {
                 let Some(oldest) = st
@@ -353,7 +353,7 @@ impl Authority {
                 Ok(Some(_)) => {}
                 // (Until the 11 minutes are up: past them every read times out at
                 // once, and on Windows a timeout is a poll timeout, so this went
-                // round for good; bug run 2026-11-25.)
+                // round for good.)
                 Err(e)
                     if idn_open_protocol::transport::is_poll_timeout(&e)
                         && std::time::Instant::now() < by => {}
@@ -486,7 +486,7 @@ impl Authority {
                 // A machine that is enrolled stays so: denying a request takes nothing
                 // from a member of the site (that is what revoking is for). Its key is
                 // not put on the deny list, which would end its sessions and make it
-                // forget the site (bug run 2026-12).
+                // forget the site.
                 let enrolled = {
                     let mut st = self.0.lists.lock_ok();
                     let enrolled = st
@@ -680,7 +680,7 @@ impl Authority {
             // confirmation): no certificate. Under the lock a revocation takes, so it
             // either is seen here or finds this record and revokes it (the join was
             // checked only at its start, and the new certificate was in no revocation
-            // list; bug run 2026-12).
+            // list).
             let mut st = self.0.lists.lock_ok();
             if st.denied.contains(&rec.info.fingerprint) {
                 return Err(io::Error::new(

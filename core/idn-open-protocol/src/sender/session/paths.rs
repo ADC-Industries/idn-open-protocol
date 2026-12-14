@@ -20,7 +20,7 @@ pub(in crate::sender) fn open_path(
     };
     // A receiver QUIC didn't reach lately isn't tried again for 5 minutes: each session
     // waited the 5 s handshake out first, 5 s with no picture at every reconnect where
-    // UDP is blocked (a bug round).
+    // UDP is blocked.
     static QUIC_FAILED: Mutex<Vec<(IpAddr, std::time::Instant)>> = Mutex::new(Vec::new());
     const QUIC_RETRY: Duration = Duration::from_secs(300);
     let quic_failed_lately = {
@@ -106,7 +106,7 @@ pub(in crate::sender) fn open_quic(
                         if video > 0 && !send_video {
                             client.skipped.fetch_add(1, Ordering::Relaxed);
                             // The session had counted it as the receiver's picture: the
-                            // next one is whole (bug run 2026-12). An HX stream broken
+                            // next one is whole. An HX stream broken
                             // here asks the shared encoder for a keyframe, once.
                             if frame.regions_whole.is_some() {
                                 broken.store(true, Ordering::Relaxed);
@@ -236,7 +236,7 @@ pub(in crate::sender) fn tcp_pair(ip: IpAddr, port: u16) -> io::Result<[TcpStrea
     // Linux: SO_REUSEADDR alone, the connecting socket bound before the listener listens
     // (the two share the port; no other program's listener can then, which SO_REUSEPORT
     // allowed between programs: a receiver's connection back could reach another
-    // program's pair; a bug round). Elsewhere SO_REUSEPORT as before (the BSDs need
+    // program's pair). Elsewhere SO_REUSEPORT as before (the BSDs need
     // it for a second socket on the port).
     let mk = || -> io::Result<Socket> {
         let s = Socket::new(Domain::IPV4, Type::STREAM, None)?;
@@ -452,7 +452,7 @@ pub(in crate::sender) fn start_multicast(
                             .map(|()| m.len())
                     }
                 };
-                // Counted for the receivers on the stream as it went out (bug run 2026-12:
+                // Counted for the receivers on the stream as it went out (
                 // each had a message made for it alone, thrown away, and counted).
                 if let Ok(bytes) = ok {
                     sent.message(i, bytes);

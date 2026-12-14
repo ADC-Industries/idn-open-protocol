@@ -1,4 +1,4 @@
-//! The Node's settings in one table (code review 2026-12): each setting's name on the
+//! The Node's settings in one table: each setting's name on the
 //! command line (`idn-node set`), as an attribute (a program's request and the Site
 //! Manager's message, §N.11.2), in the panel's JSON and in the settings document
 //! (`node.toml`, §N.45); who may change it; and how each notation's value becomes a
@@ -542,8 +542,9 @@ pub(crate) static ROWS: &[Row] = &[
         toml: Some("clock.domain"),
         request: ByAttr::One(|c, v| c.clock_domain = v.parse().ok()),
         site: ByAttr::One(|c, v| c.clock_domain = v.parse().ok()),
+        // The panel's: 0 to 255 (a number or its text); empty or null: unchanged; else refused.
         panel: ByJson::One(|c, x| {
-            c.clock_domain = x.as_u64().and_then(|d| u8::try_from(d).ok());
+            c.clock_domain = clock_byte(x, "clock domain")?;
             Ok(())
         }),
         document: ByDocument::Diff(|now, want, c| {
@@ -585,8 +586,10 @@ pub(crate) static ROWS: &[Row] = &[
         toml: Some("clock.priority"),
         request: ByAttr::One(|c, v| c.clock_priority = Some(v.parse().ok())),
         site: ByAttr::One(|c, v| c.clock_priority = Some(v.parse().ok())),
+        // The panel's: 0 to 255 (a number or its text); empty or null: automatic; else
+        // refused.
         panel: ByJson::One(|c, x| {
-            c.clock_priority = Some(x.as_u64().and_then(|p| u8::try_from(p).ok()));
+            c.clock_priority = Some(clock_byte(x, "clock priority")?);
             Ok(())
         }),
         document: ByDocument::Diff(|now, want, c| {
@@ -606,7 +609,7 @@ pub(crate) static ROWS: &[Row] = &[
         request: ByAttr::One(|c, v| c.audio_rate = Some(idn_open_protocol::node::rate::parse(v))),
         site: ByAttr::One(|c, v| c.audio_rate = Some(idn_open_protocol::node::rate::parse(v))),
         // The panel's: a number or its text, "" or null for the site's; anything else
-        // refused (a bug run: it cleared the machine's own).
+        // refused (it cleared the machine's own).
         panel: ByJson::One(|c, r| {
             c.audio_rate = match r {
                 Value::Null => Some(None),
@@ -926,7 +929,7 @@ pub(crate) static ROWS: &[Row] = &[
         ..NONE
     },
     // Running a Site Manager is this machine's own choice: never from a site. Its
-    // password is the site administrator's (a bug review).
+    // password is the site administrator's.
     Row {
         attr: "sitemanager.",
         cli: &[
@@ -1010,6 +1013,21 @@ pub(crate) static ROWS: &[Row] = &[
         ..NONE
     },
 ];
+
+/// A panel body's clock value `x` (`what`): 0 to 255 as a number or its text; `None` for
+/// null or empty text; anything else refused.
+fn clock_byte(x: &Value, what: &str) -> Result<Option<u8>, String> {
+    let n = match x {
+        Value::Null => return Ok(None),
+        Value::String(t) if t.trim().is_empty() => return Ok(None),
+        Value::String(t) => t.trim().parse::<u64>().ok(),
+        Value::Number(n) => n.as_u64(),
+        _ => None,
+    };
+    n.and_then(|n| u8::try_from(n).ok())
+        .map(Some)
+        .ok_or_else(|| format!("{what}: a number from 0 to 255"))
+}
 
 /// The attribute `idn-node set NAME=…` sends for command-line name `name`; `None`: no
 /// such setting.
@@ -1148,6 +1166,25 @@ mod tests {
             Gate::Anyone => "anyone",
             Gate::Admin => "admin",
             Gate::AdminWhileApproving => "admin while approving",
+        }
+    }
+
+    /// The panel's clock domain and priority: 0 to 255, as a number or its text; empty
+    /// leaves the domain and makes the priority automatic; over 255 or not a number refused.
+    #[test]
+    fn the_panels_clock_numbers_are_0_to_255() {
+        let c = change_from_panel(&json!({"clock": {"domain": 7, "priority": "200"}}), false)
+            .unwrap();
+        assert_eq!((c.clock_domain, c.clock_priority), (Some(7), Some(Some(200))));
+        let c = change_from_panel(&json!({"clock": {"domain": "", "priority": null}}), false)
+            .unwrap();
+        assert_eq!((c.clock_domain, c.clock_priority), (None, Some(None)));
+        for bad in [
+            json!({"clock": {"domain": 256}}),
+            json!({"clock": {"priority": 300}}),
+            json!({"clock": {"domain": "x"}}),
+        ] {
+            assert!(change_from_panel(&bad, false).is_err(), "{bad}");
         }
     }
 
@@ -1882,6 +1919,30 @@ mod tests {
                 })
                 .unwrap_or_default()
         };
+        // The clock's numbers: 0 to 255 (or its text), null or empty none, else refused
+        // (before the rate, as the table's rows come).
+        let byte = |p: &str, what: &str| -> Result<Option<Option<u8>>, String> {
+            let Some(x) = v.pointer(p) else {
+                return Ok(None);
+            };
+            let n = match x {
+                Value::Null => return Ok(Some(None)),
+                Value::String(t) if t.trim().is_empty() => return Ok(Some(None)),
+                Value::String(t) => t.trim().parse::<u64>().ok(),
+                Value::Number(n) => n.as_u64(),
+                _ => None,
+            };
+            match n.and_then(|n| u8::try_from(n).ok()) {
+                Some(b) => Ok(Some(Some(b))),
+                None => Err(format!("{what}: a number from 0 to 255")),
+            }
+        };
+        let clock_domain = byte("/clock/domain", "clock domain")?.flatten();
+        let clock_protocol = v
+            .pointer("/clock/protocol")
+            .and_then(Value::as_str)
+            .and_then(idn_open_protocol::ptp::Protocol::parse);
+        let clock_priority = byte("/clock/priority", "clock priority")?;
         let audio_rate = match v.get("audio_rate") {
             None => None,
             Some(Value::Null) => Some(None),
@@ -1931,17 +1992,9 @@ mod tests {
             sites: edits("sites"),
             keep_awake: v.get("keep_awake").and_then(Value::as_bool),
             clock: v.pointer("/clock/on").and_then(Value::as_bool),
-            clock_domain: v
-                .pointer("/clock/domain")
-                .and_then(Value::as_u64)
-                .and_then(|d| u8::try_from(d).ok()),
-            clock_protocol: v
-                .pointer("/clock/protocol")
-                .and_then(Value::as_str)
-                .and_then(idn_open_protocol::ptp::Protocol::parse),
-            clock_priority: v
-                .pointer("/clock/priority")
-                .map(|p| p.as_u64().and_then(|p| u8::try_from(p).ok())),
+            clock_domain,
+            clock_protocol,
+            clock_priority,
             audio_rate,
             approve_programs: v.get("approve_programs").and_then(Value::as_bool),
             link_requests: v.get("link_requests").and_then(Value::as_bool),

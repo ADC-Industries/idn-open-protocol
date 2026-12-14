@@ -142,7 +142,7 @@ impl Worker {
         // Not while a route is being followed: the active connection is then the routing
         // source's own (or already closed for the next target), and moving it to the link
         // left the routing connection closed a second later, so later routes were never
-        // heard (bug run 2026-12). A routed target's session may move.
+        // heard. A routed target's session may move.
         let still = self.link.is_none()
             && self.conns.contains_key(&self.active)
             && self.routing != Some(self.active)
@@ -391,7 +391,7 @@ impl Worker {
         // (Another sender, perhaps, on another clock: its pictures from now.)
         self.delivered = None;
         // Multicast messages held for a lost one were the last session's (released, they
-        // were shown as this one's first pictures; bug run 2026-12), as is a picture
+        // were shown as this one's first pictures), as is a picture
         // waiting to decode on the side.
         self.mc_seq = Default::default();
         self.ahead.next = None;
@@ -403,7 +403,7 @@ impl Worker {
         crate::transport::keepalive(&sock, Duration::from_secs(3));
         // The same while this input's own reports and pings wait for their ACKs (keepalive
         // is silent then): Linux only; elsewhere the write timeout, once the send buffer
-        // fills (bug run 2026-12).
+        // fills.
         crate::transport::user_timeout(&sock, CONTROL_USER_TIMEOUT);
         sock.set_write_timeout(Some(crate::transport::WRITE_TIMEOUT))?;
         self.quic_peer = None;
@@ -550,7 +550,7 @@ impl Worker {
         ) = (secure, offer.is_some(), false);
         self.stat(|s| s.secure_fallback = false);
         // Multicast that could not be joined lately: unicast instead, for a while (no
-        // session after session sent to groups this input can't take, bug run 2026-12).
+        // session after session sent to groups this input can't take).
         let mc_paused = self
             .mc_failed
             .is_some_and(|t| t.elapsed() < MULTICAST_FAILED_PAUSE);
@@ -792,7 +792,6 @@ impl Worker {
         // This runs for every message (each audio block too): the decoder is looked at as
         // the run loop's wait does, at once while access units given to it within the last
         // second wait for their pictures, else every [`IDLE_DECODER_POLL`]
-        // (bug run 2026-12).
         let busy = self.decoder.is_some()
             && self
                 .codec_meta

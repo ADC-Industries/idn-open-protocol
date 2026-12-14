@@ -83,7 +83,7 @@ impl Drop for D3d12Writer {
     fn drop(&mut self) {
         // SAFETY: our own fence, event and objects. A copy still running (its wait in
         // `write` ran out, which retires the writer) is waited for with no limit: its
-        // allocator, list and staging buffer were freed under the GPU (bug run 2026-12).
+        // allocator, list and staging buffer were freed under the GPU.
         // A wait that fails leaves them leaked, never freed while in use.
         unsafe {
             if self.fence.GetCompletedValue() < self.value {

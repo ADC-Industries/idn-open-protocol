@@ -65,7 +65,7 @@ impl Endpoints {
         let carried = |e: &crate::desk::Endpoint| -> Vec<usize> {
             e.outputs
                 .iter()
-                // (From 1; a 0 in a desk file written by hand is no output; a bug run.)
+                // (From 1; a 0 in a desk file written by hand is no output.)
                 .filter_map(|o| o.checked_sub(1))
                 .filter(|&o| o < outputs)
                 .collect()
@@ -88,7 +88,7 @@ impl Endpoints {
                 .eq_ignore_ascii_case(super::iem_link::IEM_FLOW_NAME)
             {
                 // The IEM flow's name, from a desk file (the commands refuse it): two
-                // outputs under one name (bug run 2026-12).
+                // outputs under one name.
                 if self.refused.lock_ok().insert(e.id.clone()) {
                     idn_open_protocol::log::log(&format!(
                         "mixer: the output endpoint {:?} isn't published: it has the IEM flow's name",
@@ -384,7 +384,7 @@ fn endpoint_name(v: &Value) -> Result<String, String> {
     }
     // Published as `<desk> <name>`, as the IEM flow is as `<desk> IEM` (names on the
     // network compare without case): two outputs under one name, a receiver could take
-    // the PA's mix for the IEM's (bug run 2026-12).
+    // the PA's mix for the IEM's.
     if n.eq_ignore_ascii_case(super::iem_link::IEM_FLOW_NAME) {
         return Err(format!(
             "name: {n:?} is the desk's IEM flow's; another name"

@@ -74,7 +74,7 @@ pub use config::{
 use config::installed_with_node;
 use elements::*;
 use setting::{Commit, Prepared, apply_to};
-/// The settings' table (code review 2026-12): `idn-node set`'s names and the panel's
+/// The settings' table: `idn-node set`'s names and the panel's
 /// body as a change.
 pub use setting::table::cli_setting;
 pub(crate) use setting::table::change_from_panel;
@@ -114,8 +114,7 @@ pub(crate) const RUNNING_NUMBERS: &[&str] = &[
 
 /// A program's outgoing messages, waiting for its connection's writer, by size: past
 /// [`OUTBOX_MAX`] unsent, nothing more is queued and the connection is ended (a program
-/// that never read its replies grew the Node by hundreds of MB a second, deep bug run
-/// 2026-11-09).
+/// that never read its replies grew the Node by hundreds of MB a second).
 #[derive(Debug, Clone)]
 pub struct Outbox {
     tx: tokio::sync::mpsc::UnboundedSender<String>,
@@ -258,7 +257,7 @@ pub struct Peer {
     pub uid: Option<u32>,
     /// Windows: the pipe's handle (its value), to ask who is on the other end once the
     /// program has written (impersonation: bound to the connection, not to a process id
-    /// that may be reused; bug run 2026-11-25).
+    /// that may be reused).
     pub pipe: Option<usize>,
 }
 
@@ -394,6 +393,10 @@ pub struct NodeCore {
     /// The link's call before the active site is left (it tells a Site Manager reached by
     /// the link, §N.43.3).
     on_leave: Mutex<Option<crate::link::sites::OnLeave>>,
+    /// The Site Manager the hosting program runs beside this Node (its folder, and the
+    /// address its machines reach it on): this machine is that site's own
+    /// ([`NodeCore::set_own_site_manager`]).
+    own_site_manager: Mutex<Option<(PathBuf, String)>>,
     /// Reads the link's state (its slot, connected or not; §N.43.1), once the link started.
     link_state: Mutex<Option<crate::link::sites::LinkState>>,
     /// Reads the link client's whole status (the status's `link`), once the link started.

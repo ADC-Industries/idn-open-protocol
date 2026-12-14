@@ -299,7 +299,7 @@ struct Incoming {
 
 /// Whether `f` is a sound block taken already (the same block, not a copy), remembering
 /// it if not: a shared encoder a receiver just joined passes on the blocks waiting in its
-/// input, which came to the receiver straight too (bug run 2026-12: heard twice, older
+/// input, which came to the receiver straight too (heard twice, older
 /// after newer).
 pub(super) fn sound_sent_before(
     sent: &mut VecDeque<std::sync::Weak<MediaFrame>>,
@@ -350,7 +350,7 @@ pub(super) const RINGS_ANSWER_WAIT: Duration = Duration::from_secs(2);
 /// take them (`candidate`), until they are `offered` and it answered, and on them once it
 /// said yes (`answered`; a no makes it no candidate). The rings are offered with the first
 /// block they number, and a joined block isn't one: joined from the start, a sound-only
-/// output's blocks never reached them and they were never offered (bug run 2026-12).
+/// output's blocks never reached them and they were never offered.
 /// `waiting`: since when an offer is unanswered; past [`RINGS_ANSWER_WAIT`] its sound is
 /// joined as asked (unjoined again if it says yes later).
 pub(super) fn rings_unjoined(
@@ -372,7 +372,7 @@ pub(super) fn rings_unjoined(
 /// The least a packet of sound to this receiver holds, ms (0: each block as it comes):
 /// what it asked (`x_idn_audio_ms`), at least `SLOW_PATH_MS` on a slow path. 0 while its
 /// sound goes unjoined for this machine's rings ([`rings_unjoined`]): a joined block isn't
-/// one the rings numbered, so it counted as there already and was lost (bug run 2026-12).
+/// one the rings numbered, so it counted as there already and was lost.
 pub(super) fn bundle_ms(asked: u32, slow_path: bool, on_rings: bool) -> u32 {
     if on_rings {
         0
@@ -548,7 +548,7 @@ impl<'a> FrameLoop<'a> {
             (f, false)
         };
         // HX frames dropped for the newest: the stream starts again on a keyframe, which
-        // the shared encoder is asked for (bug run 2026-12: the next P-frame went out after
+        // the shared encoder is asked for (the next P-frame went out after
         // the gap, a broken picture until the encoder's own keyframe).
         if dropped_hx && self.hx_started {
             self.hx_started = false;
@@ -600,7 +600,7 @@ impl<'a> FrameLoop<'a> {
         if before_move || before_key {
             // The picture is held back, not its sound: it goes alone, as the frame queue
             // keeps it for a picture it drops (the whole frame went, and with it the sound
-            // of every picture until the keyframe; bug run 2026-12).
+            // of every picture until the keyframe).
             return match audio_part(&f) {
                 Some(sound) => {
                     cx.cache.machine.number_like(&f, &sound);
@@ -650,7 +650,7 @@ impl<'a> FrameLoop<'a> {
             r.sent = None;
         }
         // QUIC's driver skipped a picture this receiver was counted as having: the next is
-        // whole, not an update against a picture it never got (§E.15.3; bug run 2026-12).
+        // whole, not an update against a picture it never got (§E.15.3).
         if let Some(Path::Quic { broken, .. }) = &self.path
             && broken.swap(false, Ordering::Relaxed)
             && let Some(r) = self.regions.as_mut()
@@ -683,7 +683,7 @@ impl<'a> FrameLoop<'a> {
         }
         // On multicast the stream's one sender puts the frame on the wire (§6.4): nothing is
         // made for this receiver, which is credited with what the stream sent while it was
-        // on it (bug run 2026-12: a message was made for it, thrown away, and counted, and
+        // on it (a message was made for it, thrown away, and counted, and
         // drove its rate control).
         let multicast = matches!(self.path, Some(Path::Multicast));
         let msgs = if multicast {

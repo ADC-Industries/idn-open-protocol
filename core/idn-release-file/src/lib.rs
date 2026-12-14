@@ -566,7 +566,7 @@ pub fn make_signed(
     // Written beside `out` and put in its place only once every package copied is the
     // one signed: a package changed during the PIN and the touch (a build still writing
     // it) was signed over other bytes, and `out` the same as a package was emptied before
-    // it was read (a bug round).
+    // it was read.
     let canon = |p: &Path| std::fs::canonicalize(p).ok();
     if packages
         .iter()
@@ -1052,7 +1052,7 @@ impl Store {
     pub fn upload_done(&self) -> io::Result<Manifest> {
         // Checked under a name of its own: an upload started meanwhile (a piece at 0)
         // makes a new file instead of cutting this one short, and this one's refusal
-        // removes this one only (bug run 2026-12). (A `.part` name: left out of backups.)
+        // removes this one only. (A `.part` name: left out of backups.)
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let checking = self

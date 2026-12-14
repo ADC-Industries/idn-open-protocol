@@ -538,7 +538,7 @@ impl GpuView {
             };
             ffi::gs_effect_set_vec3(param(c"color_range_min"), &v3(s.range_min));
             ffi::gs_effect_set_vec3(param(c"color_range_max"), &v3(s.range_max));
-            // HDR: tone-mapped in the effect (bug run 2026-12: drawn as SDR).
+            // HDR: tone-mapped in the effect (drawn as SDR).
             let technique = match s.tone {
                 Some(t) => {
                     ffi::gs_effect_set_float(param(c"hdr_white"), t.white.max(1.0));
@@ -941,8 +941,7 @@ fn destroy(set: Set) {
 impl Drop for GpuView {
     fn drop(&mut self) {
         // (Owned here: no lock taken around OBS's graphics. A poisoned lock is taken as
-        // is, like `lock_ok`: a panic here would cross OBS's extern "C" destroy; bug run
-        // 2026-12.)
+        // is, like `lock_ok`: a panic here would cross OBS's extern "C" destroy.)
         let s = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         for set in s.sets.iter_mut().filter_map(Option::take) {
             destroy(set);

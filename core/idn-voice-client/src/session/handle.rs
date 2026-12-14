@@ -116,7 +116,7 @@ impl Shared {
             }
             // A leave waiting of a channel joined again here: the app joined it after the
             // leave (else it wouldn't be joined again), so the leave mustn't follow the
-            // join it is now behind (bug run 2026-12).
+            // join it is now behind.
             ob.take_cmds(|c| {
                 serde_json::from_str::<Value>(c).is_ok_and(|v| {
                     v["t"] == "leave"
@@ -225,7 +225,7 @@ impl Shared {
             if st.have.len() > idn_voice_audio::have::MAX {
                 // A talker restored from a saved `have` and not heard since goes first
                 // (older than any heard: else the new talker went at once, and a resume
-                // sent its talk again; bug run 2026-12), then the least recently heard.
+                // sent its talk again), then the least recently heard.
                 let oldest = st
                     .have
                     .keys()
@@ -766,7 +766,7 @@ mod tests {
     }
 
     /// Joined, then left and joined again while the link was down: a fresh session joins
-    /// the channel again and doesn't leave it after (bug run 2026-12).
+    /// the channel again and doesn't leave it after.
     #[test]
     fn a_leave_then_a_join_while_away_ends_joined_on_a_fresh_session() {
         use crate::outbox::Cmd;
@@ -812,7 +812,7 @@ mod tests {
     }
 
     /// A full `have` restored from a saved resume: a new talker is kept, one restored and
-    /// not heard since goes in its place (bug run 2026-12).
+    /// not heard since goes in its place.
     #[test]
     fn a_new_talker_is_kept_in_a_full_restored_have() {
         let max = idn_voice_audio::have::MAX as u32;

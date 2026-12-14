@@ -161,7 +161,7 @@ impl Captioner {
     pub fn next_frame(&mut self, fps: f64, clear_after: f64) -> Vec<u8> {
         self.frames += 1;
         // Quiet from when the last text went out, not from when it was queued: a long
-        // backlog's last rows were erased a frame after they showed (bug run 2026-12).
+        // backlog's last rows were erased a frame after they showed.
         if self.queue.is_empty() {
             self.quiet += 1;
         } else {

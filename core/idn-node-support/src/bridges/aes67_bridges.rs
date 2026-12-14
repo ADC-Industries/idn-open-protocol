@@ -89,7 +89,7 @@ impl Aes67Send {
         Ok(s)
     }
 
-    /// The command. A send stays at 48 kHz, AES67's rate, whatever the machine's (a bug run:
+    /// The command. A send stays at 48 kHz, AES67's rate, whatever the machine's (
     /// at a 96 or 44.1 kHz site every 48 kHz-only receiver went silent); IDN's sound
     /// is converted to it.
     pub(super) fn command(&self) -> Vec<String> {

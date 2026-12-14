@@ -135,8 +135,8 @@ pub fn parse_clock_mark(metadata: Option<&str>) -> Option<(String, bool)> {
         return None;
     }
     // The tag alone, as `clock_metadata` (and `with_paced`) writes it, with a name that
-    // needs no unescaping: read in place (in a site every sound block carries it; bug run
-    // 2026-12: each was parsed as XML). (A name holds no quote or space: the paced form's
+    // needs no unescaping: read in place (in a site every sound block carries it;
+    // each was parsed as XML). (A name holds no quote or space: the paced form's
     // ending is never read as part of one.)
     if let Some(r) = m.strip_prefix(r#"<x_idn_clock gm=""#) {
         let (gm, paced) = match r.strip_suffix(r#"" paced="site"/>"#) {
@@ -576,8 +576,7 @@ pub fn ping(id: u64, t_us: u64) -> String {
 /// Unix epoch) for measuring clock offsets (`sync/1`, §E.14.3).
 #[doc(hidden)]
 pub fn pong_for(e: &Element) -> String {
-    // (The clock this side stamps its frames with: sync/1 compares the two; bug run
-    // 2026-11-25.)
+    // (The clock this side stamps its frames with: sync/1 compares the two.)
     let rt = crate::api::timestamp_now() / 10;
     element(
         "x_idn_pong",

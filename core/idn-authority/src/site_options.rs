@@ -90,7 +90,7 @@ impl Authority {
     ) -> io::Result<u64> {
         let (version, xml, online) = {
             // The device's name beside a device scope, for the operator: its newest
-            // certificate's, as everywhere else (bug run 2026-12: was its oldest).
+            // certificate's, as everywhere else (was its oldest).
             let name = match scope {
                 idn_open_protocol::trust::options::OptionScope::Device(fp) => {
                     self.device_name(fp).unwrap_or_default()

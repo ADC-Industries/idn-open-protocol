@@ -375,7 +375,8 @@ impl Streams {
         sink.finish(&info)
     }
 
-    /// The file at `path` to the library as upload `id` (what its `upload` request gave).
+    /// The file at `path` to the library as upload `id` (what its `upload` request gave),
+    /// after the bytes the library holds of it (`from`).
     pub(crate) fn push(&self, id: &str, path: &Path) -> io::Result<Reply> {
         let size = std::fs::metadata(path)?.len();
         let version = crate::index::sha256_of(path, 0)?;
@@ -409,11 +410,11 @@ impl Streams {
         }
         s.flush()?;
         // The library checks the whole file before it answers: a big one takes a while.
+        // How it went is the upload's state to say (`upload_state`: cut there, the bytes
+        // are pushed again), whatever this answer is or if it never comes.
         s.set_read_timeout(Some(Duration::from_secs(600)));
-        Ok(match answer(read_json(s.as_mut())?)? {
-            Ok(_) => Reply::Ok(Vec::new()),
-            Err(r) => r,
-        })
+        let _ = read_json(s.as_mut());
+        Ok(Reply::Ok(Vec::new()))
     }
 }
 
@@ -422,6 +423,7 @@ mod tests {
     use super::*;
     use crate::Library;
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// A library served over loopback streams, each one a connection, as `peer`.
     fn served(lib: &Arc<LibraryServer>) -> impl Dial {
@@ -515,6 +517,91 @@ mod tests {
         assert!(lib.add_root("Elsewhere", "/tmp").is_err());
         lib.delete(&id, "test").unwrap();
         assert!(lib.catalog().unwrap().items.is_empty());
+    }
+
+    /// A stream that counts the bytes written to it and, when `left` is set, fails after
+    /// that many (a connection cut).
+    struct Cutting {
+        inner: Box<dyn LibraryStream>,
+        left: Option<usize>,
+        sent: Arc<AtomicU64>,
+    }
+
+    impl Read for Cutting {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+
+    impl Write for Cutting {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let want = match self.left {
+                Some(0) => return Err(io::ErrorKind::ConnectionReset.into()),
+                Some(n) => buf.len().min(n),
+                None => buf.len(),
+            };
+            let n = self.inner.write(&buf[..want])?;
+            if let Some(left) = &mut self.left {
+                *left -= n;
+            }
+            self.sent.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl LibraryStream for Cutting {
+        fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+            self.inner.set_read_timeout(timeout);
+        }
+    }
+
+    /// An upload whose push is cut part way goes on after what the library holds: the
+    /// file arrives whole and checked, and the bytes before the cut aren't sent again.
+    #[test]
+    fn an_upload_cut_part_way_goes_on() {
+        let base = idn_common::testing::TempDir::new("lib-streams-cut");
+        let dir = base.join("library");
+        let server = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        let inner = served(&server);
+        // File streams counted; the first one cut after 300 000 bytes.
+        let sent = Arc::new(AtomicU64::new(0));
+        let pushes = Arc::new(AtomicU64::new(0));
+        let (sent2, pushes2) = (sent.clone(), pushes.clone());
+        let dial = move |bulk: bool| -> io::Result<Box<dyn LibraryStream>> {
+            let s = inner.dial(bulk)?;
+            if !bulk {
+                return Ok(s);
+            }
+            let left = (pushes2.fetch_add(1, Ordering::Relaxed) == 0).then_some(300_000);
+            Ok(Box::new(Cutting {
+                inner: s,
+                left,
+                sent: sent2.clone(),
+            }))
+        };
+        let lib = Library::over(dial, Duration::from_secs(5)).unwrap();
+
+        let bytes: Vec<u8> = (0..700_000u32).map(|i| (i % 253) as u8).collect();
+        let local = base.join("Cut short.mp4");
+        std::fs::write(&local, &bytes).unwrap();
+        let mut seen = 0;
+        let (id, existing) = lib.upload(&local, "", &mut |n, _| seen = n).unwrap();
+        assert!(!existing);
+        assert_eq!(pushes.load(Ordering::Relaxed), 2, "cut once, pushed again");
+        assert_eq!(std::fs::read(dir.join("Cut short.mp4")).unwrap(), bytes);
+        assert_eq!(
+            lib.item(&id).unwrap().sha256,
+            Some(crate::index::sha256_of(&local, 0).unwrap())
+        );
+        // The library counted each byte once, and the second push sent only the rest
+        // (a push from the start would have sent a million bytes and more).
+        assert_eq!(seen, bytes.len() as u64);
+        let sent = sent.load(Ordering::Relaxed);
+        assert!(sent >= bytes.len() as u64, "{sent}");
+        assert!(sent < bytes.len() as u64 + 10_000, "{sent}");
     }
 
     /// What isn't the protocol is answered or ended, never taken: an unknown operation,

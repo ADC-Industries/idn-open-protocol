@@ -207,7 +207,7 @@ fn fill(f: &mut Frame, r: Rect, c: Ycc) {
         return;
     }
     // Written in place, as the paste of a solid picture writes it (one was made for every
-    // border side and label strip of every tile, each frame; bug run 2026-12).
+    // border side and label strip of every tile, each frame).
     let (fw, cw) = (f.width, Frame::chroma_width(f.width));
     let cn = Frame::chroma_width(w).min(cw.saturating_sub(x / 2));
     let [py, pcb, pcr] = f.planes_mut();

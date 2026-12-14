@@ -360,7 +360,7 @@ fn fixed_buffer(supported: &cpal::SupportedBufferSize, want: u32) -> Option<u32>
 /// `channels` where the device offers them together in its default sample format, else
 /// the count asked at its default rate (its channels matter more than a converter), else
 /// the rate asked with its default count, else its default. A card run at the rate its sound is wanted at passes it through,
-/// with no converter and its delay (code review). Windows' shared engine runs at the
+/// with no converter and its delay. Windows' shared engine runs at the
 /// device's mix format whatever is asked (it converts on its own, and the low-latency
 /// mode needs that format): the rate asked is not taken there.
 fn pick_format(

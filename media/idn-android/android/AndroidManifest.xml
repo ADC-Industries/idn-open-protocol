@@ -9,4 +9,7 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <!-- mDNS (finding sources and the site) on Wi-Fi. -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Wi-Fi is used where there is one, never required: a device on Ethernet alone (a
+         TV box) can install the app. -->
+    <uses-feature android:name="android.hardware.wifi" android:required="false" />
 </manifest>

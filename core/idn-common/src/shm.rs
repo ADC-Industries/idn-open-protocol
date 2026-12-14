@@ -323,7 +323,7 @@ mod share {
                             Ok(c) => {
                                 let _ = serve(server, c);
                             }
-                            // (Out of descriptors: no busy spin, deep bug run 2026-11-09.)
+                            // (Out of descriptors: no busy spin.)
                             Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
                         }
                     }
@@ -351,7 +351,7 @@ mod share {
     /// One request: the asker's account checked, then the region's descriptor.
     fn serve(s: &Server, mut c: UnixStream) -> io::Result<()> {
         // (Short: one at a time, and a program of this account saying nothing held the
-        // others up 2 s each; bug run 2026-11-25. A request is 80 bytes, local.)
+        // others up 2 s each. A request is 80 bytes, local.)
         c.set_read_timeout(Some(Duration::from_millis(200)))?;
         // Programs of this account (as the 0600 of a named region), or of another account
         // when both are in the trusted group.

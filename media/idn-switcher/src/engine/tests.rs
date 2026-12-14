@@ -287,7 +287,6 @@ fn the_gpu_writes_420_only_for_a_420_feed() {
 
 /// A mix's multiview tile (§S.11): a mix that follows the program shows the program's
 /// scene (its own buses are never set: the tile was black), others their own program bus
-/// (code review 2026-12).
 #[test]
 fn a_following_mix_tile_shows_the_programs_scene() {
     let mix = |follow: bool, program: Option<u32>| MixState {
@@ -310,7 +309,7 @@ fn a_following_mix_tile_shows_the_programs_scene() {
 
 /// A sound-track recording whose writer is behind (its queue full) gets a frame's sound
 /// with a later frame's, stamped from its own start; past 2 s behind, the oldest is
-/// dropped and counted, never lost without a word (code review 2026-12: each such frame
+/// dropped and counted, never lost without a word (each such frame
 /// was dropped, a gap in every track).
 #[test]
 fn a_slow_track_writer_gets_the_sound_later() {
@@ -363,7 +362,7 @@ fn a_slow_track_writer_gets_the_sound_later() {
 
 /// An arriving picture's chroma (§S.2a): the codec its header names first (H.264 is 4:2:0
 /// whatever planes a decoder gives), then its planes (half the chroma rows is 4:2:0
-/// whatever the layout says), then its layout (code review 2026-12). (Gated on the
+/// whatever the layout says), then its layout. (Gated on the
 /// feature only for the literal's `gpu` field: no GPU is used.)
 #[cfg(feature = "gpu")]
 #[test]
@@ -432,7 +431,7 @@ fn an_inputs_chroma_is_its_codecs_then_its_planes() {
 }
 
 /// A title replaced while the titles' thread draws its old copy keeps the new one: the old
-/// drawing is not shown over it (bug run 2026-12: the old graphic stayed on air).
+/// drawing is not shown over it (the old graphic stayed on air).
 #[test]
 fn an_old_titles_drawing_does_not_land_over_the_new_one() {
     use crate::title::{Text, Title};
@@ -465,7 +464,7 @@ fn an_old_titles_drawing_does_not_land_over_the_new_one() {
 }
 
 /// A moving title whose picture can no longer be read is not read again at every tick of
-/// the titles' thread (bug run 2026-12: four times a second, for as long as it existed).
+/// the titles' thread (four times a second, for as long as it existed).
 #[test]
 fn a_moving_title_that_cannot_be_drawn_is_tried_again_later() {
     use crate::title::{Layer, LayerKind, Text, Title};
@@ -514,7 +513,7 @@ fn a_moving_title_that_cannot_be_drawn_is_tried_again_later() {
 }
 
 /// A restarted frame clock drops the Preview output's lanes an earlier run made, as it
-/// does the program's and the monitor's (bug run 2026-12: an input's sound stayed mixed
+/// does the program's and the monitor's (an input's sound stayed mixed
 /// into the Preview output under every later preview).
 #[test]
 fn a_restarted_clock_drops_earlier_preview_lanes() {
@@ -537,8 +536,8 @@ fn a_restarted_clock_drops_earlier_preview_lanes() {
 }
 
 /// Desks' feeds are routed again after a route failed (in a while, not at once) and when
-/// a mix is made after the desk spoke, not only when a desk's list changes (bug run
-/// 2026-12: neither was ever routed).
+/// a mix is made after the desk spoke, not only when a desk's list changes (
+/// neither was ever routed).
 #[test]
 fn desks_feeds_are_routed_again_after_a_failure_and_for_a_new_mix() {
     let t0 = Instant::now();
@@ -566,7 +565,7 @@ fn desks_feeds_are_routed_again_after_a_failure_and_for_a_new_mix() {
 }
 
 /// A scene saved with a fading layer's visibility changed stops the fade; saved as read,
-/// it goes on (bug run 2026-12: a layer hidden while fading in kept rising, then popped).
+/// it goes on (a layer hidden while fading in kept rising, then popped).
 #[test]
 fn a_scene_edit_that_changes_a_fading_layer_stops_its_fade() {
     let sw = Switcher::start(SwitcherConfig {
@@ -605,7 +604,7 @@ fn a_scene_edit_that_changes_a_fading_layer_stops_its_fade() {
 }
 
 /// A new global layer made after one with the highest id still gets an id that can be
-/// named (bug run 2026-12: it got one past the highest, refused from then on).
+/// named (it got one past the highest, refused from then on).
 #[test]
 fn a_new_global_layer_after_the_highest_id_can_be_named_again() {
     let sw = Switcher::start(SwitcherConfig {
@@ -682,7 +681,7 @@ fn a_refused_title_leaves_the_old_ones_data() {
 }
 
 /// A data source given through the library with a negative or NaN time doesn't end the
-/// data thread (bug run 2026-12: it panicked, and every title's data stopped).
+/// data thread (it panicked, and every title's data stopped).
 #[test]
 fn a_data_source_with_bad_times_does_not_end_the_data_thread() {
     use crate::title::{Text, Title};
@@ -718,7 +717,7 @@ fn a_data_source_with_bad_times_does_not_end_the_data_thread() {
 }
 
 /// Inputs still heard keep their lanes when the list changes (a reorder, another gone);
-/// only the one gone is dropped (bug run 2026-12: all were made again, silent until full).
+/// only the one gone is dropped (all were made again, silent until full).
 #[test]
 fn inputs_still_heard_keep_their_lanes() {
     let sw = Switcher::start(SwitcherConfig {

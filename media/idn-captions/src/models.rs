@@ -9,7 +9,7 @@ use std::time::Duration;
 
 /// Where the models come from: whisper.cpp's own, on Hugging Face, at a fixed commit
 /// (its last, 2024-10-29) so the files can't change under us; each is checked against
-/// [`MODEL_PINS`] too (a bug round). New pins: `scripts/dev/model-hashes.sh`.
+/// [`MODEL_PINS`] too. New pins: `scripts/dev/model-hashes.sh`.
 pub const MODELS: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/";
 /// Each model's exact size and SHA-256 (Hugging Face's own record of the file at that
 /// commit, looked up 2026-11-10).
@@ -461,7 +461,7 @@ mod tests {
     }
 
     /// Every offered model has a pin; a model on disk is taken only when it is the pinned
-    /// file, checked once (a bug round).
+    /// file, checked once.
     #[test]
     fn models_on_disk_are_taken_only_when_they_match_their_pin() {
         for (name, _, _) in MODEL_LIST {

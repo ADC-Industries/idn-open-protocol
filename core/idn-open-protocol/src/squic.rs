@@ -238,7 +238,7 @@ impl SquicServer {
                 }
                 // An address is proven (a QUIC Retry answered) before it takes a place:
                 // made-up first packets claiming an address hold none of its places. The
-                // sender's quinn follows the Retry by itself (bug run 2026-12).
+                // sender's quinn follows the Retry by itself.
                 if !incoming.remote_address_validated() {
                     let _ = incoming.retry();
                     continue;
@@ -285,7 +285,7 @@ impl SquicServer {
     /// Switches the credentials for new connections (the next session may use the other
     /// kind: passphrase or device certificate). The Retry token key stays: a sender that
     /// got its Retry just before still gets in (a new config made a new key, and its
-    /// token no longer checked; bug run 2026-12).
+    /// token no longer checked).
     pub fn set_creds(&self, creds: &Creds) -> io::Result<()> {
         let crypto = server_crypto(creds)?;
         let mut c = self.config.lock_ok();
@@ -380,7 +380,7 @@ async fn read_stream(
         if rs.read_exact(&mut len).await.is_err() {
             return;
         }
-        // (In constant time too, as at the start; bug run 2026-12.)
+        // (In constant time too, as at the start.)
         if !crate::trust::proto::same(&head[..16], &token.lock_ok().current) {
             let _ = rs.stop(1u32.into());
             return;
@@ -755,7 +755,6 @@ mod tests {
 
     /// Credentials set again between a sender's Retry and its answer (a new session) leave
     /// the Retry token good: a new config made a new token key, and the sender was refused
-    /// (bug run 2026-12).
     #[test]
     fn a_retry_given_before_set_creds_still_checks() {
         use std::net::UdpSocket;

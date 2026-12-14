@@ -45,7 +45,7 @@ impl Read for ByDeadline {
         let n = self.s.read(b)?;
         // Each 64 KiB that comes earns a second more: an upload of a large body (a media
         // file, a release) was cut off after 10 s however fast it came; one sent a byte at
-        // a time still ends by the first deadline (deep bug run 2026-11-09).
+        // a time still ends by the first deadline.
         self.end += Duration::from_secs_f64(n as f64 / 65_536.0);
         Ok(n)
     }
@@ -105,7 +105,7 @@ impl Server {
     /// Serves `listener` until `stop`, each connection on a thread of its own. Returns at
     /// once, with the accept thread: once `stop` is set, the listener is closed (its port
     /// free), the WebSockets end (within about a second) and the connections are waited
-    /// for (up to 3 s) before the thread ends, so joining it is a whole stop (a bug run:
+    /// for (up to 3 s) before the thread ends, so joining it is a whole stop (
     /// a host's stop left the port taken and a client's WebSocket keeping the
     /// state).
     pub fn start(
@@ -283,7 +283,7 @@ fn taken(resp: &Response) -> Option<(RunSocket, Option<StillAllowed>)> {
 }
 
 /// An upgraded connection as a server's WebSocket: messages and frames of 1 MiB at most
-/// (a bug run: tungstenite's 64 MiB passed by the bodies' 64 KiB), ended as soon as
+/// (tungstenite's 64 MiB passed by the bodies' 64 KiB), ended as soon as
 /// `still` says it may no longer go on (looked at about once a second).
 fn socket(io: Box<dyn Duplex>, still: Option<StillAllowed>) -> WebSocket {
     let io: Box<dyn Duplex> = match still {

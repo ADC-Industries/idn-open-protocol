@@ -65,15 +65,68 @@ pub(crate) fn make(dir: &Path, skip: &[&str], passphrase: &str) -> io::Result<Ve
 /// Why a restore is refused into a site machines have joined.
 pub(crate) const MACHINES_JOINED: &str = "machines have joined this site: restore only into a Site Manager that only its own machine has joined";
 
-/// Whether machines have joined the site (§SM.8: a restore is for a Site Manager with
-/// none yet). The machine this Site Manager runs on doesn't count: it is given a
-/// certificate from the restored keys at the start.
-pub(crate) fn machines_joined(a: &idn_authority::Authority) -> bool {
-    let host = idn_open_protocol::backup::site_host()
-        .map(|(spki, _)| idn_open_protocol::trust::pki::fingerprint(&spki));
-    a.devices()
+/// In the Site Manager's folder: the key fingerprint of the machine it runs on
+/// (`Config::host`, else `IDN_SITE_HOST_SPKI`), written at each start, none: no file.
+/// Of this machine, not of the site: never in a backup, kept through a restore.
+pub(crate) const THIS_MACHINE: &str = "this-machine.txt";
+/// In the Site Manager's folder: the key fingerprints of the services this machine's host
+/// joined with `join_own_site`, one a line. Of this machine, as [`THIS_MACHINE`].
+pub(crate) const OWN_SERVICES: &str = "own-services.txt";
+
+/// One writer of [`OWN_SERVICES`] at a time (services joining at once).
+static OWN_SERVICES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The machine this Site Manager runs on, noted at its start ([`THIS_MACHINE`]).
+pub(crate) fn note_this_machine(dir: &Path, fingerprint: Option<&str>) -> io::Result<()> {
+    let f = dir.join(THIS_MACHINE);
+    match fingerprint {
+        Some(fp) => idn_common::fsutil::write(&f, format!("{fp}\n")),
+        None => match std::fs::remove_file(&f) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+    }
+}
+
+/// A service of this machine joined by its host ([`OWN_SERVICES`]); already noted: kept.
+pub(crate) fn note_own_service(dir: &Path, fingerprint: &str) -> io::Result<()> {
+    use idn_common::sync::LockOk as _;
+    let _one = OWN_SERVICES_LOCK.lock_ok();
+    let f = dir.join(OWN_SERVICES);
+    let mut s = std::fs::read_to_string(&f).unwrap_or_default();
+    if s.lines().any(|l| l.trim() == fingerprint) {
+        return Ok(());
+    }
+    if !s.is_empty() && !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s.push_str(fingerprint);
+    s.push('\n');
+    idn_common::fsutil::write(&f, s)
+}
+
+/// This machine's own members of the site: [`THIS_MACHINE`] and [`OWN_SERVICES`].
+fn own_members(dir: &Path) -> std::collections::HashSet<String> {
+    [THIS_MACHINE, OWN_SERVICES]
         .iter()
-        .any(|d| Some(&d.fingerprint) != host.as_ref())
+        .filter_map(|f| std::fs::read_to_string(dir.join(f)).ok())
+        .flat_map(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Whether machines have joined the site (§SM.8: a restore is for a Site Manager with
+/// none yet). This machine's own members don't count: the machine the Site Manager runs
+/// on (it is given a certificate from the restored keys at the start) and the services
+/// its host joined with `join_own_site` (each joins the restored site anew).
+pub(crate) fn machines_joined(a: &idn_authority::Authority, dir: &Path) -> bool {
+    let own = own_members(dir);
+    a.devices().iter().any(|d| !own.contains(&d.fingerprint))
 }
 
 /// A site's backup `data` staged in the Site Manager's folder `dir` to take its place at
@@ -251,8 +304,7 @@ fn files_in(folder: &Path) -> Vec<(String, u64, u64)> {
 }
 
 /// How this site's scheduled backups made on this host start: the host and the site's id,
-/// so a shared folder's other Site Managers' backups are never taken for ours (bug run
-/// 2026-12).
+/// so a shared folder's other Site Managers' backups are never taken for ours.
 fn own_prefix(host: &str, site: &str) -> String {
     format!("{PREFIX}{host}-{site}-")
 }
@@ -310,7 +362,7 @@ fn prune(folder: &Path, own: &str, keep: usize) {
 
 /// Whether a scheduled backup is due at `now` (seconds since 1970). A last run in the
 /// future (made while the clock was set ahead) counts as due: else none ran until the
-/// clock caught up with it (bug run 2026-12).
+/// clock caught up with it.
 fn is_due(s: &Schedule, now: u64) -> bool {
     s.on && (s.last_at > now || now - s.last_at >= u64::from(s.every_hours) * 3600)
 }
@@ -338,8 +390,7 @@ impl State {
                 return Err("folder: a full path (empty: the Site Manager's own)".into());
             }
             // Not inside the Site Manager's folder (but its own `backups`, the default): each
-            // backup carried all the earlier ones, until too large to make (bug run
-            // 2026-11-25).
+            // backup carried all the earlier ones, until too large to make.
             let inside = |p: &Path| {
                 let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
                 canon(p).starts_with(canon(&self.dir))
@@ -400,7 +451,7 @@ impl State {
         let made = (|| -> io::Result<String> {
             std::fs::create_dir_all(&folder)?;
             // A folder inside the Site Manager's own (saved before that was refused) left
-            // out too, else each backup carries the earlier ones (bug run 2026-11-25).
+            // out too, else each backup carries the earlier ones.
             let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
             let inner = canon(&folder)
                 .strip_prefix(canon(&self.dir))
@@ -431,7 +482,7 @@ impl State {
             Ok(name)
         })();
         // The schedule as it is now (changed meanwhile, perhaps: turned off, another
-        // folder): only what this backup says is written back (bug run 2026-11-24).
+        // folder): only what this backup says is written back.
         let mut s = load(&self.dir);
         s.last_at = idn_common::epoch::secs();
         match &made {
@@ -447,6 +498,11 @@ impl State {
         }
         let _ = store(&self.dir, &s);
         made.map_err(|e| e.to_string())
+    }
+
+    /// The folder the scheduled backups go to.
+    pub(super) fn backups_folder(&self) -> PathBuf {
+        folder_of(&self.dir, &load(&self.dir))
     }
 
     /// Once a minute: a backup when one is due.
@@ -487,7 +543,7 @@ mod tests {
     use super::*;
 
     /// Oldest first by when they were made, the name only breaking a tie: named against
-    /// their age here (bug run 2026-12: the test passed on name order alone).
+    /// their age here (the test passed on name order alone).
     #[test]
     fn only_backup_files_are_listed_oldest_first() {
         let d = idn_common::testing::TempDir::new("idn-sm-backups");
@@ -508,7 +564,7 @@ mod tests {
     }
 
     /// A last run in the future (the clock was ahead then) doesn't stop the schedule until
-    /// the clock gets there (bug run 2026-12).
+    /// the clock gets there.
     #[test]
     fn a_last_run_in_the_future_leaves_a_backup_due() {
         let now = 1_765_000_000;
@@ -528,7 +584,7 @@ mod tests {
     }
 
     /// A shared folder: only this site's own backups on this host are pruned, never another
-    /// host's, another site's, a hand-made download or anything else (bug run 2026-12).
+    /// host's, another site's, a hand-made download or anything else.
     #[test]
     fn pruning_takes_only_our_own_backups() {
         let d = idn_common::testing::TempDir::new("idn-sm-backups-prune");

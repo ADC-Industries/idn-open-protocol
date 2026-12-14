@@ -303,8 +303,8 @@ pub struct Enrollment {
     /// run), and a wake-up for waiters.
     options: Mutex<Arc<super::options::SiteOptions>>,
     /// The CA fingerprint of the site the options came from (`options.ca`): another
-    /// site's options give way to the new site's whatever their version (bug run
-    /// 2026-11-25: a previous site's higher version kept its options in force).
+    /// site's options give way to the new site's whatever their version (
+    /// a previous site's higher version kept its options in force).
     options_ca: Mutex<String>,
     options_cv: Condvar,
     /// Pairings relayed for clients (idn-node.md §N.42.3): the next ticket, and each

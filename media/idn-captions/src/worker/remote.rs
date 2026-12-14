@@ -287,7 +287,7 @@ impl Remote {
             State::Loading { mut w, id, since } => match w.poll(id) {
                 // The load given the worker's timeout, as the first load in `open`: one
                 // stuck in it (a GPU driver, a stalled disk) is stopped and started again
-                // as one that ended (bug run 2026-12: it was waited for forever).
+                // as one that ended (it was waited for forever).
                 None if now.saturating_duration_since(since) >= self.timeout => {
                     w.kill();
                     self.died(

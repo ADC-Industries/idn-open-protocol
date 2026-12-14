@@ -58,7 +58,7 @@ fn files_of(dir: &Path, skip: &[&str]) -> io::Result<Vec<(String, PathBuf)>> {
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
                 .collect();
             // A name to skip, and what was set aside under it (`restore-pending.failed-…`:
-            // another site's keys came back with each later backup; bug run 2026-11-25).
+            // another site's keys came back with each later backup).
             // A name with a `/` skips that path under the folder (`voice/rec`).
             let joined = rel.join("/");
             if rel.first().is_some_and(|f| {
@@ -126,7 +126,7 @@ pub fn make_with(
         body.extend_from_slice(b);
     }
     // A file gone since the folder was listed (a save's temporary file, renamed over its
-    // target meanwhile) is left out: it failed the whole backup (bug run 2026-12).
+    // target meanwhile) is left out: it failed the whole backup.
     let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
     for (rel, p) in &files {
         // The size looked at before the file is read (a large file was
@@ -166,7 +166,7 @@ pub fn make_with(
     let nonce = crate::random::secure_random::<12>();
     // The file is put together in `body` itself: what goes before the files moved in ahead
     // of them, the archive sealed in place (the files were held three times at once, near
-    // 1.5 GB at the largest; bug run 2026-12).
+    // 1.5 GB at the largest).
     let mut front = MAGIC.to_vec();
     front.extend_from_slice(&salt);
     front.extend_from_slice(&nonce);
@@ -242,8 +242,8 @@ pub fn open(data: &[u8], passphrase: &str) -> io::Result<(Manifest, Files)> {
         at = end;
     }
     // The files copied out from the last, `buf` cut back behind each: the archive and its
-    // files are not held whole at once (with the backup itself, three copies of it; bug run
-    // 2026-12). Its memory given back once a quarter of it is free.
+    // files are not held whole at once (with the backup itself, three copies of it).
+    // Its memory given back once a quarter of it is free.
     buf.truncate(at);
     let mut files = Vec::with_capacity(places.len());
     for (rel, from) in places.into_iter().rev() {
@@ -342,7 +342,7 @@ pub fn stage_with(files: &[(String, Vec<u8>)], dir: &Path, devices: &[u8]) -> io
 /// Beside a staged restore: the site's machine list as it was then.
 const STAGED_GUARD: &str = "restore-pending.devices";
 /// Beside a staged restore while it is being put in place: one cut short (a power cut,
-/// a full disk) is put in place again at the next start (a bug review: its machine list
+/// a full disk) is put in place again at the next start (its machine list
 /// already written no longer matched, and the folder stayed half restored, the whole copy
 /// set aside). It holds the tries so far: one that fails every time is set aside after
 /// [`APPLY_TRIES`] (each failure stops the start).
@@ -367,7 +367,7 @@ pub fn stage_note(dir: &Path, note: &str) -> io::Result<()> {
 /// Marks `dir` as restored, with what follows a restore still to do by its application
 /// (new ids, what the backup can't know voided), and the application's `note`. The mark
 /// stays until [`renewed`], over restarts: kept only in memory, a renewal that failed or
-/// was cut short was never tried again (bug run 2026-12).
+/// was cut short was never tried again.
 pub fn mark_renew(dir: &Path, note: &str) -> io::Result<()> {
     idn_common::fsutil::write(&dir.join(RENEW_PENDING), note)
 }
@@ -392,7 +392,7 @@ fn devices_now(dir: &Path) -> Vec<u8> {
 /// At start, before the folder is used: a staged restore takes its place (its files over
 /// the folder's). Whether there was one. Not when machines joined the site since it was
 /// staged, nor a week later (it replaced the site's keys at whatever start came next, and
-/// every machine that joined meanwhile dropped off; a bug round): then set aside
+/// every machine that joined meanwhile dropped off): then set aside
 /// (`restore-pending.not-used-TIME`) and said.
 pub fn apply_staged(dir: &Path) -> io::Result<bool> {
     apply_staged_with(dir, &|| devices_now(dir))
@@ -420,7 +420,7 @@ pub fn apply_staged_with(dir: &Path, devices: &dyn Fn() -> Vec<u8>) -> io::Resul
         let aside = dir.join(format!("{STAGED}.failed-{}", idn_common::epoch::secs()));
         // Part of the backup may be in the folder (each try wrote its files in order):
         // marked for what follows a restore, as one put in place whole is (it counted as
-        // not restored: the backup's unused tokens stayed good; bug run 2026-12).
+        // not restored: the backup's unused tokens stayed good).
         mark_renew(dir, &staged_note(dir))?;
         std::fs::rename(&s, &aside)?;
         let _ = std::fs::remove_file(&guard);

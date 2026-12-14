@@ -32,7 +32,7 @@ pub fn sync_members<'a>(
         for x in report.children_named("audio_rx") {
             // A receiver whose program isn't running (only its routes kept in the table):
             // not a member — a closed recorder held at 40 ms floored every live receiver
-            // of its transmitters at 40 for good (bug round 2026-11-09).
+            // of its transmitters at 40 for good.
             if x.attr("app").is_none_or(str::is_empty) {
                 continue;
             }

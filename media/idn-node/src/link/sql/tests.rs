@@ -666,7 +666,7 @@ fn a_full_page_holds_back_the_group_holding_its_last_row() {
     // ticket 2, which first appears before ticket 3: ticket 2 waits from its first line
     // on, so ticket 1 goes alone. The next page (2, 3, 2, 2) starts and ends in ticket 2:
     // sent as it is. Every line goes once (holding back the last group to first appear,
-    // ticket 3, lost line 3 for good; bug run 2026-12).
+    // ticket 3, lost line 3 for good).
     let c = cfg(&format!(
         "{CONN}
         [[sql.query]]
@@ -732,7 +732,7 @@ fn a_full_page_holds_back_the_group_holding_its_last_row() {
 fn an_early_chunk_never_saves_a_cursor_past_a_later_chunks_rows() {
     // Ticket 1 has lines 1 and 3, ticket 2 line 2; one item a message. The first chunk
     // (ticket 1) is stored, the outbox refuses the second (ticket 2): the cursor must not
-    // be at line 3 then, or line 2 was never sent (bug run 2026-12).
+    // be at line 3 then, or line 2 was never sent.
     let c = cfg(&format!(
         "{CONN}
         [[sql.query]]

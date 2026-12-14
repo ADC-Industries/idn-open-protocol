@@ -84,7 +84,7 @@ struct Resampled {
 }
 
 /// The lists a push works with, kept between pushes (each was allocated anew for every
-/// block of every lane; bug run 2026-12).
+/// block of every lane).
 #[derive(Default)]
 pub(super) struct PushScratch {
     /// A routed lane's device channels in use.
@@ -177,7 +177,7 @@ pub(crate) fn push_inner<C: AsRef<[f32]>>(
     };
     // The target before the ring is locked: adapting takes the sync group's and the
     // stats' locks, which status threads hold too, and a device callback waiting for the
-    // ring must never wait behind them (bug run 2026-12).
+    // ring must never wait behind them.
     if cfg.adaptive {
         // (Adapting: underruns are taken in the target.)
         adapt_target(shared, inner, cfg, stats, arrival);
@@ -507,7 +507,7 @@ fn adapt_target(
     // after. So the need there is the arrivals' lateness and those. (Without them the
     // first settling went to a target a late block couldn't meet: an underrun within
     // seconds, the start guess taken back, and minutes of coming down from it: ±50 ms
-    // jumps in a lane's first seconds, lab round 2026-12.)
+    // jumps in a lane's first seconds, a lab round.)
     let dev_ms = if *timed {
         let dev = shared.dev_rate as f64 / 1000.0;
         let held = rate.as_ref().map_or(0.0, |(src, _, r)| {
@@ -612,7 +612,7 @@ fn adapt_target(
             // measures the level against the target actually played (the sync
             // group's, not this lane's guess) and cuts at a quiet moment — not on
             // a lane playing by time (its lateness check does that; a cut asked
-            // there was never made, and blocked the rest, bug round 2026-11-09),
+            // there was never made, and blocked the rest),
             // nor with `keep_start_level`.
             *settled_from = Some((*auto_ms, now));
             *auto_ms = want;
@@ -695,7 +695,7 @@ fn step_margin(inner: &mut Inner, cfg: &PushCfg, a: Arrival) {
     if a.underruns != *underruns_seen && a.steady && !a.paused {
         // Steps of half the target, 0.5 to 2 ms: at an ultra-low 2 ms, 2 ms steps
         // tripled it after a few start-up underruns.
-        // Not below what the source's age already needed (a bug run: an underrun
+        // Not below what the source's age already needed (an underrun
         // cut a margin `too_old` raised, and the lane cut and underran again).
         let cap = (cfg.latency_ms as f64)
             .max(20.0)
@@ -1049,7 +1049,7 @@ fn raise_for_age(inner: &mut Inner, cfg: &PushCfg, now: Instant, late: f64) -> O
     } = inner;
     let late_ms = late / 1e6;
     // The 200 ms are of blocks in a row: a gap in the source (a
-    // reconnect) starts them again (a bug run: one stale block after
+    // reconnect) starts them again (one stale block after
     // it raised the target at once).
     if too_old.is_some_and(|(_, _, last)| now.duration_since(last) > Duration::from_millis(100)) {
         *too_old = None;

@@ -18,7 +18,7 @@ impl RoutersSetting {
                 {
                     let (name, source) = Self::item(item)?;
                     // One name in any case, as the router set keys them (lower-cased, any
-                    // letter: "É" and "é" were two here, one router there; bug run 2026-12).
+                    // letter: "É" and "é" were two here, one router there).
                     if l.iter().any(|(n, _)| n.to_lowercase() == name.to_lowercase()) {
                         return Err(format!("routers.list: two routers named {name:?}"));
                     }
@@ -31,7 +31,7 @@ impl RoutersSetting {
             }
             "route" => {
                 let (name, source) = Self::item(value.trim())?;
-                // Any letter's case, as the list's own check (bug run 2026-12).
+                // Any letter's case, as the list's own check.
                 let key = name.to_lowercase();
                 let r = self
                     .routers

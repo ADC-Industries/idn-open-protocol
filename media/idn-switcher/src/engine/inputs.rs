@@ -93,7 +93,7 @@ pub(super) fn connection(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
         slot.status.running.store(false, Ordering::Relaxed);
         slot.status.connected.store(false, Ordering::Relaxed);
         // (Its pictures held back too: they played on for the hold, and the last stayed
-        // as a frozen picture of a disconnected input; bug run 2026-12b C2.)
+        // as a frozen picture of a disconnected input.)
         slot.pics.held.lock_ok().clear();
         slot.pics.holding.store(false, Ordering::Relaxed);
         *slot.pics.latest.lock_ok() = None;
@@ -103,7 +103,7 @@ pub(super) fn connection(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) {
         *slot.pics.tile.lock_ok() = None;
         *slot.pics.tile_small.lock_ok() = None;
         // Its chroma unknown again: a gone 4:2:2 source no longer holds the compositor
-        // in 4:2:2 (§S.2a; bug run 2026-12-08-1 B2).
+        // in 4:2:2 (§S.2a).
         slot.status.chroma_in.store(0, Ordering::Relaxed);
         slot.pics.seq.fetch_add(1, Ordering::Relaxed);
         if let Some(sh) = shared.upgrade() {
@@ -152,7 +152,7 @@ pub(super) fn on_grid(was: Option<i128>, t: i128, fps: (u64, u64)) -> bool {
     // Spaced three quarters of a frame or more: not clearly faster than the program, so
     // taken as it comes. (Picked, a source at the program's rate whose stamps moved a
     // little had two pictures in one stretch now and then, and one was passed over: a
-    // picture repeated; bug run 2026-12b C4.)
+    // picture repeated.)
     if (t - was) * num * 4 >= den * 3_000_000_000 {
         return true;
     }
@@ -176,7 +176,7 @@ pub(super) fn on_grid(was: Option<i128>, t: i128, fps: (u64, u64)) -> bool {
 /// raised at once when one needs more (that one may be late for its frame, once), and
 /// brought down when for two stretches of [`SYNC_STRETCH`] pictures a lag lower would
 /// have done with half a frame to spare. (Placed by when the first pictures came, lab
-/// lab round 2026-12: a file source's pictures came at other moments after each loop, and
+/// a lab round: a file source's pictures came at other moments after each loop, and
 /// a hold chosen once put them right on the frames' moments, 160 repeats in 10 minutes
 /// against none without it.)
 #[derive(Default)]
@@ -1027,7 +1027,7 @@ fn show(slot: &Slot, f: Arc<Frame>, raw: Arc<Frame>, ts: Option<i64>) {
 /// newest of them shown, those before it passed over (they would have been shown and
 /// replaced between two looks). A picture's time is its hold after it came, the hold as
 /// it is now: a delay made shorter is in force at once (the pictures waited out the old
-/// one while the sound already had the new, bug run 2026-12b C6). Its timestamp is that
+/// one while the sound already had the new). Its timestamp is that
 /// much later too (the sound is stamped against the picture shown as against one that
 /// came then).
 fn release(
@@ -1250,7 +1250,7 @@ pub(super) fn follow_worker(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) 
     };
     let (mut last_seq, mut last_view) = (u64::MAX, None::<(f32, f32, f32)>);
     // Whether the picture made last was the small one: one wanted whole later is made
-    // again, even of a still source (bug run 2026-12).
+    // again, even of a still source.
     let mut last_small = false;
     // How long a picture takes to make (smoothed): a 4K camera's, cut and scaled on the
     // CPU, took longer than half a period.
@@ -1299,7 +1299,7 @@ pub(super) fn follow_worker(slot: &Arc<Slot>, shared: &std::sync::Weak<Shared>) 
                         };
                         // (By the frame's number: counted from the clock's time, which
                         // is the frame now waited for, it was 1 or 2 every time and the
-                        // small picture was never made; bug run 2026-12b C1.)
+                        // small picture was never made.)
                         !frame.is_multiple_of(every)
                     });
                 let (w, h) = if small { ((w / 2) & !1, h / 2) } else { (w, h) };
@@ -1349,7 +1349,7 @@ pub(super) fn follow(
         return;
     }
     // Only the lanes that went dropped and those that came made, as the program's: a lane
-    // made again for an input still heard was silent until it filled (bug run 2026-12).
+    // made again for an input still heard was silent until it filled.
     for old in from.iter().filter(|o| !want.contains(o)) {
         if let Some(slot) = inputs.get(&old.0) {
             *lane_of(slot).lock_ok() = None;
@@ -1441,7 +1441,7 @@ pub(super) fn recall_for(sh: &Arc<Shared>, id: u32, on_air: &[u32], to_program: 
     if !already {
         // On a thread of its own: a camera that doesn't answer (DNS, a 2 s connect, twice)
         // held up tally and the other triggers. One a camera at a time, the latest preset
-        // wanted taken by it (bug run 2026-11-25: cutting back and forth stacked a thread
+        // wanted taken by it (cutting back and forth stacked a thread
         // per recall behind an unreachable camera).
         // (Per switcher: two in a process with a camera of the same id shared one thread,
         // which moved the first one's camera.)

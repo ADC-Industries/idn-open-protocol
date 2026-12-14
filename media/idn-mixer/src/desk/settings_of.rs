@@ -280,7 +280,7 @@ impl Settings {
             includes_iem: false,
             // The buses of before 2026-11-08 on the first outputs as they were; those
             // added since (aux 9–16, matrix 5–8, FX 5–8) on none: outputs left free for a
-            // switcher's feed or a patch (a bug run: a new desk had none free).
+            // switcher's feed or a patch (a new desk had none free).
             outputs: (0..OUTPUTS).map(default_patch).collect(),
             automix: false,
             duckers: (1..=DUCKERS)
@@ -352,7 +352,7 @@ impl Settings {
             d.freq = d.freq.clamp(2000.0, 16_000.0);
             (d.threshold, d.range) = (d.threshold.clamp(-60.0, 0.0), d.range.clamp(0.0, 24.0));
             // (The stream bus's send too: unbounded, a level of 1000 put infinity and
-            // NaN on the stream bus; bug run 2026-12.)
+            // NaN on the stream bus.)
             c.sends
                 .iter_mut()
                 .chain(&mut c.fx_sends)
@@ -524,7 +524,7 @@ impl Settings {
     /// for its own ([`PAIR_OWN`]: name, inputs) and its plugins (changed only on the
     /// first, which the pair's chain runs on), so that whatever reads the second (a
     /// surface, OSC, a preset, a recall safe, DCA members) reads what the pair plays
-    /// with, and an unlinked second keeps the pair's settings (a bug run–M4). An
+    /// with, and an unlinked second keeps the pair's settings. An
     /// even-numbered channel's `link` is its first's: it says it is a pair's second.
     fn mirror_pairs(&mut self) {
         for i in (1..self.channels.len()).step_by(2) {

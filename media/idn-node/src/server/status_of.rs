@@ -26,7 +26,7 @@ impl NodeCore {
             // GPU use are added as it is sent: `with_load`).
             uptime_s: self.uptime().as_secs(),
             name: s.name.clone(),
-            // Its host name: the default device names its services carry (a bug run).
+            // Its host name: the default device names its services carry.
             host: idn_open_protocol::discovery::hostname(),
             state: trust.state,
             lan_port: s.lan_port,
@@ -34,8 +34,8 @@ impl NodeCore {
         };
         let mut e = head
             .element()
-            // Answers the matrix's level asks without holding its reports up (§A.15, bug
-            // round 2026-11-09: a Node of before a bug run stopped reporting while asked,
+            // Answers the matrix's level asks without holding its reports up (§A.15:
+            // a Node of before stopped reporting while asked,
             // so the Site Manager asks only Nodes that say this).
             .with_attr("levels", "1")
             .with_attr("interface", s.interface.as_deref().unwrap_or(""))
@@ -360,7 +360,7 @@ fn network_devices(s: &Settings) -> Option<Element> {
     if !s.netaudio.on {
         return None;
     }
-    // Current only (a bug run: a stopped device's list isn't the network now).
+    // Current only (a stopped device's list isn't the network now).
     let text = super::netaudio_do::devices_text(s).ok()?;
     // Within the report's 1 MB (trust proto MAX_MESSAGE) with room for the rest: a
     // network that large is named, not listed.
@@ -393,7 +393,7 @@ fn network_devices(s: &Settings) -> Option<Element> {
 /// Report `e` with the machine's CPU use since the last report sent (Linux; none
 /// elsewhere yet) and its GPU's busy share, where the driver says (empty elsewhere).
 /// Measured only as a report goes: made every 2 s and sent only when it changed, the
-/// numbers covered the last 2 s (bug run 2026-11-24).
+/// numbers covered the last 2 s.
 pub(super) fn with_load(e: Element) -> Element {
     report::with_load(
         e,

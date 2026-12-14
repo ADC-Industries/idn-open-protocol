@@ -14,7 +14,7 @@ pub(crate) fn document(
             .with_attr("instance", instance)
             .with_attr("address", &seen.arc.ip().to_string())
             .with_attr("arc_port", &seen.arc.port().to_string());
-        // By its control address when known (a bug run: started as "X-2" beside a device
+        // By its control address when known (started as "X-2" beside a device
         // named X, X was marked this one's).
         if own_arc.map_or(instance == own, |a| a == seen.arc) {
             d = d.with_attr("this", "true");
@@ -116,7 +116,7 @@ pub(crate) fn document(
                 d = d.with_attr("tx_from", "announced");
             }
             // Names without an ID only where none had one: beside channels with IDs they
-            // are mostly those channels' other names, heard without their TXT (a bug run:
+            // are mostly those channels' other names, heard without their TXT (
             // both names listed, under made-up numbers).
             if !by_id.is_empty() {
                 no_id.clear();

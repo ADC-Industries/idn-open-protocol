@@ -278,7 +278,7 @@ mod imp {
 
     /// The display adapters present (the display class's devices on the PCI bus: no
     /// adapter removed long ago, no virtual display), by name; two alike listed twice
-    /// (bug run 2026-11-24: the class's registry keys listed both).
+    /// (the class's registry keys listed both).
     fn gpus() -> Vec<String> {
         use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
             DIGCF_PRESENT, GUID_DEVCLASS_DISPLAY, SP_DEVINFO_DATA, SPDRP_DEVICEDESC,

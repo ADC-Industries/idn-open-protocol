@@ -93,7 +93,7 @@ impl Enrollment {
             let sock = net.try_clone()?;
             // Checked holding the sessions: a revocation list installed, or the
             // credentials lost, while this ran is seen here, or its sweep finds this
-            // session listed (bug run 2026-12: checked first, it could be listed after the
+            // session listed (checked first, it could be listed after the
             // sweep, and went on). (The peer told with the lock let go.)
             let mut s = self.sessions.lock_ok();
             let Some(c) = self.creds() else {

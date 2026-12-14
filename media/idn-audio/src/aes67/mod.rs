@@ -598,7 +598,7 @@ impl SapListener {
 /// Stream `sdp` as announced last among `all`: its own announcements (the same origin and
 /// session id), else, once those are gone, the newest of its name. Two streams of one name
 /// (two senders, or two devices' default names): the one being received is kept, not
-/// swapped for whichever was heard last (bug run 2026-12).
+/// swapped for whichever was heard last.
 fn followed(all: Vec<Announced>, sdp: &Sdp) -> Option<Announced> {
     let newest = |own: bool| {
         all.iter()
@@ -796,7 +796,7 @@ mod tests {
     }
 
     /// Two streams of one name: the one received is followed, whichever was heard last;
-    /// a change of its own is; once it is gone, the other is (bug run 2026-12).
+    /// a change of its own is; once it is gone, the other is.
     #[test]
     fn a_received_stream_is_followed_not_another_of_its_name() {
         let ours = sdp();

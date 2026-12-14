@@ -162,7 +162,7 @@ impl Cache {
                 .collect();
         }
         // Copies it doesn't know of (its list lost, or a copy cut short) go: kept, they
-        // were outside the cap for good (a bug run). Only its own: an item id (16 hex
+        // were outside the cap for good. Only its own: an item id (16 hex
         // digits) and an ending, or a partial copy.
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
@@ -328,7 +328,7 @@ fn work(cache: std::sync::Weak<Cache>, stop: Arc<AtomicBool>) {
             }
             // A wanted item bigger than the room the pinned copies leave would be removed
             // as soon as fetched (and fetched again at the next want): failed instead,
-            // tried again like any failure (bug run 2026-12).
+            // tried again like any failure.
             let cap = c.cap.load(Ordering::Relaxed);
             let pinned: u64 = st
                 .copies
@@ -381,7 +381,7 @@ fn work(cache: std::sync::Weak<Cache>, stop: Arc<AtomicBool>) {
                 .map(|e| format!(".{e}"))
                 .unwrap_or_default();
             // Named by the id when it is one (16 hex digits), else by a hash of it: the
-            // catalog is another machine's word (bug run 2026-11-24: `../..` wrote outside
+            // catalog is another machine's word (`../..` wrote outside
             // the cache).
             let stem = if id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
                 id.clone()
@@ -489,7 +489,7 @@ fn refresh(c: &Cache) {
             }
             Ok(_) => whole = true,
             // Away (no changes told): read whole now and then, and at once when asked to
-            // look (`want`, `pin`; bug run 2026-11-24).
+            // look (`want`, `pin`).
             Err(_) => whole = now || whole_at.is_none_or(|t| t.elapsed() >= CATALOG_EVERY),
         }
     }

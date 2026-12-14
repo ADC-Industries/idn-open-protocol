@@ -192,8 +192,8 @@ impl Watch {
         }
         // Nor has a stream not measured now: held while its receiver is still listed (its
         // counters still, too few pictures), let go quietly once it has left the channel
-        // (its machine off). Only one measured below the line is right again (bug run
-        // 2026-12: a lossy stream whose machine went off was told "right again").
+        // (its machine off). Only one measured below the line is right again (
+        // a lossy stream whose machine went off was told "right again").
         let streams: Vec<(String, (String, String))> = st
             .alerted
             .iter()

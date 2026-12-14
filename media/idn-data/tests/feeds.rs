@@ -85,7 +85,7 @@ fn a_file_feed_reaches_a_receiver_and_follows_changes() {
     drop(feeds);
     let again = Feeds::start(publisher(), Some(dir.join("state"))).unwrap();
     assert_eq!(again.state()["feeds"][0]["name"], "Scores");
-    // Its last good rows too (written after the feeds' lock let go; bug run 2026-12).
+    // Its last good rows too (written after the feeds' lock let go).
     assert_eq!(again.state()["feeds"][0]["rows"], 3);
     drop(again);
     let _ = std::fs::remove_dir_all(&dir);

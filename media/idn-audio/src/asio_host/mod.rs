@@ -98,7 +98,7 @@ thread_local! {
 
 /// `f` (a listing of the sound cards) without loading drivers already asked once: a
 /// listing made every minute (the display service's) doesn't load every driver every
-/// minute, which some wrappers (ASIO4ALL) notice (bug run 2026-11-25).
+/// minute, which some wrappers (ASIO4ALL) notice.
 pub fn listing<T>(f: impl FnOnce() -> T) -> T {
     let was = LISTING.replace(true);
     let r = f();

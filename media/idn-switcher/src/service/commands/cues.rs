@@ -155,7 +155,7 @@ impl Service {
     /// A new show (`show_new`), or a saved one loaded (`show_load`): {"name"}.
     pub(super) fn cmd_show_new_or_load(&self, c: &Call<'_>) -> Result<Value, String> {
         let name = c.v["name"].as_str().unwrap_or("").trim().to_owned();
-        // A saved show is read as at startup (a bug run): an action this build no longer
+        // A saved show is read as at startup: an action this build no longer
         // takes (a check added since) is left out and named, not the show refused.
         let (show, notes) = if c.name == "show_new" {
             let show = crate::show::Show {

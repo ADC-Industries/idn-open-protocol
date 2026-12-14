@@ -88,6 +88,7 @@ impl NodeCore {
             auto_lost: AtomicBool::new(false),
             site_holds: Mutex::default(),
             on_leave: Mutex::default(),
+            own_site_manager: Mutex::default(),
             link_state: Mutex::default(),
             link_status: Mutex::default(),
             token_join: Mutex::default(),
@@ -509,8 +510,7 @@ impl NodeCore {
         }
         // Saved first, both files, then acted on: told the site and its settings handed
         // back before a save that then failed, the machine was half out of its site, and
-        // `own.toml` unsaved kept `auto_site` on, to join again at the next start (code review
-        // 2026-12).
+        // `own.toml` unsaved kept `auto_site` on, to join again at the next start.
         let mut s = self.compose(&before, None);
         s.auto_site = false;
         let own_before = self.own_settings();
@@ -550,7 +550,7 @@ impl NodeCore {
             return Err(format!("saving: {e}"));
         }
         // In no site by choice: not switched back into a remembered one while the Node
-        // runs (§N.43.3; bug run 2026-12-02).
+        // runs (§N.43.3).
         self.pause_auto_switch();
         self.log("site: left the site (its certificates and settings forgotten)");
         Ok(())
@@ -558,7 +558,7 @@ impl NodeCore {
 
     /// A one-time API session token (§N.6): random, valid for 60 s. Not `full`: its session
     /// can't change who may use the Node, its LAN password, site or passphrase (a program
-    /// waiting for approval got a session and approved itself; a bug round).
+    /// waiting for approval got a session and approved itself).
     pub fn issue_token(&self, full: bool) -> String {
         let t = idn_open_protocol::random::token_hex(16);
         let mut v = self.tokens.lock_ok();

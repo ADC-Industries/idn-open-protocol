@@ -193,7 +193,7 @@ pub const MAX_AUDIO_SAMPLES: usize = 1 << 18;
 /// Most samples in one audio message, all channels together (16 MB of f32: a second of
 /// 64 channels at 48 kHz, of 16 at 192 kHz). Silent channels cost a message nothing, so
 /// this is what a message of a few hundred bytes can make a receiver allocate and clear
-/// (it was 64 MB, deep bug run 2026-11-09).
+/// (it was 64 MB).
 pub const MAX_AUDIO_TOTAL: usize = 1 << 22;
 
 /// Rejects channel and sample counts beyond the limits before anything is allocated.

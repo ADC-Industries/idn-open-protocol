@@ -44,7 +44,7 @@ fn err(hr: HRESULT) -> windows::core::Error {
 
 /// The shared memory, made here (a service may make `Global\` names; the user's program may
 /// then open it) for the session at the screen: the Frame Server, administrators and that
-/// session's user may read and write it, no other user (a bug round: any
+/// session's user may read and write it, no other user (any
 /// interactive user could, and so watch or replace another's camera).
 struct Shm {
     map: HANDLE,
@@ -92,7 +92,7 @@ impl Shm {
                 len as u32,
                 PCWSTR(name.as_ptr()),
             );
-            // The descriptor freed once used (one leaked at every try; a bug round).
+            // The descriptor freed once used (one leaked at every try).
             let _ = LocalFree(Some(HLOCAL(sd.0)));
             let map = map?;
             let view = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, len);
@@ -348,7 +348,7 @@ impl Stream {
     }
 
     /// A sample holding `frame`: a pooled one when one is free (a 3 MB buffer was made
-    /// and dropped at every frame; bug run 2026-12), a fresh one otherwise.
+    /// and dropped at every frame), a fresh one otherwise.
     fn sample(&self, frame: &[u8]) -> Result<IMFSample> {
         // SAFETY: Media Foundation calls on objects made here.
         unsafe {

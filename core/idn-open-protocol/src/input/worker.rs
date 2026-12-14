@@ -605,7 +605,6 @@ impl Worker {
             // Not when the source is a routing source: the last address is its target's,
             // and a session made there directly would never hear a later route; the
             // normal reconnect starts again from the routing source (§1.8)
-            // (bug run 2026-12).
             let start = match self.bye {
                 Some(crate::ext::Departure::Shutdown) => None,
                 Some(
@@ -683,7 +682,7 @@ impl Worker {
                     "secure QUIC: media with a wrong session token (possible attack): session closed".into(),
                 ));
                 // Ended for real, as for the other losses: the reconnect waits for no open
-                // connections, so the suspect session ran on (bug run 2026-12).
+                // connections, so the suspect session ran on.
                 self.end_session();
                 return Some("secure QUIC media with a wrong session token".into());
             }
@@ -693,8 +692,8 @@ impl Worker {
             }
             Incoming::Quic(QEvent::Connected(a)) => {
                 // Only the session's sender is watched for going silent: any host can
-                // open a QUIC connection here, and its idle timeout ended the real session
-                // (bug run 2026-12). Others are left alone (their streams need the
+                // open a QUIC connection here, and its idle timeout ended the real session.
+                // Others are left alone (their streams need the
                 // session's ids, and they idle out).
                 if !trx::is_allowed(&self.sender_ip, a.ip()) {
                     self.log(format!(

@@ -90,6 +90,7 @@ mod tests {
                 logo: None,
                 slideshow: None,
                 slide_s: 8,
+                rotation: 0,
                 reason: String::new(),
             },
             AppEvent::Identify {

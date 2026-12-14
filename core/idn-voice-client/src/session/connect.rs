@@ -170,7 +170,7 @@ fn backoff() -> Backoff {
 /// at most [`TRIES`] - 1 land after the one kept, so resumed at once. More is another copy
 /// of the app connecting at the same moments: the two would take the session from each
 /// other in a tight loop for ever, so each next try waits the growing back-off, until one
-/// copy lives long enough to be told and ends (bug run 2026-12).
+/// copy lives long enough to be told and ends.
 fn taken_by_own_try(in_a_row: u32) -> bool {
     in_a_row < TRIES as u32
 }

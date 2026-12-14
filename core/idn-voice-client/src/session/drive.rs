@@ -130,7 +130,7 @@ fn ping(sh: &Shared, conn: &Conn) -> Option<(Instant, u64)> {
 
 /// The least uplink a `ping` is given time for, bytes a second (32 kbit/s): one behind
 /// a held talk's burst (sent at 4× real time) waits for it to go out first, and a slow
-/// uplink is not taken for a dead one (bug run: it was, again and again, with the
+/// uplink is not taken for a dead one (it was, again and again, with the
 /// backlog sent once more each time).
 const UPLINK_FLOOR: f64 = 4_000.0;
 
@@ -344,7 +344,7 @@ pub(super) async fn drive(
                 None => {
                     // The server may be moving the session to the candidate: on it if it
                     // connects. Else the link just went: no `bye` said another connection
-                    // took the session, so it isn't counted as one (bug run 2026-12).
+                    // took the session, so it isn't counted as one.
                     if candidate.is_some()
                         && let Ok(Some(Ok(next))) =
                             timeout(link.connect, finished(&mut candidate)).await

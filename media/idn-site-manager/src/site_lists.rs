@@ -1,4 +1,4 @@
-//! The site authority's lists in the site's one store (code review 2026-12): the
+//! The site authority's lists in the site's one store: the
 //! devices, the denied, the relays, the CRL's number and the join codes, each a row of
 //! the `authority_lists` table under the name its file had. The parts of one change are
 //! written in one transaction: a stop can no longer leave a machine revoked in one list
@@ -153,7 +153,7 @@ mod tests {
 
     /// The authority's lists live in the site's store: the files a Site Manager from
     /// before kept are moved in once and removed, a later start reads the store, and the
-    /// staged restore's check reads the machine list there (code review 2026-12).
+    /// staged restore's check reads the machine list there.
     #[test]
     fn the_lists_move_into_the_store_and_stay_there() {
         let dir = idn_common::testing::TempDir::new("idn-sm-site-lists");

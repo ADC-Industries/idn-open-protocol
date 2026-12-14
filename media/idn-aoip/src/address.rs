@@ -1,4 +1,4 @@
-//! The device's address followed (a lab round; a bug run): when DHCP gives the
+//! The device's address followed (a lab round): when DHCP gives the
 //! card it runs on another address, the program starts again on it.
 
 use std::net::Ipv4Addr;

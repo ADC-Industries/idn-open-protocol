@@ -97,7 +97,7 @@ struct Object {
     time_info: AtomicBool,
     /// The host takes `kAsioLatenciesChanged`, and the input latency it was last told
     /// (frames): a change (a desk on this machine starting to clock it, the site's
-    /// latency) is told so recordings stay lined up (bug run 2026-11-25).
+    /// latency) is told so recordings stay lined up.
     latency_note: AtomicBool,
     told_latency: AtomicI32,
 }
@@ -156,7 +156,7 @@ unsafe extern "system" fn release(this: *mut Driver) -> c_ulong {
         // On a clock thread (inside a program's callback, this driver's or another IDN
         // driver's): a stop there only tells the clock to end, so the object can't go
         // yet (that clock may be about to call `on_switch` with it). Let go on a thread of
-        // its own, whose stop waits for the clock first (bug run 2026-11-26).
+        // its own, whose stop waits for the clock first.
         if crate::on_a_clock() {
             let this = this as usize;
             if std::thread::Builder::new()
@@ -174,7 +174,7 @@ unsafe extern "system" fn release(this: *mut Driver) -> c_ulong {
 
 /// The object let go (its last reference): the clock stopped and its thread gone first,
 /// through a shared reference (a host releasing it mid-switch has `on_switch` still
-/// holding one, bug run 2026-11-25), then the object and its drivers freed.
+/// holding one), then the object and its drivers freed.
 ///
 /// # Safety
 /// `this` is a live object with no references left.
@@ -329,8 +329,7 @@ unsafe extern "system" fn set_sample_rate(this: *mut Driver, rate: f64) -> AsioE
         return ASE_InvalidMode;
     }
     // (Not `sampleRateDidChange`: that is for changes the driver finds itself; called
-    // back inside the host's own call it could re-enter or deadlock it; bug run
-    // 2026-11-25.)
+    // back inside the host's own call it could re-enter or deadlock it.)
     ASE_OK
 }
 
@@ -559,7 +558,7 @@ unsafe extern "C" fn on_switch(ctx: *mut c_void, half: i32, samples: u64, nanos:
     };
     // The latency changed since the host asked: it is told, before the switch (atomics
     // only). Nothing of this object is touched once the host's switch returns: its last
-    // Release may come from inside it (bug run 2026-11-25).
+    // Release may come from inside it.
     if o.latency_note.load(Ordering::Acquire)
         && let Some(m) = cb.asio_message
     {

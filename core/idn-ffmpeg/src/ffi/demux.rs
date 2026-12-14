@@ -179,7 +179,7 @@ impl Demuxer {
     /// As [`Demuxer::open_url_until`], for a listener (an RTMP server) that waits for its
     /// caller one `round` at a time: `None` when no caller's open finished within it, to
     /// listen again. A caller that connected and said nothing (or stopped mid-handshake)
-    /// held the listener for good (bug run 2026-12); one whose open finished is not
+    /// held the listener for good; one whose open finished is not
     /// limited by the round.
     pub fn listen_until(
         url: &str,
@@ -301,7 +301,7 @@ impl Demuxer {
             read_timeout: None,
         };
         // Reading what it holds waits on whoever sends it: limited, as reads are (a pusher
-        // gone quiet after connecting held an RTMP listener for good; bug run 2026-12).
+        // gone quiet after connecting held an RTMP listener for good).
         let probing = match (&d.interrupt, probe_timeout) {
             (Some(i), Some(t)) => {
                 let at = (i.epoch.elapsed() + t).as_millis().max(1) as u64;
@@ -536,7 +536,7 @@ mod tests {
     }
 
     /// A listener nobody calls gives its round up (`None`: listen again; it waited for
-    /// ever, bug run 2026-12); a stop is still an error.
+    /// ever); a stop is still an error.
     #[test]
     fn a_listeners_round_ends_with_nobody() {
         use std::time::{Duration, Instant};

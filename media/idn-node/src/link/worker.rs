@@ -163,7 +163,7 @@ impl WorkerConn {
             _ => {
                 // The helper may have started it all the same (a slow open): stopped, so
                 // its capture and notice don't run on with no session, and a start sent
-                // again isn't ignored as one it holds (bug run 2026-12).
+                // again isn't ignored as one it holds.
                 self.stop_capture(session);
                 Err(io::Error::other(
                     "the helper didn't start the capture in time",
@@ -414,7 +414,7 @@ pub async fn run_worker(base: &str, token: &str, stop: Arc<AtomicBool>) {
 
 /// [`run_worker`] with the token read again before each connect: the session agent's
 /// worker, started before the Node wrote its token, or kept past a new API token and a
-/// restart, picks up the current one (bug run 2026-12).
+/// restart, picks up the current one.
 pub async fn run_worker_with(
     base: &str,
     token: impl Fn() -> io::Result<String>,
@@ -469,8 +469,8 @@ async fn connect(url: &str, token: &str) -> io::Result<Ws> {
 }
 
 /// Bytes of pictures the helper's captures may have waiting to go to the Node: past
-/// this a capture waits for room, as the Node's own capture waits on its channel (bug run
-/// 2026-12: a slow socket grew the queue without end). One picture always goes.
+/// this a capture waits for room, as the Node's own capture waits on its channel (
+/// a slow socket grew the queue without end). One picture always goes.
 const PICTURES_QUEUED: usize = 16 << 20;
 /// How often a capture waiting for room looks again.
 const ROOM_POLL: Duration = Duration::from_millis(5);
@@ -495,7 +495,7 @@ async fn session_loop(ws: Ws, stop: &AtomicBool) {
         queued: queued.clone(),
     };
     // Sent by a task of its own, in order: the commands (a stop, input) are handled while
-    // a picture waits on a slow socket, not after it (bug run 2026-12). It ends when the
+    // a picture waits on a slow socket, not after it. It ends when the
     // socket fails.
     let mut sending = tokio::spawn(async move {
         while let Some(m) = out_rx.recv().await {
@@ -556,7 +556,7 @@ async fn session_loop(ws: Ws, stop: &AtomicBool) {
 struct Desk {
     captures: HashMap<String, Capture>,
     injector: Arc<Mutex<Box<dyn input::Injector>>>,
-    /// What each session's viewers hold down, let go of when it stops (a bug round).
+    /// What each session's viewers hold down, let go of when it stops.
     held: HashMap<String, input::Held>,
     /// The chat window, opened on the first message. Replies go back as `chatreply`.
     chat: Option<crate::link::chat::ChatWindow>,
@@ -579,7 +579,7 @@ impl Capture {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
             // (It may be in the middle of a picture: waited for with the runtime told,
-            // so its other tasks, the sending among them, go on meanwhile; bug run 2026-12.)
+            // so its other tasks, the sending among them, go on meanwhile.)
             blocking(|| {
                 let _ = t.join();
             });
@@ -851,7 +851,7 @@ mod tests {
     }
 
     /// The helper's capture waits while its pictures not yet sent fill the room, and goes
-    /// on once they are sent (bug run 2026-12: queued without end behind a slow socket).
+    /// on once they are sent (queued without end behind a slow socket).
     /// About half a second of real time.
     #[test]
     fn a_capture_waits_while_its_pictures_fill_the_room() {

@@ -21,7 +21,6 @@ pub struct Grant {
 
 /// Keeps an [`ask`] portal session open; when it goes (the capture ended), the session is
 /// closed, so the desktop's share indicator goes off and retries don't pile sessions up
-/// (bug run 2026-12).
 pub(super) struct SessionKeep {
     _close: tokio::sync::mpsc::Sender<()>,
 }
@@ -109,7 +108,7 @@ pub fn ask(restore: Option<&str>, pointer: bool) -> io::Result<Grant> {
     let restore = restore.map(str::to_owned);
     // The portal session lives on a thread of its own (as `ask_with_control`'s): open while
     // the grant's keep is held, closed when it goes. It was leaked, one more open session
-    // per share or retry for as long as the program ran (bug run 2026-12).
+    // per share or retry for as long as the program ran.
     std::thread::Builder::new()
         .name("idn-screen-portal".into())
         .spawn(move || {
@@ -265,7 +264,7 @@ impl idn_input::Injector for PortalInput {
 pub fn ask_with_control(restore: Option<&str>, pointer: bool) -> io::Result<(Grant, PortalInput)> {
     let (tx_grant, rx_grant) = std::sync::mpsc::channel::<io::Result<Grant>>();
     // (Bounded: each event is a D-Bus call awaited in turn, and a 1 kHz mouse outran it,
-    // the pointer seconds behind and the queue growing; a bug round.)
+    // the pointer seconds behind and the queue growing.)
     let (tx, mut rx) = tokio::sync::mpsc::channel::<idn_input::Event>(256);
     let restore = restore.map(str::to_owned);
     std::thread::Builder::new()

@@ -662,7 +662,7 @@ impl Play {
             }
             if self.paused {
                 // The GPU's pictures reach the queue only from the download helpers: taken
-                // here too, or a player started paused never showed one (bug run 2026-12).
+                // here too, or a player started paused never showed one.
                 self.collect_downloads(None);
                 // Show the first picture when starting paused, or the one a seek moved to.
                 if (first_frame || self.show_next)
@@ -898,7 +898,7 @@ mod tests {
         assert_eq!(shapes, [(21, 37), (11, 19), (11, 19)]);
         assert_eq!(r.planes[1], turn(&plane(19, 11), 1));
         // With alpha (SHQ7: 4:2:2 and a full-size alpha plane): the alpha turns as luma
-        // does, the four planes kept (bug run 2026-12: three, every picture refused).
+        // does, the four planes kept (three, every picture refused).
         let pf = PlanarFrame {
             layout: Fourcc::Shq7,
             width: 37,
@@ -919,7 +919,7 @@ mod tests {
         assert_eq!(r.planes.len(), Fourcc::Shq7.plane_sizes(20, 37).len());
         assert_eq!(r.planes[3], turn(&plane(37, 20), 1));
         // 4:4:4 (SHQ4, SHQ9): every plane turns as luma does, the chroma kept full size
-        // (bug run 2026-12: halved as 4:2:2's).
+        // (halved as 4:2:2's).
         for (layout, n) in [(Fourcc::Shq4, 3), (Fourcc::Shq9, 4)] {
             let pf = PlanarFrame {
                 layout,

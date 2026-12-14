@@ -485,7 +485,7 @@ pub(crate) fn parse_url(u: &str) -> Option<Url> {
         };
         (h.to_owned(), port)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
-        // A bare IPv6 address isn't a URL's host (consistency round 2026-12-02).
+        // A bare IPv6 address isn't a URL's host.
         if h.contains(':') {
             return None;
         }

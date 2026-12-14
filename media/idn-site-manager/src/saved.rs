@@ -26,7 +26,7 @@ use crate::settings::MACHINE_OWN;
 impl State {
     /// The routing presets (N3): `[{name, saved, receivers: [...]}]`, from their file.
     /// (A file that can't be read is set aside and said, not taken as none and written
-    /// over by the next save; a bug round.)
+    /// over by the next save.)
     pub(super) fn presets(&self) -> Vec<serde_json::Value> {
         read_list(&self.dir.join(presets::FILE), "presets")
     }
@@ -189,20 +189,20 @@ impl State {
             .map(str::to_owned);
         if let Some(mut s) = settings {
             // (The status shows a template's PIN as `pin_set`, never its hash: a template
-            // read from it and saved back carries that, not a setting; bug run 2026-11-25.)
+            // read from it and saved back carries that, not a setting.)
             let from_status = s
                 .as_object_mut()
                 .and_then(|o| o.remove("pin_set"))
                 .is_some();
             let mut s = machine_settings(&s)?;
-            // A machine's own settings never in a template (a bug run: one written
+            // A machine's own settings never in a template (one written
             // straight to the API carried them to every machine it was applied to).
             for k in MACHINE_OWN {
                 s.remove(*k);
             }
             // Its PIN kept when no new one is given with its Simple mode group, or when the
             // template comes back from the status (its PIN hidden there); not otherwise (a
-            // template saved without the group dropping its PIN kept it; a bug run).
+            // template saved without the group dropping its PIN kept it).
             if let Some(h) = kept_pin
                 && (from_status || s.contains_key("panel_site_only"))
                 && !s.contains_key("panel_pin")
@@ -302,7 +302,7 @@ impl State {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         // Each machine once: a list naming one a thousand times sent it a thousand messages,
-        // each on a thread of its own (bug run 2026-12).
+        // each on a thread of its own.
         let mut seen = std::collections::BTreeSet::new();
         let to: Vec<&String> = to.iter().filter(|fp| seen.insert(fp.as_str())).collect();
         // Many machines at once: one that is slow to answer doesn't hold up the others.

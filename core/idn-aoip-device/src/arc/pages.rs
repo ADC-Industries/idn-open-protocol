@@ -43,7 +43,7 @@ pub(crate) fn page_within(
 ) -> (u16, Vec<u8>) {
     let first = usize::from(start);
     let mut b = Body::new();
-    // The last page as long as what is left (a bug run: capacity 16 with 8 records,
+    // The last page as long as what is left (capacity 16 with 8 records,
     // which netaudio 0.3.14 refuses).
     let cap = cap.min(total + 1 - first.clamp(1, total.max(1)));
     b.u8(cap as u8);
@@ -72,7 +72,7 @@ pub(crate) fn rx_page(dev: &Device, start: u16) -> (u16, Vec<u8>) {
         return (OK, vec![0, 0]);
     }
     let mut desc = None;
-    // Every page full, whatever its names' length (a bug run: the 800-byte limit cut a
+    // Every page full, whatever its names' length (the 800-byte limit cut a
     // page of long names to 12 records, and netaudio 0.3.14 stops at the first short page;
     // 16 records of 31-character names are about 2 KB, as an earlier fix's 0x2010).
     page_within(
@@ -156,7 +156,7 @@ pub(crate) fn tx_names(dev: &Device, start: u16) -> (u16, Vec<u8>) {
         return (OK, b.0);
     }
     // A whole page of names (32 × 31 characters is about 1.2 KB): a controller asks for
-    // them once, not page by page (a bug run: long names cut the list at about 19).
+    // them once, not page by page (long names cut the list at about 19).
     page_within(dev.tx.len(), start, TX_PAGE, 6, usize::MAX, |b, i, slot| {
         let n = usize::from(start) + i;
         let name = b.string(&dev.tx[n - 1].name);

@@ -16,7 +16,7 @@ pub fn path(dir: &Path, id: u64) -> PathBuf {
 }
 
 /// The most one recording holds (about 30 minutes of speech): a talker streaming large
-/// packets wrote gigabytes a minute (a bug round).
+/// packets wrote gigabytes a minute.
 const MAX_BYTES: u64 = 16 << 20;
 
 /// What the recordings' writer queue holds at most (files to make, frames, ends) for the
@@ -41,8 +41,8 @@ enum Msg {
 /// The hub's one thread that makes and writes every recording's file, fed by a bounded
 /// queue. Made once with the hub (never under its lock): a thread a recording, started
 /// at each talk's start under the hub's lock, cost every talker's sound a thread's
-/// creation (code review 2026-12); creating a file (a slow disk, a virus scanner) or
-/// writing under that lock stalled every channel's sound (bug run 2026-11-25). The thread
+/// creation; creating a file (a slow disk, a virus scanner) or
+/// writing under that lock stalled every channel's sound. The thread
 /// ends once the writer and every [`Recorder`] and [`Finishing`] of it are gone.
 #[derive(Clone)]
 pub struct Writer {

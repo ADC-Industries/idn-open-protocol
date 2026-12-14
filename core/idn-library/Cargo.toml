@@ -8,8 +8,7 @@ edition = "2024"
 # Never published to crates.io.
 publish = false
 
-# Above the protocol library (until 2026-12-09 a module of it, code review 2026-12 section
-# 5): a media-only program builds without it.
+# Above the protocol library (until 2026-12-09 a module of it): a media-only program builds without it.
 [dependencies]
 idn-common = { path = "../idn-common" }
 idn-open-protocol = { path = "../idn-open-protocol" }
@@ -18,3 +17,5 @@ idn-web = { path = "../idn-web" }
 serde = "1"
 serde_json = "1"
 sha2 = "0.11"
+# (A font's family, style and weight read from its file.)
+ttf-parser = "0.25"

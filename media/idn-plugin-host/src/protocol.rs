@@ -36,7 +36,7 @@
 //!
 //! After the slots, each chain's threads note the plugin they are in ([`shm_busy`],
 //! `busy_chains` in the `shm` request): read by the desk when the host crashes, to tell
-//! which plugin did it (code review).
+//! which plugin did it.
 
 use serde_json::Value;
 use std::io::{self, Read, Write};
@@ -89,7 +89,7 @@ pub const SHM_BYTES: usize = SHM_BUSY_AT + SHM_BUSY_CHAINS * 2 * 8;
 /// Where chain place `lane`'s note is (a u64, [`busy_mark`]): its audio thread's, or its
 /// main thread's (`main`). Each thread writes the plugin it is about to call before the
 /// call and clears it after, so that when the host crashes the desk can read which
-/// plugins were running (code review). One store a plugin a block: nothing locked or
+/// plugins were running. One store a plugin a block: nothing locked or
 /// allocated.
 pub fn shm_busy(lane: usize, main: bool) -> usize {
     SHM_BUSY_AT + (lane * 2 + usize::from(main)) * 8
@@ -210,7 +210,7 @@ pub fn parse_chains(p: &[u8]) -> io::Result<(u64, Vec<ChainAudio>)> {
 
 /// [`parse_chains`] into `chains`, a block's the desk handed back: its buffers filled
 /// again, nothing allocated while the block's shape stays (each block's were made new
-/// and freed on the desk's clock thread; bug run 2026-12). The block's number; on an
+/// and freed on the desk's clock thread). The block's number; on an
 /// error, `chains` holds nothing of use.
 pub fn parse_chains_into(p: &[u8], chains: &mut Vec<ChainAudio>) -> io::Result<u64> {
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "short audio frame");
@@ -282,7 +282,7 @@ pub fn write_msg(w: &mut impl Write, m: &Msg) -> io::Result<()> {
     };
     // Over what the other side reads: a JSON answer becomes an error answer (the same
     // request's), anything else isn't sent. It was written anyway, the reader took it for
-    // a broken pipe, and the host was restarted over and over (a bug round).
+    // a broken pipe, and the host was restarted over and over.
     if p.len() + 1 > MAX_FRAME {
         if let Msg::Json(v) = m {
             let mut e = serde_json::json!({
@@ -367,7 +367,7 @@ mod tests {
     }
 
     /// A block parsed into one handed back fills its buffers again, as `parse_chains`
-    /// would make them: nothing made while the block's shape stays (bug run 2026-12).
+    /// would make them: nothing made while the block's shape stays.
     #[test]
     fn a_block_parses_into_buffers_handed_back() {
         let block = |seq: u64, v: f32| {

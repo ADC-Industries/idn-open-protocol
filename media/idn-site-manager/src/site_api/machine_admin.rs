@@ -1,6 +1,6 @@
 //! A machine's tags and pin, update offers, and the remote access setting, through the
 //! link's API (idn-site-manager.md §SM.6.2, §SM.9, §SM.17.2). Each operation is written
-//! once here (code review 2026-12): a handler checks its caller's role, reads its
+//! once here: a handler checks its caller's role, reads its
 //! request, calls one of these with the name the caller is audited under, and writes the
 //! answer or [`ApiError`].
 

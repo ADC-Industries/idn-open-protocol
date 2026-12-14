@@ -52,7 +52,7 @@ heavy_lock build-android
 # Its capped builds stop when this script is gone (scripts/dev/capped.sh).
 export IDN_CAP_OWNER="${IDN_CAP_OWNER:+$IDN_CAP_OWNER }$$"
 # This version's earlier AAR and test app go first: a build that fails leaves none to be
-# taken for this one's (code review 2026-12).
+# taken for this one's.
 AAR="$OUT/idn-android-$VER.aar"
 APK="$OUT/idn-android-demo-$VER.apk"
 rm -f "$AAR" "$APK"
@@ -70,6 +70,12 @@ for pair in aarch64-linux-android:arm64-v8a armv7-linux-androideabi:armeabi-v7a 
   [ -f "$so" ] || { echo "build-android: no $so" >&2; exit 1; }
   mkdir -p "$W/aar/jni/$abi" "$W/apk/lib/$abi"
   "$STRIP" --strip-unneeded -o "$W/aar/jni/$abi/libidn_android.so" "$so"
+  # 64-bit: every segment aligned to 16 KB (.cargo/config.toml), for 16 KB-page devices.
+  if [ "$abi" != armeabi-v7a ] && "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -lW \
+      "$W/aar/jni/$abi/libidn_android.so" | awk '$1 == "LOAD" { print $NF }' | grep -qv '^0x4000$'; then
+    echo "build-android: $abi: a segment not aligned to 16 KB" >&2
+    exit 1
+  fi
   cp "$W/aar/jni/$abi/libidn_android.so" "$W/apk/lib/$abi/"
 done
 

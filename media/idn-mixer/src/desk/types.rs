@@ -443,8 +443,8 @@ pub struct Insert {
 }
 
 /// A plugin's saved state (base64), shared: a copy of the settings copies a pointer, not
-/// the text, which can be hundreds of kB (every fader move copied every plugin's state;
-/// code review). Saved and sent as a plain string, exactly as before.
+/// the text, which can be hundreds of kB (every fader move copied every plugin's state).
+/// Saved and sent as a plain string, exactly as before.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PluginState(std::sync::Arc<str>);
 
@@ -764,7 +764,7 @@ pub struct Bus {
     pub sources: Vec<SendTo>,
     /// Matrix mixes: the sources' names, in the same order, as saved (`main`, `aux 3`,
     /// `group 2`, `fx 1`): a desk saved with another layout is put in place by name, not
-    /// by place (a bug run: the places moved when the aux went from 8 to 16).
+    /// by place (the places moved when the aux went from 8 to 16).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub source_names: Vec<String>,
     /// Heard on the headphones (the monitor bus) while on (§M.11).

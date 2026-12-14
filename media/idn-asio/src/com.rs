@@ -115,12 +115,12 @@ pub extern "system" fn DllRegisterServer() -> HRESULT {
             HKEY_CLASSES_ROOT,
             &format!("{clsid}\\InprocServer32"),
             // Both: the object is thread-safe; a host in the multithreaded apartment gets it
-            // directly (no proxy exists for this interface; bug run 2026-11-25).
+            // directly (no proxy exists for this interface).
             &[("", &path), ("ThreadingModel", "Both")],
         )
         // The ASIO entry as `idn asio register` writes it: a key "IDN" another driver
         // holds is refused, never written over (it was, and an unregister then removed
-        // it; bug run 2026-12, §A.6).
+        // it; §A.6).
         && idn_asio_abi::register(NAME, &crate::object::CLSID, Some(NAME)).is_ok();
     if ok { S_OK } else { E_FAIL }
 }

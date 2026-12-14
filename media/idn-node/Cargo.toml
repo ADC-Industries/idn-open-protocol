@@ -34,6 +34,7 @@ idn-input = { path = "../../core/idn-input" }
 # http-client: updates fetched from the Site Manager (idn-site-manager.md §SM.9).
 idn-open-protocol = { path = "../../core/idn-open-protocol" }
 idn-library = { path = "../../core/idn-library" }
+idn-cloud = { path = "../../core/idn-cloud" }
 idn-web = { path = "../../core/idn-web", features = ["http-client", "axum"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "macros", "time", "sync", "signal", "fs"] }
 serde = { version = "1", features = ["derive"] }

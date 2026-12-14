@@ -295,7 +295,7 @@ impl AppTap {
 
 /// The tap's status for `app`: waiting, capturing N streams, or why its streams can't be
 /// looked for (the sound server's tools failing: it said "waiting" while nothing was
-/// captured; bug run 2026-12).
+/// captured).
 fn tap_status(app: &str, streams: &Result<usize, String>) -> String {
     match streams {
         Ok(0) => format!("waiting for {app} to play sound"),

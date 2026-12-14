@@ -201,7 +201,7 @@ impl Frame {
             return Ok(None);
         };
         // The payload is copied once, straight out of `buf` (not copied whole and then
-        // shifted down past the extension header; bug run 2026-12).
+        // shifted down past the extension header).
         let (ext, payload) = body.split_at(h.hdr_len as usize);
         let (mut ext, mut payload) = (ext.to_vec(), payload.to_vec());
         if h.scrambled() {

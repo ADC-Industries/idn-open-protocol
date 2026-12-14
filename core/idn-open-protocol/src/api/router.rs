@@ -141,7 +141,7 @@ impl RouterSet {
             let key = name.to_lowercase();
             // One router per name in any case, the first entry's (as `wanted` finds it): a
             // later one of the same name ("É" and "é") switched it back and forth at every
-            // call (bug run 2026-12).
+            // call.
             if !seen.insert(key.clone()) {
                 continue;
             }

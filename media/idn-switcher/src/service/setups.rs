@@ -203,7 +203,7 @@ impl Service {
         let weak = Arc::downgrade(self);
         let path = state_dir().join(file);
         // (One that can't be read or parsed: set aside and said, not saved over with
-        // nothing; deep bug run 2026-11-09.)
+        // nothing.)
         let load = |path: &std::path::Path| -> serde_json::Map<String, Value> {
             super::saved::load_state(path).unwrap_or_default()
         };
@@ -298,7 +298,7 @@ impl Service {
     /// The way back from `cmd` with `v`, as things are now (§S.28).
     pub(super) fn inverse(&self, cmd: &str, v: &Value) -> Option<Step> {
         let st = self.sw.state();
-        // The input as the command takes it, by id or by label (bug run 2026-12: a label
+        // The input as the command takes it, by id or by label (a label
         // gave no step back, and undo undid an older edit).
         let call = super::commands::Call {
             name: cmd,
@@ -754,7 +754,7 @@ impl Service {
             }
             Err(e) => {
                 // Kept to be tried again (a port another program holds, a file moved):
-                // it was lost for good (bug run 2026-12).
+                // it was lost for good.
                 let what = format!("{}: {e}", step.what);
                 let mut log = self.undo.lock_ok();
                 if undo {
