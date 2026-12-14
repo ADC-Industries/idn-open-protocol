@@ -20,7 +20,7 @@ struct Sound<'a> {
     audio: Cow<'a, [Samples]>,
     /// Its sample rate.
     rate: u32,
-    /// The sound's own time against the frame's, 100 ns (K7-3).
+    /// The sound's own time against the frame's, 100 ns.
     shift: i64,
 }
 
@@ -172,8 +172,8 @@ impl Group {
     }
 
     /// `f`'s sound as this group encodes it. A group with streams sends 48 kHz (with
-    /// recordings only while the sound is at 48 kHz, K7-1): the sound converted when it
-    /// comes at another rate, with its own time against the frame's (K7-3).
+    /// recordings only while the sound is at 48 kHz): the sound converted when it
+    /// comes at another rate, with its own time against the frame's.
     fn to_48k<'a>(&self, st: &mut EncodeState, f: &'a TappedFrame) -> Sound<'a> {
         let mut sound = Sound {
             audio: Cow::Borrowed(f.audio.as_slice()),
@@ -183,7 +183,7 @@ impl Group {
         if self.streams.load(Ordering::Relaxed) && f.sample_rate != 48_000 && f.sample_rate > 0 {
             if !f.audio.is_empty() {
                 // The block out starts where its sound was taken: before the input's end by
-                // what the converter holds and its filter's delay (bug run K7-3: stamped as
+                // what the converter holds and its filter's delay (a bug run: stamped as
                 // the input, 0–480 frames read as drift, eased, and the sound settled ~5 ms
                 // late).
                 let (out, shift) = st.to_48k.convert(&f.audio, f.sample_rate);
@@ -196,7 +196,7 @@ impl Group {
     }
 
     /// The rate the sound comes at: a picture's own (48 kHz when it has no sound) says
-    /// nothing, so pictures and silence keep the sound's (bug run K7-2: the first picture
+    /// nothing, so pictures and silence keep the sound's (a bug run: the first picture
     /// opened AAC at 48 kHz and the first sound reopened both encoders; a silence split a
     /// 96 kHz recording at 48 and back).
     fn sound_rate(&self, st: &mut EncodeState, sound: &Sound<'_>) -> u32 {
@@ -208,7 +208,7 @@ impl Group {
                 48_000
             } else {
                 // Not the machine's: an input's recording comes at the input's rate,
-                // mostly 48 kHz (bug run L4-1: opened at the machine's 96, both
+                // mostly 48 kHz (a bug run: opened at the machine's 96, both
                 // encoders reopened at the first sound); a program's gateway is told.
                 match self.rate.load(Ordering::Relaxed) {
                     0 => 48_000,
@@ -291,7 +291,7 @@ impl Group {
                 }
             }
             silence = vec![0f32; missed + silence_len(rate, fps, a.drift(pts) + missed as i64)];
-            // The 48 kHz conversion started again with the sound (bug run M7-5: what
+            // The 48 kHz conversion started again with the sound (a bug run: what
             // it held came out ahead of the sound's new start).
             st.to_48k.reset();
             st.realign = true;
@@ -771,7 +771,7 @@ struct EncodeState {
     /// A small lasting step being eased out (see `line_up_sound`): +1 lengthening the
     /// blocks, −1 shortening them, 0 not.
     easing: i64,
-    /// The rate the sound last came at (K7-2).
+    /// The rate the sound last came at.
     sound_rate: Option<u32>,
     /// Streams go out at 48 kHz whatever the program's rate (§N.40): sound at another
     /// rate converted for them (a sinc filter: not the nearest-sample conversion a

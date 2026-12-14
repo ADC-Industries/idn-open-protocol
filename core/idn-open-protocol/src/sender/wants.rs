@@ -73,7 +73,7 @@ impl Sender {
             return true;
         }
         // The taps and what each wants, copied out and asked with no lock held: the
-        // `wanted` closures are a gateway's own (bug run 4: they were called under three
+        // `wanted` closures are a gateway's own (a bug run: they were called under three
         // of the output's locks, taken in another order than `gpu_only_why`'s).
         #[cfg(feature = "gpu")]
         let gpu = self.gpu_taps.lock_ok().clone();

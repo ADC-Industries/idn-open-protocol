@@ -247,7 +247,7 @@ impl Station for LogStation {
     }
     fn chat(&self, from: &str, text: &str) {
         // (Kept for a helper not connected yet: the newest 100, 4000 characters each; it
-        // grew with every message, up to 2 MB each; bug review 3.)
+        // grew with every message, up to 2 MB each; a bug review.)
         let text: String = text.chars().take(4000).collect();
         idn_open_protocol::log::log(&format!("remote: chat from {from}: {text}"));
         let mut pending = self.pending.lock_ok();
@@ -269,7 +269,7 @@ pub struct Remote {
     unattended: AtomicBool,
     station: Arc<dyn Station>,
     injector: Mutex<Box<dyn Injector>>,
-    /// What each session's viewers hold down, let go of when it stops (E3-1).
+    /// What each session's viewers hold down, let go of when it stops.
     held: Mutex<HashMap<String, input::Held>>,
     sessions: Mutex<HashMap<String, SessionHandle>>,
     /// Sessions between their start's arrival and their entry in `sessions` (a question

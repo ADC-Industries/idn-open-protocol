@@ -17,6 +17,15 @@ impl Console {
     /// The matrix's data: this machine's transmitters and receivers with their routes, the
     /// network's other sources (for columns of their own), and which receiver and
     /// transmitter are this desk's. An error without an IDN Node.
+    ///
+    /// - `audio.transmitters`: `[{name, channels, labels, machine, known, origin}]`, and
+    ///   `audio.receivers`: `[{name, channels, labels, app, rx_kind, machine, latency_ms,
+    ///   routes: [{ch, tx, tx_ch, state, signal, via, cast, transport, lock, cost}]}]`;
+    ///   names without the machine's name, channels from 0.
+    /// - `desk`: `{receiver, transmitter}`, the desk's own among them. `desk.receiver` is
+    ///   the `receiver` a `route` command takes for the desk's inputs.
+    /// - `network`: `[{name, channels}]`, the network's sources by their full names,
+    ///   `HOST (name)`, as a route's `tx` takes them (`channels` null when not known).
     pub fn routing(&self) -> Result<Value, String> {
         let node = self.node()?;
         let status = node.status().map_err(|e| format!("the IDN Node: {e}"))?;
@@ -63,8 +72,9 @@ impl Console {
     }
 
     /// Route changes, as the matrix sends them: `{receiver, changes: [{ch, tx, tx_ch}]}`
-    /// (`tx` empty: the route cleared). Each goes to the Node, which may refuse one (a
-    /// machine its site locked).
+    /// (`tx` empty: the route cleared; `receiver` a name without its machine's, `tx` a
+    /// full source name, `HOST (name)`; channels from 0). Each goes to the Node, which may
+    /// refuse one (a machine its site locked).
     pub(super) fn route(&self, v: &Value) -> Result<(), String> {
         let node = self.node()?;
         let receiver = v["receiver"].as_str().unwrap_or("").trim();
@@ -72,7 +82,7 @@ impl Console {
             return Err("receiver: a receiver's name".into());
         }
         let changes = v["changes"].as_array().ok_or("changes: a list")?;
-        // Only the desk's own routes (bug run 5): onto its receiver, or from its
+        // Only the desk's own routes (a bug run): onto its receiver, or from its
         // transmitter onto another; the rest is the Node's and the Site Manager's.
         let ours = receiver == self.shared.cfg.name;
         let current = if ours {

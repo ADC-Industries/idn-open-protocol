@@ -163,6 +163,10 @@ impl Authority {
         msg: Element,
         timeout: Duration,
     ) -> io::Result<Element> {
+        let stopping = || io::Error::new(io::ErrorKind::NotConnected, "the site is stopping");
+        if self.closing() {
+            return Err(stopping());
+        }
         let (id, writer) = {
             let mut st = self.0.sessions.lock_ok();
             let conns: Vec<u64> = st
@@ -210,6 +214,11 @@ impl Authority {
             // by the 100 ms timeout.
             if let Some(r) = self.0.sessions.lock_ok().node_results.remove(&id) {
                 return Ok(r);
+            }
+            // The program stopping it: not waited out (a wait of many seconds kept the
+            // site's files open after the stop).
+            if self.closing() {
+                return Err(stopping());
             }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {

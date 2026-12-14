@@ -115,7 +115,7 @@ pub fn open(
         return Err("it didn't initialise".into());
     }
     // From here an error tears down what was made, in VST3's order, before the module can
-    // go (its objects kept each other alive, then ran code unloaded; bug round E, E2-6).
+    // go (its objects kept each other alive, then ran code unloaded; a bug round).
     let mut guard = Teardown {
         component: component.clone(),
         controller: None,

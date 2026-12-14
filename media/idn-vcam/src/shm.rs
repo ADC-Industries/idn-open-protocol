@@ -2,7 +2,7 @@
 //! Windows' Frame Server, another session): a named shared memory the source makes for the
 //! session at the screen, open to that session's user alone ([`name`]). (One for every
 //! interactive user let another signed-in user watch or replace the camera's pictures;
-//! bug round E, E3-7.)
+//! a bug round.)
 //!
 //! Layout (little-endian): a 64-byte header — `IDNV`, version 1, width, height, pictures a
 //! second (u32 each), 4 bytes free, a sequence number (u64: odd while a picture is being

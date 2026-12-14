@@ -100,7 +100,7 @@ pub(super) fn fire(sh: &Arc<Shared>, action: &TriggerAction) {
         let _ = slide(sh, *input, *action);
     }
     // A scene removed since the trigger was made, or not a scene: nothing (it put a
-    // missing input on air, black; bug round F, F7-4; only scenes go on the buses, §S.3).
+    // missing input on air, black; a bug round; only scenes go on the buses, §S.3).
     if let TriggerAction::Program(id) | TriggerAction::Preview(id) = action
         && !sh
             .inputs
@@ -130,7 +130,7 @@ pub(super) fn fire(sh: &Arc<Shared>, action: &TriggerAction) {
             s.running = false;
             s.position = 0.0;
             // As `Switcher::program`: a stinger's swap ends with it (left set, the next
-            // transition played out and snapped back; F7-4).
+            // transition played out and snapped back).
             s.cut_done = false;
         }
         TriggerAction::Preview(id) => s.preview = Some(*id),

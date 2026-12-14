@@ -338,6 +338,84 @@ fn a_matrix_takes_an_fx_return() {
 }
 
 #[test]
+fn an_fx_return_goes_into_the_aux_buses() {
+    // The channel (hard left) only to FX 1; FX 1 kept out of main, into aux 2 (mono) at
+    // 0 dB and aux 3 (stereo) at −6 dB.
+    let mut d = Desk::new(1);
+    let mut s = plain(&d);
+    s.channels[0].main = false;
+    s.channels[0].fx_sends[0] = SendTo {
+        on: true,
+        level: 0.0,
+        ..Default::default()
+    };
+    s.fx[0].to_main = false;
+    s.aux[2].stereo = true;
+    let mut s = s.normalised(1, OUTPUTS);
+    assert_eq!(s.fx[0].aux_sends.len(), AUX);
+    (s.fx[0].aux_sends[1].on, s.fx[0].aux_sends[1].level) = (true, 0.0);
+    (s.fx[0].aux_sends[2].on, s.fx[0].aux_sends[2].level) = (true, -6.0);
+    d.set(s, false);
+    let input = |b: usize| vec![sine(500.0, 0.5, b * BLOCK)];
+    let out = run(&mut d, 50, input);
+    let fx = level(&out[fx_out(0)], 0.5);
+    assert!(fx > -20.0, "FX 1 has the channel: {fx}");
+    assert!(peak(&out[0]) < 1e-6 && peak(&out[1]) < 1e-6, "not in main");
+    assert!(peak(&out[2]) < 1e-6, "aux 1 has no send from it");
+    // The mono aux: both sides' mean (the left alone: half), the same on both.
+    let (l, r) = (level(&out[4], 0.5), level(&out[5], 0.5));
+    assert!((l - (fx - 6.0)).abs() < 0.3 && (l - r).abs() < 0.01, "aux 2: {l} / {r}");
+    // The stereo aux: side for side, 6 dB down.
+    assert!(
+        (level(&out[6], 0.5) - (fx - 6.0)).abs() < 0.3 && peak(&out[7]) < 1e-6,
+        "aux 3: {}",
+        level(&out[6], 0.5)
+    );
+    // Off again: ramped out, the aux silent.
+    let mut s = d.settings().clone();
+    s.fx[0].aux_sends[2].on = false;
+    d.set(s, false);
+    run(&mut d, 50, input);
+    let out = run(&mut d, 5, input);
+    assert!(peak(&out[6]) < 1e-6, "aux 3 after its send went off");
+}
+
+#[test]
+fn a_bus_with_its_loudness_on_is_metered() {
+    let mut d = Desk::new(1);
+    let mut s = plain(&d);
+    s.channels[0].sends[0] = SendTo {
+        on: true,
+        level: 0.0,
+        ..Default::default()
+    };
+    s.aux[0].loudness = true;
+    d.set(s, false);
+    let input = |b: usize| vec![sine(1000.0, 0.5, b * BLOCK)];
+    // (Over 400 ms: a momentary reading.)
+    run(&mut d, 48_000 / BLOCK, input);
+    let m = d.meters().bus_lufs.clone();
+    assert_eq!(m.len(), BUS_STRIPS);
+    let (main, aux1) = (m[0].expect("main's"), m[1].expect("aux 1's"));
+    assert!(aux1.0 > -30.0 && aux1.1 > -30.0, "aux 1: {aux1:?}");
+    assert!(aux1.2 > -30.0, "integrated: {aux1:?}");
+    assert_eq!(main.0, d.meters().lufs_m);
+    assert!(m[STREAM_STRIP].is_some(), "the stream bus's always");
+    assert!(m[2].is_none() && m[BUS_STRIPS - 1].is_none(), "not asked for");
+    // Off: no reading; on again: afresh.
+    let mut s = d.settings().clone();
+    s.aux[0].loudness = false;
+    d.set(s, false);
+    run(&mut d, 2, input);
+    assert!(d.meters().bus_lufs[1].is_none());
+    let mut s = d.settings().clone();
+    s.aux[0].loudness = true;
+    d.set(s, false);
+    run(&mut d, 2, |_| vec![vec![0.0; BLOCK]]);
+    assert_eq!(d.meters().bus_lufs[1].map(|l| l.2), Some(-144.0));
+}
+
+#[test]
 fn fx_returns_dim_and_mono() {
     let mut d = Desk::new(1);
     let mut s = plain(&d);
@@ -461,7 +539,7 @@ fn bus_channels_are_numbered_in_order() {
 }
 
 /// A matrix mix saved with its sources' names in another layout (a desk of fewer aux) has
-/// each level put back on the source of that name (bug run 5, 3-7b).
+/// each level put back on the source of that name (a bug run).
 #[test]
 fn matrix_sources_come_back_by_name() {
     let mut s = Desk::new(2).settings().clone();

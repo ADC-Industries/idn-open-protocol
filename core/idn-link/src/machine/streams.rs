@@ -70,6 +70,13 @@ pub struct Streams {
     handlers: Mutex<HashMap<String, (stream::Class, Handler)>>,
 }
 
+impl Streams {
+    /// Forgets a host's services (the client stopped: they may hold it).
+    pub(crate) fn let_go(&self) {
+        self.handlers.lock_ok().clear();
+    }
+}
+
 impl Default for Streams {
     fn default() -> Streams {
         Streams {

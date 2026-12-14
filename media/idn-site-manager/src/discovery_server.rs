@@ -275,7 +275,7 @@ fn run(standalone: bool) -> std::io::Result<()> {
     // Set up and stop (the carrier's install step, before the IDN Node runs it): the keys are made; the
     // site password from the environment, never a command line.
     // As at a start: a staged backup put in place, and after a restore this machine's
-    // certificate from the restored keys (bug run O-L10).
+    // certificate from the restored keys (a bug run).
     if setup {
         // On Postgres the site CA is the database's: set up here, without the store putting
         // the folder back first, a new CA would be made and later overwrite the real one.
@@ -309,8 +309,8 @@ fn run(standalone: bool) -> std::io::Result<()> {
         return Ok(());
     }
     // The site password: from a file, then (a container or a service) from the environment
-    // at each start, which wins (bug run O-L11: the file's left the environment's out).
-    // The example's placeholder (an old compose file) isn't a password (bug round E, E7-2:
+    // at each start, which wins (a bug run: the file's left the environment's out).
+    // The example's placeholder (an old compose file) isn't a password (a bug round:
     // the published one let anyone on the network in). Both set by the start, the one way
     // (§SM.3.5): a changed password withdraws the administrator's tokens; the file's was
     // written here before, and withdrew none (bug run 2026-12).

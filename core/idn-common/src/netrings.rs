@@ -398,7 +398,7 @@ impl Place {
     }
 
     /// A new lead (and largest packet): the writing moves by the difference, the reading
-    /// goes on as it was (bug run K6-6: a new place resynced both, a click on every
+    /// goes on as it was (a bug run: a new place resynced both, a click on every
     /// input). Moved on, the gap is made silent; moved back, the newer block is written
     /// over what was written for that time and not yet sent.
     pub fn set_lead(&mut self, lead: usize, packet: usize) {
@@ -465,7 +465,7 @@ impl Place {
 mod tests {
     use super::*;
 
-    /// A new lead moves the writing alone: the reading runs on, the gap is said (K6-6).
+    /// A new lead moves the writing alone: the reading runs on, the gap is said.
     #[test]
     fn a_new_lead_moves_only_the_writing() {
         let mut p = Place::new(64, 96, 200, 32);

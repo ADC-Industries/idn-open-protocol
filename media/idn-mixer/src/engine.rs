@@ -788,7 +788,7 @@ impl Console {
     }
 
     /// As [`Self::edit`] (not ramped), for a load of a channel's processing (a preset, a
-    /// copy): its plugin states loaded over ones just read from a plugin's window (F7-2).
+    /// copy): its plugin states loaded over ones just read from a plugin's window.
     fn edit_loading(
         &self,
         f: impl FnOnce(&mut Settings) -> Result<(), String>,
@@ -935,7 +935,7 @@ impl Console {
 /// On a stop (a signal through `shutdown`, or the console dropped): a recording
 /// finished, its headers written, the plugins' states and the desk saved.
 fn final_save(shared: &Shared) {
-    // A recording finished, its headers written (bug run N2-7, N3-10: the
+    // A recording finished, its headers written (a bug run: the
     // Node's restart of its network desk, on a rate change, cut its last
     // seconds).
     let recording = shared.recorder.lock_ok().take();
@@ -1013,7 +1013,7 @@ mod tests;
 
 /// A saved file of the desk's (`file` in `dir`): empty when there is none; one that can't
 /// be read is set aside and said (the next save would have written over every preset with
-/// the one new; bug review 3).
+/// the one new; a bug review).
 fn load_state<T: Default>(
     dir: Option<&std::path::Path>,
     file: &str,

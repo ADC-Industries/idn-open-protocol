@@ -24,7 +24,7 @@ impl Worker {
             ))
         } else {
             // The previous groups left first: both endpoints in the sound's group (same
-            // port) delivered every sound message twice until the old one went (F5-7).
+            // port) delivered every sound message twice until the old one went.
             // Not for a rejoin: the old one goes as soon as the new one is in.
             if !rejoin {
                 self.multicast = None;

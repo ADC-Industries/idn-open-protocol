@@ -18,10 +18,10 @@ use std::time::Duration;
 
 /// The latest release: it redirects to `…/releases/tag/TAG`, and that release's files are
 /// all taken from `…/releases/download/TAG/` (not three `latest` requests, which could
-/// straddle a new release; F2-2).
+/// straddle a new release).
 pub const LATEST: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest";
 const DOWNLOAD: &str = "https://github.com/yt-dlp/yt-dlp/releases/download/";
-/// After a failed check, the next try (not every hour; F2-3).
+/// After a failed check, the next try (not every hour).
 const RETRY_AFTER: Duration = Duration::from_secs(24 * 3600);
 /// How often the release is checked.
 pub const CHECK_EVERY: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -62,7 +62,7 @@ pub struct ToolState {
     pub checked: Option<u64>,
     pub error: Option<String>,
     /// What kind of failure (`signature`, `checksum`, `older`, `network`, `in use`,
-    /// `file`): the site is alerted once per kind, not per message (F2-3).
+    /// `file`): the site is alerted once per kind, not per message.
     pub error_kind: Option<&'static str>,
     /// Unix seconds of the last failed check.
     pub failed_at: Option<u64>,
@@ -127,7 +127,7 @@ impl YtDlp {
         let due = {
             let s = self.state.lock_ok();
             let t = now();
-            // (A time ahead of now, from a clock that was wrong then: due; F2-4.)
+            // (A time ahead of now, from a clock that was wrong then: due.)
             let since = |c: u64| if c > t { u64::MAX } else { t - c };
             s.managed
                 && s.path.is_some()
@@ -196,7 +196,7 @@ impl YtDlp {
         })?;
         // Never an older release than one already taken (or than the one this was written
         // against): a genuine old release, its known faults and all, put up again as the
-        // latest is refused (F2-1).
+        // latest is refused.
         let floor_file = self.dir.join("yt-dlp.signed");
         let floor = std::fs::read_to_string(&floor_file)
             .ok()
@@ -238,7 +238,7 @@ impl YtDlp {
                 let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
             }
             // Windows: a running program can't be replaced, but it can be renamed (a
-            // download in progress keeps running from the old one; F2-3).
+            // download in progress keeps running from the old one).
             #[cfg(windows)]
             if path.exists() {
                 let old = self.dir.join("yt-dlp.old.exe");

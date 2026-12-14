@@ -87,7 +87,7 @@ pub fn main() -> std::io::Result<()> {
             "record-stop" => ptz::record_stop(),
             "wait" => {
                 // Checked now: a bad wait used to panic half-way through the sequence,
-                // leaving a camera panning (TL-3).
+                // leaving a camera panning.
                 let secs = f(v);
                 if !(secs.is_finite() && (0.0..=86_400.0).contains(&secs)) {
                     args.fail(&format!("wait={v}: use 0 to 86400 seconds"));
@@ -160,7 +160,7 @@ pub fn main() -> std::io::Result<()> {
     let mut sock = open(addr)?;
     // Show what the source says (its capabilities in particular) for a moment: at most
     // 700 ms in all, however chatty it is. A routing source (§1.8) names the camera to
-    // talk to instead (R1-128).
+    // talk to instead.
     let mut hops = 0;
     'show: loop {
         let mut rx = sock.try_clone()?;

@@ -28,7 +28,7 @@ impl Enrollment {
 
     /// As [`Enrollment::start_with_site_key`], with [`Enrollment::confirm_codes`] on from
     /// the start: set after, the join's thread could take a quick approval before it was
-    /// (bug round F, F6-8).
+    /// (a bug round).
     pub fn start_confirming(
         cfg: EnrollmentConfig,
         site: Option<Arc<SiteKey>>,

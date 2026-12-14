@@ -398,23 +398,13 @@ impl State {
             // A restore (idn-site-manager.md §SM.8): into a Site Manager with no machines yet; it takes effect
             // at the next start.
             // The machine this Site Manager runs on doesn't count: it is given a
-            // certificate from the restored keys at the start (F6-4).
+            // certificate from the restored keys at the start.
             ("POST", "/api/v1/restore") => {
                 if let Err(e) = crate::backups::only_on_redb(&self.dir, "restore") {
                     return Response::json_err("400 Bad Request", &e.to_string());
                 }
-                let host = idn_open_protocol::backup::site_host()
-                    .map(|(spki, _)| idn_open_protocol::trust::pki::fingerprint(&spki));
-                if self
-                    .authority
-                    .devices()
-                    .iter()
-                    .any(|d| Some(&d.fingerprint) != host.as_ref())
-                {
-                    return Response::json_err(
-                        "409 Conflict",
-                        "machines have joined this site: restore only into a Site Manager that only its own machine has joined",
-                    );
+                if crate::backups::machines_joined(&self.authority) {
+                    return Response::json_err("409 Conflict", crate::backups::MACHINES_JOINED);
                 }
                 // The body read once, its base64 borrowed from it rather than copied (up to
                 // ~700 MB): `field` would parse it whole for each field, then copy it.
@@ -441,27 +431,14 @@ impl State {
                 };
                 let r2 = idn_common::text::unbase64_r(body.data.trim())
                     .map_err(|_| std::io::Error::other("the file didn't arrive whole"))
-                    .and_then(|b| idn_open_protocol::backup::open(&b, &pass))
-                    .and_then(|(m, files)| {
-                        if m.kind != "site-manager" {
-                            return Err(std::io::Error::other(format!(
-                                "a backup of {:?}, not of a Site Manager",
-                                m.kind
-                            )));
-                        }
-                        idn_open_protocol::backup::stage_with(
-                            &files,
+                    .and_then(|b| {
+                        crate::backups::stage(
                             &self.dir,
-                            &crate::site_lists::devices_now(&self.dir),
-                        )?;
-                        idn_open_protocol::backup::stage_note(
-                            &self.dir,
-                            &crate::tokens::restore_note(
-                                body.keep_api_keys,
-                                body.keep_login_tokens,
-                            ),
+                            &b,
+                            &pass,
+                            body.keep_api_keys,
+                            body.keep_login_tokens,
                         )
-                        .map(|()| m)
                     });
                 match r2 {
                     Ok(m) => {

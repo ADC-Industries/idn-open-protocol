@@ -493,3 +493,148 @@ fn a_machines_display_api_through_the_site_manager_with_the_links_keys() {
     stick.stop();
     hub.rt.shutdown_timeout(Duration::from_secs(2));
 }
+
+/// The site's media library over the link (§E.12.11.2): a library the Site Manager's
+/// program serves, used from a machine that has only its link: the catalog, an upload, a
+/// fetch, checked; and no longer served once the program lets the library go.
+#[test]
+fn the_media_library_over_the_link() {
+    let d = dir("streams-library");
+    let hub = Hub::start(&d.join("hub"), |_| {});
+    let server = idn_library::server::LibraryServer::open(&d.join("library"), "MyLibrary").unwrap();
+    hub.sm.serve_library(&server).unwrap();
+    let n = hub.join(&d, "REMOTE-PC", "remote");
+    let lib = idn_node::link::handle::library_on(&n, Duration::from_secs(10)).unwrap();
+    assert_eq!(lib.host_name(), "MyLibrary");
+    assert!(lib.catalog().unwrap().items.is_empty());
+
+    let bytes: Vec<u8> = (0..900_000u32).map(|i| (i % 253) as u8).collect();
+    let local = d.join("Welcome.mp4");
+    std::fs::write(&local, &bytes).unwrap();
+    let mut seen = 0;
+    let (id, existing) = lib.upload(&local, "Sunday", &mut |n, _| seen = n).unwrap();
+    assert!(!existing);
+    assert_eq!(seen, bytes.len() as u64);
+    assert_eq!(
+        std::fs::read(d.join("library/Sunday/Welcome.mp4")).unwrap(),
+        bytes
+    );
+    let cat = lib.catalog().unwrap();
+    assert_eq!(cat.item(&id).unwrap().path, "Sunday/Welcome.mp4");
+
+    let to = d.join("cache/Welcome.mp4");
+    let mut last = (0, 0);
+    lib.fetch(&id, &to, &mut |n, t| last = (n, t)).unwrap();
+    assert_eq!(std::fs::read(&to).unwrap(), bytes);
+    assert_eq!(last, (bytes.len() as u64, bytes.len() as u64));
+    // The streams are given back: each operation's ended with it.
+    wait("the streams closed", 10, || n.streams().open_now() == 0);
+
+    // The program's last handle gone: no library answers there.
+    drop(server);
+    assert!(lib.catalog().is_err());
+}
+
+/// The same with the library on another machine of the site, not with the Site Manager:
+/// the machines' library streams are relayed to that machine's link, which serves it, and
+/// the library knows which machine asks (an upload is the machine's that offered it).
+#[test]
+fn the_media_library_on_another_machine_over_the_link() {
+    let d = dir("streams-library-relay");
+    let hub = Hub::start(&d.join("hub"), |_| {});
+    let holder = hub.join(&d, "MEDIA-PC", "media");
+    let server = idn_library::server::LibraryServer::open(&d.join("library"), "MyLibrary").unwrap();
+    idn_node::link::handle::serve_library_on(&holder, &server).unwrap();
+    hub.sm.serve_library_on(Some("MEDIA-PC")).unwrap();
+
+    let n = hub.join(&d, "REMOTE-PC", "remote");
+    let lib = idn_node::link::handle::library_on(&n, Duration::from_secs(10)).unwrap();
+    assert_eq!(lib.host_name(), "MyLibrary");
+    let bytes: Vec<u8> = (0..400_000u32).map(|i| (i % 249) as u8).collect();
+    let local = d.join("Notices.mp4");
+    std::fs::write(&local, &bytes).unwrap();
+    let (id, existing) = lib.upload(&local, "", &mut |_, _| {}).unwrap();
+    assert!(!existing);
+    assert_eq!(std::fs::read(d.join("library/Notices.mp4")).unwrap(), bytes);
+    let to = d.join("cache/Notices.mp4");
+    lib.fetch(&id, &to, &mut |_, _| {}).unwrap();
+    assert_eq!(std::fs::read(&to).unwrap(), bytes);
+
+    // No longer pointed there: nothing answers (no library is served in the program).
+    hub.sm.serve_library_on(None).unwrap();
+    assert!(lib.catalog().is_err());
+}
+
+/// The process's CPU time so far (user + system), from `/proc/self/stat` (Linux).
+fn cpu_now() -> Duration {
+    let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let f: Vec<&str> = s.rsplit(')').next().unwrap_or("").split_whitespace().collect();
+    let ticks: u64 = f.get(11).and_then(|v| v.parse().ok()).unwrap_or(0)
+        + f.get(12).and_then(|v| v.parse().ok()).unwrap_or(0);
+    Duration::from_millis(ticks * 10)
+}
+
+/// For profiling (run alone, release, `--ignored --nocapture`): the media library over
+/// the link, a large upload and fetch with the library at the Site Manager and on another
+/// machine (relayed): throughput and the CPU of both ends (one process) per GB.
+/// `IDN_LIBRARY_BENCH_MB` (default 512).
+#[test]
+#[ignore]
+fn library_over_the_link_speed() {
+    let mb: usize = std::env::var("IDN_LIBRARY_BENCH_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512);
+    let d = dir("streams-library-speed");
+    let bytes: Vec<u8> = (0..mb * 1_048_576).map(|i| (i % 251) as u8).collect();
+    let local = d.join("Big.mp4");
+    std::fs::write(&local, &bytes).unwrap();
+    drop(bytes);
+    let report = |what: &str, f: &mut dyn FnMut()| {
+        let (t0, c0) = (std::time::Instant::now(), cpu_now());
+        f();
+        let (t, c) = (t0.elapsed(), cpu_now() - c0);
+        let gb = mb as f64 / 1024.0;
+        println!(
+            "library {what}: {mb} MB in {:.2} s ({:.0} MB/s), CPU {:.2} s ({:.2} s per GB, {:.0}% of a core)",
+            t.as_secs_f64(),
+            mb as f64 / t.as_secs_f64(),
+            c.as_secs_f64(),
+            c.as_secs_f64() / gb,
+            c.as_secs_f64() / t.as_secs_f64() * 100.0
+        );
+    };
+    for relayed in [false, true] {
+        let w = if relayed { "relayed" } else { "at the Site Manager" };
+        let hub = Hub::start(&d.join(format!("hub-{relayed}")), |_| {});
+        let server = idn_library::server::LibraryServer::open(
+            &d.join(format!("library-{relayed}")),
+            "Bench",
+        )
+        .unwrap();
+        // (Each round's machines in folders of their own: the last round's are still
+        // running in this process.)
+        let m = d.join(format!("machines-{relayed}"));
+        let _holder = if relayed {
+            let h = hub.join(&m, "MEDIA-PC", "media");
+            idn_node::link::handle::serve_library_on(&h, &server).unwrap();
+            hub.sm.serve_library_on(Some("MEDIA-PC")).unwrap();
+            Some(h)
+        } else {
+            hub.sm.serve_library(&server).unwrap();
+            None
+        };
+        let n = hub.join(&m, "REMOTE-PC", "remote");
+        let lib = idn_node::link::handle::library_on(&n, Duration::from_secs(10)).unwrap();
+        let mut id = String::new();
+        report(&format!("upload, {w}"), &mut || {
+            id = lib.upload(&local, "", &mut |_, _| {}).unwrap().0;
+        });
+        let to = d.join(format!("cache-{relayed}/Big.mp4"));
+        report(&format!("fetch, {w}"), &mut || {
+            lib.fetch(&id, &to, &mut |_, _| {}).unwrap();
+        });
+        assert_eq!(std::fs::metadata(&to).unwrap().len(), (mb * 1_048_576) as u64);
+        let _ = std::fs::remove_file(&to);
+    }
+}

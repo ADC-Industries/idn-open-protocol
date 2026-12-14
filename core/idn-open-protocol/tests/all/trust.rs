@@ -916,7 +916,7 @@ mod sessions {
     }
 }
 
-/// TR-4 / R1-114: an enrollment the application drops ends its connection, so the
+/// An enrollment the application drops ends its connection, so the
 /// authority sees its pending request go (it no longer lives on beside a new one).
 #[test]
 fn a_dropped_enrollment_withdraws_its_pending_join() {

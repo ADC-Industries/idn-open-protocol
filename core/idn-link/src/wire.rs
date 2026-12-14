@@ -151,7 +151,7 @@ pub async fn read_item(r: &mut (impl AsyncRead + Unpin)) -> io::Result<Item> {
         return Err(bad("payload too large"));
     }
     // Grown as it comes, not made at the size claimed (a join link, before any token,
-    // reserved 16 MB by saying so; bug run 4).
+    // reserved 16 MB by saying so; a bug run).
     let mut payload = Vec::with_capacity(pl.min(64 << 10));
     (&mut *r).take(pl as u64).read_to_end(&mut payload).await?;
     if payload.len() < pl {

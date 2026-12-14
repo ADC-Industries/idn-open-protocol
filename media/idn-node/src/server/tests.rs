@@ -849,7 +849,7 @@ fn the_node_takes_its_part_of_a_document() {
     );
 }
 
-/// A restore of the Site Manager this machine runs (idn-site-manager.md, restore; F6-4):
+/// A restore of the Site Manager this machine runs (idn-site-manager.md, restore):
 /// in no site, the certificate from the restored keys goes into a slot that names that
 /// site, made the active site; in another site, that site's certificate is left alone
 /// and it stays active.

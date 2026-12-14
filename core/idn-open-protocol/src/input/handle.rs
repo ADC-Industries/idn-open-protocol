@@ -261,7 +261,7 @@ impl Drop for Input {
         self.stop.store(true, Ordering::Relaxed);
         // The worker notices `stop` within 50 ms, unless it is inside a connect or a
         // secure negotiation (up to 5–10 s): then it is left to finish on its own, and
-        // the application doesn't wait (IN-4).
+        // the application doesn't wait.
         if let Some(w) = self.worker.take() {
             crate::pool::join_within(w, Duration::from_millis(500));
         }

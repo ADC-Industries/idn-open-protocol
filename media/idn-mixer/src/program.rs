@@ -89,7 +89,7 @@ const SESSION: Duration = Duration::from_secs(12 * 3600);
 
 /// Where snapshots and the network API's certificate are kept. A desk in a network audio
 /// device's channels (the Node's network desk) keeps its own, beside the session desk's
-/// (bug run N7-5: run under one account, each saved over the other's desk).
+/// (a bug run: run under one account, each saved over the other's desk).
 fn state_dir(network: bool) -> std::path::PathBuf {
     let root = idn_common::paths::program_dir("mixer");
     if network { root.join("network") } else { root }
@@ -403,7 +403,7 @@ fn complete_config(a: &mut Args) {
 }
 
 /// The control surface, kept for as long as the program runs, opened again while it is
-/// missing or gone (bug run B: a surface not plugged in at the start, or unplugged and
+/// missing or gone (a bug run: a surface not plugged in at the start, or unplugged and
 /// back, stayed dead until the desk started again).
 fn keep_surface(console: Arc<Console>, name: String) {
     let _ = std::thread::Builder::new()

@@ -16,7 +16,7 @@ pub fn path(dir: &Path, id: u64) -> PathBuf {
 }
 
 /// The most one recording holds (about 30 minutes of speech): a talker streaming large
-/// packets wrote gigabytes a minute (bug round E, E5-3).
+/// packets wrote gigabytes a minute (a bug round).
 const MAX_BYTES: u64 = 16 << 20;
 
 /// What the recordings' writer queue holds at most (files to make, frames, ends) for the

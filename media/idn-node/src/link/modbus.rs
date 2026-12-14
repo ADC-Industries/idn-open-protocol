@@ -160,7 +160,7 @@ pub async fn read_point(c: &mut Client, p: &Point) -> Answer<serde_json::Value> 
         Kind::Coil => timed(c.0.read_coils(p.address, 1))
             .await?
             // (An answer with no bits: an error, not a panic that ended the device's
-            // polling; bug round F, F8-3.)
+            // polling; a bug round.)
             .and_then(|b| {
                 b.first()
                     .map(|v| serde_json::json!(v))
@@ -169,7 +169,7 @@ pub async fn read_point(c: &mut Client, p: &Point) -> Answer<serde_json::Value> 
         Kind::Discrete => timed(c.0.read_discrete_inputs(p.address, 1))
             .await?
             // (An answer with no bits: an error, not a panic that ended the device's
-            // polling; bug round F, F8-3.)
+            // polling; a bug round.)
             .and_then(|b| {
                 b.first()
                     .map(|v| serde_json::json!(v))
@@ -278,7 +278,7 @@ async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<Atom
             if now < due[i] {
                 continue;
             }
-            // (At most a day: a huge setting overflowed the time and panicked; F8-4.)
+            // (At most a day: a huge setting overflowed the time and panicked.)
             due[i] = now
                 + Duration::from_millis(p.every_ms.unwrap_or(dev.every_ms).clamp(50, 86_400_000));
             match read_point(c, p).await {
@@ -333,7 +333,7 @@ async fn poll(node: crate::link::client::LinkClient, dev: Device, stop: Arc<Atom
             }
         }
         // No answer (a gateway up, the device behind it silent): its points go bad once,
-        // as when it can't be reached, and it is tried again after a moment (bug run B:
+        // as when it can't be reached, and it is tried again after a moment (a bug run:
         // connected, timed out, connected again for good, its last values still "good").
         if failed {
             client = None;

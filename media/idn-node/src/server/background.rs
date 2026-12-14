@@ -132,7 +132,7 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
                 // membership, and the new one isn't connected yet.
                 // A change to the network's devices waits on them (seconds, for the pool):
                 // on a thread of its own, this loop's reports and other settings going on
-                // (J4-8); four at most at once, more answered here. A device's settings
+                // meanwhile; four at most at once, more answered here. A device's settings
                 // (R.32 stage 2: a rate change holds its place ~27 s, a read 4-6 s) have
                 // two places of their own, so they never make the matrix's subscriptions
                 // and the pool's routes "busy" (bug run 2026-11-26).
@@ -152,14 +152,14 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
                     };
                 if slow && places.fetch_add(1, Ordering::Relaxed) < most {
                     let (core2, e2) = (core.clone(), e.clone());
-                    // (Kept here too: answered "busy" when no thread starts; bug run L1-8:
+                    // (Kept here too: answered "busy" when no thread starts; a bug run:
                     // moved into the closure, no answer at all.)
                     let id = m.attr("id").unwrap_or("0").to_owned();
                     let given_back = places.clone();
                     let spawned = std::thread::Builder::new()
                         .name("idn-node-netaudio".into())
                         .spawn(move || {
-                            // Given back however it ends (bug run N2-8: a panic kept the
+                            // Given back however it ends (a bug run: a panic kept the
                             // place; after four, every change was "busy" until a restart).
                             struct Done(Arc<std::sync::atomic::AtomicUsize>);
                             impl Drop for Done {
@@ -177,7 +177,7 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
                     }
                 } else if slow {
                     // One more than its places at once: not here (it would hold this
-                    // loop's reports for seconds; L1-8), "busy", to be asked again.
+                    // loop's reports for seconds), "busy", to be asked again.
                     places.fetch_sub(1, Ordering::Relaxed);
                     e.send_to_authority(&busy(m.attr("id").unwrap_or("0")));
                 } else {
@@ -186,7 +186,7 @@ pub(super) fn site_loop(weak: std::sync::Weak<NodeCore>) {
                 }
                 // On to the report, alerts and crash reports all the same: a Site Manager
                 // asking every 250 ms (an open matrix's levels) kept the wait above from
-                // ever running out, and this Node's reports stopped (bug run 5).
+                // ever running out, and this Node's reports stopped (a bug run).
             }
             let connected = matches!(e.state(), TrustState::Enrolled { connected: true });
             // (The report made only when it may be due: at most every 2 s.)
@@ -348,7 +348,7 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
         (String::new(), 0u64, String::new(), String::new());
     let mut last_clock: Option<(idn_open_protocol::node::clock::ClockInfo, Instant)> = None;
     // A clock that couldn't start (no network yet, no multicast route) tried again: after
-    // 10 s, then twice as long each time up to 5 min (bug run H: it waited for a change
+    // 10 s, then twice as long each time up to 5 min (a bug run: it waited for a change
     // of settings).
     let mut clock_retry: Option<(Instant, Duration)> = None;
     let mut clock_waits =
@@ -428,7 +428,12 @@ pub(super) fn watch(weak: std::sync::Weak<NodeCore>) {
         // The problems now, and their events (§N.41.3).
         {
             let st = id.attr("state").unwrap_or("").to_owned();
-            let enrolled_off = st == "enrolled" && id.attr("connected") != Some("true");
+            // A site reached by the link only has no trust connection to wait for: its
+            // Site Manager answers while the link is up.
+            let by_link = core.link_only_site(&core.settings())
+                && core.link_now().is_some_and(|l| l.connected);
+            let enrolled_off =
+                st == "enrolled" && id.attr("connected") != Some("true") && !by_link;
             match (enrolled_off, unreachable_since) {
                 (true, None) => unreachable_since = Some(Instant::now()),
                 (false, Some(_)) => unreachable_since = None,

@@ -282,7 +282,7 @@ pub fn write_msg(w: &mut impl Write, m: &Msg) -> io::Result<()> {
     };
     // Over what the other side reads: a JSON answer becomes an error answer (the same
     // request's), anything else isn't sent. It was written anyway, the reader took it for
-    // a broken pipe, and the host was restarted over and over (bug round E, E2-5).
+    // a broken pipe, and the host was restarted over and over (a bug round).
     if p.len() + 1 > MAX_FRAME {
         if let Msg::Json(v) = m {
             let mut e = serde_json::json!({

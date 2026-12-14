@@ -292,11 +292,11 @@ impl Downloads {
         let prog = self.inner.tool.program()?;
         let out = Command::new(prog)
             // (No config file read: one planted in the folder or the account's config
-            // could add `--exec`; bug round E, E4-3.)
+            // could add `--exec`; a bug round.)
             .args(["--ignore-config", "-J", "--no-playlist", "--no-warnings", "--no-colors"])
             .arg(url)
             .stdin(Stdio::null())
-            // (A minute at most: a hanging site held the panel's thread for good; E4-10.)
+            // (A minute at most: a hanging site held the panel's thread for good.)
             .output_within(std::time::Duration::from_secs(60))
             .map_err(|e| format!("yt-dlp: {e}"))?;
         if !out.status.success() {
@@ -332,15 +332,15 @@ impl Downloads {
         {
             let mut jobs = self.inner.jobs.lock_ok();
             // Two of the same would write the same file (not yet started counts: it went
-            // through before yt-dlp was running; bug round E, E4-7).
+            // through before yt-dlp was running; a bug round).
             if jobs
                 .iter()
                 .any(|j| !j.state.finished() && j.url == url && j.choice == choice && j.folder == out)
             {
                 return Err("that download is already running".into());
             }
-            // A few at once (a program asking for hundreds started hundreds of yt-dlp;
-            // E4-8).
+            // A few at once (a program asking for hundreds started hundreds of
+            // yt-dlp).
             if jobs.iter().filter(|j| !j.state.finished()).count() >= MAX_RUNNING {
                 return Err(format!("{MAX_RUNNING} downloads are running: wait for one to end"));
             }
@@ -538,7 +538,7 @@ fn check_url(url: &str) -> Result<(), String> {
 
 /// An address a download may come from: not this machine, and not IPv4 link-local
 /// (`169.254/16`, a cloud's metadata service among them) either, as the Node's
-/// `request_download` (bug run R: the two differed). Feeds keep the LAN rule.
+/// `request_download` (a bug run: the two differed). Feeds keep the LAN rule.
 fn download_host_ok(ip: std::net::IpAddr) -> bool {
     let link_local = match ip.to_canonical() {
         std::net::IpAddr::V4(a) => a.is_link_local(),

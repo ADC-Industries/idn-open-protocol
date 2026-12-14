@@ -25,6 +25,7 @@
 pub mod cache;
 pub mod index;
 pub mod server;
+pub mod stream;
 
 use idn_open_protocol::channel::{Channel, ChannelConfig, Handler, PathSink, Reply};
 use idn_open_protocol::trust::Enrollment;
@@ -451,9 +452,27 @@ pub struct LibraryInfo {
     pub v2: bool,
 }
 
+/// How a [`Library`] reaches its machine.
+enum Way {
+    /// The site's channel to the machine (on its network).
+    Channel(Arc<Channel>),
+    /// Streams of the caller's ([`Library::over`]): the machine link, for a machine off
+    /// site.
+    Streams(stream::Streams),
+}
+
+impl Way {
+    fn request(&self, host: &str, kind: &str, payload: &[u8], timeout: Duration) -> io::Result<Reply> {
+        match self {
+            Way::Channel(c) => c.request(host, kind, payload, timeout),
+            Way::Streams(s) => s.request(kind, payload, timeout),
+        }
+    }
+}
+
 /// The site's library, as a program reaches it.
 pub struct Library {
-    channel: Arc<Channel>,
+    way: Way,
     /// The library machine's fingerprint and name.
     host: String,
     name: String,
@@ -512,6 +531,32 @@ impl Library {
         Self::find_with(channel, Instant::now() + timeout, Some(fingerprint), |_| {
             true
         })
+    }
+
+    /// The library at the far end of the caller's own streams (the [`stream`] module): for
+    /// a machine that reaches its site by the machine link alone, where the site serves
+    /// its library as a link service ([`stream::SERVICE`]). `dial` opens one stream to
+    /// that service for each operation. Asked whether it is a library within `timeout`.
+    /// Everything works as over the channel but [`link`](Self::link), whose address is on
+    /// the library's own network.
+    pub fn over(dial: impl stream::Dial, timeout: Duration) -> io::Result<Library> {
+        let way = Way::Streams(stream::Streams(Arc::new(dial)));
+        match way.request("", kinds::HELLO, b"{}", timeout)? {
+            Reply::Ok(b) => {
+                let v: Value = serde_json::from_slice(&b).unwrap_or_default();
+                Ok(Library {
+                    way,
+                    host: String::new(),
+                    name: v["name"].as_str().unwrap_or("").to_owned(),
+                    admin_token: std::sync::Mutex::new(None),
+                })
+            }
+            Reply::Error(e) => Err(io::Error::other(e)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no media library answers there",
+            )),
+        }
     }
 
     /// Every library in the site that answers within `timeout` (each machine asked once
@@ -617,7 +662,7 @@ impl Library {
             {
                 if pick(&i) {
                     return Ok(Library {
-                        channel,
+                        way: Way::Channel(channel),
                         host: i.fingerprint,
                         name: i.machine,
                         admin_token: std::sync::Mutex::new(None),
@@ -634,19 +679,21 @@ impl Library {
         }
     }
 
-    /// The library machine's fingerprint.
+    /// The library machine's fingerprint ("" for one reached with [`over`](Self::over):
+    /// the caller's streams say where it is).
     pub fn host_fingerprint(&self) -> &str {
         &self.host
     }
 
-    /// The library machine's name.
+    /// The library machine's name (the library's own name for one reached with
+    /// [`over`](Self::over)).
     pub fn host_name(&self) -> &str {
         &self.name
     }
 
     fn ask(&self, kind: &str, payload: &[u8]) -> io::Result<Vec<u8>> {
         match self
-            .channel
+            .way
             .request(&self.host, kind, payload, Duration::from_secs(10))?
         {
             Reply::Ok(b) => Ok(b),
@@ -726,10 +773,11 @@ impl Library {
             v["token"].as_str().unwrap_or("").to_owned(),
             v["file_id"].as_str().unwrap_or("").to_owned(),
         );
-        match self
-            .channel
-            .push(&self.host, &file_id, path, Duration::from_secs(10))?
-        {
+        let pushed = match &self.way {
+            Way::Channel(c) => c.push(&self.host, &file_id, path, Duration::from_secs(10))?,
+            Way::Streams(s) => s.push(&file_id, path)?,
+        };
+        match pushed {
             Reply::Ok(_) => {}
             Reply::Error(e) => return Err(io::Error::other(e)),
             _ => {
@@ -922,7 +970,7 @@ impl Library {
 
     fn ask_long(&self, kind: &str, payload: Value, timeout: Duration) -> io::Result<Value> {
         match self
-            .channel
+            .way
             .request(&self.host, kind, payload.to_string().as_bytes(), timeout)?
         {
             Reply::Ok(b) => serde_json::from_slice(&b).map_err(io::Error::other),
@@ -943,14 +991,11 @@ impl Library {
     /// fetch left (`to.part`) and checking it whole. `progress` gets (bytes, total).
     pub fn fetch(&self, id: &str, to: &Path, progress: &mut dyn FnMut(u64, u64)) -> io::Result<()> {
         let mut sink = PathSink::new(to);
-        self.channel
-            .fetch(
-                &self.host,
-                &format!("{FILE_PREFIX}{id}"),
-                &mut sink,
-                progress,
-            )
-            .map(|_| ())
+        let id = format!("{FILE_PREFIX}{id}");
+        match &self.way {
+            Way::Channel(c) => c.fetch(&self.host, &id, &mut sink, progress).map(|_| ()),
+            Way::Streams(s) => s.fetch(&id, &mut sink, progress),
+        }
     }
 
     /// Fetches items `ids` into `dir` ahead of time (a playlist for today): each as its

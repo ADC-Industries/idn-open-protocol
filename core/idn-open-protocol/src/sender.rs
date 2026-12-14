@@ -608,7 +608,7 @@ struct FrameRx(Arc<FrameQueue>);
 pub struct Sender {
     port: u16,
     /// Its listener's thread, joined when it is dropped: the listener let go at once, so
-    /// a sender started again on the same fixed port can bind it (bug round F, F5-12).
+    /// a sender started again on the same fixed port can bind it (a bug round).
     accepting: Mutex<Option<std::thread::JoinHandle<()>>>,
     totals: Arc<SendTotals>,
     /// The multicast stream's queue (it drops old pictures like a receiver's, never
@@ -675,7 +675,7 @@ pub struct TallyHub {
     written: Mutex<u64>,
     /// An echo thread is writing: one at a time, taking the latest change each round (a
     /// thread per change, each waiting on the last, piled up behind a receiver that
-    /// doesn't read; bug round F, F5-4).
+    /// doesn't read; a bug round).
     echoing: std::sync::atomic::AtomicBool,
 }
 

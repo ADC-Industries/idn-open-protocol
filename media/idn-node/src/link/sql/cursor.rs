@@ -39,7 +39,7 @@ struct CursorFile {
 /// Where the cursor is: from its file, else (none yet, or the query's cursor columns
 /// changed) from the query's start. A file that is there but can't be read is an error:
 /// starting over sent the whole history again, and the next save wrote over where it
-/// really was (bug review 3).
+/// really was (a bug review).
 pub(super) fn load_cursor(path: &Path, q: &Query) -> Result<Vec<Json>, String> {
     let start = || {
         if q.start.len() == q.cursor.len() {

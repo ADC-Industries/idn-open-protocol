@@ -271,7 +271,7 @@ fn a_desk_runs_every_block_size() {
     );
 }
 
-/// At 32 samples a block, a mute takes about 2 ms, not one block's 0.67 ms (bug run 5,
+/// At 32 samples a block, a mute takes about 2 ms, not one block's 0.67 ms (a bug run,
 /// 3-3b): the first block after it still carries most of the sound, and by about the
 /// fourth it is gone.
 #[test]
@@ -300,8 +300,8 @@ fn a_mute_at_block_32_ramps_over_about_two_ms() {
 }
 
 /// A delay's new length crossfades from the old: a steady signal stays steady when a
-/// channel's line-up grows by noise suppression's 20 ms or shrinks back (bug round F,
-/// F7-1: a 20 ms gap of silence, then a skip, on every channel).
+/// channel's line-up grows by noise suppression's 20 ms or shrinks back (a bug
+/// round: a 20 ms gap of silence, then a skip, on every channel).
 #[test]
 fn a_delay_change_has_no_gap_or_jump() {
     let mut d = super::super::Delay::default();

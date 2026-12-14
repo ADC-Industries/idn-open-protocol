@@ -198,7 +198,7 @@ impl Browser {
                     let mut current: BTreeMap<String, Source> = BTreeMap::new();
                     while !stop2.load(Ordering::Relaxed) {
                         // Short waits that notice `stop`: dropping the browser doesn't hang
-                        // while the server is unreachable (R1-101).
+                        // while the server is unreachable.
                         let Ok(mut w) =
                             ds::SourceWatcher::connect_within(addr, Duration::from_secs(1))
                         else {
@@ -220,7 +220,7 @@ impl Browser {
                                 }
                                 Ok(Some(ds::SourceChange::Removed(s))) => {
                                     // Only that registration: a replacement under the same
-                                    // name, registered first, stays (R1-94).
+                                    // name, registered first, stays.
                                     let k = s.name.to_lowercase();
                                     if current.get(&k).is_some_and(|c| {
                                         s.addr.is_none() || (c.addr, c.port) == (s.addr, s.port)
@@ -270,7 +270,7 @@ impl Browser {
                             next_query = now + pace.next();
                         }
                         let got = q.drain(&mut cache);
-                        // The list is rebuilt only when something came or went (R1-100).
+                        // The list is rebuilt only when something came or went.
                         if cache.expire(EXPIRY) | got {
                             publish(
                                 cache

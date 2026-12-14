@@ -54,7 +54,7 @@ impl State {
 
     /// The panel's settings (`POST settings`), read by the settings' table
     /// (`crate::server::change_from_panel`). `limited`: a session from a token a program
-    /// asked for while programs need approval (F6-1): who may use the Node, its LAN
+    /// asked for while programs need approval: who may use the Node, its LAN
     /// password, site, passphrase and Site Manager are refused.
     pub(super) fn settings(&self, body: &[u8], limited: bool) -> Result<(), String> {
         let v: Value = serde_json::from_slice(body).map_err(|e| format!("bad JSON: {e}"))?;

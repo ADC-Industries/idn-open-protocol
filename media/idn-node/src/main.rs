@@ -570,7 +570,7 @@ fn status() -> std::io::Result<()> {
         v.ndi.map_or("default (speedhq)", |d| d.name()),
         v.precision.map_or("default (exact)", |p| p.setting_name()),
     );
-    // The machine's sample rate and where it came from (§N.40; lab Alpha84 535(a): not
+    // The machine's sample rate and where it came from (§N.40; a lab round: not
     // shown).
     if let Some(r) = s.child("audio_rate")
         && let Some(hz) = r.attr("hz").and_then(|v| v.parse::<u32>().ok())
@@ -627,7 +627,7 @@ fn status() -> std::io::Result<()> {
             ),
             (p, _) => format!("{line}, PTP {p}"),
         };
-        // The jitter (lab 508) and a bridge's two time domains (bug run H).
+        // The jitter (lab 508) and a bridge's two time domains (a bug run).
         let line = match ca("jitter_ns").as_str() {
             "" => line,
             j => format!("{line}, jitter {j} ns"),
@@ -806,8 +806,8 @@ fn link(mut args: idn_open_protocol::cli::Args) -> std::io::Result<()> {
                 "{name} asked: code {}. Its person accepts if it shows the same code (two minutes)",
                 spaced(r.attr("code").unwrap_or(""))
             );
-            // This side's word on the code: the link is kept only with it (bug round E,
-            // E3-3). No answer (not a terminal): cancelled.
+            // This side's word on the code: the link is kept only with it (a bug
+            // round). No answer (not a terminal): cancelled.
             print!("Does {name} show the same code? Type yes to link: ");
             let _ = std::io::Write::flush(&mut std::io::stdout());
             let mut line = String::new();

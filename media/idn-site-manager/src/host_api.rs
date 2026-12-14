@@ -532,7 +532,15 @@ impl LastSeen {
                 let health =
                     crate::machines::under(&crate::machines::values_of(rep, side), "health");
                 DeviceHealth {
-                    name: attr("name").unwrap_or_else(|| d.name.clone()),
+                    // Named by the one rule of every machine list (its Node's report, its
+                    // link record, as enrolled): a token's name is only the enrolment's
+                    // label.
+                    name: crate::machines::name_now(
+                        rep.and_then(|r| r.attr("name")),
+                        side.and_then(|l| l.record["name"].as_str()),
+                        &d.name,
+                    )
+                    .to_owned(),
                     online: d.online || side.is_some_and(|l| l.online),
                     connections: crate::machines::connections(d.online, side),
                     health,

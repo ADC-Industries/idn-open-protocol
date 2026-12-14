@@ -9,7 +9,7 @@ pub mod wire;
 
 /// `len` bytes of a stream, the buffer grown as they come, not made at the length a peer
 /// says before a byte of it has arrived (64 MB a stream, many streams at once: gigabytes
-/// committed by one hostile peer; bug review 3). `None`: the stream ended or was reset
+/// committed by one hostile peer; a bug review). `None`: the stream ended or was reset
 /// first.
 pub(crate) async fn read_len(rs: &mut quinn::RecvStream, len: usize) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(len.min(256 << 10));

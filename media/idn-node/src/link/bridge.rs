@@ -66,6 +66,16 @@ async fn release(b: &Broker, hold: Option<i64>) {
     }
 }
 
+/// `work` until it ends or `node` is stopped: the endpoint's tasks end with the Node (they
+/// ran on for the life of the process, the ports and the endpoint's database kept, so a
+/// Node started again in the process found its own port taken).
+async fn until_stopped<T>(node: LinkClient, work: impl std::future::Future<Output = T>) {
+    tokio::select! {
+        _ = work => {}
+        () = node.wait_stopped() => {}
+    }
+}
+
 /// Starts the endpoint; where it listens.
 pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<String> {
     let rt = crate::link::client::runtime();
@@ -76,7 +86,7 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
         .clone()
         .unwrap_or_else(|| default_loopback(state).into());
     let l = rt.block_on(tokio::net::TcpListener::bind(&loopback))?;
-    // Everything that can fail before anything runs (bug run B: the loopback endpoint was
+    // Everything that can fail before anything runs (a bug run: the loopback endpoint was
     // up and acknowledging messages nobody took on when the plant's then failed).
     let plant = match &cfg.listen {
         Some(addr) => {
@@ -91,7 +101,8 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
         None => None,
     };
     let b = broker.clone();
-    rt.spawn(async move {
+    let ending = node.clone();
+    rt.spawn(until_stopped(node.clone(), async move {
         // One failed accept (a client reset before it was taken, too many open
         // files) isn't the end of the broker: it stopped for good, the panel still
         // saying it listened (deep bug run 2026-11-09).
@@ -104,14 +115,17 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
                     continue;
                 }
             };
-            let b = b.clone();
-            tokio::spawn(async move { b.serve_open(s, from.to_string()).await });
+            let (b, n) = (b.clone(), ending.clone());
+            tokio::spawn(until_stopped(n, async move {
+                b.serve_open(s, from.to_string()).await
+            }));
         }
-    });
+    }));
     // On the plant's network: with a login only.
     if let Some(l) = plant {
         let b = broker.clone();
-        rt.spawn(async move {
+        let ending = node.clone();
+        rt.spawn(until_stopped(node.clone(), async move {
             // One failed accept (a client reset before it was taken, too many open
             // files) isn't the end of the broker: it stopped for good, the panel still
             // saying it listened (deep bug run 2026-11-09).
@@ -124,10 +138,12 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
                         continue;
                     }
                 };
-                let b = b.clone();
-                tokio::spawn(async move { b.serve(s, from.to_string()).await });
+                let (b, n) = (b.clone(), ending.clone());
+                tokio::spawn(until_stopped(n, async move {
+                    b.serve(s, from.to_string()).await
+                }));
             }
-        });
+        }));
     }
     let filters = if cfg.up.is_empty() {
         vec!["#".to_owned()]
@@ -137,7 +153,7 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
     let up = node.clone();
     let hold = hold_age();
     let held = broker.clone();
-    rt.spawn(async move {
+    rt.spawn(until_stopped(node.clone(), async move {
         // Held messages too old are forgotten at the start; the rest wait for a subscriber.
         release(&held, hold).await;
         while let Some(h) = hooks.recv().await {
@@ -171,13 +187,13 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
                 }
             }
         }
-    });
+    }));
     // A file the Site Manager sent, whole and checked (idn-link.md §L.9.2): said on
     // `idn/local/file` (`{"id", "name", "size", "sha256"}`), held until a program takes it.
     {
         let mut files = node.files().events();
         let b = broker.clone();
-        rt.spawn(async move {
+        rt.spawn(until_stopped(node.clone(), async move {
             loop {
                 let f = match files.recv().await {
                     Ok(f) => f,
@@ -196,7 +212,7 @@ pub fn start(node: &LinkClient, state: &Path, cfg: &MqttConfig) -> io::Result<St
                 let b = b.clone();
                 let _ = tokio::task::spawn_blocking(move || b.publish_or_hold(&m)).await;
             }
-        });
+        }));
     }
     // A message no device has subscribed for yet is held here, not lost: taken, it is
     // done at the Site Manager (idn-site-manager.md §SM.6.4).

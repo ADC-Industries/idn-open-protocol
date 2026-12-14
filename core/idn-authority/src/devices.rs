@@ -6,7 +6,7 @@ impl Authority {
     /// Opens the pairing window for `duration` ("Add device"). Requests that arrive while
     /// it is open are shown for approval; others are told to try later.
     /// At most a day: a larger value (from a UI or a remote admin) is cut to that rather
-    /// than overflowing the clock (TR-2).
+    /// than overflowing the clock.
     pub fn open_pairing(&self, duration: Duration) {
         self.open_pairing_until(duration);
     }

@@ -42,7 +42,7 @@ pub const SECRET: &[&str] = &[
     "pin",
     "lan_password",
     "sitemanager_password",
-    // (A join code typed in the Node's panel, live for 10 minutes; bug run 4.)
+    // (A join code typed in the Node's panel, live for 10 minutes; a bug run.)
     "code",
     "data",
     "token",
@@ -50,7 +50,7 @@ pub const SECRET: &[&str] = &[
 
 /// Whether body field `k` is a secret: one of [`SECRET`], or named as one (`panel_pin`,
 /// `pairing_code`, `site_password`, `api_token`: the Node panel's simple-mode PIN was
-/// written in clear; bug review 3).
+/// written in clear; a bug review).
 fn secret(k: &str) -> bool {
     SECRET.contains(&k)
         || ["_pin", "password", "passphrase", "_code", "token", "secret"]
@@ -576,7 +576,7 @@ mod tests {
         assert_eq!(l.len(), 2);
         assert_eq!(l[0]["ok"], false);
         assert_eq!(l[1]["detail"]["lan_password"], "…");
-        // Named as secrets: the panel's PIN, an admin code (bug review 3).
+        // Named as secrets: the panel's PIN, an admin code (a bug review).
         assert_eq!(l[1]["detail"]["machine"]["panel_pin"], "…");
         assert_eq!(l[1]["detail"]["admin_code"], "…");
         assert_eq!(l[1]["detail"]["code"], "…");

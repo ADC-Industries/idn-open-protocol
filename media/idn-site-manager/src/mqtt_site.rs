@@ -159,7 +159,7 @@ impl SiteMqtt {
         })?;
         // On already at that address: nothing to do. Elsewhere on the same port: the old
         // listener let go first (bound first, the new one found the port in use, and "On"
-        // failed while the broker was on; bug round F, F6-5), and taken again if the new
+        // failed while the broker was on; a bug round), and taken again if the new
         // address can't be.
         let old = {
             let mut r = self.running.lock_ok();

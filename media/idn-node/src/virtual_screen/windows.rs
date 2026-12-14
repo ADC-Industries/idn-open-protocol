@@ -132,7 +132,7 @@ pub fn ensure_settings() -> io::Result<()> {
     }
     // The folder taken over (owner SYSTEM, full control SYSTEM and administrators, read
     // for users and the driver): one a user made first stayed theirs, and they could swap
-    // what SYSTEM reads and writes there between its check and its write (bug run B).
+    // what SYSTEM reads and writes there between its check and its write (a bug run).
     #[cfg(windows)]
     {
         std::fs::create_dir_all(settings_dir())?;

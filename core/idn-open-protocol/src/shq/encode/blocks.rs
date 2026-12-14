@@ -77,7 +77,7 @@ pub(super) fn ac_symbols(lv: &[i32; 64], arena: &mut SymArena) -> AcSymbols {
         n: 0,
         bits: 0,
     };
-    // The non-zero levels in scan order, without gathering all 64 (R1-2): the raster
+    // The non-zero levels in scan order, without gathering all 64: the raster
     // mask, each nibble's bits moved to their scan positions by a table.
     let raster = nonzero_mask(lv);
     let perm = scan_perm();

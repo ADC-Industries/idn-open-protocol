@@ -75,7 +75,7 @@ for line in sys.stdin:
 }
 units cargo build --release --workspace "${GPU_EXCLUDES[@]}"
 # (package.sh's exact builds: with `sound` too, or every prune removed what it uses;
-# bug round E, E7-12.)
+# a bug round.)
 units cargo build --release "${GPU_ARGS[@]}" --bins --example va_gpu_check
 units cargo build --release -p idn-open-protocol --example avsync --example stream_log --example beep_offset --example audio_chain
 units cargo build --release -p idn-open-protocol --features gpu --example gpu_recv

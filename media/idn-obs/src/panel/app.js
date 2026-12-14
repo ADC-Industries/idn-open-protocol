@@ -13,7 +13,7 @@ function render(s) {
     $('server').value = st.server; $('trust_dir').value = st.trust_dir;
   }
   // (Set from the state even with the focus, unless a change is on its way: a failed
-  // toggle left the box ticked with the plugin off; bug round E, E6-7.)
+  // toggle left the box ticked with the plugin off; a bug round.)
   if (!applying) {
     $('enabled').checked = st.enabled;
     $('preview_enabled').checked = !!st.preview_enabled;
@@ -71,7 +71,7 @@ $('apply').addEventListener('click', async () => {
   // The passphrase only when typed (it is never sent back to the page).
   if ($('passphrase').value !== '') body.passphrase = $('passphrase').value;
   // The form kept as typed until the answer (a slow apply had the next second's state
-  // drawn over it, and a failure then lost the edits; E6-7).
+  // drawn over it, and a failure then lost the edits).
   applying = true;
   try {
     const s = await post('settings', body);

@@ -162,7 +162,7 @@ impl Cache {
                 .collect();
         }
         // Copies it doesn't know of (its list lost, or a copy cut short) go: kept, they
-        // were outside the cap for good (bug run 4). Only its own: an item id (16 hex
+        // were outside the cap for good (a bug run). Only its own: an item id (16 hex
         // digits) and an ending, or a partial copy.
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {

@@ -135,8 +135,8 @@ pub fn check_remote_text(what: &str, text: &str) -> Result<(), String> {
 }
 
 /// The largest plain-text message (before TLS and authentication): hellos and joins are a
-/// few hundred bytes, and a megabyte read byte by byte was a cheap way to burn CPU
-/// (R1-117).
+/// few hundred bytes, and a megabyte read byte by byte was a cheap way to burn
+/// CPU.
 pub const MAX_PLAIN: usize = 64 << 10;
 
 /// As [`recv`], at most `max` bytes, keeping what was read in `partial` if the read times

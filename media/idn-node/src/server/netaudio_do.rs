@@ -138,7 +138,7 @@ impl NodeCore {
             other => return Err(format!("{other:?}: not a change this page makes")),
         };
         let reply = ask(self.netaudio_interface(), t.arc, &req)?;
-        // A subscription change as §6.1.5 says (K1-12); a rename as §3.1.
+        // A subscription change as §6.1.5 says; a rename as §3.1.
         if matches!(
             opcode,
             control::op::ADD | control::op::REMOVE | control::op::PAGE
@@ -163,8 +163,8 @@ impl NodeCore {
     fn netaudio_target(&self, device: &str) -> Result<Target, String> {
         let doc = self.netaudio_devices()?;
         let (d, t) = find_device(&doc, device)?;
-        // IDN's own device is set in its Node's settings, and its routes are IDN's (bug
-        // run J4-3).
+        // IDN's own device is set in its Node's settings, and its routes are IDN's (a bug
+        // run).
         if d.attr("this") == Some("true") {
             return Err(format!(
                 "{device} is this machine's own network audio device: set it in the Node's settings"
@@ -183,7 +183,7 @@ impl NodeCore {
 
 /// This machine's network-audio device's `devices.xml`, when it is current: the device
 /// writes it each minute at least, and an older one is from a device that stopped (bug
-/// runs I4-5, J4-6). For the report and for the changes asked here.
+/// runs). For the report and for the changes asked here.
 pub(super) fn devices_text(s: &Settings) -> Result<String, String> {
     let host = idn_open_protocol::discovery::hostname();
     let file = idn_common::paths::program_dir("aoip")
@@ -202,7 +202,7 @@ pub(super) fn devices_text(s: &Settings) -> Result<String, String> {
 }
 
 /// `device` in a device list: by its mDNS instance (unique), else by its name when only
-/// one has it (bug run J4-5: two of one name, the first was changed); with where to reach
+/// one has it (a bug run: two of one name, the first was changed); with where to reach
 /// it.
 pub(super) fn find_device<'a>(
     doc: &'a Element,
@@ -252,7 +252,7 @@ pub(super) fn target_of(d: &Element) -> Result<Target, String> {
 }
 
 /// Sends the write `req` to `to` once from `from`'s interface (writes aren't sent again,
-/// §6.1.5) and waits up to 2 s for its reply ([`control::exchange`]; bug run J4-7).
+/// §6.1.5) and waits up to 2 s for its reply ([`control::exchange`]; a bug run).
 pub(super) fn ask(from: Ipv4Addr, to: SocketAddr, req: &[u8]) -> Result<Vec<u8>, String> {
     let s = UdpSocket::bind((from, 0))
         .or_else(|_| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)))

@@ -102,8 +102,8 @@ impl NodeCore {
         idn_common::hex::hex(&self.device_key.spki())
     }
 
-    /// After a restore of the Site Manager this machine runs (the site restores itself;
-    /// F6-4): the certificate it issued to this machine from the
+    /// After a restore of the Site Manager this machine runs (the site restores
+    /// itself): the certificate it issued to this machine from the
     /// restored keys, taken in, and the site joined again with it. Nothing when there is
     /// none.
     pub fn take_host_issued(&self, dir: &std::path::Path) {

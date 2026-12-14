@@ -74,8 +74,8 @@ pub(super) fn record(mut args: idn_open_protocol::cli::Args) {
             break;
         }
         // The file failed (couldn't be made, the disk full): said and ended, so whoever
-        // started this sees it stop (a monitor showed "recording" over a lost file; bug
-        // round E, E8-4).
+        // started this sees it stop (a monitor showed "recording" over a lost file; a bug
+        // round).
         if checked.elapsed() >= Duration::from_secs(1) {
             checked = Instant::now();
             let st = gw.status();

@@ -72,8 +72,8 @@ impl Output {
             let next = clock.filter(|c| c.rate == rate).map(|c| c.next());
             let tc = timecode
                 .unwrap_or_else(|| clock_tc(self.shared.clock.now(), next, 500_000, 500_000));
-            // Continuing: count samples from the base, so block rounding never adds up
-            // (R1-49); otherwise this block is the new base.
+            // Continuing: count samples from the base, so block rounding never adds
+            // up; otherwise this block is the new base.
             *clock = Some(match *clock {
                 Some(c) if next == Some(tc) => AudioClock {
                     samples: c.samples + n as u64,

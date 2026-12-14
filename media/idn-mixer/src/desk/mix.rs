@@ -181,7 +181,7 @@ impl Desk {
                     w
                 };
             }
-            // The post-fader tap (direct outs, the meter) ramped as the sends are (F7-7).
+            // The post-fader tap (direct outs, the meter) ramped as the sends are.
             {
                 let st = &mut self.strips[i];
                 let g0 = st.post_gain.unwrap_or(fader);

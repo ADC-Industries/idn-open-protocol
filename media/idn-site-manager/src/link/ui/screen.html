@@ -67,7 +67,7 @@ function ensureDecoder(firstChunk){
       frames++;
     },
     // A decoder error closes it: made again with the next keyframe (the screen froze on
-    // its last picture; bug round E, E6-8).
+    // its last picture; a bug round).
     error:e=>{stat.textContent='decoder: '+e.message;configured=false;decoder=null;}
   });
   try{decoder.configure({codec,optimizeForLatency:true});configured=true;info.textContent=cv.width+'×'+cv.height;}

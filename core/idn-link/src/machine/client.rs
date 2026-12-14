@@ -310,6 +310,17 @@ type OnSite = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone)]
 pub struct LinkClient(Arc<Shared>);
 
+/// A [`LinkClient`] that doesn't keep it alive ([`LinkClient::downgrade`]).
+#[derive(Clone)]
+pub struct WeakLinkClient(std::sync::Weak<Shared>);
+
+impl WeakLinkClient {
+    /// The client, while something still holds it.
+    pub fn upgrade(&self) -> Option<LinkClient> {
+        self.0.upgrade().map(LinkClient)
+    }
+}
+
 use idn_common::text::base64 as b64;
 
 fn unb64(s: &str) -> io::Result<Vec<u8>> {
@@ -530,6 +541,21 @@ impl LinkClient {
         self.0.stop.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Returns once [`stop`](Self::stop) was called (at once if it already was).
+    pub async fn wait_stopped(&self) {
+        loop {
+            let told = self.0.down.set.notified();
+            tokio::pin!(told);
+            // (Listening before the look: a stop between the two isn't missed.)
+            told.as_mut().enable();
+            if self.stopped() {
+                return;
+            }
+            // (Told for other reasons too; looked at again now and then all the same.)
+            let _ = tokio::time::timeout(Duration::from_secs(1), told).await;
+        }
+    }
+
     /// Stops the link (the outbox keeps what is waiting). A link that is up is closed
     /// properly first, so the Site Manager lists the machine offline at once rather than
     /// when the link times out: waited for up to [`CLOSE_WAIT`] (the Node is about to
@@ -551,6 +577,33 @@ impl LinkClient {
         }
         self.0.kick.notify_one();
         self.0.down.set.notify_waiters();
+    }
+
+    /// Lets go of the outbox's database, after [`stop`](Self::stop): what is waiting
+    /// stays in it for the next start, which can open it at once, in this process too.
+    /// Anything queued on this client from now on is refused. What takes the items sent
+    /// down (the local MQTT endpoint, with its own database) is let go too.
+    pub fn close_outbox(&self) {
+        *self.0.down.taker.lock_ok() = None;
+        self.0.outbox.close();
+    }
+
+    /// A handle that doesn't keep the client alive.
+    pub fn downgrade(&self) -> WeakLinkClient {
+        WeakLinkClient(Arc::downgrade(&self.0))
+    }
+
+    /// Lets go of everything handed to the client that may hold it in turn, after
+    /// [`stop`](Self::stop): what takes the pushed settings and a site change, what takes
+    /// the items sent down, a host's stream services, the commands not taken. Without
+    /// it a stopped client and what it was given kept each other in memory for the life
+    /// of the process.
+    pub fn let_go(&self) {
+        *self.0.config.on_config.lock_ok() = None;
+        *self.0.config.on_site.lock_ok() = None;
+        *self.0.down.taker.lock_ok() = None;
+        *self.0.commands_rx.lock_ok() = None;
+        self.0.streams.let_go();
     }
 
     fn drop_link(&self, why: &str) {

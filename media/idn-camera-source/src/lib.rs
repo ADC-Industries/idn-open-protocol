@@ -44,7 +44,7 @@ fn err(hr: HRESULT) -> windows::core::Error {
 
 /// The shared memory, made here (a service may make `Global\` names; the user's program may
 /// then open it) for the session at the screen: the Frame Server, administrators and that
-/// session's user may read and write it, no other user (bug round E, E3-7: any
+/// session's user may read and write it, no other user (a bug round: any
 /// interactive user could, and so watch or replace another's camera).
 struct Shm {
     map: HANDLE,
@@ -92,7 +92,7 @@ impl Shm {
                 len as u32,
                 PCWSTR(name.as_ptr()),
             );
-            // The descriptor freed once used (one leaked at every try; bug round E, E3-8).
+            // The descriptor freed once used (one leaked at every try; a bug round).
             let _ = LocalFree(Some(HLOCAL(sd.0)));
             let map = map?;
             let view = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, len);

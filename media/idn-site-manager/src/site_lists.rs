@@ -16,7 +16,7 @@ use idn_store::{Store, Table};
 pub(crate) const AUTHORITY_LISTS: Table<str, [u8]> = Table::new("authority_lists");
 
 /// The store's file in a Site Manager's folder.
-const STORE_FILE: &str = "site.redb";
+pub(crate) const STORE_FILE: &str = "site.redb";
 
 /// The site authority's lists on the site's store.
 pub struct SiteLists {

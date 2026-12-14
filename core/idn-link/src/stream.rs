@@ -389,3 +389,67 @@ mod tests {
         drop(far);
     }
 }
+
+/// A [`LinkStream`] for code that reads and writes without a runtime (`std::io::Read`,
+/// `Write`): each call waits on `runtime`. For plain threads and blocking tasks only: a
+/// call on a runtime's worker thread panics, as any wait there does.
+pub struct Blocking {
+    stream: LinkStream,
+    runtime: tokio::runtime::Handle,
+    /// How long a read may wait (the stream's own idle limit ends it too).
+    read_timeout: Option<Duration>,
+}
+
+impl Blocking {
+    /// `stream`, read and written through `runtime` (the one it was opened on).
+    pub fn new(stream: LinkStream, runtime: tokio::runtime::Handle) -> Blocking {
+        Blocking {
+            stream,
+            runtime,
+            read_timeout: None,
+        }
+    }
+
+    /// How long a read may wait from now on (`None`: until the stream's idle limit).
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.read_timeout = timeout;
+    }
+
+    /// Ends this side's sending properly (what was written is on its way, the other side
+    /// reads the end), waiting a moment for it.
+    pub fn close(&mut self) {
+        let stream = &mut self.stream;
+        let _ = self.runtime.block_on(async move {
+            tokio::time::timeout(Duration::from_secs(5), stream.shutdown()).await
+        });
+    }
+}
+
+impl io::Read for Blocking {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use tokio::io::AsyncReadExt as _;
+        let (stream, wait) = (&mut self.stream, self.read_timeout);
+        self.runtime.block_on(async move {
+            match wait {
+                Some(t) => tokio::time::timeout(t, stream.read(buf))
+                    .await
+                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
+                None => stream.read(buf).await,
+            }
+        })
+    }
+}
+
+impl io::Write for Blocking {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use tokio::io::AsyncWriteExt as _;
+        let stream = &mut self.stream;
+        self.runtime.block_on(stream.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        let stream = &mut self.stream;
+        self.runtime.block_on(stream.flush())
+    }
+}

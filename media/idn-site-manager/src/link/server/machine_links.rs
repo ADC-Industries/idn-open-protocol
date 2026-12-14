@@ -256,7 +256,7 @@ impl SiteManager {
             let mut on = self.0.online.lock_ok();
             // Checked again under the lock: a revoke (or the stop) between the admission
             // above and here would otherwise leave a revoked machine linked, its link
-            // missed by the revoke's own closing (bug run S).
+            // missed by the revoke's own closing (a bug run).
             if let Err(why) = self.still_admitted(&fp) {
                 drop(on);
                 link.close(why);

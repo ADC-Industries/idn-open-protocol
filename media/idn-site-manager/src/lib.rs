@@ -114,7 +114,7 @@ fn machine_settings(
             "pin" => {
                 let p = v.trim();
                 // Empty: unchanged (a UI posting its whole form with the PIN field blank
-                // cleared every machine's PIN: bug run O).
+                // cleared every machine's PIN: a bug run).
                 if p.is_empty() {
                     continue;
                 }
@@ -132,7 +132,7 @@ fn machine_settings(
                 out.insert(k.clone(), v.into());
             }
             // Empty (a template's form with no value): left out, not sent to every Node
-            // (which refused the whole message: bug run H).
+            // (which refused the whole message: a bug run).
             "clock_protocol" if v.is_empty() => {}
             "clock_protocol" if idn_open_protocol::ptp::Protocol::parse(&v).is_none() => {
                 return Err("clock_protocol: auto, v2, v1 or both".into());
@@ -494,7 +494,7 @@ pub struct SiteManagerPanel {
     /// The port it listens on.
     pub port: u16,
     /// Its server's accept thread: dropped, the panel waits for it (the port free, the
-    /// push channels ended; bug run O-M5).
+    /// push channels ended; a bug run).
     served: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -719,11 +719,13 @@ impl SiteManagerPanel {
                         // The network audio pools' unused channels let go (K.12), every 30 s.
                         rounds = rounds.wrapping_add(1);
                         // A scheduled backup when one is due (§N.42), once a minute.
-                        if rounds.is_multiple_of(12) {
+                        // (Not begun once the site is stopping: it holds the store for as
+                        // long as the folder takes.)
+                        if rounds.is_multiple_of(12) && !s.authority.closing() {
                             s.backup_tick();
                         }
                         if rounds.is_multiple_of(6) {
-                            // Saved presets' routes count as in use (M5-3).
+                            // Saved presets' routes count as in use.
                             let held: Vec<(String, u16)> = s
                                 .presets()
                                 .iter()
@@ -859,7 +861,7 @@ fn field(body: &[u8], k: &str) -> Option<String> {
 }
 
 /// The JSON body's yes/no field: a boolean, or a form's text value (on/off, true/false,
-/// yes/no, 1/0; bug run O).
+/// yes/no, 1/0; a bug run).
 fn field_bool(body: &[u8], k: &str) -> Option<bool> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
     match v.get(k)? {
@@ -871,7 +873,7 @@ fn field_bool(body: &[u8], k: &str) -> Option<bool> {
 
 impl State {
     fn log(&self, line: &str) {
-        // One line (names read from the network are in some; bug run N1-6).
+        // One line (names read from the network are in some; a bug run).
         let line: String = line
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })

@@ -20,7 +20,7 @@ pub(in crate::sender) fn open_path(
     };
     // A receiver QUIC didn't reach lately isn't tried again for 5 minutes: each session
     // waited the 5 s handshake out first, 5 s with no picture at every reconnect where
-    // UDP is blocked (bug round F, F5-11).
+    // UDP is blocked (a bug round).
     static QUIC_FAILED: Mutex<Vec<(IpAddr, std::time::Instant)>> = Mutex::new(Vec::new());
     const QUIC_RETRY: Duration = Duration::from_secs(300);
     let quic_failed_lately = {
@@ -236,7 +236,7 @@ pub(in crate::sender) fn tcp_pair(ip: IpAddr, port: u16) -> io::Result<[TcpStrea
     // Linux: SO_REUSEADDR alone, the connecting socket bound before the listener listens
     // (the two share the port; no other program's listener can then, which SO_REUSEPORT
     // allowed between programs: a receiver's connection back could reach another
-    // program's pair; bug round F, F1-5). Elsewhere SO_REUSEPORT as before (the BSDs need
+    // program's pair; a bug round). Elsewhere SO_REUSEPORT as before (the BSDs need
     // it for a second socket on the port).
     let mk = || -> io::Result<Socket> {
         let s = Socket::new(Domain::IPV4, Type::STREAM, None)?;
@@ -251,7 +251,7 @@ pub(in crate::sender) fn tcp_pair(ip: IpAddr, port: u16) -> io::Result<[TcpStrea
     // could share a port and take each other's connections back. In this process, the
     // check, the bind and the listen take turns, and a port is kept from other pairs while
     // its listener waits (two pairs at once passed the check for the same port, and one
-    // took the other's connection back: another session's pictures; F5-3).
+    // took the other's connection back: another session's pictures).
     let any = std::net::Ipv4Addr::UNSPECIFIED;
     static PICKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static WAITING: std::sync::Mutex<std::collections::BTreeSet<u16>> =

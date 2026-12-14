@@ -24,7 +24,7 @@ impl Sender {
             Some(lc) => {
                 let tx = Mutex::new(link_tx);
                 // (The UDP twin kept from the check, not bound again: another program took
-                // it in between, and the sender ran without the link; F5-6.)
+                // it in between, and the sender ran without the link.)
                 let sock = match twin.take() {
                     Some(s) => Ok(s),
                     None => std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port)),
@@ -191,7 +191,7 @@ impl Sender {
                     {
                         // Ended sessions' slots go here too: only sending a frame took
                         // them out, so a router or a paused output kept every one a
-                        // reconnecting display ever made (bug review 3).
+                        // reconnecting display ever made (a bug review).
                         let mut held = clients.lock_ok();
                         held.retain(|c| !c.tx.is_closed());
                         held.push(ClientSlot {

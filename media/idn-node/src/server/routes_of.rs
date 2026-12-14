@@ -21,7 +21,7 @@ impl NodeCore {
     /// Route changes and receivers' latencies (`None`: the program's own) put in together:
     /// on a copy of the table, saved once, then in force and told to the programs offering
     /// the receivers. A save that fails leaves all of them out (a save that failed left
-    /// changes in force while the answer said they failed: bug round F, F6-10; and a
+    /// changes in force while the answer said they failed: a bug round; and a
     /// message's latencies were put in one by one, code review 2026-12).
     pub(super) fn put_routes(
         &self,

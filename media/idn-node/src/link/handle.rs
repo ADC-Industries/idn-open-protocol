@@ -43,6 +43,72 @@ fn not_running() -> io::Error {
     )
 }
 
+/// The site's media library over `client`'s link ([`LinkHandle::library`], for a program
+/// that runs the link client itself). The library keeps the client.
+pub fn library_on(client: &LinkClient, timeout: Duration) -> io::Result<idn_library::Library> {
+    let client = client.clone();
+    library_with(move || Ok(client.clone()), timeout)
+}
+
+/// [`LinkHandle::serve_library`] on `client` (for a program that runs the link client
+/// itself).
+pub fn serve_library_on(
+    client: &LinkClient,
+    library: &Arc<idn_library::server::LibraryServer>,
+) -> io::Result<()> {
+    use idn_library::stream::{SERVICE, WithTimeout};
+    use idn_link::stream::{Blocking, Class};
+    let library = Arc::downgrade(library);
+    client.streams().serve(SERVICE, Class::Normal, move |inc| {
+        let Some(library) = library.upgrade() else {
+            return;
+        };
+        // Who opened it: the machine the Site Manager relayed it from, as its link
+        // there says; else the Site Manager's own program.
+        let (fingerprint, name) = inc
+            .from_machine()
+            .unwrap_or_else(|| (String::new(), "Site Manager".to_owned()));
+        let rt = crate::link::client::runtime().handle().clone();
+        let rt2 = rt.clone();
+        rt.spawn_blocking(move || {
+            let from = idn_open_protocol::channel::Peer {
+                fingerprint,
+                name,
+                kind: "app".into(),
+            };
+            let mut s = WithTimeout(Blocking::new(inc.stream, rt2), Blocking::set_read_timeout);
+            if let Err(e) = library.serve_stream(&from, &mut s)
+                && e.kind() != io::ErrorKind::UnexpectedEof
+            {
+                idn_open_protocol::log::log(&format!(
+                    "library: a stream from {} ended: {e}",
+                    from.name
+                ));
+            }
+            s.0.close();
+        });
+    })
+}
+
+fn library_with(
+    client: impl Fn() -> io::Result<LinkClient> + Send + Sync + 'static,
+    timeout: Duration,
+) -> io::Result<idn_library::Library> {
+    use idn_library::stream::{LibraryStream, SERVICE, WithTimeout};
+    use idn_link::stream::{Blocking, Class};
+    let dial = move |bulk: bool| -> io::Result<Box<dyn LibraryStream>> {
+        let client = client()?;
+        let class = if bulk { Class::Bulk } else { Class::Normal };
+        let rt = crate::link::client::runtime().handle().clone();
+        let stream = rt.block_on(async move { client.open_stream(SERVICE, class).await })?;
+        Ok(Box::new(WithTimeout(
+            Blocking::new(stream, rt),
+            Blocking::set_read_timeout,
+        )))
+    };
+    idn_library::Library::over(dial, timeout)
+}
+
 fn not_started() -> io::Error {
     io::Error::new(io::ErrorKind::NotConnected, "the link isn't started yet")
 }
@@ -56,6 +122,13 @@ impl LinkHandle {
             .as_ref()
             .map(|s| s.client().clone())
             .ok_or_else(not_started)
+    }
+
+    /// The link client without keeping it alive, once started: gone (its `upgrade`
+    /// `None`) some moments after the Node stopped. For tests of stopping.
+    #[doc(hidden)]
+    pub fn weak_client(&self) -> io::Result<crate::link::client::WeakLinkClient> {
+        self.client().map(|c| c.downgrade())
     }
 
     /// The commands for the host, once started.
@@ -188,6 +261,29 @@ impl LinkHandle {
             .spawn(async move { client.open_stream(&service, class).await })
             .await
             .map_err(io::Error::other)?
+    }
+
+    /// The site's media library over the link (§E.12.11.2): for a machine that reaches its
+    /// site by the link alone, where the Site Manager's program serves its library there.
+    /// The same [`idn_library::Library`] as on the site's network (the catalog, changes,
+    /// fetches, uploads; a `Cache` on it), but [`idn_library::Library::link`]. Asked
+    /// whether it answers within `timeout`; `NotConnected` while the link is down. Its
+    /// calls block: from async code, run them with `spawn_blocking`.
+    pub fn library(&self, timeout: Duration) -> io::Result<idn_library::Library> {
+        let me = self.clone();
+        library_with(move || me.client(), timeout)
+    }
+
+    /// Serves `library` to the site over this machine's link (§E.12.11.2), for a site
+    /// whose library is on this machine and not with its Site Manager: the Site Manager's
+    /// program points the site's library here (`SiteManager::serve_library_on`), and the
+    /// machines off site reach it through the Site Manager. The library isn't kept open by
+    /// this. The link must have started (`NotConnected` until then).
+    pub fn serve_library(
+        &self,
+        library: &Arc<idn_library::server::LibraryServer>,
+    ) -> io::Result<()> {
+        serve_library_on(&self.client()?, library)
     }
 
     /// Serves `name` in-process (idn-link.md §L.9.3): each stream the site opens to it goes

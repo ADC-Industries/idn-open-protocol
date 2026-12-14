@@ -10,8 +10,8 @@ use serde_json::{Map, Value, json};
 
 /// A machine's own settings: never copied to another machine nor kept in a template (the
 /// clock protocol: "both" is for the one machine that joins the two networks; the network
-/// audio device's name and card; the machine's own rate; bug run I4-4) — nor the ones a
-/// site has once or a machine has for itself (bug run O): the site link's mode (one
+/// audio device's name and card; the machine's own rate; a bug run) — nor the ones a
+/// site has once or a machine has for itself (a bug run): the site link's mode (one
 /// gateway a site), where the site's media library is (one machine), and the screens a
 /// machine captures (its own screens; copied, every machine's screen 1 shared).
 pub(crate) const MACHINE_OWN: &[&str] = &[
@@ -494,7 +494,7 @@ const GROUPS: &[G] = &[
                 "captions.lang",
                 "Language spoken",
                 // (English as `en`, sent: empty is left out, so a machine in Spanish was
-                // never set back to English; bug run B.)
+                // never set back to English; a bug run.)
                 &[
                     ("en", "English"),
                     ("es", "Spanish"),
@@ -665,7 +665,7 @@ pub(crate) fn schema() -> Value {
     json!({"groups": groups, "machine_own": MACHINE_OWN, "copy_default": COPY_DEFAULT})
 }
 
-/// Whether a machine's clock is switched off: its setting (bug run H).
+/// Whether a machine's clock is switched off: its setting (a bug run).
 fn clock_off(c: Option<&Element>) -> bool {
     c.and_then(|c| c.attr("enabled")) == Some("false")
 }

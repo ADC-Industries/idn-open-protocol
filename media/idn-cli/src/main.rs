@@ -240,7 +240,7 @@ fn run_outside(program: &str, before: &[&str], skip: usize) -> ExitCode {
         eprintln!("idn: {}: {e}", path.display());
         ExitCode::from(127)
     }
-    // Windows: the program in a job of this process's, so it ends with it (bug run M8-1:
+    // Windows: the program in a job of this process's, so it ends with it (a bug run:
     // the Node's supervisor kills `idn.exe` to stop or restart a service; the program it
     // ran, idn-aoip.exe among them, lived on holding its ports, and the new one failed).
     #[cfg(windows)]
@@ -289,7 +289,7 @@ fn main() -> ExitCode {
         "help" | "--help" | "-h" => {
             // `idn help send`: that command's own.
             // (Not when that is itself a help: `idn --help --help` ran itself for ever, a
-            // chain of processes until the machine ran out; bug round E, E5-6.)
+            // chain of processes until the machine ran out; a bug round.)
             if let Some(c) = std::env::args()
                 .nth(2)
                 .filter(|c| !matches!(c.as_str(), "help" | "--help" | "-h"))

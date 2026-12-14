@@ -1,4 +1,4 @@
-//! The device's address followed (lab Alpha84 537-B; bug run M2-1): when DHCP gives the
+//! The device's address followed (a lab round; a bug run): when DHCP gives the
 //! card it runs on another address, the program starts again on it.
 
 use std::net::Ipv4Addr;
@@ -23,7 +23,7 @@ impl Card {
 
     /// Whether `ip` is gone and this card has another address: a new one from DHCP. Gone
     /// with none (the cable out, the switch restarting): not moved, the old binding works
-    /// again when the address comes back (M2-1: it restarted on Wi-Fi or a container
+    /// again when the address comes back (it once restarted on Wi-Fi or a container
     /// bridge, for good).
     pub fn moved_from(&self, ip: Ipv4Addr) -> bool {
         let links = idn_common::net::links();

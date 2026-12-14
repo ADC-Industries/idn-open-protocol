@@ -119,7 +119,7 @@ pub(super) fn bus_dynamics(bus: &Bus, st: &mut BusState, l: usize, buses: &mut [
                 y = st.eq[1][j].run(y);
             }
         }
-        // Switched on or off: faded over 2 ms (+6 dB of makeup came and went at once; F7-7).
+        // Switched on or off: faded over 2 ms (+6 dB of makeup came and went at once).
         let cm = wet(&mut st.dyn_mix[0], bus.comp.on);
         if cm > 0.0 {
             // Linked: the louder side drives both.
@@ -184,7 +184,7 @@ pub(super) fn bus_fader(
 }
 
 /// A stage's share of the signal (0 off, 1 on) one sample on toward `on`: a stage
-/// switched on or off fades over [`ramp_samples`] (bug round F, F7-7). The share now.
+/// switched on or off fades over [`ramp_samples`] (a bug round). The share now.
 #[inline(always)]
 pub(super) fn wet(mix: &mut f32, on: bool) -> f32 {
     // 2 ms at the desk's rate.
@@ -198,8 +198,8 @@ pub(super) fn wet(mix: &mut f32, on: bool) -> f32 {
 }
 
 /// The fewest samples a gain change (a fader, a mute) is spread over: 2 ms at the desk's
-/// rate (it was 96 samples, 1 ms at 96 kHz; bug run J2-9). Within one block, a change at
-/// 32 samples took 0.67 ms and clicked (bug run 5, 3-3b).
+/// rate (it was 96 samples, 1 ms at 96 kHz; a bug run). Within one block, a change at
+/// 32 samples took 0.67 ms and clicked (a bug run).
 pub(super) fn ramp_samples() -> usize {
     (super::rate_hz() / 500) as usize
 }
@@ -282,7 +282,7 @@ pub(super) fn run_stage<'r>(
     let slots = 2 * strips.len();
     let block = buses.first().map_or(0, Vec::len);
     // (Only when the stage's shape changes: the `vec!` given to `resize` was made, and
-    // freed, every block on the clock thread; bug round F, F7-8.)
+    // freed, every block on the clock thread; a bug round.)
     if stage.prev.len() != slots || stage.prev.first().is_some_and(|p| p.len() != block) {
         stage.prev = vec![vec![0.0; block]; slots];
     }

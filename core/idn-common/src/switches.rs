@@ -226,6 +226,11 @@ pub const ALL: &[Switch] = &[
         "video decoders: auto, gpu or software",
     ),
     s(
+        "IDN_DESK_BENCH_NEW",
+        Test,
+        "desk_bench: 1 adds the busy desk with every bus's loudness and FX returns into aux",
+    ),
+    s(
         "IDN_DESK_BLOCK",
         Value,
         "the IDN Mixer: this machine's default block for a desk with none saved (32, 64, 128 or 256)",
@@ -401,6 +406,11 @@ pub const ALL: &[Switch] = &[
         "IDN_LANE_THROUGH",
         Default,
         "sound lanes on the consumer's clock (by site time, at its rate) pass their samples through unresampled",
+    ),
+    s(
+        "IDN_LIBRARY_BENCH_MB",
+        Test,
+        "the library-over-the-link speed test: the file's size in MB (default 512)",
     ),
     s(
         "IDN_LINK_CC",

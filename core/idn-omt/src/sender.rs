@@ -210,7 +210,7 @@ impl Sender {
         };
         let mut codec = self.sh.codec.lock_ok();
         // Made again for a new size, or a profile the receivers now ask for (a later
-        // request went unheard until the size changed; E1-4).
+        // request went unheard until the size changed).
         let fresh = codec.as_ref().is_none_or(|c| {
             c.size() != (width, height) || c.profile() != profile || c.color_space() != cs
         });
@@ -347,7 +347,7 @@ const MAX_CONNECTIONS: usize = 2 * MAX_RECEIVERS;
 
 fn start_conn(s: TcpStream, sh: &Arc<Shared>) -> io::Result<()> {
     // Bounded, and read with a timeout: every connection took two threads, none was ever
-    // refused or timed out (bug round E, E1-3). A
+    // refused or timed out (a bug round). A
     // receiver that says nothing within 10 s of connecting is let go (one that has spoken
     // may then stay quiet).
     {
@@ -426,7 +426,7 @@ fn start_conn(s: TcpStream, sh: &Arc<Shared>) -> io::Result<()> {
                 }
             }
             c.alive.store(false, Ordering::Relaxed);
-            // Its tally gone with it: the others told (it stayed lit; E1-5).
+            // Its tally gone with it: the others told (it stayed lit).
             sh2.conns
                 .lock_ok()
                 .retain(|x| x.alive.load(Ordering::Relaxed));
@@ -477,7 +477,7 @@ fn on_metadata(c: &Conn, sh: &Shared, x: String) {
             *c.quality.lock_ok() = if q.contains("\"High\"") {
                 Some(Profile::High)
             } else if q.contains("\"Medium\"") || q.contains("\"Default\"") {
-                // (Default is 166, Standard: §O.3; E1-4.)
+                // (Default is 166, Standard: §O.3.)
                 Some(Profile::Standard)
             } else if q.contains("\"Low\"") {
                 Some(Profile::Low)

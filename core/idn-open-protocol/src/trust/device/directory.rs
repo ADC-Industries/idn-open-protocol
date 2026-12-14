@@ -9,7 +9,7 @@ impl Enrollment {
     /// same port number (§E.12.8).
     #[doc(hidden)]
     pub fn announce_endpoint(&self, port: u16, tcp: bool) {
-        // (Port 0: none any more, withdrawn; bug run B.)
+        // (Port 0: none any more, withdrawn; a bug run.)
         *self.endpoint.lock_ok() = Some((port, tcp)).filter(|&(p, _)| p != 0);
         if let Some(h) = &self.node {
             h.send(endpoint_element("endpoint", port, tcp));
@@ -20,7 +20,7 @@ impl Enrollment {
 
     /// Takes back endpoint `port` if it is still the one announced (a channel dropped:
     /// the directory listed its dead port for good, every request to the machine waiting
-    /// out a connect to it; bug run B).
+    /// out a connect to it; a bug run).
     pub(crate) fn withdraw_endpoint(&self, port: u16) {
         if self.endpoint.lock_ok().is_some_and(|(p, _)| p == port) {
             self.announce_endpoint(0, false);

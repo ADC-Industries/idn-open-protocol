@@ -154,7 +154,7 @@ impl TallyHub {
 /// A text message on a receiver's connection, with timecode 0 as senders write it (§1.2).
 /// A write that fails (or times out part way)
 /// leaves the stream cut mid-message: the connection is shut, not written on after it (the
-/// receiver read the next message from the middle of this one; bug round F, F5-5).
+/// receiver read the next message from the middle of this one; a bug round).
 pub(super) fn send_text(s: &Mutex<TcpStream>, k: u16, xml: &str) -> io::Result<()> {
     let mut w = s.lock_ok();
     let r = w.write_all(&Frame::text(k, 0, xml).encode());
@@ -193,11 +193,11 @@ pub(super) fn tell_refused_later(s: TcpStream, why: String) {
             .spawn(move || {
                 for (mut s, why) in rx {
                     // Accepted from a non-blocking listener: on Windows and macOS the
-                    // socket is non-blocking too, and the timeout did nothing (bug run
-                    // I5-1: the receiver's first message was rarely there yet).
+                    // socket is non-blocking too, and the timeout did nothing (a bug run:
+                    // the receiver's first message was rarely there yet).
                     let _ = s.set_nonblocking(false);
-                    // A second for the whole first message, and 64 KB of it at most (bug
-                    // run K7-7: the second was each read's, and a byte every 0.9 s held
+                    // A second for the whole first message, and 64 KB of it at most (a bug
+                    // run: the second was each read's, and a byte every 0.9 s held
                     // this one thread while every other refusal was closed unsaid).
                     let mut r = Deadline {
                         s: &mut s,

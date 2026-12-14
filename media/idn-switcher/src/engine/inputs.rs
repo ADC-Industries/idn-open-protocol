@@ -176,7 +176,7 @@ pub(super) fn on_grid(was: Option<i128>, t: i128, fps: (u64, u64)) -> bool {
 /// raised at once when one needs more (that one may be late for its frame, once), and
 /// brought down when for two stretches of [`SYNC_STRETCH`] pictures a lag lower would
 /// have done with half a frame to spare. (Placed by when the first pictures came, lab
-/// round lab round 2026-12: a file source's pictures came at other moments after each loop, and
+/// lab round 2026-12: a file source's pictures came at other moments after each loop, and
 /// a hold chosen once put them right on the frames' moments, 160 repeats in 10 minutes
 /// against none without it.)
 #[derive(Default)]

@@ -169,7 +169,7 @@ async fn serve_with(
     let place = &cfg.place;
     // Its log and crash reports in its state directory; its own crash reports from before
     // join the programs' for the Site Manager (§N.16). (Process-wide: stderr and the panic
-    // hook; a host program may keep its own, bug run O-L7.)
+    // hook; a host program may keep its own, a bug run.)
     if cfg.diagnostics {
         idn_open_protocol::diag::init_in("idn-node", &place.state.join("logs"));
     }
@@ -196,7 +196,7 @@ async fn serve_with(
     }
     // How the carrier's last install went, and an update staged for this start handed to
     // the carrier (idn-site-manager.md §SM.9). The machine's service only when it is one
-    // (bug run O-H1: every hosted Node counted as the service).
+    // (a bug run: every hosted Node counted as the service).
     let service = cfg.service;
     crate::update::at_start(&place.state, service);
     let core = NodeCore::start(&place.state)?;
@@ -258,7 +258,7 @@ async fn serve_with(
     // Without one, no panel link handed out and none reported (bug run).
     core.set_panel_running(panel.is_some());
     if let Some(p) = &panel {
-        // A free port asked for (0): the one it got, for the panel's links (bug run O-L8).
+        // A free port asked for (0): the one it got, for the panel's links (a bug run).
         if core.settings().panel_port == 0 {
             core.set_panel_port(p.port());
         }
@@ -363,7 +363,7 @@ fn node_services(
         .env("IDN_SITE_MANAGER_DIR", &site_manager_dir.to_string_lossy())
         // IDN Data's panel opens only with a token from this Node's.
         .env("IDN_DATA_PANEL_KEY", &core.data_panel_key())
-        // This machine, for a restore of its Site Manager (F6-4).
+        // This machine, for a restore of its Site Manager.
         .env("IDN_SITE_HOST_SPKI", &core.device_spki_hex())
         .env("IDN_SITE_HOST_NAME", &core.settings().name)
         // The site link's way to the main site: this Node's relay (idn-node.md §N.14.2).
@@ -396,7 +396,7 @@ fn node_services(
     while !stop.load(Ordering::Relaxed) {
         // A restore of this machine's Site Manager: its certificate from the restored keys.
         core.take_host_issued(&site_manager_dir);
-        // The machine's rate worked out now, before the commands carry it (bug run J1-3:
+        // The machine's rate worked out now, before the commands carry it (a bug run:
         // at the start they had 48 kHz, then started again at the real rate).
         core.audio_rate();
         let services: Vec<_> = core

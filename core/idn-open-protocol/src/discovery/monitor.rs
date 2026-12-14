@@ -219,7 +219,7 @@ impl Monitor {
 impl Drop for Monitor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        // Not stalled by a half-dead server (M-3).
+        // Not stalled by a half-dead server.
         for t in self.threads.drain(..) {
             crate::pool::join_within(t, std::time::Duration::from_millis(500));
         }

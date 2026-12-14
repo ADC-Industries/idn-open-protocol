@@ -336,7 +336,7 @@ impl Enrollment {
 }
 
 /// The IDN Node's error answer as the error the call gives without a Node: its kind kept
-/// (the Node's `kind`, else from its `code`), not all `Other` (bug run B: a non-relay's
+/// (the Node's `kind`, else from its `code`), not all `Other` (a bug run: a non-relay's
 /// `PermissionDenied`, an answered request's `AlreadyExists` were lost through the Node).
 fn node_error(r: &Element, default: &str) -> io::Error {
     use io::ErrorKind as K;

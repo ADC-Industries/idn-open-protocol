@@ -255,8 +255,8 @@ impl Recorder {
         let (tx, rx) = sync_channel::<Vec<Vec<f32>>>(depth);
         let (back, spare) = sync_channel::<Vec<Vec<f32>>>(depth);
         // Blocks made here, ahead, as many as can wait: the clock thread only ever takes a
-        // spare (made on it while none had come back yet, 64 against a queue of 1500; bug
-        // round F, F7-8, code review).
+        // spare (made on it while none had come back yet, 64 against a queue of 1500; a bug
+        // round, code review).
         for _ in 0..depth {
             // (Each its own capacity: a cloned empty Vec keeps none.)
             let b = (0..tracks.len())
@@ -559,7 +559,7 @@ impl Session {
                         "{file:?}: not a file in the session's folder"
                     )));
                 }
-                // (At most the desk's largest: a huge number overflowed; F8-5.)
+                // (At most the desk's largest: a huge number overflowed.)
                 let input = t["input"].as_u64().unwrap_or(1).clamp(1, 4096) as usize - 1;
                 let w = Parts::open(&dir.join(file))?;
                 labels.push(format!(

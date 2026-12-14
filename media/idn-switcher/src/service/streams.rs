@@ -495,7 +495,7 @@ impl Streams {
             return Err("at most 7 input tracks".into());
         }
         let gateway = Arc::new(Gateway::new(self.ff.clone()));
-        // The program's sound, at the switcher's rate (bug run L4-1).
+        // The program's sound, at the switcher's rate (a bug run).
         gateway.set_rate(sw.rate());
         let id = gateway
             .add_with(
@@ -590,7 +590,7 @@ impl Streams {
     ) -> Result<u64, String> {
         use idn_ffmpeg::gateway::Gateway;
         let gateway = Arc::new(Gateway::new(self.ff.clone()));
-        // A mix's sound is at the switcher's rate (bug run L4-1).
+        // A mix's sound is at the switcher's rate (a bug run).
         gateway.set_rate(sw.rate());
         let settings = settings_of(gateway.default_settings(), v)?;
         let id = gateway

@@ -14,10 +14,10 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 /// The most a reply or announcement datagram carries (RFC 6762 §17: an mDNS packet fits
-/// the link's MTU unless it can't be split; bug run I3-1: one datagram of every record was
+/// the link's MTU unless it can't be split; a bug run: one datagram of every record was
 /// 21 KB at 64 channels and over 64 KB, never sent, at 128).
 pub const PACKET_MOST: usize = 1400;
-/// Questions of one query looked at, under every [`Questions`] rule (bug run I3-3: a 9 KB
+/// Questions of one query looked at, under every [`Questions`] rule (a bug run: a 9 KB
 /// query repeating one question 1300 times made megabyte replies; bug run 2026-12: under
 /// [`Questions::All`] too).
 pub const QUESTIONS_MOST: usize = 64;
@@ -25,14 +25,14 @@ pub const QUESTIONS_MOST: usize = 64;
 pub const LEGACY_MOST: usize = 8900;
 /// The most datagrams of one [`OneShot::Flat`] reply (a one-shot resolver reads the first).
 pub const LEGACY_DATAGRAMS: usize = 4;
-/// [`UnicastLimit::Shared`]: the most unicast replies a second, all askers together (bug
-/// run K3-4: a spoofed 45-byte query brought 21 KB to anyone, as often as asked).
+/// [`UnicastLimit::Shared`]: the most unicast replies a second, all askers together (a bug
+/// run: a spoofed 45-byte query brought 21 KB to anyone, as often as asked).
 pub const UNICAST_MOST_PER_SECOND: usize = 64;
 /// [`UnicastLimit::Shared`]: the most bytes of unicast replies a second, all askers
-/// together (bug run L3-2).
+/// together (a bug run).
 pub const UNICAST_BYTES_PER_SECOND: usize = 256 << 10;
 /// [`UnicastLimit::Shared`]: replies to one asker for the same questions a second (a
-/// lookup asks again when an answer is lost: bug run L3-7).
+/// lookup asks again when an answer is lost: a bug run).
 pub const UNICAST_REPEATS_PER_SECOND: usize = 3;
 /// The TTL of the host's address record (RFC 6762 §10: 120 s for host names).
 pub const HOST_TTL: u32 = 120;
@@ -48,7 +48,7 @@ const SECOND: Duration = Duration::from_secs(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Questions {
     /// Each question once, at most [`QUESTIONS_MOST`], each record once in the answer; a
-    /// question counts when it added a record. The device (bug run I3-3).
+    /// question counts when it added a record. The device (a bug run).
     EachOnce,
     /// Every question as asked (but one asked again is answered once, and at most
     /// [`QUESTIONS_MOST`]); a question counts when a record matched it, even one the asker
@@ -62,7 +62,7 @@ pub enum Questions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Known {
     /// PTR records only, half the TTL rounded down (a known TTL of 60 holds back a TTL of
-    /// 121). The device, as bug run K3-6 made it.
+    /// 121). The device, as a bug run made it.
     PtrOnly,
     /// Every answer record, half the TTL not rounded (a known TTL of 60 doesn't hold back
     /// a TTL of 121). The NDI sources and the DNS-SD services.
@@ -111,8 +111,8 @@ pub enum Reach {
 pub enum UnicastLimit {
     /// All askers together at most [`UNICAST_MOST_PER_SECOND`] replies and
     /// [`UNICAST_BYTES_PER_SECOND`] bytes a second, one asker at most
-    /// [`UNICAST_REPEATS_PER_SECOND`] for the same questions. The device (bug runs K3-4,
-    /// L3-2, L3-7; its own lookups ask for many instances at once from one address).
+    /// [`UNICAST_REPEATS_PER_SECOND`] for the same questions. The device (bug runs;
+    /// its own lookups ask for many instances at once from one address).
     Shared,
     /// This many replies a second to one asker's address, whatever it asks; a query that
     /// would be answered to the asker counts even when nothing is left to send. The NDI
@@ -125,11 +125,11 @@ pub enum UnicastLimit {
 pub enum MulticastLimit {
     /// A question answered by multicast isn't answered by multicast again within the
     /// second (its query's other questions are); a QU query isn't held back. The device
-    /// (bug run I3-3).
+    /// (a bug run).
     PerQuestion,
     /// A record (name, type and data) isn't multicast again on an interface within the second
     /// (RFC 6762 §6), and a query all of whose questions were so answered costs nothing.
-    /// The NDI sources and the DNS-SD services (R1-93).
+    /// The NDI sources and the DNS-SD services.
     PerRecord,
 }
 
@@ -140,7 +140,7 @@ pub enum MulticastLimit {
 pub enum OneShot {
     /// Its first question echoed, every record once as an answer (no additional section),
     /// in datagrams of up to [`LEGACY_MOST`] bytes, at most [`LEGACY_DATAGRAMS`]. The
-    /// device (bug runs K3-5, L3-2).
+    /// device (bug runs).
     Flat,
     /// The questions that brought an answer echoed, answers and additional records in
     /// their sections, datagrams of up to [`PACKET_MOST`] bytes (never fragmented), as
@@ -721,9 +721,9 @@ pub fn announcement(
 }
 
 /// The [`OneShot::Flat`] reply to the one-shot query `q`, from the multicast-form
-/// datagrams `packets`: its ID and first question echoed (bug run L3-2: 64 long ones
+/// datagrams `packets`: its ID and first question echoed (a bug run: 64 long ones
 /// repeated in every datagram), every record once, without the cache-flush bit and with a
-/// TTL of at most 10 s, in as few datagrams as fit [`LEGACY_MOST`] bytes (bug run K3-5:
+/// TTL of at most 10 s, in as few datagrams as fit [`LEGACY_MOST`] bytes (a bug run:
 /// one datagram of 50–100 KB, past RFC 6762 §17's 9000, or not sent at all), at most
 /// [`LEGACY_DATAGRAMS`].
 pub fn legacy_flat(q: &Message, packets: &[Vec<u8>]) -> Vec<Vec<u8>> {
@@ -814,7 +814,7 @@ pub fn datagrams(q: &Message, a: Answer, legacy: bool, rules: &Rules) -> Vec<Vec
 /// Whether a question of `q` may be for records under these names: its name ends with one
 /// of `suffixes` (service types: their instances too) or is one of `exact` (the host's
 /// name, held records' names). Most queries on a network are for others: they are
-/// skipped before any record is built (R1-100).
+/// skipped before any record is built.
 pub fn may_be_ours(q: &Message, suffixes: &[Name], exact: &[Name]) -> bool {
     /// Whether the name `n` ends with the labels `tail` (case ignored).
     fn ends_with(n: &[String], tail: &[String]) -> bool {
@@ -924,7 +924,7 @@ pub type Out = (Vec<u8>, Option<SocketAddr>);
 /// set on `iface`, called only once the asker may get a reply; `held` are the records the
 /// responder holds for itself, answered first, in a datagram of their own
 /// ([`answer_held`]). One-shot queries (from another port than 5353) are answered every
-/// time within the unicast limit (bug run J3-3).
+/// time within the unicast limit (a bug run).
 #[allow(clippy::too_many_arguments)]
 pub fn reply(
     q: &Message,

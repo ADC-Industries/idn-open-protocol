@@ -28,7 +28,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// The Linux service's actions file (bug round E, E7-11): the service
+/// The Linux service's actions file (a bug round): the service
 /// runs as its own user, `idn-node`, and takes its actions only from this file,
 /// root's alone (`/etc/idn-node/actions.toml`, set by the service unit through
 /// `IDN_ACTIONS`). Its own settings files stay editable through its local API,
@@ -62,7 +62,7 @@ pub fn load_root_file(path: &Path) -> Result<Vec<Action>, String> {
 /// The file's text, checked on the file opened (not a link; owner root, not writable by
 /// its group or others) and on every folder above it (root's, not writable by others):
 /// checked by name and then read, it could be swapped in between, or sit in a folder the
-/// service's user could change (bug round F, F3-6).
+/// service's user could change (a bug round).
 fn read_root_file(path: &Path) -> io::Result<String> {
     #[cfg(unix)]
     {
@@ -124,7 +124,7 @@ pub fn allowed(actions: &[Action], what: &str, unit: Option<&str>) -> bool {
 
 /// As [`allowed`], a service named in the file also matched by its unit's own name
 /// (`canonical`: e.g. systemd's `Id` of an alias; polkit names the unit itself, so an
-/// action `sshd` (an alias of `ssh.service`) was refused; bug round F, F3-8).
+/// action `sshd` (an alias of `ssh.service`) was refused; a bug round).
 pub fn allowed_with(
     actions: &[Action],
     what: &str,
@@ -217,7 +217,7 @@ pub fn run(actions: &[Action], body: &serde_json::Value) -> io::Result<serde_jso
         cmd.creation_flags(idn_common::supervisor::CREATE_NO_WINDOW);
     }
     // (In a group of its own: a timeout stops what it started too, and a program it left
-    // running with the pipes held no longer kept the answer from coming; bug review 3.)
+    // running with the pipes held no longer kept the answer from coming; a bug review.)
     idn_common::cmd::own_group(&mut cmd);
     let mut child = cmd
         .spawn()
@@ -332,7 +332,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The polkit rule's answers (E7-11): reboot only with a reboot action, restart only
+    /// The polkit rule's answers: reboot only with a reboot action, restart only
     /// the services named (with or without `.service`); a file the service's user could
     /// change (not root's alone) isn't used.
     #[test]
@@ -349,7 +349,7 @@ mod tests {
         assert!(!allowed(&actions, "restart", None));
         assert!(!allowed(&actions, "stop", Some("nginx")));
         assert!(!allowed(&actions[..1], "reboot", None));
-        // An alias in the file (`nginx` → `web.service`): polkit names the unit (F3-8).
+        // An alias in the file (`nginx` → `web.service`): polkit names the unit.
         let alias = |n: &str| (n == "nginx").then(|| "web.service".to_owned());
         assert!(allowed_with(
             &actions,

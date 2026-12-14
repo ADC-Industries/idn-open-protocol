@@ -610,7 +610,7 @@ pub fn run_offer(state: &Path, service: bool, offer: Offer, way: OfferWay) -> io
             });
             // Handed to the carrier, or kept for the next start: from here the files say
             // how it goes (a refusal left "installing" for good, every next offer refused
-            // as one in progress; bug run B).
+            // as one in progress; a bug run).
             let r = got.and_then(|pkg| {
                 if now {
                     install(&state, &m, &pkg, &proof, service, false)

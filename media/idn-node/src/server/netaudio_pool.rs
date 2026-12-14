@@ -50,7 +50,7 @@ struct Out {
     tx_ch: u16,
     at: u64,
     /// The device inputs it was given to (device name, input from 1): it is let go only
-    /// when each is seen read and not on it (bug run M4-1, M5-1: a device switched off,
+    /// when each is seen read and not on it (a bug run: a device switched off,
     /// or one whose inputs aren't read, counted as not using it).
     to: Vec<(String, u16)>,
 }
@@ -63,7 +63,7 @@ struct Pool {
 
 impl Pool {
     /// The table as saved (times ahead of now taken as now: a clock set back would hold
-    /// them for good; bug run M4-4).
+    /// them for good; a bug run).
     fn load(path: &std::path::Path) -> Pool {
         let mut p = Pool::load_raw(path);
         let now = idn_common::epoch::secs();
@@ -78,7 +78,7 @@ impl Pool {
 
     fn load_raw(path: &std::path::Path) -> Pool {
         // (One that can't be read is set aside, not saved over with an empty table: every
-        // pool subscription lost; bug review 3.)
+        // pool subscription lost; a bug review.)
         let doc = match idn_common::fsutil::load_saved(path, |b| {
             std::str::from_utf8(b)
                 .ok()
@@ -173,13 +173,13 @@ fn subscribed(d: &Element, n: u16) -> Option<(String, String)> {
 }
 
 /// Whether a device's inputs were read (listed with its receive channels, no error): until
-/// then no input of it is taken as free or as no longer the pool's (bug run N8-3).
+/// then no input of it is taken as free or as no longer the pool's (a bug run).
 fn inputs_read(d: &Element) -> bool {
     d.attr("error").is_none() && d.children_named("rx").next().is_some()
 }
 
 /// Whether a device's outputs were read (listed with its transmit channels, no error): until
-/// then an output's name isn't known, and no listener is seen on it (bug run N3-1: every
+/// then an output's name isn't known, and no listener is seen on it (a bug run: every
 /// pool output let go while the device was being read again after a restart).
 fn outputs_read(d: &Element) -> bool {
     d.attr("error").is_none() && d.children_named("tx").next().is_some()
@@ -238,11 +238,11 @@ impl NodeCore {
                     return Err("that is this machine's own network audio device: its sound is IDN's already".into());
                 }
                 // The desk in the device's channels takes its inputs as its own strips: none
-                // for the pool (bug run M4-2: a strip changed and later went silent).
+                // for the pool (a bug run: a strip changed and later went silent).
                 if s.netaudio.desk {
                     return Err("the desk works in this machine's network audio device: its inputs are the desk's".into());
                 }
-                // Its inputs not read yet: one looks free that isn't (bug run N8-3).
+                // Its inputs not read yet: one looks free that isn't (a bug run).
                 if !inputs_read(own) {
                     return Err(
                         "this machine's network audio device isn't read yet: try again in a minute"
@@ -261,8 +261,8 @@ impl NodeCore {
                     return Err(format!("{src_name} has no output {channel:?}"));
                 }
                 // The pool's entry for it, while it is still so on the device (or too new for
-                // its list to show; bug run L1-3: moved by hand, the other sound was used);
-                // a stale one dropped. Used again: its minute's grace starts again (L1-2:
+                // its list to show; a bug run: moved by hand, the other sound was used);
+                // a stale one dropped. Used again: its minute's grace starts again (before,
                 // the sweep right after let it go).
                 let fresh = |at: u64| idn_common::epoch::secs().saturating_sub(at) < GRACE_S;
                 let found = pool
@@ -345,7 +345,7 @@ impl NodeCore {
                     return Err("that is this machine's own network audio device".into());
                 }
                 // The desk in the device's channels writes its outputs (IDN's routes to it
-                // wait): none for the pool (bug run L1-4).
+                // wait): none for the pool (a bug run).
                 if s.netaudio.desk {
                     return Err("the desk works in this machine's network audio device: its outputs are the desk's".into());
                 }
@@ -356,8 +356,8 @@ impl NodeCore {
                     );
                 }
                 let routes = self.routes.lock_ok().routes(AOIP_NAME);
-                // The pool's output for it, while its IDN route is still the pool's (L1-3);
-                // used again, its grace starts again (L1-2).
+                // The pool's output for it, while its IDN route is still the pool's;
+                // used again, its grace starts again.
                 let reused = pool
                     .outs
                     .iter()
@@ -424,7 +424,7 @@ impl NodeCore {
                             at: idn_common::epoch::secs(),
                             to: Vec::new(),
                         });
-                        // Not kept: the route undone (L1-7: a route left in no table).
+                        // Not kept: the route undone (otherwise a route left in no table).
                         if let Err(e) = pool.save(&path) {
                             self.pool_let_go_out(&mut pool, k);
                             return Err(e);
@@ -446,7 +446,7 @@ impl NodeCore {
                     }
                     return Err(e);
                 }
-                // Which device input it feeds, kept with it (M4-1, M5-1).
+                // Which device input it feeds, kept with it.
                 if let Some(o) = pool.outs.iter_mut().find(|o| o.k == k) {
                     if !o.to.iter().any(|(d, c)| *d == dst_name && *c == ch) {
                         o.to.push((dst_name.clone(), ch));
@@ -473,7 +473,7 @@ impl NodeCore {
                 let mut failed: Vec<String> = Vec::new();
                 // Its inputs not read (listed before its first read, or the read failed):
                 // the pool's inputs kept as they are (dropped unread, a subscription stayed
-                // on the device with no entry; bug run N8-3).
+                // on the device with no entry; a bug run).
                 let ins = if inputs_read(own) {
                     pool.ins.clone()
                 } else {
@@ -484,7 +484,7 @@ impl NodeCore {
                         continue;
                     }
                     // Undone only while it is still the pool's subscription; one that fails
-                    // kept for the next sweep, the others going on (bug run L1-6).
+                    // kept for the next sweep, the others going on (a bug run).
                     if subscribed(own, i.k) == Some((i.device.clone(), i.channel.clone())) {
                         let id = next_id();
                         let done =
@@ -494,7 +494,7 @@ impl NodeCore {
                             });
                         if let Err(e) = done {
                             failed.push(format!("input {}: {e}", i.k));
-                            // Not answering: the rest wait for the next sweep (bug run M4-3:
+                            // Not answering: the rest wait for the next sweep (a bug run:
                             // 2 s each, the clicks held behind them).
                             if e.contains("no answer") {
                                 break;
@@ -505,7 +505,7 @@ impl NodeCore {
                     pool.ins.retain(|x| x.k != i.k);
                     freed.push(format!("input {}", i.k));
                 }
-                // Its outputs not read: the pool's outputs kept as they are (N3-1).
+                // Its outputs not read: the pool's outputs kept as they are.
                 let outs = if outputs_read(own) {
                     pool.outs.clone()
                 } else {
@@ -518,7 +518,7 @@ impl NodeCore {
                     let name = tx_name(own, o.k);
                     // Each device it was given to: still on it, or not known (not listed,
                     // not read, its inputs not read): kept. Seen read and not on it: that
-                    // one let go (bug run M4-1, M5-1). An entry from before `to` was kept
+                    // one let go (a bug run). An entry from before `to` was kept
                     // goes by the old rule (no listed device on it).
                     let on_it = |e: &Element, ch: Option<u16>| {
                         e.children_named("rx").any(|c| {
@@ -588,7 +588,7 @@ impl NodeCore {
     }
 
     /// Output `k` out of the pool: its IDN route cleared while it is still the pool's.
-    /// Whether it went (kept when its route couldn't be cleared; bug run L1-7).
+    /// Whether it went (kept when its route couldn't be cleared; a bug run).
     fn pool_let_go_out(&self, pool: &mut Pool, k: u16) -> bool {
         if let Some(o) = pool.outs.iter().find(|o| o.k == k).cloned() {
             let ours = self
@@ -657,7 +657,7 @@ mod tests {
     }
 
     /// A device listed before its first read, or whose read failed, hasn't its inputs read
-    /// (bug run N8-3: the pool's inputs neither taken as free nor dropped then).
+    /// (a bug run: the pool's inputs neither taken as free nor dropped then).
     #[test]
     fn inputs_count_as_read_only_when_listed_without_an_error() {
         let p = |x: &str| idn_open_protocol::xml::parse(x).unwrap();

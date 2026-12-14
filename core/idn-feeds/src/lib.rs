@@ -279,7 +279,7 @@ fn delimited(text: &str, sep: char) -> (Vec<Row>, Vec<String>) {
     };
     // At most MAX_COLUMNS columns, names of at most 64 characters: every row is filled to
     // every column, and a header of a million commas made rows × columns entries enough
-    // to run the program out of memory (bug round E, E4-1).
+    // to run the program out of memory (a bug round).
     let names: Vec<String> = head
         .iter()
         .take(MAX_COLUMNS)

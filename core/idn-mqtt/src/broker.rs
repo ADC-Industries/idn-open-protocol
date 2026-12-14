@@ -235,7 +235,7 @@ struct SessionRec {
     #[serde(default)]
     next_seq: u64,
     /// The login that made it: another login's client with the same id may not take it
-    /// over, nor its messages (bug round E, E8-2). `None`: an open (loopback) client's.
+    /// over, nor its messages (a bug round). `None`: an open (loopback) client's.
     #[serde(default)]
     user: Option<String>,
 }
@@ -261,7 +261,7 @@ struct Live {
     conn: u64,
     /// Bytes handed to it and not yet written ([`Msg::cost`]): past [`MAX_BEHIND`], it is
     /// disconnected (a client reading slower than its subscriptions arrive grew the broker
-    /// without limit; bug round E, E8-3).
+    /// without limit; a bug round).
     queued: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -587,7 +587,7 @@ impl Broker {
                     if let Ok(mut s) = serde_json::from_slice::<SessionRec>(&v) {
                         // Everyone was away while the broker was.
                         s.gone_ms.get_or_insert(now_ms());
-                        // (Kept from before the cap: at most the longest now, E8-1.)
+                        // (Kept from before the cap: at most the longest now.)
                         s.expiry_s = s.expiry_s.min(MAX_SESSION_EXPIRY);
                         sessions.insert(k, s);
                     }
@@ -762,7 +762,7 @@ impl Broker {
                 w.insert(QUEUE, queue_key(client, *seq).as_slice(), m.as_slice())?;
                 // The newest MAX_QUEUED kept for a session (its numbers follow on, so the
                 // one that many back goes): an application gone for good grew the store
-                // until the disk filled (bug round E, E8-1).
+                // until the disk filled (a bug round).
                 if let Some(old) = seq.checked_sub(MAX_QUEUED) {
                     w.remove(QUEUE, queue_key(client, old).as_slice())?;
                 }
@@ -785,7 +785,7 @@ impl Broker {
     fn hook(&self, m: &Msg) -> Option<tokio::sync::oneshot::Receiver<bool>> {
         if self.0.role == Role::Local {
             let (saved, rx) = Saved::new();
-            // (Nobody taking them: the device is told it failed, not acked; bug run B.)
+            // (Nobody taking them: the device is told it failed, not acked; a bug run.)
             if let Err(tokio::sync::mpsc::error::SendError(Hook::Local { saved, .. })) =
                 self.0.hooks.send(Hook::Local {
                     msg: m.clone(),

@@ -178,8 +178,8 @@ impl Server {
             Default::default();
         // Each address's connections, oldest first: when an address is at its limit, its
         // oldest goes as a new one opens (a sender restarted a few times left connections
-        // that counted for 30 s, until idle, and its next one fell back from QUIC; bug
-        // round F, F5-9).
+        // that counted for 30 s, until idle, and its next one fell back from QUIC; a bug
+        // round).
         let open: Live = Default::default();
         super::runtime().spawn(async move {
             while let Some(incoming) = ep.accept().await {
@@ -452,7 +452,7 @@ mod tests {
             .map(|_| super::super::client::Client::connect(addr, t).expect("within the cap"))
             .collect();
         // A fifth from the same address (a sender restarted, its old connection not yet
-        // idle) is taken, and the address's oldest closed for it (bug round F, F5-9): the
+        // idle) is taken, and the address's oldest closed for it (a bug round): the
         // address still holds no more than its share.
         let _fifth = super::super::client::Client::connect(addr, t).expect("the newest is taken");
         let end = Instant::now() + Duration::from_secs(5);

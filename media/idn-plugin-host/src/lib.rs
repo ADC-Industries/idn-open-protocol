@@ -137,7 +137,7 @@ pub fn scan(program: &Path, extra: &[String]) -> Result<Value, String> {
             match rx.recv_timeout(left) {
                 Ok(v) if v["done"] == true => {
                     // Its end waited for 5 s at most (a plugin's code hanging as the
-                    // process ends held the scan for good; E2-8).
+                    // process ends held the scan for good).
                     let until = Instant::now() + Duration::from_secs(5);
                     while Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
                         std::thread::sleep(Duration::from_millis(50));

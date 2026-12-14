@@ -558,7 +558,7 @@ impl NodeCore {
 
     /// A one-time API session token (§N.6): random, valid for 60 s. Not `full`: its session
     /// can't change who may use the Node, its LAN password, site or passphrase (a program
-    /// waiting for approval got a session and approved itself; bug round F, F6-1).
+    /// waiting for approval got a session and approved itself; a bug round).
     pub fn issue_token(&self, full: bool) -> String {
         let t = idn_open_protocol::random::token_hex(16);
         let mut v = self.tokens.lock_ok();

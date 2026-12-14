@@ -63,7 +63,7 @@ impl Output {
             check_audio(a)?;
             self.tell_node_channels(a);
         }
-        // Counted only once accepted (R1-51).
+        // Counted only once accepted.
         self.shared.submitted.fetch_add(1, Ordering::Relaxed);
         *self.shared.size.lock_ok() = (frame.width, frame.height);
         let mut frame = frame;

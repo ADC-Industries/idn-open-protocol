@@ -16,7 +16,7 @@ polkit.addRule(function (action, subject) {
         }
     };
     // (Also past an inhibitor, e.g. an update in progress: root's reboot action means
-    // the reboot; bug round F, F3-8.)
+    // the reboot; a bug round.)
     if (action.id == "org.freedesktop.login1.reboot" ||
         action.id == "org.freedesktop.login1.reboot-multiple-sessions" ||
         action.id == "org.freedesktop.login1.reboot-ignore-inhibit") {

@@ -176,7 +176,7 @@ struct Ctx<'a> {
 struct ShqDecode {
     /// The measured choice between the GPU and the CPU decoder.
     choice: Choice,
-    /// The GPU's reconstruction: a too-large picture on the CPU alone (K7-6); every one
+    /// The GPU's reconstruction: a too-large picture on the CPU alone; every one
     /// once the GPU fails.
     recon: idn_shq_gpu::OrCpu,
     /// The GPU (the plugin's one device, the GPU views' too), if one is used.

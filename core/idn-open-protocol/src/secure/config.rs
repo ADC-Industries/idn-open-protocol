@@ -37,7 +37,7 @@ impl StickyStore {
                 .collect(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Default::default(),
             // Not silently: downgrade protection (§E.8.5) is off for every peer until
-            // they are seen again (R1-113).
+            // they are seen again.
             Err(e) => {
                 crate::log::log(&format!(
                     "secure: can't read the sticky file {}: {e}; starting with none remembered",
@@ -443,7 +443,7 @@ impl Creds {
         if let (Creds::Device(_, e), Some(cert)) = (self, peer) {
             e.track_session(&cert, &raw, false)?; // under TLS: nothing plain may be written
         }
-        // A linked computer's session ends when the link is removed (E3-2).
+        // A linked computer's session ends when the link is removed.
         if let Creds::Pair(_, _, Some(lease)) = self {
             lease.track(&raw);
         }

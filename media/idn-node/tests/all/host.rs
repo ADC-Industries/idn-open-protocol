@@ -301,6 +301,63 @@ fn a_node_hosted_in_this_process_starts_answers_and_stops() {
     linked.stop().expect("the link preset stops");
     assert!(link.status().is_err(), "the link ended with the Node");
 
+    // Stopped, it starts again in the same process with its link: nothing of the stopped
+    // Node keeps the link's files (a second start ran on without its link).
+    let again = start(Config::hosted(config.place.clone())).expect("it starts again");
+    let link = again.link().expect("the link in-process").clone();
+    let mut why = String::new();
+    let started = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        link.status().map_err(|e| why = e.to_string()).is_ok()
+    });
+    assert!(started, "the link starts again after a stop: {why}");
+    assert!(!link.send_message("example.again", b"{}".to_vec()).unwrap().is_empty());
+    // Nothing of a stopped Node stays in memory: its core and its link client are freed
+    // some moments after the stop (parts of it held each other for the life of the
+    // process, a leak in a program that stops and starts its Node).
+    let core = std::sync::Arc::downgrade(again.core());
+    let client = link.weak_client().expect("the link's client");
+    again.stop().expect("it stops again");
+    let freed = (0..150).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        core.upgrade().is_none() && client.upgrade().is_none()
+    });
+    assert!(
+        freed,
+        "kept after the stop: the core {}, the link client {}",
+        core.strong_count(),
+        client.upgrade().is_some()
+    );
+
+    // The same with the local MQTT endpoint on: its port and its database are free again
+    // after the stop, so the endpoint of the Node started next listens (the stopped
+    // one's kept both for the life of the process).
+    let port = {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        l.local_addr().unwrap().port()
+    };
+    std::fs::write(
+        config.place.state.join("node.toml"),
+        format!("[mqtt]\nenabled = true\nloopback = \"127.0.0.1:{port}\"\n"),
+    )
+    .unwrap();
+    for round in ["first", "second"] {
+        let node = start(Config::hosted(config.place.clone())).expect("it starts with MQTT");
+        let link = node.link().expect("the link in-process").clone();
+        let up = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            link.status().is_ok() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+        });
+        assert!(up, "the {round} Node's MQTT endpoint listens");
+        node.stop().expect("it stops");
+        let closed = (0..30).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+        });
+        assert!(closed, "the {round} Node's MQTT endpoint ends with it");
+    }
+    std::fs::remove_file(config.place.state.join("node.toml")).unwrap();
+
     #[cfg(unix)]
     {
         // An error after the endpoint is taken (the panel's port in use) leaves no endpoint

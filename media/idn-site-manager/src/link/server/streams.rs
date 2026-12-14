@@ -151,6 +151,8 @@ pub type Handler = Arc<dyn Fn(Incoming) + std::marker::Send + Sync>;
 #[derive(Default)]
 pub(crate) struct State {
     handlers: Mutex<HashMap<String, (stream::Class, Handler)>>,
+    /// Services relayed to a machine by the hosting program ([`SiteManager::relay_streams`]).
+    relays: Mutex<HashMap<String, Target>>,
     open: Mutex<HashMap<String, Counter>>,
     audited: Mutex<HashMap<(String, String, &'static str), std::time::Instant>>,
 }
@@ -177,6 +179,35 @@ impl SiteManager {
             .handlers
             .lock_ok()
             .insert(name.to_owned(), (class, Arc::new(handler)));
+        Ok(())
+    }
+
+    /// Relays the site service `name` to `machine`'s service `service` (the machine by
+    /// name or fingerprint), as a [`Target::Machine`] in [`Config::services`] does, set
+    /// while running; `None`: no longer. A service of that name in
+    /// [`Config::services`] comes first; one served in-process ([`serve_streams`](Self::serve_streams))
+    /// is used only while no relay is set.
+    pub fn relay_streams(&self, name: &str, to: Option<(&str, &str)>) -> io::Result<()> {
+        if !wire::valid_kind(name) || name.starts_with("idn.") {
+            return Err(idn_common::err::invalid_input(
+                "service: lower-case letters, digits, '.', '-', '_'; not idn.",
+            ));
+        }
+        let mut relays = self.0.streams.relays.lock_ok();
+        match to {
+            Some((machine, service)) => {
+                relays.insert(
+                    name.to_owned(),
+                    Target::Machine {
+                        machine: machine.to_owned(),
+                        service: service.to_owned(),
+                    },
+                );
+            }
+            None => {
+                relays.remove(name);
+            }
+        }
         Ok(())
     }
 
@@ -324,7 +355,10 @@ impl SiteManager {
         let idle = Some(self.0.cfg.stream_idle);
         // The opener's class, else (to a handler) the handler's.
         let asked = stream::class_in(&payload);
-        match svc.map(|x| x.target) {
+        let target = svc
+            .map(|x| x.target)
+            .or_else(|| self.0.streams.relays.lock_ok().get(&service).cloned());
+        match target {
             Some(Target::Tcp(addr)) => {
                 let tcp = match tokio::time::timeout(
                     CONNECT_TIMEOUT,

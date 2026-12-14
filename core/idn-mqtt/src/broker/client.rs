@@ -62,7 +62,7 @@ impl Broker {
         let mut client_id = c.client_id.clone();
         let assigned = client_id.is_empty();
         // 3.1.1: no id and a session to keep is refused (MQTT-3.1.3-8): the client is never
-        // told the id made for it, and each reconnect left another session behind (E8-1).
+        // told the id made for it, and each reconnect left another session behind.
         if assigned && v4 && !c.clean_start {
             let _ = write_packet(
                 &mut wr,
@@ -139,7 +139,7 @@ impl Broker {
             let s = st.sessions.get_mut(&client_id).unwrap();
             // A kept session taken up again with no expiry: what was kept for it is
             // delivered on this connection, and forgotten when it ends (it was dropped at
-            // once, undelivered; bug round E, E8-7).
+            // once, undelivered; a bug round).
             let keep_while_on = present && s.expiry_s > 0 && expiry_s == 0;
             if !keep_while_on {
                 s.expiry_s = expiry_s;
@@ -249,7 +249,7 @@ impl Broker {
                             Packet::Disconnect(d) => {
                                 // A normal end: no will. Any other reason (0x04 "with will",
                                 // an error) publishes it (it was skipped for every DISCONNECT;
-                                // bug round E, E8-6).
+                                // a bug round).
                                 let normal = self.on_disconnect(c, d);
                                 if normal {
                                     will = None;
@@ -543,7 +543,7 @@ impl Broker {
         }
         // Each filter's retained messages once a packet, counted as any delivery is: past
         // MAX_BEHIND the client is too far behind (one SUBSCRIBE naming `#` a thousand
-        // times copied the whole retained store a thousand times; bug review 3).
+        // times copied the whole retained store a thousand times; a bug review).
         let mut seen = std::collections::BTreeSet::new();
         let mut behind = false;
         'filters: for (filter, qos) in send_retained {

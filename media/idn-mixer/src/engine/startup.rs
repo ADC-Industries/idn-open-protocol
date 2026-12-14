@@ -49,7 +49,7 @@ pub(super) fn desk_as_saved(
         .unwrap_or(idn_open_protocol::node::rate::DEFAULT);
     crate::desk::set_rate(rate);
     // The suppression's delay at this rate measured now, not on the clock thread the
-    // first time a channel turns it on (bug run J2-4).
+    // first time a channel turns it on (a bug run).
     let _ = idn_dsp::denoise::latency(rate);
     let mut desk = Desk::with_block(n, inputs, outputs, block);
     if let Some(mut saved) = saved {

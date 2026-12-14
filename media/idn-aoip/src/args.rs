@@ -118,7 +118,7 @@ fn parse_from(host: &str, args: impl Iterator<Item = String>) -> Result<Args, St
     if a.subscribe_from.is_some() && a.rx == 0 {
         return Err("--subscribe-from: needs receive channels (--rx)".into());
     }
-    // The device's own rule (bug run N6-19: "FOH-" taken, others' subscriptions refused).
+    // The device's own rule (a bug run: "FOH-" taken, others' subscriptions refused).
     if !idn_aoip_device::device::device_name_ok(&a.device_name) {
         return Err(
             "--device-name: 1 to 31 letters, digits and -, not starting or ending with -".into(),

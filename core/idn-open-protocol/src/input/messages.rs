@@ -129,7 +129,7 @@ impl Worker {
     }
 
     /// After a fast reconnect to the last address: the same source, or looked up
-    /// again by name (F1-1). False when it is another source and the session ended.
+    /// again by name. False when it is another source and the session ended.
     fn same_source_named(&mut self, e: &control::Element, from_active: bool) -> bool {
         if e.name == "ndi_identify"
             && from_active

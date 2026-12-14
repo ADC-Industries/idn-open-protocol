@@ -58,7 +58,7 @@ pub const BLOCKS: [usize; 4] = [32, 64, 128, 256];
 /// For a desk with none saved (its Setup, `--block` win).
 pub fn default_block() -> usize {
     // The tests' desks are the built-in block whatever the machine sets (a lab's 32
-    // failed twenty of them; bug run 5, 3-7b); one wanting another says so
+    // failed twenty of them; a bug run); one wanting another says so
     // (`Desk::with_block`).
     if cfg!(test) {
         return BLOCK;
@@ -312,7 +312,7 @@ fn channel_fade() -> u32 {
 /// A channel's strip as it starts: filters set from its settings, everything else
 /// silent.
 /// Samples a channel waits, silent, when its noise suppression comes in: what the
-/// suppressor still holds from before (its whole delay at the desk's rate: bug run J2-1,
+/// suppressor still holds from before (its whole delay at the desk's rate: a bug run,
 /// at 44.1 and 96 kHz that is more than the network's 30 ms) and a frame more. One
 /// figure for every channel (code review): a pair waking with two would comb.
 fn denoise_wait() -> usize {
@@ -400,6 +400,7 @@ fn channel_levels_moved(a: &Channel, b: &Channel) -> bool {
 fn bus_levels_moved(a: &Bus, b: &Bus) -> bool {
     (a.mute, a.fader, a.dim, a.dim_db, a.mono) != (b.mute, b.fader, b.dim, b.dim_db, b.mono)
         || a.sources != b.sources
+        || a.aux_sends != b.aux_sends
 }
 
 /// Channels rest in banks of this many (a linked pair never straddles two).
@@ -445,12 +446,12 @@ struct Strip {
     /// check later, at full level.
     fade_in: u32,
     /// The trim (with its polarity) as it plays now, ramped to the settings (a step was a
-    /// click; bug round F, F7-7). `None` until the first block.
+    /// click; a bug round). `None` until the first block.
     trim_now: Option<f32>,
-    /// The gate's, compressor's and limiter's share of the signal (F7-7): 1 on, 0 off,
+    /// The gate's, compressor's and limiter's share of the signal: 1 on, 0 off,
     /// faded between.
     dyn_mix: [f32; 3],
-    /// Its post-fader gain as it plays now (F7-7). `None` until the first block.
+    /// Its post-fader gain as it plays now. `None` until the first block.
     post_gain: Option<f32>,
     /// A change made while a recall's fade runs moved its levels: they go over the short
     /// ramp (`Desk::quick`), not the rest of the fade.
@@ -486,12 +487,12 @@ struct BusState {
     lim: Dynamics,
     gain: f32,
     /// The main's dim gain and mono amount (0 stereo, 1 mono) as they play now, ramped to
-    /// the settings (a 20 dB step on air clicked; bug round F, F7-7).
+    /// the settings (a 20 dB step on air clicked; a bug round).
     dim: f32,
     mono: f32,
-    /// A matrix mix's sources' gains as they play now (F7-7).
+    /// A matrix mix's sources' gains as they play now.
     src_gain: [f32; MATRIX_SOURCES],
-    /// The compressor's and limiter's share (F7-7).
+    /// The compressor's and limiter's share.
     dyn_mix: [f32; 2],
     /// Its built-in effect and graphic EQ (§M.14).
     fx: crate::fx::FxState,
@@ -537,7 +538,7 @@ fn bounded_latency(mut chains: BTreeMap<u32, u32>) -> BTreeMap<u32, u32> {
 /// A delay line of a settable length (latency compensation, the input delay). A new
 /// length crossfades from the old over [`Delay::FADE`] samples: taken at once it left a
 /// gap of silence (longer) or skipped sound (shorter), a click on every bus, e.g. every
-/// channel's line-up when noise suppression went on anywhere (bug round F, F7-1).
+/// channel's line-up when noise suppression went on anywhere (a bug round).
 ///
 /// Its ring may be made ready longer than the delay has grown to ([`Delay::with_room`],
 /// [`Delay::reserve`], off the clock thread): it then plays exactly what a ring grown as
@@ -558,7 +559,7 @@ struct Delay {
 }
 
 impl Delay {
-    /// 2 ms at the desk's rate (bug run J2-9: 96 samples at every rate).
+    /// 2 ms at the desk's rate (a bug run: 96 samples at every rate).
     fn fade_len() -> usize {
         (rate_hz() / 500) as usize
     }
@@ -566,8 +567,8 @@ impl Delay {
     /// The ring a delay of up to `need - 1` samples grows to.
     fn ring_for(need: usize) -> usize {
         // At least the suppression's line-up at the desk's rate from the first block, so
-        // turning it on doesn't grow every channel's ring on the clock thread (bug run
-        // K6-7: 960 fit 1024 at 48 kHz, not 1370 at 44.1 or 2400 at 96).
+        // turning it on doesn't grow every channel's ring on the clock thread (a bug run:
+        // 960 fit 1024 at 48 kHz, not 1370 at 44.1 or 2400 at 96).
         let least = (idn_dsp::denoise::latency(rate_hz()) + 1)
             .next_power_of_two()
             .max(1024);
@@ -744,6 +745,9 @@ pub struct Desk {
     /// The main bus's loudness (EBU R128, §M.11), and the stream bus's.
     loudness: crate::dsp::Loudness,
     stream_loudness: crate::dsp::Loudness,
+    /// The other bus strips' loudness, by strip, run where a bus's `loudness` is on (made
+    /// for all at the start: nothing is allocated when one is turned on).
+    bus_loudness: Vec<crate::dsp::Loudness>,
     /// Talkback's gain last block.
     talk: f32,
     /// Blocks a gain change is ramped over now (1: within the block; more after a snapshot).
@@ -930,6 +934,7 @@ impl Desk {
             stream: BusState::new(&settings.stream, 1.0),
             loudness: crate::dsp::Loudness::default(),
             stream_loudness: crate::dsp::Loudness::default(),
+            bus_loudness: vec![crate::dsp::Loudness::default(); BUS_STRIPS],
             talk: 0.0,
             ramp: 1,
             quick: 1,
@@ -1039,6 +1044,7 @@ impl Desk {
             lufs_s: -144.0,
             lufs_i: -144.0,
             stream_lufs: (-144.0, -144.0, -144.0),
+            bus_lufs: vec![None; BUS_STRIPS],
             channel_auto: vec![0.0; n],
         };
         self.auto = AutoState::new(n);
@@ -1054,6 +1060,12 @@ impl Desk {
         self.meters.lufs_i = -144.0;
         self.stream_loudness.reset_integrated();
         self.meters.stream_lufs.2 = -144.0;
+        for (l, m) in self.bus_loudness.iter_mut().zip(&mut self.meters.bus_lufs) {
+            l.reset_integrated();
+            if let Some(m) = m {
+                m.2 = -144.0;
+            }
+        }
     }
 
     /// What the switcher has on air (its inputs' labels), for audio follows video
@@ -1187,7 +1199,7 @@ impl Desk {
     }
 
     /// [`Desk::set_normalised`] with what could be made with the desk let go made already
-    /// (bug run K6-4: suppressors made under the desk's lock, a snapshot turning it on for
+    /// (a bug run: suppressors made under the desk's lock, a snapshot turning it on for
     /// 16 channels at 96 kHz held the clock thread 10–20 ms; code review: effect units, the
     /// output patch and the IEM lanes too). What it replaced comes back, for the caller to
     /// free with the desk let go.
@@ -1206,12 +1218,12 @@ impl Desk {
             }
         }
         // A linked pair's filters are its first channel's, as the rest of its strip (each
-        // side took its own: an 80 Hz cut set on the pair filtered one side; bug round F,
-        // F7-3).
+        // side took its own: an 80 Hz cut set on the pair filtered one side; a bug
+        // round).
         for (i, st) in self.strips.iter_mut().enumerate().take(s.channels.len()) {
             let c = &s.channels[s.lead_of(i)];
-            // Its noise suppression made here, not on the clock thread (bug run J2-4: at
-            // 44.1 and 96 kHz it makes two resamplers); mostly made already (K6-4).
+            // Its noise suppression made here, not on the clock thread (a bug run: at
+            // 44.1 and 96 kHz it makes two resamplers); mostly made already.
             if c.denoise && st.denoise.is_none() {
                 st.denoise = Some(idn_dsp::denoise::RateDenoiser::new(rate_hz()));
                 // Its delay at this rate measured here too, once (the clock thread's
@@ -1250,7 +1262,7 @@ impl Desk {
             self.ramp = self.ramp.max(short);
             self.quick = self.quick.max(short);
         }
-        // Effects of a new kind made here, not on the clock thread (F7-8); made ahead by
+        // Effects of a new kind made here, not on the clock thread; made ahead by
         // the caller where it could, the units they replace handed back.
         for (k, (st, f)) in self.fx.iter_mut().zip(&s.fx).enumerate() {
             let ahead = made_fx
@@ -1273,7 +1285,7 @@ impl Desk {
         };
         self.iem_talkback = talkback;
         // The output patch read here, with the desk's lock (not on the clock thread, where
-        // it was parsed into a new list after every change; bug round F, F7-8); read by
+        // it was parsed into a new list after every change; a bug round); read by
         // the caller with the desk let go where it could.
         let patch = match made_patch {
             Some(p) if p.len() == self.outputs => p,

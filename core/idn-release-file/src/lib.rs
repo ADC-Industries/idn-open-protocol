@@ -566,7 +566,7 @@ pub fn make_signed(
     // Written beside `out` and put in its place only once every package copied is the
     // one signed: a package changed during the PIN and the touch (a build still writing
     // it) was signed over other bytes, and `out` the same as a package was emptied before
-    // it was read (bug round E, E5-8).
+    // it was read (a bug round).
     let canon = |p: &Path| std::fs::canonicalize(p).ok();
     if packages
         .iter()

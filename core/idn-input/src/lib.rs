@@ -60,7 +60,7 @@ fn wheel_notches(v: i32) -> i32 {
 
 /// What viewers have held down on this machine (keys, mouse buttons, gamepads), to let go
 /// of when they go: a viewer whose connection dropped while holding Backspace or Ctrl left
-/// it held here, the key repeating or every click a shortcut (bug round E, E3-1).
+/// it held here, the key repeating or every click a shortcut (a bug round).
 #[derive(Debug, Default)]
 pub struct Held {
     keys: std::collections::BTreeSet<String>,
@@ -170,7 +170,7 @@ pub trait Injector: Send {
 /// The injector for this machine: `SendInput` on Windows, a uinput device on Linux, else
 /// a recording backend. If the real one can't open (no `/dev/uinput`, no permission),
 /// every event answers an error saying so (the viewer is told; it went nowhere without a
-/// word before; bug round F, F3-10), and the rest of remote support still works.
+/// word before; a bug round), and the rest of remote support still works.
 pub fn injector() -> Box<dyn Injector> {
     // (Tests: recorded, whatever this machine has.)
     if idn_common::switches::on("IDN_INPUT_RECORD") {
@@ -573,8 +573,8 @@ mod win {
         // `wide.len()` u16s copied in; it is freed here unless the clipboard took it.
         unsafe {
             // Opened for a window of ours (a message-only one): opened for none,
-            // EmptyClipboard leaves no owner and SetClipboardData then fails (bug round E,
-            // E3-6).
+            // EmptyClipboard leaves no owner and SetClipboardData then fails (a bug
+            // round).
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 CreateWindowExW, DestroyWindow, HWND_MESSAGE,
             };

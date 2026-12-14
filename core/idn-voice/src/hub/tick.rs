@@ -41,7 +41,7 @@ impl Hub {
             self.stop_talk_locked(&mut st, id, why);
         }
         // An IEM feed recorded talks for good: its recording ended and started again every
-        // ten minutes, so each is indexed (and kept within bounds; E5-11).
+        // ten minutes, so each is indexed (and kept within bounds).
         let roll: Vec<(Sid, Target, u32)> = st
             .sessions
             .iter()

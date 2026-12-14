@@ -30,7 +30,7 @@ const MAX_POOL_INPUT: i64 = 4096;
 pub(crate) const NET: &str = " (network audio)";
 
 /// A device subscription's status (§3.7 of the device's spec): its state and the words for
-/// it. Another sample rate has its own (bug run N6-3).
+/// it. Another sample rate has its own (a bug run).
 pub(crate) fn net_status(status: &Value) -> (&'static str, &'static str) {
     let n = match status {
         Value::Number(n) => n.as_u64().unwrap_or(0),
@@ -129,7 +129,7 @@ fn from_parts(audio: Value, net: &Value) -> Value {
     let read_only = !read_only_on.is_empty();
     // Each device once, though every machine running a device reads the whole network; the
     // reading that names it "this" (its own) wins, so an IDN device stays out of the rows
-    // whoever read it (bug run I4-6).
+    // whoever read it (a bug run).
     let mut by_name: BTreeMap<String, Value> = BTreeMap::new();
     let mut read_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut ours: BTreeSet<String> = BTreeSet::new();
@@ -178,7 +178,7 @@ fn from_parts(audio: Value, net: &Value) -> Value {
         tx_names.insert(s(d, "name").into(), labels.clone());
         if !labels.is_empty() {
             // `device` asks by the mDNS instance; a subscription names the device by its
-            // name (bug run K5-7).
+            // name (a bug run).
             let name = format!("{}{NET}", s(d, "name"));
             txs.push(json!({
                 "id": name, "name": name, "kind": "network", "channels": labels.len(),
@@ -189,7 +189,7 @@ fn from_parts(audio: Value, net: &Value) -> Value {
     }
     // Subscriptions to a channel no read list has (a device not read, or a name its list
     // doesn't have: renamed, or by its other name): a read-only column of their own, by
-    // those names (bug runs K5-1, K5-2).
+    // those names (bug runs).
     let mut unmatched: Vec<Value> = Vec::new();
     let mut unmatched_col = |dev: &str, ch: &str| -> (String, usize) {
         let read = tx_names.contains_key(dev);
@@ -229,7 +229,7 @@ fn from_parts(audio: Value, net: &Value) -> Value {
             continue;
         };
         // A pool input is drawn as its device's only while the device's own list still has
-        // it subscribed there (bug run L2-4).
+        // it subscribed there (a bug run).
         let ins: Vec<Value> = arr(&p["ins"])
             .iter()
             .filter(|i| {
@@ -278,7 +278,7 @@ fn from_parts(audio: Value, net: &Value) -> Value {
         });
     }
     // An IDN receiver's route from a pool input: drawn in the device's own column (where
-    // that column can't take it, left in the source's, where it can be cleared; L2-8).
+    // that column can't take it, left in the source's, where it can be cleared).
     for rx in &mut rxs {
         let Some(routes) = rx["routes"].as_array_mut() else {
             continue;

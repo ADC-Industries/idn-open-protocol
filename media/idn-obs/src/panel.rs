@@ -90,7 +90,7 @@ fn save(settings: &Value) {
     if let Some(dir) = f.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    // (The site's passphrase is in it: readable by this user only; bug review 3.)
+    // (The site's passphrase is in it: readable by this user only; a bug review.)
     if let Err(e) = idn_common::fsutil::write_private(
         &f,
         &serde_json::to_vec_pretty(settings).unwrap_or_default(),

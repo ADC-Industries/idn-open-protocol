@@ -829,7 +829,7 @@ fn an_offset_still_moving_is_left_while_passing_through() {
 
 /// The second a lane's level changed in by half a millisecond or more is marked: its
 /// mean offset is of both levels, and a lane passing through is not judged by it (lab
-/// round lab round 2026-12: the half the change didn't explain was a fix against the clocks, and
+/// lab round 2026-12: the half the change didn't explain was a fix against the clocks, and
 /// the rest a second later another). The next second is judged, the change explaining
 /// its offset whole.
 #[test]
@@ -1023,4 +1023,79 @@ fn first_settling(aged: bool) {
     // (The start guess held the block's age too: the same cut either way.)
     assert!((41.0..53.0).contains(&st.dropped_ms), "cut {} ms", st.dropped_ms);
     assert!(st.late_ms.abs() < 3.0, "{} ms late", st.late_ms);
+}
+
+/// The hiccup rule on a lane: with `rise_after` 2 one late second doesn't raise the
+/// target (the buffer there is takes it), a second late second in the window does.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "real time: cargo test --release")]
+fn the_target_rises_at_the_second_late_second() {
+    let (after_one, after_two, underruns) = late_seconds(2);
+    assert_eq!(underruns, 0, "the 40 ms there are take a block 30 ms late");
+    assert!(after_one < 41.5, "one late second raised it to {after_one} ms");
+    assert!(after_two > 42.5, "two late seconds left it at {after_two} ms");
+}
+
+/// A lane by time on 10 ms blocks with a 40 ms floor, one block 30 ms late at 2.2 s and
+/// another at 3.4 s: the target a second after each.
+fn late_seconds(rise_after: u32) -> (f64, f64, u64) {
+    let _turn = REAL_TIME.lock_ok();
+    let map = Mapping {
+        mono_ns: 0,
+        site_ns: 0,
+        rate: 1.0,
+    };
+    let (shared, mut inner, mut cfg, stats) = rig(40);
+    cfg.adaptive = true;
+    cfg.min_ms = 40;
+    cfg.rise_after = rise_after;
+    inner.auto_ms = 40.0;
+    let start = Instant::now();
+    let m0 = crate::ptp::mono_ns();
+    let block_ns = 480u64 * 1_000_000_000 / 48_000;
+    let pull_ns = 128u64 * 1_000_000_000 / 48_000;
+    let (mut pushed, mut pulled) = (0u64, 0u64);
+    let mut out = [0f32; 256];
+    let (mut after_one, mut after_two) = (None, None);
+    while start.elapsed() < Duration::from_millis(4500) {
+        let now = Instant::now();
+        if now >= start + Duration::from_nanos(pulled * pull_ns) {
+            shared.block.store(128, Ordering::Relaxed);
+            shared.fill(&mut out);
+            pulled += 1;
+        }
+        // (Blocks 220 and 340: the ones due at 2.2 s and at 3.4 s.)
+        let late = if pushed == 220 || pushed == 340 {
+            Duration::from_millis(30)
+        } else {
+            Duration::ZERO
+        };
+        if now >= start + Duration::from_nanos(pushed * block_ns) + late {
+            let ch = vec![0.25f32; 480];
+            push_inner(
+                &shared,
+                &mut inner,
+                &PushCfg::of(&cfg),
+                &stats,
+                48000,
+                &[ch.clone(), ch],
+                None,
+                Some(((m0 + (pushed * block_ns) as i64) as Ns, map)),
+            );
+            pushed += 1;
+        }
+        let at = start.elapsed();
+        if after_one.is_none() && at >= Duration::from_millis(3200) {
+            after_one = Some(inner.auto_ms);
+        }
+        if after_two.is_none() && at >= Duration::from_millis(4400) {
+            after_two = Some(inner.auto_ms);
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    (
+        after_one.expect("looked at"),
+        after_two.expect("looked at"),
+        shared.underruns.load(Ordering::Relaxed),
+    )
 }

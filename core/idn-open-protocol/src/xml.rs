@@ -15,7 +15,7 @@ pub struct Element {
 const MAX_DEPTH: usize = 64;
 const MAX_NODES: usize = 100_000;
 /// Attributes on one element, at most (they also count as nodes): a 4 MB message of
-/// tiny attributes used to cost ~100 MB (R1-55).
+/// tiny attributes used to cost ~100 MB.
 const MAX_ATTRS: usize = 256;
 
 impl Element {
@@ -235,7 +235,7 @@ impl P<'_> {
                 return Some(e);
             }
             // One comment or processing instruction, then on with the content (which may
-            // be CDATA next: R1-54).
+            // be CDATA next).
             if self.starts("<!--") {
                 self.i += find(&self.s[self.i..], b"-->")? + 3;
                 continue;

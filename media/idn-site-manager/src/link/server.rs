@@ -199,6 +199,12 @@ pub struct Config {
     pub ddns: Option<crate::link::ddns::Settings>,
     /// A Cloudflare Tunnel it runs (idn-site-manager.md §SM.17); `None`: off.
     pub tunnel: Option<crate::link::tunnel::Settings>,
+    /// Where `cloudflared` is, for a tunnel set through the API or saved (those settings
+    /// have no program of their own): a host that installed it says where, without an
+    /// environment variable. `None`: the program of [`tunnel`](Self::tunnel) when that
+    /// has one, else `IDN_CLOUDFLARED`, else looked for (the `PATH`; on Windows also
+    /// `cloudflared\cloudflared.exe` under `%ProgramFiles(x86)%` and `%ProgramFiles%`).
+    pub cloudflared: Option<std::path::PathBuf>,
     /// How long a message sent down that nothing on the machine took (its local MQTT
     /// endpoint off, starting or failed: `ST_UNKNOWN`) is kept before it goes again; it
     /// goes again at the machine's next link too (`IDN_DOWNLINK_RETRY_S`, default 30 s).
@@ -337,6 +343,7 @@ impl Default for Config {
             link: LinkTimings::default(),
             ddns: None,
             tunnel: None,
+            cloudflared: None,
             http: None,
             discovery: None,
             downlink_retry: DOWNLINK_RETRY,
@@ -960,6 +967,7 @@ pub(crate) mod compat;
 pub(crate) use compat::compat_json;
 pub(crate) use updates::release_part_path;
 mod dead_letters;
+mod library;
 mod downlink;
 mod enrol;
 mod files;

@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 
 mod args;
 mod methods;
+pub mod views;
 pub use args::{
     AfvPatch, BusName, BusRef, IemSendPatch, InsertOp, NumText, Rate, RouteChange, ScopeChannels,
     SendBus, SendBusName, SnapshotScope, Strip, Transport, X32Patch,
@@ -77,7 +78,7 @@ pub enum Command {
         #[serde(skip_serializing_if = "Option::is_none")]
         on: Option<bool>,
     },
-    /// Changes a group bus by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe).
+    /// Changes a group bus by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness).
     Group {
         /// The group bus, from 1.
         group: usize,
@@ -85,7 +86,7 @@ pub enum Command {
         #[serde(flatten)]
         patch: Map<String, Value>,
     },
-    /// Changes a matrix mix by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe).
+    /// Changes a matrix mix by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness).
     Matrix {
         /// The matrix mix, from 1.
         matrix: usize,
@@ -93,7 +94,7 @@ pub enum Command {
         #[serde(flatten)]
         patch: Map<String, Value>,
     },
-    /// Changes an FX return bus by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe).
+    /// Changes an FX return bus by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness).
     Fx {
         /// The FX bus, from 1.
         fx: usize,
@@ -317,7 +318,7 @@ pub enum Command {
         #[serde(flatten)]
         patch: Map<String, Value>,
     },
-    /// Changes the main bus, an aux bus, the stream bus or the headphones by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe).
+    /// Changes the main bus, an aux bus, the stream bus or the headphones by a merge patch (keys: name, color, eq_on, eq, comp, limiter, mute, fader (dB), pre, stereo, inserts, to_main, sources, source_names, listen, mono, dim, effect, geq, safe, aux_sends, loudness).
     Bus {
         /// The bus: "main", an aux bus from 1, "stream" or "headphones".
         bus: BusRef,

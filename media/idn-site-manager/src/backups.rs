@@ -62,6 +62,45 @@ pub(crate) fn make(dir: &Path, skip: &[&str], passphrase: &str) -> io::Result<Ve
     idn_open_protocol::backup::make_with(dir, "site-manager", &skip, &extra, passphrase)
 }
 
+/// Why a restore is refused into a site machines have joined.
+pub(crate) const MACHINES_JOINED: &str = "machines have joined this site: restore only into a Site Manager that only its own machine has joined";
+
+/// Whether machines have joined the site (§SM.8: a restore is for a Site Manager with
+/// none yet). The machine this Site Manager runs on doesn't count: it is given a
+/// certificate from the restored keys at the start.
+pub(crate) fn machines_joined(a: &idn_authority::Authority) -> bool {
+    let host = idn_open_protocol::backup::site_host()
+        .map(|(spki, _)| idn_open_protocol::trust::pki::fingerprint(&spki));
+    a.devices()
+        .iter()
+        .any(|d| Some(&d.fingerprint) != host.as_ref())
+}
+
+/// A site's backup `data` staged in the Site Manager's folder `dir` to take its place at
+/// the next start (§SM.8), with the site's machine list as it is now where the Site
+/// Manager keeps it, and what the person restoring keeps of the backup's keys and tokens.
+pub(crate) fn stage(
+    dir: &Path,
+    data: &[u8],
+    passphrase: &str,
+    keep_api_keys: bool,
+    keep_login_tokens: bool,
+) -> io::Result<idn_open_protocol::backup::Manifest> {
+    let (m, files) = idn_open_protocol::backup::open(data, passphrase)?;
+    if m.kind != "site-manager" {
+        return Err(io::Error::other(format!(
+            "a backup of {:?}, not of a Site Manager",
+            m.kind
+        )));
+    }
+    idn_open_protocol::backup::stage_with(&files, dir, &crate::site_lists::devices_now(dir))?;
+    idn_open_protocol::backup::stage_note(
+        dir,
+        &crate::tokens::restore_note(keep_api_keys, keep_login_tokens),
+    )?;
+    Ok(m)
+}
+
 /// A stopped Site Manager's backup of `dir` (the command line's `backup`): as [`make`],
 /// its closed `site.redb` copied table by table so the audit is left out (§SM.3.3).
 pub(crate) fn make_stopped(dir: &Path, skip: &[&str], passphrase: &str) -> io::Result<Vec<u8>> {

@@ -676,7 +676,7 @@ pub(super) fn push_loop(core: Arc<Core>) {
         let r = w.read();
         // (Anything from the desk, its pings included, is a sign of life: none for 40 s
         // (it pings every 15) and the channel is taken as gone, connected again; a desk
-        // that lost power left this side waiting for good; bug run B.)
+        // that lost power left this side waiting for good; a bug run.)
         if r.is_ok() {
             heard = Instant::now();
         } else if heard.elapsed() > Duration::from_secs(40) {

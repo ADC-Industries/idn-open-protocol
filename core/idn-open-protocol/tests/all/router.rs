@@ -362,7 +362,7 @@ fn old_source_strays(machine: bool) -> (usize, usize) {
         })
     };
     // A busy machine: the race needs the old reader to be a moment behind. Four busy
-    // threads, not one per core: the timing tests beside it suffered (bug run I5-7); it
+    // threads, not one per core: the timing tests beside it suffered (a bug run); it
     // runs in the real-time group, one at a time with the lanes' tests.
     let busy: Vec<_> = (0..std::thread::available_parallelism().map_or(4, |n| n.get().min(4)))
         .map(|_| {

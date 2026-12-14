@@ -89,7 +89,7 @@ pub(super) fn recording_path(
         return Err("file: a .mp4 or .mkv path".into());
     }
     // (Without a home: the switcher's own files' folder, never its folder itself, which
-    // holds its credentials; bug run R.)
+    // holds its credentials; a bug run.)
     let base = recordings_dir().unwrap_or_else(|| files_dir_in(&state_dir()));
     if !p.is_absolute() {
         // Its folder below the recordings folder made, for plain names only.

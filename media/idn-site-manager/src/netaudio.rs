@@ -6,7 +6,7 @@ use super::*;
 use idn_authority::NodeReport;
 use idn_open_protocol::xml::Element;
 
-/// Read only on any machine is read only for the site (K.5; bug run J4-4).
+/// Read only on any machine is read only for the site (K.5; a bug run).
 pub(super) fn read_only(reports: &[NodeReport]) -> bool {
     !read_only_on(reports).is_empty()
 }
@@ -25,8 +25,8 @@ pub(super) fn named(d: &Element, device: &str) -> bool {
     d.attr("name") == Some(device) || d.attr("instance") == Some(device)
 }
 
-/// Whether `device` is a machine's own IDN device, whichever machine lists it (bug run
-/// K5-3: only the acting Node checked).
+/// Whether `device` is a machine's own IDN device, whichever machine lists it (a bug run:
+/// only the acting Node checked).
 pub(super) fn own_device(reports: &[NodeReport], device: &str) -> bool {
     reports.iter().any(|r| {
         r.report.child("network_devices").is_some_and(|l| {
@@ -366,7 +366,7 @@ pub(super) fn devices_json(reports: &[idn_authority::NodeReport]) -> serde_json:
             }))
         })
         .collect();
-    // The site's read only, from every machine's report (bug run N6-8: the page saw only
+    // The site's read only, from every machine's report (a bug run: the page saw only
     // the machines with a device on, and offered changes the server refused).
     json!({ "machines": machines, "read_only": read_only_on(reports) })
 }

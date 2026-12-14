@@ -6,7 +6,7 @@ use super::*;
 impl Worker {
     pub(super) fn on_video(&mut self, f: Frame, via: &'static str, received: Instant) {
         self.stat(|s| s.video_bytes += f.payload.len() as u64);
-        // Whatever the format (also HX), and before any skip (R1-40).
+        // Whatever the format (also HX), and before any skip.
         self.last_via = via;
         let vh = match VideoHeader::parse(&f.ext) {
             Ok(h) => h,

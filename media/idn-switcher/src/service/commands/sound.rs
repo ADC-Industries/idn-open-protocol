@@ -58,7 +58,7 @@ impl Service {
             },
         };
         // A value not given stays as it is (cue actions send only the
-        // source: the stream's trim and lip-sync delay were reset; F7-5).
+        // source: the stream's trim and lip-sync delay were reset).
         let (gain_now, delay_now) = sw.audio_trim();
         done(
             sw.audio(

@@ -6,7 +6,10 @@
 //! `adaptive` makes the lanes adapt (R.30: their jitter measured, the mixer's sync group
 //! published to with every push); LANES sources of CHANNELS each (default 1).
 //!
-//!   cargo run --release --example bench_lanes [-- CHANNELS [SECONDS [fixed|adaptive [LANES]]]]
+//! BLOCK: the samples in each block pushed and taken (default 96, 2 ms; a sender's
+//! block is its device's period).
+//!
+//!   cargo run --release --example bench_lanes [-- CHANNELS [SECONDS [fixed|adaptive [LANES [BLOCK]]]]]
 
 use idn_open_protocol::audio::{LaneConfig, Mixer};
 use std::time::{Duration, Instant};
@@ -17,7 +20,8 @@ fn main() {
     let secs: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(20);
     let adaptive = args.next().is_some_and(|m| m == "adaptive");
     let lanes: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
-    let (rate, block, inputs) = (48_000usize, 96usize, 64usize);
+    let block: usize = args.next().and_then(|s| s.parse().ok()).unwrap_or(96).max(1);
+    let (rate, inputs) = (48_000usize, 64usize);
     let mixer = Mixer::new(rate as u32, inputs as u16, "bench");
     let all: Vec<_> = (0..lanes)
         .map(|_| {

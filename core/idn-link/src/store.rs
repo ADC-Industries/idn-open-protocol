@@ -68,7 +68,8 @@ pub fn decode(b: &[u8]) -> Option<Item> {
 /// Bounded by size only, never by age: the machine's clock may jump (a batch computer's
 /// often does), and a jump must never delete what is waiting (idn-link.md §L.6.3).
 pub struct Outbox {
-    db: Store,
+    /// `None` once closed ([`Outbox::close`]).
+    db: std::sync::RwLock<Option<Store>>,
     /// Bytes allowed in the queue; beyond them the oldest values go, then the oldest of
     /// the rest (idn-link.md §L.6.3).
     pub max_bytes: u64,
@@ -99,6 +100,24 @@ pub const OUTBOX_MAX_BYTES: u64 = 1 << 30;
 const TRIM_SLACK: u64 = 32;
 
 impl Outbox {
+    /// The database, while open.
+    fn db(&self) -> io::Result<Store> {
+        self.db
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "the link is stopped"))
+    }
+
+    /// Lets go of the database (the client stopped): what is in it stays for the next
+    /// start; every call from now on is refused.
+    pub fn close(&self) {
+        *self
+            .db
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     /// Opens (or makes) the outbox at `path`, its folder too.
     pub fn open(path: &Path) -> io::Result<Outbox> {
         if let Some(d) = path.parent() {
@@ -112,7 +131,7 @@ impl Outbox {
             w.create_table(CLAIM_ORDER)
         })?;
         Ok(Outbox {
-            db,
+            db: std::sync::RwLock::new(Some(db)),
             max_bytes: OUTBOX_MAX_BYTES,
             waiting: std::sync::Mutex::new(Vec::new()),
             committing: std::sync::Mutex::new(()),
@@ -159,7 +178,7 @@ impl Outbox {
     /// Stores encoded items in one transaction: their sequence numbers, and the bytes
     /// queued after.
     fn push_all<'a>(&self, items: impl Iterator<Item = &'a [u8]>) -> io::Result<(Vec<u64>, u64)> {
-        self.db.write(|w| {
+        self.db()?.write(|w| {
             let mut seqs = Vec::new();
             // Never reused, even once the queue has emptied: the sender keeps its place by
             // sequence.
@@ -181,7 +200,7 @@ impl Outbox {
     /// The items of operation `op` waiting, in order (the others aren't decoded).
     pub fn items_of(&self, op: u8) -> io::Result<Vec<Item>> {
         let mut out = Vec::new();
-        self.db.read(|r| {
+        self.db()?.read(|r| {
             r.scan(OUTBOX, .., false, |_, v| {
                 if v.first() == Some(&op)
                     && let Some(it) = decode(&v)
@@ -203,7 +222,7 @@ impl Outbox {
     /// The oldest `n` items after `after` (sequence numbers), in order. (Read as one page
     /// of `n`: a scan's pages are of 512 whole items.)
     pub fn peek(&self, after: u64, n: usize) -> io::Result<Vec<(u64, Item)>> {
-        let rows = self.db.read(|r| r.range(OUTBOX, after + 1.., n))?;
+        let rows = self.db()?.read(|r| r.range(OUTBOX, after + 1.., n))?;
         Ok(rows
             .into_iter()
             .filter_map(|(k, v)| Some((k, decode(&v)?)))
@@ -220,7 +239,7 @@ impl Outbox {
         n: usize,
         max_bytes: usize,
     ) -> io::Result<Vec<(u64, Item)>> {
-        self.db.read(|r| {
+        self.db()?.read(|r| {
             let mut out = Vec::new();
             let (mut next, mut bytes) = (after, 0usize);
             while out.len() < n {
@@ -254,7 +273,7 @@ impl Outbox {
         if self.fail_removes.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(io::Error::other("the store can't write (a test)"));
         }
-        self.db.write(|w| {
+        self.db()?.write(|w| {
             let mut gone = 0;
             for seq in seqs {
                 gone += w.remove(OUTBOX, seq)?.map_or(0, |v| v.len() as u64);
@@ -266,7 +285,7 @@ impl Outbox {
 
     /// Items waiting.
     pub fn len(&self) -> io::Result<u64> {
-        self.db.read(|r| r.len(OUTBOX))
+        self.db()?.read(|r| r.len(OUTBOX))
     }
 
     /// No items waiting.
@@ -276,7 +295,7 @@ impl Outbox {
 
     /// Claims a command by its id before it runs (on disk once this returns).
     pub fn claim(&self, id: &[u8; 16]) -> io::Result<Claim> {
-        self.db.write(|w| {
+        self.db()?.write(|w| {
             let before = w.get(CLAIMS, id.as_slice())?;
             Ok(match before {
                 Some(b) if b.len() >= 2 && b[0] == 1 => Claim::Answered(b[1], b[2..].to_vec()),
@@ -302,7 +321,7 @@ impl Outbox {
     /// command sent again is new. An answered claim stays. Its place in the claims' order
     /// stays too: claimed again, it may go a little before the newest 10 000.
     pub fn unclaim(&self, id: &[u8; 16]) -> io::Result<()> {
-        self.db.write(|w| {
+        self.db()?.write(|w| {
             if w.get(CLAIMS, id.as_slice())?.is_some_and(|b| b.first() == Some(&0)) {
                 w.remove(CLAIMS, id.as_slice())?;
             }
@@ -312,7 +331,7 @@ impl Outbox {
 
     /// Keeps a command's answer, for the same command sent again.
     pub fn answered(&self, id: &[u8; 16], status: u8, payload: &[u8]) -> io::Result<()> {
-        self.db.write(|w| {
+        self.db()?.write(|w| {
             if w.get(CLAIMS, id.as_slice())?.is_some() {
                 let mut v = vec![1, status];
                 if payload.len() <= ANSWER_KEPT {
@@ -328,8 +347,8 @@ impl Outbox {
 
     /// The queue's size in bytes.
     pub fn bytes(&self) -> u64 {
-        self.db
-            .read(|r| r.get(COUNTS, "bytes"))
+        self.db()
+            .and_then(|db| db.read(|r| r.get(COUNTS, "bytes")))
             .ok()
             .flatten()
             .unwrap_or(0)
@@ -337,8 +356,8 @@ impl Outbox {
 
     /// Items dropped over the limits so far.
     pub fn dropped(&self) -> u64 {
-        self.db
-            .read(|r| r.get(COUNTS, "dropped"))
+        self.db()
+            .and_then(|db| db.read(|r| r.get(COUNTS, "dropped")))
             .ok()
             .flatten()
             .unwrap_or(0)
@@ -349,7 +368,7 @@ impl Outbox {
     fn trim(&self) -> io::Result<()> {
         let mut files = Vec::new();
         let target = self.max_bytes - self.max_bytes / TRIM_SLACK;
-        self.db.write(|w| {
+        self.db()?.write(|w| {
             let mut dropped = 0u64;
             let mut total: u64 = 0;
             let mut entries = Vec::new();

@@ -182,7 +182,7 @@ impl Users {
 
     /// Adds a user or changes one: a new password (8 characters or more; needed for a
     /// new user), a role, or both. No role: the user's own kept (a password reset doesn't
-    /// demote; bug run O), a new user a viewer.
+    /// demote; a bug run), a new user a viewer.
     pub fn set(&self, name: &str, password: Option<&str>, role: Option<Role>) -> io::Result<()> {
         let name = name.trim();
         let _one = self.lock.lock_ok();
@@ -284,7 +284,7 @@ fn set_refused(
         ));
     }
     // `key:` names the API keys' subjects (§N.42): a user so named would share a
-    // key's revocation and audit (bug run Q).
+    // key's revocation and audit (a bug run).
     if name.starts_with("key:") {
         return Err(err(
             io::ErrorKind::InvalidInput,
@@ -523,7 +523,7 @@ pub(crate) fn set_site_password(
 
 /// Whether a site password is stored in `dir` and it isn't `password`: setting `password`
 /// replaces another one. For the start's line when `IDN_SITE_PASSWORD` does so (lab
-/// round lab round 2026-12: a password reset with `admin-password` was gone at the next start, and
+/// lab round 2026-12: a password reset with `admin-password` was gone at the next start, and
 /// nothing said why).
 pub fn replaces_another(dir: &Path, password: &str) -> bool {
     crate::site_password_hash(dir).is_some_and(|h| !web::verify_password(&h, password))
@@ -677,7 +677,7 @@ mod tests {
         u.set("viv", None, Some(Role::Admin)).unwrap();
         assert_eq!(u.role("viv"), Some(Role::Admin));
         assert!(u.verify("viv", "password2", None).is_some());
-        // A password reset with no role keeps the role (bug run O); a new user: a viewer.
+        // A password reset with no role keeps the role (a bug run); a new user: a viewer.
         u.set("viv", Some("password4"), None).unwrap();
         assert_eq!(u.role("viv"), Some(Role::Admin));
         u.set("ned", Some("password5"), None).unwrap();

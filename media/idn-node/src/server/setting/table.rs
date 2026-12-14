@@ -19,7 +19,7 @@ pub(crate) enum Gate {
     /// Anyone who may change settings.
     Anyone,
     /// An administrator: a program's request only from root or an elevated
-    /// administrator; refused to a panel session a program opened (F6-1).
+    /// administrator; refused to a panel session a program opened.
     Admin,
     /// As [`Gate::Admin`], on a program's request only while programs need approval (a
     /// panel session a program opened is one made while they do).
@@ -606,7 +606,7 @@ pub(crate) static ROWS: &[Row] = &[
         request: ByAttr::One(|c, v| c.audio_rate = Some(idn_open_protocol::node::rate::parse(v))),
         site: ByAttr::One(|c, v| c.audio_rate = Some(idn_open_protocol::node::rate::parse(v))),
         // The panel's: a number or its text, "" or null for the site's; anything else
-        // refused (bug run J1-6: it cleared the machine's own).
+        // refused (a bug run: it cleared the machine's own).
         panel: ByJson::One(|c, r| {
             c.audio_rate = match r {
                 Value::Null => Some(None),
@@ -926,7 +926,7 @@ pub(crate) static ROWS: &[Row] = &[
         ..NONE
     },
     // Running a Site Manager is this machine's own choice: never from a site. Its
-    // password is the site administrator's (bug review 3).
+    // password is the site administrator's (a bug review).
     Row {
         attr: "sitemanager.",
         cli: &[
@@ -1081,7 +1081,7 @@ pub(crate) fn change_from_message(m: &Element) -> Change {
 }
 
 /// The panel's settings body (`POST settings`) as a change. `limited`: a session from a
-/// token a program asked for while programs need approval (F6-1): who may use the Node,
+/// token a program asked for while programs need approval: who may use the Node,
 /// its LAN password, site and passphrase are refused. A key that is present changes the
 /// setting; "" clears an optional one.
 pub(crate) fn change_from_panel(v: &Value, limited: bool) -> Result<Change, String> {

@@ -149,7 +149,7 @@ impl Cards {
                             device: c.device.clone(),
                             channels: c.channels,
                             sample_rate: crate::desk::rate_hz(),
-                            // The card's period the desk's block (bug run 5: 128 frames
+                            // The card's period the desk's block (a bug run: 128 frames
                             // whatever the block), each handed on as it comes.
                             block_ms: 0,
                             device_buffer: Some(block as u32),

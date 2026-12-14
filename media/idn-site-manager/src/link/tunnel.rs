@@ -42,7 +42,9 @@ impl Mode {
 #[derive(Clone)]
 pub struct Settings {
     pub mode: Mode,
-    /// `IDN_CLOUDFLARED`; `None`: looked for on the `PATH`.
+    /// `IDN_CLOUDFLARED`; `None`: looked for on the `PATH` (on Windows also
+    /// `cloudflared\cloudflared.exe` under `%ProgramFiles(x86)%` and `%ProgramFiles%`),
+    /// every minute until it is there.
     pub program: Option<PathBuf>,
     /// Where a quick tunnel sends its requests: the Site Manager's HTTP port on loopback.
     pub target: String,
@@ -317,7 +319,10 @@ pub(crate) async fn run(
             break p;
         }
         let why = match &s.program {
-            Some(p) => format!("cloudflared not found at {} (IDN_CLOUDFLARED)", p.display()),
+            Some(p) => format!(
+                "cloudflared not found at {} (IDN_CLOUDFLARED, or where its host said)",
+                p.display()
+            ),
             None => "cloudflared not found: install it, or set IDN_CLOUDFLARED to it".to_owned(),
         };
         if !said_missing {

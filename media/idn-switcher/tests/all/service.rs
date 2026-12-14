@@ -924,7 +924,7 @@ fn what_the_panel_did(svc: &std::sync::Arc<Service>) {
     );
 }
 
-/// Cue edits undone as cue edits (bug run O): the places follow both ways; a cue's
+/// Cue edits undone as cue edits (a bug run): the places follow both ways; a cue's
 /// errors follow it; the current cue removed at the end leaves no next.
 fn cue_edits_undone(svc: &std::sync::Arc<Service>, names: &dyn Fn() -> Vec<String>) {
     let places = || {

@@ -1677,6 +1677,33 @@ fn a_lan_joined_machine_links_under_the_name_it_joined_with() {
     site.stop();
 }
 
+/// A machine enrolled under a label (a token's name) and linked under its own name is
+/// listed by its own name in the typed device list too, as in every other machine list.
+#[test]
+fn the_device_list_names_a_machine_as_its_link_record_does() {
+    let (_dir, site) = with_link("idn-sm-link-health-name");
+    let link = site.link().unwrap();
+    let key = idn_open_protocol::trust::pki::KeyFile::generate().unwrap();
+    let (_, dev) = site
+        .authority()
+        .enrol_approved(&key.spki(), "LABEL", "app")
+        .unwrap();
+    let hello = serde_json::json!({ "name": "LABEL", "version": "test" });
+    link.record_at_link(&dev.fingerprint, &hello)
+        .expect("its record");
+    let named = || {
+        site.device_health()
+            .into_iter()
+            .find(|d| d.fingerprint == dev.fingerprint)
+            .expect("listed")
+            .name
+    };
+    // (Read once only: the link's side of the list is built at most once a second.)
+    link.follow_name(&dev.fingerprint, "OWN-NAME");
+    assert_eq!(named(), "OWN-NAME");
+    site.stop();
+}
+
 /// A machine that left the site (its certificates withdrawn, no longer in the CA's list)
 /// and is then revoked is denied at the site CA: it can't simply join again (§SM.4.5).
 #[test]
@@ -2147,4 +2174,248 @@ fn a_password_reset_while_stopped_withdraws_the_admins_tokens_at_the_start() {
     let site = start(cfg(), |_| {}).expect("and once more");
     assert_eq!(nb(&site), Some(changed), "not withdrawn a second time");
     site.stop();
+}
+
+/// Stopped with machines connected, then started again on the same folder at once: the
+/// store is closed when `stop` returns (a host turning the site off and on).
+#[test]
+fn stopped_with_machines_connected_it_starts_again_at_once() {
+    restart_with_machines(false, false, 0);
+}
+/// The same with the link component, stopped from inside a host's async
+/// runtime.
+#[test]
+fn stopped_in_a_hosts_runtime_with_machines_connected_it_starts_again_at_once() {
+    restart_with_machines(false, true, 1);
+}
+
+/// As a host runs it: the link component with QUIC, a stream service, its own
+/// membership, stopped on a runtime's blocking thread.
+#[test]
+fn stopped_as_a_host_stops_it_with_machines_connected_it_starts_again_at_once() {
+    restart_with_machines(false, true, 3);
+}
+
+/// Four machines joined and online, a few changes, stopped (`mode` 0: from a plain
+/// thread; 1: inside a multi-thread runtime; 2: a current-thread one; 3: as 1 on a
+/// blocking thread, with QUIC, a stream service and the host's own membership) and
+/// started again on the same folder.
+
+fn restart_with_machines(voice: bool, link: bool, mode: u8) {
+    use crate::typed::SiteCommand;
+    use idn_open_protocol::trust::{DeviceRole, Enrollment, EnrollmentConfig};
+    let dir = idn_common::testing::TempDir::new("idn-sm-host-restart");
+    // The link's HTTP on one fixed port: the second start must get the same one back.
+    let http_port = idn_common::testing::test_port();
+    let cfg = || Config {
+        dir: dir.to_path_buf(),
+        passphrase: None,
+        discovery_port: idn_common::testing::test_port(),
+        api_port: Some(idn_common::testing::test_port()),
+        announce: false,
+        open_new_site: Some(Duration::from_secs(60)),
+        password: Some("a-long-site-password".into()),
+        restored: false,
+        host: None,
+        voice,
+        link: link.then(|| LinkComponent {
+            http: format!("127.0.0.1:{http_port}").parse().unwrap(),
+            api_key: "test-key-0123456789abcdef0123456789".into(),
+            server: crate::link::server::Config {
+                quic: (mode == 3).then(|| "127.0.0.1:0".parse().unwrap()),
+                mqtt: None,
+                ..Default::default()
+            },
+        }),
+    };
+    let site = start(cfg(), |_| {}).expect("it starts");
+    let own_dir = idn_common::testing::TempDir::new("idn-sm-host-restart-own");
+    let own = (mode == 3).then(|| {
+        site.link()
+            .unwrap()
+            .serve_streams("host.test", idn_link::stream::Class::Normal, |_| {})
+            .unwrap();
+        site.join_own_site(&own_dir, "Server", DeviceRole::App)
+            .expect("its own membership")
+    });
+    let mut devs = Vec::new();
+    let mut at = site.events(0).next;
+    for n in 0..4 {
+        let ddir = idn_common::testing::TempDir::new("idn-sm-host-restart-dev");
+        let dev = Enrollment::start(EnrollmentConfig {
+            discovery_server: format!("127.0.0.1:{}", site.discovery_port()),
+            state_dir: ddir.to_path_buf(),
+            name: format!("PC {n}"),
+            role: if n == 3 { DeviceRole::Output } else { DeviceRole::App },
+            passphrase: None,
+        })
+        .unwrap();
+        let mut wait_for = |what: &str, pick: &dyn Fn(&SiteEvent) -> Option<String>| {
+            let end = std::time::Instant::now() + Duration::from_secs(15);
+            while std::time::Instant::now() < end {
+                let got = site.events_wait(at, Duration::from_millis(500));
+                at = got.next;
+                if let Some(x) = got.events.iter().find_map(|e| pick(&e.event)) {
+                    return x;
+                }
+            }
+            panic!("no {what} event");
+        };
+        let id = wait_for("join_requested", &|e| match e {
+            SiteEvent::JoinRequested { id, .. } => Some(id.to_string()),
+            _ => None,
+        });
+        site.run(
+            "admin",
+            &SiteCommand::Approve {
+                id: id.parse().unwrap(),
+                // One named as it is approved (it has no Node to name: the naming's
+                // tries must not keep the site open past the stop).
+                name: (n == 3).then(|| "Renamed".to_owned()),
+            },
+        )
+        .expect("approved");
+        wait_for("device_online", &|e| {
+            matches!(e, SiteEvent::DeviceOnline { .. }).then(String::new)
+        });
+        devs.push((ddir, dev));
+    }
+    // A few changes as a host makes them: join codes, a pairing relay marked and not.
+    let fp = site.authority().devices()[0].fingerprint.clone();
+    for on in [true, false, true] {
+        site.run("admin", &SiteCommand::JoinCode { cancel: None })
+            .expect("a join code");
+        site.run(
+            "admin",
+            &SiteCommand::Relay {
+                fingerprint: fp.clone(),
+                on,
+            },
+        )
+        .expect("marked");
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let t = std::time::Instant::now();
+    let again = match mode {
+        0 => {
+            site.stop();
+            start(cfg(), |_| {})
+        }
+        m => {
+            let rt = if m != 2 {
+                tokio::runtime::Builder::new_multi_thread().enable_all().build()
+            } else {
+                tokio::runtime::Builder::new_current_thread().enable_all().build()
+            }
+            .unwrap();
+            if m == 3 {
+                // Its calls on the runtime's blocking threads, as a host's handlers make
+                // them, the last a moment before the stop.
+                let site = Arc::new(site);
+                let (s2, fp2) = (site.clone(), fp.clone());
+                rt.block_on(async {
+                    tokio::task::spawn_blocking(move || {
+                        for on in [false, true] {
+                            s2.run(
+                                "admin",
+                                &SiteCommand::Relay {
+                                    fingerprint: fp2.clone(),
+                                    on,
+                                },
+                            )
+                            .expect("marked");
+                        }
+                        s2.device_health();
+                        s2.voice_info();
+                    })
+                    .await
+                    .unwrap()
+                });
+                std::thread::sleep(Duration::from_secs(1));
+                let site = Arc::try_unwrap(site).ok().expect("the only handle");
+                let t = std::time::Instant::now();
+                rt.block_on(async {
+                    tokio::task::spawn_blocking(move || site.stop()).await.unwrap()
+                });
+                assert!(
+                    t.elapsed() < Duration::from_secs(3),
+                    "the stop waited for its database: {:?}",
+                    t.elapsed()
+                );
+            } else {
+                rt.block_on(async { site.stop() });
+            }
+            let r = start(cfg(), |_| {});
+            drop(own);
+            r
+        }
+    };
+    let stopped = t.elapsed();
+    assert!(
+        stopped < Duration::from_secs(5),
+        "the stop waited for its database: {stopped:?}"
+    );
+    assert!(
+        again.is_ok(),
+        "started again at once (the stop took {stopped:?}): {:?}",
+        again.err()
+    );
+    let again = again.unwrap();
+    // With its link component, on the same port: a start that goes on without the link
+    // says so only here.
+    if link {
+        assert_eq!(again.link_error(), None, "the link started again");
+        assert_eq!(again.link_http().map(|a| a.port()), Some(http_port));
+        assert!(again.link().is_some());
+    }
+    again.stop();
+}
+
+/// A backup made through the handle of one running site, staged through the handle of
+/// another (a new one, no machines): at its next start that one runs the first's site.
+#[test]
+fn a_backup_staged_by_the_host_is_the_site_at_the_next_start() {
+    let cfg = |dir: &std::path::Path| Config {
+        dir: dir.to_path_buf(),
+        passphrase: None,
+        discovery_port: idn_common::testing::test_port(),
+        api_port: None,
+        announce: false,
+        open_new_site: None,
+        password: None,
+        restored: false,
+        host: None,
+        voice: false,
+        link: None,
+    };
+    let (da, db) = (
+        idn_common::testing::TempDir::new("idn-sm-host-stage-a"),
+        idn_common::testing::TempDir::new("idn-sm-host-stage-b"),
+    );
+    let a = start(cfg(&da), |_| {}).expect("A starts");
+    let site_a = a.authority().ca_fingerprint();
+    let backup = a.backup("a-backup-passphrase").expect("a backup of A, running");
+    a.stop();
+    let b = start(cfg(&db), |_| {}).expect("B starts");
+    assert_ne!(b.authority().ca_fingerprint(), site_a, "a site of its own");
+    assert!(
+        b.stage_restore(&backup, "another-passphrase", false, false)
+            .is_err(),
+        "the wrong passphrase"
+    );
+    let m = b
+        .stage_restore(&backup, "a-backup-passphrase", false, false)
+        .expect("staged");
+    assert_eq!(m.kind, "site-manager");
+    b.stop();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = lines.clone();
+    let b = start(cfg(&db), move |l| seen.lock_ok().push(l)).expect("B starts again");
+    assert_eq!(
+        b.authority().ca_fingerprint(),
+        site_a,
+        "B runs A's site: {:?}",
+        lines.lock_ok()
+    );
+    b.stop();
 }

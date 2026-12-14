@@ -275,8 +275,8 @@ fn connect_any(
 }
 
 /// One address connected; when `stop` may end it, a second at a time, the stop looked at
-/// between tries (a host dropping the connection held a stop up to the whole timeout; bug
-/// run B).
+/// between tries (a host dropping the connection held a stop up to the whole timeout; a bug
+/// run).
 fn connect_stoppable(
     addr: &std::net::SocketAddr,
     timeout: Duration,
@@ -304,7 +304,7 @@ fn connect_stoppable(
 
 /// Where `url` redirects to (one step), or `None` when it answers itself: e.g. which
 /// release a project's `releases/latest` is, so its files are all fetched from that one
-/// (bug round F, F2-2).
+/// (a bug round).
 pub fn redirect_of(url: &str, timeout: Duration) -> io::Result<Option<String>> {
     let (status, location, _) = exchange(
         "GET",
@@ -338,7 +338,7 @@ pub struct Expected {
 /// passed with nothing, or `stop` is set (then `Interrupted`).
 /// (A stop is told as `Other` "stopped" here, made `Interrupted` by
 /// [`download_stoppable`]: `Interrupted` from a transport means "read again" to TLS, which
-/// would go round for good; bug run B. The time with nothing counts across reads.)
+/// would go round for good; a bug run. The time with nothing counts across reads.)
 struct Patient<'a> {
     inner: TcpStream,
     stop: Option<&'a std::sync::atomic::AtomicBool>,
@@ -524,7 +524,7 @@ fn download_inner(
         let mut hash = sha2::Sha256::new();
         // A part file of this download's own (two programs fetching the same file wrote
         // over each other's, and the one whose own bytes hashed right renamed a mixed
-        // file into place), removed on every way out but the rename (F2-5).
+        // file into place), removed on every way out but the rename.
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let mut part = to.as_os_str().to_owned();
         part.push(format!(
@@ -560,7 +560,7 @@ fn download_inner(
                 Ok(n) => n,
                 // A TLS connection that ended without its closing message: the end only
                 // when the length says so (without one, a cut-off download passed as
-                // whole; bug round E, E4-11).
+                // whole; a bug round).
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && length.is_some() => break,
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                     let _ = std::fs::remove_file(&part);
@@ -612,7 +612,7 @@ fn download_inner(
 /// (TLS, host, port, path, host:port as given) of an `http(s)://` address.
 fn split_url(url: &str) -> io::Result<(bool, String, u16, String, String)> {
     // (No control characters: a redirect's `Location` with bare line feeds put headers
-    // of the far server's choosing into the next request, to an inner host; bug run 4.
+    // of the far server's choosing into the next request, to an inner host; a bug run.
     // A space, as typed in an address, is sent as `%20`.)
     if url.chars().any(char::is_control) {
         return Err(bad("the address has control characters"));
@@ -750,7 +750,7 @@ fn too_long(limit: usize) -> io::Error {
 }
 
 /// Reads to the end: whether it ended without TLS's closing notice (then only an answer
-/// whose length or chunks say it is whole is taken; F2-6).
+/// whose length or chunks say it is whole is taken).
 fn read_all(s: &mut impl Read, out: &mut Vec<u8>, limit: usize) -> io::Result<bool> {
     let mut buf = [0u8; 16384];
     loop {
@@ -874,7 +874,7 @@ mod tests {
             (201, b"abcde".to_vec())
         );
         assert!(super::parse(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort").is_err());
-        // No length, and TLS ended without its notice: not taken as whole (F2-6).
+        // No length, and TLS ended without its notice: not taken as whole.
         let open = b"HTTP/1.1 200 OK\r\n\r\nabc";
         assert_eq!(super::parse_full(open, false).unwrap().2, b"abc");
         assert!(super::parse_full(open, true).is_err());
@@ -890,7 +890,7 @@ mod tests {
     }
 
     /// A download checked against its pin: the right file kept, a changed one refused and
-    /// nothing left behind (bug round E, E4-11).
+    /// nothing left behind (a bug round).
     #[test]
     fn a_pinned_download_keeps_only_the_right_file() {
         use sha2::Digest;

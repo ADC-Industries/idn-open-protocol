@@ -808,6 +808,16 @@ user's role checked, audited as theirs; needs the API), `set_password`, `api()`,
     reaches a given machine's, `find_named(member, "MyLibrary", timeout)` one by its own
     name, and `Library::list(member, timeout)` lists them (`LibraryInfo { name, machine,
     fingerprint, items, v2 }`).
+  - A box off site, joined by the machine link alone, has no channel to the library's
+    machine. The program hosting the Site Manager serves its library over the link
+    (`site.link()…serve_library(&library)` on the link's `SiteManager`), and the box uses
+    `node.link().library(timeout)`: the same `Library` (catalog, changes, fetches,
+    uploads, a `Cache` on it), each operation one link stream, files sent behind
+    everything else on the link. `Library::link` (a play address on the library's own
+    network) is the one call that doesn't apply there. Where the library is on another
+    machine than the Site Manager's, that machine's program calls
+    `node.link().serve_library(&library)` and the Site Manager's program
+    `serve_library_on(Some("MACHINE"))`: the boxes' calls stay the same.
   - A show box with its own channel (`Channel::start` with its own handler) can use that
     channel for the library: `Library::find_named_via(channel, "MyLibrary", timeout)`,
     `find_on_via` and `list_via`. The box then has one endpoint toward the library's

@@ -188,6 +188,18 @@ impl SiteManager {
         // none; moved into its record in the write that makes it.
         let m = self.0.store.write(move |w| {
             let mut m = m;
+            // A machine of the site joining again (a second token, while its record is
+            // neither revoked nor left) keeps the tags it has: the token's are added, and
+            // win where both have a key. Tags are taken away by a tag change only
+            // (`set_tags`).
+            let there: Option<Machine> = w
+                .get(MACHINES, m.fingerprint.as_str())?
+                .and_then(|v| serde_json::from_slice(&v).ok());
+            if let Some(old) = there.filter(|o| !o.revoked && !o.left) {
+                let mut tags = old.tags;
+                tags.append(&mut m.tags);
+                m.tags = tags;
+            }
             let lan = w
                 .remove(LAN_TAGS, m.fingerprint.as_str())?
                 .and_then(|b| serde_json::from_slice::<BTreeMap<String, String>>(&b).ok());

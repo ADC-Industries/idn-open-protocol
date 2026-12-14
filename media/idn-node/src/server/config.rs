@@ -143,7 +143,7 @@ pub(super) fn installed_with_node(exe: &str) -> bool {
 }
 
 /// Two program paths the same: letter case aside on Windows (the same program started as
-/// `C:\Program Files\…` and `c:\program files\…` didn't match its rule; bug run B).
+/// `C:\Program Files\…` and `c:\program files\…` didn't match its rule; a bug run).
 pub(crate) fn same_path(a: &str, b: &str) -> bool {
     if cfg!(windows) {
         a.to_lowercase() == b.to_lowercase()

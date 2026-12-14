@@ -315,8 +315,8 @@ async fn message(State(api): State<Api>, Json(b): Json<MessageBody>) -> Response
 
 async fn values(State(api): State<Api>, Json(v): Json<Vec<Value>>) -> Response {
     // The Node's own names (`node/…`: its update; `health/…`) are the Node's: a program
-    // sending them stood in for it, and the Site Manager's pages trust them (bug round E,
-    // E6-1).
+    // sending them stood in for it, and the Site Manager's pages trust them (a bug
+    // round).
     if let Some(n) = v
         .iter()
         .find(|x| x.name.starts_with("node/") || x.name.starts_with("health/"))
@@ -848,7 +848,7 @@ async fn settings_restore(State(api): State<Api>, Json(b): Json<RestoreBody>) ->
         Err(r) => return r,
     };
     // (Off the runtime, as `settings_put`: the Node takes its part, and a reload reads
-    // files and writes the outbox, a disk sync; bug run 4.)
+    // files and writes the outbox, a disk sync; a bug run.)
     let s2 = sup.clone();
     let sites = api.node.sites();
     let r = tokio::task::spawn_blocking(move || {
@@ -887,7 +887,7 @@ async fn secret_put(
         Ok(()) => {
             // The modules take the new value at once.
             // (Off the runtime, as `settings_put`: a reload reads files and writes the
-            // outbox, a disk sync; bug run 4.)
+            // outbox, a disk sync; a bug run.)
             let s2 = sup.clone();
             let _ = tokio::task::spawn_blocking(move || s2.reload()).await;
             StatusCode::NO_CONTENT.into_response()
@@ -904,7 +904,7 @@ async fn secret_delete(State(api): State<Api>, Path(name): Path<String>) -> Resp
     match crate::link::settings::set_secret(sup.state(), &name, None) {
         Ok(()) => {
             // (Off the runtime, as `settings_put`: a reload reads files and writes the
-            // outbox, a disk sync; bug run 4.)
+            // outbox, a disk sync; a bug run.)
             let s2 = sup.clone();
             let _ = tokio::task::spawn_blocking(move || s2.reload()).await;
             StatusCode::NO_CONTENT.into_response()

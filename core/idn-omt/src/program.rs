@@ -146,7 +146,7 @@ fn recv(src: &str, name: &str, node: Option<&idn_open_protocol::node::Node>, unt
                 let stamp = anchor.stamp(p.timestamp, p.arrived).max(last_picture);
                 last_picture = stamp;
                 // A new rate taken after 3 pictures at it, not at every wobble (each new
-                // output disconnected every IDN receiver; bug round E, E1-7).
+                // output disconnected every IDN receiver; a bug round).
                 let changed = out.as_ref().is_some_and(|(_, r, _)| *r != p.rate);
                 if changed {
                     rate_seen = match rate_seen {
@@ -241,7 +241,7 @@ fn recv(src: &str, name: &str, node: Option<&idn_open_protocol::node::Node>, unt
                 let stamp = anchor.stamp(timestamp, arrived).max(last_sound);
                 last_sound = stamp;
                 // A source of sound alone: its output made with the first sound (it was
-                // made only with a picture, and sound alone never reached IDN; E1-7).
+                // made only with a picture, and sound alone never reached IDN).
                 if out.is_none() {
                     match Output::new(&publisher, OutputConfig::new(name)) {
                         Ok(o) => out = Some((o, (30, 1), false)),

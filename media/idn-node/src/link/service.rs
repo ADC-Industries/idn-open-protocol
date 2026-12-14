@@ -176,7 +176,19 @@ impl Drop for Started {
         if let Some(s) = self.api_stop.take() {
             let _ = s.send(());
         }
+        // The modules first (each ends at its next look), then the link, then its outbox
+        // let go: parts of a stopped Node may live a little longer in the process (a
+        // module's thread in its wait), and the outbox they share kept open made a Node
+        // started again in the process run without its link.
+        self.supervisor.stop();
         self.node.stop();
+        self.node.close_outbox();
+        // What holds the client and what the client holds, let go of each other: the
+        // Node's sites took the pushed settings through the client (which holds the
+        // sites), and the client hands settings to the modules (which hold the client).
+        // Left as they were, a stopped Node stayed in memory for the life of the process.
+        self.node.sites().set_pushed_settings(Arc::new(|_| {}));
+        self.node.let_go();
     }
 }
 

@@ -167,7 +167,7 @@ struct Parser<'a> {
     b: &'a [u8],
     pos: usize,
     /// Labels this message may still decode: compression lets a 9 KB packet name one
-    /// long name hundreds of times (~10⁵ allocations, R1-99).
+    /// long name hundreds of times (~10⁵ allocations).
     labels_left: usize,
 }
 

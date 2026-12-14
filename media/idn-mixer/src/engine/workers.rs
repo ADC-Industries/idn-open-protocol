@@ -716,7 +716,7 @@ pub(super) fn watch_plugins(sh: &Arc<Shared>) {
     while !sh.stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
         tick += 1;
-        // A chain stuck for 10 s: set aside, the host started again without it (E2-3).
+        // A chain stuck for 10 s: set aside, the host started again without it.
         if let Some(chain) = sh.plugins.stuck_too_long() {
             // (The host let go of with the desk let go: its last drop stops its process.)
             let old = sh.desk.lock_ok().set_plugins(None, BTreeMap::new());
@@ -834,14 +834,14 @@ fn rate_wanted(sh: &Shared) -> u32 {
 /// A rate other than the one it runs at: under the Node's supervisor (`IDN_SUPERVISED`)
 /// the desk is saved and the program ends with `AGAIN_NOW`, which the supervisor starts
 /// again at once (a second of silence); run by hand, it says so once. Not while it records
-/// (bug run J2-6: the recording's last two seconds were cut): it waits.
+/// (a bug run: the recording's last two seconds were cut): it waits.
 fn rate_moved(sh: &Shared, saved: &mut SavedDesk, said: &mut u32) {
     let want = rate_wanted(sh);
     if want == crate::desk::rate_hz() || *said == want {
         return;
     }
     // Not while it records: it starts again once the recording ends. No recording starts
-    // from the check to the exit (N2-1).
+    // from the check to the exit.
     let _no_start = super::recording::STARTING.lock_ok();
     if sh.recorder.lock_ok().is_some()
         || sh.recording_busy.load(std::sync::atomic::Ordering::SeqCst) > 0
@@ -964,7 +964,7 @@ pub(super) fn change_settings(
     f(&mut s)?;
     let s = s.normalised(n, outputs);
     let iem_meter_hz = s.iem_meter_hz;
-    // The suppressors it turns on made first, the desk let go (K6-4); the effect units of
+    // The suppressors it turns on made first, the desk let go; the effect units of
     // a new kind, the output patch and the IEM lanes too. What they replace is
     // freed below, the desk let go.
     let (nr, fx) = {
@@ -1070,7 +1070,7 @@ pub(super) fn run(sh: &Arc<Shared>, input: &Mixer) {
     // Nothing is allocated here per block (67 allocations a block, and the card's
     // resampler, on this thread).
     // Blocks in hand: 10 ms or more of them at the desk's rate (4 of 128 and 15 of 32 at 48 kHz;
-    // bug run N4-4: 480 was 5 ms at 96 kHz), whatever the block.
+    // a bug run: 480 was 5 ms at 96 kHz), whatever the block.
     let depth = ((crate::desk::rate_hz() as usize / 100) / bs).max(4);
     // (Each block with its stamp: the site time it was due, 100 ns.)
     let (to_out, from_clock) = std::sync::mpsc::sync_channel::<(Vec<Vec<f32>>, i64)>(2 * depth);

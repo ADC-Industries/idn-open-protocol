@@ -314,7 +314,7 @@ mod tests {
             Duration::from_secs(5),
             || c.state()["preamp"][0]["gain_db"] == json!(6.0)
                 && !c.state()["preamp"][24].is_null()
-                // (Channel 27's too, used below: its USB route read; bug run Q.)
+                // (Channel 27's too, used below: its USB route read; a bug run.)
                 && !c.state()["preamp"][26].is_null()
         ));
         let st = c.state();

@@ -20,7 +20,7 @@ use tungstenite::Message;
 pub const TICK: Duration = Duration::from_millis(50);
 
 /// A ping this often when nothing else was sent; no frame from the client for
-/// [`QUIET_LIMIT`] (a pong counts) ends the channel (bug run O2-M2: a tablet that slept
+/// [`QUIET_LIMIT`] (a pong counts) ends the channel (a bug run: a tablet that slept
 /// kept its connection, and a thread, for good).
 pub const PING_EVERY: Duration = Duration::from_secs(15);
 pub const QUIET_LIMIT: Duration = Duration::from_secs(45);
@@ -142,7 +142,7 @@ impl Cadence {
 }
 
 /// The reply to a message that isn't a command (no `cmd`), so a client waiting on its id
-/// isn't left waiting (bug run O2-L9).
+/// isn't left waiting (a bug run).
 pub fn not_a_command(v: &Value) -> Value {
     with_id(
         json!({"type": "reply", "ok": false, "error": "not a command: {\"id\", \"cmd\", \"body\"}"}),
@@ -152,7 +152,7 @@ pub fn not_a_command(v: &Value) -> Value {
 
 /// The last sequence number applied per control (one client's, or per client over HTTP):
 /// a change older than it is skipped. A control not changed for [`SEQ_IDLE`] is forgotten
-/// (a client started again counts from 1; bug run O2-M6). Bounded: the oldest controls
+/// (a client started again counts from 1; a bug run). Bounded: the oldest controls
 /// forgotten past 4096.
 #[derive(Debug, Default)]
 pub struct Sequencer {
@@ -192,7 +192,7 @@ impl Sequencer {
     }
 
     /// The last [`fresh`](Self::fresh) for `control` undone: a change refused (the desk
-    /// locked, a bad body) doesn't use up its number (bug run O2-L7).
+    /// locked, a bad body) doesn't use up its number (a bug run).
     pub fn revert(&mut self, control: &str) {
         let prev = self.last.get(control).map(|(_, _, p)| *p);
         match prev {
@@ -232,7 +232,7 @@ pub fn skipped(id: Value) -> Value {
     with_id(json!({"type": "reply", "ok": true, "skipped": true}), id)
 }
 
-/// A reply with the message's `id`, left out when the message had none (Alpha87 lab 544:
+/// A reply with the message's `id`, left out when the message had none (a lab round:
 /// `"id": null` before).
 fn with_id(mut reply: Value, id: Value) -> Value {
     if !id.is_null()
@@ -392,7 +392,7 @@ pub fn run_as_requests_with(
                         .unwrap_or_else(|| String::from_utf8_lossy(&resp.body).into_owned());
                     out.push(json!({"type": "error", "topic": t.name, "error": why}).to_string());
                     // The session ended (logged out, expired, the password changed): the
-                    // channel ends too (bug run O2-M3); the client opens it again after a
+                    // channel ends too (a bug run); the client opens it again after a
                     // login. A 403 is "logged in, not allowed this" (idn-site-manager.md §SM.3.7): that topic's
                     // error only, the channel kept (its client would reopen it in a loop).
                     end |= resp.status.starts_with("401");

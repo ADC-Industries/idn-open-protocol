@@ -2225,7 +2225,7 @@ dependencies = [
 
 [[package]]
 name = "idn-android"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "data-encoding",
  "idn-common",
@@ -2244,7 +2244,7 @@ dependencies = [
 
 [[package]]
 name = "idn-aoip"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-aoip-device",
  "idn-common",
@@ -2256,7 +2256,7 @@ dependencies = [
 
 [[package]]
 name = "idn-aoip-device"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
@@ -2267,7 +2267,7 @@ dependencies = [
 
 [[package]]
 name = "idn-asio"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-asio-abi",
  "idn-common",
@@ -2279,7 +2279,7 @@ dependencies = [
 
 [[package]]
 name = "idn-asio-abi"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-common",
  "libc",
@@ -2288,7 +2288,7 @@ dependencies = [
 
 [[package]]
 name = "idn-audio"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "cpal",
  "idn-asio-abi",
@@ -2304,7 +2304,7 @@ dependencies = [
 
 [[package]]
 name = "idn-audio-plugins"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "clack-extensions",
  "clack-plugin",
@@ -2316,7 +2316,7 @@ dependencies = [
 
 [[package]]
 name = "idn-authority"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
@@ -2329,7 +2329,7 @@ dependencies = [
 
 [[package]]
 name = "idn-camera-source"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-common",
  "idn-vcam",
@@ -2339,7 +2339,7 @@ dependencies = [
 
 [[package]]
 name = "idn-captions"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
@@ -2354,7 +2354,7 @@ dependencies = [
 
 [[package]]
 name = "idn-cli"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-asio-abi",
  "idn-audio",
@@ -2375,7 +2375,7 @@ dependencies = [
 
 [[package]]
 name = "idn-common"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "libc",
  "serde",
@@ -2387,7 +2387,7 @@ dependencies = [
 
 [[package]]
 name = "idn-data"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-common",
  "idn-feeds",
@@ -2400,7 +2400,7 @@ dependencies = [
 
 [[package]]
 name = "idn-display"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "drm",
  "idn-audio",
@@ -2425,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "idn-display-proto"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-open-protocol",
  "schemars",
@@ -2435,7 +2435,7 @@ dependencies = [
 
 [[package]]
 name = "idn-display-service"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-common",
  "idn-display-proto",
@@ -2448,7 +2448,7 @@ dependencies = [
 
 [[package]]
 name = "idn-doctor"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
@@ -2465,7 +2465,7 @@ dependencies = [
 
 [[package]]
 name = "idn-dsp"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-open-protocol",
  "nnnoiseless",
@@ -2473,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "idn-feeds"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-open-protocol",
  "idn-web",
@@ -2482,7 +2482,7 @@ dependencies = [
 
 [[package]]
 name = "idn-ffmpeg"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "ashpd",
  "ffmpeg-sys-next",
@@ -2509,7 +2509,7 @@ dependencies = [
 
 [[package]]
 name = "idn-iem"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "cpal",
  "idn-authority",
@@ -2530,7 +2530,7 @@ dependencies = [
 
 [[package]]
 name = "idn-input"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
@@ -2542,7 +2542,7 @@ dependencies = [
 
 [[package]]
 name = "idn-library"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
@@ -2554,7 +2554,7 @@ dependencies = [
 
 [[package]]
 name = "idn-link"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "axum",
  "bytes",
@@ -2583,7 +2583,7 @@ dependencies = [
 
 [[package]]
 name = "idn-mixer"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "fundsp",
  "idn-audio",
@@ -2603,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "idn-mqtt"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "bytes",
  "idn-common",
@@ -2618,7 +2618,7 @@ dependencies = [
 
 [[package]]
 name = "idn-nat"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
@@ -2632,7 +2632,7 @@ dependencies = [
 
 [[package]]
 name = "idn-node"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "axum",
  "bytes",
@@ -2676,7 +2676,7 @@ dependencies = [
 
 [[package]]
 name = "idn-node-support"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
@@ -2685,7 +2685,7 @@ dependencies = [
 
 [[package]]
 name = "idn-obs"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "ash",
  "bindgen 0.72.1",
@@ -2704,14 +2704,14 @@ dependencies = [
 
 [[package]]
 name = "idn-obs-loader"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "idn-omt"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "cc",
  "idn-common",
@@ -2721,7 +2721,7 @@ dependencies = [
 
 [[package]]
 name = "idn-open-protocol"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "argon2",
  "ash",
@@ -2761,7 +2761,7 @@ dependencies = [
 
 [[package]]
 name = "idn-pin"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "rcgen",
  "ring",
@@ -2771,7 +2771,7 @@ dependencies = [
 
 [[package]]
 name = "idn-plugin-host"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "clack-extensions",
  "clack-host",
@@ -2789,7 +2789,7 @@ dependencies = [
 
 [[package]]
 name = "idn-release"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "card-backend-pcsc",
  "idn-common",
@@ -2802,7 +2802,7 @@ dependencies = [
 
 [[package]]
 name = "idn-release-file"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "argon2",
  "idn-common",
@@ -2813,7 +2813,7 @@ dependencies = [
 
 [[package]]
 name = "idn-shq-gpu"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "bytemuck",
  "idn-common",
@@ -2823,7 +2823,7 @@ dependencies = [
 
 [[package]]
 name = "idn-site-manager"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "axum",
  "futures",
@@ -2851,7 +2851,7 @@ dependencies = [
 
 [[package]]
 name = "idn-site-manager-napi"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "axum",
  "idn-common",
@@ -2871,7 +2871,7 @@ dependencies = [
 
 [[package]]
 name = "idn-store"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-common",
  "idn-open-protocol",
@@ -2888,7 +2888,7 @@ dependencies = [
 
 [[package]]
 name = "idn-switcher"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -2910,14 +2910,14 @@ dependencies = [
 
 [[package]]
 name = "idn-vcam"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "idn-open-protocol",
 ]
 
 [[package]]
 name = "idn-voice"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "axum",
  "bytes",
@@ -2944,7 +2944,7 @@ dependencies = [
 
 [[package]]
 name = "idn-voice-audio"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "opusic-c",
  "tokio",
@@ -2952,7 +2952,7 @@ dependencies = [
 
 [[package]]
 name = "idn-voice-client"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "axum",
  "futures-util",
@@ -2974,7 +2974,7 @@ dependencies = [
 
 [[package]]
 name = "idn-web"
-version = "0.4.27"
+version = "0.4.28"
 dependencies = [
  "argon2",
  "axum",

@@ -41,7 +41,7 @@ fn hub(d: &Path) -> Hub {
 
 fn node(d: &Path, h: &Hub, name: &str) -> LinkClient {
     // Input recorded here (no uinput device to send it to on a test machine; without one
-    // a real machine answers that input can't reach its screen, bug round F, F3-10).
+    // a real machine answers that input can't reach its screen, a bug round).
     // SAFETY: set before the Node or its helper starts, no other thread reads it yet.
     unsafe { std::env::set_var("IDN_INPUT_RECORD", "1") };
     // Remote support is a module, off until turned on (§N.47).

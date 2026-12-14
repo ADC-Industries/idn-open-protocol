@@ -134,7 +134,7 @@ impl State {
                 };
                 let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
                 // Either left out: as it is now (only `listen` sent turned the broker off:
-                // bug run O).
+                // a bug run).
                 let now = m.settings();
                 let on = v["on"]
                     .as_bool()
@@ -404,11 +404,28 @@ impl State {
                 // own); its Node, if it has one, is named too.
                 a.approve(id, named.as_deref())?;
                 if let (Some(name), Some(fp)) = (named, fp) {
-                    let a2 = a.clone();
-                    std::thread::spawn(move || {
+                    // (Not keeping the site open meanwhile: holding the authority, the
+                    // thread kept the site's database open for 10 s after a stop when
+                    // the machine has no Node to name, and a start right after failed.)
+                    let a2 = a.downgrade();
+                    let naming = move || {
                         // (It joins first: a few tries while it connects.)
+                        let mut no_node = 0;
                         for _ in 0..10 {
                             std::thread::sleep(Duration::from_secs(1));
+                            let Some(a2) = a2.upgrade() else { return };
+                            // A machine with no Node (a program joined by itself) has
+                            // none to name: connected for three tries with no Node's
+                            // report, it is left (a Node reports as it connects).
+                            if !a2.node_online(&fp)
+                                && a2.devices().iter().any(|d| d.fingerprint == fp && d.online)
+                            {
+                                no_node += 1;
+                                if no_node >= 3 {
+                                    return;
+                                }
+                                continue;
+                            }
                             if let Ok(r) =
                                 a2.set_node(&fp, &[("name", name.as_str())], Duration::from_secs(5))
                                 && r.attr("ok") == Some("true")
@@ -420,7 +437,10 @@ impl State {
                                 return;
                             }
                         }
-                    });
+                    };
+                    let _ = std::thread::Builder::new()
+                        .name("idn-site-naming".into())
+                        .spawn(naming);
                 }
                 Ok(())
             })(),
@@ -497,7 +517,7 @@ impl State {
                     }
                 }
                 // The panels' simple-mode PIN (idn-node.md §N.20): set, wiped, the site's.
-                // "none" is no PIN, as apply, copy and templates take it (bug run O); empty
+                // "none" is no PIN, as apply, copy and templates take it (a bug run); empty
                 // is unchanged.
                 let pin = field(b, "pin")
                     .map(|p| p.trim().to_owned())

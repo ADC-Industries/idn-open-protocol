@@ -34,7 +34,7 @@ pub const MAX_FLOW_CHANNELS: usize = 8;
 pub const MAX_PAYLOAD: usize = 1500 - 28 - 9;
 
 /// Whether a flow of these channels, sample bytes and frames per packet is one this
-/// device sends (§9; bug run I1-3: 990 slots of 256 frames each were taken, a datagram
+/// device sends (§9; a bug run: 990 slots of 256 frames each were taken, a datagram
 /// that could never be sent and a send thread far behind).
 pub fn flow_fits(channels: usize, bytes: usize, fpp: u16) -> bool {
     (1..=MAX_FLOW_CHANNELS).contains(&channels)
@@ -193,8 +193,8 @@ pub struct TxFlow {
     /// no keepalives; with the name the controller gave it, if any (D6 §6.2.2).
     pub multicast: bool,
     pub name: Option<String>,
-    /// A multicast flow's group checked and held (§2.6): only then announced (bug run
-    /// K1-2: restored or new flows were announced with an unchecked group).
+    /// A multicast flow's group checked and held (§2.6): only then announced (a bug run:
+    /// restored or new flows were announced with an unchecked group).
     pub held: bool,
 }
 
@@ -233,7 +233,7 @@ impl TxFlows {
     }
 
     /// [`answer`](Self::answer) for a request from `from`: a flow is set up only to the
-    /// address it came from (bug run K1-5: anyone could point 32 flows at a third host;
+    /// address it came from (a bug run: anyone could point 32 flows at a third host;
     /// loopback excepted, for a receiver on this machine).
     pub fn answer_from(
         &mut self,
@@ -360,7 +360,7 @@ impl TxFlows {
     }
 
     /// [`find`](Self::find), for a request from `from`: only the flow's own receiver
-    /// (or this machine) changes or stops it (bug run M1-4: anyone could, by handle).
+    /// (or this machine) changes or stops it (a bug run: anyone could, by handle).
     fn find_from(&self, handle: &[u8], from: Option<Ipv4Addr>) -> Option<usize> {
         self.find(handle).filter(|&i| {
             from.is_none_or(|f| {
@@ -392,7 +392,7 @@ impl TxFlows {
         if s.rate != rate {
             return (r(result::RATE, &[]), None);
         }
-        // One host to send to (bug run I2-2: port 0 or a broadcast address made every
+        // One host to send to (a bug run: port 0 or a broadcast address made every
         // packet fail).
         let host =
             !(s.ip.is_unspecified() || s.ip.is_broadcast() || s.ip.is_multicast() || s.port == 0);
@@ -452,7 +452,7 @@ pub fn fpp_for(largest: u16, channels: usize, bytes: usize) -> u16 {
     (largest as usize).min(fit).max(1) as u16
 }
 
-/// A channel (other than silence, 0) twice in one flow: refused (bug run K1-7; D6 §7.7
+/// A channel (other than silence, 0) twice in one flow: refused (a bug run; D6 §7.7
 /// takes a flow page with a repeat as malformed, and every controller's reads failed).
 fn repeats(channels: &[u16]) -> bool {
     channels
@@ -464,7 +464,7 @@ fn repeats(channels: &[u16]) -> bool {
 /// A flow's latency (§6.5): the larger of the transmitter's and the receiver's minimum.
 pub fn flow_latency_ns(tx_latency_ns: u32, own_min_ns: u32) -> u32 {
     // At most the largest latency a device offers (40 ms): another device's TXT is not
-    // trusted past it (bug run K2-6: past half the ring the sound was cleared before it
+    // trusted past it (a bug run: past half the ring the sound was cleared before it
     // played, past a whole one it wrapped).
     tx_latency_ns.max(own_min_ns).min(FLOW_LATENCY_MOST_NS)
 }
@@ -515,8 +515,8 @@ mod tests {
         assert_eq!(parse_setup(&d), Some(s));
     }
 
-    /// A flow only to whoever asks (K1-5), loopback excepted; a channel twice refused
-    /// (K1-7).
+    /// A flow only to whoever asks, loopback excepted; a channel twice
+    /// refused.
     #[test]
     fn flows_only_to_the_asker_and_no_channel_twice() {
         let mut t = TxFlows::new();

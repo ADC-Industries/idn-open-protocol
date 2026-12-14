@@ -43,7 +43,7 @@ pub fn tool_name() -> String {
 }
 
 pub struct Args {
-    // `args_os`: `args` panics on an argument that isn't UTF-8 (a Latin-1 path, R1-140).
+    // `args_os`: `args` panics on an argument that isn't UTF-8 (a Latin-1 path).
     it: Box<dyn Iterator<Item = OsString>>,
     usage: &'static str,
 }
@@ -347,7 +347,7 @@ pub fn site_summary(view: &crate::trust::Resolved) -> String {
 }
 
 /// `secs` from now, or about ten years from now for a larger value ("run forever"),
-/// rather than an overflow panic (R1-132).
+/// rather than an overflow panic.
 pub fn deadline(secs: u64) -> std::time::Instant {
     let now = std::time::Instant::now();
     let far = std::time::Duration::from_secs(10 * 365 * 24 * 3600);

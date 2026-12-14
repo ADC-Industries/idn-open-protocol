@@ -38,7 +38,7 @@ impl SendConfig {
     }
 }
 
-/// The packet time for a rate (bug run J1-5): 48 frames a packet at every rate, the
+/// The packet time for a rate (a bug run): 48 frames a packet at every rate, the
 /// AES67 packet size, within the MTU for 8 channels of 24 bits: 1 ms at 48 kHz, 1.088 ms
 /// (`ptime:1.088`) at 44.1 kHz, 0.5 ms at 96 kHz (1 ms there was 2304 bytes at 8 channels,
 /// fragmented).

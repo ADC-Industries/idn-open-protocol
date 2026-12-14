@@ -1,4 +1,4 @@
-//! yt-dlp's release signature (bug round E, E4-3): each release's
+//! yt-dlp's release signature (a bug round): each release's
 //! `SHA2-256SUMS` is signed with yt-dlp's signing key (OpenPGP, RSA 4096, Simon Sawicki,
 //! fingerprint `AC0C BBE6 848D 6A87 3464 AF4E 57CF 6593 3B5A 7581`, published as
 //! `public.key` in yt-dlp's repository). The key is pinned here, so a release changed by
@@ -109,7 +109,7 @@ fn subpackets(mut b: &[u8]) -> Result<Vec<(u8, &[u8])>, String> {
 
 /// Checks that `sig` (a detached binary signature, as `SHA2-256SUMS.sig`) is the pinned
 /// key's over `data`: the time it was made (Unix seconds, from its signed part), so an
-/// older release can be refused (bug round F, F2-1).
+/// older release can be refused (a bug round).
 pub fn verify(data: &[u8], sig: &[u8]) -> Result<u64, String> {
     use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_2048_8192_SHA512};
     let (tag, s) = packet(sig)?;
@@ -183,7 +183,7 @@ pub fn verify(data: &[u8], sig: &[u8]) -> Result<u64, String> {
 }
 
 /// When the release this was written against (2026.10.26) was signed: no older release
-/// is taken, even by a machine that never had one (F2-1).
+/// is taken, even by a machine that never had one.
 pub const SIGNED_2026_10_26: u64 = 1_793_053_481;
 
 #[cfg(test)]

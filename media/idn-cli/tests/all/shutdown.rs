@@ -151,7 +151,7 @@ fn a_blocked_signal_still_ends_the_process() {
     );
 }
 
-/// R1-47: a hook that stalls delays the exit by at most 2 s, and a second signal ends
+/// A hook that stalls delays the exit by at most 2 s, and a second signal ends
 /// the process at once.
 #[test]
 fn a_stalled_hook_cannot_keep_the_process_alive() {

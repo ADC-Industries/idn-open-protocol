@@ -152,7 +152,7 @@ impl Output {
         if !routing {
             crate::local::register(&sender);
         }
-        // From here on a failure drops `out`, which undoes everything (R1-53).
+        // From here on a failure drops `out`, which undoes everything.
         let mut out = Output {
             full_name: full_name.clone(),
             shared: shared.clone(),

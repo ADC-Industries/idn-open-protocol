@@ -152,7 +152,7 @@ pub fn main() {
         let node = node.clone();
         std::thread::spawn(move || {
             // (Once per kind of failure, not per message: a changing byte count or
-            // checksum alerted again every hour; F2-3.)
+            // checksum alerted again every hour.)
             let mut alerted: Option<&'static str> = None;
             loop {
                 tool.update_if_due();

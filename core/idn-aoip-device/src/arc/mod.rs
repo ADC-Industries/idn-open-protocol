@@ -531,7 +531,7 @@ mod tests {
         let p = usize::from(u16_at(&n, 16).unwrap());
         assert!(p >= 12 + usize::from(n[11]) * 6);
         assert_eq!(string_at(&n, p).as_deref(), Some("Main L"));
-        // The names from 33, as IDN's reader asks past 32 (lab Alpha85 542-B): 33–40 by
+        // The names from 33, as IDN's reader asks past 32 (a lab round): 33–40 by
         // number, an unrenamed one as "TX n".
         let n2 = answer(&mut d, &req(op::TX_NAMES, &[0, 1, 0, 33, 0, 40]))
             .reply
@@ -662,7 +662,7 @@ mod tests {
         );
         assert_eq!(d.identity.name, "Main-Hall");
         // An output named as another one is (any case), or as another's default name:
-        // refused, nothing changed (bug run K1-1); its own default name is taken.
+        // refused, nothing changed (a bug run); its own default name is taken.
         for clash in [&b"lectern\0"[..], b"TX 2\0"] {
             let mut b = vec![0x02, 0x01, 0, 0, 0, 1, 0, 24, 0, 0, 0, 0, 0, 0];
             b.extend_from_slice(clash);
@@ -678,7 +678,7 @@ mod tests {
         );
     }
 
-    /// Past 32 outputs: the renamed ones among the 32 names given (lab Alpha84 533-A).
+    /// Past 32 outputs: the renamed ones among the 32 names given (a lab round).
     #[test]
     fn renamed_outputs_past_32_are_named() {
         let mut d = dev(2, 40);

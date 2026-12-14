@@ -200,7 +200,7 @@ impl Upload {
         hand: &crate::gpu::GpuHandIn,
     ) -> std::io::Result<(&wgpu::Buffer, Vec<PlaneJob>)> {
         let bytes = (self.len.max(1) * 4) as u64;
-        // Within the GPU's limits, as the samples' buffer is (bug run K7-5: a dense picture
+        // Within the GPU's limits, as the samples' buffer is (a bug run: a dense picture
         // past them raised a validation error, and the input left the GPU for good): that
         // picture only refused, its own kind.
         let limits = hand.device.limits();

@@ -3,7 +3,8 @@
 use super::*;
 
 impl Console {
-    /// Changes a strip's inserts (`{"channel": N}` or `{"bus": …}`, with `op`):
+    /// Changes a strip's inserts (`{"channel": N}`, `{"bus": …}`, `{"group": N}`,
+    /// `{"matrix": N}` or `{"fx": N}`, with `op`):
     /// `add` (`key`, optional `name`, `at`), `remove`, `move` (`index`, `to`), `bypass`
     /// (`index`, `on`). A plugin that can't be loaded isn't added.
     pub fn insert(&self, v: &Value) -> Result<(), String> {
@@ -120,7 +121,8 @@ impl Console {
         Ok(())
     }
 
-    /// Sets a plugin's parameter (`param`: its id, `value`: in its range).
+    /// Sets a plugin's parameter (a strip as [`Console::insert`] takes it, `index`;
+    /// `param`: its id, `value`: in its range).
     pub fn plugin_set(&self, v: &Value) -> Result<(), String> {
         let (chain, index) = self.chain_of(v)?;
         let param = v["param"].as_u64().ok_or("param: the parameter's id")? as u32;
@@ -169,7 +171,7 @@ impl Console {
             .and_then(|p| p["name"].as_str().map(str::to_owned))
     }
 
-    /// A plugin's parameters (`{"channel": N}` or `{"bus": …}`, `index`).
+    /// A plugin's parameters (a strip as [`Console::insert`] takes it, `index`).
     pub fn plugin_params(&self, v: &Value) -> Result<Value, String> {
         let (chain, index) = self.chain_of(v)?;
         self.shared.plugins.params(chain, index)

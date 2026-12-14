@@ -105,7 +105,7 @@ fn only_one_reading_statement_passes() {
         "SELECT 1 WAITFOR DELAY '00:10'",
         "select xp_cmdshell('dir')",
         "",
-        // MySQL's dialect (F3-14).
+        // MySQL's dialect.
         "SELECT * FROM t /*! INTO OUTFILE '/x' */",
         "SELECT 1 # '\n; DELETE FROM t; -- '",
         "SELECT 'a\\' ; DELETE FROM t; -- '",

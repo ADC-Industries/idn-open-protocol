@@ -1,0 +1,554 @@
+//! The library over byte streams (§E.12.11.2): for a machine that reaches its site by the
+//! machine link alone (off site, through a tunnel) and so has no channel to the library's
+//! machine. Each operation is one stream, opened by the client:
+//!
+//! - every message is a frame: its length (u32, little-endian), then its bytes;
+//! - the client's first frame is JSON, `{"op": …}`; the server's first frame is JSON,
+//!   `{"st": "ok" | "error" | "unknown" | "refused", "error"}`;
+//! - `{"op": "request", "kind"}`, then a frame with the payload: one of the library's
+//!   requests ([`kinds`](crate::kinds)), answered with a frame of the reply's payload
+//!   after an `ok`;
+//! - `{"op": "fetch", "id", "have", "version"}` (what the client holds from an earlier
+//!   try, if anything): answered `{"st": "ok", "name", "size", "version", "from"}`, then
+//!   the file's bytes from `from` on, as they are (no frames);
+//! - `{"op": "push", "id", "name", "size", "version"}` (an upload the `upload` request
+//!   offered): answered `{"st": "ok", "from"}`; the client sends the bytes from `from`
+//!   on, as they are, and the server answers once more when the file is in and checked.
+//!
+//! The streams are the carrier's: who the client is comes from it (the machine link
+//! knows its machine), never from the client's own words.
+
+use crate::server::LibraryServer;
+use idn_open_protocol::channel::{FileInfo, FileSink, Peer, Reply};
+use serde_json::{Value, json};
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The service a library is served as over the machine link.
+pub const SERVICE: &str = "site.library";
+
+/// The longest JSON frame taken.
+const HEAD_MOST: usize = 64 * 1024;
+/// The longest payload frame taken (a catalog of a large library is a few MiB).
+const PAYLOAD_MOST: usize = 64 * 1024 * 1024;
+/// How long either side waits for the other's next bytes in a file.
+const FILE_WAIT: Duration = Duration::from_secs(60);
+/// How long the server waits for a client's first frames.
+const HEAD_WAIT: Duration = Duration::from_secs(20);
+
+/// One stream to or from a library: bytes both ways.
+pub trait LibraryStream: Read + Write + Send {
+    /// How long a read may wait from now on (`None`: the carrier's own limit).
+    fn set_read_timeout(&mut self, timeout: Option<Duration>);
+}
+
+impl LibraryStream for std::net::TcpStream {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        let _ = std::net::TcpStream::set_read_timeout(self, timeout);
+    }
+}
+
+#[cfg(unix)]
+impl LibraryStream for std::os::unix::net::UnixStream {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        let _ = std::os::unix::net::UnixStream::set_read_timeout(self, timeout);
+    }
+}
+
+/// Any stream as a [`LibraryStream`]: the stream, and how its read timeout is set (a
+/// carrier's own stream type, from the crate that knows both).
+pub struct WithTimeout<S>(pub S, pub fn(&mut S, Option<Duration>));
+
+impl<S: Read> Read for WithTimeout<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl<S: Write> Write for WithTimeout<S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl<S: Read + Write + Send> LibraryStream for WithTimeout<S> {
+    fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        (self.1)(&mut self.0, timeout);
+    }
+}
+
+/// What opens a client's streams to the library ([`Library::over`](crate::Library::over)).
+pub trait Dial: Send + Sync + 'static {
+    /// A new stream to the library's service; `bulk`: for a file's bytes (sent behind
+    /// everything else on the link).
+    fn dial(&self, bulk: bool) -> io::Result<Box<dyn LibraryStream>>;
+}
+
+impl<F> Dial for F
+where
+    F: Fn(bool) -> io::Result<Box<dyn LibraryStream>> + Send + Sync + 'static,
+{
+    fn dial(&self, bulk: bool) -> io::Result<Box<dyn LibraryStream>> {
+        self(bulk)
+    }
+}
+
+fn bad(m: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, m.to_owned())
+}
+
+fn write_frame(s: &mut dyn LibraryStream, bytes: &[u8]) -> io::Result<()> {
+    let n = u32::try_from(bytes.len()).map_err(|_| bad("too long for a frame"))?;
+    s.write_all(&n.to_le_bytes())?;
+    s.write_all(bytes)?;
+    s.flush()
+}
+
+fn read_frame(s: &mut dyn LibraryStream, most: usize) -> io::Result<Vec<u8>> {
+    let mut n = [0u8; 4];
+    s.read_exact(&mut n)?;
+    let n = u32::from_le_bytes(n) as usize;
+    if n > most {
+        return Err(bad("a frame too long"));
+    }
+    // (Grown as it comes: a length alone reserves nothing.)
+    let mut out = Vec::new();
+    s.take(n as u64).read_to_end(&mut out)?;
+    if out.len() != n {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(out)
+}
+
+fn write_json(s: &mut dyn LibraryStream, v: &Value) -> io::Result<()> {
+    write_frame(s, v.to_string().as_bytes())
+}
+
+fn read_json(s: &mut dyn LibraryStream) -> io::Result<Value> {
+    serde_json::from_slice(&read_frame(s, HEAD_MOST)?).map_err(|_| bad("not JSON"))
+}
+
+/// A hex SHA-256, as a file's version is written.
+fn is_version(v: &str) -> bool {
+    v.len() == 64
+        && v.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+// ---------------------------------------------------------------------------------------
+// The server's side.
+
+impl LibraryServer {
+    /// Serves one stream a client opened (module docs), as `from`: the machine the
+    /// carrier says it is. Blocks until the operation is done; call it on a thread that
+    /// may wait (a file takes as long as it takes).
+    pub fn serve_stream(&self, from: &Peer, stream: &mut dyn LibraryStream) -> io::Result<()> {
+        stream.set_read_timeout(Some(HEAD_WAIT));
+        let head = read_json(stream)?;
+        let refuse = |stream: &mut dyn LibraryStream, st: &str, why: &str| {
+            write_json(stream, &json!({"st": st, "error": why}))
+        };
+        match head["op"].as_str().unwrap_or("") {
+            "request" => {
+                let kind = head["kind"].as_str().unwrap_or("").to_owned();
+                let payload = read_frame(stream, PAYLOAD_MOST)?;
+                match self
+                    .request(from, &kind, &payload)
+                    .unwrap_or(Reply::Unknown)
+                {
+                    Reply::Ok(b) => {
+                        write_json(stream, &json!({"st": "ok"}))?;
+                        write_frame(stream, &b)
+                    }
+                    Reply::Error(e) => refuse(stream, "error", &e),
+                    Reply::Unknown => refuse(stream, "unknown", ""),
+                    Reply::Refused => refuse(stream, "refused", ""),
+                }
+            }
+            "fetch" => self.stream_fetch(&head, stream),
+            "push" => self.stream_push(from, &head, stream),
+            _ => refuse(stream, "unknown", "no such operation"),
+        }
+    }
+
+    fn stream_fetch(&self, head: &Value, stream: &mut dyn LibraryStream) -> io::Result<()> {
+        let id = head["id"].as_str().unwrap_or("");
+        let Some(path) = self.file(id) else {
+            return write_json(stream, &json!({"st": "unknown", "error": "no such item"}));
+        };
+        let size = std::fs::metadata(&path)?.len();
+        // Its version as the index has it, else worked out now (a new big file not yet
+        // hashed in the background).
+        let version = match self.version_of(id) {
+            Some(v) => v,
+            None => crate::index::sha256_of(&path, 0)?,
+        };
+        // Resumed only after the same file's bytes.
+        let have = head["have"].as_u64().unwrap_or(0);
+        let from = if head["version"].as_str() == Some(version.as_str()) && have <= size {
+            have
+        } else {
+            0
+        };
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        write_json(
+            stream,
+            &json!({"st": "ok", "name": name, "size": size, "version": version, "from": from}),
+        )?;
+        let mut f = std::fs::File::open(&path)?;
+        io::Seek::seek(&mut f, io::SeekFrom::Start(from))?;
+        let mut left = size - from;
+        let mut buf = vec![0u8; 256 * 1024];
+        while left > 0 {
+            let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            let n = f.read(&mut buf[..want])?;
+            if n == 0 {
+                // Shorter than it was: the client's check fails; said by ending here.
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            stream.write_all(&buf[..n])?;
+            left -= n as u64;
+        }
+        stream.flush()
+    }
+
+    fn stream_push(
+        &self,
+        from: &Peer,
+        head: &Value,
+        stream: &mut dyn LibraryStream,
+    ) -> io::Result<()> {
+        let text = |k: &str| head[k].as_str().unwrap_or("").to_owned();
+        let offer = FileInfo {
+            id: text("id"),
+            name: text("name"),
+            size: head["size"].as_u64().unwrap_or(0),
+            version: text("version"),
+        };
+        if !is_version(&offer.version) {
+            return write_json(
+                stream,
+                &json!({"st": "error", "error": "version: a SHA-256"}),
+            );
+        }
+        let Some(mut sink) = self.on_push(from, &offer) else {
+            return write_json(
+                stream,
+                &json!({"st": "refused", "error": "not an upload offered"}),
+            );
+        };
+        let result = (|| {
+            let start = match sink.held()? {
+                Some((n, v)) if v == offer.version && n <= offer.size => n,
+                Some(_) => {
+                    sink.restart()?;
+                    0
+                }
+                None => 0,
+            };
+            sink.begin(&offer)?;
+            write_json(stream, &json!({"st": "ok", "from": start}))?;
+            stream.set_read_timeout(Some(FILE_WAIT));
+            copy_in(stream, sink.as_mut(), offer.size - start, &mut |_| {})?;
+            sink.finish(&offer)
+        })();
+        let said = match &result {
+            Ok(()) => json!({"st": "ok"}),
+            Err(e) => json!({"st": "error", "error": e.to_string()}),
+        };
+        self.on_received(&offer, result);
+        write_json(stream, &said)
+    }
+}
+
+/// `left` bytes from `stream` into `sink`; `progress` gets each piece's length.
+fn copy_in(
+    stream: &mut dyn LibraryStream,
+    sink: &mut dyn FileSink,
+    mut left: u64,
+    progress: &mut dyn FnMut(u64),
+) -> io::Result<()> {
+    let mut buf = vec![0u8; 256 * 1024];
+    while left > 0 {
+        let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let n = stream.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        sink.write(&buf[..n])?;
+        left -= n as u64;
+        progress(n as u64);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// The client's side.
+
+/// A client's way to the library over streams.
+pub(crate) struct Streams(pub(crate) Arc<dyn Dial>);
+
+/// The server's first frame, as a result: its JSON when `ok`.
+fn answer(v: Value) -> io::Result<Result<Value, Reply>> {
+    Ok(match v["st"].as_str().unwrap_or("") {
+        "ok" => Ok(v),
+        "error" => Err(Reply::Error(v["error"].as_str().unwrap_or("").to_owned())),
+        "refused" => Err(Reply::Refused),
+        "unknown" => Err(Reply::Unknown),
+        _ => return Err(bad("not a library's answer")),
+    })
+}
+
+fn failed(r: Reply) -> io::Error {
+    match r {
+        Reply::Error(e) => io::Error::other(e),
+        Reply::Refused => io::Error::new(io::ErrorKind::PermissionDenied, "the library refused"),
+        _ => io::Error::new(io::ErrorKind::NotFound, "the library has no such file"),
+    }
+}
+
+impl Streams {
+    /// One of the library's requests, answered within `timeout`.
+    pub(crate) fn request(
+        &self,
+        kind: &str,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> io::Result<Reply> {
+        let mut s = self.0.dial(false)?;
+        s.set_read_timeout(Some(timeout));
+        write_json(s.as_mut(), &json!({"op": "request", "kind": kind}))?;
+        write_frame(s.as_mut(), payload)?;
+        match answer(read_json(s.as_mut())?)? {
+            Ok(_) => Ok(Reply::Ok(read_frame(s.as_mut(), PAYLOAD_MOST)?)),
+            Err(r) => Ok(r),
+        }
+    }
+
+    /// The file `id` into `sink`, resumed after what it holds; `progress` gets (bytes,
+    /// total).
+    pub(crate) fn fetch(
+        &self,
+        id: &str,
+        sink: &mut dyn FileSink,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> io::Result<()> {
+        let held = sink.held()?;
+        let mut s = self.0.dial(true)?;
+        s.set_read_timeout(Some(FILE_WAIT));
+        let (have, version) = held.clone().unwrap_or_default();
+        write_json(
+            s.as_mut(),
+            &json!({"op": "fetch", "id": id, "have": have, "version": version}),
+        )?;
+        let v = answer(read_json(s.as_mut())?)?.map_err(failed)?;
+        let info = FileInfo {
+            id: id.to_owned(),
+            name: v["name"].as_str().unwrap_or("").to_owned(),
+            size: v["size"].as_u64().ok_or_else(|| bad("no size"))?,
+            version: v["version"].as_str().unwrap_or("").to_owned(),
+        };
+        let from = v["from"].as_u64().unwrap_or(0);
+        if !is_version(&info.version) || from > info.size || (from != 0 && from != have) {
+            return Err(bad("not a library's answer"));
+        }
+        // From the start: what was held is of another version (or the library says so).
+        if from == 0 && held.is_some() {
+            sink.restart()?;
+        }
+        sink.begin(&info)?;
+        let mut done = from;
+        progress(done, info.size);
+        copy_in(s.as_mut(), sink, info.size - from, &mut |n| {
+            done += n;
+            progress(done, info.size);
+        })?;
+        sink.finish(&info)
+    }
+
+    /// The file at `path` to the library as upload `id` (what its `upload` request gave).
+    pub(crate) fn push(&self, id: &str, path: &Path) -> io::Result<Reply> {
+        let size = std::fs::metadata(path)?.len();
+        let version = crate::index::sha256_of(path, 0)?;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let mut s = self.0.dial(true)?;
+        s.set_read_timeout(Some(FILE_WAIT));
+        write_json(
+            s.as_mut(),
+            &json!({"op": "push", "id": id, "name": name, "size": size, "version": version}),
+        )?;
+        let v = match answer(read_json(s.as_mut())?)? {
+            Ok(v) => v,
+            Err(r) => return Ok(r),
+        };
+        let from = v["from"].as_u64().unwrap_or(0);
+        if from > size {
+            return Err(bad("not a library's answer"));
+        }
+        let mut f = std::fs::File::open(path)?;
+        io::Seek::seek(&mut f, io::SeekFrom::Start(from))?;
+        let mut left = size - from;
+        let mut buf = vec![0u8; 256 * 1024];
+        while left > 0 {
+            let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            let n = f.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            s.write_all(&buf[..n])?;
+            left -= n as u64;
+        }
+        s.flush()?;
+        // The library checks the whole file before it answers: a big one takes a while.
+        s.set_read_timeout(Some(Duration::from_secs(600)));
+        Ok(match answer(read_json(s.as_mut())?)? {
+            Ok(_) => Reply::Ok(Vec::new()),
+            Err(r) => r,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Library;
+    use std::net::{TcpListener, TcpStream};
+
+    /// A library served over loopback streams, each one a connection, as `peer`.
+    fn served(lib: &Arc<LibraryServer>) -> impl Dial {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let lib = Arc::downgrade(lib);
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let (Ok(mut s), Some(lib)) = (s, lib.upgrade()) else {
+                    return;
+                };
+                std::thread::spawn(move || {
+                    let from = Peer {
+                        fingerprint: "ab".repeat(32),
+                        name: "Remote".into(),
+                        kind: "app".into(),
+                    };
+                    let _ = lib.serve_stream(&from, &mut s);
+                });
+            }
+        });
+        move |_bulk: bool| -> io::Result<Box<dyn LibraryStream>> {
+            Ok(Box::new(TcpStream::connect(addr)?))
+        }
+    }
+
+    /// Everything a program does with the library works over streams as over the
+    /// channel: the catalog, an upload, a fetch (and one resumed), a change, a request the
+    /// library refuses.
+    #[test]
+    fn a_library_is_used_over_streams() {
+        let base = idn_common::testing::TempDir::new("lib-streams");
+        let dir = base.join("library");
+        let server = LibraryServer::open(&dir, "MyLibrary").unwrap();
+        let lib = Library::over(served(&server), Duration::from_secs(5)).unwrap();
+        assert_eq!(lib.host_name(), "MyLibrary");
+        assert!(lib.catalog().unwrap().items.is_empty());
+
+        // An upload: bigger than one piece, so it goes in several.
+        let bytes: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        let local = base.join("Walk in.mp4");
+        std::fs::write(&local, &bytes).unwrap();
+        let mut seen = 0;
+        let (id, existing) = lib.upload(&local, "Sunday", &mut |n, _| seen = n).unwrap();
+        assert!(!existing);
+        assert_eq!(seen, bytes.len() as u64);
+        assert_eq!(
+            std::fs::read(dir.join("Sunday/Walk in.mp4")).unwrap(),
+            bytes
+        );
+        // The same file again: the item already there.
+        let again = lib.upload(&local, "", &mut |_, _| {}).unwrap();
+        assert_eq!(again, (id.clone(), true));
+        let cat = lib.catalog().unwrap();
+        assert_eq!(cat.item(&id).unwrap().path, "Sunday/Walk in.mp4");
+        assert_eq!(lib.item(&id).unwrap().size, bytes.len() as u64);
+
+        // Fetched whole, checked.
+        let to = base.join("cache/Walk in.mp4");
+        let mut last = (0, 0);
+        lib.fetch(&id, &to, &mut |n, t| last = (n, t)).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), bytes);
+        assert_eq!(last, (bytes.len() as u64, bytes.len() as u64));
+
+        // Resumed: what an earlier try left is kept, only the rest sent.
+        let to = base.join("cache/Resumed.mp4");
+        let version = crate::index::sha256_of(&local, 0).unwrap();
+        std::fs::write(base.join("cache/Resumed.mp4.part"), &bytes[..300_000]).unwrap();
+        std::fs::write(base.join("cache/Resumed.mp4.part.version"), &version).unwrap();
+        let mut first = None;
+        lib.fetch(&id, &to, &mut |n, _| {
+            first.get_or_insert(n);
+        })
+        .unwrap();
+        assert_eq!(first, Some(300_000), "resumed after what was held");
+        assert_eq!(std::fs::read(&to).unwrap(), bytes);
+        // What was held is of another file: from the start.
+        let to = base.join("cache/Other.mp4");
+        std::fs::write(base.join("cache/Other.mp4.part"), b"something else").unwrap();
+        std::fs::write(base.join("cache/Other.mp4.part.version"), "0".repeat(64)).unwrap();
+        lib.fetch(&id, &to, &mut |_, _| {}).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), bytes);
+
+        // A change, and what the library refuses, said as over the channel.
+        let item = lib.set_info(&id, "Walk in", &["intro".to_owned()]).unwrap();
+        assert_eq!((item.title.as_str(), item.tags.len()), ("Walk in", 1));
+        assert!(lib.item("0000000000000000").is_err());
+        let e = lib.fetch("0000000000000000", &base.join("cache/x"), &mut |_, _| {});
+        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::NotFound);
+        // The folders are the administrators': refused without their token.
+        assert!(lib.add_root("Elsewhere", "/tmp").is_err());
+        lib.delete(&id, "test").unwrap();
+        assert!(lib.catalog().unwrap().items.is_empty());
+    }
+
+    /// What isn't the protocol is answered or ended, never taken: an unknown operation,
+    /// an upload nobody offered, a frame too long, a file outside the library.
+    #[test]
+    fn a_stream_that_is_not_the_protocol_is_refused() {
+        let base = idn_common::testing::TempDir::new("lib-streams-bad");
+        let server = LibraryServer::open(&base.join("library"), "MyLibrary").unwrap();
+        std::fs::write(base.join("secret.txt"), b"not an item").unwrap();
+        let dial = served(&server);
+        let ask = |head: Value| {
+            let mut s = dial.dial(false).unwrap();
+            write_json(s.as_mut(), &head).unwrap();
+            read_json(s.as_mut()).unwrap()
+        };
+        assert_eq!(ask(json!({"op": "format"}))["st"], "unknown");
+        for id in ["lib:../secret.txt", "../secret.txt", "upload:x", ""] {
+            assert_eq!(
+                ask(json!({"op": "fetch", "id": id}))["st"],
+                "unknown",
+                "{id}"
+            );
+        }
+        let push = json!({"op": "push", "id": "upload:nobody", "name": "x.mp4", "size": 3,
+                          "version": "0".repeat(64)});
+        assert_eq!(ask(push)["st"], "refused");
+        let push = json!({"op": "push", "id": "upload:nobody", "name": "x.mp4", "size": 3,
+                          "version": "../../x"});
+        assert_eq!(ask(push)["st"], "error");
+        // A length with nothing behind it: ended, nothing reserved for it.
+        let mut s = dial.dial(false).unwrap();
+        s.write_all(&u32::MAX.to_le_bytes()).unwrap();
+        let mut rest = Vec::new();
+        let _ = s.read_to_end(&mut rest);
+        assert!(rest.is_empty());
+    }
+}

@@ -60,7 +60,7 @@ pub const OBS_PANEL: u16 = 29217;
 /// The viewing page (WHEP).
 pub const VIEW: u16 = 29218;
 /// The desk run on a network-audio device's rings by the Node (R.33): its panel and API
-/// (loopback), beside a desk of the session's own (bug run I4-3: both took DESK).
+/// (loopback), beside a desk of the session's own (a bug run: both took DESK).
 pub const NET_DESK: u16 = 29219;
 /// That desk's panel on the network (HTTPS).
 pub const NET_DESK_LAN: u16 = 29220;
@@ -143,8 +143,8 @@ pub fn media_range() -> Option<(u16, u16)> {
     match crate::switches::value("IDN_MEDIA_PORTS") {
         Some(v) if crate::switches::says_off(&v) => None,
         Some(v) => parse_range(&v).or_else(|| {
-            // (A typo isn't "off": media on ports a firewall blocks, and nothing said;
-            // F1-6. Said once.)
+            // (A typo isn't "off": media on ports a firewall blocks, and nothing
+            // said. Said once.)
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 crate::log::log_or_stderr(&format!(
@@ -212,7 +212,7 @@ pub fn media_udp(ip: std::net::IpAddr) -> std::io::Result<std::net::UdpSocket> {
 /// The media ports in the order they are tried: from a point that moves on with each
 /// call, starting at a point of the process's own (each program started from 29300 and
 /// walked the same ports: a program restarted gave its old ports to other outputs, where
-/// receivers reconnecting fast found another source; F1-1, F1-5). Empty with no range.
+/// receivers reconnecting fast found another source). Empty with no range.
 pub fn media_ports() -> impl Iterator<Item = u16> {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: std::sync::OnceLock<AtomicU32> = std::sync::OnceLock::new();

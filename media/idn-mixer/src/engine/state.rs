@@ -246,8 +246,9 @@ impl Console {
     }
 
     /// The meters, compact (§M.5): per channel [in peak, in RMS, out peak, out RMS, gate
-    /// reduction, compressor reduction, limiter reduction] and per internal bus channel
-    /// [peak, RMS], in dB, one decimal.
+    /// reduction, compressor reduction, limiter reduction, de-esser reduction] and per
+    /// internal bus channel [peak, RMS], in dB, one decimal; per bus strip its late
+    /// blocks, gain reduction and loudness where metered. Typed: [`Console::meters_view`].
     pub fn meters(&self) -> Value {
         // Copied out: the JSON is made with the desk let go (20 times a second a panel).
         // (The guard was kept to the end, the desk held while the JSON was made: deep
@@ -277,7 +278,13 @@ impl Console {
         let bus_gr: Vec<Value> = m.bus_gr.iter().map(|g| json!([r(g.0), r(g.1)])).collect();
         // What the automix, duckers and audio follows video do to each channel, dB (§M.12).
         let auto: Vec<f32> = m.channel_auto.iter().map(|&g| r(g.max(-144.0))).collect();
+        let bus_lufs: Vec<Value> = m
+            .bus_lufs
+            .iter()
+            .map(|l| l.map_or(Value::Null, |(a, b, c)| json!([r(a), r(b), r(c)])))
+            .collect();
         json!({"ch": ch, "out": out, "late": m.channel_late, "bus_late": m.bus_late,
+               "bus_lufs": bus_lufs,
                "bus_gr": bus_gr, "lufs": [r(m.lufs_m), r(m.lufs_s), r(m.lufs_i)],
                "stream_lufs": [r(m.stream_lufs.0), r(m.stream_lufs.1), r(m.stream_lufs.2)],
                "auto": auto})

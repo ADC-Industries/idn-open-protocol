@@ -671,7 +671,7 @@ impl Gpu {
             // work (an earlier submission on the queue).
             let hand = self.hand_in();
             let (coef_buf, jobs) = self.coefs.upload(&hand).map_err(|e| {
-                // Too large for its buffers: that frame alone (bug run L4-4).
+                // Too large for its buffers: that frame alone (a bug run).
                 if e.kind() == std::io::ErrorKind::FileTooLarge {
                     format!("{}{e}", crate::TOO_LARGE)
                 } else {

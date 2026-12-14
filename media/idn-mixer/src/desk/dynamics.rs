@@ -22,7 +22,7 @@ impl Desk {
         // The keys (§M.28): the channels another's gate or compressor listens to, as they
         // are before any processing this block.
         // (A key channel not on the desk, or resting, is silence: its buffer holds an old
-        // block, which a ducker went on hearing; bug run P.)
+        // block, which a ducker went on hearing; a bug run.)
         for c in s.channels.iter().filter(|_| take_keys) {
             for k in [c.gate.key, c.comp.key] {
                 if let Some(src) = self.at.get(k.wrapping_sub(1))
@@ -82,7 +82,7 @@ impl Desk {
                     }
                     let mut y0 = st0.lpf.run(st0.hpf.run(x0[k]));
                     let mut y1 = st1.lpf.run(st1.hpf.run(x1[k]));
-                    // Each stage switched on or off fades in or out over 2 ms (F7-7).
+                    // Each stage switched on or off fades in or out over 2 ms.
                     let gm = wet(&mut st0.dyn_mix[0], c.gate.on);
                     if gm > 0.0 {
                         let gt = &c.gate;
@@ -247,7 +247,7 @@ impl Desk {
                     }
                 }
                 let mut y = st.lpf.run(st.hpf.run(*v));
-                // Each stage switched on or off fades in or out over 2 ms (F7-7).
+                // Each stage switched on or off fades in or out over 2 ms.
                 let gm = wet(&mut st.dyn_mix[0], c.gate.on);
                 if gm > 0.0 {
                     let gt = &c.gate;

@@ -33,7 +33,7 @@ const BATCH: usize = 32;
 /// The largest datagram taken (a jumbo frame's worth).
 const DATAGRAM: usize = 9000;
 /// How late past its play-out point a packet is still written: 2 ms, in samples at `rate`
-/// (bug run K2-9: a fixed 96 was 1 ms at 96 kHz). The rings are read a few milliseconds
+/// (a bug run: a fixed 96 was 1 ms at 96 kHz). The rings are read a few milliseconds
 /// behind the clock, so a packet a little late still plays (a lab check: dropping at the
 /// play-out point lost 3.6 times as many once the reading thread woke at most every
 /// 0.5 ms).
@@ -133,7 +133,7 @@ pub struct RxRun {
     pub multicast: bool,
     /// The transmitter's address, when known (a unicast flow: the device that set it up; a
     /// multicast one: the device that advertises it); packets from elsewhere passed over
-    /// (bug run N1-1: anyone's packets to the port, or the group, were played, and took its
+    /// (a bug run: anyone's packets to the port, or the group, were played, and took its
     /// keepalives).
     pub source: Option<std::net::IpAddr>,
     /// Where its packets come from (its keepalives go there), once one came.
@@ -182,7 +182,7 @@ pub struct Counts {
     /// Transmit flows stopped for want of keepalives.
     pub expired: AtomicU64,
     /// Those flows (number, where they went), for the program to free them in the
-    /// device's flow table too ([`Engine::take_expired`]; bug run I1-1: their numbers
+    /// device's flow table too ([`Engine::take_expired`]; a bug run: their numbers
     /// stayed taken and the 33rd receiver was refused).
     expired_flows: Mutex<Vec<(u16, SocketAddr)>>,
 }
@@ -315,9 +315,9 @@ fn send_all(s: &UdpSocket, packets: &[(Vec<u8>, SocketAddr)]) -> usize {
             }
             // -1: the message at `at` failed (sendmmsg says so only for the first). A full
             // buffer: the rest of this wake's packets are dropped (by the next wake they
-            // would be late; bug run K2-10: the comment said they waited). Anything else is that one packet's
+            // would be late; a bug run: the comment said they waited). Anything else is that one packet's
             // (a flow to port 0, a broadcast, an unreachable or too large one): skipped,
-            // the flows after it still sent (bug run I2-2: they all went silent).
+            // the flows after it still sent (a bug run: they all went silent).
             let e = io::Error::last_os_error();
             if n == 0
                 || matches!(
@@ -360,12 +360,12 @@ fn send_loop(
     let back = u64::from(rate) * 4;
     let mut keepalives_read = Instant::now();
     // Any datagram back counts (§5.6), whatever its size: a 64-byte buffer failed larger
-    // ones on Windows (WSAEMSGSIZE, no source; bug run K2-7).
+    // ones on Windows (WSAEMSGSIZE, no source; a bug run).
     let mut buf = [0u8; 2048];
     while !stop.load(Ordering::Relaxed) {
         let Some(now) = clock.now() else {
             // Nothing sent, so no receiver owes a keepalive: the flows' 4 s start again
-            // when the clock is back (bug run I2-4: a flow set up meanwhile expired on
+            // when the clock is back (a bug run: a flow set up meanwhile expired on
             // its first packet).
             for f in tx.lock_ok().values_mut() {
                 f.last_keepalive = Instant::now();
@@ -380,7 +380,7 @@ fn send_loop(
             if keepalives_read.elapsed() >= KEEPALIVES_READ_EVERY {
                 keepalives_read = Instant::now();
                 // At most 256 a time: a flood to this port doesn't stop every flow's
-                // sending while it lasts (bug run N1-7, N4-1).
+                // sending while it lasts (a bug run).
                 for _ in 0..256 {
                     let Ok((_, from)) = socket.recv_from(&mut buf) else {
                         break;
@@ -659,7 +659,7 @@ fn receive_loop(
     let mut ids: Vec<u16> = Vec::new();
     let mut ready: Vec<bool> = Vec::new();
     // A quarter second: well past the largest latency (40 ms), well inside what the rings
-    // keep ahead of the clock (bug run I2-7: a second, and the clearing half a ring ahead
+    // keep ahead of the clock (a bug run: a second, and the clearing half a ring ahead
     // erased what was kept 0.68–1 s ahead).
     let ahead = u64::from(rate) / 4;
     let late_taken = late_taken(rate);
@@ -717,8 +717,8 @@ fn receive_loop(
                     // Keepalives go where its audio comes from, taken or not (a sender
                     // kept while this side's clock is out).
                     f.from = Some(from);
-                    // This side's clock out: not played, but the flow is alive (bug run
-                    // K2-4: every flow was dropped as lost and set up again every 6–8 s
+                    // This side's clock out: not played, but the flow is alive (a bug run:
+                    // every flow was dropped as lost and set up again every 6–8 s
                     // of an outage).
                     let Some(now) = now else {
                         taken = true;
@@ -745,13 +745,13 @@ fn receive_loop(
                         }
                     }
                 }
-                // Alive by what it played, not what came (bug run I2-8: a sender on
+                // Alive by what it played, not what came (a bug run: a sender on
                 // another clock, all dropped, looked "receiving").
                 if taken {
                     *f.last_packet.lock_ok() = Some(Instant::now());
                 }
                 // At most a few batches a socket a wake: a flood to one port doesn't hold
-                // the thread (and the other flows) for as long as it lasts (bug run N4-1).
+                // the thread (and the other flows) for as long as it lasts (a bug run).
                 if got.len() < BATCH || batches >= 4 {
                     break;
                 }

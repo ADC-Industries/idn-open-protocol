@@ -491,7 +491,7 @@ impl Drop for Channel {
                 c.conn.close(0, b"closed");
             }
         }
-        // Its endpoint out of the site's directory (bug run B).
+        // Its endpoint out of the site's directory (a bug run).
         if let Some(p) = self.announced {
             self.enrollment.withdraw_endpoint(p);
         }

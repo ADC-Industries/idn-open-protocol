@@ -165,7 +165,7 @@ pub fn install() -> Vec<i32> {
             }
             let rd = fds[0];
             // The watcher first: if it can't start, the signals stay as they were rather
-            // than being caught with nobody to act on them (R1-47).
+            // than being caught with nobody to act on them.
             let watcher = std::thread::Builder::new()
                 .name("idn-shutdown".into())
                 .spawn(move || {

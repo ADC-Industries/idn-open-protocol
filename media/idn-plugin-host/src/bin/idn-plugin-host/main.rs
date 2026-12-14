@@ -523,7 +523,7 @@ fn main() {
     // A scan, in a process of its own.
     let args: Vec<String> = std::env::args().skip(1).collect();
     // (The pipe taken first in a scan too: plugins' own printing went into its lines, and
-    // a plugin was lost or reported as crashed; bug round E, E2-8.)
+    // a plugin was lost or reported as crashed; a bug round.)
     let pipe = protocol_out();
     if args.first().is_some_and(|a| a == "--scan") {
         scan::run(&args[1..], pipe);
@@ -735,9 +735,9 @@ fn run_block(
     }
     // The answer goes when the desk needs it (a block's time, and a little more): a chain
     // not done by then is left out of this block alone (dry on its own strip), not every
-    // chain held up to the 50 ms limit and the whole desk dry (bug round E, E2-4).
+    // chain held up to the 50 ms limit and the whole desk dry (a bug round).
     let frames = blocks.iter().map(|b| b.frames).max().unwrap_or(0);
-    // In the desk's own rate (bug run K6-3: in 48 kHz frames, at 96 kHz it waited past the
+    // In the desk's own rate (a bug run: in 48 kHz frames, at 96 kHz it waited past the
     // desk's own wait and the whole desk played dry).
     let rate = f64::from(RATE.load(std::sync::atomic::Ordering::Relaxed).max(8_000));
     let deadline = BLOCK_LIMIT

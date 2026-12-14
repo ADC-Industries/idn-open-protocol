@@ -319,7 +319,7 @@ pub(crate) async fn run(
     if let Some(c) = feed {
         // A feed that can't join or talk (the channel full) ends its connection, so the
         // program connects again later: it stayed connected and silent for good (bug round
-        // E, E5-10).
+        // E).
         let joined = hub.join(sid, c, None).and_then(|()| {
             // An IEM feed talks all the time; a talk source starts its own; voice-out
             // listens.
@@ -539,8 +539,8 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             let c = u32::try_from(v["channel"].as_u64()?).ok()?;
             let password = v["password"].as_str().map(str::to_owned);
             // A password: counted like a login, per client address and per channel
-            // (§V.3), checked off the runtime, a few at once (E5-1). Only a wrong
-            // password stays counted: a full or missing channel isn't a guess (bug run S).
+            // (§V.3), checked off the runtime, a few at once. Only a wrong
+            // password stays counted: a full or missing channel isn't a guess (a bug run).
             if password.is_some() {
                 use idn_web::LoginRefused;
                 let mut other: Option<String> = None;
@@ -674,8 +674,8 @@ async fn command(voice: &Voice, sid: u32, v: &Value, client: IpAddr) -> Option<V
             })
         }
         "users" => {
-            // Signed-in users only: a guest got every site account's name (bug round E,
-            // E5-4).
+            // Signed-in users only: a guest got every site account's name (a bug
+            // round).
             if !hub.who(sid).is_some_and(|w| w.user) {
                 return Some(err("users", "sign in to see the site's people"));
             }

@@ -99,7 +99,7 @@ impl Gpu {
     }
 
     /// An error the device reported since the last look: taken, so one picture's error
-    /// isn't every later picture's, in every source, for good (E1-1).
+    /// isn't every later picture's, in every source, for good.
     fn check(&self) -> io::Result<()> {
         match self.errors.lock_ok().take() {
             Some(e) => Err(io::Error::other(format!("GPU: {e}"))),
@@ -182,7 +182,7 @@ impl Reconstructor {
         // the samples' buffer, and the coefficients' (about as large) under it.
         let most = most_bytes(&self.gpu.device);
         if bytes > most {
-            // Its own kind: that picture only, not the GPU failing (bug run I5-6).
+            // Its own kind: that picture only, not the GPU failing (a bug run).
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
                 format!(
@@ -256,11 +256,11 @@ impl Reconstructor {
         let word_bytes = (self.words.len() as u64 * 4).max(4);
         // Over what one binding may be: this picture on the CPU, the GPU untouched (an 8K
         // picture's buffers went over the default 128 MiB, and the error that made turned
-        // the GPU off for every source; bug round E, E1-1).
+        // the GPU off for every source; a bug round).
         let most = most_bytes(device);
         let slack = |n: u64| n * 5 / 4 / 4 * 4 + 4;
         if word_bytes > most || at > most {
-            // Its own kind: that picture only, not the GPU failing (bug run I5-6).
+            // Its own kind: that picture only, not the GPU failing (a bug run).
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
                 format!(

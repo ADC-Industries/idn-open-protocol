@@ -608,7 +608,7 @@ fn cross_origin_path(path: &str) -> bool {
     path == "/api/v1/state" || path == "/api/v1/report" || path.starts_with("/whep/")
 }
 
-/// CORS for a page on another origin (bug run O): with no password the server is open to
+/// CORS for a page on another origin (a bug run): with no password the server is open to
 /// anyone on the network anyway, so the asking page's origin is allowed (its `Origin`
 /// echoed; the preflight `OPTIONS` answered). With a password the login's cookie is the
 /// gate: same-origin only (no CORS), the page served from this server's address.
@@ -697,7 +697,7 @@ fn handle_request(st: &Arc<State>, r: Request) -> Response {
         }
         ("POST", p) if p.starts_with("/whep/") && !p.starts_with("/whep/session/") => {
             // (No control characters: a `%0A` in the name wrote lines of the caller's
-            // choosing into the log; bug run 4.)
+            // choosing into the log; a bug run.)
             let Some(source) = percent_decode(&p["/whep/".len()..]) else {
                 return err("400 Bad Request", "the source's name is badly encoded");
             };
@@ -876,7 +876,7 @@ fn start_session(
         ip = idn_common::net::outgoing_ip().unwrap_or(ip);
     }
     // One of IDN's media ports (a firewall rule names the range; the system's pick was
-    // outside it, and phones got the page but no sound or picture; F1-3), the same one
+    // outside it, and phones got the page but no sound or picture), the same one
     // for every session ([`SharedUdp`]).
     let udp = shared_udp(&st.udp, &st.stop, ip)?;
     let local = udp.socket.local_addr()?;

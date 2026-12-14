@@ -90,7 +90,12 @@ next time it connects (idn-link.md §L.4.5).
     trying it. The name changes whenever `cloudflared` starts again; machines linked
     through the old name lose the link and can't learn the new one, so set
     `IDN_PUBLIC_URLS` as well (a LAN or forwarded address) for anything but a test.
-  - `IDN_CLOUDFLARED` if the program isn't on the `PATH`. Its state: `GET /api/site`
+  - `IDN_CLOUDFLARED` if the program isn't found by itself: it is looked for on the
+    `PATH`, and on Windows also at `cloudflared\cloudflared.exe` under
+    `%ProgramFiles(x86)%` and `%ProgramFiles%` (where its installer puts it), again
+    every minute until it is there. A program that hosts the Site Manager can say where
+    it is instead (`link::server::Config::cloudflared`), also for a tunnel set through
+    the API. Its state: `GET /api/site`
     (`tunnel`).
 
 ## Ports

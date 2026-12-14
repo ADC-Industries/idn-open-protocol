@@ -366,7 +366,7 @@ impl Y4mOut {
             } else {
                 rate
             };
-            // `It`: top field first, as woven from field 1 (even lines) and 2 (R1-133).
+            // `It`: top field first, as woven from field 1 (even lines) and 2.
             let order = if il { "It" } else { "Ip" };
             writeln!(f, "YUV4MPEG2 W{w} H{h} F{n}:{d} {order} A1:1 {cs}")?;
             self.file = Some(f);
@@ -932,7 +932,7 @@ impl Run {
         }
         if self.hx_started {
             self.frames += 1;
-            // --max-frames applies here too (R1-135).
+            // --max-frames applies here too.
             if let Some(w) = self
                 .hx_video
                 .as_mut()
@@ -1228,7 +1228,7 @@ impl Run {
         }
         let w = match &mut self.wav {
             Some(w) if w.channels == ah.channels && w.rate == ah.sample_rate => w,
-            // A new format starts a new file; the earlier recording stays (R1-124).
+            // A new format starts a new file; the earlier recording stays.
             _ => {
                 let name = match self.wav_files {
                     0 => "audio.wav".to_owned(),

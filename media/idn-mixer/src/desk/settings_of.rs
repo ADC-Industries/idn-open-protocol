@@ -280,7 +280,7 @@ impl Settings {
             includes_iem: false,
             // The buses of before 2026-11-08 on the first outputs as they were; those
             // added since (aux 9–16, matrix 5–8, FX 5–8) on none: outputs left free for a
-            // switcher's feed or a patch (bug run 5: a new desk had none free).
+            // switcher's feed or a patch (a bug run: a new desk had none free).
             outputs: (0..OUTPUTS).map(default_patch).collect(),
             automix: false,
             duckers: (1..=DUCKERS)
@@ -420,6 +420,13 @@ impl Settings {
             m.sources.resize(MATRIX_SOURCES, SendTo::default());
             m.source_names = names.clone();
         }
+        // An FX return's sends into the aux buses: one for each aux, levels in range.
+        for f in &mut self.fx {
+            f.aux_sends.resize(AUX, SendTo::default());
+            for sd in &mut f.aux_sends {
+                sd.level = fader(sd.level);
+            }
+        }
         for b in [&mut self.main, &mut self.monitor, &mut self.stream]
             .into_iter()
             .chain(&mut self.aux)
@@ -517,7 +524,7 @@ impl Settings {
     /// for its own ([`PAIR_OWN`]: name, inputs) and its plugins (changed only on the
     /// first, which the pair's chain runs on), so that whatever reads the second (a
     /// surface, OSC, a preset, a recall safe, DCA members) reads what the pair plays
-    /// with, and an unlinked second keeps the pair's settings (bug run O M1–M4). An
+    /// with, and an unlinked second keeps the pair's settings (a bug run–M4). An
     /// even-numbered channel's `link` is its first's: it says it is a pair's second.
     fn mirror_pairs(&mut self) {
         for i in (1..self.channels.len()).step_by(2) {

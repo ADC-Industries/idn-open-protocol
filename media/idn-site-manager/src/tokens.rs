@@ -305,7 +305,7 @@ fn withdraw_before(
 /// The named API keys in the folder `dir`: `[{id, name, aud, scope, created, by,
 /// revoked}]`; none when there is no file yet, an error when it can't be read (left in
 /// place: its revoked keys must stay revoked, so nothing is written over it and no "not
-/// before" of a revoked key is dropped meanwhile; bug review 3).
+/// before" of a revoked key is dropped meanwhile; a bug review).
 const API_KEYS_FILE: &str = "api_keys.json";
 
 fn api_keys_in(dir: &std::path::Path) -> Result<Vec<Value>, String> {

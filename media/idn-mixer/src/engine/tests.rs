@@ -375,7 +375,7 @@ fn filters_switch_at_their_last_frequency() {
     c.channel(1, &json!({"hpf": 0.0})).unwrap();
     assert_eq!((ch(&c).hpf, ch(&c).hpf_last), (0.0, 200.0));
     assert!(c.channel(1, &json!({"hpf_on": "yes"})).is_err());
-    // Off with a frequency: the one it comes back on at (bug run O L3).
+    // Off with a frequency: the one it comes back on at (a bug run).
     c.channel(1, &json!({"hpf_on": false, "hpf": 120.0}))
         .unwrap();
     assert_eq!((ch(&c).hpf, ch(&c).hpf_last), (0.0, 120.0));
@@ -450,13 +450,13 @@ fn a_linked_pairs_second_channel_patches_its_first() {
     c.channel(4, &json!({"fader": -20.0})).unwrap();
     let s = c.settings();
     assert_eq!((s.channels[2].fader, s.channels[3].fader), (-10.0, -20.0));
-    // Only an odd-numbered channel starts a pair (bug run O M6).
+    // Only an odd-numbered channel starts a pair (a bug run).
     let e = c.channel(4, &json!({"link": true})).unwrap_err();
     assert!(e.contains("odd"), "{e}");
     assert!(!c.settings().channels[3].link);
 }
 
-/// What reads a linked pair's second reads the pair (bug run O M1–M4): a surface's
+/// What reads a linked pair's second reads the pair (a bug run–M4): a surface's
 /// mute toggles and lights, recall safe set from either side, presets and copies, a
 /// scoped recall naming the second.
 #[test]
@@ -525,7 +525,7 @@ fn a_linked_pairs_second_reads_as_the_pair() {
 }
 
 /// A snapshot saved before the filters' last frequencies (hpf_last, lpf_last) were kept
-/// isn't "changed" right after its recall (bug run O M5): snapshots are made what the
+/// isn't "changed" right after its recall (a bug run): snapshots are made what the
 /// desk's settings are made on loading.
 #[test]
 fn an_older_snapshot_is_unchanged_after_its_recall() {
@@ -972,6 +972,12 @@ fn a_refused_output_changes_nothing() {
         .unwrap();
     assert_eq!(c.settings().output_delay[2], 120.0);
     assert_eq!(c.settings().outputs[2], "bus:0");
+    // A source that names nothing on the desk is refused, the patch as it was.
+    for bad in ["bus:9999", "pre:0", "post:999", "in:0", "in:9999", "bus:x", "aux:1"] {
+        let e = c.command("output", &json!({"out": 3, "source": bad}));
+        assert!(e.is_err(), "{bad}");
+        assert_eq!(c.settings().outputs[2], "bus:0", "{bad}");
+    }
 }
 
 /// The typed state (refactor 4): the state a desk gives has exactly the keys its schema

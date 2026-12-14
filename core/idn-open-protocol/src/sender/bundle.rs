@@ -99,7 +99,7 @@ impl Bundle {
         // Joined only when it follows on: the same rate, channels and clock tag, and its
         // time where the held sound ends (within two samples) — a gap (a sender that
         // paused, blocks dropped on a slow path) isn't closed up. The time is the
-        // sample-counted timecode (R1-49) or the timestamp: one taken as each block was
+        // sample-counted timecode or the timestamp: one taken as each block was
         // sent is off by the sender's scheduling, far more than two samples, and nothing
         // was joined (bug run 2026-12).
         let follows = self.held.as_ref().is_some_and(|h| {

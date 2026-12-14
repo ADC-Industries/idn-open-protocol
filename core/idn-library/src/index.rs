@@ -175,7 +175,7 @@ impl Index {
     }
 
     /// The index of the library at `dir` (empty when there is none yet); an error when
-    /// its file is there but can't be read (bug run 4: read as empty, every item got a new
+    /// its file is there but can't be read (a bug run: read as empty, every item got a new
     /// id, and marks, the trash and the indexed folders were lost at the next save).
     pub fn load(dir: &Path) -> io::Result<Index> {
         let mut ix = Index {

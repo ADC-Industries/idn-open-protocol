@@ -556,7 +556,7 @@ async fn session_loop(ws: Ws, stop: &AtomicBool) {
 struct Desk {
     captures: HashMap<String, Capture>,
     injector: Arc<Mutex<Box<dyn input::Injector>>>,
-    /// What each session's viewers hold down, let go of when it stops (bug round E, E3-1).
+    /// What each session's viewers hold down, let go of when it stops (a bug round).
     held: HashMap<String, input::Held>,
     /// The chat window, opened on the first message. Replies go back as `chatreply`.
     chat: Option<crate::link::chat::ChatWindow>,

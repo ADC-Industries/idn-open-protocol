@@ -6,7 +6,7 @@ use super::*;
 /// The host, its MQTT publishing and audit records handed to a thread of its own: the hub
 /// publishes under its lock (presence as sessions come and go, talks' events), every
 /// talker's sound goes through that lock, and a retained message waits for the site
-/// broker's disk (bug review 3: a guest joining stalled every channel's sound for a disk
+/// broker's disk (a bug review: a guest joining stalled every channel's sound for a disk
 /// sync). An audit record waits for the site's database (Postgres: a round trip), and was
 /// written from Voice's own runtime, which carries everyone's sound.
 pub(super) struct QueuedHost {
@@ -37,7 +37,7 @@ impl Waiting {
 const AUDITS_MAX: usize = 10_000;
 
 /// What waits to be published: a retained topic's newest only (never dropped: a "left"
-/// lost to a full queue kept someone present on the broker; bug run 4), up to 256 others
+/// lost to a full queue kept someone present on the broker; a bug run), up to 256 others
 /// (events, messages; the oldest go first); and audit records, [`AUDITS_MAX`] at most.
 #[derive(Default)]
 struct Publishing {

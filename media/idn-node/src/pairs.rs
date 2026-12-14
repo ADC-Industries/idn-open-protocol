@@ -35,12 +35,12 @@ struct Outgoing {
     reason: String,
     /// This computer's person's word on the code (the same on both screens): the link is
     /// kept only with `Some(true)`; `Some(false)` cancels. The asking side took whoever
-    /// accepted (a machine standing in for the one asked, or a code that differed; bug
-    /// round E, E3-3).
+    /// accepted (a machine standing in for the one asked, or a code that differed; a bug
+    /// round).
     confirmed: Option<bool>,
     /// Which request this is: a second request replaced the first while its thread still
     /// waited, which then took the second's confirmation as its own and linked with no
-    /// code compared (bug round F, F6-2).
+    /// code compared (a bug round).
     serial: u64,
 }
 
@@ -98,7 +98,7 @@ pub struct Pairs {
     once: Mutex<HashMap<String, Once>>,
     /// Set when the Node stops: its listener ends and lets go of its port (it never did:
     /// a Node started again in the same process got another port, and peers linking by
-    /// address reached the old one's thread; bug run 4).
+    /// address reached the old one's thread; a bug run).
     stopped: AtomicBool,
 }
 
@@ -156,7 +156,7 @@ impl Pairs {
             .filter(|l| !l.once)
             .fold(Element::new("pairs"), |e, l| e.with_child(l.to_element()));
         // Whole or not at all (written in place, a power cut mid-write lost every link at
-        // the next start; bug round F, F6-7). Kept under the list's lock: saves in order.
+        // the next start; a bug round). Kept under the list's lock: saves in order.
         if let Err(x) = idn_common::fsutil::write_atomic(&self.path, e.to_xml().as_bytes()) {
             idn_common::log::log_or_stderr(&format!("idn-node: {}: {x}", self.path.display()));
         }
@@ -199,7 +199,7 @@ impl Pairs {
 
     fn said(&self, ok: bool, text: String) {
         // What another computer sent (a refusal's reason) is in it: no line breaks or other
-        // control characters, at most 200 characters (bug run I5-4: a peer could write
+        // control characters, at most 200 characters (a bug run: a peer could write
         // its own lines into the log).
         let text: String = text
             .chars()
@@ -434,7 +434,7 @@ impl Pairs {
         }
         // The request heard before the one place is taken: a connection that sends
         // nothing held it, and every real request was refused for as long as it kept
-        // reconnecting (bug round E, E3-4).
+        // reconnecting (a bug round).
         let Ok(hello) = pair::first(&mut s) else {
             return;
         };
@@ -545,7 +545,7 @@ impl Pairs {
     /// This computer's person's word on the request it made: the codes match (`true`, the
     /// link is kept once the other accepts) or not / cancel (`false`).
     /// `code`: the one the person saw (the panel sends it): refused if it is no longer the
-    /// request's (another replaced it; F6-2).
+    /// request's (another replaced it).
     pub fn confirm(&self, ok: bool, code: Option<&str>) -> Result<(), String> {
         let mut o = self.outgoing.lock_ok();
         match o.as_mut() {
@@ -598,12 +598,12 @@ impl Pairs {
         spki: &[u8],
         changed: Changed,
     ) -> io::Result<(String, String)> {
-        // Shown at once, and one ask at a time (bug run I5-5: the panel showed nothing
+        // Shown at once, and one ask at a time (a bug run: the panel showed nothing
         // while the other computer answered, and a second click started a second ask).
         {
             let mut o = self.outgoing.lock_ok();
-            // One request at a time: not over one asking, waiting or accepted (bug run
-            // J4-10: a failed second ask replaced it, and its computer was told
+            // One request at a time: not over one asking, waiting or accepted (a bug run:
+            // a failed second ask replaced it, and its computer was told
             // "cancelled").
             if o.as_ref()
                 .is_some_and(|o| matches!(o.state, "asking" | "waiting" | "accepted"))
@@ -660,7 +660,7 @@ impl Pairs {
                     Ok(once) => {
                         let word = me.wait_confirmed(serial, &changed);
                         // Kept only when the other computer was told (it keeps the link
-                        // only then; bug run I5-3: this one kept it anyway).
+                        // only then; a bug run: this one kept it anyway).
                         let told = asking.done(word == Some(true));
                         match (word, told) {
                             (Some(true), Ok(())) => {

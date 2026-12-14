@@ -271,7 +271,7 @@ impl SceneGpu {
                 queue: self.queue.clone(),
             };
             let (coef_buf, jobs) = self.coefs.upload(&hand).map_err(|e| {
-                // Too large for its buffers: that frame alone (bug run L4-4).
+                // Too large for its buffers: that frame alone (a bug run).
                 if e.kind() == std::io::ErrorKind::FileTooLarge {
                     format!("{}{e}", crate::TOO_LARGE)
                 } else {
@@ -444,7 +444,7 @@ impl SceneGpu {
     /// each one's planes' byte offsets.
     fn upload(&mut self, sources: &[Arc<Frame>]) -> Result<Vec<[u32; 4]>, String> {
         // Coefficients past the GPU's buffers: refused before anything here changes (bug
-        // run M7-1/M7-4).
+        // runs).
         let words: usize = sources
             .iter()
             .filter_map(|p| p.coefs.as_ref())

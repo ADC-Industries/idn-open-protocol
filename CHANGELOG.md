@@ -35,6 +35,116 @@ people who integrate against the crate. Newest first.
 
 ## [Unreleased]
 
+## [v0.4.28-Beta63] — 2026-12-14 (pre-release)
+
+Crates 0.4.28. Built on v0.4.27-Beta62: the Site Manager and the Node stop and start
+again at once inside a program that hosts them (a start right after a stop failed for up
+to two minutes on Beta62, and a hosted Node restarted without its link), a stopped
+hosted Node is freed, the host's backup and staged restore, the media library over the
+machine link, the mixer's FX returns into the aux buses, loudness per bus and typed
+routing and meters, and a guide for hosts (docs/HOSTING.md). One behaviour changed: a
+machine joining its site again with another token keeps its tags (see Changed).
+Lab-run on Linux; the Windows zip is not lab-checked.
+
+### Fixed
+
+- **A Node that reaches its site by the link only warned "the Site Manager hasn't
+  answered for 15 s" while its link was connected.** The warning watched the trust
+  connection on the LAN, which such a Node doesn't have. It now counts the link: the
+  warning comes only while the link is down too.
+- **The typed device list (`device_health()`) named a machine by its token's name.** A
+  machine that joined with a token carrying a name was listed under that label there,
+  and under its own name everywhere else. It is now named by the same rule as every
+  other machine list: its Node's report, else its link record, else as enrolled.
+- **A Node stopped by the program hosting it stayed in memory.** The link client, the
+  modules and the Node's core held each other, so each stop and start of a hosted Node
+  left the old one behind for the life of the process. They now let go of each other at
+  the stop, and the stopped Node is freed.
+- **A restore staged by a program that hosts the Site Manager was never used.**
+  `backup::stage` on a Site Manager's folder held the site's machine list against a file
+  the Site Manager no longer keeps (the list is in its database), so the staged restore
+  was set aside as "not used" at every start. A host now stages through the running
+  Site Manager: `host::Handle::stage_restore(backup, passphrase, keep_api_keys,
+  keep_login_tokens)`, with the panel's rules. `backup::stage` says it is not for a Site
+  Manager's folder.
+- **A Site Manager stopped within 10 s of a join approved under a new name kept its
+  database open.** Naming the machine's Node afterwards ran on a thread that held the
+  site open for its ten tries (a machine with no Node never answers), so `host::start`
+  on the same folder failed with "Database already open" until they ended. The thread
+  no longer keeps the site open. (`idn_authority::Authority::downgrade` is new.)
+- **A machine with no Node approved under a new name was asked for its Node ten times.**
+  The Site Manager now gives up after three tries when the machine is online without a
+  Node.
+- **A stopped Site Manager could keep its files open for the length of a wait for a
+  machine.** A request waiting for a machine's Node to answer (naming it, telling it the
+  link's addresses, a log collection, an update being sent, a remote-control request)
+  waited out its whole time after the stop, up to two minutes for some, and a start on
+  the same folder meanwhile failed. The stop now ends every such wait at once
+  (`idn_authority::Authority::close`); the panel's long poll and the update rollout end
+  with it, and the thread that tells a newly approved machine the link's addresses no
+  longer keeps the site open.
+- **A hosted Node started again in the same process ran without its link.** A task of
+  the stopped Node kept its link client, and with it the link's outbox open, for the
+  life of the process; the second start could not open the outbox and went on without
+  the link, said only in the log. The stopped Node's modules were never stopped either,
+  and its local MQTT endpoint kept its port and its database: all end with the Node now.
+- **A Site Manager started again in one program tidied the network audio pools at
+  once.** The three minutes it leaves the machines to reconnect were counted from the
+  program's start, not from its own.
+- `host::Handle::stop` also waits for IDN Voice's own database to close, and a scheduled
+  backup is not begun once the stop has.
+- **idn-mixer: `output` took a source that names nothing on the desk** (`bus:9999`, a
+  channel or desk input out of range) and kept it in the output patch: refused now, with
+  the range in the reason.
+- **`host::Handle::stop` returns with the database closed.** Anything still ending is
+  waited for (15 s at most; said in the log, with the process's threads, when it took
+  over a second).
+
+### Changed
+
+- **A machine that joins its site again with another token keeps its tags.** The new
+  token's tags are added to the ones the machine has (the new one wins where both have
+  a key); before, they replaced them. A token with no tags takes none away. Tags are
+  removed with a tag change (`PUT /api/machines/{fp}/tags`, `set_tags`). A machine that
+  was revoked or had left starts with the token's tags, as before.
+
+### Added
+
+- **`host::Handle::backup(passphrase)`**: a backup of the running site, with a consistent
+  copy of its open database. `backup::make` over a running Site Manager's folder copies
+  the database file as it is written and is not a sound backup; use this (or
+  `POST /api/v1/backup`, or `backup_stopped` while it is stopped).
+- **`link::server::Config::cloudflared`**: where `cloudflared` is, said by a program that
+  hosts the Site Manager without an environment variable; used for every tunnel it runs
+  (set through the API, saved, or from the start settings). A program given in the start
+  settings' `tunnel::Settings` is now also used once the tunnel's settings are saved (it
+  was dropped then). Where it is looked for otherwise is now written down: `PATH`, and
+  on Windows `cloudflared\cloudflared.exe` under `%ProgramFiles(x86)%` and
+  `%ProgramFiles%`.
+- **The media library over the machine link.** A machine that reaches its site by the
+  link alone can now use the site's library: the program hosting the Site Manager serves
+  it (`SiteManager::serve_library`), a hosted Node's program reaches it with
+  `LinkHandle::library(timeout)`. The same `Library` calls and `Cache`; file transfers
+  resume and are checked, and go behind everything else on the link.
+  `Library::over` takes any streams (`idn_library::stream`). A library on another machine
+  than the Site Manager's is reached the same way: that machine serves it on its link
+  (`LinkHandle::serve_library`) and the Site Manager points the site's library there
+  (`SiteManager::serve_library_on`; `relay_streams` for any service).
+- **idn-mixer: an FX return into the aux buses.** An FX bus has `aux_sends` (16 places of
+  `{on, level}`), taken after its fader: a reverb or a delay in a monitor mix without a
+  matrix mix in between.
+- **idn-mixer: loudness per bus.** Any bus strip with `loudness` on is metered as the main
+  mix is; `meters.bus_lufs` has one place per bus strip (`[M, S, I]` or `null`).
+- **idn-mixer: typed routing and meters.** `Console::routing_view()` (`RoutingView`) and
+  `Console::meters_view()` (`MetersView`) for a program that holds the desk in its
+  process.
+- **docs/HOSTING.md**: a guide for programs that run the Site Manager, the desk or the
+  Node in their own process: start and stop, backup and restore, remote access, the
+  calls that block.
+- **idn-mixer docs**: the shape of `Console::routing()` and the names and channel counts a
+  `route` takes; plugins on every bus strip (`{"fx": N}` and the others); `to_main` on FX
+  buses; the meters' `late` and `bus_late`; the stream bus's loudness.
+
 ## [v0.4.27-Beta62] — 2026-12-13 (pre-release)
 
 Crates 0.4.27. Built on v0.4.26-Beta61-PraisingPanda: the known issue of that release
@@ -1537,7 +1647,7 @@ entries further down are history.
   - idn-iem: replacing the event callback waits for calls of the old one.
   - Voice: an all-call lets go of a channel's floor when it loses talk there.
 
-- Bug run S:
+- A bug run:
   - Login limits count each address on its own and an IPv6 /64 at the per-name limit,
     so one phone can't lock a LAN out; Voice channel passwords use the shared limiter,
     per client address and per channel, and only a wrong password counts.
@@ -2880,7 +2990,7 @@ day's own changes). The crates stay 0.3.4.
   `CaptionsSetting::lang`; `SiteCommand::Relay` is a new variant (an exhaustive `match`
   adds it); `idn_captions::MODEL_LIST` / `MODEL_PINS` are now 9 long.
 
-### Fixed (bug run B, 2026-11-25: public APIs, Windows, recovery, today's changes)
+### Fixed (a bug run, 2026-11-25: public APIs, Windows, recovery, today's changes)
 
 - Pairing relays: the program hosting the Node is recognised by its process, not its
   executable's path (on Windows the paths never matched, and on Linux not after an
@@ -2916,7 +3026,7 @@ day's own changes). The crates stay 0.3.4.
   is sent again; Voice recordings that couldn't be written aren't listed; PTZ recalls
   start again after a failed thread start.
 
-### Fixed (bug run A, 2026-11-25, by kind of bug)
+### Fixed (a bug run, 2026-11-25, by kind of bug)
 
 - Security:
   - Pairing relays: on a relay machine only the program hosting its IDN Node

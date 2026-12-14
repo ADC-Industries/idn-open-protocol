@@ -125,7 +125,7 @@ pub fn main() {
     opts.node = node.clone();
     secure_args.node = node;
     // With --trust-dir, the doctor enrols as a site-trust device and tests as one
-    // (secure/2); it used to accept the flag and silently test unencrypted (R1-138).
+    // (secure/2); it used to accept the flag and silently test unencrypted.
     opts.secure = secure_args.config_with(
         &args,
         server.as_deref(),

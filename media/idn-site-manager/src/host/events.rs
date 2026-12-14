@@ -111,25 +111,43 @@ fn send_link_urls(a: &Authority, fp: &str, urls: String) {
     if urls.is_empty() {
         return;
     }
-    let (a, fp) = (a.clone(), fp.to_owned());
+    // The site not kept open by this thread: it holds a weak handle, taken for each try,
+    // and ends once the site is stopping.
+    let (a, fp) = (a.downgrade(), fp.to_owned());
     let _ = std::thread::Builder::new()
         .name("idn-link-urls".into())
         .spawn(move || {
             let until = std::time::Instant::now() + Duration::from_secs(120);
+            // Tries at a machine that is connected without an IDN Node: there is nothing
+            // to tell there.
+            let mut no_node = 0;
             while std::time::Instant::now() < until {
-                let online = a
-                    .devices()
-                    .iter()
-                    .any(|d| d.fingerprint == fp && d.online && !d.revoked);
-                if online
-                    && a.set_node(
-                        &fp,
-                        &[("link_urls", urls.as_str())],
-                        Duration::from_secs(10),
-                    )
-                    .is_ok()
                 {
-                    return;
+                    let Some(a) = a.upgrade() else { return };
+                    if a.closing() {
+                        return;
+                    }
+                    let online = a
+                        .devices()
+                        .iter()
+                        .any(|d| d.fingerprint == fp && d.online && !d.revoked);
+                    if online {
+                        if !a.node_online(&fp) {
+                            no_node += 1;
+                            if no_node >= 3 {
+                                return;
+                            }
+                        } else if a
+                            .set_node(
+                                &fp,
+                                &[("link_urls", urls.as_str())],
+                                Duration::from_secs(10),
+                            )
+                            .is_ok()
+                        {
+                            return;
+                        }
+                    }
                 }
                 std::thread::sleep(Duration::from_secs(2));
             }

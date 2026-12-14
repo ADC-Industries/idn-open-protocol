@@ -13,7 +13,7 @@ use idn_open_protocol::xml::Element;
 use serde_json::Value;
 
 /// The machines whose network audio device can run the pool for `device`, in a fixed order
-/// (by fingerprint; bug run M5-4: the reports' order was a hash's): each one's own list has
+/// (by fingerprint; a bug run: the reports' order was a hash's): each one's own list has
 /// it, its own device read too (or only the one named). For an output (`out`), not a
 /// machine whose desk works in its device (its outputs are the desk's).
 fn pool_machines(reports: &[NodeReport], device: &str, machine: &str, out: bool) -> Vec<String> {
@@ -47,7 +47,7 @@ fn pool_machine(reports: &[NodeReport], device: &str, machine: &str) -> Result<S
 /// Asks the Node `fp` for a pool change: its answer's attributes, or why not.
 /// Why a machine didn't do it, and whether another machine may (it refused); a machine
 /// not answering in time may still be doing it, and an IDN route that failed fails on
-/// any (bug run N2-6, N6-20: the next machine took the same channel, or another pool
+/// any (a bug run: the next machine took the same channel, or another pool
 /// channel each).
 struct Failed(String, bool);
 
@@ -97,9 +97,9 @@ pub(super) fn request(a: &Authority, v: &Value) -> Result<String, String> {
                 .into(),
         );
     }
-    // A machine's own IDN device isn't fed from here, whichever machine is asked (bug run
-    // L2-7, as K5-3 for the stage 1b changes); said as such, before which machine (lab
-    // Alpha84 533(g): "no machine … reads" was said).
+    // A machine's own IDN device isn't fed from here, whichever machine is asked (a bug run,
+    // as an earlier fix for the stage 1b changes); said as such, before which machine (lab
+    // round: "no machine … reads" was said).
     if t("dir") == "out" && netaudio::own_device(&reports, &device) {
         return Err(format!(
             "{device} is a machine's own IDN network audio device: route to it in IDN"
@@ -116,8 +116,8 @@ pub(super) fn request(a: &Authority, v: &Value) -> Result<String, String> {
             }
         ));
     }
-    // Each in turn until one does it (M5-4: one refusing, the next may not); only after a
-    // refusal (N2-6).
+    // Each in turn until one does it (one refusing, the next may not); only after a
+    // refusal.
     let mut why = String::new();
     for fp in &machines {
         match request_on(a, v, fp, &device) {
@@ -205,14 +205,14 @@ fn request_on(a: &Authority, v: &Value, fp: &str, device: &str) -> Result<String
         other => return Err(Failed(format!("dir {other:?}: in or out"), false)),
     };
     // (No sweep here: the reports don't carry the new route for a moment, and the channel
-    // just used could go with it (bug run L2-1); the watch thread's every 30 s does.)
+    // just used could go with it (a bug run); the watch thread's every 30 s does.)
     Ok(did)
 }
 
-/// Each machine's routes from the pools' sources, kept a while after it goes (bug run
-/// L2-2: a machine offline for 30 s lost its pool channels, its routes then silent or on
+/// Each machine's routes from the pools' sources, kept a while after it goes (a bug run:
+/// a machine offline for 30 s lost its pool channels, its routes then silent or on
 /// another device's sound when it came back).
-/// Kept on disk (`pool-routes.json`) until the machine reports again (bug run M5-2: a PC off
+/// Kept on disk (`pool-routes.json`) until the machine reports again (a bug run: a PC off
 /// for 30 min, or the Site Manager restarted, and its pool inputs were let go).
 type Remembered = std::collections::BTreeMap<String, (u64, Vec<(String, u16)>)>;
 static REMEMBERED: std::sync::Mutex<Option<Remembered>> = std::sync::Mutex::new(None);
@@ -221,7 +221,7 @@ const REMEMBER_S: u64 = 90 * 24 * 3600;
 const ROUTES_FILE: &str = "pool-routes.json";
 
 /// (One that can't be read is set aside and said: read as none, the next sweep wrote it
-/// over and released the pool channels of machines briefly away; bug run 4.)
+/// over and released the pool channels of machines briefly away; a bug run.)
 fn load_remembered(dir: &std::path::Path) -> Remembered {
     match idn_common::fsutil::load_saved(&dir.join(ROUTES_FILE), |b| {
         serde_json::from_slice::<Remembered>(b).ok()
@@ -235,17 +235,17 @@ fn load_remembered(dir: &std::path::Path) -> Remembered {
 }
 /// No sweep sooner than this after the Site Manager starts (every machine reconnected).
 const SETTLE: Duration = Duration::from_secs(180);
-static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// [`sweep`] on a thread of its own, one at a time (bug run L2-5: a Node that didn't answer
+/// [`sweep`] on a thread of its own, one at a time (a bug run: a Node that didn't answer
 /// held the watch thread up to 8 s a machine).
 /// `dir`: the Site Manager's folder (routes remembered there); `held`: the saved routing
-/// presets' routes (source, channel from 0), which count as in use (bug run M5-3).
+/// presets' routes (source, channel from 0), which count as in use (a bug run).
 pub(super) fn sweep_later(a: &Authority, dir: &std::path::Path, held: Vec<(String, u16)>) {
     use std::sync::atomic::Ordering;
-    let first = *FIRST.get_or_init(std::time::Instant::now);
-    if first.elapsed() < SETTLE || SWEEPING.swap(true, Ordering::Relaxed) {
+    // (Counted from this Site Manager's start, not the program's: one started again in
+    // the same program swept at once, before its machines were back.)
+    if a.open_for() < SETTLE || SWEEPING.swap(true, Ordering::Relaxed) {
         return;
     }
     let (a, dir) = (a.clone(), dir.to_owned());
@@ -327,7 +327,7 @@ pub(super) fn sweep(a: &Authority, dir: &std::path::Path, held_by_presets: &[(St
                     .collect::<Vec<_>>()
                     .join(","),
             );
-        // Said when it fails (L2-5: a pool whose sweeps fail never lets a channel go).
+        // Said when it fails (otherwise a pool whose sweeps fail never lets a channel go).
         if let Err(Failed(e, _)) = ask(a, &r.fingerprint, e) {
             idn_open_protocol::log::log(&format!(
                 "site manager: network audio pool on {}: {e}",

@@ -220,8 +220,8 @@ impl ProgramSound {
             offset
         };
         // From the last frame's gain to this one's across the frame: one step a frame
-        // was heard as zipper noise in a fade to black, a click on a gain change (bug
-        // round F, F7-6).
+        // was heard as zipper noise in a fade to black, a click on a gain change (a bug
+        // round).
         let from = last_gain.unwrap_or(gain);
         *last_gain = Some(gain);
         for ch in &mut channels {

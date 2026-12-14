@@ -22,7 +22,7 @@ pub struct BrowseOptions {
 pub(super) struct Instance {
     label: String,
     /// The instance's name as labels (a label may hold a '.', so the joined key can't be
-    /// split back: R1-95).
+    /// split back).
     name: Name,
     srv: Option<(Name, u16)>,
     txt: Option<Vec<Vec<u8>>>,
@@ -406,7 +406,7 @@ impl MdnsQuerier {
             .chain(self.oneshot.iter().map(|(_, s)| s))
         {
             // At most 256 per socket per call: a flood (a switching loop replicating
-            // multicast) must not starve queries, expiry and the stop check (R1-97).
+            // multicast) must not starve queries, expiry and the stop check.
             for _ in 0..256 {
                 let Ok((n, _)) = s.recv_from(&mut buf) else {
                     break;

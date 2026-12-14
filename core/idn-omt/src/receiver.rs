@@ -102,7 +102,7 @@ struct Shared {
     preview: AtomicBool,
     stop: AtomicBool,
     /// Decoded pictures waiting to be taken: at most [`PICTURES_WAITING`] (16 of 8K
-    /// pictures was gigabytes; bug round E, E1-2).
+    /// pictures was gigabytes; a bug round).
     pictures: std::sync::atomic::AtomicUsize,
 }
 
@@ -370,7 +370,7 @@ impl Receiver {
         if audio {
             let s = sh.clone();
             // (The video thread already running is stopped if this one can't start: it
-            // reconnected for ever with no receiver to stop it; E1-6.)
+            // reconnected for ever with no receiver to stop it.)
             if let Err(e) = std::thread::Builder::new()
                 .name("idn-omt-recv-audio".into())
                 .spawn(move || run(&s, false))
@@ -473,7 +473,7 @@ fn run(sh: &Arc<Shared>, video: bool) {
     let mut lookup = Lookup::new(&sh.source, resolve);
     while !sh.stop.load(Ordering::Relaxed) {
         // From the connection, not before the lookup: a named source's lookup takes its
-        // 2 s whatever happens (bug run I5-2: such receivers never backed off), and a
+        // 2 s whatever happens (a bug run: such receivers never backed off), and a
         // source that is down (no connection) is tried every second as before.
         let mut connected: Option<std::time::Instant> = None;
         let r = (|| -> io::Result<()> {
@@ -639,7 +639,7 @@ fn run(sh: &Arc<Shared>, video: bool) {
         } else {
             0
         };
-        // In short steps, ending when the receiver is dropped (bug run K7-4: up to 16 s
+        // In short steps, ending when the receiver is dropped (a bug run: up to 16 s
         // with its threads and connection state kept).
         let until = std::time::Instant::now() + Duration::from_secs(1 << quick.saturating_sub(1));
         while !sh.stop.load(Ordering::Relaxed) && std::time::Instant::now() < until {

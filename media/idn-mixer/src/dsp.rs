@@ -665,7 +665,8 @@ impl Default for Loudness {
             z: [[[0.0; 4]; 2]; 2],
             acc: 0.0,
             count: 0,
-            blocks: std::collections::VecDeque::new(),
+            // (Room for its 30 from the start: none made while it runs.)
+            blocks: std::collections::VecDeque::with_capacity(32),
             gates: vec![(0, 0.0); GATE_BINS],
             k: k_weight(crate::desk::rate_hz()),
             block: (crate::desk::rate_hz() / 10) as usize,
@@ -673,7 +674,7 @@ impl Default for Loudness {
     }
 }
 
-/// BS.1770's K-weighting at `rate` Hz (bug run J2-2: the 48 kHz coefficients were used at
+/// BS.1770's K-weighting at `rate` Hz (a bug run: the 48 kHz coefficients were used at
 /// every rate): the high shelf and the high-pass from their analogue prototypes (the
 /// standard's frequencies, gains and Qs), bilinear; at 48 kHz the standard's own values.
 pub fn k_weight(rate: u32) -> [[f64; 5]; 2] {
@@ -806,6 +807,14 @@ impl Loudness {
     /// Starts the integrated loudness again (a new service).
     pub fn reset_integrated(&mut self) {
         self.gates.iter_mut().for_each(|g| *g = (0, 0.0));
+    }
+
+    /// Starts the whole meter again (one turned off and on): nothing made or freed.
+    pub fn reset(&mut self) {
+        self.z = [[[0.0; 4]; 2]; 2];
+        (self.acc, self.count) = (0.0, 0);
+        self.blocks.clear();
+        self.reset_integrated();
     }
 }
 

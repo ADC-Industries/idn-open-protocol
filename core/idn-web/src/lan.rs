@@ -161,7 +161,7 @@ pub fn front(
     }
     match gate.who(&r) {
         Ok(who) => {
-            // A WebSocket goes on only while its session (or token) does (bug run O2-M3).
+            // A WebSocket goes on only while its session (or token) does (a bug run).
             let still = gate.still_allowed_for(&r, &who);
             then(r, who).while_allowed(still)
         }

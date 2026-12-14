@@ -375,7 +375,7 @@ impl RemoteLink {
                                 let s = Arc::new(Session::new(conn, settings.clone(), ff.clone()));
                                 *current.lock_ok() = Some(s.clone());
                                 // Closed while it connected (close() found none to end):
-                                // ended here, not run on with nobody to stop it (bug run B).
+                                // ended here, not run on with nobody to stop it (a bug run).
                                 if stop.load(Ordering::Relaxed) {
                                     *current.lock_ok() = None;
                                     break;
@@ -768,7 +768,7 @@ impl Session {
         }
         drop(gone);
         // The connection closed on every way out (ended by `stop`, it stayed open with its
-        // stream threads while the next link was dialled; bug run 4).
+        // stream threads while the next link was dialled; a bug run).
         self.conn.close(&why);
         why
     }

@@ -775,7 +775,7 @@ pub(crate) fn report(
     );
     // A new member hears the group's delay at once (written once the registry is let go,
     // as `tick` does: a receiver not reading held every output's frames, which ask the
-    // registry each frame, for up to the write's 5 s; bug review 3).
+    // registry each frame, for up to the write's 5 s; a bug review).
     let say = fresh
         .then(|| reg.groups.get(&group).and_then(|g| g.delay_ms))
         .flatten();

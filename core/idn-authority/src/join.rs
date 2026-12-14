@@ -121,7 +121,7 @@ impl Authority {
             };
             // Only a remote site's link end the site's options name, or a machine marked
             // as a pairing relay, may vouch: any other member could otherwise make a
-            // pending join show a LAN address, or use up a stranger's tries (bug run S).
+            // pending join show a LAN address, or use up a stranger's tries (a bug run).
             // Without either, relayed joins count against the relayer's own address.
             let may_vouch = relay
                 || self
@@ -139,7 +139,7 @@ impl Authority {
                 .retain(|_, t| t.abs_diff(now) <= 2 * PROOF_WINDOW);
             // Bounded: full, the oldest is let go rather than this one refused (refused,
             // hellos alone through the gateway filled it, and every remote join then
-            // counted against the gateway's address again; bug run S). Replaying a let-go
+            // counted against the gateway's address again; a bug run). Replaying a let-go
             // one needs it copied on the way, and gains only that address's count.
             while st.relays_seen.len() >= MAX_RELAYS_SEEN {
                 let Some(oldest) = st

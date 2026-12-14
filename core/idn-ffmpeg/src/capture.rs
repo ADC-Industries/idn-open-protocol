@@ -980,7 +980,7 @@ impl Drop for Capture {
         self.stop.store(true, Ordering::Relaxed);
         // Waited for 3 s at most, as `Ingest`: a device that stopped giving pictures (a
         // capture card that lost its signal) holds its read for ever, and whoever stopped
-        // or replaced the capture hung with it (bug review 3). Left then; it ends when
+        // or replaced the capture hung with it (a bug review). Left then; it ends when
         // the read does.
         if let Some(t) = self.thread.take()
             && t.thread().id() != std::thread::current().id()

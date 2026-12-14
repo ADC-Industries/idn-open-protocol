@@ -193,15 +193,26 @@ impl DdnsAccess {
 }
 
 impl TunnelAccess {
-    fn settings(&self, http: SocketAddr) -> io::Result<tunnel::Settings> {
-        tunnel::Settings::parse(
+    /// The tunnel to run for this setting. `program`: where the host said `cloudflared`
+    /// is ([`Config::cloudflared`], else its start settings' tunnel's); none said:
+    /// `IDN_CLOUDFLARED`, else looked for.
+    fn settings(
+        &self,
+        http: SocketAddr,
+        program: Option<&std::path::Path>,
+    ) -> io::Result<tunnel::Settings> {
+        let mut s = tunnel::Settings::parse(
             Some(&self.mode),
             self.token.as_deref(),
             self.host.as_deref(),
             idn_common::switches::value("IDN_CLOUDFLARED").as_deref(),
             &http.to_string(),
         )?
-        .ok_or_else(|| idn_common::err::invalid_input("tunnel: mode token or quick"))
+        .ok_or_else(|| idn_common::err::invalid_input("tunnel: mode token or quick"))?;
+        if let Some(p) = program {
+            s.program = Some(p.to_owned());
+        }
+        Ok(s)
     }
 
     fn shown(&self) -> TunnelAccess {
@@ -229,6 +240,15 @@ impl TunnelAccess {
 }
 
 impl SiteManager {
+    /// Where the host said `cloudflared` is: [`Config::cloudflared`], else its start
+    /// settings' tunnel's program.
+    fn cloudflared(&self) -> Option<&std::path::Path> {
+        let cfg = &self.0.cfg;
+        cfg.cloudflared
+            .as_deref()
+            .or_else(|| cfg.tunnel.as_ref().and_then(|t| t.program.as_deref()))
+    }
+
     /// The remote access setting now (tokens left out).
     pub fn remote_access(&self) -> RemoteAccess {
         let s = self.saved_settings();
@@ -279,7 +299,11 @@ impl SiteManager {
             .cfg
             .http
             .unwrap_or_else(|| ([127, 0, 0, 1], idn_common::ports::SITE_MANAGER_HTTP).into());
-        let tunnel = ra.tunnel.as_ref().map(|t| t.settings(http)).transpose()?;
+        let tunnel = ra
+            .tunnel
+            .as_ref()
+            .map(|t| t.settings(http, self.cloudflared()))
+            .transpose()?;
         ra.site_media.check()?;
         let public =
             machine_links::quic_public_checked(ra.quic_public.as_deref()).map_err(|_| {
@@ -428,7 +452,7 @@ impl SiteManager {
                 .ok()
         });
         let t = r.tunnel.as_ref().and_then(|t| {
-            t.settings(http)
+            t.settings(http, self.cloudflared())
                 .inspect_err(|e| idn_open_protocol::log::log(&format!("tunnel: {e}")))
                 .ok()
         });
@@ -528,6 +552,32 @@ impl SiteManager {
             } else {
                 Reached::No
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tunnel set through the API has no program of its own: the one its host said is
+    /// run; none said, it is looked for.
+    #[test]
+    fn an_api_set_tunnel_runs_the_program_its_host_said() {
+        let t = TunnelAccess {
+            mode: "quick".into(),
+            token: None,
+            token_set: false,
+            host: None,
+        };
+        let http: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let said = std::path::Path::new("/opt/host/cloudflared");
+        assert_eq!(
+            t.settings(http, Some(said)).unwrap().program.as_deref(),
+            Some(said)
+        );
+        if idn_common::switches::value("IDN_CLOUDFLARED").is_none() {
+            assert_eq!(t.settings(http, None).unwrap().program, None);
         }
     }
 }

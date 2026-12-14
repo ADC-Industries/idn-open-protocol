@@ -83,7 +83,7 @@ pub fn claim(
         }
     }
     server.reserve(group);
-    // Checked again with it held (§2.6 step 3; bug run I3-11): two devices that
+    // Checked again with it held (§2.6 step 3; a bug run): two devices that
     // picked one group at once both see the other; this one moves.
     if idn_aoip_device::mdns::group_taken(ip, group) {
         server.release(group);

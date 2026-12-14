@@ -105,8 +105,8 @@ impl Server {
     /// Serves `listener` until `stop`, each connection on a thread of its own. Returns at
     /// once, with the accept thread: once `stop` is set, the listener is closed (its port
     /// free), the WebSockets end (within about a second) and the connections are waited
-    /// for (up to 3 s) before the thread ends, so joining it is a whole stop (bug run
-    /// O-M5: a host's stop left the port taken and a client's WebSocket keeping the
+    /// for (up to 3 s) before the thread ends, so joining it is a whole stop (a bug run:
+    /// a host's stop left the port taken and a client's WebSocket keeping the
     /// state).
     pub fn start(
         self,
@@ -283,7 +283,7 @@ fn taken(resp: &Response) -> Option<(RunSocket, Option<StillAllowed>)> {
 }
 
 /// An upgraded connection as a server's WebSocket: messages and frames of 1 MiB at most
-/// (bug run O2-L8: tungstenite's 64 MiB passed by the bodies' 64 KiB), ended as soon as
+/// (a bug run: tungstenite's 64 MiB passed by the bodies' 64 KiB), ended as soon as
 /// `still` says it may no longer go on (looked at about once a second).
 fn socket(io: Box<dyn Duplex>, still: Option<StillAllowed>) -> WebSocket {
     let io: Box<dyn Duplex> = match still {

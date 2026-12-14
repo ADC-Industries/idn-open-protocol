@@ -52,7 +52,7 @@ pub(crate) fn changes_socket(ip: Ipv4Addr) -> std::io::Result<UdpSocket> {
 /// protocol 0xFFFF, a 32-byte header, its length right, type `07 xx 01 02`; a lab check:
 /// devices send the change in this form, not the ARC one). Only that type: board,
 /// product, network and clock status go to the same port whenever a controller asks
-/// (bug run I3-7: a controller polling the clock had every device read every second).
+/// (a bug run: a controller polling the clock had every device read every second).
 pub(crate) fn is_status(d: &[u8]) -> bool {
     d.len() >= 32
         && d[..2] == [0xFF, 0xFF]

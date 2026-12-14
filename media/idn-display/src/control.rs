@@ -61,7 +61,7 @@ impl App {
                     }
                     let code = format!("{code:?}");
                     // Held only once the press went (one not sent, control off for a
-                    // moment, was let go of later as if held; E8-8).
+                    // moment, was let go of later as if held).
                     let sent = self.send(&[Control::Key {
                         code: code.clone(),
                         down,

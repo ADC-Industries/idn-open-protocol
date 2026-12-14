@@ -491,3 +491,114 @@ fn typed_commands_run_on_a_console() {
     );
     assert!(schema()["$schema"].is_string());
 }
+
+#[test]
+fn the_typed_meters_say_what_the_json_meters_say() {
+    use crate::desk::{BUS_STRIPS, STREAM_STRIP};
+    let c = Console::start(crate::engine::ConsoleConfig {
+        name: "Typed meters".into(),
+        channels: 8,
+        mdns: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    c.run(Command::Bus {
+        bus: BusRef::Aux(2),
+        patch: one("loudness", json!(true)),
+    })
+    .unwrap();
+    // A few blocks, so the meters are filled.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let (v, j) = (c.meters_view(), c.meters());
+    let near = |a: f32, b: &Value| (f64::from(a) - b.as_f64().unwrap()).abs() < 3.0;
+    assert_eq!(v.channels.len(), j["ch"].as_array().unwrap().len());
+    assert_eq!(v.outputs.len(), j["out"].as_array().unwrap().len());
+    assert_eq!(v.buses.len(), BUS_STRIPS);
+    assert_eq!(j["bus_lufs"].as_array().unwrap().len(), BUS_STRIPS);
+    for (i, ch) in v.channels.iter().enumerate() {
+        assert!(near(ch.input.peak, &j["ch"][i][0]), "channel {i}");
+        assert!(near(ch.output.rms, &j["ch"][i][3]), "channel {i}");
+    }
+    // The strips in the meters' order, named as the commands name them.
+    assert_eq!(v.buses[0].name, "main");
+    assert_eq!(v.buses[2].name, "aux 2");
+    assert_eq!(v.buses[STREAM_STRIP].name, "stream");
+    assert_eq!(v.buses[BUS_STRIPS - 1].name, "headphones");
+    // Loudness where it is metered: main and stream always, aux 2 turned on, no other.
+    for (k, b) in v.buses.iter().enumerate() {
+        let metered = k == 0 || k == 2 || k == STREAM_STRIP;
+        assert_eq!(b.loudness.is_some(), metered, "{}", b.name);
+        assert_eq!(!j["bus_lufs"][k].is_null(), metered, "{}", b.name);
+    }
+    assert_eq!(v.bus("aux 2").map(|b| b.late), Some(0));
+    assert_eq!(v.buses[0].loudness, Some(v.main));
+}
+
+#[test]
+fn the_typed_routing_reads_the_matrix() {
+    use idn_open_protocol::node::routing::{matrix_json, with_lock};
+    use idn_open_protocol::xml::Element;
+    let lock = idn_open_protocol::audio::LaneLock {
+        through: true,
+        fixed_ms: 2.0,
+        ppm: 0.0,
+        ended: "",
+        stopped: false,
+    };
+    let route = with_lock(
+        Element::new("route")
+            .with_attr("ch", "3")
+            .with_attr("tx", "STAGE (Stage box)")
+            .with_attr("tx_ch", "0")
+            .with_attr("state", "playing")
+            .with_attr("sig", "1")
+            .with_attr("via", "multicast"),
+        &lock,
+    );
+    let status = Element::new("status")
+        .with_child(
+            Element::new("audio_tx")
+                .with_attr("name", "Desk out")
+                .with_attr("channels", "8")
+                .with_attr("labels", "Main L, Main R"),
+        )
+        .with_child(
+            Element::new("audio_rx")
+                .with_attr("name", "Desk")
+                .with_attr("channels", "32")
+                .with_attr("latency_ms", "10")
+                .with_child(route)
+                // A route not yet connected: nothing but its ends.
+                .with_child(
+                    Element::new("route")
+                        .with_attr("ch", "4")
+                        .with_attr("tx", "STAGE (Stage box)")
+                        .with_attr("tx_ch", "1"),
+                ),
+        );
+    let v: views::RoutingView = serde_json::from_value(json!({
+        "audio": matrix_json(&status, "FOH"),
+        "desk": {"receiver": "Desk", "transmitter": "Desk out"},
+        "network": [{"name": "STAGE (Stage box)", "channels": 16},
+                    {"name": "ELSEWHERE (x)", "channels": null}],
+    }))
+    .unwrap();
+    assert_eq!(v.desk.receiver, "Desk");
+    let tx = &v.audio.transmitters[0];
+    assert_eq!((tx.name.as_str(), tx.channels, tx.machine.as_str()), ("Desk out", 8, "FOH"));
+    assert_eq!(tx.labels, ["Main L", "Main R"]);
+    let rx = &v.audio.receivers[0];
+    assert_eq!((rx.name.as_str(), rx.channels, rx.latency_ms), ("Desk", 32, Some(10)));
+    let r = &rx.routes[0];
+    assert_eq!((r.ch, r.tx.as_str(), r.tx_ch), (Some(3), "STAGE (Stage box)", Some(0)));
+    assert!(r.signal);
+    assert_eq!(r.via.as_deref(), Some("network"));
+    assert_eq!(r.cast.as_deref(), Some("multicast"));
+    assert_eq!(r.lock.as_ref().map(|l| l.state.as_str()), Some("locked"));
+    assert_eq!(r.cost, None);
+    let idle = &rx.routes[1];
+    assert_eq!((idle.ch, idle.signal, idle.via.as_deref()), (Some(4), false, None));
+    assert_eq!(idle.lock, None);
+    assert_eq!(v.network[0].channels, Some(16));
+    assert_eq!(v.network[1].channels, None);
+}

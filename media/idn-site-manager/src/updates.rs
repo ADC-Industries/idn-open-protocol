@@ -728,6 +728,12 @@ impl Updates {
     ) -> Vec<SendResult> {
         let mut out = Vec::with_capacity(to.len());
         for some in to.chunks(sends_at_once()) {
+            // The site stopping: the rest said so at once, not each asked and waited for.
+            if self.authority.closing() {
+                let n = out.len();
+                out.extend(to[n..].iter().map(|(fp, ..)| (fp.clone(), Err("the site is stopping".to_owned()))));
+                break;
+            }
             out.extend(self.send_some(some, r, token, when, by));
         }
         out
@@ -1208,6 +1214,10 @@ impl Updates {
             .filter_map(|fp| census.iter().find(|(f, ..)| f == fp))
             .collect();
         for some in reach.chunks(sends_at_once()) {
+            // The site stopping: the job stays as it is, sending, for the next start.
+            if self.authority.closing() {
+                return;
+            }
             let sent = self.send_some(some, &r, token, &when, &by);
             self.rest_sent(token, sent, None);
         }

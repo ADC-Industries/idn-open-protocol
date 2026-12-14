@@ -130,7 +130,7 @@ impl Geq {
 /// A graphic EQ playing: a bell a band a side, only the bands not at 0 dB run. Each band
 /// glides to its setting (1 dB a block at most), and switching the EQ off glides every
 /// band to 0 dB: a step was a click, and each change rebuilt the band list on the clock
-/// thread (bug round F, F7-7, F7-8).
+/// thread (a bug round).
 #[derive(Clone)]
 pub struct GeqState {
     /// Each band's gain as it plays now, dB.
@@ -451,7 +451,7 @@ impl FxState {
     }
 
     /// Makes (or drops) the unit for `e`'s kind now, off the clock thread: made in `run`,
-    /// a reverb's buffers were allocated (and the old freed) on it (bug round F, F7-8).
+    /// a reverb's buffers were allocated (and the old freed) on it (a bug round).
     pub fn prepare(&mut self, e: &Effect, rate: f32) {
         if self.unit.as_ref().map(FxUnit::kind) != Some(e.kind) {
             self.unit = FxUnit::new(e.kind, rate);

@@ -220,7 +220,7 @@ impl Enrollment {
     }
 
     /// Nobody but the background thread holds this enrollment any more, or it was told
-    /// to stop: its waits end (TR-4, R1-114).
+    /// to stop: its waits end.
     pub(super) fn abandoned(&self) -> bool {
         self.stop.load(Ordering::Relaxed) || self.me.get().is_some_and(|w| w.strong_count() <= 1)
     }

@@ -755,15 +755,16 @@ pub struct Bus {
     pub pre: bool,
     /// Aux buses: stereo (groups and matrix mixes always are).
     pub stereo: bool,
-    /// Main and aux buses: plugins after the limiter, before the fader.
+    /// Plugins after the limiter, before the fader (every bus: main, aux, groups, matrix
+    /// mixes, FX buses, stream, headphones).
     pub inserts: Vec<Insert>,
-    /// Groups: into the main bus after their fader.
+    /// Groups and FX buses: into the main bus after their fader.
     pub to_main: bool,
-    /// Matrix mixes: their sources (main, aux 1–16, groups 1–8, FX 1–4) and levels.
+    /// Matrix mixes: their sources (main, aux 1–16, groups 1–8, FX 1–8) and levels.
     pub sources: Vec<SendTo>,
     /// Matrix mixes: the sources' names, in the same order, as saved (`main`, `aux 3`,
     /// `group 2`, `fx 1`): a desk saved with another layout is put in place by name, not
-    /// by place (bug run 5, 3-7b: the places moved when the aux went from 8 to 16).
+    /// by place (a bug run: the places moved when the aux went from 8 to 16).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub source_names: Vec<String>,
     /// Heard on the headphones (the monitor bus) while on (§M.11).
@@ -780,6 +781,13 @@ pub struct Bus {
     pub geq: crate::fx::Geq,
     /// Recall safe (§M.15): a snapshot's recall leaves this bus as it is.
     pub safe: bool,
+    /// FX buses: its return's sends into the aux buses (aux 1–16 in order; `on` and
+    /// `level`, the rest unused), after its fader: an effect in a monitor mix. Whether it
+    /// also goes into the main bus is `to_main`'s.
+    pub aux_sends: Vec<SendTo>,
+    /// Its loudness is metered (LUFS, as the main mix's: `meters.bus_lufs`). The main
+    /// bus's and the stream bus's always are.
+    pub loudness: bool,
 }
 
 impl Default for Bus {
@@ -806,6 +814,8 @@ impl Default for Bus {
             effect: crate::fx::Effect::default(),
             geq: crate::fx::Geq::default(),
             safe: false,
+            aux_sends: Vec::new(),
+            loudness: false,
         }
     }
 }
@@ -929,11 +939,12 @@ pub struct Meters {
     pub channel_gr: Vec<(f32, f32, f32, f32)>,
     /// Per output channel.
     pub outputs: Vec<Meter>,
-    /// Blocks whose plugins didn't finish in time (passed on dry): per channel (on a
-    /// linked pair's first), and per bus (main, then the aux buses).
+    /// Blocks whose plugins didn't finish in time (passed on dry), counted since the desk
+    /// started: per channel (on a linked pair's first), and per bus strip (main, the aux
+    /// buses, the groups, the matrix mixes, the FX buses, the stream bus, the headphones).
     pub channel_late: Vec<u64>,
     pub bus_late: Vec<u64>,
-    /// Per bus strip (main, aux, groups, matrix, FX, headphones): compressor and limiter
+    /// Per bus strip (main, aux, groups, matrix, FX, stream, headphones): compressor and limiter
     /// gain reduction, dB.
     pub bus_gr: Vec<(f32, f32)>,
     /// The main bus's loudness, LUFS: momentary (400 ms) and short-term (3 s).
@@ -943,6 +954,10 @@ pub struct Meters {
     pub lufs_i: f32,
     /// The stream bus's loudness: momentary, short-term and integrated.
     pub stream_lufs: (f32, f32, f32),
+    /// Per bus strip (the order of `bus_late`): its loudness, momentary, short-term and
+    /// integrated, where it is metered (the main and stream buses, and each bus with
+    /// `loudness` on); `None` elsewhere.
+    pub bus_lufs: Vec<Option<(f32, f32, f32)>>,
     /// Per channel: what the automix, the duckers and audio-follows-video do to it
     /// together, dB (0: nothing).
     pub channel_auto: Vec<f32>,

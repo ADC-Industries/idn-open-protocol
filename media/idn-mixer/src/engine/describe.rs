@@ -430,7 +430,7 @@ mod tests {
     }
 
     /// Only an odd-numbered channel leads a pair: `link` on an even-numbered one (a
-    /// settings file's) doesn't make it or the next a pair (bug run O M6).
+    /// settings file's) doesn't make it or the next a pair (a bug run).
     #[test]
     fn an_even_channels_link_is_no_pair() {
         let mut s = Settings::new(4);
@@ -446,7 +446,7 @@ mod tests {
     }
 
     /// The latency through the desk counts noise suppression's while a channel on the
-    /// desk has it on (bug run O L1).
+    /// desk has it on (a bug run).
     #[test]
     fn the_latency_counts_noise_suppression() {
         let c = console("Latency test");

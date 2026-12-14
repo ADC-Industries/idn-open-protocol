@@ -51,7 +51,7 @@ test-group = 'real-time'
 filter = 'package(idn-ffmpeg) & binary(all) & test(/^(player|gateway)::/)'
 test-group = 'ffmpeg-media'
 
-# The router's stray-picture test loads four cores on purpose (bug run I5-7): one at a time
+# The router's stray-picture test loads four cores on purpose (a bug run): one at a time
 # with the other real-time tests.
 [[profile.default.overrides]]
 filter = 'package(idn-open-protocol) & binary(all) & test(/^router::.*(old_source|no_picture_of_the_old_source)/)'

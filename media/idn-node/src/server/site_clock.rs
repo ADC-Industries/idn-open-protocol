@@ -201,7 +201,7 @@ impl NodeCore {
         let e = match (&c.0, &c.2) {
             (Some(clock), _) => {
                 let st = clock.status();
-                // Said in the log once each way (bug run H: it was a `log` line nothing
+                // Said in the log once each way (a bug run: it was a `log` line nothing
                 // showed).
                 static TWO: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
@@ -220,7 +220,7 @@ impl NodeCore {
                 let now = (st.state.usable(), st.grandmaster);
                 let before = LAST.lock_ok().replace(now);
                 // Lines spaced: a flapping pair said once in 30 s, then the state it's in
-                // (bug run K4-4).
+                // (a bug run).
                 static SAID: std::sync::Mutex<Option<std::time::Instant>> =
                     std::sync::Mutex::new(None);
                 let spaced = || {
@@ -234,7 +234,7 @@ impl NodeCore {
                 if let Some((was, gm)) = before {
                     let leader = idn_open_protocol::ptp::identity_str(&now.1);
                     let off = format!("{:.0} µs", st.offset_ns / 1000.0);
-                    // One line for a takeover (K4-4: "following a new leader" and
+                    // One line for a takeover (before, "following a new leader" and
                     // "following X now" both).
                     let takeover = was != now.0
                         && !now.0
@@ -250,7 +250,7 @@ impl NodeCore {
                     // A lock won is always said (the line people look for); losses and
                     // takeovers spaced.
                     // A change held back by the spacing: the state it's in said once the
-                    // 30 s are up (bug run L1-9: the log's last word was "locked" while
+                    // 30 s are up (a bug run: the log's last word was "locked" while
                     // unlocked).
                     static HIDDEN: std::sync::atomic::AtomicBool =
                         std::sync::atomic::AtomicBool::new(false);
@@ -274,7 +274,7 @@ impl NodeCore {
                                 "site clock: leading".to_owned()
                             }
                             (true, _) => format!("site clock: locked to {leader} (offset {off})"),
-                            // It led, and now another does (not a lost lock; bug run J4-9).
+                            // It led, and now another does (not a lost lock; a bug run).
                             (false, idn_open_protocol::ptp::State::Slave { .. })
                                 if gm != now.1 =>
                             {
@@ -313,7 +313,7 @@ impl NodeCore {
             .with_attr("protocol", s.clock.protocol.name())
             .with_attr("enabled", if s.clock.on { "true" } else { "false" });
         // The domain set, also with no PTP running (a form filled from a state without it
-        // put the machine on domain 0: bug run H).
+        // put the machine on domain 0: a bug run).
         if e.attr("domain").is_none() {
             e.with_attr("domain", &s.clock.domain.to_string())
         } else {

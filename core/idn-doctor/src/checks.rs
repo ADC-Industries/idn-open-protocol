@@ -856,7 +856,7 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
                     .fix("Give the source the site's passphrase, or enrol both in the site.")
                 } else if st.secure_fallback {
                     // Encrypted all the same: the blocked UDP is the receive check's to say
-                    // (lab 600 on Lab25a: the fix sat here while receiving read ok).
+                    // (a lab round: the fix sat here while receiving read ok).
                     Check::new(
                         g,
                         ids::MEDIA_ENCRYPTION,
@@ -882,7 +882,7 @@ impl<F: FnMut(Progress<'_>)> Run<'_, F> {
             fact.via = via;
             fact.rtt_ms = st.rtt_ms.filter(|r| r.is_finite());
             let c = if st.video_errors > 0 || st.hx_discarded > 0 {
-                // Say what actually went wrong (R1-139).
+                // Say what actually went wrong.
                 let mut why = Vec::new();
                 if st.video_errors > 0 {
                     why.push(format!(

@@ -1,0 +1,458 @@
+# Hosting IDN in your own program
+
+This page is for a program that runs parts of IDN inside its own process: the Site
+Manager, the mixing desk, or the IDN Node. It covers how each starts and stops, what its
+handle offers, backups, remote access, and which calls block.
+
+| Part | Crate | Entry point |
+|---|---|---|
+| Site Manager | `idn-site-manager` | `idn_site_manager::host::start(Config, say) -> io::Result<Handle>` |
+| Mixing desk | `idn-mixer` | `idn_mixer::Console::start(ConsoleConfig) -> io::Result<Console>` |
+| IDN Node | `idn-node` | `idn_node::host::start(Config) -> io::Result<Handle>` |
+
+The HTTP APIs, the push channels and every command body are in
+[MEDIA-API.md](MEDIA-API.md). The protocol library itself (outputs, inputs, discovery) is
+in [INTEGRATION.md](INTEGRATION.md). The examples below are short sketches, not complete
+programs. Runnable ones are `media/idn-mixer/examples/desk_integration.rs` and
+`media/idn-node/examples/hosted_link.rs`.
+
+## 1. Hosting the Site Manager
+
+`idn_site_manager::host` runs the site authority, the discovery server, the Site
+Manager's HTTPS API, the mDNS announcement, the site's events and, if you ask for it, the
+link component, all in your process.
+
+```rust
+pub fn start(cfg: Config, say: impl Fn(String) + Send + Sync + 'static) -> io::Result<Handle>
+```
+
+`say` gets the lines the program would print: what it did, and the authority's events
+(join requests, approvals, refusals).
+
+### `Config`
+
+`Config` has no `Default`: give every field.
+
+| Field | Type | What it does |
+|---|---|---|
+| `dir` | `PathBuf` | The Site Manager's folder: the site's keys, users, templates, audit, saved routes. |
+| `passphrase` | `Option<String>` | The keys' passphrase, when they are kept encrypted. |
+| `discovery_port` | `u16` | The discovery server's port (`idn_open_protocol::discovery::ds::DEFAULT_PORT`, 5959). `Handle::discovery_port()` says the port bound. |
+| `api_port` | `Option<u16>` | The HTTPS API (`idn_site_manager::PANEL_PORT`, 29202). `None`: no API. `Some(0)`: a free port. No other port is ever tried. |
+| `announce` | `bool` | Announce the site on mDNS. |
+| `open_new_site` | `Option<Duration>` | A site with no machines yet opens its window for machines this long at the start. |
+| `password` | `Option<String>` | The site password, set at the start. One that is refused (too short) is logged; the site keeps its own. |
+| `restored` | `bool` | A backup was put in the folder just before. This machine's certificate is made from the restored keys for its Node. |
+| `host` | `Option<(String, String)>` | This machine for that certificate: its device key's SPKI (hex) and its name. `None`: read from `IDN_SITE_HOST_SPKI` / `IDN_SITE_HOST_NAME`. |
+| `voice` | `bool` | IDN Voice (§SM.12): its HTTPS on `IDN_VOICE_HTTPS` (default port 29203; `off`: none), and at `/voice` on the link's HTTP port when the link runs. |
+| `link` | `Option<LinkComponent>` | The link component (§SM.2.5): machines from outside, and the `/api/…` API on HTTP. `None`: none. |
+
+`LinkComponent` has three fields:
+
+- `http: SocketAddr`: the HTTP address (`/healthz`, `/idn/link`, `/api/…`, `/mqtt`,
+  `/voice`, `/screen`). This is what a tunnel points at. The program's default is
+  `0.0.0.0:8080`.
+- `api_key: String`: the application's key for `/api/…` (`Authorization: Bearer …`).
+  `idn_site_manager::link::api_key(dir)` gives `IDN_API_KEY`, or else the key kept in
+  `<dir>/api.key` (made the first time).
+- `server: idn_site_manager::link::server::Config`: QUIC, the addresses tokens give
+  machines, STUN, port mapping, the broker's TCP port, commands over MQTT, DDNS, the
+  tunnel. Its `data_dir`, `authority`, `store` and `users` are always the Site Manager's,
+  whatever you put there. `Default` gives no listeners and the default timings.
+  `link_from_env()` fills it from `IDN_QUIC_PUBLIC`, `IDN_STUN`, `IDN_PORTMAP`, the
+  tunnel's `IDN_TUNNEL…` and the rest (its doc comment lists them).
+
+`server.cloudflared: Option<PathBuf>` is where `cloudflared` is installed. A host that
+installs it gives its path here instead of setting an environment variable (see "Remote
+access" below).
+
+```rust
+use idn_site_manager::host::{self, Config, LinkComponent};
+
+let http: std::net::SocketAddr = "0.0.0.0:8080".parse().unwrap();
+let link = LinkComponent {
+    http,
+    api_key: idn_site_manager::link::api_key(&dir)?,
+    server: idn_site_manager::link::server::Config {
+        http: Some(http), // a quick tunnel reaches this address
+        cloudflared: Some(install_dir.join("cloudflared").join("cloudflared.exe")),
+        ..Default::default()
+    }
+    .link_from_env()?,
+};
+let site = host::start(
+    Config {
+        dir: dir.clone(),
+        passphrase: None,
+        discovery_port: idn_open_protocol::discovery::ds::DEFAULT_PORT,
+        api_port: Some(idn_site_manager::PANEL_PORT),
+        announce: true,
+        open_new_site: None,
+        password: None,
+        restored: false,
+        host: None,
+        voice: true,
+        link: Some(link),
+    },
+    |line| eprintln!("site manager: {line}"),
+)?;
+```
+
+**What fails the start, and what doesn't.** `start` returns `Err` when the folder or its
+store can't be opened, when the discovery port can't be bound, or when
+`IDN_TOKENS_PER_USER` is out of range. When the API's port is taken, `start` still
+succeeds: the site runs without its API, `Handle::api()` is `None` and
+`Handle::api_error()` says why. When the link component can't start or can't bind its
+HTTP port, `Handle::link_error()` says why.
+
+### `Handle`
+
+| Method | What it gives |
+|---|---|
+| `authority()` | The site authority: machines, approvals, options, keys (`idn_authority::Authority`). |
+| `settings()` | The site's one settings store (§SM.5.4): options, module files, templates. |
+| `discovery_port()`, `api()`, `api_error()` | The ports bound. `api()` is `Some((port, certificate SHA-256))`. |
+| `link()`, `link_http()`, `link_error()` | The link component's Site Manager side (machines, tokens, inbox, broker) and its HTTP address. |
+| `events(since)`, `events_wait(since, timeout)` | The site's typed events after place `since` (0: all still kept), as `SiteEvents { events, next, missed }`. `events_wait` waits up to `timeout` when there is none yet. |
+| `device_health()` | `Vec<DeviceHealth>`: each machine, online and how (`trust`, `link`), last report, build, services, update, health values, `relay`, `attention`. |
+| `run(user, &SiteCommand)`, `run_from(user, &Caller, &SiteCommand)` | A change made as `user`: their role is checked and it is audited as theirs. `run_from` adds the caller's address and client to the audit. Needs the API. |
+| `issue_token(user, &TokenAud, scope, ttl)` | An engine token (§SM.3.5) for one of the host's users. No role is checked here. `ttl` at most 12 hours. Works without the API. |
+| `verify_token(token, app)` | Checks a token for the host's own API (audience `app:<app>`): signature, audience, life, withdrawal. Gives `SiteToken` with its claims and the holder's role. |
+| `join_own_site(dir, name, role)` | A service of the host on this machine joins the site, approved at once without a click. Waits up to 15 s. |
+| `key_requests()`, `approve_key_request(…)`, `deny_key_request(…)` | Pairings relayed through another machine of the site (§N.42.3), with the PIN each client typed. Approving needs the API. |
+| `api_keys()`, `withdraw_tokens(user)`, `set_password(p)` | Named API keys (needs the API); a user's tokens withdrawn; the site password (every API session ends). |
+| `remote_access()`, `set_remote_access(ra)`, `reach()` | Off-site reach (§SM.17.2). `None` / `NotConnected` without the link component. |
+| `voice_port()`, `voice_info()` | IDN Voice's HTTPS port, and the answer of `GET /api/v1/voice` for this machine, with or without the API. |
+| `log(line)` | A line for the Site Manager's log. |
+| `backup(passphrase)`, `stage_restore(…)` | See "Backup and restore". |
+| `stop()` | Stops it and waits for its database to close. |
+
+`SiteEvent` is `#[non_exhaustive]`: match it with a `_` arm. After `missed`, read
+`authority().pending()` and `devices()` once, then go on from `next`.
+
+```rust
+use idn_site_manager::host::SiteEvent;
+use idn_site_manager::typed::SiteCommand;
+
+let mut next = 0;
+loop {
+    let got = site.events_wait(next, Duration::from_secs(30));
+    for e in &got.events {
+        if let SiteEvent::JoinRequested { id, name, code, .. } = &e.event {
+            // Show `name` and `code`; on the operator's click:
+            let cmd = SiteCommand::Approve { id: *id, name: Some("Stage left".into()) };
+            site.run(idn_site_manager::users::ADMIN, &cmd).map_err(io::Error::other)?;
+        }
+    }
+    next = got.next;
+}
+```
+
+**Naming a machine at approval.** `SiteCommand::Approve { id, name }`: `name` is the
+machine's name in the site instead of the one it asked with. It goes into its
+certificate (the authority's devices, the health list, `Enrollment::name_in_site` on the
+machine), and the machine's Node takes it once it is in. `None` keeps the name it asked
+with.
+
+**Pairing relays.** `SiteCommand::Relay { fingerprint, on }` (administrators) marks a
+machine as a pairing relay, or not. Only a relay gets the site's pairing codes, so only a
+client pairing through one is PIN-verified (`KeyRequest::code_ok`). Through any other
+machine a request waits for a person. Mark each box whose program relays a client app's
+pairings. It shows as `DeviceHealth::relay`.
+
+`SiteCommand` lists every change the API takes as `POST /api/v1/<path>`;
+`idn_site_manager::typed::schema()` is its JSON schema.
+
+### Stopping, and starting again in one process
+
+- `Handle::stop()` stops the link, Voice, the API, the announcement, the discovery server
+  and the events thread. Its database (redb) is closed when `stop` returns. A part still
+  ending is waited for, `host::STORE_CLOSE_MOST` (15 s) at most, and the log says so when
+  it took over a second, with the process's thread names. `start` on the same folder then
+  works at once.
+- A stop ends every wait for a machine's answer at once (a machine being named, an
+  update being sent): none keeps the site's files open after it.
+- A `Handle` that is only dropped stops the same way, **without** that wait. Call
+  `stop()` when you mean to start again.
+- `start` must not run on an async task. With the link component it starts the link on
+  a runtime of its own with `block_on`, which tokio refuses inside an async context. Call
+  it from a plain thread, or from `tokio::task::spawn_blocking`.
+- `stop()` (and a drop) may run inside an async context. The link's stop then runs on a
+  thread of its own and is waited for, so the port and the store are free afterwards. On
+  a multi-thread runtime the wait uses `block_in_place`. On a current-thread runtime it
+  waits on that thread, at most about 6 s, and logs when it took longer. Either way the
+  worker is blocked meanwhile. The simplest is `spawn_blocking(move || site.stop())`.
+
+### Backup and restore
+
+A backup is the Site Manager's folder in one file, encrypted with a passphrase of at
+least 8 characters, 512 MB at most (§SM.8).
+
+- **Running:** `Handle::backup(passphrase) -> io::Result<Vec<u8>>`. It holds the folder's
+  files (without `idn_site_manager::BACKUP_SKIP`: crash reports, logs, alerts, the audit,
+  releases, the broker's store, a staged restore, scheduled backups, Voice's recordings,
+  the link's file store) and a consistent copy of the open database (and of Voice's).
+- **Stopped:** `idn_site_manager::backup_stopped(dir, passphrase)`, the same contents from
+  a stopped Site Manager's folder.
+- Both are refused when the state is in Postgres (`IDN_STORE`). Back up the database
+  instead and mark it restored (idn-store.md §ST.10.3).
+
+**Do not use `idn_open_protocol::backup::make` or `stage` on a running Site Manager's
+folder.** The Site Manager holds `site.redb` open while it runs. A copy of the file made
+as it is written may be caught mid-write; `Handle::backup` copies the store through a read
+transaction instead. `backup::stage` holds the machine list against `devices.tsv`, a file
+the Site Manager no longer keeps (its list is in its store), so a restore staged that way
+is set aside at the next start.
+
+**Restoring:**
+
+```rust
+pub fn stage_restore(&self, backup: &[u8], passphrase: &str,
+    keep_api_keys: bool, keep_login_tokens: bool) -> io::Result<idn_open_protocol::backup::Manifest>
+```
+
+- It checks the passphrase and that the backup is a Site Manager's, then stages it to take
+  the folder's place at the next start. Stop the Site Manager and start it again to
+  finish. It returns the backup's `Manifest` (`kind`, `created`, `build`, `files`).
+- It is refused once machines other than this one have joined the site. This machine
+  (named by `IDN_SITE_HOST_SPKI`) doesn't count. It is refused on Postgres too.
+- At the next start it is put in place before anything in the folder is opened. It is
+  **not** used, but set aside as `restore-pending.not-used-…` and logged, when a machine
+  joined after it was staged, or when it was staged over a week ago.
+- When it is put in place, the backup's named API keys are switched off (listed as
+  revoked) unless `keep_api_keys`, and every person's login tokens issued until then are
+  refused unless `keep_login_tokens`. Users, paired devices and enrolled machines are not
+  touched. The store is renewed (a new stream id; unused enrolment tokens voided). The
+  link's own key (`IDN_API_KEY`, `api.key`) is not one of the switched-off keys.
+- This machine gets a certificate from the restored keys (`host-issued-ca.der`,
+  `host-issued.der` in the folder) for its Node, from `Config::host` or the
+  `IDN_SITE_HOST_*` variables.
+
+`Config::restored = true` is for a folder you replaced yourself just before `start` (as
+the program's `--restore` does). It leads to the same renewal and the same certificate.
+A restore staged by `stage_restore` doesn't need it: the start notices it.
+
+### Remote access and the tunnel
+
+`Handle::remote_access()` gives the whole setting (`RemoteAccess`: `quic_public`, `stun`,
+`portmap`, `ddns`, `tunnel`, `site_media`), tokens left out. `set_remote_access(ra)`
+changes it as a whole. `reach()` says how the site is reached now. A setting saved through
+the API wins over the start settings.
+
+The tunnel runs `cloudflared`, which is installed separately. The program is found in this
+order:
+
+1. `link::server::Config::cloudflared`, where the host said it is;
+2. the program of the start settings' tunnel (`link::server::Config::tunnel`);
+3. `IDN_CLOUDFLARED`;
+4. `cloudflared` on the `PATH`;
+5. on Windows, `cloudflared\cloudflared.exe` under `%ProgramFiles(x86)%`, then under
+   `%ProgramFiles%`.
+
+A path given in 1–3 that isn't a file counts as not found; the `PATH` isn't searched then.
+A program not found is looked for again every minute, so installing it later needs no
+restart.
+
+## 2. Hosting the mixing desk
+
+`idn_mixer::Console::start(ConsoleConfig)` returns a running desk. `ConsoleConfig` has a
+`Default` (name "Mixer", 32 channels, 64 inputs, 64 outputs, 10 ms input buffers, adaptive
+lanes on). Set `node` to the machine's IDN Node (`Arc<idn_open_protocol::node::Node>`) for
+inputs from the routing matrix, `state_dir` to keep the desk and its snapshots (`None`:
+in memory only), and `mdns: Some(false)` for a headless test. The plugin host is
+`plugin_host`, else `idn-plugin-host` beside your program, else `IDN_PLUGIN_HOST`.
+
+The desk owns its clock thread and its other threads. Dropping the `Console` stops them
+(joined), saves the desk and withdraws its output.
+
+### Commands
+
+| Call | Checks |
+|---|---|
+| `command(cmd, &json)` | Runs `POST /api/v1/<cmd>`'s body. Does **not** check the lock or a scope; not audited. |
+| `run(Command)` | The same as typed: `idn_mixer::Command` serializes to `{"cmd", "body"}`. |
+| `command_as(&idn_web::Who, cmd, &json)` | Checks the caller's scope and the lock (a locked desk takes only `lock`, `iem_mix`, `identify_input`, `identify_receiver`, `latency_test`), and writes the audit. |
+| `command_answer_as(…)` | As `command_as`, with the answer (`{"id"}` for `iem_mix_add` and `endpoint_add`, the measurement for `latency_test`). |
+
+`idn_web::Who::host(user)` is the hosting program's own caller (full control, audited as
+`user`). Helpers on `Console` cover common live changes: `set_fader`, `set_mute`,
+`rename_channel`, `set_bus_fader`, `set_bus_mute`, `set_dca_fader`, `set_mute_group`,
+`set_talkback`, and more. Channels and buses count from 1.
+
+`restart` is refused in a hosted desk: it works only when the IDN Node started the desk
+(`IDN_SUPERVISED`). Start the `Console` again yourself.
+
+### State and meters
+
+`version()` grows with every change; `wait_change(after, timeout)` waits for one.
+`state()` is the JSON of `GET /api/v1/state`, with `strips` (each strip in order, where
+it is changed and metered), `desk_sizes` and `matrix_sources` added for a client.
+
+`meters()` returns one JSON object. Levels are dB, one decimal.
+
+| Key | Shape |
+|---|---|
+| `ch` | Per channel: `[in peak, in RMS, out peak, out RMS, gate GR, compressor GR, limiter GR, de-esser GR]`. |
+| `out` | Per internal bus channel (main L/R, aux 1–16, headphones, groups, matrix, FX, stream; the output patch's `bus:J` order): `[peak, RMS]`. A strip's `meter.out` in the state gives its two places. |
+| `late` | Per channel: blocks whose plugins didn't finish in time (passed on dry). On a linked pair's first channel. |
+| `bus_late` | The same per bus strip, 43 places (below). |
+| `bus_gr` | Per bus strip: `[compressor GR, limiter GR]`. |
+| `bus_lufs` | Per bus strip: `[momentary, short-term, integrated]` LUFS where the strip is metered (main and stream always, another bus with its `loudness` on), `null` elsewhere. |
+| `lufs` | The main mix: `[momentary, short-term, integrated]` LUFS. |
+| `stream_lufs` | The stream bus: the same three. |
+| `auto` | Per channel: what automix, the duckers and audio-follows-video do to it together, dB (0: nothing). |
+
+`late` and `bus_late` are running counts since the desk started, never reset. A count
+that grows is the warning.
+
+`meters_view()` gives the same as typed values (`idn_mixer::MetersView`), not rounded:
+`channels`, `outputs`, `buses` (each with its `name`, gain reduction, `late` and
+`loudness`), `main` and `stream`. `view.bus("aux 3")` finds a strip by its name.
+
+The bus strips, in the order of `bus_late`, `bus_gr` and `bus_lufs` (`idn_mixer::desk::BUS_STRIPS` =
+43; `desk::bus_strip_name(k)` gives the words):
+
+| Places | Strips |
+|---|---|
+| 0 | main |
+| 1–16 | aux 1–16 |
+| 17–24 | group 1–8 |
+| 25–32 | matrix 1–8 |
+| 33–40 | FX 1–8 |
+| 41 | stream |
+| 42 | headphones |
+
+### Network routes
+
+`routing()` gives the routing matrix as the desk sees it (an error without a Node):
+
+- `audio.transmitters` and `audio.receivers`: this machine's, names without the machine's
+  name; each receiver's `routes: [{ch, tx, tx_ch, state, signal, via, cast, transport,
+  lock, cost}]`.
+- `desk: {receiver, transmitter}`: the desk's own among them.
+- `network: [{name, channels}]`: the network's sources by their full names, `HOST (name)`.
+
+`routing_view()` gives the same as typed values (`idn_mixer::RoutingView`).
+
+The `route` command (`Command::Route { receiver, changes }`) changes routes:
+
+- `receiver`: the bare name, without the machine. For the desk's inputs use
+  `desk.receiver` exactly as given.
+- `tx`: the full source name, `HOST (name)`. Empty or absent clears the route.
+- `ch`, `tx_ch`: channels **from 0** (0 to 255). The `idn-node route` command line counts
+  the same channels from 1.
+- All changes of one call are made, or none. The desk changes only its own routes: any
+  source onto its receiver, and its own transmitter onto another receiver of this
+  machine.
+
+```rust
+let routing = desk.routing_view()?;
+desk.command("route", &json!({
+    "receiver": routing.desk.receiver,
+    "changes": [{"ch": 0, "tx": "STAGE (Box)", "tx_ch": 0}],
+}))?;
+```
+
+### Plugins, FX buses, matrix mixes
+
+- Every strip has a plugin chain: an `insert` command (`Command::Insert`) names it with one
+  key, `{"channel": N}`, `{"bus": "main" | 1–16 | "stream" | "headphones"}`,
+  `{"group": N}`, `{"matrix": N}` or `{"fx": N}`, and an `op`: `add` (`key` from the plugin
+  list, optional `name`, `at`), `remove` (`index`), `move` (`index`, `to`) or `bypass`
+  (`index`, `on`). Places count from 0. `plugin_set` takes the same strip key with
+  `index`, `param` and `value`.
+- FX buses: `to_main` sends the return into the main bus after its fader (on for a new
+  desk's FX and group buses). `aux_sends` are the return's sends into aux 1–16, after its
+  fader (16 places of `{on, level}`): an effect in a monitor mix.
+- Any bus strip's `loudness: true` meters its loudness (`bus_lufs` above); the main and
+  stream buses are always metered. `loudness_reset` starts every integrated value again.
+- A matrix mix's `sources` has 33 places, in this order: main, aux 1–16, groups 1–8,
+  FX 1–8 (`desk::MATRIX_SOURCES`). The state's `matrix_sources` names them.
+
+### Calls that wait
+
+`wait_change` waits up to its timeout. `latency_test` waits for its click, about 2 s at
+most. `spectrum(n)` sleeps briefly the first time a channel is chosen. `routing()` and
+`route` ask the Node. Dropping the `Console` joins its threads.
+
+## 3. Hosting the IDN Node
+
+`idn_node::host` runs the machine's Node in your process. One machine has one Node, and one
+process hosts at most one: its log, crash reports and programs folder are the process's.
+
+- `running_node() -> Option<String>`: the endpoint of a Node that already answers here.
+  Be its client (`idn_open_protocol::node::Node::connect_to`) instead of starting one.
+- `start(cfg) -> io::Result<Handle>` starts the Node on a thread of its own and returns
+  once it is up. When another Node took the endpoint meanwhile, `already_running(&e)` is
+  true for its error.
+- `Config::hosted(place)` is the preset for a product: no HTTP API, no releases taken,
+  the product's own stderr and panic hook, the link to the Site Manager on, no local API.
+  Change fields after it.
+
+`Config` fields: `place` (`state`, `endpoint`, `system`; `Place::system()`,
+`Place::user(…)`), `programs_dir`, `panel_port`, `lan_panel_port`, `service`,
+`diagnostics`, `panel`, `product`, `release_key`, `product_version`, `auto_switch`,
+`link`, `local_api`. `start` refuses a `local_api` that isn't a loopback address, a
+`product` that isn't a release product's name (a-z, 0-9, -), and a `programs_dir` that
+differs from one already set in the process.
+
+`Handle`: `endpoint()`, `panel_port()` (0 without the API), `link()` (the link in-process,
+idn-link.md §L.9.1), `clock()`, `site_address()`, `enrollment()` (the membership now; ask
+again rather than keep it), `token_check(engine)`, `set_site(server)`,
+`join_with_code(code)`, `leave_site()`, `sites_found()`, `search_sites()`, `sites()`,
+`switch_site(which)`, `forget_site(which)`, `site_status()`, and `stop()`, which returns
+once the Node and its services have stopped. Dropping the handle stops it too.
+
+`link().library(timeout)` is the site's media library over the link, for a machine off
+site: the same `idn_library::Library` as on the site's network, served by the program
+that hosts the Site Manager (`site.link()` → `serve_library(&library)`). Its calls block.
+A library kept on another machine: that machine calls `link().serve_library(&library)`,
+and the Site Manager's program `serve_library_on(Some("MACHINE"))`.
+
+A Node stopped with `stop()` can be started again in the same process, with its link.
+
+The link's calls that wait (`enrol`, `request`, `send_*`) block; from async code run them
+with `spawn_blocking`. Until the link has started they answer `NotConnected`. See
+`media/idn-node/examples/hosted_link.rs` and MEDIA-API.md, "Embedding the Node in a
+product".
+
+## 4. Shared notes
+
+**Environment.** Every variable IDN reads is listed, with what it does, in
+`core/idn-common/src/switches.rs`. They are read from your process's environment, so set
+them before you start the part that reads them. The ones a host most likely meets:
+
+| Variable | Read by |
+|---|---|
+| `IDN_STORE`, `IDN_STORE_SCHEMA` | The Site Manager's store: unset (`site.redb` in the folder) or Postgres. |
+| `IDN_TOKENS_PER_USER` | The Site Manager; out of range (10 to 10000) fails `start`. |
+| `IDN_SITE_HOST_SPKI`, `IDN_SITE_HOST_NAME` | This machine for a restore, when `Config::host` is `None`. |
+| `IDN_VOICE_HTTPS` | IDN Voice's HTTPS listener. |
+| `IDN_API_KEY` | `link::api_key`. |
+| `IDN_TUNNEL`, `IDN_TUNNEL_TOKEN`, `IDN_TUNNEL_HOST`, `IDN_CLOUDFLARED` | The tunnel, through `link_from_env` and the remote access setting. |
+| `IDN_PLUGIN_HOST`, `IDN_DESK_BLOCK` | The desk's plugin host; its default block size. |
+| `IDN_NODE` | The Node's endpoint that IDN's programs and `running_node()` look at. |
+
+On/off switches take `0`, `off`, `false` or `no` (any case) as off.
+
+**Memory over days (Linux).** IDN's own programs call `idn_common::memory::tune()` first
+thing in `main`: it keeps glibc's allocator from holding on to freed memory (a fixed
+mmap threshold and at most 4 arenas). A program that hosts IDN's parts for days should do
+the same, before it starts any thread. Without it, memory grows with each thread that
+allocates. One lab run of a hosted Node stopped and started 50 times grew by about
+0.8 MB a round with glibc's defaults, and stayed nearly flat with one arena. Elsewhere
+than Linux with glibc it does nothing.
+
+**Thread names.** The threads the libraries start themselves are named `idn-…`, for
+example `idn-site-link`, `idn-site-events`, `idn-sm-link-stop`, `idn-mixer-clock`,
+`idn-mixer-plugins`, `idn-node-host` and `idn-node`. A Site Manager whose database stays
+held after `stop` logs the thread names it sees.
+
+**Calls that block.** Run these on a plain thread or with `spawn_blocking`, never on an
+async worker:
+
+| Part | Calls |
+|---|---|
+| Site Manager | `host::start`; `Handle::stop` (up to 15 s for the database); `events_wait`; `join_own_site` (up to 15 s); `backup`, `stage_restore`, `backup_stopped` (files and key derivation); `run`, `run_from`. |
+| Mixing desk | `Console::start`; dropping the `Console`; `wait_change`; `latency_test`; `spectrum`; `routing` and `route`. |
+| IDN Node | `host::start` (returns once the Node is up); `Handle::stop`; the link's `enrol`, `request`, `send_*`. |

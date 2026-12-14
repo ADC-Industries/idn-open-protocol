@@ -451,8 +451,8 @@ impl SceneDrawer {
                     }
                     return f;
                 }
-                // Too large for the GPU's buffers: this scene on the CPU, the GPU kept (bug
-                // run M7-4).
+                // Too large for the GPU's buffers: this scene on the CPU, the GPU kept (a bug
+                // run).
                 Err(e) if e.starts_with(crate::TOO_LARGE) => {}
                 Err(e) => {
                     idn_open_protocol::log::log(&format!(

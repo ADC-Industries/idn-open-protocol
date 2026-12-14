@@ -388,7 +388,7 @@ struct Remote {
     /// Latency probes (R.25 stage 2): answered after the picture sent next.
     probes: Vec<(u32, u64)>,
     pads_said: bool,
-    /// What viewers hold down here, let go of when one of them goes (E3-1).
+    /// What viewers hold down here, let go of when one of them goes.
     held: idn_input::Held,
     viewers: usize,
 }

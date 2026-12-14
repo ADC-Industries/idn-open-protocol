@@ -386,7 +386,7 @@ async fn ws(
     };
     // Channel passwords are counted by the client's own address: behind the Site
     // Manager's tunnel every client is the tunnel's, and one wrong password then held
-    // everyone's joins back (bug run S).
+    // everyone's joins back (a bug run).
     let mut who = who;
     let host = v.hub.host.clone();
     who.client = Some(idn_web::client_ip(&headers, peer_ip, |p| {

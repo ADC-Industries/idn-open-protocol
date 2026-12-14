@@ -157,7 +157,7 @@ pub(super) fn make_gpu(sh: &Shared) -> Result<crate::gpu::Gpu, String> {
 
 /// The compositor as the clock makes it: the first run's device again (`seed`), still on
 /// the CPU if the GPU failed before, else a new one (on the device given, else the best).
-/// Apart from `Shared`, so the tests take the engine's own path (bug run 5, 1-7).
+/// Apart from `Shared`, so the tests take the engine's own path (a bug run).
 #[cfg(feature = "gpu")]
 pub(crate) fn gpu_from(
     seed: Option<&Result<crate::gpu::GpuSeed, String>>,

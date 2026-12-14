@@ -135,6 +135,32 @@ fn busy_new(d: &mut Desk) {
     d.set(s, false);
 }
 
+/// [`busy`] with what came after it: every bus's loudness metered (BS.1770, as the main
+/// mix's) and each FX return sent into four aux buses.
+fn busy_loud(d: &mut Desk) {
+    busy(d);
+    let mut s = d.settings().clone();
+    for b in s
+        .aux
+        .iter_mut()
+        .chain(s.groups.iter_mut())
+        .chain(s.matrix.iter_mut())
+        .chain(s.fx.iter_mut())
+    {
+        b.loudness = true;
+    }
+    for f in s.fx.iter_mut() {
+        for k in 0..4 {
+            f.aux_sends[k] = SendTo {
+                on: true,
+                level: -10.0,
+                ..Default::default()
+            };
+        }
+    }
+    d.set(s, false);
+}
+
 /// Runs `blocks` blocks (each also sent, as the clock does, with `out`); gives (mean, 99th
 /// percentile, worst) in µs and allocations per block.
 fn time(
@@ -286,5 +312,14 @@ fn main() {
             &format!("{channels} ch busy + send"),
             time(&mut d, blocks, 0.1, Some(&output)),
         );
+        // `IDN_DESK_BENCH_NEW=1`: the busy desk with every bus's loudness and FX into aux.
+        if std::env::var("IDN_DESK_BENCH_NEW").as_deref() == Ok("1") {
+            let mut d = Desk::with_io(channels, IO, IO);
+            busy_loud(&mut d);
+            report(
+                &format!("{channels} ch busy, loudness, fx→aux"),
+                time(&mut d, blocks, 0.1, None),
+            );
+        }
     }
 }

@@ -32,7 +32,7 @@ pub(super) const COMMANDS: &[&str] = &[
 
 /// The commands a session opened by a program (`limited`) is refused: they change the
 /// site, which such a panel can't do otherwise (it set the site and the site password;
-/// bug run 4). `site/confirm` stays open to it (by design).
+/// a bug run). `site/confirm` stays open to it (by design).
 pub(super) const NOT_FROM_PROGRAMS: &[&str] = &[
     "site/create",
     "site/join",

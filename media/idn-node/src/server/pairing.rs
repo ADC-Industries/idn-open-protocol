@@ -38,7 +38,7 @@ impl NodeCore {
     /// for a person (bug run 2026-11-25: on a relay machine any program read the code and
     /// verified its own request). By process, not by executable path: paths compared after
     /// `canonicalize` never matched on Windows (`\\?\`), nor on Linux after an upgrade
-    /// replaced the running file (bug run B).
+    /// replaced the running file (a bug run).
     fn may_relay(&self, cid: u64) -> bool {
         self.clients.lock_ok().get(&cid).is_some_and(|c| {
             // (The executable known means the system gave the process too, not the
@@ -240,7 +240,7 @@ impl NodeCore {
         }
         let port = self.settings().panel_port;
         // A full session (approvals and the like) for root / an elevated administrator,
-        // or while programs need no approval; else one that can't change them (F6-1).
+        // or while programs need no approval; else one that can't change them.
         let full = !self.settings().approve_programs
             || self.clients.lock_ok().get(&cid).is_some_and(|c| c.admin);
         Element::new("panel_token")

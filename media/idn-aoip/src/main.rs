@@ -98,7 +98,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
     let aoip_dir = idn_common::paths::program_dir("aoip");
     let state_dir = aoip_dir.join(&args.device_name);
     // Renamed in the Node (or a new host name): the same device under its new name, its
-    // state moved over, not a new device (bug run N3-2, N7-7: a new device ID, every
+    // state moved over, not a new device (a bug run: a new device ID, every
     // subscription, name and multicast flow gone).
     let renamed_from = state::follow_rename(&aoip_dir, &args.device_name, args.ports);
     let _ = std::fs::create_dir_all(&state_dir);
@@ -145,9 +145,9 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
             "idn-aoip: {cleaned} saved name(s) or subscription(s) outside the rules: set back"
         );
     }
-    // In use from now on: flows, and the IDN source's time stamps (bug run I2-5).
+    // In use from now on: flows, and the IDN source's time stamps (a bug run).
     device.active_latency_ns = device.rx_latency_ns;
-    // Kept from its first start (its device ID with it: bug run J5-5).
+    // Kept from its first start (its device ID with it: a bug run).
     state::save(&state_file, &device);
     if let Some(from) = &args.subscribe_from {
         for (i, c) in device.rx.iter_mut().enumerate() {
@@ -207,7 +207,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
         Some((usable, 0, leader))
     });
     // A name another device on the network already answers for (two machines from one
-    // image, a device of that name): this one takes "-2" and says so (bug run K3-2).
+    // image, a device of that name): this one takes "-2" and says so (a bug run).
     if idn_aoip_device::mdns::resolve(
         ip,
         &device.identity.name,
@@ -225,7 +225,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
         state::clash_name(&device.identity.name, &next);
         device.identity.name = next;
     }
-    // The name in use ("-2" or not; bug run N6-6: the start line gave the asked-for one).
+    // The name in use ("-2" or not; a bug run: the start line gave the asked-for one).
     let name_in_use = device.identity.name.clone();
     let latency_in_use_ms = f64::from(device.rx_latency_ns) / 1e6;
     let version = env!("CARGO_PKG_VERSION")
@@ -322,7 +322,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
     let out_counts = Arc::new(from_idn::Counts::default());
     let publisher = if args.rx > 0 {
         // With the machine's site identity, as the desk's and the plugins' sources (lab
-        // Alpha85 542-A: published without it, the site's own machines didn't see the
+        // round: published without it, the site's own machines didn't see the
         // source, and a pool input's IDN route found "no source").
         let cfg = PublisherConfig {
             secure: Some(node.secure_config()),
@@ -422,12 +422,12 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
     // Until stopped or --seconds: the device's events, a line every 10 s.
     let started = Instant::now();
     // The address it chose itself gone from the machine (DHCP gave another): started again
-    // on the new one (lab Alpha84 537-B: it stayed on the old address, not listed). An
+    // on the new one (a lab round: it stayed on the old address, not listed). An
     // address given with --interface is kept: it is the person's choice.
     let mut address_gone: u32 = 0;
     let mut again = false;
     // The card it runs on, by its MAC and name: the new address is looked for on it alone
-    // (bug run M2-1: a pulled cable restarted it on Wi-Fi or a container bridge, for good).
+    // (a bug run: a pulled cable restarted it on Wi-Fi or a container bridge, for good).
     let card = address::Card::of(ip);
     let mut next = Instant::now() + Duration::from_secs(10);
     let mut save_due: Option<Instant> = None;
@@ -464,10 +464,10 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
             Err(_) => break,
         }
         // Flows whose receiver went quiet (no keepalives for 4 s): their numbers free in
-        // the device too, and off the flow pages (bug run I1-1).
+        // the device too, and off the flow pages (a bug run).
         for (n, to) in engine.take_expired() {
             // Set up again by its receiver before this saw it expire (it is in the engine
-            // again, to the same address): the new flow, kept (bug run K2-3: its entry
+            // again, to the same address): the new flow, kept (a bug run: its entry
             // was freed while the engine sent it, and the number given to another).
             if engine.tx.lock_ok().get(&n).is_some_and(|f| f.to == to) {
                 continue;
@@ -497,7 +497,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
         if save_due.is_some_and(|t| Instant::now() >= t) {
             save_due = None;
             {
-                // A copy saved: the device isn't held while the disk writes (bug run N2-2).
+                // A copy saved: the device isn't held while the disk writes (a bug run).
                 let copy = server.device.lock_ok().clone();
                 state::save(&state_file, &copy);
                 // Its subscriptions may have changed: the IDN source's origin with them.
@@ -524,7 +524,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
             break;
         }
         if Instant::now() >= next {
-            // (From now: after a stall the looks don't come back to back; M2-1.)
+            // (From now: after a stall the looks don't come back to back.)
             next = Instant::now() + Duration::from_secs(10);
             if args.interface.is_none()
                 && let Some(card) = &card
@@ -583,7 +583,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
     }
     stop.store(true, Ordering::Relaxed);
     {
-        // A copy saved: the device isn't held while the disk writes (bug run N2-2).
+        // A copy saved: the device isn't held while the disk writes (a bug run).
         let copy = server.device.lock_ok().clone();
         state::save(&state_file, &copy);
     }
@@ -593,7 +593,7 @@ fn run(args: args::Args, host: String) -> Result<(), String> {
         let _ = t.join();
     }
     let _ = std::fs::remove_file(&rings_file);
-    // Its list of the network goes with it (bug run I4-5).
+    // Its list of the network goes with it (a bug run).
     let _ = std::fs::remove_file(state_dir.join("devices.xml"));
     drop(publisher);
     // Under the Node: started again at once; by hand: said, and ended with a failure.

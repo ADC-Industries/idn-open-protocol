@@ -126,10 +126,10 @@ soak() {
   curl -s http://127.0.0.1:7990/api/v1/state | python3 -c "import json,sys;s=json.load(sys.stdin);print('soak switcher frame_ms',s.get('frame_ms'),'worst',s.get('frame_ms_worst_10s'),'late',s.get('late_frames'))" | tee -a "$OUT/results.tsv"
   cleanup
   sleep 2
-  ffprobe -v error -show_entries format=duration:stream=codec_type,avg_frame_rate,nb_frames -of compact "$W/svc-rec.mp4" 2>&1 | tr '\n' ' ' | sed 's/^/soak recording: /' | tee -a "$OUT/results.tsv"; echo
-  echo "soak recording errors: $(ffmpeg -v error -i "$W/svc-rec.mp4" -f null - 2>&1 | grep -vc 'non monotonically')" | tee -a "$OUT/results.tsv"
+  ffprobe -v error -show_entries format=duration:stream=codec_type,avg_frame_rate,nb_frames -of compact "$SVC_REC" 2>&1 | tr '\n' ' ' | sed 's/^/soak recording: /' | tee -a "$OUT/results.tsv"; echo
+  echo "soak recording errors: $(ffmpeg -v error -i "$SVC_REC" -f null - 2>&1 | grep -vc 'non monotonically')" | tee -a "$OUT/results.tsv"
   echo "soak projector: $(tail -1 "$W/svc-projector.log" | cut -c1-120)" | tee -a "$OUT/results.tsv"
-  rm -f "$W/svc-rec.mp4"
+  rm -f "$SVC_REC"
 }
 
 KEY=prof7-api-key-0123456789

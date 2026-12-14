@@ -1552,7 +1552,7 @@ fn qu_srv_unicast_and_not_ours_empty() {
     );
 }
 
-/// Bug run I3-1 / I3-3: 128 channels and a query repeating one question: every answer
+/// A bug run: 128 channels and a query repeating one question: every answer
 /// there once (EachOnce), each datagram within PACKET_MOST, each PTR with its SRV.
 #[test]
 fn big_answers_split_and_questions_once() {
@@ -1590,8 +1590,8 @@ fn big_answers_split_and_questions_once() {
     );
     let a = answer(&twice, &set, &SOURCES);
     assert!(matches!(&a.records, Records::Flat { answers, .. } if answers.len() == 128));
-    // A one-shot reply (Flat): every record once, in datagrams within LEGACY_MOST (K3-5),
-    // its ID and its first question only (L3-2), no cache-flush bit, TTLs of 10 s at most.
+    // A one-shot reply (Flat): every record once, in datagrams within LEGACY_MOST,
+    // its ID and its first question only, no cache-flush bit, TTLs of 10 s at most.
     let legacy = datagrams(&q, answer(&q, &set, &DEVICE), true, &DEVICE);
     assert!(legacy.len() > 1 && legacy.len() <= LEGACY_DATAGRAMS);
     let mut once = std::collections::BTreeSet::new();
@@ -1657,7 +1657,7 @@ fn a_repeated_question_is_answered_once_under_every_rule() {
     assert!(answer(&asking(late), &set, &SOURCES).is_empty());
 }
 
-/// A record the asker already has (half our TTL left or more) isn't sent again (K3-6):
+/// A record the asker already has (half our TTL left or more) isn't sent again:
 /// with PtrOnly only a PTR, with All every type.
 #[test]
 fn known_answers_held_back() {
@@ -1836,8 +1836,8 @@ fn one_instances_ptr_does_not_hold_back_anothers() {
     assert_eq!(ptrs[0].data, x_ptr.data);
 }
 
-/// Shared: QU questions get the asker a few replies a second for the same questions
-/// (L3-7), and all askers together at most UNICAST_MOST_PER_SECOND (K3-4). OnLink: from
+/// Shared: QU questions get the asker a few replies a second for the same questions,
+/// and all askers together at most UNICAST_MOST_PER_SECOND. OnLink: from
 /// off the link, the multicast answer (RFC 6762 §11).
 #[test]
 fn unicast_replies_and_their_limits() {
@@ -1947,7 +1947,7 @@ fn unicast_replies_and_their_limits() {
     assert!(!out.is_empty() && out.iter().all(|(_, to)| to.is_none()));
 }
 
-/// A one-shot query (from another port than 5353): its own reply every time (J3-3), its
+/// A one-shot query (from another port than 5353): its own reply every time, its
 /// ID echoed; from off the link: none with OnLink (the records not even built).
 #[test]
 fn one_shot_queries() {
@@ -1974,7 +1974,7 @@ fn one_shot_queries() {
         let m = dns::parse(&out[0].0).unwrap();
         assert_eq!(m.id, 0x1234);
         assert!(m.records.iter().all(|r| r.ttl <= 10));
-        // Not held back by a multicast answer just sent (J3-3).
+        // Not held back by a multicast answer just sent.
         let mc = ask(&[(arc().service, TYPE_PTR)], false);
         assert!(
             !reply(
@@ -2034,7 +2034,7 @@ fn one_shot_queries() {
 }
 
 /// Announcements wait their turn: a burst at most every BURST_EVERY, each name again a
-/// second on, once (K1-4, K3-3).
+/// second on, once.
 #[test]
 fn announcements_merge_and_wait() {
     let t0 = Instant::now();

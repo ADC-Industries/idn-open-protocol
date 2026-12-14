@@ -14,7 +14,7 @@ fn write_metadata(s: &mut TcpStream, frame: &[u8], totals: &SendTotals) {
             .metadata_bytes
             .fetch_add(frame.len() as u64, Ordering::Relaxed);
     } else {
-        // (Cut mid-message: shut, as in `send_text`; F5-5.)
+        // (Cut mid-message: shut, as in `send_text`.)
         let _ = s.shutdown(std::net::Shutdown::Both);
     }
 }

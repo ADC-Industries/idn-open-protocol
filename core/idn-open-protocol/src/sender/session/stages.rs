@@ -305,7 +305,7 @@ pub(super) fn send_on_path(
                 return Err(io::Error::other(r));
             }
             // One item per frame: a receiver that is behind loses whole frames, never
-            // parts of one (SE-10), and the loss is counted (§E.5 `v_skipped`).
+            // parts of one, and the loss is counted (§E.5 `v_skipped`).
             let hx_key = f.hx_video.as_ref().map(|h| h.1);
             let frame = QuicFrame {
                 msgs,

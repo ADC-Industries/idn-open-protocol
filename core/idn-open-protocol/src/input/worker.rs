@@ -87,7 +87,7 @@ impl Worker {
                         return;
                     }
                     for e in server.poll() {
-                        // Media marked with the session they came in under (F5-1).
+                        // Media marked with the session they came in under.
                         let m = match e {
                             QEvent::Message(k, f) => {
                                 Incoming::Media(k, "quic", Ok(f), epoch.load(Ordering::Acquire))
@@ -399,7 +399,7 @@ impl Worker {
                     Command::Metadata(x) => (kind::METADATA, x),
                     Command::LowBandwidth(low) => {
                         self.quality = if low { "low" } else { "high" };
-                        // On multicast the receiver picks the group itself (R1-37).
+                        // On multicast the receiver picks the group itself.
                         if self.multicast.is_some()
                             && let Some(a) = self.mc_announcement.clone()
                         {
@@ -471,7 +471,7 @@ impl Worker {
                         let _ = send_text(s, k, &xml);
                     }
                     // Not queued for later (a stale PTZ move is worse than none), but the
-                    // application hears about it (IN-9).
+                    // application hears about it.
                     None if is_metadata => self.emit(InputEvent::Error(
                         "metadata not sent: not connected to the source".into(),
                     )),
@@ -671,7 +671,7 @@ impl Worker {
             }
             Incoming::Quic(QEvent::Message(_, f)) => (f, "quic"),
             // Queued for a session that has ended (a source moved, a loss): not this
-            // one's, whatever its ids said then (F5-1).
+            // one's, whatever its ids said then.
             Incoming::Media(.., e) if e != self.media_epoch.load(Ordering::Relaxed) => {
                 return None;
             }

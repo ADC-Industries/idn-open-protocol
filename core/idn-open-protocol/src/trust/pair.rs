@@ -305,7 +305,7 @@ impl Asking {
 
     /// After an accept: this machine's person's word, told to the other machine (which
     /// keeps the link only on `true`). An error:
-    /// the word didn't go, so the other machine won't keep the link (bug run I5-3: this
+    /// the word didn't go, so the other machine won't keep the link (a bug run: this
     /// one kept it anyway).
     pub fn done(mut self, ok: bool) -> io::Result<()> {
         send(

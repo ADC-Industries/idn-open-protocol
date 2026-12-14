@@ -49,7 +49,7 @@ impl Hub {
     /// none given), which its datagrams carry and `talking` echoes (§V.14).
     pub fn talk_start(&self, id: Sid, target: Target, n: u32) -> Result<(), String> {
         // Who takes an instant call, read before the hub's lock is taken: on Postgres it
-        // is a round trip, and that lock carries every talker's sound (bug run U, 3-7).
+        // is a round trip, and that lock carries every talker's sound (a bug run).
         // Only where the answer will be used: a `talk` frame has no rate limit, so a
         // guest (whose call is refused anyway) must not make a store read of each one,
         // and answering back inside the window needs none. A setting changed between
@@ -377,7 +377,7 @@ impl Hub {
     /// datagram's (`up`: its talk number and packet number).
     fn sound_in(&self, id: Sid, conn: Option<u64>, up: Option<(u32, u32)>, data: &[u8]) {
         // One Opus packet (1275 bytes at most; room for a feed's): a 64 KiB "packet" was
-        // copied to every listener and written to the recordings (bug round E, E5-2/3).
+        // copied to every listener and written to the recordings (a bug round/3).
         if data.is_empty() || data.len() > MAX_PACKET {
             if up.is_some() {
                 self.datagram_dropped();

@@ -97,7 +97,7 @@ impl Hub {
             }
             _ => return Err("a channel or a person".into()),
         };
-        // The hub's lock goes before the store and the broker are touched (bug run U,
+        // The hub's lock goes before the store and the broker are touched (a bug run,
         // 3-7): a slow store holds up only this caller, never the rest of Voice.
         drop(st);
         let order = self.messages.lock_ok();
@@ -185,7 +185,7 @@ impl Hub {
         };
         drop(st);
         // (The newest 100: 500 long ones made a reply of megabytes, and a client asking
-        // again and again without reading held them all; E5-2.)
+        // again and again without reading held them all.)
         self.store.history(&conv, 100).map_err(|e| e.to_string())
     }
 
@@ -254,7 +254,7 @@ impl Hub {
             }
         };
         // (Gone meanwhile: its mark taken off too; a session given its number again was
-        // refused every replay; bug review 3.)
+        // refused every replay; a bug review.)
         let Some(tx) = self.st.lock_ok().sessions.get(&id).map(|s| s.tx.clone()) else {
             self.st.lock_ok().replaying.remove(&id);
             return Err("gone".into());

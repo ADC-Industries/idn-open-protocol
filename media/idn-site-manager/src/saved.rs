@@ -4,7 +4,7 @@
 use super::*;
 
 /// Saves of presets and templates take turns: two at once each read the list, and the
-/// second's write lost the first's change (F6-6).
+/// second's write lost the first's change.
 static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The list `key` of a saved file (none when there is no file yet).
@@ -26,7 +26,7 @@ use crate::settings::MACHINE_OWN;
 impl State {
     /// The routing presets (N3): `[{name, saved, receivers: [...]}]`, from their file.
     /// (A file that can't be read is set aside and said, not taken as none and written
-    /// over by the next save; bug round F, F6-6.)
+    /// over by the next save; a bug round.)
     pub(super) fn presets(&self) -> Vec<serde_json::Value> {
         read_list(&self.dir.join(presets::FILE), "presets")
     }
@@ -195,14 +195,14 @@ impl State {
                 .and_then(|o| o.remove("pin_set"))
                 .is_some();
             let mut s = machine_settings(&s)?;
-            // A machine's own settings never in a template (bug run K5-7: one written
+            // A machine's own settings never in a template (a bug run: one written
             // straight to the API carried them to every machine it was applied to).
             for k in MACHINE_OWN {
                 s.remove(*k);
             }
             // Its PIN kept when no new one is given with its Simple mode group, or when the
             // template comes back from the status (its PIN hidden there); not otherwise (a
-            // template saved without the group dropping its PIN kept it; bug run B).
+            // template saved without the group dropping its PIN kept it; a bug run).
             if let Some(h) = kept_pin
                 && (from_status || s.contains_key("panel_site_only"))
                 && !s.contains_key("panel_pin")
@@ -229,7 +229,7 @@ impl State {
     }
 
     /// `POST /api/v1/apply_template {name, to}`: the template's settings to the machines
-    /// `to`, its machine-own keys left out whatever an older template holds (K5-7).
+    /// `to`, its machine-own keys left out whatever an older template holds.
     pub(super) fn apply_template(&self, b: &[u8]) -> Result<serde_json::Value, String> {
         let v: serde_json::Value = serde_json::from_slice(b).map_err(|e| e.to_string())?;
         let name = v["name"].as_str().unwrap_or("").trim();

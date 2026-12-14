@@ -189,7 +189,10 @@ before the fader (`insert`): add from the list of plugins on
 this machine (each format's standard folders, and `CLAP_PATH` / `VST3_PATH`), bypass,
 reorder, remove, and set their parameters as plain controls. There is no limit to how many:
 what limits a chain is time, all plugins finishing within one block (128 samples by default, 2.67 ms at 48 kHz). A block that
-doesn't finish is passed on dry and counted on the strip (the meters' `late`).
+doesn't finish is passed on dry and counted on the strip: the meters' `late` (one count
+per channel, on a linked pair's first) and `bus_late` (one per bus strip: main, aux 1–16,
+groups 1–8, matrix 1–8, FX 1–8, stream, headphones — 43 places). Both count up from the
+desk's start; a count that grows is the warning.
 
 Plugins run in `idn-plugin-host`, a helper program next to `idn-mixer`, so one that
 crashes takes only itself down: the strips pass on dry, and the host starts again with
@@ -246,7 +249,14 @@ All three act after the fader, so monitor (pre-fader) sends are untouched.
 ## Built-in effects and graphic EQ
 
 The FX buses have built-in effects — a reverb, a stereo delay (ping-pong too) and a chorus —
-so a desk needs no plugins for them; a new desk's FX 1–3 come set to them. The main, aux,
+so a desk needs no plugins for them; a new desk's FX 1–3 come set to them. An FX bus
+takes plugins too (`insert` with `{"fx": N}`), after its built-in effect, EQ and dynamics
+and before its fader; with its effect `none`, the plugins are its effect (set them fully
+wet: a late block passes the sends on as they came). An FX return goes into the main bus
+after its fader unless its `to_main` is off, and the matrix mixes take it as a source
+either way. An FX return also has a send into each aux bus (`aux_sends`, 16 places of
+`{on, level}`, taken after its fader; `fx {fx: 1, aux_sends: [null, {on: true, level: -6}]}`
+puts FX 1 into aux 2 at −6 dB): a reverb in a wedge or an in-ear mix. The main, aux,
 matrix and headphone buses have a 31-band graphic EQ (third-octave, ±15 dB) for tuning a
 room or the stage monitors.
 
@@ -267,9 +277,59 @@ mix for it — the stream's mix for the program, another for the lobby.
 
 Each output channel can be delayed up to 500 ms (delay speakers, sound for a late
 picture). The main mix's loudness is momentary, short-term and integrated LUFS
-(`loudness_reset` starts the integrated reading again). A channel or bus marked `safe`
+(`meters.lufs`, `[M, S, I]`), and the stream bus has a loudness meter of its own
+(`meters.stream_lufs`, the same three); `loudness_reset` starts both integrated readings
+again. Any other bus strip is metered the same way once its `loudness` is on (`bus {bus: 3,
+loudness: true}`, and likewise `group`, `matrix`, `fx`): `meters.bus_lufs` has one place per
+bus strip in the order of `bus_late`, `[M, S, I]` where the strip is metered (main and
+stream always) and `null` elsewhere; it costs a little CPU per metered bus, so it is off
+until asked for. The remaining outputs have peak and RMS meters only (`meters.out`). A channel or bus marked `safe`
 keeps its settings through a snapshot recall (a stereo pair as one), and a recall can be
 limited to the channels, the buses or the output patch (its `scope`).
+
+## Network routes from the desk
+
+`GET /api/v1/routing` (`Console::routing()`; an error without an IDN Node on the machine)
+gives the routing matrix as the desk sees it:
+
+```json
+{
+  "audio": {
+    "transmitters": [{"name": "Mixer", "channels": 2, "labels": [], "machine": "HOST",
+                      "known": true, "origin": null}],
+    "receivers": [{"name": "Mixer", "channels": 64, "labels": [], "app": "idn-mixer",
+                   "rx_kind": "desk", "machine": "HOST", "latency_ms": null,
+                   "routes": [{"ch": 0, "tx": "STAGE (Box)", "tx_ch": 0,
+                               "state": "connecting", "signal": false, "via": null,
+                               "cast": null, "transport": null, "lock": null,
+                               "cost": null}]}]
+  },
+  "desk": {"receiver": "Mixer", "transmitter": "Mixer"},
+  "network": [{"name": "STAGE (Box)", "channels": 8}]
+}
+```
+
+`audio` holds this machine's transmitters and receivers (names without the machine's
+name; `machine` beside them). `desk` names the desk's own receiver and transmitter among
+them. `network` lists the network's sources by their full names, `HOST (name)`;
+`channels` is null outside a site, or for a source that isn't on a site machine. A desk
+input is free when the desk's receiver has no route on that channel. Once sound comes, a
+route says how (`via` `machine` or `network`, `cast`, `transport`), and its lane's `lock`
+and `cost` while it plays.
+
+The `route` command changes routes: `{receiver, changes: [{ch, tx, tx_ch}]}`.
+
+- `receiver`: a receiver's name as `audio.receivers` gives it, without the machine's
+  name. For the desk's own inputs, `desk.receiver`, exactly as given.
+- `tx`: the source's full name, `HOST (name)`: `network[].name` as it is, or
+  `machine (name)` for a transmitter on this machine. Empty or left out: the route is
+  cleared.
+- `ch`, `tx_ch`: channels **from 0** (0 to 255). The `idn-node route` command line counts
+  the same channels from 1.
+- All changes of one call are made, or none.
+- The desk changes only its own routes: any source onto its receiver, and its own
+  transmitter onto another receiver of this machine (onto a free channel, or one it
+  already feeds). The other routes are the IDN Node's and the Site Manager's.
 
 ## Multitrack recording and virtual soundcheck
 
@@ -289,8 +349,8 @@ and levels stay). Save it as a snapshot once it sounds right.
 ## API
 
 `GET /api/v1/state[?after=VERSION]` (long poll), `GET /api/v1/meters` (per channel
-`[in peak, in RMS, out peak, out RMS, gate GR, comp GR]`, per output `[peak, RMS]`, dB, and
-the main mix's loudness in LUFS, EBU R128), and `GET /api/v1/spectrum?channel=N` (a
+`[in peak, in RMS, out peak, out RMS, gate GR, comp GR, limiter GR, de-esser GR]`, per output
+`[peak, RMS]`, dB, and the loudness in LUFS, EBU R128, of the main mix and of each metered bus), and `GET /api/v1/spectrum?channel=N` (a
 channel's spectrum analyser, RTA). Commands are `POST /api/v1/<command>` with
 `X-IDN-Mixer: 1`; settings change by merge patch (arrays element by element, `null` keeps
 one):
@@ -309,8 +369,8 @@ one):
 | `soundcheck` | `{"name": "Sunday" \| null}`; `soundcheck_transport {"action": "play" \| "pause" \| "locate" \| "loop", "seconds": 90, "on": true}`; `soundcheck_live {"n": 3, "live": true}` |
 | `copy_channel` | `{"from": 3, "n": 5}` (copies channel 3's processing to 5) |
 | `preset_save`, `preset_load` | `{"name": "Lead vocal", "n": 3}`; `preset_delete`: `{"name": …}` |
-| `insert` | `{"channel": 3 \| "bus": "main" \| 1–16, "op": "add", "key": "…"}`; `"op": "remove" \| "move" \| "bypass"` with `"index"` (and `"to"`, `"on"`) |
-| `plugin_set` | `{"channel": 3, "index": 0, "param": 7, "value": 0.5}` |
+| `insert` | `{"channel": 3 \| "bus": "main" \| 1–16 \| "stream" \| "headphones" \| "group": 1–8 \| "matrix": 1–8 \| "fx": 1–8, "op": "add", "key": "…"}`; `"op": "remove" \| "move" \| "bypass"` with `"index"` (and `"to"`, `"on"`) |
+| `plugin_set` | `{"channel": 3, "index": 0, "param": 7, "value": 0.5}` (or a bus, as `insert`) |
 | `snapshot_save`, `snapshot_recall`, `snapshot_delete` | `{"name": "Sunday"}`; a recall can take `"scope": {"channels": [1, 2], "buses": false, "outputs": false}` (§M.15) |
 | `loudness_reset` | `{}` (the integrated loudness starts again) |
 | `switcher_feed` | `{"name": "HOST (Switcher)", "bus": "matrix:1"}` (`main`, `matrix:N`, `group:N`, `aux:N`; `null`: the switcher's own sound) (§M.18) |

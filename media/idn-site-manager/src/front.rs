@@ -47,7 +47,7 @@ impl State {
         let who = Who::session(&r, &user, may_change);
         // A push channel opened with a session goes on only while that session does
         // (logged out, or the site password changed: it went on running the admin's
-        // commands; bug run 4).
+        // commands; a bug run).
         let sid = r.cookie(idn_web::guard::SITE.session()).map(str::to_owned);
         let resp = web::engine::handle_as(self, r, who);
         if user.is_empty() {
@@ -146,7 +146,8 @@ impl Engine for State {
 
     fn wait_change(&self, after: u64, timeout: Duration) {
         let end = Instant::now() + timeout;
-        while self.version() <= after && Instant::now() < end {
+        // (Not waited out once the site is stopping: a long poll kept its files open.)
+        while self.version() <= after && Instant::now() < end && !self.authority.closing() {
             std::thread::sleep(Duration::from_millis(250));
         }
     }

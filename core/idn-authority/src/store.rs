@@ -158,7 +158,7 @@ impl Authority {
         let relays_text = read_text(&*lists_store, RELAYS_PART)?;
         // The site's options likewise: read as none, a revoked API key's "not before" was
         // gone (the key worked again) and the version started over below what machines
-        // hold, so they ignored every change (bug run 4). (The store says so: an error.)
+        // hold, so they ignored every change (a bug run). (The store says so: an error.)
         let mut options = options_store.load()?.unwrap_or_default();
         // A line that can't be read stops it too: dropped, a revoked certificate's serial
         // left the next CRL, and a withdrawn machine's was "learned again" as active when
@@ -282,6 +282,8 @@ impl Authority {
             traffic: Mutex::new(None),
             crl: Mutex::new(()),
             saving: Mutex::new(()),
+            closing: std::sync::atomic::AtomicBool::new(false),
+            opened: std::time::Instant::now(),
         }));
         a.reissue_crl()?;
         Ok(a)

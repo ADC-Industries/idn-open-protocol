@@ -101,7 +101,7 @@ fn loaded(dll: &str) -> bool {
     !unsafe { GetModuleHandleW(name.as_ptr()) }.is_null()
 }
 
-/// The builds to try, best first (bug run H): those whose FFmpeg OBS ships beside
+/// The builds to try, best first (a bug run): those whose FFmpeg OBS ships beside
 /// obs64.exe, then those whose FFmpeg is loaded from elsewhere (an FFmpeg 8 another plugin
 /// brought into an OBS 32 chose the wrong build, and no other was tried).
 fn candidates(obs_bin: Option<&Path>) -> Vec<(&'static str, &'static str)> {

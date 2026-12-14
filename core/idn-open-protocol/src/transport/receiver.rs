@@ -97,7 +97,7 @@ fn udp_loop(
         // addresses of one machine). The session's random identifier is the check.)
         let d = &buf[..n];
         // A new control session: its sequence starts again (§6.5); nothing of the last
-        // session's groups may be mixed in (R1-76), nor anything sent with its identifier.
+        // session's groups may be mixed in, nor anything sent with its identifier.
         if gen_now() != seen_gen {
             seen_gen = gen_now();
             if let Some((ids, which)) = &live {
@@ -153,7 +153,7 @@ impl UdpUnicast {
         allowed: Allowed,
         sink: Sink,
     ) -> io::Result<Self> {
-        // The endpoint first: a failure half-way stops the threads already started (R1-75).
+        // The endpoint first: a failure half-way stops the threads already started.
         let mut endpoint = Endpoint::new();
         let stop = endpoint.stop.clone();
         let generation: Arc<std::sync::atomic::AtomicU64> = Arc::default();
@@ -327,8 +327,8 @@ pub fn parse_message_bytes(m: &[u8]) -> Result<Frame, FrameError> {
 /// The host media connections may come from: the current session's sender (`None`
 /// between sessions). The input sets it when it connects to a sender.
 /// The session's sender host, and which session (a pair of a session that ended is
-/// closed, even from the same host: its pictures went on into the next session's; bug
-/// round F, F5-1).
+/// closed, even from the same host: its pictures went on into the next session's; a bug
+/// round).
 pub type Allowed = Arc<Mutex<Option<(IpAddr, u64)>>>;
 
 /// `ip` is the allowed host (IPv4 and its IPv6-mapped form alike).
@@ -437,14 +437,14 @@ fn serve_pair(
         let (asm, sink, stop) = (asm.clone(), sink.clone(), stop.clone());
         let (allowed, done) = (allowed.clone(), done.clone());
         conn.set_read_timeout(Some(Duration::from_millis(200)))?;
-        // A sender that lost power or its cable is noticed (R1-74); one that is just
+        // A sender that lost power or its cable is noticed; one that is just
         // quiet (paused) is not.
         crate::transport::keepalive(&conn, Duration::from_secs(3));
         readers.push(std::thread::spawn(move || -> io::Result<()> {
             let mut r = ChunkReader::new(io::BufReader::with_capacity(1 << 18, conn));
             let mut out = Vec::new();
             // (Either side ending ends both: the second reader was left running when the
-            // first returned an error, and pairs over the limit ran; F5-10.)
+            // first returned an error, and pairs over the limit ran.)
             let end = |r: io::Result<()>| {
                 done.store(true, Ordering::Relaxed);
                 r

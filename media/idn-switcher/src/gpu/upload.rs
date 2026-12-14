@@ -29,8 +29,8 @@ impl Gpu {
         pics: &[&Arc<Frame>],
         s420: bool,
     ) -> Result<Vec<[u32; 4]>, String> {
-        // Coefficients past the GPU's buffers: refused before anything here changes (bug
-        // run M7-1: refused at the submission, a staging buffer was left unmapped and the
+        // Coefficients past the GPU's buffers: refused before anything here changes (a bug
+        // run: refused at the submission, a staging buffer was left unmapped and the
         // next frame failed the GPU for good). (All of this frame's counted: at most more
         // than will go up.)
         let words: usize = pics

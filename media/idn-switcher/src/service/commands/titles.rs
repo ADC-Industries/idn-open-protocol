@@ -60,7 +60,7 @@ impl Service {
             .filter(|n| !n.is_empty() && n.len() <= 64)
             .ok_or("name: 1–64 characters")?;
         let path = state_dir().join(TEMPLATES_FILE);
-        // (One that can't be read is set aside, not saved over; bug review 3.)
+        // (One that can't be read is set aside, not saved over; a bug review.)
         let mut all: serde_json::Map<String, Value> =
             super::super::saved::load_saved_value(TEMPLATES_FILE)
                 .and_then(|v| v.as_object().cloned())

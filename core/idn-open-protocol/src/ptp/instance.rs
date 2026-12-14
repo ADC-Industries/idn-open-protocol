@@ -71,7 +71,7 @@ pub(super) fn run(
             // preferred). A clock that speaks v1 follows the network's leader unless told
             // to lead (idn-aoip-device.md §8.4): ranked 128 as v1 leaders are, with
             // the weakest quality there is (below), so real equipment wins, two Nodes
-            // choose by identity (bug run J4-2: at 250 each ranked the other above itself,
+            // choose by identity (a bug run: at 250 each ranked the other above itself,
             // and both waited), and a bridge (both) still outranks the v2 Nodes (248, 200).
             // Told to lead (a priority set by hand): its own, and below 128 it says it is
             // preferred in its v1 announce (statime change 15), which v1 equipment follows.

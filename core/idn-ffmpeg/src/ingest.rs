@@ -203,7 +203,7 @@ impl Ingest {
                     let mut first = true;
                     // (Longer after each try that showed nothing, up to a minute; a stream
                     // that ran starts again at 2 s: a dead address was asked every 2 s for
-                    // good; bug run B.)
+                    // good; a bug run.)
                     let mut backoff = idn_common::backoff::Backoff::new(
                         Duration::from_secs(2),
                         Duration::from_secs(60),

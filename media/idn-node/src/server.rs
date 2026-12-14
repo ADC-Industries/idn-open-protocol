@@ -307,7 +307,7 @@ pub struct NodeCore {
     next: AtomicU64,
     events: tokio::sync::broadcast::Sender<String>,
     log: Mutex<VecDeque<String>>,
-    /// Panel tokens: (token, issued, full: may change who uses the Node; F6-1).
+    /// Panel tokens: (token, issued, full: may change who uses the Node).
     tokens: Mutex<Vec<(String, Instant, bool)>>,
     /// Opens IDN Data's panel from this one: its key goes to IDN Data in its environment.
     data_panel: idn_web::HandOff,

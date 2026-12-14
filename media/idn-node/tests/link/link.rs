@@ -121,6 +121,40 @@ fn node(d: &Path) -> LinkClient {
     .unwrap()
 }
 
+/// A machine of the site that joins again with a second token keeps its tags and gets the
+/// new token's too (the new one wins a key both have); its record is still one.
+#[test]
+fn a_second_token_adds_its_tags() {
+    let d = dir("retag");
+    let hub = Hub::start(&d.join("hub"), free_tcp(), free_udp(), false, true);
+    let n = node(&d);
+    let tags = |kv: &[(&str, &str)]| -> BTreeMap<String, String> {
+        kv.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    };
+    let mint = |t: BTreeMap<String, String>| {
+        hub.sm
+            .mint_token(None, t, Duration::from_secs(60))
+            .unwrap()
+            .0
+    };
+    n.enrol(&mint(tags(&[("role", "display"), ("room", "a")])))
+        .unwrap();
+    n.enrol(&mint(tags(&[("pc", "control"), ("room", "b")])))
+        .unwrap();
+    let want = tags(&[("role", "display"), ("pc", "control"), ("room", "b")]);
+    assert_eq!(n.tags(), want, "what the Node was told");
+    let all = hub.sm.machines().unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].tags, want);
+    // A token with no tags takes none away.
+    n.enrol(&mint(BTreeMap::new())).unwrap();
+    assert_eq!(hub.sm.machines().unwrap()[0].tags, want);
+    n.stop();
+    hub.stop();
+}
+
 fn messages_cross(quic: bool, ws: bool, want: &str) {
     let d = dir(want);
     let hub = Hub::start(&d.join("hub"), free_tcp(), free_udp(), quic, ws);

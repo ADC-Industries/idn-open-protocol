@@ -99,12 +99,14 @@ fn gpu(w: usize, h: usize, a: &Frame, b: &Frame, key: &Frame, hdr: bool) {
     let mut total = 0.0;
     let mut worst = 0f64;
     for i in 0..n + 3 {
-        // New pictures every frame: each is uploaded.
-        let (a, b, key) = (
-            Arc::new(a.clone()),
-            Arc::new(b.clone()),
-            Arc::new(key.clone()),
-        );
+        // New pictures every frame, each in memory of its own as a decoder's are (a
+        // clone shares its planes until written): each is uploaded.
+        let fresh = |f: &Frame| {
+            let mut c = f.clone();
+            let _ = c.planes_mut();
+            Arc::new(c)
+        };
+        let (a, b, key) = (fresh(&a), fresh(&b), fresh(&key));
         let bus = |p: &Arc<Frame>| Layer::fitted(p.clone(), w, h);
         // (Global layers are drawn into the scenes: the compositor keys a stinger's clip.)
         let scene = Scene {

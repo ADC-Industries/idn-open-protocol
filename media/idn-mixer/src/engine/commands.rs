@@ -124,7 +124,7 @@ impl Console {
                     let src = match v.get("source") {
                         Some(src) => {
                             let src = src.as_str().ok_or("source: text")?;
-                            output_source_ok(src)?;
+                            self.output_source_ok(src)?;
                             Some(src)
                         }
                         None => None,
@@ -435,7 +435,7 @@ impl Console {
     /// Sets desk output `o` (from 1) to carry `source` (`bus:J`, `pre:N`, `post:N`, `in:N`
     /// or `""`; §M.11).
     pub fn patch_output(&self, o: usize, source: &str) -> Result<(), String> {
-        output_source_ok(source)?;
+        self.output_source_ok(source)?;
         self.edit(false, |s| {
             let count = s.outputs.len();
             let slot = s
@@ -618,20 +618,45 @@ impl Console {
 }
 
 /// A desk output's source as the output patch takes it, or why not.
-fn output_source_ok(source: &str) -> Result<(), String> {
-    let ok = source.is_empty()
-        || source.split_once(':').is_some_and(|(k, n)| {
-            matches!(
-                k,
-                "bus" | "pre" | "post" | "in" | "input" | "preeq" | "posteq"
-            ) && n.parse::<usize>().is_ok()
-        });
-    if ok {
-        Ok(())
-    } else {
-        Err(format!(
+fn output_source_ok(source: &str, channels: usize, inputs: usize) -> Result<(), String> {
+    if source.is_empty() {
+        return Ok(());
+    }
+    let parsed = source.split_once(':').and_then(|(k, n)| {
+        matches!(
+            k,
+            "bus" | "pre" | "post" | "in" | "input" | "preeq" | "posteq"
+        )
+        .then_some(k)
+        .zip(n.parse::<usize>().ok())
+    });
+    let Some((kind, n)) = parsed else {
+        return Err(format!(
             "source {source:?}: bus:J, input:N, preeq:N, posteq:N, pre:N, post:N, in:N or empty"
-        ))
+        ));
+    };
+    // One that names nothing on this desk was taken and kept: a silent output.
+    match kind {
+        "bus" if n >= crate::desk::OUTPUTS => Err(format!(
+            "source {source:?}: bus channels are bus:0 to bus:{}",
+            crate::desk::OUTPUTS - 1
+        )),
+        "in" if !(1..=inputs).contains(&n) => {
+            Err(format!("source {source:?}: desk inputs are 1 to {inputs}"))
+        }
+        "bus" | "in" => Ok(()),
+        _ if !(1..=channels).contains(&n) => {
+            Err(format!("source {source:?}: channels are 1 to {channels}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+impl Console {
+    /// [`output_source_ok`] for this desk's channels and inputs.
+    fn output_source_ok(&self, source: &str) -> Result<(), String> {
+        let channels = self.shared.desk.lock_ok().settings().channels.len();
+        output_source_ok(source, channels, self.shared.cfg.inputs)
     }
 }
 

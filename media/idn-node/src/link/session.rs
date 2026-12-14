@@ -400,7 +400,7 @@ mod imp {
                 std::ptr::null(),
                 0,
                 // (No console window: one stood on the station's screen, closing it
-                // killed the helper and it came back; bug run B.)
+                // killed the helper and it came back; a bug run.)
                 CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
                 env_ptr,
                 std::ptr::null(),
@@ -483,7 +483,7 @@ mod imp {
 
     /// The exit codes a helper ends with when the session's input desktop changed under it
     /// (it can see that; this service, in session 0, can't): the desktop to start the next
-    /// one on (bug run B: the supervisor never followed the login screen, UAC or a lock).
+    /// one on (a bug run: the supervisor never followed the login screen, UAC or a lock).
     pub const EXIT_TO_DEFAULT: u32 = 20;
     pub const EXIT_TO_WINLOGON: u32 = 21;
 
@@ -671,7 +671,7 @@ mod imp {
             }
             let user = user_logged_on(session);
             // Again when a user logs on: a helper started with SYSTEM's token for the
-            // login screen went on in the user's session (bug run B).
+            // login screen went on in the user's session (a bug run).
             let restart = match &current {
                 Some((s, d, u, c)) => *s != session || *d != desktop || *u != user || !c.running(),
                 None => true,

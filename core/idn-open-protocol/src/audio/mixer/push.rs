@@ -695,7 +695,7 @@ fn step_margin(inner: &mut Inner, cfg: &PushCfg, a: Arrival) {
     if a.underruns != *underruns_seen && a.steady && !a.paused {
         // Steps of half the target, 0.5 to 2 ms: at an ultra-low 2 ms, 2 ms steps
         // tripled it after a few start-up underruns.
-        // Not below what the source's age already needed (bug run K6-5: an underrun
+        // Not below what the source's age already needed (a bug run: an underrun
         // cut a margin `too_old` raised, and the lane cut and underran again).
         let cap = (cfg.latency_ms as f64)
             .max(20.0)
@@ -1049,7 +1049,7 @@ fn raise_for_age(inner: &mut Inner, cfg: &PushCfg, now: Instant, late: f64) -> O
     } = inner;
     let late_ms = late / 1e6;
     // The 200 ms are of blocks in a row: a gap in the source (a
-    // reconnect) starts them again (bug run I4-8: one stale block after
+    // reconnect) starts them again (a bug run: one stale block after
     // it raised the target at once).
     if too_old.is_some_and(|(_, _, last)| now.duration_since(last) > Duration::from_millis(100)) {
         *too_old = None;
@@ -1065,7 +1065,7 @@ fn raise_for_age(inner: &mut Inner, cfg: &PushCfg, now: Instant, late: f64) -> O
             *auto_at = Some(now);
             *measured = true;
         } else {
-            // Capped as adapting is (I4-8: it had no cap).
+            // Capped as adapting is (it once had no cap).
             *margin_ms = (*margin_ms + more).min(500.0);
             *margin_floor = *margin_ms;
             *margin_at = Some(now);

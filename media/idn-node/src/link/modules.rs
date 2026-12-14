@@ -256,7 +256,7 @@ pub fn load(state: &Path) -> Loaded {
             all.sql = Some(cur);
         }
     }
-    // The Linux service: actions only from root's file (E7-11), none from the files its
+    // The Linux service: actions only from root's file, none from the files its
     // own user can write.
     if let Some(root) = crate::link::actions::root_file() {
         if !all.action.is_empty() {
@@ -354,6 +354,10 @@ pub struct Supervisor {
     /// The Node runs as the system's service (an update's helper stops and starts it so):
     /// [`Supervisor::set_service`].
     service: AtomicBool,
+    /// [`Supervisor::stop`] was called.
+    stopped: AtomicBool,
+    /// The same, for what runs across reloads (the updates' watch).
+    ended: Arc<AtomicBool>,
 }
 
 impl Supervisor {
@@ -385,15 +389,13 @@ impl Supervisor {
             started,
             restart_said: Mutex::new(None),
             service: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            ended: Arc::new(AtomicBool::new(false)),
         });
         s.reload();
         // Updates over the link (idn-site-manager.md §SM.9): the new Node's check-in, and where an update is,
         // in the Node's own updates folder.
-        crate::link::update::watch(
-            s.node.clone(),
-            s.state.clone(),
-            Arc::new(AtomicBool::new(false)),
-        );
+        crate::link::update::watch(s.node.clone(), s.state.clone(), s.ended.clone());
         // Pushed settings: kept, then everything restarted with them; the site's choice
         // of unattended remote support to remote support (§N.48.3).
         let me = s.clone();
@@ -427,9 +429,24 @@ impl Supervisor {
         s
     }
 
+    /// Stops the modules for good (the Node stopping): each ends at its next look. A
+    /// reload after it starts nothing.
+    pub fn stop(&self) {
+        let _one = self.reloading.lock_ok();
+        self.stopped.store(true, Ordering::Relaxed);
+        self.ended.store(true, Ordering::Relaxed);
+        if let Some(old) = self.running.lock_ok().as_ref() {
+            old.stop.store(true, Ordering::Relaxed);
+        }
+        self.remote.set_enabled(false);
+    }
+
     /// Stops the modules and starts them again from the files.
     pub fn reload(&self) {
         let _one = self.reloading.lock_ok();
+        if self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
         let loaded = load(&self.state);
         for w in &loaded.warnings {
             idn_open_protocol::log::log(&format!("modules: {w}"));
@@ -774,8 +791,18 @@ fn dispatch_to(
 ) -> tokio::sync::mpsc::Receiver<Command> {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     if let Some(mut from) = node.commands() {
+        let node = node.clone();
         crate::link::client::runtime().spawn(async move {
-            while let Some(c) = from.recv().await {
+            loop {
+                // Ended with the link: the queue's sender is the client's own, which the
+                // supervisor here holds, so the queue never closes by itself, and this
+                // task kept the stopped client (and its outbox, open) for the life of the
+                // process. A Node started again in the process then ran without its link.
+                let c = tokio::select! {
+                    c = from.recv() => c,
+                    () = node.wait_stopped() => break,
+                };
+                let Some(c) = c else { break };
                 if c.given_up() {
                     continue;
                 }

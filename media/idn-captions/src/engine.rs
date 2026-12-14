@@ -20,7 +20,7 @@ pub enum Priority {
     Normal,
     /// In a worker process below normal priority (Windows: the below-normal priority
     /// class; Linux and other Unix systems: nice 10): frames first, captions with what is
-    /// left (an integrator's bug run H05-1).
+    /// left (an integrator's a bug run).
     #[default]
     Low,
     /// In a worker process at the lowest priority (Windows: the idle priority class;
@@ -298,7 +298,7 @@ pub struct Engine {
 impl Engine {
     /// Loads the model at `path`.
     /// An English-only model (`ggml-*.en.bin`) with another language is refused
-    /// ([`model_speaks`]; bug run B: it gave English, or nothing, without a word).
+    /// ([`model_speaks`]; a bug run: it gave English, or nothing, without a word).
     pub fn new(path: &Path, cfg: EngineConfig) -> Result<Engine, String> {
         let english_only = path
             .file_name()
@@ -644,8 +644,8 @@ mod tests {
     use super::*;
 
     /// whisper runs in this process only when normal priority is asked for, no worker
-    /// program is found, or none found starts and says IDN's hello (an integrator's bug run
-    /// H05-1); by default a worker at low priority is wanted.
+    /// program is found, or none found starts and says IDN's hello (an integrator's bug
+    /// run); by default a worker at low priority is wanted.
     #[test]
     fn whisper_runs_here_when_no_worker_starts() {
         // (Hosts keep the engine on their own threads, as with whisper in-process.)

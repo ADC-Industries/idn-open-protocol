@@ -385,7 +385,7 @@ fn a_looped_file_keeps_sound_with_pictures_across_the_seam() {
     let rx = input(player.output().port(), None);
     let (mut flashes, mut beeps, mut bright, mut quiet) = (Vec::new(), Vec::new(), true, 0usize);
     // (By timecode too: the file's own time, exact; the timestamps are when each was handed
-    // over, which a loaded machine moves by a few ms: bug run M7-T.)
+    // over, which a loaded machine moves by a few ms: a bug run.)
     let (mut flashes_tc, mut beeps_tc) = (Vec::new(), Vec::new());
     let end = Instant::now() + Duration::from_secs(8);
     while Instant::now() < end {

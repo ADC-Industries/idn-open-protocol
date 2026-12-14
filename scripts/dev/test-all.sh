@@ -27,7 +27,7 @@ command -v cargo-nextest >/dev/null || {
 }
 : > "$out/summary.txt"
 # The tests' state in a folder of their own, not the host's (~/.local/state: a desk test
-# made device folders beside the real idn-aoip's; bug run N8-8).
+# made device folders beside the real idn-aoip's; a bug run).
 export IDN_STATE_DIR=$out/state
 rm -rf "$IDN_STATE_DIR"; mkdir -p "$IDN_STATE_DIR"
 say() { echo "$*" | tee -a "$out/summary.txt"; }

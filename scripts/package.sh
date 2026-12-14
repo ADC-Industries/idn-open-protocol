@@ -78,7 +78,7 @@ while :; do
   esac
 done
 TAG="${1:?usage: scripts/package.sh [--lab|--lab-windows] [--sidecar] [--android] TAG}"
-# Letters and digits only: a '-' split the hash lists' names (bug round E, E7-10).
+# Letters and digits only: a '-' split the hash lists' names (a bug round).
 case "$TAG" in *[!A-Za-z0-9]*|"") echo "TAG: letters and digits only (Alpha67)" >&2; exit 1 ;; esac
 IMPL="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT="$(cd "$IMPL/.." && pwd)"
@@ -100,7 +100,7 @@ if [ "$CAP" = none ]; then
 fi
 [ -d "$K/h264" ] || { echo "no Windows kit at $K (scripts/setup-windows-kit.sh)" >&2; exit 1; }
 # The OBS plugin's two builds (OBS 32's FFmpeg 7, OBS 33's FFmpeg 8) and FFmpeg 8.1:
-# checked up front, not by a link error later (bug run H).
+# checked up front, not by a link error later (a bug run).
 if [ "$LAB" != linux ]; then
   for d in ffmpeg8-dl ffmpeg/lib ffmpeg-obs33/lib obs33-dll; do
     [ -d "$K/$d" ] || { echo "the Windows kit has no $d: run scripts/setup-windows-kit.sh" >&2; exit 1; }
@@ -300,7 +300,7 @@ WD="$STAGE/$WN"
 B="$WD/bin"
 rm -rf "$WD" "$STAGE/$WN-symbols"
 mkdir -p "$B"
-# The kit's third-party files (DXC, the virtual drivers) as pinned (F2-8).
+# The kit's third-party files (DXC, the virtual drivers) as pinned.
 (cd "$K" && grep -v '^#' "$IMPL/scripts/windows-kit.sha256" | sha256sum -c --quiet) \
   || { echo "a kit file isn't the pinned one (scripts/windows-kit.sha256)" >&2; exit 1; }
 # Each program from its build: FFmpeg 8.1's or the main one.

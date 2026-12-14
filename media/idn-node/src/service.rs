@@ -86,7 +86,7 @@ polkit.addRule(function (action, subject) {{
     )
 }
 
-/// A system file written, its folder made if the system has none (lab Alpha84 537-C: a
+/// A system file written, its folder made if the system has none (a lab round: a
 /// machine without udev had no /etc/udev/rules.d), an error naming the file.
 #[cfg(target_os = "linux")]
 fn write_conf(path: &str, text: &str) -> io::Result<()> {
@@ -144,14 +144,14 @@ pub fn install() -> io::Result<()> {
     )?;
     write_conf(UINPUT_MODULE, "uinput\n")?;
     // The unit's extra groups (SupplementaryGroups= below) made where a minimal system has
-    // none (lab Alpha84 537-C: the service didn't start without them).
+    // none (a lab round: the service didn't start without them).
     for g in ["render", "video", "audio", "dialout"] {
         let _ = sh("groupadd", &["-f", "--system", g]);
     }
     let _ = sh("modprobe", &["uinput"]);
     let _ = sh("udevadm", &["control", "--reload"]);
     let _ = sh("udevadm", &["trigger", "--name-match=uinput"]);
-    // Asked quietly (lab Alpha85 541(d): "id: 'idn-node': no such user" printed before it
+    // Asked quietly (a lab round: "id: 'idn-node': no such user" printed before it
     // was made).
     let has_user = {
         use idn_common::cmd::RunWithin as _;
@@ -204,7 +204,7 @@ UMask=0007
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 # Real-time scheduling for the programs it starts (the desk in a network device's rings):
-# limits.d applies at a log-on, not to services (bug run K8-2: the headless desk ran
+# limits.d applies at a log-on, not to services (a bug run: the headless desk ran
 # without it).
 LimitRTPRIO=60
 Restart=on-failure

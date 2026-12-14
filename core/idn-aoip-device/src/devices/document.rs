@@ -14,7 +14,7 @@ pub(crate) fn document(
             .with_attr("instance", instance)
             .with_attr("address", &seen.arc.ip().to_string())
             .with_attr("arc_port", &seen.arc.port().to_string());
-        // By its control address when known (bug run L3-3: started as "X-2" beside a device
+        // By its control address when known (a bug run: started as "X-2" beside a device
         // named X, X was marked this one's).
         if own_arc.map_or(instance == own, |a| a == seen.arc) {
             d = d.with_attr("this", "true");
@@ -94,8 +94,8 @@ pub(crate) fn document(
         if !read_tx && !e.announced_tx.is_empty() {
             let now = Instant::now();
             // One a channel: a device announces a renamed channel twice (its factory name,
-            // `default`, and the name it was given), with one ID; the given name kept (bug
-            // run J3-4). Channels without an ID after the highest.
+            // `default`, and the name it was given), with one ID; the given name kept (a bug
+            // run). Channels without an ID after the highest.
             let mut by_id: BTreeMap<u16, (&String, bool)> = BTreeMap::new();
             let mut no_id: Vec<&String> = Vec::new();
             for (name, (id, t, factory)) in &e.announced_tx {
@@ -116,8 +116,8 @@ pub(crate) fn document(
                 d = d.with_attr("tx_from", "announced");
             }
             // Names without an ID only where none had one: beside channels with IDs they
-            // are mostly those channels' other names, heard without their TXT (bug run
-            // K3-8: both names listed, under made-up numbers).
+            // are mostly those channels' other names, heard without their TXT (a bug run:
+            // both names listed, under made-up numbers).
             if !by_id.is_empty() {
                 no_id.clear();
             }

@@ -13,7 +13,7 @@ pub(crate) fn reader(
     let file = dir.join("devices.xml");
     let socket = match UdpSocket::bind((ip, 0)) {
         Ok(s) => {
-            // (No "connection reset" reports on Windows: M8-4.)
+            // (No "connection reset" reports on Windows.)
             crate::engine::no_udp_resets(&s);
             s
         }
@@ -27,7 +27,7 @@ pub(crate) fn reader(
     let mut ids = Ids(0);
     let mut written = String::new();
     // Written at least every minute, so a reader can tell a running device's list from a
-    // stopped one's (bug run I4-5).
+    // stopped one's (a bug run).
     let mut written_at = Instant::now();
     let mut said: Option<(String, Instant)> = None;
     loop {
@@ -48,7 +48,7 @@ pub(crate) fn reader(
                 dropped.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             // The due one read longest ago (never read first, then changed ones): not
-            // the first in name order (bug run I3-6: devices late in the order were
+            // the first in name order (a bug run: devices late in the order were
             // never read behind a few silent ones).
             let due = d
                 .iter()
@@ -67,7 +67,7 @@ pub(crate) fn reader(
                     Some((n.clone(), e.seen.clone()?, ask_settings))
                 });
             // The change flag cleared as the read starts: a change heard during it reads
-            // the device again (bug run I3-8: it was cleared after, and lost).
+            // the device again (a bug run: it was cleared after, and lost).
             if let Some(e) = due.as_ref().and_then(|(n, _, _)| d.get_mut(n)) {
                 e.wanted = false;
             }
@@ -75,8 +75,8 @@ pub(crate) fn reader(
         };
         if let Some((name, seen, ask_settings)) = due {
             let protocol = inv::arc_protocol(seen.arc_version.as_deref());
-            // A device whose last read failed gets one try a request, not three (bug run
-            // M3-1: 3 s each, the reader too slow for the ones that answer).
+            // A device whose last read failed gets one try a request, not three (a bug run:
+            // 3 s each, the reader too slow for the ones that answer).
             let failing = {
                 let d = devices.lock_ok();
                 d.get(&name).is_some_and(|e| {
@@ -87,7 +87,7 @@ pub(crate) fn reader(
             };
             TRIES_NOW.with(|t| t.set(if failing { 1 } else { TRIES }));
             let result = read(&socket, seen.arc, protocol, &mut ids);
-            // Present by a read only when the device read is the one listed (bug run L3-4:
+            // Present by a read only when the device read is the one listed (a bug run:
             // a renamed device's old name, or another device on its old address, kept for
             // good).
             let answered = match &result {
@@ -95,7 +95,7 @@ pub(crate) fn reader(
                 Err((None, _)) => false,
             };
             // Another name read there: the device was renamed; its new name looked for
-            // at once (M3-2).
+            // at once.
             if matches!(&result, Ok(r) | Err((Some(r), _)) if !r.name.eq_ignore_ascii_case(&name)) {
                 dropped.store(true, std::sync::atomic::Ordering::Relaxed);
             }
@@ -137,12 +137,12 @@ pub(crate) fn reader(
         }
         let doc = document(own, &devices.lock_ok());
         if doc != written || written_at.elapsed() >= Duration::from_secs(60) {
-            // Kept as written only when it was (bug run I3-10: a failed write wasn't tried
+            // Kept as written only when it was (a bug run: a failed write wasn't tried
             // again until the list changed).
             // Unchanged: its time set to now, so a reader still sees a running device's list
-            // (lab Alpha84 538-A: the write of an unchanged file is skipped, the file aged,
+            // (a lab round: the write of an unchanged file is skipped, the file aged,
             // and past 3 min the Node reported no list at all).
-            // (Written again when the file is gone: M3-7.)
+            // (Written again when the file is gone.)
             let done = if doc == written {
                 touch(&file).or_else(|_| idn_common::fsutil::write_atomic(&file, doc.as_bytes()))
             } else {
@@ -153,7 +153,7 @@ pub(crate) fn reader(
                     written = doc;
                     written_at = Instant::now();
                 }
-                // Said once, and again when it changes or a minute on (bug run N3-9:
+                // Said once, and again when it changes or a minute on (a bug run:
                 // twice a second, the Node's log filled with it).
                 Err(e) => {
                     let e = e.to_string();
@@ -380,7 +380,7 @@ pub(crate) fn channels(
             }
         }
         // Past 32 outputs the first answer holds 32 names at most (D6 §7.3): the others
-        // asked page by page from 33, for the ones not named yet (lab Alpha85 542-B: an
+        // asked page by page from 33, for the ones not named yet (a lab round: an
         // output past 32 not renamed showed its factory name, "39", not "TX 39"). A device
         // that doesn't answer them keeps its page names.
         let mut start = 33u16;

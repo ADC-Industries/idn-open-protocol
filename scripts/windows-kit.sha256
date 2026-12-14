@@ -1,5 +1,5 @@
 # SHA-256 of the Windows kit's third-party files (build-kit/windows), as the lab tested them
-# (bug round F, F2-8): checked by scripts/setup-windows-kit.sh and scripts/package.sh.
+# (a bug round): checked by scripts/setup-windows-kit.sh and scripts/package.sh.
 # A new version of one: replace its line here in the same commit.
 7c742f250dc1355ca4a7ccfbcd07a1b63f53ea46f4e052bce2426d8d324ee90d  obs-win.zip
 40d1d5cee743929ecb19f400c69f0c796ba59a01b65f0785d1545b970f2d6b2f  obs-src.tar.gz

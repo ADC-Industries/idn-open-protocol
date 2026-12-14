@@ -174,7 +174,7 @@ impl Feeds {
             reads: AtomicU64::new(0),
         });
         // (One that can't be read is set aside and said: read as none, the next feed
-        // added or removed wrote the list over with only itself; bug run 4.)
+        // added or removed wrote the list over with only itself; a bug run.)
         let kept: Vec<Value> = match inner
             .dir
             .as_ref()
@@ -439,7 +439,7 @@ fn tick(inner: &Arc<Inner>) {
                 let mut list = inner.feeds.lock_ok();
                 // Unless it was changed or removed while it was read: then the feed of that
                 // name is free to be read again (it stayed `reading` for good, its titles
-                // frozen; bug round E, E4-2).
+                // frozen; a bug round).
                 let Some(r) = list.iter_mut().find(|r| r.feed == f) else {
                     if let Some(r) = list.iter_mut().find(|r| r.feed.name == f.name) {
                         r.reading = false;

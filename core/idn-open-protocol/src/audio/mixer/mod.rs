@@ -1037,7 +1037,7 @@ impl Lane {
         inner.margin_ms = 0.0;
         inner.margin_floor = 0.0;
         inner.margin_at = None;
-        // And without the age a source's sound had before (I4-8: kept for the lane's life).
+        // And without the age a source's sound had before (it was once kept for the lane's life).
         inner.age_floor = 0.0;
         inner.too_old = None;
         if latency_ms > old {

@@ -123,7 +123,7 @@ impl FrameQueue {
             }
         }
         if q.len() >= Self::MAX && q.iter().any(|m| m.hx_video.is_some()) {
-            // Too far behind on HX (R1-20): drop the pictures before the newest queued
+            // Too far behind on HX: drop the pictures before the newest queued
             // keyframe (the stream restarts there), or all of them and wait for the next.
             // A keyframe at the very front frees nothing: the full queue would then lose
             // it to the pop below and send its pictures without it (a broken picture

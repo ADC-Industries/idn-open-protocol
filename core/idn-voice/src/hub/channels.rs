@@ -162,8 +162,8 @@ impl Hub {
 
     pub fn join(&self, id: Sid, channel: u32, password: Option<&str>) -> Result<(), String> {
         // The password checked with the hub let go (Argon2: tens of ms; under the lock,
-        // every session's sound waited, and a guest's tries stopped all talk; bug round E,
-        // E5-1).
+        // every session's sound waited, and a guest's tries stopped all talk; a bug
+        // round).
         let hash = match self
             .st
             .lock_ok()
@@ -246,7 +246,7 @@ impl Hub {
     /// signed in with a site token, or the site program's key, has that asked about again
     /// instead: one that no longer holds (expired, withdrawn, changed, its user gone)
     /// closes it. A socket kept its admin and roles from its start for good, whatever the
-    /// site did (bug round E, E5-5), and outlasted a password change (wide run
+    /// site did (a bug round), and outlasted a password change (wide run
     /// 2026-12-03); one with the program's key, its rights after the key changed (code review
     /// 2026-12).
     pub(super) fn follow_users(&self) {

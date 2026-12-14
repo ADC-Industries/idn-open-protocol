@@ -85,7 +85,7 @@ impl<'a> CompressedPacket<'a> {
     /// Bytes to feed a decoder: the access unit, with the extra data's parameter sets
     /// inserted only if a keyframe lacks them in-band (older senders; §7.1.1).
     /// `hevc` comes from the video header's FourCC, which names the stream's codec; the
-    /// packet's own FourCC field isn't trusted for it (R1-80).
+    /// packet's own FourCC field isn't trusted for it.
     /// (Borrowed when nothing is added: most access units.)
     pub fn decoder_input(&self, hevc: bool) -> std::borrow::Cow<'a, [u8]> {
         if self.keyframe() {
@@ -223,7 +223,7 @@ mod tests {
         assert_eq!(
             aus[1].data,
             [&sei[..], &p].concat(),
-            "the SEI belongs to its picture (R1-79)"
+            "the SEI belongs to its picture"
         );
     }
 

@@ -195,7 +195,7 @@ struct Tokens {
 }
 
 /// The `via` a wrong media token is reported with (to the sink, as an error): the input
-/// ends the session (§E.8.4, R1-69).
+/// ends the session (§E.8.4).
 pub const WRONG_TOKEN: &str = "squic-wrong-token";
 
 impl SquicServer {
@@ -204,7 +204,7 @@ impl SquicServer {
     pub fn start(creds: &Creds, port: u16, limits: Limits, sink: Sink) -> io::Result<Self> {
         let cfg = server_config(creds)?;
         // Port 0: the next free one of IDN's media range (senders connect in to it: a
-        // firewall rule names the range; F1-3).
+        // firewall rule names the range).
         let sock = if port == 0 {
             idn_common::ports::media_udp(Ipv4Addr::UNSPECIFIED.into())?
         } else {

@@ -155,7 +155,7 @@ pub fn main() -> std::io::Result<()> {
             while Instant::now() < end {
                 let msgs = match l.recv() {
                     Ok(Some(msgs)) => msgs,
-                    // The server went away: say so, instead of spinning (R1-129).
+                    // The server went away: say so, instead of spinning.
                     Ok(None) => {
                         eprintln!("the Discovery Server closed the connection");
                         break;

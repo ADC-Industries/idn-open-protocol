@@ -7,7 +7,7 @@
 //! builds its interface on it); nothing here draws one.
 
 /// The start of a compositing error for one frame too large for the GPU's buffers (not the
-/// GPU failing; bug run L4-4).
+/// GPU failing; a bug run).
 pub const TOO_LARGE: &str = "too large for the GPU: ";
 
 #[cfg(feature = "card")]

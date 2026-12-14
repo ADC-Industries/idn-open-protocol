@@ -68,7 +68,7 @@ pub fn is_poll_timeout(e: &std::io::Error) -> bool {
 
 /// Sends datagrams to `to`: on Linux in batches of up to 64 per system call
 /// (`sendmmsg`), elsewhere one by one. A 1 MB video message is about 800 packets, so
-/// this is ~13 calls instead of ~800 (R1-26). Partial sends are retried from where they
+/// this is ~13 calls instead of ~800. Partial sends are retried from where they
 /// stopped; the first error is returned after trying the rest.
 pub(crate) fn send_batch(
     sock: &std::net::UdpSocket,

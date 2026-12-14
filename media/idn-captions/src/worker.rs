@@ -1,5 +1,5 @@
-//! whisper in a worker process at low priority ([`crate::Priority`]; an integrator's bug run
-//! H05-1): caption passes must never take CPU from the frames of the program that runs
+//! whisper in a worker process at low priority ([`crate::Priority`]; an integrator's bug
+//! run): caption passes must never take CPU from the frames of the program that runs
 //! them. whisper.cpp starts its own compute threads on every pass; on Windows a new thread
 //! doesn't inherit its creator's thread priority, and ggml leaves its threads at NORMAL,
 //! so a lowered calling thread covered only its own share. A process of its own takes a

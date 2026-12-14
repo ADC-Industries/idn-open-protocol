@@ -305,7 +305,7 @@ pub(crate) fn safe_folder(folder: &str) -> Option<String> {
         .filter(|p| !p.is_empty())
         .collect();
     // (Nor `:` on any system, as the shared rule: on Windows "C:/…" or "D:x" joined to
-    // the library's folder replaced it, and an upload landed anywhere; bug run 4. Each
+    // the library's folder replaced it, and an upload landed anywhere; a bug run. Each
     // part a plain name.)
     if parts
         .iter()
@@ -354,7 +354,7 @@ impl LibraryServer {
         // Uploads left by an earlier run: their tokens ended with it.
         let _ = std::fs::remove_dir_all(dir.join(META_DIR).join(INCOMING_DIR));
         // (An index that can't be read stops the library, rather than every item getting
-        // a new id; bug run 4.)
+        // a new id; a bug run.)
         let mut ix = Index::load(dir)?;
         if ix.rescan() {
             ix.save()?;
@@ -560,6 +560,12 @@ impl LibraryServer {
         let ix = self.index.lock_ok();
         let p = ix.full(&ix.get(id)?.path)?;
         p.is_file().then_some(p)
+    }
+
+    /// The SHA-256 the index has for the file behind a channel file id (`lib:<id>`).
+    pub(crate) fn version_of(&self, id: &str) -> Option<String> {
+        let ix = self.index.lock_ok();
+        ix.get(id.strip_prefix(FILE_PREFIX)?)?.sha256.clone()
     }
 
     /// Item `id`'s path in the library ("Sunday/Welcome.mp4").

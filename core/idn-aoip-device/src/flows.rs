@@ -84,7 +84,7 @@ pub fn tx_page(dev: &Device, flows: &TxFlows, start: u16) -> (u16, Vec<u8>) {
     let mut count = 0;
     let mut more = false;
     // The data written after the records, counted toward the page's size as they go
-    // (bug run I1-4: only the records were, and long names made pages of tens of KB).
+    // (a bug run: only the records were, and long names made pages of tens of KB).
     let mut data = 0;
     for (k, (n, f)) in listed.iter().enumerate() {
         if k > 0 && b.0.len() + data >= SOFT_LIMIT {
@@ -313,7 +313,7 @@ pub fn parse_create(req: &[u8]) -> Option<Create> {
 /// unique and the device's; the number 1–32; destinations multicast).
 pub fn create_ok(c: &Create, tx_count: usize) -> bool {
     // At most what 0x1000 advertises, min(8, TX) (§9), and native flows only: an AES67
-    // one isn't made (bug run I1-7: 128 channels, 12 KB packets; class 3 made native).
+    // one isn't made (a bug run: 128 channels, 12 KB packets; class 3 made native).
     // A class of 0 is taken as native.
     (1..=32).contains(&c.number)
         && c.channels.len() <= crate::flowctl::MAX_FLOW_CHANNELS.min(tx_count)
@@ -321,7 +321,7 @@ pub fn create_ok(c: &Create, tx_count: usize) -> bool {
         && c.channels.iter().enumerate().all(|(i, &ch)| {
             ch != 0 && usize::from(ch) <= tx_count && !c.channels[..i].contains(&ch)
         })
-        // One destination, a multicast group on a real port (bug run K1-8: port 0 failed
+        // One destination, a multicast group on a real port (a bug run: port 0 failed
         // every packet; a second destination was dropped without a word).
         && c.destinations.len() <= 1
         && c.destinations.iter().all(|(ip, port)| ip.is_multicast() && *port != 0)
@@ -330,8 +330,8 @@ pub fn create_ok(c: &Create, tx_count: usize) -> bool {
 }
 
 /// A multicast group and port a flow may use, made or joined: not a group or port the
-/// network's own traffic uses (bug run M1-5: 224.0.0.x floods every switch port; mDNS, PTP,
-/// the devices' notifications and heartbeats; N1-5: IDN's multicast and AES67/SAP too, and
+/// network's own traffic uses (a bug run: 224.0.0.x floods every switch port; mDNS, PTP,
+/// the devices' notifications and heartbeats; then IDN's multicast and AES67/SAP too, and
 /// a joined flow checked as a made one). IDN's multicast ports are `idn_common::ports`'
 /// (its whole multicast block, the desk's IEM flow's 29253 included).
 pub fn group_ok(ip: std::net::Ipv4Addr, port: u16) -> bool {
@@ -570,7 +570,7 @@ mod tests {
             },
             64
         ));
-        // Bug run I1-7: more than 8 channels, or an AES67 flow: refused.
+        // A bug run: more than 8 channels, or an AES67 flow: refused.
         assert!(!create_ok(
             &Create {
                 channels: (1..=9).collect(),

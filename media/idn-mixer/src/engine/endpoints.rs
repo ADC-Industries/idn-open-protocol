@@ -65,7 +65,7 @@ impl Endpoints {
         let carried = |e: &crate::desk::Endpoint| -> Vec<usize> {
             e.outputs
                 .iter()
-                // (From 1; a 0 in a desk file written by hand is no output; bug run Q.)
+                // (From 1; a 0 in a desk file written by hand is no output; a bug run.)
                 .filter_map(|o| o.checked_sub(1))
                 .filter(|&o| o < outputs)
                 .collect()

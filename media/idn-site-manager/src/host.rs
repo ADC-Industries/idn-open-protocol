@@ -626,13 +626,78 @@ impl Handle {
         }
     }
 
-    /// Stops it: the API, the announcement, the discovery server and the events.
-    pub fn stop(mut self) {
-        self.end();
+    /// A backup of the running site (§SM.8), encrypted with `passphrase`: the folder's
+    /// files ([`crate::BACKUP_SKIP`] left out) and a consistent copy of its open database.
+    /// The way to back up a Site Manager that runs: its database's file, copied as it is
+    /// while open, may be caught mid-write. Refused when the state is in Postgres (back up
+    /// the database instead).
+    pub fn backup(&self, passphrase: &str) -> io::Result<Vec<u8>> {
+        let b = crate::backups::make(&self.dir, crate::BACKUP_SKIP, passphrase)?;
+        self.log("host: a backup made");
+        Ok(b)
+    }
+
+    /// Stages the site backup `backup` (as [`backup`](Self::backup) or the panel made it)
+    /// to take this Site Manager's place at its next start (§SM.8): stop it and start it
+    /// again to finish. As the panel's restore: refused once machines other than this
+    /// one have joined the site, and not put in place when one joins before the start,
+    /// nor after a week. The backup's API keys and login tokens are switched off when
+    /// it is put in place unless kept (`keep_api_keys`, `keep_login_tokens`). What it
+    /// holds is given back.
+    ///
+    /// (`idn_open_protocol::backup::stage` on the folder isn't the way: it holds the
+    /// machine list against a file the Site Manager no longer keeps, and its restore is
+    /// set aside at the start.)
+    pub fn stage_restore(
+        &self,
+        backup: &[u8],
+        passphrase: &str,
+        keep_api_keys: bool,
+        keep_login_tokens: bool,
+    ) -> io::Result<idn_open_protocol::backup::Manifest> {
+        crate::backups::only_on_redb(&self.dir, "restore")?;
+        if crate::backups::machines_joined(&self.authority) {
+            return Err(io::Error::other(crate::backups::MACHINES_JOINED));
+        }
+        let m = crate::backups::stage(
+            &self.dir,
+            backup,
+            passphrase,
+            keep_api_keys,
+            keep_login_tokens,
+        )?;
+        self.log(&format!(
+            "host: a backup of {} staged; restart the Site Manager to finish",
+            m.created
+        ));
+        Ok(m)
+    }
+
+    /// Stops it: the API, the announcement, the discovery server and the events. Its
+    /// database (redb) is closed when this returns, so [`start`] on the same folder works
+    /// at once: a part still ending is waited for ([`STORE_CLOSE_MOST`] at most, and
+    /// said in the log when it took over a second). A handle only dropped stops the same
+    /// without that wait.
+    pub fn stop(self) {
+        let dir = self.dir.clone();
+        let redb = crate::files::store_of(&dir).is_some_and(|s| s.redb().is_some());
+        drop(self);
+        if redb {
+            wait_closed(&dir.join(crate::site_lists::STORE_FILE));
+            // Voice's own beside it, where there is one (its tick may hold it a moment
+            // longer).
+            let voice = dir.join("voice").join("voice.redb");
+            if voice.exists() {
+                wait_closed(&voice);
+            }
+        }
     }
 
     fn end(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Whatever waits for a machine's answer stops waiting: such a wait, on a thread of
+        // its own, kept the site's files open for its whole timeout.
+        self.authority.close();
         // The link first: its machines' links closed and its store settled while the
         // broker it shares with the API is still there.
         if let Some(l) = self.link.take() {
@@ -650,6 +715,62 @@ impl Handle {
         crate::files::changed(&self.dir);
         crate::files::unregister(&self.dir);
     }
+}
+
+/// The most [`Handle::stop`] waits for the database to close.
+pub const STORE_CLOSE_MOST: Duration = Duration::from_secs(15);
+
+/// Waits until the stopped Site Manager's database `file` can be opened again (every
+/// part that held it has ended), [`STORE_CLOSE_MOST`] at most. Said in the log when it
+/// took over a second, with the process's threads then (their names say which part).
+fn wait_closed(file: &std::path::Path) {
+    let from = std::time::Instant::now();
+    let mut said = false;
+    loop {
+        match idn_store::Store::open_redb(file) {
+            Err(e) if e.to_string().contains("already open") => {}
+            // Free (or not there, or wrong in another way: the start says that).
+            _ => break,
+        }
+        let waited = from.elapsed();
+        if waited >= Duration::from_secs(1) && !said {
+            said = true;
+            idn_open_protocol::log::log(&format!(
+                "site manager: stopped, its database still held after 1 s; waiting (threads: {})",
+                thread_names().join(", ")
+            ));
+        }
+        if waited >= STORE_CLOSE_MOST {
+            idn_open_protocol::log::log(&format!(
+                "site manager: its database still held {} s after the stop; going on",
+                STORE_CLOSE_MOST.as_secs()
+            ));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if said {
+        idn_open_protocol::log::log(&format!(
+            "site manager: its database closed {:.1} s after the stop",
+            from.elapsed().as_secs_f64()
+        ));
+    }
+}
+
+/// This process's threads' names (Linux; none elsewhere), sorted, each once with its count.
+fn thread_names() -> Vec<String> {
+    let mut count = std::collections::BTreeMap::<String, usize>::new();
+    if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
+        for t in tasks.flatten() {
+            if let Ok(n) = std::fs::read_to_string(t.path().join("comm")) {
+                *count.entry(n.trim().to_owned()).or_default() += 1;
+            }
+        }
+    }
+    count
+        .into_iter()
+        .map(|(n, c)| if c > 1 { format!("{n} x{c}") } else { n })
+        .collect()
 }
 
 impl Drop for Handle {
@@ -1117,7 +1238,7 @@ fn start_settings(
         ));
     }
     // A password refused (too short) is said, not a reason to stop: a service would only
-    // start again and again (bug run O-M4; the program said so and kept serving). Set the
+    // start again and again (a bug run; the program said so and kept serving). Set the
     // one way: a changed password withdraws the administrator's tokens, the same one given
     // again nothing (§SM.3.5; bug run 2026-12).
     if let Some(p) = &cfg.password {
@@ -1452,7 +1573,7 @@ fn serve_link(
 /// The site's keys opened, with what the start does before: a backup the API staged at the
 /// last run (idn-site-manager.md §SM.8) put in place first, and after a restore (that one, or
 /// `restored`) this machine's certificate from the restored keys, left beside the folder
-/// for its Node to take in (F6-4). For [`start`] and the program's `--setup`.
+/// for its Node to take in. For [`start`] and the program's `--setup`.
 pub(crate) fn open_authority(
     dir: &std::path::Path,
     passphrase: Option<String>,

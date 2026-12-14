@@ -4,14 +4,14 @@ use super::*;
 
 /// A device's PTR heard this recently isn't resolved again.
 pub(crate) const BROWSE_EVERY: Duration = Duration::from_secs(10);
-/// The asking backs off from 1 s, doubling, to an hour (RFC 6762 §5.2; bug run K3-6: the
+/// The asking backs off from 1 s, doubling, to an hour (RFC 6762 §5.2; a bug run: the
 /// same query every 10 s with no known answers, every device's whole channel set back).
 pub(crate) const ASK_FIRST: Duration = Duration::from_secs(1);
-// Two minutes at most (bug run M3-2: an hour, and a device that only answers queries,
+// Two minutes at most (a bug run: an hour, and a device that only answers queries,
 // never announcing, stayed unlisted that long); known answers keep it cheap.
 pub(crate) const ASK_MOST: Duration = Duration::from_secs(120);
 /// A device read this recently is a known answer; older, it answers queries again (its
-/// mDNS keeping it listed while the reader is slow: bug run M3-1).
+/// mDNS keeping it listed while the reader is slow: a bug run).
 pub(crate) const KNOWN_FOR: Duration = Duration::from_secs(45);
 /// A device that answered reads is kept this long after its last answer (three re-reads
 /// missed), whatever mDNS says.
@@ -28,7 +28,7 @@ pub(crate) fn browse(
     heard: Option<mdns::Heard>,
     dropped: &std::sync::atomic::AtomicBool,
 ) {
-    // The responses the program's responder hears (one socket on 5353, bug run I3-12);
+    // The responses the program's responder hears (one socket on 5353, a bug run);
     // without one, a listener of its own.
     let (socket, rx) = match heard {
         Some(h) => (h.socket, Some(h.rx)),
@@ -86,7 +86,7 @@ pub(crate) fn browse(
                 None,
             );
             // Under a minute while a listed device doesn't answer reads (it stays listed by
-            // mDNS alone; bug run L3-5: it dropped out every ~2 min).
+            // mDNS alone; a bug run: it dropped out every ~2 min).
             let unread = devices.lock_ok().values().any(|e| {
                 e.seen.is_some()
                     && e.answered_at
@@ -103,7 +103,7 @@ pub(crate) fn browse(
                 .lock_ok()
                 .values()
                 // Answering its name but not its channel reads (not one that doesn't
-                // answer at all: M3-3, every device's whole channel set each 30 s).
+                // answer at all: before, every device's whole channel set each 30 s).
                 .any(|e| e.error.is_some() && e.answered_at.is_some_and(|t| t.elapsed() < UNSEEN));
             if refusing {
                 mdns::send(
@@ -139,16 +139,16 @@ pub(crate) fn browse(
             match seen {
                 Some(Announced::Gone) => {
                     devices.lock_ok().remove(&name);
-                    // A rename's new name looked for at once (M3-2: its announcements may
+                    // A rename's new name looked for at once (its announcements may
                     // be lost, and the asking backed off).
                     dropped.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 Some(Announced::At(s)) => found.push((name, s)),
                 // Its PTR alone: its SRV and TXT asked for, all of the packet's together
-                // after it, at most 32, and not one seen in the last 10 s (bug run I3-5:
+                // after it, at most 32, and not one seen in the last 10 s (a bug run:
                 // 600 ms each, in turn, stalled the browse for minutes).
                 None => {
-                    // One that failed to resolve in the last 10 s isn't asked again (K3-8:
+                    // One that failed to resolve in the last 10 s isn't asked again (once,
                     // each packet naming it held the browse 600 ms).
                     if failed_resolves
                         .get(&name)
@@ -193,7 +193,7 @@ pub(crate) fn browse(
                 continue;
             }
             let e = d.entry(name).or_default();
-            // A TXT-less answer keeps what an earlier one said (bug run I3-9: its protocol
+            // A TXT-less answer keeps what an earlier one said (a bug run: its protocol
             // version was lost and a modern device read the legacy way).
             let old = e.seen.clone();
             let keep = |v: Option<String>, f: fn(&Seen) -> Option<String>| {
@@ -206,7 +206,7 @@ pub(crate) fn browse(
                 arc_version: keep(seen.arc_version, |s| s.arc_version.clone()),
             };
             if old.as_ref() != Some(&seen) {
-                // Changed: read again soon, within the 1 s limit (I3-9: a device answering
+                // Changed: read again soon, within the 1 s limit (once, a device answering
                 // two ways was read at every packet); moved: at once.
                 e.wanted = true;
                 if old.as_ref().is_some_and(|s| s.arc != seen.arc) {
@@ -253,7 +253,7 @@ pub(crate) fn channels_announced(
                 .find_map(|t| t.strip_prefix("id=").and_then(|v| v.trim().parse().ok()))
         });
         let factory = res.is_some_and(|r| r.txt.iter().any(|t| t == "default"));
-        // Old ones out before the cap is reached (K3-8: never pruned, a device past 512
+        // Old ones out before the cap is reached (they were never pruned, a device past 512
         // stale names listed no new channel).
         if e.announced_tx.len() >= MOST_ANNOUNCED {
             e.announced_tx.retain(|_, (_, t, _)| t.elapsed() < UNSEEN);

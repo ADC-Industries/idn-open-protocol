@@ -161,7 +161,7 @@ impl Worker {
                     }
                     // The session was half moved by then (its ids renewed, multicast
                     // left, QUIC stopped): ended, and the reconnect starts a whole one
-                    // (bug round F, F5-2; "the TCP session goes on" kept a broken one).
+                    // (a bug round; "the TCP session goes on" kept a broken one).
                     Err(e) => {
                         self.active = old;
                         self.log(format!("could not move to the IDN link: {e}; reconnecting"));
@@ -525,7 +525,7 @@ impl Worker {
             // Release: the identifiers renewed above are seen with it (the UDP loops).
             g.fetch_add(1, Ordering::Release);
         }
-        // Media queued until now was the last session's (F5-1).
+        // Media queued until now was the last session's.
         self.media_epoch.fetch_add(1, Ordering::AcqRel);
         // A new session: extensions are renegotiated when the sender's ndi_version arrives.
         self.resume_from = self.peer_instance.take().or(self.resume_from.take());
@@ -951,7 +951,7 @@ impl Worker {
         // a source left behind went on adding its pictures to the next one's).
         self.machine = None;
         *self.sender_ip.lock_ok() = None;
-        // Its media from now on, and what is queued, belongs to no session (F5-1): the
+        // Its media from now on, and what is queued, belongs to no session: the
         // epoch moves on, and its stream ids too (the UDP loops and QUIC drop the old).
         self.media_epoch.fetch_add(1, Ordering::AcqRel);
         // Its multicast messages held for a lost one too.

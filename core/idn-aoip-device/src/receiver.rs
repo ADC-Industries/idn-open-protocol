@@ -46,11 +46,11 @@ pub struct ChanInfo {
 pub const FORMAT_UNICAST: u16 = flowctl::result::RATE;
 pub const FORMAT_MULTICAST: u16 = 0xF011;
 /// A channel whose position in a multicast flow is past the flow's own channel count
-/// (bug run K2-1): failed (IDN's own code, not on the wire).
+/// (a bug run): failed (IDN's own code, not on the wire).
 pub const BUNDLE_POSITION: u16 = 0xF012;
 
 /// A sample width another device advertises: 16, 24 or 32 bits (24 when not said);
-/// anything else leaves its channel or flow out (bug run I1-2: 8 bits made a 1-byte
+/// anything else leaves its channel or flow out (a bug run: 8 bits made a 1-byte
 /// sample the receive thread read past a packet's end).
 fn bits(v: Option<u64>) -> Option<u16> {
     match v.unwrap_or(24) {
@@ -73,8 +73,8 @@ impl ChanInfo {
                 .find_map(|t| t.strip_prefix(k).and_then(|v| v.strip_prefix('=')))
         };
         let num = |k: &str| get(k).and_then(|v| v.trim().parse::<u64>().ok());
-        // Its multicast flow and its position there (1–64; 0 or more left out: bug run
-        // I3-2, a position of 0 underflowed and a huge one sized the flow's slots).
+        // Its multicast flow and its position there (1–64; 0 or more left out; in a bug run
+        // a position of 0 underflowed and a huge one sized the flow's slots).
         let bundle = txt.iter().find_map(|t| {
             let (k, v) = t.strip_prefix("b.")?.split_once('=')?;
             let pos: usize = v.trim().parse().ok()?;
@@ -102,7 +102,7 @@ impl ChanInfo {
 /// What mDNS says of a multicast flow (`<n>@<device>._netaudio-bund`, §2.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundleInfo {
-    /// Its device's sample rate (TXT `rate`), when said (bug run J3-5).
+    /// Its device's sample rate (TXT `rate`), when said (a bug run).
     pub rate: Option<u32>,
     pub group: Ipv4Addr,
     pub port: u16,
@@ -133,7 +133,7 @@ impl BundleInfo {
                 .unwrap_or(32),
             latency_ns: num("latency_ns").unwrap_or(1_000_000) as u32,
         })
-        // A group a made flow couldn't use isn't joined (bug run N1-5: another device's TXT
+        // A group a made flow couldn't use isn't joined (a bug run: another device's TXT
         // naming PTP's or mDNS's port shared their packets into the channels).
         .filter(|b| crate::flows::group_ok(b.group, b.port))
     }

@@ -5,7 +5,7 @@ use idn_open_protocol::ptp::{Clock, ClockConfig, State, mono_ns};
 use std::time::{Duration, Instant};
 
 /// A test port: a thousand up in a release build, so the debug and release runs of a
-/// parallel full run don't hear each other's clocks (bug run K8-8: a test locked to the
+/// parallel full run don't hear each other's clocks (a bug run: a test locked to the
 /// other run's leader).
 /// A test's port: debug and release apart, and each test process's by its own offset (0
 /// to 78, even): two runs at once on one network (another checkout's, the lab's) heard
@@ -359,7 +359,7 @@ fn a_bridge_carries_a_v1_leaders_time_to_v2_nodes() {
     assert_eq!(node.status().grandmaster, gm);
     // The v2 Node's site time is the v1 leader's (250 µs: the stand-in leader's own
     // stamping, as in a_v1_leader_is_followed, plus a second hop). Twelve looks a quarter
-    // second apart: the typical one within that, none past 1 ms (bug run M7-T: the worst
+    // second apart: the typical one within that, none past 1 ms (a bug run: the worst
     // of twelve was a scheduling hiccup's under a full parallel run); the samples and both
     // clocks' state said when it fails.
     let mut d = Vec::new();
@@ -387,7 +387,7 @@ fn a_bridge_carries_a_v1_leaders_time_to_v2_nodes() {
     );
 }
 
-/// Two bridges and a preferred v2 grandmaster (bug run H, H1-1): each bridge relays the
+/// Two bridges and a preferred v2 grandmaster (a bug run): each bridge relays the
 /// grandmaster into v1 as preferred; heard by the other bridge, that relay outranked the
 /// grandmaster itself (v1's preferred reads as priority1 64), so the bridges followed each
 /// other in a loop and the grandmaster went passive. Now a relay of a grandmaster heard

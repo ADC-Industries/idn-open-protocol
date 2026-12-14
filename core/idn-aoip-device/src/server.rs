@@ -44,7 +44,7 @@ pub struct Server {
     notify: Arc<UdpSocket>,
     seq: Arc<Mutex<Seq>>,
     /// Its threads: a dead one is said ([`Server::dead`]), all waited for at shutdown so
-    /// its ports are free when it returns (bug run I1-11).
+    /// its ports are free when it returns (a bug run).
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
@@ -58,7 +58,7 @@ fn bind(ip: Ipv4Addr, port: u16) -> io::Result<UdpSocket> {
     {
         return Err(in_use(port, e));
     }
-    // Every address only when this one isn't the machine's (bug run K1-3: on Windows the
+    // Every address only when this one isn't the machine's (a bug run: on Windows the
     // fallback after "in use" took the port beside the program holding it, and no request
     // came).
     let s = UdpSocket::bind((ip, port))
@@ -96,7 +96,7 @@ fn in_use(port: u16, e: io::Error) -> io::Error {
 fn sender(ip: Ipv4Addr) -> io::Result<UdpSocket> {
     let s = UdpSocket::bind((ip, 0))?;
     s.set_multicast_ttl_v4(1)?;
-    // Out through `ip`'s card (Windows takes the default route's otherwise; I1-8).
+    // Out through `ip`'s card (Windows takes the default route's otherwise).
     if !ip.is_unspecified() {
         let _ = socket2::SockRef::from(&s).set_multicast_if_v4(&ip);
     }
@@ -241,7 +241,7 @@ impl Server {
 
     /// The device's services again (after the program changed names or flows itself).
     pub fn announce(&self) {
-        // The responder held first, then the device read (N2-3).
+        // The responder held first, then the device read.
         let held = self.mdns.lock_ok();
         if let Some(r) = held.as_ref() {
             let d = self.device.lock_ok().clone();
@@ -253,7 +253,7 @@ impl Server {
     }
 
     /// The responses its mDNS responder hears, for the network's device list in the same
-    /// program (one socket on 5353 per process, bug run I3-12).
+    /// program (one socket on 5353 per process, a bug run).
     pub fn mdns_heard(&self) -> Option<mdns::Heard> {
         self.mdns.lock_ok().as_ref().map(|r| r.tap())
     }
@@ -315,12 +315,12 @@ fn serve_arc(
 }
 
 /// Whether an ARC request renames the device to a name another device on the network has:
-/// refused, not taken (bug run K3-2: both answered for it, and the other device renamed
+/// refused, not taken (a bug run: both answered for it, and the other device renamed
 /// itself; every subscription to it broke). Its own answer is from this address.
-/// (A valid name only, and one check a second at most: bug run M1-2, each
+/// (A valid name only, and one check a second at most: a bug run, each
 /// cost this thread 600 ms and a stream of renames held every
 /// controller's requests. Past that, refused. A reset to the start name
-/// is checked too: M1-8.)
+/// is checked too.)
 fn name_taken(
     req: &[u8],
     dev: &Mutex<Device>,
@@ -366,14 +366,14 @@ fn arc_changed(
                 notify = true;
             }
             // §4.7: after a TX rename too (controllers read the lists again
-            // on it; bug run I1-10). The mask names RX channels: none here.
+            // on it; a bug run). The mask names RX channels: none here.
             Change::TxName(_) => {
                 notify = true;
                 announce = true;
             }
             Change::DeviceName(_) | Change::FlowDeleted(_) => announce = true,
             // Announced by the program once its group is checked and held
-            // (§2.6; bug run I1-5: it was advertised before).
+            // (§2.6; a bug run: it was advertised before).
             Change::FlowCreated(_) | Change::Latency(_) => {}
         }
         let _ = ev.send(Event::Changed(c));
@@ -395,7 +395,7 @@ fn arc_changed(
     if announce {
         // The device as it is once the responder is held (mdns, then the
         // device): an older copy set after a newer one advertised the old
-        // name (bug run N2-3).
+        // name (a bug run).
         let held = md.lock_ok();
         if let Some(r) = held.as_ref() {
             let d = dev.lock_ok().clone();
@@ -462,7 +462,7 @@ fn serve_settings(
             continue;
         };
         let m = settings::message(&d, settings::SETTINGS, sq.lock_ok().bump(), kind, &content);
-        // To the group at most once a kind every 250 ms (bug run K1-4: each
+        // To the group at most once a kind every 250 ms (a bug run: each
         // request of a stranger's flood was multicast); the asker always.
         let now = Instant::now();
         let to_group = said
@@ -476,7 +476,7 @@ fn serve_settings(
             );
         }
         // To the asker too for these, and for the others when the group's was
-        // held back (bug run L3-9: a second controller got nothing).
+        // held back (a bug run: a second controller got nothing).
         if !to_group
             || matches!(
                 asked,
@@ -558,7 +558,7 @@ fn heartbeat(
             std::thread::sleep(w);
         } else if Instant::now().duration_since(next) > Duration::from_secs(1) {
             // A stall (a paused machine, sleep): on from now, not the missed
-            // ones back to back (bug run K1-10).
+            // ones back to back (a bug run).
             next = Instant::now();
         }
         let d = dev.lock_ok().clone();

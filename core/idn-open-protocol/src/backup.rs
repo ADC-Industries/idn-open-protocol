@@ -304,7 +304,7 @@ pub const STAGED: &str = "restore-pending";
 /// The machine a Site Manager runs on, as its IDN Node says (`IDN_SITE_HOST_SPKI`, hex;
 /// `IDN_SITE_HOST_NAME`): (its key, its name). The site restores itself:
 /// that machine, in the site already, doesn't stop a restore, and is given a
-/// certificate from the restored keys (F6-4).
+/// certificate from the restored keys.
 pub fn site_host() -> Option<(Vec<u8>, String)> {
     let spki = idn_common::hex::unhex(idn_common::switches::value("IDN_SITE_HOST_SPKI")?.trim())?;
     let name = idn_common::switches::value("IDN_SITE_HOST_NAME").unwrap_or_default();
@@ -318,7 +318,9 @@ pub const HOST_CA: &str = "host-issued-ca.der";
 pub const HOST_CERT: &str = "host-issued.der";
 
 /// Stages a backup's files in `dir` to take the folder's place at the next start (a
-/// running server can't swap its own keys): [`apply_staged`] does it.
+/// running server can't swap its own keys): [`apply_staged`] does it. For a folder whose
+/// machine list is `devices.tsv` in it; not for an IDN Site Manager's folder (its list is
+/// in its store: the Site Manager stages its own restores, from its panel or its host).
 pub fn stage(files: &[(String, Vec<u8>)], dir: &Path) -> io::Result<()> {
     stage_with(files, dir, &devices_now(dir))
 }
@@ -340,7 +342,7 @@ pub fn stage_with(files: &[(String, Vec<u8>)], dir: &Path, devices: &[u8]) -> io
 /// Beside a staged restore: the site's machine list as it was then.
 const STAGED_GUARD: &str = "restore-pending.devices";
 /// Beside a staged restore while it is being put in place: one cut short (a power cut,
-/// a full disk) is put in place again at the next start (bug review 3: its machine list
+/// a full disk) is put in place again at the next start (a bug review: its machine list
 /// already written no longer matched, and the folder stayed half restored, the whole copy
 /// set aside). It holds the tries so far: one that fails every time is set aside after
 /// [`APPLY_TRIES`] (each failure stops the start).
@@ -390,7 +392,7 @@ fn devices_now(dir: &Path) -> Vec<u8> {
 /// At start, before the folder is used: a staged restore takes its place (its files over
 /// the folder's). Whether there was one. Not when machines joined the site since it was
 /// staged, nor a week later (it replaced the site's keys at whatever start came next, and
-/// every machine that joined meanwhile dropped off; bug round F, F6-3): then set aside
+/// every machine that joined meanwhile dropped off; a bug round): then set aside
 /// (`restore-pending.not-used-TIME`) and said.
 pub fn apply_staged(dir: &Path) -> io::Result<bool> {
     apply_staged_with(dir, &|| devices_now(dir))
@@ -543,7 +545,7 @@ mod tests {
             b"secret key bytes"
         );
         assert!(!to.join(STAGED).exists() && !apply_staged(&to).unwrap());
-        // Staged, then a machine joined before the start: not applied, set aside (F6-3).
+        // Staged, then a machine joined before the start: not applied, set aside.
         std::fs::write(to.join("ca.key"), b"the site's key now").unwrap();
         stage(&files, &to).unwrap();
         std::fs::write(to.join("devices.tsv"), b"a machine that joined\n").unwrap();

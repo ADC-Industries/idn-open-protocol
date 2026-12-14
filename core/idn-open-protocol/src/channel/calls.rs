@@ -28,7 +28,7 @@ impl Channel {
             quinn::crypto::rustls::QuicClientConfig::try_from(client).map_err(io::Error::other)?;
         let mut cc = quinn::ClientConfig::new(Arc::new(client));
         cc.transport_config(transport());
-        // Port 0: the next free one of IDN's media range (peers connect in; F1-3).
+        // Port 0: the next free one of IDN's media range (peers connect in).
         let sock = if cfg.port == 0 {
             idn_common::ports::media_udp(Ipv4Addr::UNSPECIFIED.into())?
         } else {

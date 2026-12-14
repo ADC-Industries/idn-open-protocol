@@ -236,7 +236,7 @@ impl TcpReassembler {
             ));
         }
         // The two connections race: the first chunk to arrive may not be the first of a
-        // message. Start at the first message start received, the lowest one (R1-77).
+        // message. Start at the first message start received, the lowest one.
         if self.next.is_none() {
             let Some(first) = self
                 .pending
@@ -348,7 +348,7 @@ mod tests {
         assert!(chunks.len() >= 2);
         let mut r = TcpReassembler::new(Limits::default());
         let mut out = Vec::new();
-        // Connection B's reader wins the race: seq 1 before seq 0 (R1-77).
+        // Connection B's reader wins the race: seq 1 before seq 0.
         let mut order = vec![chunks[1].clone(), chunks[0].clone()];
         order.extend(chunks[2..].iter().cloned());
         for c in &order {

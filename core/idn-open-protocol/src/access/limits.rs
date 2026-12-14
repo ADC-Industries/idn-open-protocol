@@ -85,7 +85,7 @@ enum Key {
     Addr(IpAddr),
     /// An IPv6 address's /64 ([`address_key`]), at the name's (higher) limit: one host can
     /// take any number of addresses in its /64, yet a LAN's clients share one, so one
-    /// phone's wrong tries mustn't lock the whole LAN out (bug run S).
+    /// phone's wrong tries mustn't lock the whole LAN out (a bug run).
     Net(IpAddr),
     Name(String),
 }

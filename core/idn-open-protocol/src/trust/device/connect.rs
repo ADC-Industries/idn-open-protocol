@@ -358,7 +358,7 @@ impl Enrollment {
         // The certificate for the machine's HTTPS ports, if it has none or it changed.
         self.lan_session_started();
         // Inside TLS: buffered reads with a short timeout, to notice a dropped
-        // enrollment (TR-4).
+        // enrollment.
         tls.set_read_timeout(Some(Duration::from_secs(1)))?;
         let mut rd = std::io::BufReader::new(tls.try_clone()?);
         let mut partial = Vec::new();

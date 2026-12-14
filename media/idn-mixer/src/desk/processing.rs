@@ -373,6 +373,39 @@ impl Desk {
                 }
             }
         }
+        // The FX returns' sends into the aux buses (an effect in a monitor mix), after
+        // their faders, each level and on/off ramped as a matrix mix's sources are. A
+        // mono aux takes both sides' mean.
+        for (k, f) in s.fx.iter().enumerate() {
+            let ramp = if self.fx[k].taken { quick } else { ramp };
+            let gains = &mut self.fx[k].src_gain;
+            let (before, from) = self.buses.split_at_mut(fx_out(k));
+            let n = from[0].len().max(1) as f32;
+            for (j, sd) in f.aux_sends.iter().enumerate().take(AUX) {
+                let target = if sd.on { db(sd.level) } else { 0.0 };
+                let g0 = gains[j];
+                if g0 == 0.0 && target == 0.0 {
+                    continue;
+                }
+                aux_fed[j] = true;
+                let step = (target - g0) / (n * ramp);
+                let mono = !s.aux[j].stereo;
+                for side in 0..2 {
+                    let mut g = g0;
+                    let to = &mut before[2 + 2 * j + side];
+                    for (i, d) in to.iter_mut().enumerate() {
+                        g += step;
+                        let v = if mono {
+                            (from[0][i] + from[1][i]) * 0.5
+                        } else {
+                            from[side][i]
+                        };
+                        *d += v * g;
+                    }
+                }
+                gains[j] = if ramp > 1.0 { g0 + step * n } else { target };
+            }
+        }
         // The main and aux buses: EQ, dynamics, inserts, fader. The groups wait for them.
         bus_dynamics(&s.main, &mut self.main, 0, &mut self.buses);
         for (k, b) in s.aux.iter().enumerate() {
@@ -406,7 +439,7 @@ impl Desk {
             .run(&mut self.buses[group_out(0)..group_out(GROUPS)], lag);
         self.lag_fx.run(&mut self.buses[fx_out(0)..fx_out(FX)], lag);
         bus_fader(&s.main, &mut self.main, 0, &mut self.buses, ramp, quick);
-        // Dim and mono, after the main fader, ramped as the fader is (F7-7).
+        // Dim and mono, after the main fader, ramped as the fader is.
         // (The dim's amount; talkback's own dim of the main while it is on, §M.28.)
         let (dim, mono) = (
             if s.main.dim { db(s.main.dim_db) } else { 1.0 }
@@ -458,7 +491,7 @@ impl Desk {
             // indexed past it, stopping the desk's sound.
             let (before, rest) = self.buses.split_at_mut(o);
             let (dst, after) = rest.split_at_mut(2);
-            // Each source's level and on/off ramped as faders are (F7-7).
+            // Each source's level and on/off ramped as faders are.
             let ramp = if self.matrix[k].taken { quick } else { ramp };
             let gains = &mut self.matrix[k].src_gain;
             // (A source ramping out still feeds it: bug run 2026-12.)
@@ -590,10 +623,34 @@ impl Desk {
             self.stream_loudness.short_term(),
         );
         // Integrated: a few times a second is plenty.
-        if self.seq.is_multiple_of(50) {
+        let integrate = self.seq.is_multiple_of(50);
+        if integrate {
             self.meters.lufs_i = self.loudness.integrated();
             self.meters.stream_lufs.2 = self.stream_loudness.integrated();
         }
+        // The other buses whose loudness is metered (`loudness` on), after their faders
+        // as the main's; one turned off starts afresh when turned on again.
+        for k in 1..BUS_STRIPS {
+            if k == STREAM_STRIP {
+                continue;
+            }
+            let (meter, was) = (&mut self.bus_loudness[k], &mut self.meters.bus_lufs[k]);
+            if !s.bus(k).is_some_and(|b| b.loudness) {
+                if was.take().is_some() {
+                    meter.reset();
+                }
+                continue;
+            }
+            let first = bus_strip(k).1;
+            meter.take(&self.buses[first], &self.buses[first + 1]);
+            let i = match *was {
+                Some(w) if !integrate => w.2,
+                _ => meter.integrated(),
+            };
+            *was = Some((meter.momentary(), meter.short_term(), i));
+        }
+        self.meters.bus_lufs[0] = Some((self.meters.lufs_m, self.meters.lufs_s, self.meters.lufs_i));
+        self.meters.bus_lufs[STREAM_STRIP] = Some(self.meters.stream_lufs);
         // This block to the plugins.
         if let Some(p) = &plugins {
             if send {
@@ -674,7 +731,7 @@ impl Desk {
             if active[i] && !run[i] {
                 self.at[i].fill(0.0);
                 // (Its taps too: a send or an output taken there read the last block it
-                // ran; bug run P, bug review 2.)
+                // ran; a bug run, a bug review.)
                 self.tap_in[i].fill(0.0);
                 self.tap_pre_eq[i].fill(0.0);
                 self.tap_post_eq[i].fill(0.0);
@@ -774,7 +831,7 @@ impl Desk {
                 }
             }
             self.tap_in[i].copy_from_slice(x);
-            // Ramped over 2 ms at least (F7-7).
+            // Ramped over 2 ms at least.
             let trim = db(c.trim) * if c.polarity { -1.0 } else { 1.0 };
             let from = st.trim_now.unwrap_or(trim);
             if from == trim {
@@ -814,8 +871,8 @@ impl Desk {
                 x,
                 (c.delay.clamp(0.0, 250.0) * rate() / 1000.0) as usize + line_up,
             );
-            // (Kept once made: dropped here, its memory was freed on the clock thread;
-            // F7-8.)
+            // (Kept once made: dropped here, its memory was freed on the clock
+            // thread.)
             if st.nr_on {
                 // The dry sound alongside, delayed as the suppression delays it (kept
                 // running, so a change of the amount blends at once; §M.28).

@@ -224,7 +224,7 @@ struct Session {
     /// `datagram` (its channel's, else the site's) comes to it as datagrams there, not
     /// through `frames` (§V.14).
     datagram: Option<quinn::Connection>,
-    /// Its last messages: [`MESSAGES_PER_MINUTE`] at most (each kept on disk; E5-3).
+    /// Its last messages: [`MESSAGES_PER_MINUTE`] at most (each kept on disk).
     sent: RateWindow,
     /// Its last talk starts: [`TALK_STARTS_PER_MINUTE`] at most (each ends the last talk
     /// and queues its recordings under the hub's lock, which carries everyone's sound).
@@ -288,8 +288,8 @@ struct State {
     next_call: u64,
     /// (spoken to, from) keys → when: instant talk to answer back into.
     answerable: HashMap<(String, String), Instant>,
-    /// Sessions replaying a recording now (one each: a replay reads its file whole; bug
-    /// round E, E5-11).
+    /// Sessions replaying a recording now (one each: a replay reads its file whole; a bug
+    /// round).
     replaying: std::collections::HashSet<Sid>,
     settings: Settings,
     /// Channels whose member list changed since the last tick: sent then, once (a list to
@@ -465,7 +465,7 @@ pub fn may(who: &Who, c: &Channel, password_ok: bool) -> Option<bool> {
 impl Hub {
     pub fn new(store: Store, dir: PathBuf, host: Arc<dyn Host>) -> std::io::Result<Arc<Hub>> {
         // Recordings of talks cut short by a stop (never indexed, never removed by the
-        // retention): removed now (E5-11).
+        // retention): removed now.
         if let Ok(rd) = std::fs::read_dir(dir.join("rec")) {
             for e in rd.filter_map(Result::ok) {
                 let name = e.file_name().to_string_lossy().into_owned();

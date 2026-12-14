@@ -172,7 +172,7 @@ impl SimpleMode {
     fn save(&self) -> io::Result<()> {
         // Written whole (a cut-off file read as simple mode on with no PIN: anyone could
         // leave it), with the state held across: two changes at once could land in the
-        // other order and the file say the opposite of what holds (bug review 3).
+        // other order and the file say the opposite of what holds (a bug review).
         let l = self.local.lock_ok();
         let v = json!({"on": l.on, "pin": l.pin});
         if let Some(d) = self.file.parent() {

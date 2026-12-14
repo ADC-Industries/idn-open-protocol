@@ -17,7 +17,7 @@ enum Access {
     /// As `Approved`; and while programs need approval, from the Node's own command-line
     /// tools only for an administrator: linking and joining (a waiting program read a
     /// link's code with `idn-node link`, then had `idn-node link accept CODE` answer it;
-    /// bug run 4).
+    /// a bug run).
     ApprovedLinking,
     /// As `Approved`; and while programs need approval, from the Node's own tools only for
     /// an administrator: an API session.
@@ -189,7 +189,7 @@ impl NodeCore {
         // Linking and joining through the Node's own tools (allowed without asking:
         // any program may run them) are for an administrator while programs need
         // approval: a waiting program read a link's code with `idn-node link`, then
-        // had `idn-node link accept CODE` answer it (bug run 4).
+        // had `idn-node link accept CODE` answer it (a bug run).
         let own_tool = installed_with_node(&exe)
             && !s.programs.iter().any(|r| super::same_path(&r.path, &exe));
         if own_tool && approving && access == ApprovedLinking && !admin {

@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The loopback session of a token a program asked for while programs need approval
-/// (F6-1): its "user".
+///: its "user".
 const LIMITED: &str = "(opened by a program)";
 
 /// How long a panel session lasts.
@@ -155,7 +155,7 @@ impl Panel {
                         Some(user) if r.same_origin() => {
                             let who = local_who(&r, &user);
                             // Open only while its session is (ended, the channel went on
-                            // with full control; bug run 4).
+                            // with full control; a bug run).
                             let w = Arc::downgrade(&s2);
                             let still: web::StillAllowed = Arc::new(move || {
                                 w.upgrade()
@@ -326,7 +326,7 @@ fn start_lan(st: &Arc<State>) -> io::Result<(Arc<AtomicBool>, std::thread::JoinH
                     Some(Err(e)) => return web::auth::refused(&e),
                     None if s2.lan.valid(r.cookie(web::guard::NODE.session())) => {
                         // Open only while its login is (the LAN password changed, its
-                        // sessions ended, and the channel went on; bug run 4).
+                        // sessions ended, and the channel went on; a bug run).
                         let cookie = r.cookie(web::guard::NODE.session()).map(str::to_owned);
                         let w = Arc::downgrade(&s2);
                         let still: web::StillAllowed = Arc::new(move || {

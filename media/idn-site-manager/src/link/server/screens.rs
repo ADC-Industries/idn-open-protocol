@@ -416,7 +416,7 @@ impl SiteManager {
 
     /// [`stop_screen`](Self::stop_screen) asked by `user`: another's session only when
     /// `others` (an operator; a viewer listed every session and ended an operator's control
-    /// session mid-work; bug review 3).
+    /// session mid-work; a bug review).
     pub async fn stop_screen_as(&self, session: &str, user: &str, others: bool) -> io::Result<()> {
         let sess = {
             let mut screens = self.0.screens.lock_ok();

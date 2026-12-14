@@ -43,7 +43,7 @@ pub(crate) fn page_within(
 ) -> (u16, Vec<u8>) {
     let first = usize::from(start);
     let mut b = Body::new();
-    // The last page as long as what is left (bug run M1-3: capacity 16 with 8 records,
+    // The last page as long as what is left (a bug run: capacity 16 with 8 records,
     // which netaudio 0.3.14 refuses).
     let cap = cap.min(total + 1 - first.clamp(1, total.max(1)));
     b.u8(cap as u8);
@@ -72,9 +72,9 @@ pub(crate) fn rx_page(dev: &Device, start: u16) -> (u16, Vec<u8>) {
         return (OK, vec![0, 0]);
     }
     let mut desc = None;
-    // Every page full, whatever its names' length (bug run N5-9: the 800-byte limit cut a
+    // Every page full, whatever its names' length (a bug run: the 800-byte limit cut a
     // page of long names to 12 records, and netaudio 0.3.14 stops at the first short page;
-    // 16 records of 31-character names are about 2 KB, as K1-9's 0x2010).
+    // 16 records of 31-character names are about 2 KB, as an earlier fix's 0x2010).
     page_within(
         dev.rx.len(),
         start,
@@ -125,7 +125,7 @@ pub(crate) fn tx_names(dev: &Device, start: u16) -> (u16, Vec<u8>) {
     }
     // A controller asks once for 1..count and takes 32 names at most (D6 §7.3); with more
     // outputs, the 32 given are the renamed ones first (any channel numbers, in order:
-    // layout B), the rest by number (lab Alpha84 533-A: outputs past 32 read back bare).
+    // layout B), the rest by number (a lab round: outputs past 32 read back bare).
     if start == 1 && dev.tx.len() > TX_PAGE {
         let renamed = |n: usize| dev.tx[n - 1].name != format!("TX {n}");
         let mut pick: Vec<usize> = (1..=dev.tx.len())
@@ -156,7 +156,7 @@ pub(crate) fn tx_names(dev: &Device, start: u16) -> (u16, Vec<u8>) {
         return (OK, b.0);
     }
     // A whole page of names (32 × 31 characters is about 1.2 KB): a controller asks for
-    // them once, not page by page (bug run K1-9: long names cut the list at about 19).
+    // them once, not page by page (a bug run: long names cut the list at about 19).
     page_within(dev.tx.len(), start, TX_PAGE, 6, usize::MAX, |b, i, slot| {
         let n = usize::from(start) + i;
         let name = b.string(&dev.tx[n - 1].name);

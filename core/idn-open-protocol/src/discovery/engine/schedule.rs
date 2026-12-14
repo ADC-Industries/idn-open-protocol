@@ -7,7 +7,7 @@ pub const BURST_EVERY: Duration = Duration::from_millis(250);
 
 /// Announcements waiting: each instance named is announced as it is when sent (one renamed
 /// again meanwhile isn't brought back), `repeats` times a second apart; at most a burst
-/// every [`BURST_EVERY`] (bug run K1-4, K3-3: a thread a rename, each sending what was
+/// every [`BURST_EVERY`] (a bug run: a thread a rename, each sending what was
 /// current a second before; no limit). Names are compared without case.
 #[derive(Debug, Clone)]
 pub struct Schedule {

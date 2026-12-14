@@ -408,11 +408,15 @@ struct Inner {
     /// The application's side of the Nodes' messages and streams
     /// ([`Authority::set_node_traffic`]).
     traffic: Mutex<Option<Arc<dyn NodeTraffic>>>,
-    /// One CRL made at a time, from number to stored (R1-115); pushing is outside it.
+    /// One CRL made at a time, from number to stored; pushing is outside it.
     crl: Mutex<()>,
     /// Held while the lists or the join codes are written ([`Authority::save`]), outside
     /// the state lock.
     saving: Mutex<()>,
+    /// The program is stopping it ([`Authority::close`]).
+    closing: std::sync::atomic::AtomicBool,
+    /// When it was opened.
+    opened: std::time::Instant,
 }
 
 /// The site authority. Embed it in a Discovery Server
@@ -444,6 +448,47 @@ struct Inner {
 /// ```
 #[derive(Clone)]
 pub struct Authority(Arc<Inner>);
+
+/// An [`Authority`] that doesn't keep it open ([`Authority::downgrade`]): for a thread
+/// that works on by itself for a while, and must not hold the site's keys and store past
+/// the program's stop.
+#[derive(Clone)]
+pub struct WeakAuthority(std::sync::Weak<Inner>);
+
+impl WeakAuthority {
+    /// The authority, while something else still holds it.
+    pub fn upgrade(&self) -> Option<Authority> {
+        self.0.upgrade().map(Authority)
+    }
+}
+
+impl Authority {
+    /// A handle that doesn't keep this authority open.
+    pub fn downgrade(&self) -> WeakAuthority {
+        WeakAuthority(Arc::downgrade(&self.0))
+    }
+
+    /// The program is stopping this authority: whatever waits for a machine's Node to
+    /// answer stops waiting now (`NotConnected`), and nothing new is asked of one. A
+    /// thread that still holds a handle should look at [`closing`](Self::closing) and
+    /// end.
+    pub fn close(&self) {
+        self.0
+            .closing
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.0.events.1.notify_all();
+    }
+
+    /// How long this authority has been open (since the program started its site).
+    pub fn open_for(&self) -> std::time::Duration {
+        self.0.opened.elapsed()
+    }
+
+    /// [`close`](Self::close) was called.
+    pub fn closing(&self) -> bool {
+        self.0.closing.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
 
 impl std::fmt::Debug for Authority {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -531,7 +576,7 @@ impl Authority {
         let (q, cv) = &self.0.events;
         let mut q = q.lock_ok();
         // An application that never reads events, and a peer repeating refused joins, must
-        // not grow memory without end (R1-167): the oldest unread go. Those that only ask
+        // not grow memory without end: the oldest unread go. Those that only ask
         // or tell first: a peer repeating them pushed the approvals, revocations and
         // leavings out before the host read them, and its machine list went stale (bug
         // run 2026-12). What changed the site is kept up to MAX_KEPT_EVENTS.

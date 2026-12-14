@@ -265,7 +265,7 @@ impl idn_input::Injector for PortalInput {
 pub fn ask_with_control(restore: Option<&str>, pointer: bool) -> io::Result<(Grant, PortalInput)> {
     let (tx_grant, rx_grant) = std::sync::mpsc::channel::<io::Result<Grant>>();
     // (Bounded: each event is a D-Bus call awaited in turn, and a 1 kHz mouse outran it,
-    // the pointer seconds behind and the queue growing; bug round E, E3-5.)
+    // the pointer seconds behind and the queue growing; a bug round.)
     let (tx, mut rx) = tokio::sync::mpsc::channel::<idn_input::Event>(256);
     let restore = restore.map(str::to_owned);
     std::thread::Builder::new()

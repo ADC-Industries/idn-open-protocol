@@ -118,7 +118,7 @@ pub fn thumbnail(path: &Path, kind: &str, duration: Option<f64>, to: &Path) -> b
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         // (30 s at most, as the probe: one file that hangs ffmpeg held every download
-        // request behind it; bug round E, E4-5.)
+        // request behind it; a bug round.)
         .status_within(std::time::Duration::from_secs(30))
         .is_ok_and(|s| s.success())
         && to.exists()
@@ -296,7 +296,7 @@ impl Library {
         let _one = self.writing.lock_ok();
         // A file that can't be read is set aside (and said), not read as empty and saved
         // over with every title and tag gone; written to the disk before it takes the
-        // old one's place (a power cut left it empty; bug round E, E4-12).
+        // old one's place (a power cut left it empty; a bug round).
         let mut items: Map<String, Value> =
             match idn_common::fsutil::load_saved(&self.meta_path(), |b| {
                 serde_json::from_slice::<Value>(b).ok()?["items"]
@@ -433,7 +433,7 @@ impl Library {
             let job = self.jobs.lock_ok().get(id).copied();
             let v = match job {
                 // Not a job of this run: finished (left as it is), or cut short by a
-                // restart — said so, not "downloading 40%" for ever (bug round E, E4-6).
+                // restart — said so, not "downloading 40%" for ever (a bug round).
                 None if state.exists() => {
                     let st: Value = std::fs::read(&state)
                         .ok()
@@ -606,7 +606,7 @@ impl Library {
             return Err("a video, picture or sound file".into());
         }
         // (Not `C:evil.mp4` or `a.mp4:x` on Windows: outside the library, or a hidden
-        // stream; bug round E, E4-9.)
+        // stream; a bug round.)
         if !lib::safe_name(name) || name.contains(':') {
             return Err("a file name without : or other special characters".into());
         }

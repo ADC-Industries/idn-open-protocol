@@ -61,7 +61,7 @@ pub struct Config {
     /// How it answers ([`Rules::DEVICE`], [`Rules::SOURCES`]).
     pub rules: Rules,
     /// Only the mDNS groups this socket joined, on its interfaces, are heard (Linux
-    /// `IP_MULTICAST_ALL` off; bug run K3-1: every interface's mDNS came in where any
+    /// `IP_MULTICAST_ALL` off; a bug run: every interface's mDNS came in where any
     /// program had joined it, and devices' addresses flipped between networks): the device.
     /// Not the NDI sources or the DNS-SD services, which always heard every group the host
     /// joined (with `--iface`, queries from the host's other networks too) and answer them
@@ -77,7 +77,7 @@ pub struct Config {
     pub thread_name: String,
 }
 
-/// The responses a responder hears, for a browser in the same program (bug run I3-12: a
+/// The responses a responder hears, for a browser in the same program (a bug run: a
 /// second socket on 5353 in one process took a share of the unicast datagrams, so some
 /// never reached the responder), and its socket to ask from.
 pub struct Heard {
@@ -206,14 +206,14 @@ impl Engine {
     /// The instances published from now on, under the host label `host`: goodbyes for
     /// those that went (every old one, and the old host's address, when the host changed),
     /// the new and changed ones announced (their SRV and TXT flush the old). One whose TXT
-    /// or port changed isn't said goodbye to (bug run I3-4: controllers saw a channel go
+    /// or port changed isn't said goodbye to (a bug run: controllers saw a channel go
     /// and come back).
     pub fn set(&self, entries: Vec<Entry>, host: String) {
         let i = &self.inner;
         let new: Vec<String> = {
             // The new ones stored in the same hold as the old are read, and the goodbyes
             // sent in it: the thread can't answer or announce from the old ones after them
-            // (bug run N2-3: a renamed instance announced again just after its goodbye).
+            // (a bug run: a renamed instance announced again just after its goodbye).
             let mut c = i.content.lock_ok();
             let old_host = c.host.clone();
             let same_host = old_host.label == host;
@@ -240,7 +240,7 @@ impl Engine {
             i.goodbye(&gone, &old_host, !same_host);
             new
         };
-        // Announced by the thread, as they are when it sends (bug run K1-4, K3-3).
+        // Announced by the thread, as they are when it sends (a bug run).
         self.announce(new);
     }
 
@@ -283,10 +283,10 @@ impl Engine {
             .multicast_all(&dns::encode_response(0, &[bye], &[]));
     }
 
-    /// The responses heard on its socket, from now on, and the socket (bug run I3-12).
+    /// The responses heard on its socket, from now on, and the socket (a bug run).
     pub fn tap(&self) -> Heard {
-        // Room for every device's channel answers at once while a browser resolves (bug
-        // run J3-8: goodbyes were dropped from a 256-deep tap).
+        // Room for every device's channel answers at once while a browser resolves (a bug
+        // run: goodbyes were dropped from a 256-deep tap).
         let (tx, rx) = std::sync::mpsc::sync_channel(4096);
         self.inner.taps.lock_ok().push(tx);
         Heard {
@@ -311,11 +311,11 @@ impl Drop for Engine {
     fn drop(&mut self) {
         let i = &self.inner;
         i.stop.store(true, Ordering::Relaxed);
-        // Nothing answered after the goodbyes (bug run K3-9: the thread answered with live
+        // Nothing answered after the goodbyes (a bug run: the thread answered with live
         // records once more, and caches kept the device).
         let c = std::mem::take(&mut *i.content.lock_ok());
         i.goodbye(&c.entries, &c.host, true);
-        // The records it held go too (bug run I3-11).
+        // The records it held go too (a bug run).
         let held: Vec<Record> = c
             .held
             .iter()
@@ -475,7 +475,7 @@ impl Inner {
         }
         let (n, from) = match self.net.sock.recv_from(&mut st.buf) {
             Ok(got) => got,
-            // (A read timeout, as Windows tells it too: nothing came; bug run B.)
+            // (A read timeout, as Windows tells it too: nothing came; a bug run.)
             Err(e) if idn_common::backoff::retry_at_once(&e) => return,
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(200));

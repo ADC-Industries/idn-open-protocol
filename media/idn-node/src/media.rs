@@ -236,7 +236,7 @@ pub struct Media {
     /// The links' port once their server runs.
     link_port: Mutex<Option<u16>>,
     /// Set by [`Media::stop`]: the links' server ends and its port is free (a hosted
-    /// Node stopped; bug run O1-5).
+    /// Node stopped; a bug run).
     link_stop: Arc<AtomicBool>,
     /// The library's index and requests (media library v2) while the library is on.
     server: Mutex<Option<Arc<lib::server::LibraryServer>>>,
@@ -459,7 +459,7 @@ impl Media {
         }
         // Not this machine's own (or a link-local) address: asked from another machine, a
         // download of `http://127.0.0.1:<an engine's port>/…` reached this machine's
-        // engines as if from itself (bug run 4).
+        // engines as if from itself (a bug run).
         if !public_host(url) {
             return Err("url: not this machine's own or a link-local address".into());
         }

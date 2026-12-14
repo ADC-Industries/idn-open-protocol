@@ -32,6 +32,9 @@ gpu_busy() {
 # Starts the service (SVC_SECS seconds of camera, default 900); its processes' PIDs in
 # SVC_SW, SVC_CAM (one camera), SVC_PROJ, SVC_MIX, SVC_NODE, SVC_CAP (round7.sh soak too).
 service_start() {
+  # (The switcher records only into its own folders: a bare name goes to its recordings
+  # folder.)
+  SVC_REC="$HOME/Videos/IDN Recordings/svc-rec.mp4"; rm -f "$SVC_REC"
   local secs=${SVC_SECS:-900}
   rm -rf "$W/state-svc" "$W/svc.sock"; mkdir -p "$W/state-svc"; export IDN_STATE_DIR=$W/state-svc
   export IDN_NODE=$W/svc.sock IDN_CLOCK=off
@@ -55,7 +58,7 @@ service_start() {
   api add_input '{"title":{"layers":[{"type":"box","rect":[0.05,0.78,0.5,0.14],"colour":"#000000b0","radius":0.1},{"type":"text","rect":[0.07,0.8,0.46,0.1],"text":"Pastor Okafor","size":0.05,"colour":"#ffffff"}]},"label":"Lower third"}'
   on_bus http://127.0.0.1:7990/api/v1 program 1; on_bus http://127.0.0.1:7990/api/v1 preview 2
   bug_on http://127.0.0.1:7990/api/v1 5
-  api stream_add "{\"file\":\"$W/svc-rec.mp4\"}"
+  api stream_add '{"file":"svc-rec.mp4"}'
   api stream_add '{"url":"rtmp://127.0.0.1:19350/live/service"}'
   for c in 1 2 3 4 5 6 7 8; do
     "$B/idn-node" route Mixer $((2*c-1)) "$H (P5Mic$c)" 1 >/dev/null
@@ -87,8 +90,8 @@ service() {
   curl -s http://127.0.0.1:7990/api/v1/state | python3 -c "import json,sys;s=json.load(sys.stdin);print('svc frame_ms',s.get('frame_ms'),'worst',s.get('frame_ms_worst_10s'),'late',s.get('late_frames'),'parts',s.get('frame_parts_ms'))" | tee -a "$OUT/results.tsv"
   echo "svc projector: $(tail -1 "$W/svc-projector.log" | cut -c1-90)" | tee -a "$OUT/results.tsv"
   cleanup
-  ffprobe -v error -show_entries stream=codec_type,avg_frame_rate -of compact "$W/svc-rec.mp4" | tr '\n' ' ' | sed 's/^/svc recording: /' | tee -a "$OUT/results.tsv"; echo
-  rm -f "$W/svc-rec.mp4"
+  ffprobe -v error -show_entries stream=codec_type,avg_frame_rate -of compact "$SVC_REC" | tr '\n' ' ' | sed 's/^/svc recording: /' | tee -a "$OUT/results.tsv"; echo
+  rm -f "$SVC_REC"
   unset IDN_NODE IDN_CLOCK
 }
 # Run, not sourced (round7.sh sources it for service_start).

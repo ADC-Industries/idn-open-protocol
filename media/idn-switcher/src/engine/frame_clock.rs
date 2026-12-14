@@ -518,14 +518,14 @@ impl Clock {
         match made {
             Ok(out) => Some(out),
             // One frame's pictures too large for the GPU's buffers together: that frame
-            // on the CPU, the GPU kept (bug run L4-4: off it for good), said once.
+            // on the CPU, the GPU kept (a bug run: off it for good), said once.
             Err(e) if e.starts_with(crate::TOO_LARGE) => {
                 if !std::mem::replace(&mut self.said_too_large, true) {
                     idn_open_protocol::log::log(&format!(
                         "switcher: {e}; such frames composed on the CPU"
                     ));
                 }
-                // In the pipeline's order, as a direct picture is (bug run M7-2: the
+                // In the pipeline's order, as a direct picture is (a bug run: the
                 // GPU's last frame came out after this one): its last frame read out
                 // now, this one composed on the CPU and held for the next.
                 let mut last = recycled(&mut self.pool);

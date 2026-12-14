@@ -319,7 +319,7 @@ pub(super) fn aes67(mut args: idn_open_protocol::cli::Args) {
                 ttl,
                 latency_ms: latency,
                 announce: sap,
-                // 48 kHz unless asked (AES67's rate; bug run N7-3: it followed the machine's).
+                // 48 kHz unless asked (AES67's rate; a bug run: it followed the machine's).
                 rate: rate.unwrap_or(idn_open_protocol::node::rate::DEFAULT),
                 ..SendConfig::new(&name)
             };

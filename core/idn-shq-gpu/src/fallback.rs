@@ -1,6 +1,6 @@
 //! One receiver's rule for its GPU reconstruction, the same in every program (switcher,
 //! display, OBS plugin): a picture too large for this GPU's buffers goes to the CPU alone,
-//! the GPU kept for the next one (bug runs I5-6, K7-6); any other error means the GPU can't
+//! the GPU kept for the next one (bug runs); any other error means the GPU can't
 //! be relied on, and every later picture goes to the CPU. Each is noted once, for the
 //! program's own log.
 

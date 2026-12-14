@@ -297,7 +297,7 @@ pub struct Enrollment {
     sessions: Sessions,
     stop: AtomicBool,
     /// This enrollment, weakly: when the background thread holds the only strong
-    /// reference, the application has let it go (TR-4).
+    /// reference, the application has let it go.
     me: std::sync::OnceLock<std::sync::Weak<Enrollment>>,
     /// The site's options (§E.20), the latest document received (or kept from the last
     /// run), and a wake-up for waiters.
@@ -332,8 +332,8 @@ pub struct Enrollment {
     /// link for this time only ends with the last (§E.28).
     pair_uses: Mutex<std::collections::HashMap<String, usize>>,
     /// Live `pair/1` sessions (the link's fingerprint, the socket): closed when that link
-    /// is removed — an unlinked computer in control went on until it chose to leave (bug
-    /// round E, E3-2).
+    /// is removed — an unlinked computer in control went on until it chose to leave (a bug
+    /// round).
     pair_sessions: Mutex<Vec<(String, TcpStream)>>,
     /// Joins by code wait for this device's person to confirm the code (the IDN Node turns
     /// it on), and their answer.

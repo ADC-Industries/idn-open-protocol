@@ -126,8 +126,8 @@ impl Desk {
                     let st = &mut self.strips[i];
                     st.start_afresh(&s.channels[s.lead_of(i)]);
                     st.fade_in = channel_fade();
-                    // Its suppressor kept, not made again on the clock thread (bug run
-                    // K6-2: two sinc converters and the suppressor's state a channel, in
+                    // Its suppressor kept, not made again on the clock thread (a bug run:
+                    // two sinc converters and the suppressor's state a channel, in
                     // one block); what it still holds is waited out, silent.
                     if st.nr_on && st.denoise.is_some() {
                         st.nr_gain = 0.0;

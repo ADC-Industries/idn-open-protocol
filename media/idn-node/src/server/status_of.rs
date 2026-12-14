@@ -26,7 +26,7 @@ impl NodeCore {
             // GPU use are added as it is sent: `with_load`).
             uptime_s: self.uptime().as_secs(),
             name: s.name.clone(),
-            // Its host name: the default device names its services carry (bug run I4-9).
+            // Its host name: the default device names its services carry (a bug run).
             host: idn_open_protocol::discovery::hostname(),
             state: trust.state,
             lan_port: s.lan_port,
@@ -35,7 +35,7 @@ impl NodeCore {
         let mut e = head
             .element()
             // Answers the matrix's level asks without holding its reports up (§A.15, bug
-            // round 2026-11-09: a Node of before bug run 5 stopped reporting while asked,
+            // round 2026-11-09: a Node of before a bug run stopped reporting while asked,
             // so the Site Manager asks only Nodes that say this).
             .with_attr("levels", "1")
             .with_attr("interface", s.interface.as_deref().unwrap_or(""))
@@ -360,7 +360,7 @@ fn network_devices(s: &Settings) -> Option<Element> {
     if !s.netaudio.on {
         return None;
     }
-    // Current only (bug run I4-5: a stopped device's list isn't the network now).
+    // Current only (a bug run: a stopped device's list isn't the network now).
     let text = super::netaudio_do::devices_text(s).ok()?;
     // Within the report's 1 MB (trust proto MAX_MESSAGE) with room for the rest: a
     // network that large is named, not listed.

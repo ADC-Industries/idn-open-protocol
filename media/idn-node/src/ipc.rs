@@ -194,7 +194,7 @@ const SDDL: &str = "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;IU)";
 /// owner) all rights, SYSTEM too, nobody else. Under [`SDDL`] it couldn't make its own
 /// next pipe instance (a standard user has no FILE_CREATE_PIPE_INSTANCE there, and an
 /// administrators' entry is deny-only unelevated), so it served one program and no more;
-/// and every other user logged on could drive this user's Node (bug run B).
+/// and every other user logged on could drive this user's Node (a bug run).
 #[cfg(windows)]
 const USER_SDDL: &str = "D:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;GA;;;OW)";
 

@@ -121,7 +121,7 @@ fn inserts_run_in_the_plugin_host_and_survive_it() {
     assert!(!plugins.editor_open(channel_chain(0), 0));
     assert!(settles(&mut desk, 1.0), "still gain 2");
     // Turned down in its window and read (not stored yet), then the settings loaded as a
-    // snapshot: the snapshot's state (gain 2) goes back in (bug round F, F7-2: the state just
+    // snapshot: the snapshot's state (gain 2) goes back in (a bug round: the state just
     // read was kept over the recall).
     plugins.set(channel_chain(0), 0, 1, 0.5).unwrap();
     assert!(settles(&mut desk, 0.25), "gain 0.5");

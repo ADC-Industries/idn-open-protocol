@@ -29,7 +29,7 @@ FF8_URL=https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-0
 FF8_SHA256=3e47bda1607740550141e37c0e49d1e5182b34699f15adfd137ee266d346811a
 
 fetch() { [ -s "$2" ] || curl -sSLf -o "$2.part" "$1" && { [ -s "$2" ] || mv "$2.part" "$2"; }; }
-# A download's SHA-256 against scripts/windows-kit.sha256 (F2-8): a changed file stops here.
+# A download's SHA-256 against scripts/windows-kit.sha256: a changed file stops here.
 pinned() { grep -F "  $1" "$IMPL/scripts/windows-kit.sha256" | sha256sum -c --quiet || { echo "$1 isn't the pinned file (scripts/windows-kit.sha256)" >&2; exit 1; }; }
 
 # OBS
@@ -89,7 +89,7 @@ pinned obs33-win.zip
 pinned ffmpeg812-src.tar.gz
 # Done once all of it is made (a stamp written last: the first import library, the old
 # test, was written in the loop's first pass, so a failed or stopped run left it half made
-# and was skipped from then on: bug run H).
+# and was skipped from then on: a bug run).
 if [ ! -f ffmpeg-obs33/.complete ]; then
   rm -rf ffmpeg-obs33 obs33-dll && mkdir -p ffmpeg-obs33/include ffmpeg-obs33/lib ffmpeg-obs33/dll obs33-dll
   tar -xzf ffmpeg812-src.tar.gz --strip-components=1 -C ffmpeg-obs33/include --wildcards \

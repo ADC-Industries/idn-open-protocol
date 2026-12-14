@@ -24,7 +24,7 @@ pub fn server_addr(s: &str) -> io::Result<SocketAddr> {
         .next()
         .ok_or_else(|| io::Error::other(format!("cannot resolve {s}")))?;
     // A name (not an address) is remembered, so that reconnects look it up again: a
-    // server whose address changes (DHCP) is found again (DS-5).
+    // server whose address changes (DHCP) is found again.
     if full.parse::<SocketAddr>().is_err() {
         let mut n = NAMES.lock_ok();
         n.retain(|(a, _)| *a != addr);
@@ -938,7 +938,7 @@ impl Advertiser {
 impl Drop for Advertiser {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        // Not stalled by a half-dead server (M-3).
+        // Not stalled by a half-dead server.
         if let Some(t) = self.thread.take() {
             crate::pool::join_within(t, Duration::from_millis(500));
         }
@@ -1016,7 +1016,7 @@ impl SourceRegistration {
 impl Drop for SourceRegistration {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        // Not stalled by a half-dead server (M-3).
+        // Not stalled by a half-dead server.
         if let Some(t) = self.thread.take() {
             crate::pool::join_within(t, Duration::from_millis(500));
         }

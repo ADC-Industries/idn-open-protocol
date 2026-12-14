@@ -280,7 +280,7 @@ impl Opts {
     }
 
     /// The options checked together, before anything is announced: a usage error must
-    /// not leave a ghost source (R1-137).
+    /// not leave a ghost source.
     fn check(&self) {
         if self.interlaced && self.fourcc == Fourcc::Shq0 {
             self.args
@@ -464,7 +464,7 @@ fn fourcc_option(args: &mut Cli) -> Fourcc {
 }
 
 /// `--mc-key-interval SECS`: a number of seconds over 0 (-1 or NaN panicked; bug round
-/// E, E5-9).
+/// E).
 fn key_interval_option(args: &mut Cli) -> Duration {
     let v: f64 = args.value("--mc-key-interval");
     Duration::try_from_secs_f64(v)
@@ -795,7 +795,7 @@ struct Hx<'a> {
 }
 
 /// Frame `n`'s timecode at `fps`, exact (a rounded per-frame step drifted from the audio
-/// sample clock, R1-136).
+/// sample clock).
 fn timecode_of(fps: (u32, u32), n: u64) -> i64 {
     (n as u128 * 10_000_000 * fps.1 as u128 / fps.0 as u128) as i64
 }
@@ -866,7 +866,7 @@ fn send_hx(sender: &Sender, hx: Hx, report_status: &dyn Fn(u64)) -> std::io::Res
             report_status(n);
         }
     }
-    // Planned departure, as the SpeedHQ path (§E.4, R1-126).
+    // Planned departure, as the SpeedHQ path (§E.4).
     sender.depart(idn_open_protocol::ext::Departure::Shutdown);
     std::thread::sleep(Duration::from_millis(100));
     Ok(())
@@ -1044,7 +1044,7 @@ fn send_frames(sender: &Sender, p: Pattern, report_status: &dyn Fn(u64)) -> std:
         }
         _ => Duration::from_secs_f64(fps.1 as f64 / fps.0 as f64),
     };
-    // Frame n's timecode, exact (R1-136).
+    // Frame n's timecode, exact.
     let tc_of = |n: u64| (n as u128 * 10_000_000 * fps.1 as u128 / fps.0 as u128) as i64;
     let rate = 48_000u32;
     let start = Instant::now();

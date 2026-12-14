@@ -563,7 +563,7 @@ impl NodeCore {
     /// A service restarted from the site: off, then on, a second later.
     fn restart_service(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let id = id.to_owned();
-        // Only one that runs (a restart switched on a service that was off; bug run P).
+        // Only one that runs (a restart switched on a service that was off; a bug run).
         match self.settings().services().into_iter().find(|x| x.id == id) {
             None => return Err(format!("no service {id:?}")),
             Some(x) if !x.on => return Err(format!("{id} isn't on: nothing to restart")),
@@ -803,9 +803,9 @@ impl NodeCore {
         // run 2026-11-09).
         // (While programs need approval, also the LAN password, the site and its
         // passphrase: with the LAN password set, a pending program logged in to the
-        // LAN panel and turned approval off; F6-1.)
+        // LAN panel and turned approval off.)
         // (And the site's Site Manager: its password is the site administrator's;
-        // bug review 3.) The settings' table says which (its gates).
+        // a bug review.) The settings' table says which (its gates).
         let approvals = table::needs_admin(m, || self.settings().approve_programs);
         if approvals && !self.clients.lock_ok().get(&cid).is_some_and(|c| c.admin) {
             return rq.error(

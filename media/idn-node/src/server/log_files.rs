@@ -8,7 +8,7 @@ impl NodeCore {
     /// A line for the log (the panel shows the last 200; also on standard error, for the
     /// service manager's journal).
     pub fn log(&self, m: &str) {
-        // One line: names read from the network are in some (bug run N1-6: a device named
+        // One line: names read from the network are in some (a bug run: a device named
         // with a line break wrote lines of its own into the log).
         let m: String = m
             .chars()
@@ -47,7 +47,7 @@ impl NodeCore {
         let (_, p) = self.program_logs().into_iter().find(|(a, _)| a == app)?;
         // (Opened as `diag::tail` does: not through a link, a regular file, the program's
         // own; it followed links, and a link swapped in after the checks was read with the
-        // Node's rights; bug run 4.)
+        // Node's rights; a bug run.)
         // (A cut first line is left out there.)
         let owner = self.log_owner(&p);
         // (On Windows only with its account known.)
@@ -102,7 +102,7 @@ impl NodeCore {
 
     /// `uid`: the asking program's account, where known: the file must be its own (any
     /// user's log was read with the Node's rights and sent to the Site Manager; bug round
-    /// F, F6-11).
+    /// F).
     pub(super) fn remember_log_file(&self, app: &str, path: &str, owner: Option<Owner>) {
         // A program's own log only: `…/logs/<name>.log` (or `.log.1`), as programs keep
         // theirs (diag::log_dir), never in this Node's state folder. The Node reads it
@@ -133,7 +133,7 @@ impl NodeCore {
         #[cfg(not(windows))]
         let on_disk = true;
         // (One line a log in `log-files.txt`, `APP<tab>PATH`: a tab or line break in
-        // either made another entry, past every check here; bug review 3.)
+        // either made another entry, past every check here; a bug review.)
         let plain = |t: &str| !t.chars().any(char::is_control);
         let one_line = plain(app) && app.chars().count() <= 64 && plain(path);
         let refuse = |why: &str| {

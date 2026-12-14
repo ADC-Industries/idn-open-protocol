@@ -5,7 +5,7 @@ use super::*;
 impl Service {
     /// The shows saved by name (`shows.json`).
     /// (One that can't be read is set aside and said, not saved over with the one show
-    /// saved next; bug review 3.)
+    /// saved next; a bug review.)
     pub(super) fn saved_shows(&self) -> serde_json::Map<String, Value> {
         super::saved::load_saved_value(SHOWS_FILE)
             .and_then(|v| v.as_object().cloned())

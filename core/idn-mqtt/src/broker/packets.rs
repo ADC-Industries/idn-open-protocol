@@ -33,7 +33,7 @@ pub(super) async fn read_first(
     }
     let v4 = v311::is_v311_connect(buf);
     // (Before any login: a CONNECT of at most 64 KB, not the 16 MB a logged-in client may
-    // send; bug review 3.)
+    // send; a bug review.)
     Ok((read_packet_max(rd, buf, v4, MAX_CONNECT).await?, v4))
 }
 

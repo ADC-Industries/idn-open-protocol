@@ -153,7 +153,7 @@ mod tests {
         assert_eq!(host_label("Booth IDN!"), "Booth-IDN-");
     }
 
-    /// Bug run I3-1 / I3-3: 128 renamed channels each way and a query repeating one
+    /// A bug run: 128 renamed channels each way and a query repeating one
     /// question: every answer there once, each datagram within PACKET_MOST.
     #[test]
     fn big_answers_split_and_questions_once() {
@@ -203,7 +203,7 @@ mod tests {
         for p in engine::announcement(&groups, h.record(ip, true).as_ref(), rules.host) {
             assert!(p.len() <= PACKET_MOST);
         }
-        // A legacy reply: every record once, in datagrams within LEGACY_MOST (K3-5).
+        // A legacy reply: every record once, in datagrams within LEGACY_MOST.
         let a = engine::answer(&q, &record_set(&svc, "Booth-IDN", ip), &rules);
         let legacy = engine::datagrams(&q, a, true, &rules);
         assert!(legacy.len() > 1);
@@ -218,7 +218,7 @@ mod tests {
         }
     }
 
-    /// A PTR the asker already has (half our TTL left or more) isn't sent again (K3-6).
+    /// A PTR the asker already has (half our TTL left or more) isn't sent again.
     #[test]
     fn known_answers_held_back() {
         let svc = services(&dev(), Ports::block(None), &[]);

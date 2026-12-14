@@ -3,7 +3,7 @@
 use super::*;
 
 /// Recording starts take turns on it; a rate restart holds it from its check to its end, so
-/// no recording starts in between (bug run N2-1: one started then was cut by the exit).
+/// no recording starts in between (a bug run: one started then was cut by the exit).
 pub(super) static STARTING: Mutex<()> = Mutex::new(());
 
 impl Console {
@@ -55,8 +55,8 @@ impl Console {
         let root = self.recordings_dir();
         std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
         let block = self.shared.desk.lock_ok().block();
-        // Busy from its files' making to the recorder held (a rate restart waits: bug run
-        // M6-1).
+        // Busy from its files' making to the recorder held (a rate restart waits: a bug
+        // run).
         let _busy = Busy::new(&self.shared.recording_busy);
         let r = crate::record::Recorder::start(&root, name, tracks, rate_hz(), block)
             .map_err(|e| e.to_string())?;
@@ -72,7 +72,7 @@ impl Console {
 
     /// Stops the recording, its files finished: how it went.
     pub fn record_stop(&self) -> Result<Value, String> {
-        // Busy until its files are finished (M6-1: taken out first, the desk could end
+        // Busy until its files are finished (before, taken out first, the desk could end
         // while its writer still wrote the last seconds and the headers).
         let _busy = Busy::new(&self.shared.recording_busy);
         let r = self
@@ -111,7 +111,7 @@ impl Console {
         let sc = match name {
             None => None,
             Some(n) => {
-                // (Nor `:`: on Windows "C:" named a drive's folder; bug run 4.)
+                // (Nor `:`: on Windows "C:" named a drive's folder; a bug run.)
                 if n.is_empty() || n.contains(['/', '\\', ':']) || n.starts_with('.') {
                     return Err("a recording's folder name".into());
                 }

@@ -33,7 +33,7 @@ impl Service {
             machine_rate,
         } = sc;
         // The folder (none given: the default) is set once the start can no longer fail
-        // (bug run O-L9: a failed first start kept its folder for good, and a later one
+        // (a bug run: a failed first start kept its folder for good, and a later one
         // with none given took it silently).
         let dir = dir.unwrap_or_else(|| idn_common::paths::program_dir("switcher"));
         if STATE_DIR.get().is_some_and(|had| *had != dir) {
@@ -298,7 +298,7 @@ fn prepare(
     cfg.rate = rate
         .or(node.map(|n| idn_open_protocol::node::rate::ask(n)))
         .unwrap_or(idn_open_protocol::node::rate::DEFAULT);
-    // The stream sound's suppression delay at this rate, measured now (bug run J2-4).
+    // The stream sound's suppression delay at this rate, measured now (a bug run).
     let _ = idn_dsp::denoise::latency(cfg.rate);
     roots
 }
@@ -384,7 +384,7 @@ impl Streams {
     fn make(sw: &Switcher, mk: &Makings, events: Arc<idn_web::problems::Events>) -> Streams {
         #[cfg(feature = "ffmpeg")]
         let gateway = Arc::new(idn_ffmpeg::gateway::Gateway::new(mk.ff.clone()));
-        // The program's sound rate, known before its first sound (bug run L4-1).
+        // The program's sound rate, known before its first sound (a bug run).
         #[cfg(feature = "ffmpeg")]
         gateway.set_rate(sw.rate());
         #[cfg(feature = "ffmpeg")]

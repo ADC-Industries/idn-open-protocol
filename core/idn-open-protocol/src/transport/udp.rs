@@ -556,7 +556,7 @@ impl UdpReassembler {
                 return;
             }
             // Read in place: the packet stays in its group for FEC of later losses
-            // (no copy per packet: T-3).
+            // (no copy per packet).
             let p = self.groups[&gi].data[slot].as_deref().unwrap();
             self.next = Some(next + 1);
             let flags = p[2];

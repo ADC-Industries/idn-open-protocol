@@ -47,7 +47,7 @@ struct Built {
     latency: u32,
     /// Plugins whose state was read from them (a knob turned) and isn't in the settings
     /// yet: an edit meanwhile doesn't load the settings' older state into them (the knob
-    /// went back; bug round E, E2-7).
+    /// went back; a bug round).
     fresh: BTreeSet<usize>,
 }
 
@@ -270,16 +270,16 @@ pub struct Plugins {
     pub(crate) restarts: Mutex<u64>,
     /// Chains that failed to build, with what they were (their signature) and why: not
     /// tried again until they change. Every desk edit loaded a refused or crashing plugin
-    /// again (bug round E, E2-1/2).
+    /// again (a bug round/2).
     failed: Mutex<BTreeMap<u32, (u64, String)>>,
     /// The host's crashes in the last minute; three, and the plugins stay off until the
     /// desk's plugins change (`given_up`: what they were). A crashing plugin restarted the
-    /// host for ever, every strip flipping between dry and processed (E2-1).
+    /// host for ever, every strip flipping between dry and processed.
     crashes: Mutex<std::collections::VecDeque<std::time::Instant>>,
     given_up: Mutex<Option<u64>>,
     /// Chains stuck (a plugin not answering), since when: ten seconds and the chain is
     /// set aside and the host started again without it (a hung plugin kept a real-time
-    /// thread spinning for good; bug round E, E2-3).
+    /// thread spinning for good; a bug round).
     stuck_since: Arc<Mutex<BTreeMap<u32, std::time::Instant>>>,
     /// Crashes put down to plugins, and those plugins (code review). A crash put down to
     /// one plugin sets that plugin aside (bypassed) and doesn't count toward `crashes`.
@@ -603,7 +603,7 @@ impl Plugins {
     /// Builds, changes and removes chains in the host to match `s`; what the desk is to
     /// send to (`None` when there are no chains) and the chains built, with their latency.
     /// `recall`: a whole-desk load (snapshot, preset): its plugin states are loaded even over
-    /// one just read from a plugin's window (bug round F, F7-2).
+    /// one just read from a plugin's window (a bug round).
     ///
     /// How it shares `built` (code review). Requests to the host take up to 30 s a chain (a
     /// big plugin loads its samples), and the panel's calls (`check`, `chains`, `levels`,
@@ -1149,7 +1149,7 @@ pub struct ReadState {
 }
 
 impl Plugins {
-    /// The settings have these states now: no longer kept over a change (F7-2: left
+    /// The settings have these states now: no longer kept over a change (left
     /// marked, the next snapshot recall kept the plugin's own state instead of the snapshot's).
     pub fn committed(&self, states: &[ReadState]) {
         let mut built = self.built.lock_ok();
@@ -1165,7 +1165,7 @@ impl Plugins {
 
 /// Writes states read by [`Plugins::refresh`] into the settings (where the same plugin is
 /// still in that place, and the settings still have the state it had before: one
-/// recalled since then is not written over; F7-2). Those written.
+/// recalled since then is not written over). Those written.
 pub fn store_states(s: &mut Settings, states: &[ReadState]) -> Vec<ReadState> {
     let mut stored = Vec::new();
     for r in states {

@@ -44,7 +44,7 @@ pub(super) fn file_identity(path: &Path) -> Option<FileIdentity> {
     }
 }
 
-/// Windows: an open file's volume serial number and file index (bug run B: Windows had no
+/// Windows: an open file's volume serial number and file index (a bug run: Windows had no
 /// identity, so a folder on the way swapped for a junction after `media_send`'s check
 /// still sent what it led to, the Node's own key among them).
 #[cfg(windows)]

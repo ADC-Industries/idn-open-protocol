@@ -75,7 +75,7 @@ impl Enrollment {
     /// Records a live `secure/2` session with a peer, to close it if the peer is revoked.
     /// An error (and the connection shut) if the peer was revoked by now, or this device
     /// lost its own credentials meanwhile: such a session must not go on untracked,
-    /// beyond the reach of later revocations (§E.10.6, R1-112). With `tell` (`net` is the
+    /// beyond the reach of later revocations (§E.10.6). With `tell` (`net` is the
     /// session's plain-text control stream, as on the link), the peer is told why first
     /// (a revoked receiver only saw a broken pipe).
     pub(crate) fn track_session(

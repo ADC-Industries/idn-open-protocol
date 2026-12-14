@@ -45,7 +45,7 @@ fn wait_clock(secs: u64, what: &str, pred: impl Fn() -> bool) {
 }
 
 /// A test's port: a thousand up in a release build, so a parallel full run's debug and
-/// release clocks don't hear each other (bug run K8-8), and each test process's by its
+/// release clocks don't hear each other (a bug run), and each test process's by its
 /// own offset (as the library's PTP tests: two runs at once heard each other's clocks).
 fn port(p: u16) -> u16 {
     let base = if cfg!(debug_assertions) { p } else { p + 1000 };
